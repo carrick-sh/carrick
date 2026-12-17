@@ -116,7 +116,7 @@ impl Drop for DeadlineDriver {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use carrick_sched_core::{
         Claim, Handback, RecordRef, ShortLockSpin, SlotId, ThreadIdentity, ZoneTables,
@@ -154,18 +154,17 @@ mod tests {
         }
     }
 
-    /// Uses the real indexed timer and futex enrollment, with no live vCPU,
-    /// and requires the Condvar worker itself to deliver the original expiry.
-    #[test]
-    fn driver_delivers_native_park_with_no_slots_and_joins_before_zone_drop() {
-        // SAFETY: the typed allocation meets ZoneTables alignment, and all
-        // zero is the valid initial shared ABI representation.
-        let zone = unsafe { Box::<ZoneTables>::new_zeroed().assume_init() };
-        let slot = SlotId::new(0);
+    fn park<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        zone: &ZoneTables<C>,
+        slot: SlotId,
+        tid: u64,
+        deadline: u64,
+        result: u64,
+    ) -> RecordRef {
         let record = zone
             .alloc_record(ThreadIdentity {
-                tid: 1,
-                serial: 1,
+                tid,
+                serial: tid,
                 mm: 1,
                 file_table: 1,
                 generation: 1,
@@ -178,17 +177,15 @@ mod tests {
         let exact = zone.record_ref(record);
         assert!(zone.mark_native_owned(record));
         let seq = zone.next_seq(record);
-        let origin = Instant::now();
-        let deadline = 100_000_000;
         zone.arm_timer_result(
             slot,
             record,
             seq,
-            carrick_guest_arch::NativeReturnWord(0xface),
+            carrick_guest_arch::NativeReturnWord(result),
         )
         .unwrap();
         let guard = zone
-            .lock(ZoneTables::bucket_of(1, 0x4400), &ShortLockSpin)
+            .lock(ZoneTables::<C>::bucket_of(1, 0x4400), &ShortLockSpin)
             .unwrap();
         zone.enqueue(&guard, record, seq, 1, 0x4400, u32::MAX, 0)
             .unwrap();
@@ -196,6 +193,141 @@ mod tests {
         zone.publish_park(record, seq);
         drop(guard);
         zone.leave_guest(slot, &ShortLockSpin, &carrick_sched_core::OwedPasses::new());
+        exact
+    }
+
+    // Exercise the same admission and handback as a departing guest slot.
+    fn hand_back(zone: &carrick_el1_abi::ZoneTables, tid: u64, deadline: u64) -> RecordRef {
+        let slot = SlotId::new(0);
+        let exact = park(zone, slot, tid, deadline, 0xaced_8765_4321_0000 | tid);
+        carrick_kernel::el1_zone::hand_back_foreign_timer(slot);
+        assert_eq!(zone.native_timed_park().unwrap().record, exact);
+        exact
+    }
+
+    /// The two real clocks advance during the test. Enclose their reading
+    /// between two independent samples, with no scheduler latency budget.
+    pub(crate) fn check_native_clock(
+        target: &impl DeadlineTarget,
+        now: u64,
+        until: impl Fn(u64) -> Duration,
+    ) {
+        let zone = carrick_kernel::el1_zone::zone().unwrap();
+        assert_eq!(target.remaining(), None);
+        let future = now + (1 << 48);
+        let later = hand_back(zone, 41, future);
+        let upper = until(future);
+        let remaining = target.remaining().expect("handed-back timer");
+        let lower = until(future);
+        assert!(
+            !remaining.is_zero() && (lower..=upper).contains(&remaining),
+            "wrong clock duration: {remaining:?} outside {lower:?}..={upper:?}"
+        );
+        target.expire();
+        assert_eq!(zone.native_timed_park().unwrap().record, later);
+
+        let due = hand_back(zone, 42, now);
+        assert_eq!(target.remaining(), Some(Duration::ZERO));
+        target.expire();
+        let rec = zone.live(due).unwrap();
+        assert_eq!(
+            rec.result(),
+            0xaced_8765_4321_002a,
+            "due park was not delivered"
+        );
+        assert_eq!(rec.entry_count(), 0);
+        assert_eq!(zone.timer_node_count(), 1);
+        assert_eq!(zone.native_timed_park().unwrap().record, later);
+        assert!(matches!(
+            zone.live(later).unwrap().claim(),
+            Claim::Parked { .. }
+        ));
+    }
+
+    fn with_region(run: impl FnOnce(&'static carrick_el1_abi::ZoneTables)) {
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = lease.publish_el1_region(region.as_ptr());
+        let zone = carrick_el1_abi::zone_tables().unwrap();
+        crate::host_globals_tests::with_shared_test_zone(lease.share(), zone, || run(zone));
+    }
+
+    #[test]
+    fn hosted_native_deadline_uses_monotonic_ticks_and_retains_mapping() {
+        with_region(|zone| {
+            let mapping = Arc::new(());
+            let weak = Arc::downgrade(&mapping);
+            let target = NativeParks::hosted(zone, Box::new(mapping)).unwrap();
+            assert!(weak.upgrade().is_some(), "lost mapping custody");
+            let scale = carrick_host::clock::tick_scale().unwrap();
+            check_native_clock(
+                &target,
+                carrick_host::clock::monotonic_ticks(),
+                |deadline| {
+                    let ticks = deadline.saturating_sub(carrick_host::clock::monotonic_ticks());
+                    let ns = (u128::from(ticks) * u128::from(scale.numer))
+                        .div_ceil(u128::from(scale.denom));
+                    Duration::from_nanos(ns.try_into().unwrap())
+                },
+            );
+            drop(target);
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn native_deadline_expires_at_the_first_due_tick() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Clock(Arc<AtomicU64>, HostCounter);
+        impl GuestCounter for Clock {
+            fn now(&self) -> CounterTick {
+                CounterTick::new(self.0.load(Ordering::Relaxed))
+            }
+            fn until(&self, deadline: CounterTick) -> Duration {
+                self.1
+                    .duration(deadline.raw().saturating_sub(self.now().raw()))
+            }
+        }
+        with_region(|zone| {
+            let deadline = 0x8123_4567_89ab_cdef;
+            let tick = Arc::new(AtomicU64::new(deadline - 1));
+            let scale = carrick_host::clock::TickScale { numer: 2, denom: 3 };
+            let target =
+                NativeParks::current(Clock(tick.clone(), HostCounter::new(scale).unwrap()));
+            let record = hand_back(zone, 43, deadline);
+            let before = zone.native_timed_park();
+            assert_eq!(
+                target.remaining(),
+                Some(Duration::from_nanos(1)),
+                "fractional tick must sleep"
+            );
+            target.expire();
+            assert_eq!(zone.native_timed_park(), before, "early expiry");
+            tick.store(deadline, Ordering::Relaxed);
+            assert_eq!(target.remaining(), Some(Duration::ZERO));
+            target.expire();
+            assert_eq!(
+                zone.live(record).unwrap().result(),
+                0xaced_8765_4321_002b,
+                "missed exact tick"
+            );
+            assert_eq!(target.remaining(), None);
+            assert_eq!(zone.timer_node_count(), 0);
+        });
+    }
+
+    /// Uses the real indexed timer and futex enrollment, with no live vCPU,
+    /// and requires the Condvar worker itself to deliver the original expiry.
+    #[test]
+    fn driver_delivers_native_park_with_no_slots_and_joins_before_zone_drop() {
+        // SAFETY: the typed allocation meets ZoneTables alignment, and all
+        // zero is the valid initial shared ABI representation.
+        let zone = unsafe { Box::<ZoneTables>::new_zeroed().assume_init() };
+        let slot = SlotId::new(0);
+        let origin = Instant::now();
+        let deadline = 100_000_000;
+        let exact = park(&zone, slot, 1, deadline, 0xface);
+        let record = exact.id;
         let (tx, rx) = mpsc::sync_channel(1);
         let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
         let target = Arc::new(NativeTarget {
