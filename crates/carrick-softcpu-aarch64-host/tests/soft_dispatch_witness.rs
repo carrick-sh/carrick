@@ -65,7 +65,6 @@ const NR_SHMGET: u64 = 194;
 const NR_SHMAT: u64 = 196;
 const NR_BRK: u64 = 214;
 const NR_MUNMAP: u64 = 215;
-const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_MMAP: u64 = 222;
 const NR_MPROTECT: u64 = 226;
