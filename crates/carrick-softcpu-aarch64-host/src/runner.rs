@@ -4440,6 +4440,8 @@ mod tests {
 
         drop(retained);
         carrier.retire().expect("retire soft carrier");
+    }
+
     /// P0 #1 witness: `sample_el1_*` read `Counters` through typed `&AtomicU64`
     /// (`with_el1_counters`) while raw `read_gpa` on `EL1_COUNTERS_BASE` fails.
     #[test]
