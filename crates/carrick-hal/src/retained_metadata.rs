@@ -56,7 +56,7 @@ pub enum RetainedMetadataLayout {
     AbiSlab(Arc<dyn AbiSlabLayoutQuery>),
     /// Contiguous `[ReservationNode]` bank filling `mapped_len`.
     ReservationNodes,
-    /// Fork-stock lifecycle slots of stride [`crate::fork_stock::LIFECYCLE_SLOT_STRIDE`],
+    /// Fork-stock lifecycle slots of stride [`carrick_el1_abi::LIFECYCLE_SLOT_STRIDE`],
     /// each holding `ThreadLifecyclePage` at `+0` and
     /// `[ThreadControlSlot; THREAD_POOL_ENTRIES]` at `+LIFECYCLE_CONTROLS_OFFSET`.
     ForkLifecycleSlots,
