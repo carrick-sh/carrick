@@ -5982,6 +5982,10 @@ fn native_deadline_transfer_survives_all_slots_departing_and_record_reuse() {
     assert_eq!(next.id, exact.id);
     assert_ne!(next.incarnation, exact.incarnation);
     assert!(zone.take_foreign_timer(SLOT).unwrap().native);
+    // The old expiry reading cannot make the recycled record due.
+    assert!(!zone.native_timer_due(CounterTick::new(100)));
+    assert!(zone.native_timer_due(CounterTick::new(200)));
+    let before = zone.native_timed_park();
     assert_eq!(
         zone.expire_native_timer(
             carrick_guest_arch::CounterTick::new(100),
@@ -5992,6 +5996,7 @@ fn native_deadline_transfer_survives_all_slots_departing_and_record_reuse() {
         ),
         None
     );
+    assert_eq!(zone.native_timed_park(), before);
     assert_eq!(
         zone.claim_for_host(
             next,
@@ -6008,6 +6013,7 @@ fn native_deadline_transfer_survives_all_slots_departing_and_record_reuse() {
     zone.free_record(next.id);
     assert_eq!(zone.timer_node_count(), 0);
     assert_eq!(zone.native_timed_park(), None);
+    assert!(!zone.native_timer_due(CounterTick::new(200)));
     assert_eq!(zone.live(next).map(|_| ()), None);
 }
 
@@ -8220,6 +8226,13 @@ fn a_departed_slot_lends_its_timed_parks_to_peers_that_may_run_them() {
     assert_eq!(zone.lend_slot_timers(SLOT), 0);
 
     assert_eq!(zone.adopt_carrier_deadlines(OTHER), 1);
+    // The peer serves the later park. The earlier, pinned one is still
+    // the carrier minimum, even when the peer's own timer fires.
+    assert_eq!(zone.timer_owner(OTHER).unwrap().record.id, free);
+    assert!(!zone.native_timer_due(CounterTick::new(399)));
+    assert!(zone.native_timer_due(CounterTick::new(400)));
+    let lent = zone.native_timed_park().unwrap();
+    assert_eq!(lent.record.id, pinned);
     assert_eq!(zone.timer_deadline(OTHER), Some(500));
     assert_eq!(expire_at(&zone, OTHER, 499), Ok(false));
     assert_eq!(expire_at(&zone, OTHER, 500), Ok(true));
@@ -8229,11 +8242,13 @@ fn a_departed_slot_lends_its_timed_parks_to_peers_that_may_run_them() {
     ));
     // The pinned park stays lent until its own CPU checks its timer.
     assert!(zone.carrier_deadlines_pending());
+    assert_eq!(zone.native_timed_park(), Some(lent));
     assert_eq!(zone.adopt_carrier_deadlines(OTHER), 0);
     assert!(matches!(zone.record(pinned).claim(), Claim::Parked { .. }));
 
     assert_eq!(zone.adopt_carrier_deadlines(SLOT), 1);
     assert!(!zone.carrier_deadlines_pending());
+    assert!(!zone.native_timer_due(CounterTick::new(400)));
     assert_eq!(zone.timer_deadline(SLOT), Some(400));
     assert_eq!(expire_at(&zone, SLOT, 400), Ok(true));
     assert!(matches!(
