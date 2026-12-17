@@ -63,12 +63,12 @@ if mutation == "S4":
         "                        }",
     )
 elif mutation == "S2":
-    anchor = "            (Ok(None), None) => Ok(ServicedStop::Returned),"
+    anchor = "                    None => ExecutionStop::Kick,"
     if source.count(anchor) != 1:
         raise SystemExit(f"S2: anchor matched {source.count(anchor)} times")
     result = source.replace(
         anchor,
-        "            (Ok(None), None) => Err(TrapError::Hypervisor(\n"
+        "                    None => return Err(TrapError::Hypervisor(\n"
         '                "mutant S2: soft idle Ok(None) Returned".into(),\n'
         "            )),",
     )

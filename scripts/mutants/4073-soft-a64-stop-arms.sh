@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux arm64 mutant runner for #4073 (L4c layer 2) review P0-2: the soft A64
-# `SoftA64ExitService::service_stop` arms that every soft A64 run passes
+# `SoftA64ExitService::decode` arms that every soft A64 run passes
 # through. Each mutant makes ONE arm fail with its own message, alone, and is
 # restored before the next:
 #   S1  loaded `Ok(None)`      -> Returned / Settled (the kick or no-owe stop)
@@ -37,40 +37,20 @@ runtime, mutation = sys.argv[1:]
 path = Path(runtime)
 source = path.read_text()
 
-def fail_first(anchor, message):
-    if source.count(anchor) != 1:
-        raise SystemExit(f"{mutation}: anchor matched {source.count(anchor)} times")
-    injected = (
-        anchor
-        + "\n                if std::hint::black_box(true) {\n"
-        + f'                    return Err(TrapError::Hypervisor("{message}".into()));\n'
-        + "                }"
-    )
-    return source.replace(anchor, injected)
-
-if mutation == "S1":
-    result = fail_first(
-        "            (Ok(None), Some((binding, ..))) => {",
-        "mutant S1: soft loaded Ok(None) Returned",
-    )
-elif mutation == "S2":
-    anchor = "            (Ok(None), None) => Ok(ServicedStop::Returned),"
-    if source.count(anchor) != 1:
-        raise SystemExit(f"S2: anchor matched {source.count(anchor)} times")
-    result = source.replace(
-        anchor,
-        "            (Ok(None), None) => Err(TrapError::Hypervisor(\n"
-        '                "mutant S2: soft idle Ok(None) Returned".into(),\n'
-        "            )),",
-    )
-elif mutation == "S3":
-    result = fail_first(
-        "            (Ok(Some(raw)), Some((binding, task, submission))) => {",
-        "mutant S3: soft loaded syscall Settled",
-    )
-else:
-    raise SystemExit(f"unknown mutant {mutation}")
-
+cases = {
+    "S1": ("            Ok(None) => ExecutionStop::Kick,", "soft loaded Ok(None) Returned"),
+    "S2": ("                    None => ExecutionStop::Kick,", "soft idle Ok(None) Returned"),
+    "S3": ("            Ok(Some(raw)) => ExecutionStop::Crossing(raw),", "soft loaded syscall Settled"),
+}
+anchor, message = cases[mutation]
+if source.count(anchor) != 1:
+    raise SystemExit(f"{mutation}: anchor matched {source.count(anchor)} times")
+result = source.replace(
+    anchor,
+    anchor.replace("=> ", "=> { if std::hint::black_box(true) { "
+                   f'return Err(TrapError::Hypervisor("mutant {mutation}: {message}".into())); '
+                   "} ")[:-1] + " },",
+)
 path.write_text(result)
 PY
 }
