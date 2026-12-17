@@ -144,6 +144,46 @@ pub(super) fn contended_pipe2()
     })
 }
 
+pub(super) fn zone_futex_wait() -> carrick_kernel::dispatch::DispatchOutcome {
+    let zone = TestOwnerZonePortal::new_zone_only();
+    let dispatcher = SyscallDispatcher::new();
+    let context = dispatcher.capture_one_task_context().unwrap();
+    let tid = ThreadId::synthetic_for_tests(71_606);
+    let registry = ThreadRegistry::new(tid);
+    let futex = FutexTable::new();
+    let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x71_0000, vec![0; 0x2000]);
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+        let outcome = dispatcher
+            .dispatch_threaded(
+                &context,
+                SyscallRequest::new(
+                    nr::FUTEX.raw(),
+                    carrick_kernel::compat::SyscallArgs::from([
+                        0x71_0800,
+                        carrick_abi::LINUX_FUTEX_WAIT | carrick_abi::LINUX_FUTEX_PRIVATE_FLAG,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]),
+                ),
+                &mut memory,
+                &carrick_kernel::compat::CompatReporter::default(),
+                ThreadCtx::new(tid, &registry, &futex),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                carrick_kernel::dispatch::DispatchOutcome::ZoneFutexWait { .. }
+            ),
+            "zone-enabled private futex wait must return ZoneFutexWait, got {outcome:?}"
+        );
+        outcome
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IpcLockCase {
     /// The holder releases after the waiter enrolled and settled.
