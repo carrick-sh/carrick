@@ -225,10 +225,12 @@ pub enum ExclusiveValue {
     PairU128(u64, u64),
 }
 
-/// Opaque, unforgeable proof of the 64-byte granule generation observed by
-/// [`GuestMemory::exclusive_load`].
+/// Opaque, linear, unforgeable proof of the 64-byte granule generation
+/// observed by [`GuestMemory::exclusive_load`] in one exact
+/// [`ExclusiveGranuleTable`].
 ///
-/// External crates cannot construct or forge a granule generation token:
+/// External crates cannot construct, clone, copy, or double-spend a granule
+/// generation token:
 ///
 /// ```compile_fail,E0423
 /// use carrick_softcpu_aarch64::handler::ExclusiveToken;
@@ -239,15 +241,35 @@ pub enum ExclusiveValue {
 /// use carrick_softcpu_aarch64::handler::ExclusiveToken;
 /// let _ = ExclusiveToken { 0: 0 };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// ```compile_fail,E0599
+/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
+/// let token = ExclusiveToken::unprovable();
+/// let _ = token.clone();
+/// ```
+///
+/// ```compile_fail,E0382
+/// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
+/// let table = ExclusiveGranuleTable::new();
+/// let token = table.with_read_lock(0x1000, |t| t);
+/// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
+/// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct ExclusiveToken(ExclusiveTokenInner);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ExclusiveTokenInner {
-    /// Exact 64-byte granule reservation watch in [`ExclusiveGranuleTable`],
-    /// keyed by the aligned granule PA, stripe watch slot, and monotonic
+    /// Exact 64-byte granule reservation watch in one specific
+    /// [`ExclusiveGranuleTable`], keyed by the owning table's unique non-zero
+    /// identity, aligned granule PA, stripe watch slot, and monotonic
     /// non-zero ticket.
-    Granule { granule: u64, ticket: u64, slot: u8 },
+    Granule {
+        table_id: core::num::NonZeroU64,
+        granule: u64,
+        ticket: u64,
+        slot: u8,
+    },
     /// Exclusivity cannot be proven (e.g., a host-shared ABI page mutated by
     /// raw host atomics outside [`ExclusiveGranuleTable`]): `StoreExclusive`
     /// fails closed (`status = 1`) without mutating memory.
@@ -264,8 +286,20 @@ impl ExclusiveToken {
     }
 
     #[must_use]
-    pub const fn is_unprovable(self) -> bool {
+    pub const fn is_unprovable(&self) -> bool {
         matches!(self.0, ExclusiveTokenInner::Unprovable)
+    }
+}
+
+static NEXT_EXCLUSIVE_TABLE_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+fn next_exclusive_table_id() -> core::num::NonZeroU64 {
+    loop {
+        let id = NEXT_EXCLUSIVE_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if let Some(nz) = core::num::NonZeroU64::new(id) {
+            return nz;
+        }
     }
 }
 
@@ -451,8 +485,18 @@ impl ExclusiveStripe {
 /// - Writes to a different 64-byte granule that hashes to the same stripe
 ///   (e.g. `+64 KiB`) leave the watch untouched and never cause false `STLXR`
 ///   failures or livelock under a continuous unrelated writer.
+///
+/// Each table owns a unique non-zero identity and cannot be cloned, so
+/// [`ExclusiveToken`] proofs minted by one table can never commit in another:
+///
+/// ```compile_fail,E0599
+/// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
+/// let table = ExclusiveGranuleTable::new();
+/// let _ = table.clone();
+/// ```
 #[derive(Debug)]
 pub struct ExclusiveGranuleTable {
+    id: core::num::NonZeroU64,
     stripes: Box<[ExclusiveStripe]>,
 }
 
@@ -470,6 +514,7 @@ impl ExclusiveGranuleTable {
             stripes.push(ExclusiveStripe::new());
         }
         Self {
+            id: next_exclusive_table_id(),
             stripes: stripes.into_boxed_slice(),
         }
     }
@@ -543,6 +588,7 @@ impl ExclusiveGranuleTable {
         };
         let (slot, ticket) = self.stripes[idx].acquire_watch_locked(granule);
         f(ExclusiveToken(ExclusiveTokenInner::Granule {
+            table_id: self.id,
             granule,
             ticket,
             slot,
@@ -580,11 +626,12 @@ impl ExclusiveGranuleTable {
         guard.invalidate_granules = Self::granule_range(pa, len);
     }
 
-    /// Attempt to commit a `StoreExclusive` at `pa` under `token`.
+    /// Attempt to commit a `StoreExclusive` at `pa` under linear `token`.
     ///
-    /// Returns `Ok(None)` without calling `f` if `token` is unprovable, if
-    /// `pa`'s 64-byte granule does not match `token`, or if ANY observer wrote
-    /// ANY byte in that exact 64-byte granule since `token` was minted
+    /// Returns `Ok(None)` without calling `f` or mutating table state if
+    /// `token` is unprovable, belongs to a different [`ExclusiveGranuleTable`],
+    /// if `pa`'s 64-byte granule does not match `token`, or if ANY observer
+    /// wrote ANY byte in that exact 64-byte granule since `token` was minted
     /// (including A→B→A and writes to another word in the granule).
     /// Otherwise holds exclusive mutual exclusion on the granule's stripe while
     /// `f` runs, invalidating the granule watch iff `f` returns `Ok`.
@@ -595,6 +642,7 @@ impl ExclusiveGranuleTable {
         f: impl FnOnce() -> Result<R, E>,
     ) -> Result<Option<R>, E> {
         let ExclusiveTokenInner::Granule {
+            table_id,
             granule,
             ticket,
             slot,
@@ -604,7 +652,11 @@ impl ExclusiveGranuleTable {
         };
         let target_granule = pa & EXCLUSIVE_GRANULE_MASK;
         let slot_idx = usize::from(slot);
-        if target_granule != granule || slot_idx >= EXCLUSIVE_WATCH_SLOTS || ticket == 0 {
+        if table_id != self.id
+            || target_granule != granule
+            || slot_idx >= EXCLUSIVE_WATCH_SLOTS
+            || ticket == 0
+        {
             return Ok(None);
         }
         let idx = Self::stripe_index(granule);
@@ -1157,7 +1209,7 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ExclusiveReservation {
     va: u64,
     pa: u64,
@@ -1167,10 +1219,19 @@ struct ExclusiveReservation {
 
 /// The virtual per-CPU exclusive monitor (Arm ARM DDI 0487 B2.9.2 local
 /// monitor): records the guest VA, translated physical address, access shape,
-/// and opaque [`ExclusiveToken`] minted by the provider's
+/// and linear [`ExclusiveToken`] minted by the provider's
 /// [`ExclusiveGranuleTable`] so `StoreExclusive` commits iff no observer wrote
 /// any byte in the 64-byte Exclusives Reservation Granule in between.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+///
+/// The monitor owns a linear [`ExclusiveToken`] and cannot be cloned or copied
+/// to duplicate an open reservation:
+///
+/// ```compile_fail,E0599
+/// use carrick_softcpu_aarch64::handler::ExclusiveMonitor;
+/// let monitor = ExclusiveMonitor::default();
+/// let _ = monitor.clone();
+/// ```
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
 }
@@ -1185,7 +1246,7 @@ impl ExclusiveMonitor {
     }
 
     fn invalidate_range(&mut self, pa: u64, len: usize) {
-        let Some(res) = self.reservation else {
+        let Some(res) = self.reservation.as_ref() else {
             return;
         };
         if len == 0 {
@@ -2165,12 +2226,14 @@ fn memory_operation(
                         (Some(_), AtomicWidth::U64) => ExclusiveShape::PairU128,
                         (Some(_), _) => return Ok(None),
                     };
-                    let matched = monitor
+                    let matched_pa = monitor
                         .reservation
-                        .filter(|res| res.va == address && res.shape == shape);
-                    let succeeded = if let Some(res) = matched {
+                        .as_ref()
+                        .filter(|res| res.va == address && res.shape == shape)
+                        .map(|res| res.pa);
+                    let succeeded = if let Some(expected_pa) = matched_pa {
                         let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
-                        if pa != res.pa {
+                        if pa != expected_pa {
                             false
                         } else {
                             let desired = match (t.second, shape) {
@@ -2189,13 +2252,17 @@ fn memory_operation(
                                 }
                                 _ => return Ok(None),
                             };
-                            memory.exclusive_store(
-                                VirtualAddress(pa),
-                                res.token,
-                                shape,
-                                desired,
-                                success_ord,
-                            )?
+                            if let Some(res) = monitor.reservation.take() {
+                                memory.exclusive_store(
+                                    VirtualAddress(pa),
+                                    res.token,
+                                    shape,
+                                    desired,
+                                    success_ord,
+                                )?
+                            } else {
+                                false
+                            }
                         }
                     } else {
                         false
@@ -2473,6 +2540,45 @@ mod loom_models {
                 committed,
                 Some(0xfeed_face),
                 "stripe-aliased write to different granule must never fail exclusive commit"
+            );
+        });
+    }
+
+    /// Foreign-table authority witness: an `ExclusiveToken` minted by table A
+    /// must be refused by table B even when table B independently registered
+    /// the exact same granule PA in the same watch slot with the same ticket,
+    /// leaving table B's own watch untouched.
+    #[test]
+    fn loom_foreign_table_exclusive_token_is_refused_without_mutating_target() {
+        loom::model(|| {
+            let table_a = ExclusiveGranuleTable::new();
+            let table_b = ExclusiveGranuleTable::new();
+            let token_a = table_a.with_read_lock(0x1000, |t| t);
+            let token_b = table_b.with_read_lock(0x1000, |t| t);
+
+            let mut foreign_called = false;
+            let refused = table_b
+                .try_exclusive_commit(0x1000, token_a, || -> Result<u64, ()> {
+                    foreign_called = true;
+                    Ok(7)
+                })
+                .unwrap();
+            assert_eq!(
+                refused, None,
+                "foreign ExclusiveToken from table A must be refused by table B"
+            );
+            assert!(
+                !foreign_called,
+                "refused foreign ExclusiveToken must not invoke commit closure"
+            );
+
+            let own = table_b
+                .try_exclusive_commit(0x1000, token_b, || -> Result<u64, ()> { Ok(99) })
+                .unwrap();
+            assert_eq!(
+                own,
+                Some(99),
+                "refused foreign token must leave table B's own reservation intact"
             );
         });
     }
