@@ -12496,6 +12496,17 @@ mod tests {
                 running.shutdown();
                 assert!(!bit());
 
+                // Joining and detaching releases the attachment, but the
+                // scheduler's closed run queue still cannot serve fairness.
+                let mut restarted =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closing), true)
+                        .unwrap();
+                assert!(
+                    !bit(),
+                    "a detached, closed scheduler must still refuse fairness"
+                );
+                restarted.shutdown();
+
                 // A scheduler closed before its driver ran: the driver thread
                 // runs, is refused the claim, and the zone stays unchanged.
                 let closed = Arc::new(Scheduler::new(Arc::clone(&kernel)));
@@ -12536,6 +12547,47 @@ mod tests {
                     "the newest driver's shutdown hands fairness back to EL1"
                 );
             }
+        }
+
+        #[test]
+        fn host_fairness_retires_when_the_driver_thread_unwinds() {
+            use super::super::preemption;
+            use std::time::Instant;
+            #[derive(Debug)]
+            struct FailOnDriverClock;
+
+            impl preemption::MonotonicClock for FailOnDriverClock {
+                fn now(&self) -> Instant {
+                    if std::thread::current().name() == Some("carrick-preemption-driver") {
+                        let zone = crate::el1_zone::zone().unwrap();
+                        assert!(zone.slot_host_fairness_owner(carrick_el1_abi::SlotId::new(0)));
+                        panic!("driver clock failed");
+                    }
+                    Instant::now()
+                }
+            }
+
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            let _guest_scheduler = crate::el1_zone::GuestSchedulerScope::enable(true);
+            let (kernel, _root) = bootstrap(14_145);
+            let scheduler = Arc::new(Scheduler::new_with_policy_and_clock(
+                kernel,
+                Arc::new(GuestCpuPolicy::new(1)),
+                Arc::new(FailOnDriverClock),
+            ));
+            let mut driver =
+                crate::kernel::PreemptionDriver::start_with(Arc::clone(&scheduler), true).unwrap();
+            let panic = driver
+                .join_worker_for_test()
+                .expect_err("clock unwinds the driver");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"driver clock failed"));
+            assert!(scheduler.is_preemption_driver_attached());
+            assert!(
+                !zone.slot_host_fairness_owner(slot),
+                "the driver thread must hand fairness back before its handle shuts down"
+            );
         }
 
         /// #4141, the EL1-wake doorbell boundary: a ring `clone` or EL1 wake on

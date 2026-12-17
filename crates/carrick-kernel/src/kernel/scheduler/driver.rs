@@ -109,6 +109,11 @@ impl PreemptionDriver {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn join_worker_for_test(&mut self) -> std::thread::Result<()> {
+        self.thread.take().expect("started worker").join()
+    }
+
     /// Whether the preemption driver thread is enabled and running.
     pub const fn is_enabled(&self) -> bool {
         self.enabled
