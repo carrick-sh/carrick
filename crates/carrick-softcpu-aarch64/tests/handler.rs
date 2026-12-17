@@ -2,49 +2,21 @@
 //! instruction pseudocode (C6.2) and exception entry/return (D1.10/D1.11).
 // Test helpers outside #[test] fns fail loudly on malformed fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use carrick_guest_arch::FrameGpa;
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
     AtomicOrdering, AtomicWidth, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape,
-    ExclusiveToken, ExclusiveValue, ExclusiveView, GuestMemory, MemoryFault, Outcome, execute,
+    ExclusiveToken, ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
 };
 use carrick_softcpu_aarch64::state::*;
 use carrick_softcpu_aarch64::translate::GuestInstruction;
 use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister, TlbiOperation};
+use carrick_softmmu::ExclusiveFrame;
+use core::ptr::NonNull;
 use std::collections::BTreeMap;
 
 const PC: u64 = 0x2d04_0000_1000;
 const VBAR: u64 = 0x2d04_0000_8000;
-
-/// Same-width atomic views of the test bytes at `ptr`, as a provider hands
-/// them to `ExclusiveGranuleTable::exclusive_load`.
-///
-/// # Safety
-///
-/// `ptr` is valid for reads of `shape.bytes()` bytes for `'a` and aligned to
-/// the shape's element width.
-unsafe fn test_view<'a>(ptr: *const u8, shape: ExclusiveShape) -> ExclusiveView<'a> {
-    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
-    unsafe {
-        match shape {
-            ExclusiveShape::Scalar(AtomicWidth::U8) => ExclusiveView::U8(&*ptr.cast::<AtomicU8>()),
-            ExclusiveShape::Scalar(AtomicWidth::U16) => {
-                ExclusiveView::U16(&*ptr.cast::<AtomicU16>())
-            }
-            ExclusiveShape::Scalar(AtomicWidth::U32) => {
-                ExclusiveView::U32(&*ptr.cast::<AtomicU32>())
-            }
-            ExclusiveShape::Scalar(AtomicWidth::U64) => {
-                ExclusiveView::U64(&*ptr.cast::<AtomicU64>())
-            }
-            ExclusiveShape::PairU64 => {
-                ExclusiveView::PairU64(&*ptr.cast::<AtomicU32>(), &*ptr.add(4).cast::<AtomicU32>())
-            }
-            ExclusiveShape::PairU128 => {
-                ExclusiveView::PairU128(&*ptr.cast::<AtomicU64>(), &*ptr.add(8).cast::<AtomicU64>())
-            }
-        }
-    }
-}
 
 /// One 4 KiB page of test memory, aligned so a naturally aligned exclusive
 /// access is aligned on the host too (`ExclusiveGranuleTable::exclusive_load`
@@ -68,12 +40,20 @@ fn page_set(map: &mut TestPages, a: u64, v: u8) {
         .0[(a % TEST_PAGE) as usize] = v;
 }
 
-/// The host address of `a` in its (now backed) page, for an exclusive load.
-fn page_ptr(map: &mut TestPages, a: u64) -> *const u8 {
+/// `a`'s (now backed) page, vouched as the backing of its frame for an
+/// exclusive load, as a memory provider does.
+fn page_frame(map: &mut TestPages, a: u64) -> ExclusiveFrame<'_> {
     let page = map
         .entry(a & !(TEST_PAGE - 1))
         .or_insert_with(|| Box::new(TestPage([0; TEST_PAGE as usize])));
-    page.0.as_ptr().wrapping_add((a % TEST_PAGE) as usize)
+    // SAFETY: the boxed page backs frame `a & !0xfff` in this test memory and
+    // stays live while `map` is borrowed; its writers run on this thread.
+    unsafe {
+        ExclusiveFrame::new(
+            FrameGpa::new(a & !(TEST_PAGE - 1)),
+            NonNull::from(&mut page.0),
+        )
+    }
 }
 
 /// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page,
@@ -150,12 +130,10 @@ impl GuestMemory for Flat {
         _ordering: AtomicOrdering,
     ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
         Self::unmapped(address, shape.bytes())?;
-        let src = page_ptr(&mut self.bytes, address.0);
-        // SAFETY: `src` is `address` in its live, 64-byte-aligned page; the
-        // handler checked natural alignment, so the access stays in the page;
-        // this memory's writers run on this thread.
-        let view = unsafe { test_view(src, shape) };
-        Ok(self.granules.exclusive_load(address.0, view))
+        let frame = page_frame(&mut self.bytes, address.0);
+        self.granules
+            .exclusive_load(address.0, &frame, shape)
+            .ok_or(MemoryFault { address })
     }
     fn exclusive_store(
         &mut self,
@@ -1678,12 +1656,10 @@ impl GuestMemory for SharedStripeMem {
         let ExclusiveShape::Scalar(_) = shape else {
             panic!("unexpected exclusive shape {shape:?}");
         };
-        let src = page_ptr(&mut self.bytes, address.0);
-        // SAFETY: `src` is `address` in its live, 64-byte-aligned page; the
-        // handler checked natural alignment; this memory's bytes are written
-        // only on this thread (peer threads write only the granule table).
-        let view = unsafe { test_view(src, shape) };
-        Ok(self.granules.exclusive_load(address.0, view))
+        let frame = page_frame(&mut self.bytes, address.0);
+        self.granules
+            .exclusive_load(address.0, &frame, shape)
+            .ok_or(MemoryFault { address })
     }
 
     fn exclusive_store(
@@ -1711,6 +1687,42 @@ impl GuestMemory for SharedStripeMem {
         )?;
         Ok(committed.is_some())
     }
+}
+
+/// #4168 round 5: a token is minted only from the provider-vouched backing
+/// of `pa`'s own frame. A frame that backs another page, or a cell that is not
+/// naturally aligned in it, is refused with no watch registered.
+#[test]
+fn exclusive_load_refuses_a_frame_that_does_not_back_the_address() {
+    let table = ExclusiveGranuleTable::new();
+    let mut pages = TestPages::new();
+    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
+    let frame = page_frame(&mut pages, 0x1_0000);
+    assert!(
+        table.exclusive_load(0x1_1008, &frame, scalar).is_none(),
+        "a frame backing 0x10000 must not mint a token for 0x11008"
+    );
+    assert!(
+        table.exclusive_load(0x1_0004, &frame, scalar).is_none(),
+        "a misaligned 8-byte cell must be refused"
+    );
+    assert!(
+        table
+            .exclusive_load(0x1_0008, &frame, ExclusiveShape::PairU128)
+            .is_none(),
+        "a 16-byte pair must be 16-byte aligned"
+    );
+    let (value, token) = table
+        .exclusive_load(0x1_0008, &frame, scalar)
+        .expect("the frame's own aligned cell");
+    assert_eq!(value, ExclusiveValue::Scalar(0));
+    assert_eq!(
+        table
+            .try_exclusive_commit(0x1_0008, token, || -> Result<(), ()> { Ok(()) })
+            .unwrap(),
+        Some(()),
+        "the refusals registered no watch that could disturb this one"
+    );
 }
 
 /// P0 #2 witness: an unrelated write to `addr + 0x10000` (which hashes to the
@@ -1944,9 +1956,14 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     //    refused without running `f` and without disturbing table B's watch.
     let table_a = ExclusiveGranuleTable::new();
     let table_b = ExclusiveGranuleTable::new();
-    let word = AtomicU64::new(0);
-    let (_, token_a) = table_a.exclusive_load(addr, ExclusiveView::U64(&word));
-    let (_, token_b) = table_b.exclusive_load(addr, ExclusiveView::U64(&word));
+    let mut pages = TestPages::new();
+    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
+    let (_, token_a) = table_a
+        .exclusive_load(addr, &page_frame(&mut pages, addr), scalar)
+        .unwrap();
+    let (_, token_b) = table_b
+        .exclusive_load(addr, &page_frame(&mut pages, addr), scalar)
+        .unwrap();
     let mut foreign_called = false;
     let foreign_refused = table_b
         .try_exclusive_commit(addr, token_a, || -> Result<u64, ()> {
