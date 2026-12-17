@@ -6,7 +6,9 @@
 # binaries are built from this checkout before any timed run; the runs then
 # alternate which side goes first.
 #
-# Workload: the ignored production-dispatch CPython witness in boot_probe
+# Workloads: a hot native loop through production `run_controlled`
+# (`closed_monitor_chain_throughput`, 2^28 blocks), the ignored
+# production-dispatch CPython witness in boot_probe
 # (`CARRICK_A64_PYTHON_ROOT`), and the dynamic glibc hello
 # (`CARRICK_A64_DYN_ROOT`) as a short control; the soft-a64-dispatch workflow
 # sets both.
@@ -81,10 +83,12 @@ run_one() {
     end=$(date +%s%N)
     grep -F -q "test result: ok. 1 passed" "$log" || { echo "RAN-NOTHING $side $test"; tail -30 "$log"; exit 1; }
     echo "$test $side $i $(( (end - start) / 1000000 ))" | tee -a "$logs/ab.tsv"
+    grep -h "CHAIN_BENCH" "$log" | sed "s/^/  $side: /" || true
 }
 
 : > "$logs/ab.tsv"
-for test in soft_cpu_runs_dynamic_cpython_through_production_dispatch \
+for test in closed_monitor_chain_throughput \
+    soft_cpu_runs_dynamic_cpython_through_production_dispatch \
     soft_cpu_runs_dynamic_glibc_hello_through_production_dispatch; do
     for i in $(seq 1 "$pairs"); do
         if [ $((i % 2)) -eq 1 ]; then
