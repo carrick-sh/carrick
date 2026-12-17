@@ -452,6 +452,10 @@ fn soft_zone_host_futex_wake_reaches_the_parked_ring_waiter() {
             c.irq_taken[carrick_el1_abi::GIC_RESCHED_INTID as usize].load(Ordering::Acquire)
         })
         .expect("retained EL1 counters");
+    assert!(
+        run.engine.vcpu().checked_reschedule_within_run(),
+        "the running seat must recheck scheduler debt before reentry"
+    );
     assert!(reschedules > 0, "the host wake must reach EL1");
     assert!(
         elapsed < LONG_WAIT,

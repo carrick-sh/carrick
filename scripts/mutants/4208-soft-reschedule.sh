@@ -54,7 +54,7 @@ for site in double ring present; do
         present)
             sed -i '/^                                self\.present_reschedule();$/d' "$src"
             delta=$'0\t1'
-            assertion='the host wake must reach EL1'
+            assertion='the running seat must recheck scheduler debt before reentry'
             ;;
     esac
     [[ $(git diff --numstat -- "$src") == "$delta"$'\t'"$src" ]] || exit 2
