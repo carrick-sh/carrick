@@ -330,6 +330,21 @@ fn soft_run_bounded_with_release(
     serde_json::Value,
     Option<String>,
 ) {
+    soft_run_bounded_args_with_release(rootfs, &[command], bound, release_after_host_wait)
+}
+
+fn soft_run_bounded_args_with_release(
+    rootfs: &Path,
+    argv: &[&str],
+    bound: Duration,
+    release_after_host_wait: bool,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let summary = dir.path().join("summary.json");
     let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
@@ -355,7 +370,8 @@ fn soft_run_bounded_with_release(
                 dir.path().file_name().unwrap().to_string_lossy()
             ),
         )
-        .args(["--", command])
+        .arg("--")
+        .args(argv)
         .stdin(if release_after_host_wait {
             std::process::Stdio::piped()
         } else {
@@ -445,6 +461,32 @@ fn soft_run_bounded_with_release(
         record,
         stall,
     )
+}
+
+/// Production startup diagnostic for the pinned CPython fixture. The bounded
+/// carrier report preserves the last EL1 calls, record state and host thread
+/// states when import startup stops making progress.
+#[test]
+fn soft_run_cpython_import_startup() {
+    let root = PathBuf::from(
+        std::env::var_os("CARRICK_A64_PYTHON_ROOT")
+            .expect("set CARRICK_A64_PYTHON_ROOT to the pinned arm64 Python rootfs"),
+    );
+    let (status, stdout, stderr, record, stall) = soft_run_bounded_args_with_release(
+        &root,
+        &[
+            "/usr/local/bin/python3",
+            "-c",
+            "import test; print('ready')",
+        ],
+        Duration::from_secs(30),
+        false,
+    );
+    assert_eq!(
+        (status, stdout.as_slice()),
+        (Some(0), b"ready\n".as_slice()),
+        "CPython import startup: record={record}; stall={stall:?}; stderr={stderr}"
+    );
 }
 
 /// The bound on a thread witness: each completes in well under a second, so
