@@ -6134,7 +6134,6 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
             carrick_el1_abi::service::ServiceOrigin::Descendant
         );
         let owner = request.identity.birth.mm;
-        let process = request.identity.birth.process;
         let stock = &self.stage2.fork_stock;
         service.supply_host_file_with_sources(
             |capability| {
@@ -6149,13 +6148,6 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
                 stock.with_live_child_sources(owner, |sources| {
                     edit(sources);
                 })
-            },
-            || {
-                if !is_descendant {
-                    return None;
-                }
-                carrick_el1_abi::VforkBorrower::of(process)
-                    .and_then(|borrower| stock.authenticate_vfork_root_borrower(owner, borrower))
             },
             |(), request, record, executable| serve(request, record, executable),
         )

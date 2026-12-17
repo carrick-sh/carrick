@@ -1499,150 +1499,124 @@ fn a_borrowed_exec_settles_once_for_its_exact_key_lender_and_successor() {
     );
 }
 
-/// Positive and negative witness for `authenticate_vfork_root_borrower`:
-/// only a live, non-quarantined registered root with an active lifecycle loan
-/// matching exact `(carrier, mm, incarnation, root GPA)` and exact
-/// `VforkBorrower` `(TaskId, TaskSerial)` mints a `LiveVforkRootBorrower` proof.
+/// A root registered with an explicit execution `ContextGeneration` (a soft
+/// A64 run after the first in one process: notification incarnation 1, while
+/// `CurrentTask.root_generation` is the root MM) authenticates exactly that
+/// generation. The matching execution lends a vfork lifecycle record and
+/// passes `is_live_registered_root_execution`; the notification incarnation
+/// used as a generation is refused and the refusal draws nothing.
 #[test]
-fn authenticate_vfork_root_borrower_requires_live_root_and_exact_borrower() {
+fn a_root_registered_with_its_context_generation_authenticates_only_that_generation() {
     let mut stock = stock(UntaggedRoots, 8, 2);
-    // SAFETY: test constructs admitted owner handles for the test carrier/MM.
+    // SAFETY: the test admits its own carrier's root handles.
     let root_handle =
         unsafe { El1MmHandle::from_admitted_owner(CARRIER, parent_mm(), NonZeroU64::MIN) };
-    let wrong_incarnation = unsafe {
-        El1MmHandle::from_admitted_owner(CARRIER, parent_mm(), NonZeroU64::new(2).unwrap())
+    let gen45_handle = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, parent_mm(), NonZeroU64::new(45).unwrap())
     };
-    let wrong_carrier = unsafe {
+    stock
+        .register_root_with_context_generation(
+            root_handle,
+            parent().context.root,
+            ContextGeneration::new(NonZeroU64::new(45).unwrap()),
+        )
+        .unwrap();
+    let notification_gen_exec = parent(); // ContextGeneration(1): the handle's incarnation
+    let right_gen_exec = super::super::tests::incarnation_of(parent(), 45);
+    let lifecycles = stock.lifecycle_stock().len();
+    assert_eq!(
+        stock.lend_lifecycle(notification_gen_exec, child(), |_| true),
+        Err(ForkStockRefusal::Stale),
+        "the notification incarnation is not the root's execution generation"
+    );
+    assert_eq!(
+        stock.lifecycle_stock().len(),
+        lifecycles,
+        "a refused lend draws nothing"
+    );
+    assert_eq!(stock.lent_lifecycles(), 0);
+    assert!(
+        !stock.is_live_registered_root_execution(root_handle, notification_gen_exec),
+        "a mismatched ContextGeneration must refuse"
+    );
+    assert!(
+        !stock.is_live_registered_root_execution(gen45_handle, right_gen_exec),
+        "the generation must not stand in for the notification incarnation"
+    );
+    assert!(
+        stock.is_live_registered_root_execution(root_handle, right_gen_exec),
+        "the exact (owner, root, context_generation) authenticates"
+    );
+    stock
+        .lend_lifecycle(right_gen_exec, child(), |_| true)
+        .expect("the registered ContextGeneration lends a lifecycle record");
+    assert_eq!(stock.lent_lifecycles(), 1);
+}
+
+/// `register_root_with_context_generation` validates before it writes: a
+/// foreign carrier's handle, or a second registration of a live root under
+/// another generation, is refused and leaves the stock's root rows exactly as
+/// they were.
+#[test]
+fn registering_a_root_context_generation_refuses_without_mutation() {
+    let generation = |raw| ContextGeneration::new(NonZeroU64::new(raw).unwrap());
+    // SAFETY: the test admits its own carrier's root handles.
+    let root_handle =
+        unsafe { El1MmHandle::from_admitted_owner(CARRIER, parent_mm(), NonZeroU64::MIN) };
+    let foreign = unsafe {
         El1MmHandle::from_admitted_owner(
             NonZeroU64::new(CARRIER.get() + 1).unwrap(),
             parent_mm(),
             NonZeroU64::MIN,
         )
     };
-    let wrong_mm = unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(999), NonZeroU64::MIN) };
-    let wrong_task = VforkBorrower::from_wire(0x8000_0003_7fff_fff9).unwrap();
+    let root = parent().context.root;
+    let exec = |raw| super::super::tests::incarnation_of(parent(), raw);
 
-    // 1. Before any vfork loan is lent (and before root registration), authentication refuses.
-    assert!(
-        stock
-            .authenticate_vfork_root_borrower(root_handle, child())
-            .is_none(),
-        "unregistered root with no vfork loan must refuse"
-    );
+    // A foreign carrier's handle on a fresh stock: refused, nothing written,
+    // and this carrier's own registration still succeeds afterwards.
+    let mut fresh = stock(UntaggedRoots, 8, 2);
+    assert!(matches!(
+        fresh.register_root_with_context_generation(foreign, root, generation(45)),
+        Err(crate::fork_stock::ForkStockServiceError::StaleExecution)
+    ));
+    assert!(!fresh.is_live_registered_root_execution(foreign, exec(45)));
+    fresh
+        .register_root_with_context_generation(root_handle, root, generation(45))
+        .expect("a refused foreign registration wrote nothing");
+    assert!(fresh.is_live_registered_root_execution(root_handle, exec(45)));
 
-    // 2. Lend a lifecycle loan from the root; still refuses until root is registered.
-    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
-    assert!(
-        stock
-            .authenticate_vfork_root_borrower(root_handle, child())
-            .is_none(),
-        "unregistered root must refuse even with a live loan"
-    );
-
-    // 3. Register the root -> authentication now mints a linear proof.
+    // A live root cannot be registered again under another generation.
+    let mut stock = stock(UntaggedRoots, 8, 2);
     stock
-        .register_root(root_handle, parent().context.root)
+        .register_root_with_context_generation(root_handle, root, generation(45))
         .unwrap();
-    let proof = stock
-        .authenticate_vfork_root_borrower(root_handle, child())
-        .expect("live root vfork borrower must authenticate");
-    assert!(
-        proof.verify(root_handle, child()),
-        "minted proof must verify against its exact lender and borrower"
-    );
-    let proof_wrong_lender = stock
-        .authenticate_vfork_root_borrower(root_handle, child())
-        .expect("proof is mintable while loan is live");
-    assert!(
-        !proof_wrong_lender.verify(wrong_incarnation, child()),
-        "proof must reject wrong lender incarnation"
-    );
-    let proof_wrong_borrower = stock
-        .authenticate_vfork_root_borrower(root_handle, child())
-        .expect("proof is mintable while loan is live");
-    assert!(
-        !proof_wrong_borrower.verify(root_handle, other_child()),
-        "proof must reject wrong borrower serial"
-    );
-
-    // 3. Negative cases: mismatched lender handle or mismatched borrower never mint.
-    for (why, lender, who) in [
-        ("wrong root incarnation", wrong_incarnation, child()),
-        ("wrong carrier", wrong_carrier, child()),
-        ("unregistered MM", wrong_mm, child()),
-        ("wrong borrower serial", root_handle, other_child()),
-        ("wrong borrower task id", root_handle, wrong_task),
+    for (why, refused) in [
+        (
+            "a second generation",
+            stock.register_root_with_context_generation(root_handle, root, generation(46)),
+        ),
+        (
+            "the default generation",
+            stock.register_root(root_handle, root),
+        ),
     ] {
         assert!(
-            stock
-                .authenticate_vfork_root_borrower(lender, who)
-                .is_none(),
-            "{why} must not authenticate"
+            matches!(
+                refused,
+                Err(crate::fork_stock::ForkStockServiceError::StaleExecution)
+            ),
+            "{why}: a live root's re-registration must refuse"
         );
     }
-
-    // 4. Child lender is NOT a root borrower (children have ForkHostBackingCustody).
-    let (mut child_stock, child_lender, _child_borrower) = lender_stock();
-    let _child_grant = child_stock
-        .lend_lifecycle(child_lender, child(), |_| true)
-        .unwrap();
-    let child_handle = child_stock.child_owner(mm(LENDER_MM)).unwrap();
     assert!(
-        child_stock
-            .authenticate_vfork_root_borrower(child_handle, child())
-            .is_none(),
-        "child-MM lender must not authenticate as a root vfork borrower"
+        stock.is_live_registered_root_execution(root_handle, exec(45)),
+        "the first registration is intact"
     );
-
-    // 5. After returning the loan, root authentication refuses again.
-    stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
-        .unwrap();
-    assert!(
-        stock
-            .authenticate_vfork_root_borrower(root_handle, child())
-            .is_none(),
-        "returned vfork loan must no longer authenticate"
-    );
-
-    // 6. Distinct notification incarnation vs execution ContextGeneration
-    //    (soft A64 run #2+ where root_mm > 1): `lend_lifecycle` authenticates
-    //    against the registered ContextGeneration while `authenticate_vfork_root_borrower`
-    //    authenticates against the exact El1MmHandle incarnation.
-    let mut stock2 = super::super::tests::stock(UntaggedRoots, 8, 2);
-    let root_ctx_gen = ContextGeneration::new(NonZeroU64::new(45).unwrap());
-    stock2
-        .register_root_with_context_generation(root_handle, parent().context.root, root_ctx_gen)
-        .unwrap();
-    let wrong_gen_exec = parent(); // ContextGeneration(1) != ContextGeneration(45)
-    assert_eq!(
-        stock2.lend_lifecycle(wrong_gen_exec, child(), |_| true),
-        Err(ForkStockRefusal::Stale),
-        "mismatched root ContextGeneration must refuse lend_lifecycle"
-    );
-    let right_gen_exec = super::super::tests::incarnation_of(parent(), 45);
-    assert!(
-        stock2.is_live_registered_root_execution(root_handle, right_gen_exec),
-        "exact (owner, root, context_generation) must authenticate"
-    );
-    assert!(
-        !stock2.is_live_registered_root_execution(root_handle, wrong_gen_exec),
-        "mismatched ContextGeneration must refuse is_live_registered_root_execution"
-    );
-    let _grant2 = stock2
-        .lend_lifecycle(right_gen_exec, child(), |_| true)
-        .expect("matching registered ContextGeneration must lend lifecycle");
-    let proof2 = stock2
-        .authenticate_vfork_root_borrower(root_handle, child())
-        .expect("exact notification handle must authenticate live vfork borrower");
-    assert!(proof2.verify(root_handle, child()));
-    let gen45_handle = unsafe {
-        El1MmHandle::from_admitted_owner(CARRIER, parent_mm(), NonZeroU64::new(45).unwrap())
-    };
-    assert!(
-        stock2
-            .authenticate_vfork_root_borrower(gen45_handle, child())
-            .is_none(),
-        "context generation must not spoof notification incarnation"
-    );
+    for raw in [46, 1] {
+        assert!(
+            !stock.is_live_registered_root_execution(root_handle, exec(raw)),
+            "generation {raw} never replaced the registered one"
+        );
+    }
 }

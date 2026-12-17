@@ -1183,7 +1183,6 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         self.supply_host_file_with_sources(
             resolve_capability,
             |_| None,
-            || None,
             |cap, request, record, _| serve(cap, request, record),
         )
     }
@@ -1204,8 +1203,8 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
     /// ```compile_fail,E0382
     /// use carrick_aarch64::persistent::RetainedNativeService;
     /// fn serve_twice(service: RetainedNativeService<(), ()>) {
-    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), || None, |_, _, _, _| Ok((0, None)));
-    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), || None, |_, _, _, _| Ok((0, None)));
+    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), |_, _, _, _| Ok((0, None)));
+    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), |_, _, _, _| Ok((0, None)));
     /// }
     /// ```
     pub fn supply_host_file_with_sources<Cap>(
@@ -1214,9 +1213,6 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         mut with_sources: impl FnMut(
             &mut dyn FnMut(&mut carrick_hal::fork_stock::ForkHostBackingCustody),
         ) -> Option<()>,
-        authenticate_vfork_borrower: impl FnOnce() -> Option<
-            carrick_hal::fork_stock::LiveVforkRootBorrower,
-        >,
         serve: impl FnOnce(
             Cap,
             carrick_core_abi::service::ServiceRequest,
@@ -1251,17 +1247,6 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
             request.identity.birth.origin,
             carrick_core_abi::service::ServiceOrigin::Descendant
         );
-        let mut vfork_auth = Some(authenticate_vfork_borrower);
-        let mut verify_vfork_borrower = || -> bool {
-            let Some(borrower) = carrick_el1_abi::VforkBorrower::of(request.identity.birth.process)
-            else {
-                return false;
-            };
-            vfork_auth
-                .take()
-                .and_then(|auth| auth())
-                .is_some_and(|proof| proof.verify(request.identity.birth.mm, borrower))
-        };
         let executable = if is_descendant {
             match operation {
                 carrick_core_abi::host_file::HostFileOp::Readlinkat => {
@@ -1270,7 +1255,6 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
                         found = sources.executable();
                     })
                     .is_none()
-                        && !verify_vfork_borrower()
                     {
                         return self.refuse();
                     }
@@ -1293,7 +1277,7 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
                     }
                 }
                 _ => {
-                    if with_sources(&mut |_| ()).is_none() && !verify_vfork_borrower() {
+                    if with_sources(&mut |_| ()).is_none() {
                         return self.refuse();
                     }
                     None
@@ -2271,7 +2255,6 @@ mod retained_native_service_tests {
                     source_calls += 1;
                     Some(())
                 },
-                || None,
                 |(), _, _, _| {
                     serve_calls += 1;
                     Ok(NativeHostFileReply::Replied(None))
@@ -2321,7 +2304,6 @@ mod retained_native_service_tests {
                 .supply_host_file_with_sources(
                     |cap| (cap == expected_cap).then_some(()),
                     |_| None,
-                    || None,
                     |(), _, _, _| {
                         serve_calls += 1;
                         Ok(NativeHostFileReply::Replied(None))
@@ -2337,219 +2319,6 @@ mod retained_native_service_tests {
                 control.service.consume(request.identity),
                 Ok(ServiceResult::Refused)
             );
-        }
-
-        // 7. Root vfork borrower admission witness: a live `LiveVforkRootBorrower`
-        //    proof matching `(birth.mm, birth.process)` admits non-`MapPrivate`
-        //    descendant ops (`Read`, `Readlinkat`) when child sources are absent,
-        //    still refuses `MapPrivate` without child sources, and refuses a
-        //    proof minted for a different borrower serial or lender incarnation.
-        {
-            use carrick_el1_abi::{
-                EntryMmKey, EntryTaskKey, EntryThreadGeneration, ExecutionBinding,
-                ForkLifecycleLoan, VforkBorrower,
-            };
-            use carrick_guest_arch::{
-                AddressContext, ContextGeneration, CpuId, FrameGpa, MmGeneration, RootGpa,
-            };
-            use carrick_hal::asid::AsidAllocator;
-            use carrick_hal::fork_stock::{ForkStock, GrantExecution, TableReserve};
-
-            let mint_vfork_proof = |owner: carrick_el1_abi::El1MmHandle,
-                                    borrower: VforkBorrower| {
-                let mut stock = ForkStock::<AsidAllocator, ()>::new(
-                    owner.carrier(),
-                    None,
-                    AsidAllocator::new(),
-                );
-                let root_gpa = RootGpa::page_aligned(FrameGpa::new(0x10_0000)).unwrap();
-                stock.register_root(owner, root_gpa).unwrap();
-                stock.provide_arm_control_capacity(0x1_0000_0000).unwrap();
-                stock
-                    .install(
-                        Vec::new(),
-                        TableReserve::default(),
-                        vec![ForkLifecycleLoan::ARM_DEFAULT],
-                    )
-                    .unwrap();
-                let binding = ExecutionBinding {
-                    task: EntryTaskKey::from_raw(1),
-                    generation: SnapshotGeneration::from_raw(11),
-                    mm: EntryMmKey::from_raw(owner.mm().raw()),
-                    thread_generation: EntryThreadGeneration::from_raw(101),
-                };
-                let ctx = AddressContext {
-                    mm: MmGeneration::new(NonZeroU64::new(owner.mm().raw()).unwrap()),
-                    root: root_gpa,
-                    generation: ContextGeneration::new(owner.incarnation()),
-                };
-                let exec = GrantExecution::new(CpuId::new(0), binding, ctx);
-                stock.lend_lifecycle(exec, borrower, |_| true).unwrap();
-                stock
-                    .authenticate_vfork_root_borrower(owner, borrower)
-                    .expect("registered root with live loan must mint proof")
-            };
-
-            // Positive: matching live root vfork borrower admits Read & Readlinkat.
-            for op in [
-                carrick_core_abi::host_file::HostFileOp::Read,
-                carrick_core_abi::host_file::HostFileOp::Readlinkat,
-            ] {
-                let (mut region, request, control_ptr) = setup_service_fixture_with_origin(
-                    make_op(64),
-                    carrick_core_abi::service::ServiceOrigin::Descendant,
-                );
-                encode_record(&mut region, op);
-                let borrower = VforkBorrower::of(request.identity.birth.process)
-                    .expect("fixture process must fit VforkBorrower");
-                let proof = mint_vfork_proof(request.identity.birth.mm, borrower);
-                let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
-                let service = unsafe {
-                    RetainedNativeService::<(), ()>::take(
-                        region_ptr,
-                        (),
-                        NonZeroU64::MIN,
-                        SlotId::new(0),
-                        noop_deliver,
-                        |_, _, _| panic!("bootstrap payload must not pin dynamic"),
-                    )
-                }
-                .unwrap()
-                .expect("pending vfork-borrower HostFile notice");
-                let mut serve_calls = 0usize;
-                service
-                    .supply_host_file_with_sources(
-                        |cap| (cap == expected_cap).then_some(()),
-                        |_| None,
-                        || Some(proof),
-                        |(), _, _, exe| {
-                            assert!(exe.is_none());
-                            serve_calls += 1;
-                            Ok(NativeHostFileReply::Replied(None))
-                        },
-                    )
-                    .expect("live vfork borrower must complete Supplied");
-                assert_eq!(
-                    serve_calls, 1,
-                    "live root vfork borrower {op:?} must invoke file service"
-                );
-                let control = unsafe { control_ptr.as_ref() };
-                assert_eq!(
-                    control.service.consume(request.identity),
-                    Ok(ServiceResult::Supplied)
-                );
-            }
-
-            // Negative A: MapPrivate STILL refuses even with a matching live vfork proof!
-            {
-                let (mut region, request, control_ptr) = setup_service_fixture_with_origin(
-                    make_op(64),
-                    carrick_core_abi::service::ServiceOrigin::Descendant,
-                );
-                encode_record(
-                    &mut region,
-                    carrick_core_abi::host_file::HostFileOp::MapPrivate,
-                );
-                let borrower = VforkBorrower::of(request.identity.birth.process).unwrap();
-                let proof = mint_vfork_proof(request.identity.birth.mm, borrower);
-                let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
-                let service = unsafe {
-                    RetainedNativeService::<(), ()>::take(
-                        region_ptr,
-                        (),
-                        NonZeroU64::MIN,
-                        SlotId::new(0),
-                        noop_deliver,
-                        |_, _, _| panic!("bootstrap payload must not pin dynamic"),
-                    )
-                }
-                .unwrap()
-                .expect("pending vfork-borrower MapPrivate notice");
-                let mut serve_calls = 0usize;
-                service
-                    .supply_host_file_with_sources(
-                        |cap| (cap == expected_cap).then_some(()),
-                        |_| None,
-                        || Some(proof),
-                        |(), _, _, _| {
-                            serve_calls += 1;
-                            Ok(NativeHostFileReply::Replied(None))
-                        },
-                    )
-                    .expect("vfork MapPrivate without child sources must complete Refused");
-                assert_eq!(
-                    serve_calls, 0,
-                    "MapPrivate must never bypass child ForkHostBackingCustody"
-                );
-                let control = unsafe { control_ptr.as_ref() };
-                assert_eq!(
-                    control.service.consume(request.identity),
-                    Ok(ServiceResult::Refused)
-                );
-            }
-
-            // Negative B: Proof minted for a DIFFERENT borrower or DIFFERENT root incarnation refuses!
-            for (why, wrong_incarnation, wrong_borrower) in [
-                ("mismatched root incarnation", true, false),
-                ("mismatched borrower serial", false, true),
-            ] {
-                let (mut region, request, control_ptr) = setup_service_fixture_with_origin(
-                    make_op(64),
-                    carrick_core_abi::service::ServiceOrigin::Descendant,
-                );
-                encode_record(&mut region, carrick_core_abi::host_file::HostFileOp::Read);
-                let owner = if wrong_incarnation {
-                    // SAFETY: test constructs a distinct-incarnation handle for negative proof check.
-                    unsafe {
-                        carrick_el1_abi::El1MmHandle::from_admitted_owner(
-                            request.identity.birth.mm.carrier(),
-                            request.identity.birth.mm.mm(),
-                            NonZeroU64::new(request.identity.birth.mm.incarnation().get() + 1)
-                                .unwrap(),
-                        )
-                    }
-                } else {
-                    request.identity.birth.mm
-                };
-                let real_borrower = VforkBorrower::of(request.identity.birth.process).unwrap();
-                let borrower = if wrong_borrower {
-                    VforkBorrower::from_wire(real_borrower.wire() ^ (1u64 << 32)).unwrap()
-                } else {
-                    real_borrower
-                };
-                let proof = mint_vfork_proof(owner, borrower);
-                let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
-                let service = unsafe {
-                    RetainedNativeService::<(), ()>::take(
-                        region_ptr,
-                        (),
-                        NonZeroU64::MIN,
-                        SlotId::new(0),
-                        noop_deliver,
-                        |_, _, _| panic!("bootstrap payload must not pin dynamic"),
-                    )
-                }
-                .unwrap()
-                .expect("pending mismatched-vfork HostFile notice");
-                let mut serve_calls = 0usize;
-                service
-                    .supply_host_file_with_sources(
-                        |cap| (cap == expected_cap).then_some(()),
-                        |_| None,
-                        || Some(proof),
-                        |(), _, _, _| {
-                            serve_calls += 1;
-                            Ok(NativeHostFileReply::Replied(None))
-                        },
-                    )
-                    .expect("mismatched vfork proof must complete Refused");
-                assert_eq!(serve_calls, 0, "{why} must NEVER invoke file service");
-                let control = unsafe { control_ptr.as_ref() };
-                assert_eq!(
-                    control.service.consume(request.identity),
-                    Ok(ServiceResult::Refused)
-                );
-            }
         }
     }
 
