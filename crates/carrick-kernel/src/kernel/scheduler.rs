@@ -12519,9 +12519,14 @@ mod tests {
                 // zone, but stopping it must not retire the owner's grant.
                 let (foreign_kernel, _foreign_root) = bootstrap(14_146);
                 let foreign_ledger = Arc::new(Scheduler::new(foreign_kernel));
-                let mut competing =
-                    crate::kernel::PreemptionDriver::start_with(foreign_ledger, true).unwrap();
-                competing.shutdown();
+                assert!(matches!(
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&foreign_ledger), true,),
+                    Err(crate::kernel::PreemptionDriverError::FairnessZoneClaimed)
+                ));
+                assert!(
+                    !foreign_ledger.is_preemption_driver_attached(),
+                    "the refused driver's worker must be joined and detached"
+                );
                 assert!(
                     bit() && peer_bit(),
                     "a foreign kernel must not retire the live zone's grant"
