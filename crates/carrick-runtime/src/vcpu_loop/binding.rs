@@ -5315,7 +5315,8 @@ where
         // resolved and re-entered without a thread boundary.
         let zone_exit = match &next {
             Ok(Some(_)) => Some(zone::ZoneExit::Syscall { completed: false }),
-            Ok(None) | Err(TrapError::EL0Fault { .. }) => Some(zone::ZoneExit::El0),
+            Ok(None) => Some(zone::ZoneExit::El0),
+            Err(TrapError::EL0Fault { .. }) => Some(zone::ZoneExit::El0Fault),
             _ => None,
         };
         // Native exit_group can park its owner waiting for host-owned members.
@@ -16451,8 +16452,15 @@ mod tests {
                     Case::NativeEl0Requeues => {
                         let exit = outcome.expect("native EL0 preemption must requeue cleanly");
                         assert!(
-                            matches!(exit, executor::ExecutorExit::Blocked(_)),
-                            "expected own thread to settle into ZoneWait, got {exit:?}"
+                            matches!(
+                                exit,
+                                executor::ExecutorExit::BlockedContinuation { ref continuation, .. }
+                                    if matches!(
+                                        continuation.as_ref(),
+                                        carrick_kernel::kernel::continuation::BlockedContinuation::ZoneFutexWait(_)
+                                    )
+                            ),
+                            "expected own thread to settle into ZoneFutexWait continuation, got {exit:?}"
                         );
                         assert_eq!(zone.slot(slot).current(), None);
                         assert_eq!(zone.slot(slot).queued(), queued_before + 1);
@@ -16510,7 +16518,17 @@ mod tests {
                     }
                     Case::HostEl0FaultHandsBack => {
                         let exit = outcome.expect("host-owned EL0Fault must hand back to host");
-                        assert!(matches!(exit, executor::ExecutorExit::Blocked(_)));
+                        assert!(
+                            matches!(
+                                exit,
+                                executor::ExecutorExit::BlockedContinuation { ref continuation, .. }
+                                    if matches!(
+                                        continuation.as_ref(),
+                                        carrick_kernel::kernel::continuation::BlockedContinuation::ZoneFutexWait(_)
+                                    )
+                            ),
+                            "expected host-owned EL0Fault to settle into ZoneFutexWait, got {exit:?}"
+                        );
                         assert_eq!(
                             zone.counters.exit_adoptions.load(Ordering::Relaxed),
                             adoptions_before + 1
