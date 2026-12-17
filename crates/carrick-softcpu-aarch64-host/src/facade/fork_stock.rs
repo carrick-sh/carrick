@@ -397,19 +397,6 @@ impl SoftForkStock {
         state.is_live_registered_root_execution(owner, execution)
     }
 
-    /// Authenticate that `borrower` holds a live vfork lifecycle loan from the
-    /// live registered root `lender` (exact carrier, MM, incarnation, root GPA,
-    /// and `VforkBorrower`), returning a linear proof token.
-    pub(crate) fn authenticate_vfork_root_borrower(
-        &self,
-        lender: carrick_el1_abi::El1MmHandle,
-        borrower: carrick_el1_abi::VforkBorrower,
-    ) -> Option<carrick_hal::fork_stock::LiveVforkRootBorrower> {
-        self.lock()
-            .owner
-            .authenticate_vfork_root_borrower(lender, borrower)
-    }
-
     /// Authenticate `capability` against the carrier's registered run
     /// `ExecCapabilityId` (installed by `install_root_fork_seed`, #4145 P0-7).
     pub(crate) fn authenticate_exec_capability(
