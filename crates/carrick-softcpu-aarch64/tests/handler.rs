@@ -1871,13 +1871,14 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     );
     assert_eq!(mem.get_u64(addr), updated2.wrapping_add(500));
 
-    // 4. Negative check: presenting a token minted for `addr` to `addr + 0x10000`
-    //    (same stripe, wrong granule) must be refused without running `f`, and
-    //    the original watch for `addr` must remain intact.
-    let token = granules.with_read_lock(addr, |t| t);
+    // 4. Negative check: presenting a linear token minted for `addr` to
+    //    `addr + 0x10000` (same stripe, wrong granule) must be refused without
+    //    running `f`, and an open watch for `addr` must remain intact.
+    let token_wrong = granules.with_read_lock(addr, |t| t);
+    let token_ok = granules.with_read_lock(addr, |t| t);
     let mut wrong_granule_called = false;
     let refused = granules
-        .try_exclusive_commit(alias_addr, token, || -> Result<(), ()> {
+        .try_exclusive_commit(alias_addr, token_wrong, || -> Result<(), ()> {
             wrong_granule_called = true;
             Ok(())
         })
@@ -1891,7 +1892,38 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         "refused commit must not invoke commit closure"
     );
     let ok = granules
-        .try_exclusive_commit(addr, token, || -> Result<u64, ()> { Ok(42) })
+        .try_exclusive_commit(addr, token_ok, || -> Result<u64, ()> { Ok(42) })
         .unwrap();
     assert_eq!(ok, Some(42), "original watch for addr must still commit");
+
+    // 5. Negative check: presenting a token minted by table A to a second
+    //    independent table B that registered the exact same granule PA must be
+    //    refused without running `f` and without disturbing table B's watch.
+    let table_a = ExclusiveGranuleTable::new();
+    let table_b = ExclusiveGranuleTable::new();
+    let token_a = table_a.with_read_lock(addr, |t| t);
+    let token_b = table_b.with_read_lock(addr, |t| t);
+    let mut foreign_called = false;
+    let foreign_refused = table_b
+        .try_exclusive_commit(addr, token_a, || -> Result<u64, ()> {
+            foreign_called = true;
+            Ok(7)
+        })
+        .unwrap();
+    assert_eq!(
+        foreign_refused, None,
+        "token minted by table A must be refused by table B"
+    );
+    assert!(
+        !foreign_called,
+        "foreign token refusal must not invoke commit closure"
+    );
+    let own_ok = table_b
+        .try_exclusive_commit(addr, token_b, || -> Result<u64, ()> { Ok(0xfeed_0007) })
+        .unwrap();
+    assert_eq!(
+        own_ok,
+        Some(0xfeed_0007),
+        "foreign token refusal must leave table B's own watch intact"
+    );
 }

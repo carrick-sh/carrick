@@ -613,7 +613,8 @@ impl HostSharedAbiTable {
     }
 
     /// Register a uniform run of `count` tightly packed host-shared atomic
-    /// words of width `width` starting at `gpa`.
+    /// words of width `width` starting at `gpa` (unit tests only).
+    #[cfg(test)]
     pub(crate) fn register_uniform(
         &mut self,
         gpa: u64,
@@ -634,16 +635,6 @@ impl HostSharedAbiTable {
             end,
             kind: RegionKind::Uniform { width },
         }])
-    }
-
-    /// Register all host-shared atomic fields of `T` starting at `gpa`.
-    pub(crate) fn register_layout<T: HostSharedAbiLayout>(
-        &mut self,
-        gpa: u64,
-    ) -> Result<(), TrapError> {
-        let mut builder = RegionBuilder::new();
-        T::describe_host_shared_abi(gpa, &mut builder);
-        self.insert_entries(builder.finish()?)
     }
 
     /// Remove every host-shared descriptor contained within `[start, start + len)`

@@ -41,6 +41,7 @@ struct timespec {
 #define CLOCK_REALTIME 0UL
 #define CLOCK_MONOTONIC 1UL
 #define TIMER_ABSTIME 1UL
+#define FUTEX_WAIT 0UL
 #define FUTEX_WAIT_PRIVATE 128UL
 #define FUTEX_WAKE_PRIVATE 129UL
 #define PROT_READ 1UL
@@ -323,8 +324,11 @@ void _start(void) {
             }
         }
         u32 tid;
+        /* Linux's kernel CLONE_CHILD_CLEARTID wake is shared FUTEX_WAKE
+         * (no FUTEX_PRIVATE_FLAG), matching pthread_join and
+         * a64_thread_ping_pong.S. */
         while ((tid = __atomic_load_n(&worker_tids[i], __ATOMIC_ACQUIRE)) != 0) {
-            i64 r = sys4(98, (u64)&worker_tids[i], FUTEX_WAIT_PRIVATE, tid, 0);
+            i64 r = sys4(98, (u64)&worker_tids[i], FUTEX_WAIT, tid, 0);
             if (r != 0 && r != -11 && r != -4) {
                 exit_group(99);
             }

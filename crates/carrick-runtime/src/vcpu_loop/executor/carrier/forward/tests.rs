@@ -1716,6 +1716,10 @@ mod non_blocking_outcome_routing_witnesses {
         wake: impl FnOnce(&SyscallDispatcher, &RetainedProbeBinding),
         readiness: impl FnOnce(&mut OwnerProbeVenue, ()) -> Result<DispatchOutcome, TrapError>,
     ) -> RetainedCaseOutcome {
+        // `resume_retained_forward` -> `resume_blocked_lease` inspects the
+        // process-global host signal bridge, so serialize against parallel
+        // signal-bridge tests holding `HostSignalBridgeGuard`.
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let dispatcher = SyscallDispatcher::new();
         let context = dispatcher
             .capture_one_task_context()
@@ -1879,8 +1883,254 @@ mod non_blocking_outcome_routing_witnesses {
 
     #[test]
     fn settle_dispatched_never_routes_non_blocking_outcomes_into_blocked_continuation() {
+        use carrick_kernel::dispatch::{DispatchContention, OwnerMemoryAction};
+
         let owner = HostContextCrossing::Owner { may_park: true };
-        let non_blocking: Vec<(&str, DispatchOutcome)> = vec![
+        let no_park = HostContextCrossing::Owner { may_park: false };
+        let wake_target = SharedFutexTarget::new(
+            SharedFutexLocation::Direct {
+                word: carrick_guest_mem::HostVa::new(0x1000),
+                waiter_key: 0x1000,
+            },
+            0x1000,
+        );
+        let requeue_to = SharedFutexTarget::new(
+            SharedFutexLocation::Direct {
+                word: carrick_guest_mem::HostVa::new(0x2000),
+                waiter_key: 0x2000,
+            },
+            0x2000,
+        );
+
+        // Exact routing assertions for every non-blocking outcome variant
+        // (M30): every contention variant must route to `ForwardDecision::Contention`
+        // with its exact inner action and committed byte count, never to
+        // `Blocked`, `Immediate`, or a generic refusal.
+        let decision = settle_dispatched(
+            DispatchOutcome::OwnerMemoryWait {
+                wait: test_owner_wait(),
+                committed: 17,
+            },
+            owner,
+            98,
+            syscall_request(),
+        )
+        .expect("OwnerMemoryWait must not hit broken invariant");
+        assert!(
+            matches!(
+                decision,
+                Ok(ForwardDecision::Contention(
+                    _,
+                    ref contention
+                )) if matches!(
+                    contention.as_ref(),
+                    DispatchContention::OwnerMemory(OwnerMemoryAction::Wait { committed: 17, .. })
+                )
+            ),
+            "OwnerMemoryWait must route to Contention(OwnerMemory(Wait {{ committed: 17 }}))"
+        );
+
+        let decision = settle_dispatched(
+            DispatchOutcome::OwnerMemorySupply {
+                request: test_supply_request(),
+                committed: 23,
+            },
+            owner,
+            98,
+            syscall_request(),
+        )
+        .expect("OwnerMemorySupply must not hit broken invariant");
+        assert!(
+            matches!(
+                decision,
+                Ok(ForwardDecision::Contention(
+                    _,
+                    ref contention
+                )) if matches!(
+                    contention.as_ref(),
+                    DispatchContention::OwnerMemory(OwnerMemoryAction::Supply { committed: 23, .. })
+                )
+            ),
+            "OwnerMemorySupply must route to Contention(OwnerMemory(Supply {{ committed: 23 }}))"
+        );
+
+        let decision = settle_dispatched(
+            DispatchOutcome::OwnerPhysicalWait {
+                wait: OwnedMemoryWait(Arc::new(TestPhysicalWait)),
+                committed: 31,
+            },
+            owner,
+            98,
+            syscall_request(),
+        )
+        .expect("OwnerPhysicalWait must not hit broken invariant");
+        assert!(
+            matches!(
+                decision,
+                Ok(ForwardDecision::Contention(
+                    _,
+                    ref contention
+                )) if matches!(
+                    contention.as_ref(),
+                    DispatchContention::OwnerMemory(OwnerMemoryAction::PhysicalWait {
+                        committed: 31,
+                        ..
+                    })
+                )
+            ),
+            "OwnerPhysicalWait must route to Contention(OwnerMemory(PhysicalWait {{ committed: 31 }}))"
+        );
+
+        let decision = settle_dispatched(
+            DispatchOutcome::IpcLockContended(
+                crate::vcpu_loop::ipc_lock_park_tests::contended_pipe2(),
+            ),
+            owner,
+            98,
+            syscall_request(),
+        )
+        .expect("IpcLockContended must not hit broken invariant");
+        assert!(
+            matches!(
+                decision,
+                Ok(ForwardDecision::Contention(
+                    _,
+                    ref contention
+                )) if matches!(contention.as_ref(), DispatchContention::IpcLock(_))
+            ),
+            "IpcLockContended must route to Contention(IpcLock)"
+        );
+
+        let decision = settle_dispatched(
+            crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait(),
+            owner,
+            98,
+            syscall_request(),
+        )
+        .expect("ZoneFutexWait must not hit broken invariant");
+        assert!(
+            matches!(
+                decision,
+                Ok(ForwardDecision::ZoneFutexWait(_, ref wait))
+                    if wait.guest_address.raw() == 0x71_0800
+            ),
+            "ZoneFutexWait must route to ForwardDecision::ZoneFutexWait with guest address 0x71_0800"
+        );
+
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::NativeFatal),
+                owner,
+                98,
+                syscall_request(),
+            )
+            .expect("OwnerCancelled must not hit broken invariant"),
+            Ok(ForwardDecision::OwnerCancelled(
+                OwnerWaitCancellation::NativeFatal
+            ))
+        ));
+
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::SharedFutexWake {
+                    target: wake_target,
+                    count: 1,
+                },
+                owner,
+                98,
+                syscall_request(),
+            )
+            .expect("SharedFutexWake must not hit broken invariant"),
+            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Wake {
+                target,
+                count: 1,
+            })) if target == wake_target
+        ));
+
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::SharedFutexRequeue {
+                    from: wake_target,
+                    to: requeue_to,
+                    wake: 1,
+                    requeue: 2,
+                },
+                owner,
+                98,
+                syscall_request(),
+            )
+            .expect("SharedFutexRequeue must not hit broken invariant"),
+            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Requeue {
+                from,
+                to,
+                wake: 1,
+                requeue: 2,
+            })) if from == wake_target && to == requeue_to
+        ));
+
+        for (expected_kind, outcome) in [
+            (
+                UnservedForwardOutcomeKind::Fork,
+                DispatchOutcome::Fork {
+                    flags: 0,
+                    pidfd_out: None,
+                    clone_parent: false,
+                    parent_tid_addr: None,
+                    child_tid_addr: None,
+                    exit_signal: 0,
+                    child_stack: 0,
+                    vfork: None,
+                },
+            ),
+            (
+                UnservedForwardOutcomeKind::Execve,
+                DispatchOutcome::Execve {
+                    path: "/bin/true".to_owned(),
+                    argv: vec![b"/bin/true".to_vec()],
+                    env: Vec::new(),
+                },
+            ),
+            (
+                UnservedForwardOutcomeKind::CloneThread,
+                DispatchOutcome::CloneThread {
+                    flags: 0,
+                    stack: 0x2000,
+                    parent_tid_addr: 0,
+                    child_tid_addr: 0,
+                    clear_child_tid_addr: 0,
+                    tls: Some(0),
+                },
+            ),
+            (
+                UnservedForwardOutcomeKind::SignalThread,
+                DispatchOutcome::SignalThread {
+                    tid: carrick_hal::ThreadId::synthetic_for_tests(9),
+                    signum: 10,
+                    kernel_target: None,
+                },
+            ),
+            (
+                UnservedForwardOutcomeKind::SigReturn,
+                DispatchOutcome::SigReturn,
+            ),
+        ] {
+            let decision = settle_dispatched(outcome, owner, 98, syscall_request())
+                .expect("unserved control outcome must refuse typed, not invariant-fail");
+            assert!(
+                matches!(
+                    decision,
+                    Err(ForwardAuthorityRefusal::UnservedForwardOutcome(kind))
+                        if kind == expected_kind
+                ),
+                "{expected_kind:?} must refuse with UnservedForwardOutcome({expected_kind:?})"
+            );
+        }
+
+        // Negative refusal witnesses: every parkable contention variant refuses
+        // with `BlockingWait` when `may_park == false`, while `SharedFutex` and
+        // `OwnerCancelled` do not park and settle cleanly even when
+        // `may_park == false`.
+        for (name, outcome) in [
             (
                 "OwnerMemoryWait",
                 DispatchOutcome::OwnerMemoryWait {
@@ -1909,86 +2159,23 @@ mod non_blocking_outcome_routing_witnesses {
                 ),
             ),
             (
-                "OwnerCancelled",
-                DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::NativeFatal),
+                "ZoneFutexWait",
+                crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait(),
             ),
-            (
-                "SharedFutexWake",
-                DispatchOutcome::SharedFutexWake {
-                    target: SharedFutexTarget::new(
-                        SharedFutexLocation::Direct {
-                            word: carrick_guest_mem::HostVa::new(0x1000),
-                            waiter_key: 0x1000,
-                        },
-                        0x1000,
-                    ),
-                    count: 1,
-                },
-            ),
-            (
-                "SharedFutexRequeue",
-                DispatchOutcome::SharedFutexRequeue {
-                    from: SharedFutexTarget::new(
-                        SharedFutexLocation::Direct {
-                            word: carrick_guest_mem::HostVa::new(0x1000),
-                            waiter_key: 0x1000,
-                        },
-                        0x1000,
-                    ),
-                    to: SharedFutexTarget::new(
-                        SharedFutexLocation::Direct {
-                            word: carrick_guest_mem::HostVa::new(0x2000),
-                            waiter_key: 0x2000,
-                        },
-                        0x2000,
-                    ),
-                    wake: 1,
-                    requeue: 2,
-                },
-            ),
-            (
-                "CloneThread",
-                DispatchOutcome::CloneThread {
-                    flags: 0,
-                    stack: 0x2000,
-                    parent_tid_addr: 0,
-                    child_tid_addr: 0,
-                    clear_child_tid_addr: 0,
-                    tls: Some(0),
-                },
-            ),
-            ("SigReturn", DispatchOutcome::SigReturn),
-        ];
-
-        for (name, outcome) in non_blocking {
-            let decision = settle_dispatched(outcome, owner, 98, syscall_request())
-                .expect("valid outcome must not hit broken invariant");
+        ] {
             assert!(
-                !matches!(decision, Ok(ForwardDecision::Blocked(..))),
-                "{name} must never route into ForwardDecision::Blocked (which crashes block_on_continuation with 'dispatch outcome is not blocking')"
+                matches!(
+                    settle_dispatched(outcome, no_park, 98, syscall_request())
+                        .expect("no invariant error"),
+                    Err(ForwardAuthorityRefusal::BlockingWait)
+                ),
+                "{name} must refuse with BlockingWait when may_park == false"
             );
         }
-
-        // Negative refusal witnesses: Contention refuses with BlockingWait when
-        // may_park == false, while SharedFutex and OwnerCancelled do not park
-        // and settle cleanly even when may_park == false.
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::OwnerMemorySupply {
-                    request: test_supply_request(),
-                    committed: 0,
-                },
-                HostContextCrossing::Owner { may_park: false },
-                98,
-                syscall_request(),
-            )
-            .expect("no invariant error"),
-            Err(ForwardAuthorityRefusal::BlockingWait)
-        ));
         assert!(matches!(
             settle_dispatched(
                 DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
-                HostContextCrossing::Owner { may_park: false },
+                no_park,
                 98,
                 syscall_request(),
             )
@@ -2000,13 +2187,7 @@ mod non_blocking_outcome_routing_witnesses {
         assert!(matches!(
             settle_dispatched(
                 DispatchOutcome::SharedFutexWake {
-                    target: SharedFutexTarget::new(
-                        SharedFutexLocation::Direct {
-                            word: carrick_guest_mem::HostVa::new(0x1000),
-                            waiter_key: 0x1000,
-                        },
-                        0x1000,
-                    ),
+                    target: wake_target,
                     count: 3,
                 },
                 HostContextCrossing::Member,
@@ -2015,9 +2196,9 @@ mod non_blocking_outcome_routing_witnesses {
             )
             .expect("no invariant error"),
             Ok(ForwardDecision::SharedFutex(SharedFutexForward::Wake {
+                target,
                 count: 3,
-                ..
-            }))
+            })) if target == wake_target
         ));
     }
 
@@ -2354,6 +2535,29 @@ mod non_blocking_outcome_routing_witnesses {
             cancelled.stats.authority_refusals().unwrap(),
             vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
                 DeferredForwardKind::OwnerCancelled
+            )]
+        );
+
+        let zone_wait_outcome = crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait();
+        let zone_wait = run_redispatched_retained_case(
+            41749,
+            VenueMode::Normal,
+            ForwardRequest::HostReadiness(()),
+            |_, ()| Ok(zone_wait_outcome),
+        );
+        assert!(zone_wait.result.is_err());
+        assert!(zone_wait.completed.is_empty());
+        assert!(matches!(
+            zone_wait.deferred,
+            Some((
+                0xfeed_0000_0000_0042,
+                RetainedDeferred::ZoneFutexWait(ref wait)
+            )) if wait.guest_address.raw() == 0x71_0800
+        ));
+        assert_eq!(
+            zone_wait.stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
+                DeferredForwardKind::ZoneFutexWait
             )]
         );
 

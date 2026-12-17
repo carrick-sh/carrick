@@ -34,7 +34,7 @@ use carrick_el1_abi::{
     EL1_STACK_GUARD_TABLES_SIZE, IpcWindowBacking, MetadataExtent, MetadataExtentResolver,
     MetadataResolutionError, PinnedMetadataExtent, is_el1_stack_guard,
 };
-use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAtomicWidth};
+use carrick_guest_arch::host_shared_abi::HostSharedAtomicWidth;
 use carrick_guest_arch::{FrameGpa, Mpidr};
 use carrick_guest_mem::protections::MemoryProtections;
 use carrick_guest_mem::{
@@ -1029,24 +1029,15 @@ impl SoftStage2 {
     }
 
     /// Register a tightly packed run of `count` host-shared atomic ABI words of
-    /// declared width `width` starting at `gpa`.
-    pub fn register_host_shared_uniform(
+    /// declared width `width` starting at `gpa` (unit tests only).
+    #[cfg(test)]
+    pub(crate) fn register_host_shared_uniform(
         &mut self,
         gpa: u64,
         count: u64,
         width: HostSharedAtomicWidth,
     ) -> Result<(), TrapError> {
         self.host_shared.register_uniform(gpa, count, width)?;
-        self.bump_tlb_generation();
-        Ok(())
-    }
-
-    /// Register every host-shared atomic ABI field of `T` starting at `gpa`.
-    pub fn register_host_shared_layout<T: HostSharedAbiLayout>(
-        &mut self,
-        gpa: u64,
-    ) -> Result<(), TrapError> {
-        self.host_shared.register_layout::<T>(gpa)?;
         self.bump_tlb_generation();
         Ok(())
     }
