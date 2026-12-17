@@ -2723,7 +2723,6 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
     scheduler.unregister_executor(&executor).unwrap();
 }
 
-/// #4073 review P0-2 (S4, S6): the idle seat's ticket branches, through the
 /// #4073 review P0-2: the soft A64 idle seat's `Ok(None)` return (S2),
 /// through the production root driver, on the #3988 terminal-owner harness.
 /// The root parks in a host wait (a pipe read into an untouched page), so
