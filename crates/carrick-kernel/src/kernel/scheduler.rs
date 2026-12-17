@@ -6209,25 +6209,25 @@ impl Scheduler {
 
     /// Claim fairness for the running driver under the same lock used by
     /// stop. Refusal leaves the zone untouched.
-    fn claim_host_fairness(driver: &RunningDriver<'_>) -> bool {
+    fn claim_host_fairness(driver: &RunningDriver<'_>) -> Result<(), PreemptionDriverError> {
         let scheduler = driver.scheduler();
         let mut preemption = scheduler.preemption.lock();
         if !preemption.is_driver_attached()
             || preemption.is_shutdown()
             || scheduler.queue.inner.lifecycle() != QueueLifecycle::Open
         {
-            return false;
+            return Err(PreemptionDriverError::NotAttached);
         }
         if preemption.host_fairness.is_none() {
             let Some(token) = Kernel::claim_host_fairness(driver) else {
-                return false;
+                return Err(PreemptionDriverError::FairnessZoneClaimed);
             };
             preemption.host_fairness = Some(HostFairnessOwner {
                 kernel: Arc::clone(&scheduler.kernel),
                 token,
             });
         }
-        true
+        Ok(())
     }
 
     /// Re-anchor `running`'s fairness slice after an EL1 signal-delivery or
@@ -12489,26 +12489,29 @@ mod tests {
 
                 // Joining and detaching releases the attachment, but the
                 // scheduler's closed run queue still cannot serve fairness.
-                let mut restarted =
-                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closing), true)
-                        .unwrap();
+                assert!(matches!(
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closing), true),
+                    Err(crate::kernel::PreemptionDriverError::NotAttached)
+                ));
                 assert!(
                     !bit(),
                     "a detached, closed scheduler must still refuse fairness"
                 );
-                restarted.shutdown();
+                assert!(!closing.is_preemption_driver_attached());
 
                 // A scheduler closed before its driver ran: the driver thread
                 // runs, is refused the claim, and the zone stays unchanged.
                 let closed = Arc::new(Scheduler::new(Arc::clone(&kernel)));
                 closed.close();
-                let mut refused =
-                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closed), true).unwrap();
+                assert!(matches!(
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closed), true),
+                    Err(crate::kernel::PreemptionDriverError::NotAttached)
+                ));
                 assert!(
                     !bit(),
                     "a closed scheduler's driver thread must be refused host fairness"
                 );
-                refused.shutdown();
+                assert!(!closed.is_preemption_driver_attached());
                 assert!(!bit());
 
                 let mut claim =
