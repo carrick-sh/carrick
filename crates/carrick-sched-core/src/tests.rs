@@ -8737,3 +8737,96 @@ fn host_loaded_scheduler_slot_consolidates_slice_clock_to_neutral_scheduler() {
     assert!(!zone.slot_host_loaded_on_scheduler(slot));
     assert!(zone.slice_end(slot, 100, 200).is_some());
 }
+
+/// #4142 review P0: `WakeEffects::apply` owes the host its boundary once
+/// for a wake that sent a reschedule SGI to another slot running a
+/// host-loaded thread under the neutral scheduler's fairness (Running and
+/// `slot_host_loaded_on_scheduler`): that slot's EL1 runs no slice clock, so
+/// only the host's demand recompute can preempt its loaded thread. One
+/// doorbell covers every cause in one wake (two such slots, a host-loaded
+/// `queued_own`, a misplaced waiter). A reschedule owed to a slot that keeps
+/// its own slice clock (switched-in ring thread, no fairness owner) owes the
+/// host nothing.
+#[test]
+fn a_wake_resched_onto_another_host_loaded_slot_owes_the_host_one_boundary() {
+    #[derive(Default)]
+    struct Counting {
+        sent: usize,
+        slice_armed: usize,
+        host_work: usize,
+    }
+    impl WakeMechanics for Counting {
+        fn send_resched(&mut self, _: SlotId) -> bool {
+            self.sent += 1;
+            true
+        }
+        fn queue_tick(&self) -> u64 {
+            100
+        }
+        fn arm_slice_timer(&mut self) {
+            self.slice_armed += 1;
+        }
+        fn mark_pending_host_work(&mut self) {
+            self.host_work += 1;
+        }
+    }
+    const THIRD: SlotId = SlotId::new(6);
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    enter(&zone, THIRD, 2);
+    let resched = |slots: &[SlotId]| {
+        let mut effects = WakeEffects::default();
+        for slot in slots {
+            effects.request_reschedule(*slot);
+        }
+        effects
+    };
+    let apply = |effects: WakeEffects| {
+        let mut mech = Counting::default();
+        effects.apply(&zone, SLOT, WakerQueue::Unobserved, &mut mech);
+        mech
+    };
+
+    // No fairness owner: OTHER keeps its own slice clock.
+    assert!(!zone.slot_host_loaded_on_scheduler(OTHER));
+    let mech = apply(resched(&[OTHER]));
+    assert_eq!((mech.sent, mech.host_work, mech.slice_armed), (1, 0, 0));
+
+    zone.set_host_fairness_owner(true);
+    assert!(zone.slot_host_loaded_on_scheduler(OTHER));
+    assert!(zone.slot_host_loaded_on_scheduler(THIRD));
+    assert!(zone.slot_host_loaded_on_scheduler(SLOT));
+
+    // The reviewer's case: one SGI to another host-loaded slot.
+    let mech = apply(resched(&[OTHER]));
+    assert_eq!(mech.sent, 1, "the SGI is still sent");
+    assert_eq!(
+        mech.host_work, 1,
+        "the host must recompute demand for OTHER's CPU"
+    );
+    assert_eq!(mech.slice_armed, 0);
+
+    // Every cause in one wake rings the doorbell exactly once.
+    let mut all = resched(&[OTHER, THIRD]);
+    all.queued_own = true;
+    all.misplaced = true;
+    let mech = apply(all);
+    assert_eq!((mech.sent, mech.host_work, mech.slice_armed), (2, 1, 0));
+
+    // A reschedule of the waker's own slot alone is no foreign demand.
+    let mech = apply(resched(&[SLOT]));
+    assert_eq!((mech.sent, mech.host_work), (1, 0));
+
+    // A switched-in ring thread on OTHER keeps EL1's slice clock: its SGI
+    // starts that clock, and the host is owed nothing.
+    let passes = OwedPasses::new();
+    let ring = zone.alloc_record(identity(41)).unwrap();
+    assert!(zone.requeue_preempted(OTHER, ring, &passes).is_queued());
+    let switched = zone.switch_in_full(OTHER, &passes).expect("switch in");
+    assert_eq!(zone.slot(OTHER).current(), Some(switched.record()));
+    assert!(!zone.slot_host_loaded_on_scheduler(OTHER));
+    let mech = apply(resched(&[OTHER]));
+    assert_eq!((mech.sent, mech.host_work), (1, 0));
+    let _ = switched;
+}
