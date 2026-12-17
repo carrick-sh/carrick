@@ -16,7 +16,7 @@ impl<'scheduler> RunningDriver<'scheduler> {
     }
 
     fn serve(self, started: std::sync::mpsc::SyncSender<()>) {
-        let admitted = Scheduler::claim_host_fairness(&self).is_ok();
+        let admitted = Scheduler::claim_host_fairness(&self);
         let _ = started.send(());
         if admitted {
             while let PreemptionWork::Due(requests) = self.scheduler.wait_preemption_work() {

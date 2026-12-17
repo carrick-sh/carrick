@@ -1749,21 +1749,21 @@ impl Kernel {
     /// Record the running driver's claim as the newest. The driver type
     /// supplies the owning kernel, so a foreign driver cannot claim this
     /// kernel's fairness by passing in a separate receiver.
-    pub(super) fn claim_host_fairness(driver: &super::scheduler::RunningDriver<'_>) -> u64 {
+    pub(super) fn claim_host_fairness(driver: &super::scheduler::RunningDriver<'_>) -> Option<u64> {
         let mut claims = driver.scheduler().kernel().host_fairness.lock();
-        claims.issued = claims.issued.wrapping_add(1).max(1);
-        claims.owner = claims.issued;
         if claims.grant.is_none()
             && let Some(zone) = crate::el1_zone::zone()
         {
             // SAFETY: the driver's thread earned this claim under the
-            // preemption lock. The ledger admits one grant and the stop
-            // transition retires it, including on thread unwind.
-            claims.grant = Some(unsafe {
-                carrick_sched_core::HostFairnessGrant::new_for_running_driver(zone)
-            });
+            // preemption lock. This ledger serializes the kernel's claim,
+            // and stop retires it, including on thread unwind.
+            let grant =
+                unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver(zone) }?;
+            claims.grant = Some(grant);
         }
-        claims.owner
+        claims.issued = claims.issued.wrapping_add(1).max(1);
+        claims.owner = claims.issued;
+        Some(claims.owner)
     }
 
     /// Release the claim `token`: hand fairness back to EL1 only while it

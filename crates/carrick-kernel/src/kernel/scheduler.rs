@@ -6209,22 +6209,25 @@ impl Scheduler {
 
     /// Claim fairness for the running driver under the same lock used by
     /// stop. Refusal leaves the zone untouched.
-    fn claim_host_fairness(driver: &RunningDriver<'_>) -> Result<(), PreemptionDriverError> {
+    fn claim_host_fairness(driver: &RunningDriver<'_>) -> bool {
         let scheduler = driver.scheduler();
         let mut preemption = scheduler.preemption.lock();
         if !preemption.is_driver_attached()
             || preemption.is_shutdown()
             || scheduler.queue.inner.lifecycle() != QueueLifecycle::Open
         {
-            return Err(PreemptionDriverError::NotAttached);
+            return false;
         }
         if preemption.host_fairness.is_none() {
+            let Some(token) = Kernel::claim_host_fairness(driver) else {
+                return false;
+            };
             preemption.host_fairness = Some(HostFairnessOwner {
                 kernel: Arc::clone(&scheduler.kernel),
-                token: Kernel::claim_host_fairness(driver),
+                token,
             });
         }
-        Ok(())
+        true
     }
 
     /// Re-anchor `running`'s fairness slice after an EL1 signal-delivery or
@@ -12438,6 +12441,7 @@ mod tests {
             zone.drive(slot, 1, &OwedPasses::new());
             zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
             let bit = || zone.slot_host_fairness_owner(slot);
+            let peer_bit = || zone.slot_host_fairness_owner(carrick_el1_abi::SlotId::new(1));
             // The driver claims on its own thread: publish the zone process-wide
             // (as a carrier does), not through this thread's test zone.
             let _guest_scheduler = crate::el1_zone::GuestSchedulerScope::enable(true);
@@ -12473,11 +12477,13 @@ mod tests {
                         .unwrap();
                 assert!(running.is_enabled());
                 assert!(bit(), "the running driver's thread owns host fairness");
+                assert!(peer_bit(), "the claim covers the non-admission slot");
                 closing.close();
                 assert!(
                     !bit(),
                     "stopping a running driver retires its claim before the thread is joined"
                 );
+                assert!(!peer_bit(), "retirement hands back the non-admission slot");
                 running.shutdown();
                 assert!(!bit());
 
@@ -12517,7 +12523,7 @@ mod tests {
                     crate::kernel::PreemptionDriver::start_with(foreign_ledger, true).unwrap();
                 competing.shutdown();
                 assert!(
-                    bit(),
+                    bit() && peer_bit(),
                     "a foreign kernel must not retire the live zone's grant"
                 );
 
