@@ -2623,11 +2623,9 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
             scheduler.advance_preemption_test_clock(clock, deadline.duration_since(start));
             true
         });
-        let armed = ArmedKick::arm(
-            seat.engine_mut().expect("the seat engine").vcpu_mut(),
-            &kick,
-        )
-        .expect("arm the seat");
+        let armed = seat
+            .arm_loaded_kick(task, &kick)
+            .expect("arm the loaded seat");
         let stop = seat.run_loaded(task, &armed);
         // Disconnect the observer on an early return before the launch.
         drop(started.lock().unwrap().take());
