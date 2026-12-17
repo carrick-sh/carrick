@@ -1902,7 +1902,7 @@ const HOST_SLICE_REFRESH_BIT: u32 = 1 << 2;
 /// let _grant = carrick_sched_core::HostFairnessGrant { _sealed: () };
 /// ```
 /// ```compile_fail,E0599
-/// fn duplicate(grant: &carrick_sched_core::HostFairnessGrant) {
+/// fn duplicate(grant: carrick_sched_core::HostFairnessGrant) {
 ///     let _second = grant.clone();
 /// }
 /// ```
