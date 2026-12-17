@@ -4759,27 +4759,14 @@ fn execute_root<X: PoolExecutor>(
     ))
 }
 
-/// Shared [`crate::deadline_driver::DeadlineDriver`] target for soft A64
-/// native-owned timed parks moved to `Serving::CarrierDeadline` when a slot
-/// leaves EL1 (`hand_back_foreign_timer`).
-struct SoftNativeDeadlineTarget {
-    clock: carrick_softcpu_aarch64_host::SoftVirtualClock,
-}
-
-impl crate::deadline_driver::DeadlineTarget for SoftNativeDeadlineTarget {
-    fn remaining(&self) -> Option<std::time::Duration> {
-        let zone = carrick_kernel::el1_zone::zone()?;
-        zone.native_timed_park().map(|park| {
-            self.clock
-                .until_virtual_count(park.deadline.raw())
-                .unwrap_or(std::time::Duration::MAX)
-        })
+impl crate::deadline_driver::GuestCounter for carrick_softcpu_aarch64_host::SoftVirtualClock {
+    fn now(&self) -> carrick_guest_arch::CounterTick {
+        Self::now(self)
     }
 
-    fn expire(&self) {
-        if let Some(zone) = carrick_kernel::el1_zone::zone() {
-            carrick_kernel::el1_zone::expire_native_timers(zone, self.clock.now());
-        }
+    fn until(&self, deadline: carrick_guest_arch::CounterTick) -> std::time::Duration {
+        self.until_virtual_count(deadline.raw())
+            .unwrap_or(std::time::Duration::MAX)
     }
 }
 
@@ -4931,11 +4918,10 @@ fn drive_root_pool<X: PoolExecutor>(
                 .map_err(|error| format!("activate the soft root: {error:?}"))
         })?;
     let root_thread = Arc::clone(root.thread());
-    let deadline_driver =
-        crate::deadline_driver::DeadlineDriver::start(Arc::new(SoftNativeDeadlineTarget {
-            clock: virtual_clock,
-        }))
-        .map_err(|error| format!("start the soft A64 deadline driver: {error}"))?;
+    let deadline_driver = crate::deadline_driver::DeadlineDriver::start(Arc::new(
+        crate::deadline_driver::NativeParks::current(virtual_clock),
+    ))
+    .map_err(|error| format!("start the soft A64 deadline driver: {error}"))?;
     seats.bind_scheduler(&scheduler);
     seats.bind_deadline_notifier(deadline_driver.notifier());
     seats.supply(&mut carrier)?;

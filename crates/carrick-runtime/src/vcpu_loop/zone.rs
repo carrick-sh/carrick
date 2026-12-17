@@ -1136,51 +1136,6 @@ pub(super) use carrick_kernel::dispatch::carrier_loop::run_guest;
 #[path = "zone_affinity_tests.rs"]
 mod affinity_tests;
 
-/// Exact native expiry target with retained carrier mapping custody.
-pub(crate) struct NativeDeadlineTarget {
-    zone: &'static carrick_el1_abi::ZoneTables,
-    _mapping: Box<dyn Send + Sync>,
-    numer: std::num::NonZeroU32,
-    denom: std::num::NonZeroU32,
-}
-impl NativeDeadlineTarget {
-    /// The HVF binding uses host monotonic ticks for guest CNTVCT. Validate
-    /// its scale before any executor can transfer a native deadline.
-    pub(crate) fn new(
-        zone: &'static carrick_el1_abi::ZoneTables,
-        mapping: Box<dyn Send + Sync>,
-    ) -> Option<Self> {
-        let scale = carrick_host::clock::tick_scale()?;
-        Some(Self {
-            zone,
-            _mapping: mapping,
-            numer: std::num::NonZeroU32::new(scale.numer)?,
-            denom: std::num::NonZeroU32::new(scale.denom)?,
-        })
-    }
-}
-impl crate::deadline_driver::DeadlineTarget for NativeDeadlineTarget {
-    fn remaining(&self) -> Option<std::time::Duration> {
-        self.zone.native_timed_park().map(|park| {
-            let ticks = park
-                .deadline
-                .raw()
-                .saturating_sub(carrick_host::clock::monotonic_ticks());
-            // Round upwards: even a sub-nanosecond residual must sleep rather
-            // than repeatedly ask the index about a deadline still in future.
-            let ns = (u128::from(ticks) * u128::from(self.numer.get()))
-                .div_ceil(u128::from(self.denom.get()));
-            std::time::Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
-        })
-    }
-    fn expire(&self) {
-        carrick_kernel::el1_zone::expire_native_timers(
-            self.zone,
-            carrick_guest_arch::CounterTick::new(carrick_host::clock::monotonic_ticks()),
-        );
-    }
-}
-
 /// How long until the guest virtual counter reaches `deadline` (guest
 /// `CNTVCT_EL0` is the host's `mach_absolute_time` tick count).
 fn until_deadline(deadline: u64) -> std::time::Duration {

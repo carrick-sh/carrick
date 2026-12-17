@@ -772,10 +772,7 @@ pub fn claim(record: RecordRef, seq: Option<u32>, kind: Handback) -> HostClaim {
 /// Deliver all due exact native parks. HostLockWait is the existing short
 /// authority acquisition policy: no fallible refusal discards a timer receipt.
 pub fn expire_native_timers(zone: &ZoneTables, now: carrick_sched_core::CounterTick) {
-    while zone
-        .native_timed_park()
-        .is_some_and(|park| park.deadline.raw() <= now.raw())
-    {
+    while zone.native_timer_due(now) {
         if let Some(record) = zone.expire_native_timer(now, &HostLockWait, &|owned| {
             crate::el1_zone::complete_object_wake(owned.zone(), owned)
         }) {
@@ -1565,7 +1562,7 @@ pub enum CarrierDeadlineNotice {
     /// scheduler only, so it is notified only while that scheduler is live.
     /// A retired scheduler's driver is never woken.
     WhileSchedulerLive(Arc<dyn Fn() + Send + Sync>),
-    /// The soft A64 seat: its deadline driver (`SoftNativeDeadlineTarget`) is
+    /// The soft A64 seat: its deadline driver is
     /// notified unconditionally (a seat may run with no scheduler registered),
     /// and executor control is never poked.
     Unconditional(Arc<dyn Fn() + Send + Sync>),
