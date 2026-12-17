@@ -9,6 +9,8 @@
 #   M2 an open-monitor launch is granted the whole budget too.
 #   M2b the call site reports the monitor closed.
 #   M3 the census never counts a quantum exit.
+#   M4 the per-link poll drops kicks (what bounds a closed-monitor launch).
+#   M5 the per-link poll drops unmasked IRQs.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
 # dirty tree and restores the mutated file on exit.
@@ -56,9 +58,11 @@ J4=$host:boot_probe:an_open_monitor_chain_forces_the_hand_off_within_cap_chain_q
 P1=$soft:lib:dispatch::tests::a_closed_monitor_chain_runs_to_its_budget_in_one_launch
 P2=$soft:lib:dispatch::tests::an_open_monitor_chain_is_still_bounded_by_the_chain_quantum
 P3=$soft:lib:dispatch::tests::a_withheld_hand_off_is_forced_within_cap_chain_quanta
+J5=$host:boot_probe:a_kick_or_irq_from_another_thread_ends_a_closed_monitor_native_chain
+P4=$soft:lib:dispatch::tests::a_request_landing_mid_chain_ends_a_closed_monitor_launch_at_the_next_link
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
-for t in "$J1" "$J2" "$J3" "$J4" "$P1" "$P2" "$P3"; do
+for t in "$J1" "$J2" "$J3" "$J4" "$J5" "$P1" "$P2" "$P3" "$P4"; do
     log="$logs/baseline-${t##*:}.log"
     if ! witness "$t" > "$log" 2>&1; then
         echo "BASELINE-FAILED $t (log: $log)"; tail -40 "$log"; exit 1
@@ -91,6 +95,16 @@ M2B_FROM='launch_bound(budget - blocks, until_quantum, monitor.is_open())'
 M2B_TO='launch_bound(budget - blocks, until_quantum, false)'
 M3_FROM='                work.quantum_exits += 1;'
 M3_TO='                let _ = ();'
+M4_FROM='let poll_mask = RunControl::KICK
+'
+M4_TO='let poll_mask = 0
+'
+M5_FROM='                    } else {
+                        RunControl::IRQ
+                    };'
+M5_TO='                    } else {
+                        0
+                    };'
 
 mutant M1 "$J1" "assertion \`left == right\` failed" "$M1_FROM" "$M1_TO"
 mutant M1 "$J2" "assertion \`left == right\` failed" "$M1_FROM" "$M1_TO"
@@ -103,4 +117,8 @@ mutant M2b "$J4" "assertion \`left == right\` failed" "$M2B_FROM" "$M2B_TO"
 mutant M2b "$P3" "assertion \`left == right\` failed" "$M2B_FROM" "$M2B_TO"
 mutant M3 "$J4" "each withheld boundary after the first came from a quantum exit" "$M3_FROM" "$M3_TO"
 mutant M3 "$P2" "the LDXR, then four quantum launches" "$M3_FROM" "$M3_TO"
+mutant M4 "$J5" "the request ended the chain inside the budget" "$M4_FROM" "$M4_TO"
+mutant M4 "$P4" "the chain stopped at the next link" "$M4_FROM" "$M4_TO"
+mutant M5 "$J5" "the request ended the chain inside the budget" "$M5_FROM" "$M5_TO"
+mutant M5 "$P4" "the chain stopped at the next link" "$M5_FROM" "$M5_TO"
 exit "$failed"

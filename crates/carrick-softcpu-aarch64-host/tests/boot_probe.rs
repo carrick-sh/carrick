@@ -1209,6 +1209,156 @@ impl SpawnExecutor for RequestAtLaunch<'_> {
     }
 }
 
+/// Raises `launched` on the first launch granted more than one step, just
+/// before the native chain starts, so another thread can act while it spins.
+struct FlagAtLongLaunch<'a> {
+    inner: HostBlockRunner,
+    launched: &'a std::sync::atomic::AtomicBool,
+}
+
+impl ExecuteBlock for FlagAtLongLaunch<'_> {
+    type Error = String;
+    type Code = HostCode;
+
+    fn chain_blocks(&self) -> bool {
+        true
+    }
+
+    fn link_block(&mut self, resident: &std::sync::Arc<ResidentBlock<HostCode>>) -> bool {
+        self.inner.link_block(resident)
+    }
+
+    fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
+        self.inner.unlink(frame)
+    }
+
+    fn prepare(&mut self, block: &TranslatedBlock) -> Result<HostCode, String> {
+        self.inner.prepare(block).map_err(|e| format!("{e:?}"))
+    }
+
+    fn execute(
+        &mut self,
+        block: &TranslatedBlock,
+        code: &HostCode,
+        cpu: &mut CpuState,
+    ) -> Result<usize, String> {
+        self.inner
+            .execute(block, code, cpu)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    fn execute_chain(
+        &mut self,
+        block: &TranslatedBlock,
+        code: &HostCode,
+        cpu: &mut CpuState,
+        memory: BlockMemory<'_>,
+        budget: ChainBudget<'_>,
+    ) -> Result<ChainExit<HostCode>, String> {
+        if budget.steps > 1 {
+            self.launched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.inner
+            .execute_chain(block, code, cpu, memory, budget)
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
+impl SpawnExecutor for FlagAtLongLaunch<'_> {
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Err("FlagAtLongLaunch cannot seat a sibling".to_owned())
+    }
+}
+
+/// #4171: a closed-monitor native chain is granted the whole run budget, and
+/// what bounds it is the per-link poll in `chain_tail`. A kick, or an IRQ
+/// request with `PSTATE.I` clear, raised by another thread while the chain
+/// spins ends that same launch at its next link, far inside a budget that
+/// would otherwise run for seconds; the dispatcher then serves it.
+#[test]
+fn a_kick_or_irq_from_another_thread_ends_a_closed_monitor_native_chain() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LOOP: u64 = 0x4000;
+    const VBAR: u64 = 0x8000;
+    const IRQ_VECTOR: u64 = VBAR + 0x280; // Current EL with SP_EL1.
+    const BUDGET: u64 = 1 << 33;
+    for (request, kick) in [
+        (RunControl::kick as fn(&RunControl), true),
+        (RunControl::request_irq, false),
+    ] {
+        let control = RunControl::default();
+        let launched = AtomicBool::new(false);
+        let mut runner = FlagAtLongLaunch {
+            inner: HostBlockRunner::new().unwrap(),
+            launched: &launched,
+        };
+        let mut memory = Pages::default();
+        // add x5, x5, #1; b to add.
+        load_words(&mut memory, LOOP, &[0x9100_04a5, 0x17ff_ffff]);
+        load_words(&mut memory, IRQ_VECTOR, &[0xd400_0042]);
+        let mut cpu = el1_at(LOOP);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        let mut tenure = Tenure::new(HandoffRule {
+            quantum: core::num::NonZeroU64::MIN,
+            ..HandoffRule::DEFAULT
+        });
+        let report = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !launched.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                request(&control);
+            });
+            let report = run_controlled(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                &mut runner,
+                BlockLimits::default(),
+                BUDGET,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut DispatchCache::default(),
+            );
+            // Release the requester even if no long launch ever started.
+            launched.store(true, Ordering::Release);
+            report
+        });
+        assert!(
+            report.blocks < BUDGET,
+            "the request ended the chain inside the budget: {report}"
+        );
+        assert_eq!(report.work.quantum_exits, 0, "{report}");
+        assert!(
+            report.work.dispatches <= 3,
+            "the tenure launch, the long launch the request cut, and the vector: {report}"
+        );
+        if kick {
+            assert_eq!(report.stop, Stop::Kicked, "{report}");
+            assert_eq!(report.pc, ProgramCounter(LOOP));
+        } else {
+            assert!(
+                matches!(
+                    report.stop,
+                    Stop::Event {
+                        instruction,
+                        event: Event::ProviderExit(_),
+                    } if instruction.pc() == ProgramCounter(IRQ_VECTOR)
+                ),
+                "the IRQ was taken at the next link: {report}"
+            );
+            assert_eq!(cpu.el1.elr, ProgramCounter(LOOP));
+        }
+    }
+}
+
 #[test]
 fn native_back_edge_services_pending_kick_and_timer_irq() {
     const LOOP: u64 = 0x4000;

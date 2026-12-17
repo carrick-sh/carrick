@@ -3983,13 +3983,23 @@ mod tests {
     struct SelfLoopChain {
         linked: std::collections::BTreeSet<u64>,
         granted: Vec<u64>,
+        /// Blocks run across every launch.
+        ran: u64,
+        /// After this many blocks, raise this request on the run's control,
+        /// as another thread would while the chain spins.
+        request_at: Option<MidChainRequest>,
     }
+
+    /// After this many blocks, raise this request on this control.
+    type MidChainRequest = (u64, Arc<RunControl>, fn(&RunControl));
 
     impl SelfLoopChain {
         fn new() -> Self {
             Self {
                 linked: std::collections::BTreeSet::new(),
                 granted: Vec::new(),
+                ran: 0,
+                request_at: None,
             }
         }
     }
@@ -4041,6 +4051,12 @@ mod tests {
             loop {
                 let exit = GuestSemantics.execute(block, code, cpu)?;
                 ran += 1;
+                self.ran += 1;
+                if let Some((at, control, request)) = &self.request_at
+                    && self.ran == *at
+                {
+                    request(control);
+                }
                 out.exit = exit;
                 let Some(crate::translate::BlockExit::Continue(target)) =
                     block.exits().get(exit).copied()
@@ -4154,6 +4170,71 @@ mod tests {
             "the tenure quantum, then the rest of the budget"
         );
         assert_eq!((report.work.dispatches, report.work.quantum_exits), (2, 0));
+    }
+
+    /// #4171: what bounds a closed-monitor launch granted the whole budget is
+    /// the per-link poll. A kick, or an IRQ request with `PSTATE.I` clear,
+    /// raised while the chain spins (as another thread's would be) ends the
+    /// launch at its next link, and the dispatcher serves it there, exactly
+    /// one block after it landed and far inside the budget.
+    #[test]
+    fn a_request_landing_mid_chain_ends_a_closed_monitor_launch_at_the_next_link() {
+        const BUDGET: u64 = 1 << 20;
+        const AT: u64 = 1000;
+        for (request, kick) in [
+            (RunControl::kick as fn(&RunControl), true),
+            (RunControl::request_irq, false),
+        ] {
+            let mut mem = ChainFlat(Flat::default());
+            mem.0.code(ENTRY, &SELF_LOOP);
+            mem.0.code(VBAR + 0x280, &[0xd400_0042]); // hvc #2 at the EL1h IRQ vector.
+            let control = Arc::new(RunControl::default());
+            let mut exec = SelfLoopChain::new();
+            exec.request_at = Some((AT, Arc::clone(&control), request));
+            let mut cpu = el1();
+            cpu.pstate.daif.0 &= !2;
+            let mut tenure = Tenure::new(HandoffRule {
+                quantum: NonZeroU64::MIN,
+                ..HandoffRule::DEFAULT
+            });
+            let report = run_controlled(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut mem,
+                &mut exec,
+                BlockLimits::default(),
+                BUDGET,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut DispatchCache::new(AARCH64_RESIDENCY),
+            );
+            assert_eq!(
+                exec.granted,
+                [1, BUDGET - 1],
+                "the tenure quantum, then the whole budget"
+            );
+            assert_eq!(xreg(&cpu, 5), AT, "the chain stopped at the next link");
+            assert_eq!(report.work.quantum_exits, 0);
+            if kick {
+                assert_eq!((report.stop, report.blocks), (Stop::Kicked, AT));
+                assert_eq!(report.pc, ProgramCounter(ENTRY));
+            } else {
+                assert!(
+                    matches!(
+                        report.stop,
+                        Stop::Event {
+                            event: Event::ProviderExit(_),
+                            instruction,
+                        } if instruction.pc() == ProgramCounter(VBAR + 0x280)
+                    ),
+                    "the IRQ was taken at the next link: {report}"
+                );
+                assert_eq!(report.blocks, AT + 1);
+                assert_eq!(cpu.el1.elr, ProgramCounter(ENTRY));
+            }
+        }
     }
 
     /// #4171: while the exclusive monitor is open the launch does not poll a
