@@ -12,12 +12,15 @@ use carrick_kernel::kernel::continuation::test_support::bootstrap;
 use carrick_kernel::kernel::objects::{ExecutorId, MigratableTaskState, ThreadExecutionLease};
 use carrick_mem::memory::AddressSpace;
 use carrick_softcpu_aarch64_host::{
-    GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm, finalize_soft_root_image,
+    GUEST_PAGE_BYTES, HostBlockRunner, SoftAarch64Engine, SoftAarch64Vmm, finalize_soft_root_image,
 };
 
 use super::super::forward::ForwardSeat;
 use super::super::{CarrierSeat, CarrierSeatFactory, IsaTaskBinding};
-use super::{SoftA64Cpu, SoftA64ForwardFrame, SoftA64Seat, SoftA64SeatFactory, SoftA64TaskBinding};
+use super::{
+    PoolExecutor, SoftA64Cpu, SoftA64ForwardFrame, SoftA64Seat, SoftA64SeatFactory,
+    SoftA64TaskBinding,
+};
 
 const CODE_VA: u64 = 0x0040_0000;
 const A64_NOP: u32 = 0xd503_201f;
@@ -108,8 +111,8 @@ fn unseeded_engine() -> SoftAarch64Engine {
 
 /// One task bound on a claimed seat: its context, a running lease and its
 /// published image.
-struct Bound {
-    seat: SoftA64Seat,
+struct Bound<X: PoolExecutor = HostBlockRunner> {
+    seat: SoftA64Seat<X>,
     context: KernelContext,
     lease: ThreadExecutionLease,
     state: MigratableTaskState,
@@ -120,7 +123,7 @@ fn bound(pid: i32) -> Bound {
     bound_on(pid, engine())
 }
 
-fn bound_on(pid: i32, mut engine: SoftAarch64Engine) -> Bound {
+fn bound_on<X: PoolExecutor>(pid: i32, mut engine: SoftAarch64Engine<X>) -> Bound<X> {
     let (_kernel, context) = bootstrap(pid);
     let mm = context.shared().mm().id();
     engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
@@ -2363,4 +2366,271 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
             )
         );
     }
+}
+
+/// Raises `launched` when the dispatcher grants a chained launch longer than
+/// [`LONG_LAUNCH`]: the closed-monitor launch that runs the rest of the run
+/// budget as one native chain, never one of the tenure-bounded launches
+/// before it. Every other call is the production [`HostBlockRunner`]'s.
+#[cfg(feature = "carrier-pool-test-control")]
+struct LongLaunchFlag {
+    inner: HostBlockRunner,
+    launched: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "carrier-pool-test-control")]
+const LONG_LAUNCH: u64 = 1 << 32;
+
+#[cfg(feature = "carrier-pool-test-control")]
+impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for LongLaunchFlag {
+    type Error = carrick_softcpu_aarch64_host::HostError;
+    type Code = carrick_softcpu_aarch64_host::HostCode;
+
+    fn retain_blocks(&self) -> bool {
+        self.inner.retain_blocks()
+    }
+
+    fn retain_stage1(&self) -> bool {
+        self.inner.retain_stage1()
+    }
+
+    fn inline_memory(&self) -> bool {
+        self.inner.inline_memory()
+    }
+
+    fn execute_with_memory(
+        &mut self,
+        block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        code: &Self::Code,
+        cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        memory: carrick_softcpu_aarch64::dispatch::BlockMemory<'_>,
+    ) -> Result<usize, Self::Error> {
+        self.inner.execute_with_memory(block, code, cpu, memory)
+    }
+
+    fn chain_blocks(&self) -> bool {
+        self.inner.chain_blocks()
+    }
+
+    fn select_chain_slot(&mut self, slot: usize) {
+        self.inner.select_chain_slot(slot);
+    }
+
+    fn unlink_slot(&mut self, slot: usize) -> bool {
+        self.inner.unlink_slot(slot)
+    }
+
+    fn link_block(
+        &mut self,
+        resident: &Arc<carrick_softcpu_aarch64::dispatch::ResidentBlock<Self::Code>>,
+    ) -> bool {
+        self.inner.link_block(resident)
+    }
+
+    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
+        self.inner.unlink(frame)
+    }
+
+    fn execute_chain(
+        &mut self,
+        block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        code: &Self::Code,
+        cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        memory: carrick_softcpu_aarch64::dispatch::BlockMemory<'_>,
+        budget: carrick_softcpu_aarch64::dispatch::ChainBudget<'_>,
+    ) -> Result<carrick_softcpu_aarch64::dispatch::ChainExit<Self::Code>, Self::Error> {
+        if budget.steps > LONG_LAUNCH {
+            self.launched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.inner.execute_chain(block, code, cpu, memory, budget)
+    }
+
+    fn prepare(
+        &mut self,
+        block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+    ) -> Result<Self::Code, Self::Error> {
+        self.inner.prepare(block)
+    }
+
+    fn execute(
+        &mut self,
+        block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        code: &Self::Code,
+        cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+    ) -> Result<usize, Self::Error> {
+        self.inner.execute(block, code, cpu)
+    }
+}
+
+#[cfg(feature = "carrier-pool-test-control")]
+impl carrick_softcpu_aarch64_host::SpawnExecutor for LongLaunchFlag {
+    type Spawner = <HostBlockRunner as carrick_softcpu_aarch64_host::SpawnExecutor>::Spawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        self.inner.spawner()
+    }
+
+    /// A sibling seat gets its own flag: only the seat under test raises
+    /// the one the witness waits on.
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            inner: HostBlockRunner::spawn(spawner)?,
+            launched: Arc::default(),
+        })
+    }
+}
+
+/// #4184 review P0: the production preemption sender bounds a long
+/// closed-monitor native chain at its next link.
+///
+/// A real [`PreemptionDriver`](crate::vcpu_loop::executor::preemption::PreemptionDriver)
+/// thread delivers a fairness deadline (`Scheduler::deliver_preemption`) to
+/// the executor's `WorkerKick`. That kick's published `ExactHardwareKick` is
+/// the lane's `SoftA64Kick`, armed onto a real soft seat (`SoftRunSeat::kick`
+/// sets its `RunControl::KICK`). The seat is running its loaded task's
+/// closed-monitor `add; b` loop on the native JIT, inside one launch granted
+/// the rest of a 2^33-block run budget. The kick must end that launch at its
+/// next link, through the per-link `KICK` poll in `chain_tail`. Without that
+/// poll nothing ends the launch before the budget, so the run spends it.
+///
+/// The pool's resident binding is a separate kernel task from the one the
+/// seat runs: this witness covers the kick path, while load and settle have
+/// their own witnesses.
+#[cfg(feature = "carrier-pool-test-control")]
+#[test]
+fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_link() {
+    use crate::vcpu_loop::executor::pool::{ReceiptLog, WorkerKick};
+    use crate::vcpu_loop::executor::preemption::PreemptionDriver;
+    use crate::vcpu_loop::executor::tests as pool_tests;
+    use crate::vcpu_loop::executor::{ExactHardwareKick, current_owner_thread_port};
+    use carrick_kernel::kernel::Scheduler;
+    use carrick_kernel::kernel::scheduler::preemption::ManualClock;
+    use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const BUDGET: u64 = 1 << 33;
+    // add x5, x5, #1; b .-4: no exclusive access, so the monitor stays closed.
+    const LOOP: [u32; 2] = [0x9100_04a5, 0x17ff_ffff];
+
+    // The seat: a soft carrier over the native runner, its loaded task the
+    // loop, one `run` bounded by `BUDGET` blocks.
+    let launched = Arc::new(AtomicBool::new(false));
+    let image = finalize_soft_root_image(loaded_program(&program_elf(&LOOP, &[])))
+        .expect("seed the root image's EL1 surfaces");
+    let engine = SoftAarch64Vmm::bring_up_with_executor(
+        &image,
+        None,
+        None,
+        LongLaunchFlag {
+            inner: HostBlockRunner::new().expect("Linux arm64 host runner"),
+            launched: Arc::clone(&launched),
+        },
+    )
+    .expect("soft carrier bring-up");
+    let Bound {
+        mut seat,
+        lease,
+        state,
+        binding,
+        ..
+    } = bound_on(41_840, engine);
+    binding
+        .load_image(&mut seat, &lease, &state)
+        .expect("load the task");
+    let task = binding.task();
+    seat.engine_mut()
+        .expect("the seat engine")
+        .vcpu_mut()
+        .set_block_bound(BUDGET, 1);
+
+    // The pool: one executor resident on a root, a runnable peer, and a
+    // fairness deadline on the test's clock.
+    let (kernel, root) = pool_tests::bootstrap(51_840);
+    root.thread()
+        .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+    let peer = pool_tests::sibling(&kernel, &root, 61_840);
+    pool_tests::publish(&root, 840);
+    pool_tests::publish(&peer, 841);
+    let start = Instant::now();
+    let clock = Arc::new(ManualClock::new(start));
+    let scheduler = Arc::new(Scheduler::new_with_policy_and_clock(
+        kernel,
+        Arc::new(GuestCpuPolicy::new(1)),
+        clock.clone(),
+    ));
+    clock.attach_condvar(scheduler.preemption_condvar());
+    let worker = Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default())));
+    let executor = scheduler.register_executor(worker.clone()).unwrap();
+    scheduler.make_runnable(root.thread().key()).unwrap();
+    let running = scheduler.take(&executor).unwrap();
+    // The lane's kick is the worker's exact hardware kick, as the carrier
+    // executor's `hardware_kick` publishes it.
+    let kick = <SoftA64Cpu<LongLaunchFlag>>::for_current_thread_kick();
+    assert!(
+        worker.publish_hardware(
+            ExactHardwareKick::new(Box::new(kick.clone()), 0, current_owner_thread_port())
+                .expect("exact hardware kick")
+        ),
+        "the lane's kick is the worker's hardware kick"
+    );
+    scheduler.make_runnable(peer.thread().key()).unwrap();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    scheduler.observe_preemption_waits(wait_tx);
+    let mut driver = PreemptionDriver::start(Arc::clone(&scheduler)).unwrap();
+    assert!(driver.is_enabled());
+    let deadline = wait_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("driver reached deadline wait")
+        .expect("installed future deadline");
+    assert!(
+        !worker.need_resched.load(Ordering::Acquire),
+        "nothing was delivered before the deadline"
+    );
+
+    let stop = std::thread::scope(|scope| {
+        let runner = scope.spawn(|| {
+            let armed = ArmedKick::arm(
+                seat.engine_mut().expect("the seat engine").vcpu_mut(),
+                &kick,
+            )
+            .expect("arm the seat");
+            let stop = seat.run_loaded(task, &armed);
+            // Release the main thread even if no long launch ever started.
+            launched.store(true, Ordering::Release);
+            stop
+        });
+        // The deadline expires only once the native chain is spinning.
+        while !launched.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        scheduler.advance_preemption_test_clock(&clock, deadline.duration_since(start));
+        runner.join().expect("the runner thread")
+    });
+    driver.shutdown();
+    let stop = stop.expect("the seat held the task");
+    let vcpu = seat.engine_mut().expect("the seat engine").vcpu_mut();
+    let work = vcpu.run_work();
+    let pc = Aarch64Vcpu::get_reg(vcpu, Reg::Pc).expect("pc");
+    assert!(
+        worker.need_resched.load(Ordering::Acquire),
+        "the driver delivered the deadline to the worker"
+    );
+    assert!(
+        matches!(stop.next, Ok(None)),
+        "the kick ended the run inside the budget, at guest EL0: {:?} ({work:?})",
+        stop.next
+    );
+    assert!(
+        work.executed_blocks < BUDGET / 2,
+        "the production kick ended the chain at its next link, inside the budget: {work:?}"
+    );
+    assert!(
+        pc == CODE_VA || pc == CODE_VA + 4,
+        "the kicked run stopped inside the loop: {pc:#x}"
+    );
+    seat.reset_for_shutdown(task).expect("the held task resets");
+    scheduler.settle_exited(running).unwrap();
+    scheduler.unregister_executor(&executor).unwrap();
 }
