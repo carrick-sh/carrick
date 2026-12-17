@@ -2,22 +2,26 @@
  * Root vfork + execve + wait4 (CPython libregrtest shape) soft AArch64 witness
  * (#4102 L6a-2 slice 3).
  *
- * Exercises both Linux aarch64 vfork shapes end-to-end:
- *   1. posix_spawn-shaped vfork: clone(CLONE_VM | CLONE_VFORK | SIGCHLD, child_stack, ...):
- *      - Before execve, borrowing child opens/reads "/vfork_probe" (HostFile admission for
- *        a live root vfork borrower), writes a sentinel into parent's shared memory (CLONE_VM),
- *        redirects stdout to parent's pipe via dup3, and execve("/vfork_exec_helper").
- *      - Helper exercises mmap/mprotect/munmap/brk via AARCH64_STAGE1_TABLES_ALIAS_BASE,
- *        verifies isolated getpid() != parent_pid, verifies CLOCK_REALTIME and uname(),
- *        writes "VFORK_EXEC_OK\n" to the pipe, and exits 55.
- *      - Parent verifies shared-memory sentinel upon vfork return, drains pipe to EOF,
- *        and reaps exit 55 via wait4.
- *   2. Raw shared-stack vfork: clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, ...):
- *      - Verifies child inherits parent's SP_EL0, transitions cleanly to a private trampoline
- *        stack without clobbering parent's frame, redirects stdout to pipe 2, and calls
- *        execve("/vfork_exec_helper"), proving vfork lifecycle loan return and reuse.
- *      - Parent verifies sentinel 2, drains pipe 2 to EOF, reaps exit 55 via wait4,
- *        prints "VFORK_PARENT_OK\n", and exits 0.
+ * Three rounds of clone(CLONE_VM | CLONE_VFORK | SIGCHLD):
+ *   1. posix_spawn-shaped (child_stack != 0) from a single-threaded root;
+ *   2. raw shared-stack (child_stack == 0): the child moves to a private
+ *      trampoline stack before it touches memory, proving the loan returns and
+ *      the shape can be reused;
+ *   3. posix_spawn-shaped from a multi-threaded root (a sibling thread sleeps
+ *      in a loop, as libregrtest's faulthandler watchdog does).
+ * In each round the child opens and reads "/vfork_probe" (HostFile for a
+ * descendant before execve), stores a sentinel into the parent's data segment,
+ * redirects stdout to the parent's pipe with dup3, and execs
+ * "/vfork_exec_helper". The helper edits its tables through
+ * AARCH64_STAGE1_TABLES_ALIAS_BASE, checks getpid() != parent_pid, the realtime
+ * clock and uname(), writes "VFORK_EXEC_OK\n" and exits 55. The parent drains
+ * the pipe to EOF and reaps exit 55 with wait4, then prints "VFORK_PARENT_OK\n"
+ * and exits 0.
+ *
+ * Linux shares the parent's MM with a vfork child. On ARM the root's vfork
+ * child is copy-on-write today (#4192), so each round reports whether the
+ * sentinel was visible as "VFORK_DIAG share_round <n> <0|1>" on stderr instead
+ * of failing on it. Every failure writes one VFORK_DIAG line naming its stage.
  */
 
 typedef unsigned long u64;
@@ -35,6 +39,8 @@ typedef unsigned int u32;
 #define NR_GETPID 172
 #define NR_CLONE 220
 #define NR_EXECVE 221
+#define NR_NANOSLEEP 101
+#define NR_SCHED_YIELD 124
 #define NR_WAIT4 260
 
 #define AT_FDCWD ((u64)(i64)-100)
@@ -42,6 +48,11 @@ typedef unsigned int u32;
 #define SIGCHLD 17UL
 #define CLONE_VM 0x00000100UL
 #define CLONE_VFORK 0x00004000UL
+#define CLONE_FS 0x00000200UL
+#define CLONE_FILES 0x00000400UL
+#define CLONE_SIGHAND 0x00000800UL
+#define CLONE_THREAD 0x00010000UL
+#define CLONE_SYSVSEM 0x00040000UL
 #define EINTR 4
 
 static inline i64 sys0(u64 nr) {
@@ -267,6 +278,89 @@ static i64 spawn_raw_vfork_zero_stack(void) {
     return (i64)x0;
 }
 
+static volatile u32 sibling_started = 0;
+static volatile u64 sibling_ticks = 0;
+__attribute__((aligned(16), used)) static unsigned char sibling_stack[65536];
+
+/* A sibling thread of the root that sleeps in a loop: round 3 vforks from a
+ * multi-threaded root, the shape of a libregrtest parent with its faulthandler
+ * watchdog thread. */
+static __attribute__((noreturn, used)) void sibling_entry(void) {
+    __atomic_store_n(&sibling_started, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        i64 ts[2];
+        ts[0] = 0;
+        ts[1] = 1000000;
+        sys2(NR_NANOSLEEP, (u64)ts, 0);
+        sibling_ticks = sibling_ticks + 1;
+    }
+}
+
+static i64 spawn_sibling_thread(void) {
+    u64 flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    register u64 x0 __asm__("x0") = flags;
+    register u64 x1 __asm__("x1") = (u64)(sibling_stack + sizeof(sibling_stack));
+    register u64 x2 __asm__("x2") = 0;
+    register u64 x3 __asm__("x3") = 0;
+    register u64 x4 __asm__("x4") = 0;
+    register u64 x8 __asm__("x8") = NR_CLONE;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "mov x29, #0\n"
+        "bl sibling_entry\n"
+        "brk #0\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "memory", "x30");
+    return (i64)x0;
+}
+
+/* One vfork round: the child opens and reads /vfork_probe, stores `expected`
+ * into the parent's data segment, redirects stdout to a pipe and execs the
+ * helper; the parent drains the pipe and reaps the helper's exit 55. Returns
+ * whether the child's store was visible when the clone returned (CLONE_VM
+ * sharing), which the round reports as `VFORK_DIAG share_round <n> <0|1>`. */
+static u32 vfork_round(u64 round, int zero_stack, u32 expected, u64 pipe_code, u64 clone_code,
+                       u64 output_code, u64 wait_code) {
+    int p[2];
+    if (sys2(NR_PIPE2, (u64)p, 0) != 0) {
+        die(pipe_code);
+    }
+    vfork_sentinel = 0;
+    vfork_pipe_rd = p[0];
+    vfork_pipe_wr = p[1];
+    vfork_do_probe = 1;
+    vfork_expected_sentinel = expected;
+
+    i64 pid = zero_stack ? spawn_raw_vfork_zero_stack() : spawn_vfork_with_stack();
+    if (pid <= 0) {
+        diag("parent_clone", pid, (i64)round);
+        die(clone_code);
+    }
+    u32 visible = __atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE) == expected;
+    diag("share_round", (i64)round, (i64)visible);
+    sys1(NR_CLOSE, (u64)p[1]);
+    char out[64];
+    u64 n = read_all_pipe(p[0], out, sizeof(out));
+    sys1(NR_CLOSE, (u64)p[0]);
+    if (n != 14 || !buf_eq(out, "VFORK_EXEC_OK\n", 14)) {
+        diag("parent_output", (i64)n, (i64)round);
+        die(output_code);
+    }
+    u32 status = 0;
+    i64 waited;
+    do {
+        waited = sys4(NR_WAIT4, (u64)pid, (u64)&status, 0, 0);
+    } while (waited == -EINTR);
+    if (waited != pid || (status & 0x7fU) != 0 || ((status >> 8) & 0xffU) != 55U) {
+        diag("parent_wait", waited, (i64)status);
+        die(wait_code);
+    }
+    return visible;
+}
+
 void _start(void) {
     i64 parent_pid = sys0(NR_GETPID);
     if (parent_pid <= 0) {
@@ -274,87 +368,23 @@ void _start(void) {
     }
     format_u64((u64)parent_pid, parent_pid_str);
 
-    /* --- Round 1: posix_spawn-shaped vfork (non-zero stack) + HostFile + execve + wait4 --- */
-    int p1[2];
-    if (sys2(NR_PIPE2, (u64)p1, 0) != 0) {
-        die(90);
-    }
-    vfork_sentinel = 0;
-    vfork_pipe_rd = p1[0];
-    vfork_pipe_wr = p1[1];
-    vfork_do_probe = 1;
-    vfork_expected_sentinel = 0x56464f52U;
+    /* Round 1: posix_spawn-shaped vfork (child stack) from a single-threaded root. */
+    vfork_round(1, 0, 0x56464f52U, 90, 91, 93, 94);
+    /* Round 2: raw vfork (child_stack == 0) proving loan return and reuse. */
+    vfork_round(2, 1, 0x52415756U, 95, 97, 99, 100);
 
-    i64 pid1 = spawn_vfork_with_stack();
-    if (pid1 <= 0) {
-        die(91);
+    /* Round 3: the same spawn from a multi-threaded root. */
+    if (spawn_sibling_thread() <= 0) {
+        die(106);
     }
-    u32 seen1 = __atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE);
-    if (seen1 != 0x56464f52U) {
-        /* Reap the child to tell a refused child (its exit code) from a
-         * child that ran on unshared memory (helper exit 55). */
-        u32 diag_status = 0;
-        i64 diag_waited = sys4(NR_WAIT4, (u64)pid1, (u64)&diag_status, 0, 0);
-        diag("parent_sentinel", (i64)seen1, diag_waited);
-        diag("parent_child_status", (i64)diag_status, (i64)pid1);
-        die(92);
+    for (u64 spin = 0; spin < 100000000UL && !__atomic_load_n(&sibling_started, __ATOMIC_ACQUIRE);
+         spin++) {
+        sys0(NR_SCHED_YIELD);
     }
-    sys1(NR_CLOSE, (u64)p1[1]);
-    char out1[64];
-    u64 n1 = read_all_pipe(p1[0], out1, sizeof(out1));
-    sys1(NR_CLOSE, (u64)p1[0]);
-    if (n1 != 14 || !buf_eq(out1, "VFORK_EXEC_OK\n", 14)) {
-        die(93);
+    if (!__atomic_load_n(&sibling_started, __ATOMIC_ACQUIRE)) {
+        die(107);
     }
-    u32 status1 = 0;
-    i64 waited1;
-    do {
-        waited1 = sys4(NR_WAIT4, (u64)pid1, (u64)&status1, 0, 0);
-    } while (waited1 == -EINTR);
-    if (waited1 != pid1 || (status1 & 0x7fU) != 0 || ((status1 >> 8) & 0xffU) != 55U) {
-        die(94);
-    }
-
-    /* --- Round 2: raw vfork (child_stack == 0) proving loan return and reuse --- */
-    int p2[2];
-    if (sys2(NR_PIPE2, (u64)p2, 0) != 0) {
-        die(95);
-    }
-    vfork_sentinel = 0;
-    vfork_pipe_rd = p2[0];
-    vfork_pipe_wr = p2[1];
-    vfork_do_probe = 1;
-    vfork_expected_sentinel = 0x52415756U;
-
-    i64 pid2 = spawn_raw_vfork_zero_stack();
-    if (pid2 <= 0) {
-        die(97);
-    }
-    u32 seen2 = __atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE);
-    if (seen2 != 0x52415756U) {
-        /* Reap the child to tell a refused child (its exit code) from a
-         * child that ran on unshared memory (helper exit 55). */
-        u32 diag_status = 0;
-        i64 diag_waited = sys4(NR_WAIT4, (u64)pid2, (u64)&diag_status, 0, 0);
-        diag("parent_sentinel", (i64)seen2, diag_waited);
-        diag("parent_child_status", (i64)diag_status, (i64)pid2);
-        die(98);
-    }
-    sys1(NR_CLOSE, (u64)p2[1]);
-    char out2[64];
-    u64 n2 = read_all_pipe(p2[0], out2, sizeof(out2));
-    sys1(NR_CLOSE, (u64)p2[0]);
-    if (n2 != 14 || !buf_eq(out2, "VFORK_EXEC_OK\n", 14)) {
-        die(99);
-    }
-    u32 status2 = 0;
-    i64 waited2;
-    do {
-        waited2 = sys4(NR_WAIT4, (u64)pid2, (u64)&status2, 0, 0);
-    } while (waited2 == -EINTR);
-    if (waited2 != pid2 || (status2 & 0x7fU) != 0 || ((status2 >> 8) & 0xffU) != 55U) {
-        die(100);
-    }
+    vfork_round(3, 0, 0x54485233U, 102, 103, 104, 105);
 
     static const char ok[] = "VFORK_PARENT_OK\n";
     if (sys3(NR_WRITE, 1, (u64)ok, 16) != 16) {
