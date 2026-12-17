@@ -97,6 +97,7 @@ struct SoftCpuWork {
     memory_exits: u64,
     code_flushes: u64,
     tlb_invalidations: u64,
+    quantum_exits: u64,
     table_hits: u64,
     table_misses: u64,
     links_written: u64,
@@ -122,6 +123,7 @@ impl SoftCpuWork {
             memory_exits,
             code_flushes,
             tlb_invalidations,
+            quantum_exits,
             chain,
         } = work;
         use carrick_softcpu_aarch64::slow_path::SlowPathClass;
@@ -166,6 +168,7 @@ impl SoftCpuWork {
             memory_exits,
             code_flushes,
             tlb_invalidations,
+            quantum_exits,
             table_hits: chain.table_hits(),
             table_misses: chain.table_misses(),
             links_written: chain.links_written(),
