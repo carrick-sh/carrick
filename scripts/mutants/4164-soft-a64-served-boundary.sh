@@ -108,24 +108,20 @@ if name == "M-runner-idle-host-work":
     }"""
 elif name == "M1-loaded-kick":
     p = Path(soft_a64_path)
-    before = """            (Ok(None), Some((binding, ..))) => {
-                self.settle_non_syscall_el1_boundary(lane)?;
-                match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
-    after = """            (Ok(None), Some((binding, ..))) => {
-                match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
+    before = """        self.settle_non_syscall_el1_boundary(lane)?;
+        self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)"""
+    after = """        self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)"""
 elif name == "M2-loaded-el0-fault":
     p = Path(soft_a64_path)
-    before = """            (Err(fault @ TrapError::EL0Fault { .. }), Some((binding, ..))) => {
-                self.settle_non_syscall_el1_boundary(lane)?;
-                let exit = self.service_fault(lane, binding, fault)?;"""
-    after = """            (Err(fault @ TrapError::EL0Fault { .. }), Some((binding, ..))) => {
-                let exit = self.service_fault(lane, binding, fault)?;"""
+    before = """        self.settle_non_syscall_el1_boundary(lane)?;
+        let exit = self.service_fault(lane, seat.binding, fault)?;"""
+    after = """        let exit = self.service_fault(lane, seat.binding, fault)?;"""
 elif name == "M3-idle-stop":
     p = Path(soft_a64_path)
-    before = """                if !switched && stopped.next.is_ok() {
+    before = """                if stopped.switched_current.is_none() && stopped.next.is_ok() {
                     self.settle_non_syscall_el1_boundary(lane)?;
                 }"""
-    after = """                if !switched && stopped.next.is_ok() {
+    after = """                if stopped.switched_current.is_none() && stopped.next.is_ok() {
                     let _ = &lane;
                 }"""
 elif name == "M4-thread-exit":
