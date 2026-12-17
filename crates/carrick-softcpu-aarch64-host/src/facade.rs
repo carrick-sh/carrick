@@ -66,7 +66,7 @@ use carrick_softcpu_aarch64::dispatch::{
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
     AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveGranuleTable, ExclusiveMonitor,
-    ExclusiveShape, ExclusiveToken, ExclusiveValue, GuestMemory as SoftGuestMemory,
+    ExclusiveShape, ExclusiveToken, ExclusiveValue, ExclusiveView, GuestMemory as SoftGuestMemory,
     InlineRunMemory, MemoryFault, apply_atomic_rmw,
 };
 use carrick_softcpu_aarch64::state::{
@@ -2617,6 +2617,38 @@ unsafe fn guest_locked_read_scalar(ptr: *const u8, width: AtomicWidth) -> u64 {
     }
 }
 
+/// Same-width atomic views of the `GuestExclusive` bytes at `ptr`, for the
+/// granule table's in-place `LoadExclusive` read.
+///
+/// # Safety
+///
+/// `ptr` is valid for reads of `shape.bytes()` bytes for `'a`, aligned to the
+/// shape's element width (the scalar width, 4 for `PairU64`, 8 for
+/// `PairU128`), and every writer of those bytes takes the granule table's
+/// stripe lock or writes them atomically.
+unsafe fn exclusive_view<'a>(ptr: *const u8, shape: ExclusiveShape) -> ExclusiveView<'a> {
+    unsafe {
+        match shape {
+            ExclusiveShape::Scalar(AtomicWidth::U8) => ExclusiveView::U8(&*ptr.cast::<AtomicU8>()),
+            ExclusiveShape::Scalar(AtomicWidth::U16) => {
+                ExclusiveView::U16(&*ptr.cast::<AtomicU16>())
+            }
+            ExclusiveShape::Scalar(AtomicWidth::U32) => {
+                ExclusiveView::U32(&*ptr.cast::<AtomicU32>())
+            }
+            ExclusiveShape::Scalar(AtomicWidth::U64) => {
+                ExclusiveView::U64(&*ptr.cast::<AtomicU64>())
+            }
+            ExclusiveShape::PairU64 => {
+                ExclusiveView::PairU64(&*ptr.cast::<AtomicU32>(), &*ptr.add(4).cast::<AtomicU32>())
+            }
+            ExclusiveShape::PairU128 => {
+                ExclusiveView::PairU128(&*ptr.cast::<AtomicU64>(), &*ptr.add(8).cast::<AtomicU64>())
+            }
+        }
+    }
+}
+
 /// Write a naturally aligned `width`-byte scalar to `GuestExclusive` memory
 /// while holding its `ExclusiveGranuleTable` stripe lock.
 unsafe fn guest_locked_write_scalar(ptr: *mut u8, width: AtomicWidth, value: u64) {
@@ -3310,12 +3342,13 @@ impl SoftGuestMemory for SoftStage2 {
                 let (ptr, _frame, shared) =
                     self.prepare_atomic_access(address, width.bytes(), true, false, false)?;
                 match shared {
-                    None => Ok(self.granules.with_read_lock(address.0, |token| {
-                        let value = ExclusiveValue::Scalar(unsafe {
-                            guest_locked_read_scalar(ptr.cast_const(), width)
-                        });
-                        (value, token)
-                    })),
+                    None => {
+                        // SAFETY: `prepare_atomic_access` validated `ptr` as
+                        // the mapped, naturally aligned host address of
+                        // `address` for `width` bytes, live while `self` is.
+                        let view = unsafe { exclusive_view(ptr.cast_const(), shape) };
+                        Ok(self.granules.exclusive_load(address.0, view))
+                    }
                     Some(field_width) => {
                         let value = ExclusiveValue::Scalar(unsafe {
                             host_shared_atomic_load(
@@ -3332,15 +3365,11 @@ impl SoftGuestMemory for SoftStage2 {
                 let (ptr, _frame, [lo_shared, hi_shared]) =
                     self.prepare_exclusive_pair_access(address, AtomicWidth::U32, true, false)?;
                 if lo_shared.is_none() && hi_shared.is_none() {
-                    Ok(self.granules.with_read_lock(address.0, |token| {
-                        let lo =
-                            unsafe { guest_locked_read_scalar(ptr.cast_const(), AtomicWidth::U32) }
-                                as u32;
-                        let hi = unsafe {
-                            guest_locked_read_scalar(ptr.add(4).cast_const(), AtomicWidth::U32)
-                        } as u32;
-                        (ExclusiveValue::PairU64(lo, hi), token)
-                    }))
+                    // SAFETY: `prepare_exclusive_pair_access` validated `ptr`
+                    // as the mapped host address of `address` for two
+                    // 4-byte-aligned halves, live while `self` is.
+                    let view = unsafe { exclusive_view(ptr.cast_const(), shape) };
+                    Ok(self.granules.exclusive_load(address.0, view))
                 } else {
                     let lo = match lo_shared {
                         Some(w) => unsafe {
@@ -3373,14 +3402,11 @@ impl SoftGuestMemory for SoftStage2 {
                 let (ptr, _frame, [lo_shared, hi_shared]) =
                     self.prepare_exclusive_pair_access(address, AtomicWidth::U64, true, false)?;
                 if lo_shared.is_none() && hi_shared.is_none() {
-                    Ok(self.granules.with_read_lock(address.0, |token| {
-                        let lo =
-                            unsafe { guest_locked_read_scalar(ptr.cast_const(), AtomicWidth::U64) };
-                        let hi = unsafe {
-                            guest_locked_read_scalar(ptr.add(8).cast_const(), AtomicWidth::U64)
-                        };
-                        (ExclusiveValue::PairU128(lo, hi), token)
-                    }))
+                    // SAFETY: `prepare_exclusive_pair_access` validated `ptr`
+                    // as the mapped host address of `address` for two
+                    // 8-byte-aligned halves, live while `self` is.
+                    let view = unsafe { exclusive_view(ptr.cast_const(), shape) };
+                    Ok(self.granules.exclusive_load(address.0, view))
                 } else {
                     let lo = match lo_shared {
                         Some(w) => unsafe {
