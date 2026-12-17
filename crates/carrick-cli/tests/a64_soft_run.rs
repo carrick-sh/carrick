@@ -76,15 +76,25 @@ fn soft_run_recorded(
     let dir = tempfile::tempdir().unwrap();
     let summary = dir.path().join("summary.json");
     let started = std::time::Instant::now();
-    let out = Command::cargo_bin("carrick")
-        .unwrap()
-        .timeout(Duration::from_secs(120))
+    let mut run = Command::cargo_bin("carrick").unwrap();
+    run.timeout(Duration::from_secs(120))
         .args(["debug", "soft-run", "--rootfs"])
         .arg(rootfs)
         .arg("--el1-elf")
         .arg(el1_elf())
         .arg("--summary-out")
-        .arg(&summary)
+        .arg(&summary);
+    // The summary is written on exit. Keep the driver's last two snapshots
+    // in the hosted artifacts even if the bounded child never exits.
+    if let Some(log_dir) = std::env::var_os("CARRICK_SOFT_A64_LOG_DIR") {
+        let name = Path::new(command).file_name().expect("fixture name");
+        run.arg("--stall-report").arg(
+            PathBuf::from(log_dir)
+                .join(name)
+                .with_extension("stall.txt"),
+        );
+    }
+    let out = run
         .args(["--", command])
         .output()
         .expect("run carrick debug soft-run");
