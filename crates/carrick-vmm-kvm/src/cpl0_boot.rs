@@ -1824,10 +1824,9 @@ impl Cpl0Carrier {
         Ok(())
     }
 
-    /// Single-step a stopped fixture until the next instruction is the exact
-    /// requested user RIP. This does not edit guest registers or execute the
-    /// instruction at `rip`; every step is bounded and the debug control is
-    /// removed before the vCPU returns to its ordinary owner.
+    /// Stop at the requested user RIP without executing that instruction.
+    /// Break on the first user instruction from the kernel bootstrap, or
+    /// single-step an already stopped CPL3 fixture within its user sequence.
     pub fn fixture_stop_before_user_rip(
         &mut self,
         index: usize,
@@ -1837,15 +1836,31 @@ impl Cpl0Carrier {
             .cpus
             .get_mut(index)
             .ok_or_else(|| fail("unknown CPL0 CPU slot"))?;
-        let debug = kvm_guest_debug {
-            control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP,
+        let bootstrap = stopped_cpu(cpu)? == StoppedCpu::Kernel;
+        let mut debug = kvm_guest_debug {
+            control: KVM_GUESTDBG_ENABLE,
             ..Default::default()
         };
+        if bootstrap {
+            debug.control |= kvm_bindings::KVM_GUESTDBG_USE_HW_BP;
+            debug.arch.debugreg[0] = rip;
+            debug.arch.debugreg[7] = (1 << 10) | 1; // DR7 fixed bit and local DR0 execute
+        } else {
+            debug.control |= KVM_GUESTDBG_SINGLESTEP;
+        }
         cpu.fd()
             .set_guest_debug(&debug)
             .map_err(|e| fail(format!("KVM_SET_GUEST_DEBUG: {e}")))?;
         let watchdog = Watchdog::start();
         let result = (|| {
+            if bootstrap {
+                let exit = watchdog
+                    .during_guest(|| cpu.vcpu_fd().enter())
+                    .map_err(|e| fail(format!("KVM_RUN to user entry: {e}")))?;
+                if watchdog.expired() || !matches!(exit, crate::kvm::RawKvmExit::Debug(_)) {
+                    return Err(fail("fixture missed the user entry breakpoint"));
+                }
+            }
             for _ in 0..16 {
                 let regs = cpu.fd().get_regs().map_err(|e| fail(e.to_string()))?;
                 let sregs = cpu.fd().get_sregs().map_err(|e| fail(e.to_string()))?;
@@ -1854,6 +1869,9 @@ impl Cpl0Carrier {
                 }
                 if regs.rip == rip {
                     return Ok(());
+                }
+                if bootstrap {
+                    return Err(fail("fixture breakpoint stopped at another RIP"));
                 }
                 let exit = watchdog
                     .during_guest(|| cpu.vcpu_fd().enter())
