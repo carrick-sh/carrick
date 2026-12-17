@@ -420,6 +420,7 @@ fn soft_zone_host_futex_wake_reaches_the_parked_ring_waiter() {
             after.1, before.1,
             "the futex wake issued a raw cancellation"
         );
+        assert!(after.2 > before.2, "the futex wake must notify WFI");
         *woken_by_host.lock().unwrap() = Some(wake.count);
     });
     let (run, elapsed) = run(

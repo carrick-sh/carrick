@@ -3851,10 +3851,11 @@ struct SoftRunSeat {
 
 // Attribute requests to the actual issuing thread. A whole-run IRQ census
 // includes unrelated senders and coalesces simultaneous requests (#4208).
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static RESCHEDULES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CANCELLATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static NOTIFICATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl SoftRunSeat {
@@ -3872,7 +3873,7 @@ impl SoftRunSeat {
 
     /// Request the vCPU leave `run`, and end a WFI park.
     fn kick(&self) {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         CANCELLATIONS.set(CANCELLATIONS.get() + 1);
         self.control.kick();
         self.ring();
@@ -3891,6 +3892,8 @@ impl SoftRunSeat {
     fn ring(&self) {
         drop(self.parked.lock().unwrap_or_else(|p| p.into_inner()));
         self.wake.notify_all();
+        #[cfg(any(test, feature = "test-support"))]
+        NOTIFICATIONS.set(NOTIFICATIONS.get() + 1);
     }
 
     /// D1.16.2 WFI: wait until a kick, an SGI from another seat, or
@@ -3939,7 +3942,7 @@ impl VcpuKick for SoftKickHandle {
 
 impl SoftKickHandle {
     pub(crate) fn reschedule(&self) {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         RESCHEDULES.set(RESCHEDULES.get() + 1);
         self.seat.control.request_reschedule();
         self.seat.ring();
@@ -3954,11 +3957,11 @@ impl SoftKickHandle {
 
 #[cfg(any(test, feature = "test-support"))]
 impl SoftKickHandle {
-    /// Scheduling prompts and raw cancellations issued on this host thread.
-    #[cfg(feature = "test-support")]
+    /// Scheduling prompts, raw cancellations and park notifications issued
+    /// on this host thread. Timer expiry can otherwise mask a missed notify.
     #[doc(hidden)]
-    pub fn requests_on_current_thread() -> (u64, u64) {
-        (RESCHEDULES.get(), CANCELLATIONS.get())
+    pub fn requests_on_current_thread() -> (u64, u64, u64) {
+        (RESCHEDULES.get(), CANCELLATIONS.get(), NOTIFICATIONS.get())
     }
 
     /// The SGIs (one bit per INTID 0-15) other seats delivered to this seat
