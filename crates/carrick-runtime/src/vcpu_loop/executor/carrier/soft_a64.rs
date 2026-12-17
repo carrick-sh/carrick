@@ -6096,13 +6096,14 @@ mod switched_native_el0_tests {
                             submission: &mut submission,
                         },
                         SoftA64Stop {
-                        next,
-                        exit: SoftZoneExit::Switched {
-                            current: target_record,
-                            own,
+                            next,
+                            exit: SoftZoneExit::Switched {
+                                current: target_record,
+                                own,
+                            },
+                            service: None,
                         },
-                        service: None,
-                    }),
+                    ),
                 )
                 .map(|stopped| {
                     outcome_ok = matches!(
