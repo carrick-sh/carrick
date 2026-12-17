@@ -304,14 +304,12 @@ struct LaunchBound {
 /// How far one chained launch may run before it returns to the dispatcher
 /// (#4171).
 ///
-/// A launch polls every request a boundary could serve at each link: a kick
-/// always, an IRQ while `PSTATE.I` is clear, and a hand-off once it is due.
-/// Everything else a boundary acts on reaches the chain only through a
-/// handler, which ends the launch: SGI writes, GIC and timer state, `ISB`,
-/// `TLBI`, `IC` and guest code writes. Another seat or a host borrower edits
-/// stage 2 only under the borrow, which it asks for with a hand-off. So the
-/// run budget (`budget_left`) and the tenure quantum (`until_quantum`) bound
-/// a launch, not a fixed block count.
+/// A launch polls kicks, unmasked `RunControl` IRQ requests and due hand-offs
+/// at each link. Guest SGI writes, GIC and timer accesses, `ISB`, `TLBI`,
+/// `IC` and guest code writes enter handlers that end the launch. Another
+/// seat or a host borrower asks for a hand-off before editing stage 2.
+/// With the monitor closed, the run budget (`budget_left`) and the tenure
+/// quantum (`until_quantum`) set the launch's block budget.
 ///
 /// The polled IRQ is the [`RunControl`] request. No production timer or SGI
 /// sender sets it today: a seat samples its virtual timer and absorbs SGIs

@@ -11,6 +11,8 @@
 #   M3 the census never counts a quantum exit.
 #   M4 the per-link poll drops kicks (what bounds a closed-monitor launch).
 #   M5 the per-link poll drops unmasked IRQs.
+# Also runs the armed-seat production preemption witness and its sender
+# mutants via 4184-production-kick.sh.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
 # dirty tree and restores the mutated file on exit.
@@ -121,4 +123,5 @@ mutant M4 "$J5" "the request ended the chain inside the budget" "$M4_FROM" "$M4_
 mutant M4 "$P4" "the chain stopped at the next link" "$M4_FROM" "$M4_TO"
 mutant M5 "$J5" "the request ended the chain inside the budget" "$M5_FROM" "$M5_TO"
 mutant M5 "$P4" "the chain stopped at the next link" "$M5_FROM" "$M5_TO"
+LOG_DIR="$logs/production-kick" bash scripts/mutants/4184-production-kick.sh || failed=1
 exit "$failed"

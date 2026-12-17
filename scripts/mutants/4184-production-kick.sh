@@ -8,6 +8,9 @@
 #   M4 the per-link poll drops kicks (dispatch.rs `chain_tail` mask).
 #   K1 the pool's delivery never kicks the worker's hardware run.
 #   K2 the lane's SoftA64Kick never kicks its bound seat.
+#   K3 the run seat wakes without publishing KICK.
+#   K4 the exact hardware kick never calls its backend handle.
+#   K5 the scheduler skips delivery to the executor.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
 # dirty tree and restores every mutated file on exit.
@@ -16,17 +19,19 @@ repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 dispatch=crates/carrick-softcpu-aarch64/src/dispatch.rs
 pool=crates/carrick-runtime/src/vcpu_loop/executor/pool.rs
+backend=crates/carrick-runtime/src/vcpu_loop/executor/backend.rs
 facade=crates/carrick-softcpu-aarch64-host/src/facade.rs
+scheduler=crates/carrick-kernel/src/kernel/scheduler.rs
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
-for f in "$dispatch" "$pool" "$facade"; do
+for f in "$dispatch" "$pool" "$backend" "$facade" "$scheduler"; do
     if [ -n "$(git status --porcelain --untracked-files=no -- "$f")" ]; then
         echo "refusing to mutate a dirty tree: $f" >&2
         exit 2
     fi
 done
-restore() { git checkout -- "$dispatch" "$pool" "$facade"; }
+restore() { git checkout -- "$dispatch" "$pool" "$backend" "$facade" "$scheduler"; }
 trap restore EXIT
 
 test=vcpu_loop::executor::carrier::soft_a64::tests::production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_link
@@ -104,8 +109,18 @@ K2_FROM='        if let Some(seat) = self.bound().as_ref() {
             seat.kick();
         }'
 K2_TO='        drop(self.bound());'
+K3_FROM='        self.control.kick();
+        self.ring();'
+K3_TO='        self.ring();'
+K4_FROM='        self.handle.kick();'
+K4_TO='        let _ = &self.handle;'
+K5_FROM='                    if entry.kick.deliver_exact(req.binding.token()) {'
+K5_TO='                    if false && entry.kick.deliver_exact(req.binding.token()) {'
 
 mutant M4 "$dispatch" "inside the budget" "$M4_FROM" "$M4_TO"
 mutant K1 "$pool" "inside the budget" "$K1_FROM" "$K1_TO"
 mutant K2 "$facade" "inside the budget" "$K2_FROM" "$K2_TO"
+mutant K3 "$facade" "inside the budget" "$K3_FROM" "$K3_TO"
+mutant K4 "$backend" "inside the budget" "$K4_FROM" "$K4_TO"
+mutant K5 "$scheduler" "the driver delivered the deadline to the worker" "$K5_FROM" "$K5_TO"
 exit "$failed"
