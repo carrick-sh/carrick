@@ -386,6 +386,7 @@ mod in_flight_event_tests {
 
     #[test]
     fn kvm_save_and_detach_refuses_in_flight_page_fault_and_preserves_cr2() {
+        carrick_test_support::require_kvm!();
         let mut vm = crate::KvmVm::create_empty().expect("create kvm vm");
         let mut vcpu = vm.add_vcpu().expect("add vcpu");
         let layout = crate::cpl0_boot::LAYOUT;
