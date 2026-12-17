@@ -4981,7 +4981,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// ```compile_fail,E0624
     /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
     /// fn forge_root<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
-    ///     let _ = vmm.register_root_mm(todo!(), todo!());
+    ///     let _ = vmm.register_root_mm(todo!(), todo!(), todo!(), todo!());
     /// }
     /// ```
     /// ```compile_fail,E0624
@@ -5103,13 +5103,14 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         )
     }
 
-    /// Register the carrier's initial root MM `(mm, incarnation, root)` in
-    /// `ForkStock` for positive root COW authentication (#4145 P0-2).
+    /// Register the carrier's initial root MM `(mm, incarnation, root, context_generation)`
+    /// in `ForkStock` for positive root COW authentication (#4145 P0-2, #4172 Round-1 P0-1).
     pub(crate) fn register_root_mm(
         &self,
         mm: carrick_el1_abi::ReservationMm,
         incarnation: core::num::NonZeroU64,
         root: carrick_guest_arch::RootGpa,
+        context_generation: carrick_guest_arch::ContextGeneration,
     ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
         // SAFETY: carrier owns this initial root MM incarnation at boot.
         let owner = unsafe {
@@ -5119,7 +5120,9 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
                 incarnation,
             )
         };
-        self.stage2.fork_stock.register_root(owner, root)
+        self.stage2
+            .fork_stock
+            .register_root(owner, root, context_generation)
     }
 
     /// Authenticate `capability` against the carrier's registered run

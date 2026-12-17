@@ -2123,12 +2123,18 @@ where
             .ok_or_else(|| carrier_failed("soft initial root TTBR0 unaligned".into()))?;
         let mm = carrick_el1_abi::ReservationMm::new(root_mm)
             .ok_or_else(|| carrier_failed("soft initial root MM invalid".into()))?;
+        let root_context_gen = ContextGeneration::new(
+            NonZeroU64::new(root_mm)
+                .ok_or_else(|| carrier_failed("soft initial root MM zero".into()))?,
+        );
         // A fresh zeroed EL1 region's initial `SharedReservations::publish`
         // stamps `epoch + 1 == 1` (`NonZeroU64::MIN`) on both the root's
-        // `ReservationRoot` and its admitted `SpaceEntry` notifications.
+        // `ReservationRoot` and its admitted `SpaceEntry` notifications, while
+        // `CurrentTask.root_generation` carries the root's ASID generation
+        // (`root_mm`, matching `bind_task_snapshot_identity` and `publish_loaded_thread`).
         engine
             .vm()
-            .register_root_mm(mm, NonZeroU64::MIN, root_gpa)
+            .register_root_mm(mm, NonZeroU64::MIN, root_gpa, root_context_gen)
             .map_err(|e| carrier_failed(format!("register soft root MM in fork stock: {e:?}")))?;
     }
     let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
@@ -2188,7 +2194,7 @@ where
                     carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
                 )
             };
-        if let Some(one) = NonZeroU64::new(1) {
+        if let Some(root_mm_nz) = NonZeroU64::new(root_mm) {
             publish_current_task(
                 0,
                 El1TaskId::from_linux_tid(tid),
@@ -2196,7 +2202,7 @@ where
                 file_table_id,
                 visible_pid,
                 false,
-                ContextGeneration::new(one),
+                ContextGeneration::new(root_mm_nz),
             );
         }
         // SAFETY: `el1_host_ptr` points to the live `LINUX_EL1_KERNEL_SIZE` stage-2 window,
