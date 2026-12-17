@@ -27,8 +27,8 @@ use super::super::{
     PersistentExecutor, ReceiptLog, WorkerKick, next_runnable,
 };
 use super::{
-    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane,
-    LoadedOwner, LoadedSeat, ServicedStop, StopSeat,
+    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaTaskBinding, Lane, LoadedOwner,
+    LoadedSeat, ParkedContextCodec, ServicedStop, StopSeat,
 };
 use crate::hvpatch::AsidGeneration;
 use crate::vcpu_loop::executor::PersistentTaskBinding;
@@ -459,44 +459,29 @@ impl IsaTaskBinding<ProbeSeat> for ProbeBinding {
 
 struct ProbeService;
 
-impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
-    type Shared = ();
-    /// The ring's status the lane published, unchanged.
-    type RunExit = carrick_sched_core::process::TerminationStatus;
-    type Ingress = ();
-
-    fn create((): &()) -> Self {
-        Self
-    }
-    fn publish_ingress(
+impl crate::vcpu_loop::executor::service::IsaLeaf<ProbeSeat, ProbeBinding> for ProbeService {
+    crate::vcpu_loop::executor::service::probe_leaf!(ProbeSeat, ProbeBinding);
+    fn operation(
         &mut self,
         lane: &mut Lane<ProbeSeat, ProbeBinding>,
-        _: &Arc<ProbeBinding>,
-        _: ProbeTask,
-        _: ExecutionGeneration,
-    ) -> Result<(), TrapError> {
-        if lane.seat().loaded.is_none() {
-            return no_guest();
-        }
-        Ok(())
-    }
-    fn resume_blocked(
-        &mut self,
-        _: &mut Lane<ProbeSeat, ProbeBinding>,
-        _: &Arc<ProbeBinding>,
-        _: ProbeTask,
-        _: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<ExecutorExit, TrapError> {
-        no_guest()
-    }
-    fn signal_pending_at_entry(&self, _: &Lane<ProbeSeat, ProbeBinding>, (): &()) -> bool {
-        false
-    }
-    fn service_stop(
-        &mut self,
-        lane: &mut Lane<ProbeSeat, ProbeBinding>,
-        seat: StopSeat<'_, '_, ProbeSeat, ProbeBinding, ()>,
+        loaded: Option<
+            crate::vcpu_loop::executor::carrier::LoadedSeat<
+                '_,
+                '_,
+                ProbeSeat,
+                ProbeBinding,
+                Self::Ingress,
+            >,
+        >,
+        op: Self::Operation,
     ) -> Result<ServicedStop, TrapError> {
+        use crate::vcpu_loop::executor::service::Stopped;
+        let seat = match (loaded, op) {
+            (Some(l), Stopped::Loaded(stop)) => StopSeat::Loaded(l, stop),
+            (None, Stopped::Idle(stop)) => StopSeat::Idle(stop),
+            _ => panic!("probe changed seat"),
+        };
+
         let stopped = match seat {
             StopSeat::Loaded(_, ()) => {
                 return match lane.seat_mut().loaded.take() {
@@ -531,6 +516,40 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
                 )?))
             }
         }
+    }
+}
+impl ParkedContextCodec<ProbeSeat, ProbeBinding> for ProbeService {
+    type Shared = ();
+    /// The ring's status the lane published, unchanged.
+    type RunExit = carrick_sched_core::process::TerminationStatus;
+    type Ingress = ();
+
+    fn create((): &()) -> Self {
+        Self
+    }
+    fn publish_ingress(
+        &mut self,
+        lane: &mut Lane<ProbeSeat, ProbeBinding>,
+        _: &Arc<ProbeBinding>,
+        _: ProbeTask,
+        _: ExecutionGeneration,
+    ) -> Result<(), TrapError> {
+        if lane.seat().loaded.is_none() {
+            return no_guest();
+        }
+        Ok(())
+    }
+    fn resume_blocked(
+        &mut self,
+        _: &mut Lane<ProbeSeat, ProbeBinding>,
+        _: &Arc<ProbeBinding>,
+        _: ProbeTask,
+        _: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<ExecutorExit, TrapError> {
+        no_guest()
+    }
+    fn signal_pending_at_entry(&self, _: &Lane<ProbeSeat, ProbeBinding>, (): &()) -> bool {
+        false
     }
     fn retarget_loaded_exec(
         &mut self,
@@ -2275,7 +2294,39 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
             }
         }
     }
-    impl IsaExitService<RetrySeat, RetryBinding> for RetryService {
+
+    impl crate::vcpu_loop::executor::service::IsaLeaf<RetrySeat, RetryBinding> for RetryService {
+        crate::vcpu_loop::executor::service::probe_leaf!(RetrySeat, RetryBinding);
+        fn operation(
+            &mut self,
+            lane: &mut Lane<RetrySeat, RetryBinding>,
+            loaded: Option<
+                crate::vcpu_loop::executor::carrier::LoadedSeat<
+                    '_,
+                    '_,
+                    RetrySeat,
+                    RetryBinding,
+                    Self::Ingress,
+                >,
+            >,
+            op: Self::Operation,
+        ) -> Result<ServicedStop, TrapError> {
+            use crate::vcpu_loop::executor::service::Stopped;
+            let seat = match (loaded, op) {
+                (Some(l), Stopped::Loaded(stop)) => StopSeat::Loaded(l, stop),
+                (None, Stopped::Idle(stop)) => StopSeat::Idle(stop),
+                _ => panic!("probe changed seat"),
+            };
+
+            match seat {
+                StopSeat::Loaded(LoadedSeat { binding, .. }, ()) => {
+                    self.try_retire(lane, binding).map(ServicedStop::Settled)
+                }
+                StopSeat::Idle(()) => Ok(ServicedStop::Unsupported),
+            }
+        }
+    }
+    impl ParkedContextCodec<RetrySeat, RetryBinding> for RetryService {
         type Shared = RetrySignals;
         type RunExit = ();
         type Ingress = ();
@@ -2316,18 +2367,6 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
         }
         fn signal_pending_at_entry(&self, _: &Lane<RetrySeat, RetryBinding>, (): &()) -> bool {
             false
-        }
-        fn service_stop(
-            &mut self,
-            lane: &mut Lane<RetrySeat, RetryBinding>,
-            seat: StopSeat<'_, '_, RetrySeat, RetryBinding, ()>,
-        ) -> Result<ServicedStop, TrapError> {
-            match seat {
-                StopSeat::Loaded(LoadedSeat { binding, .. }, ()) => {
-                    self.try_retire(lane, binding).map(ServicedStop::Settled)
-                }
-                StopSeat::Idle(()) => Ok(ServicedStop::Unsupported),
-            }
         }
         fn retarget_loaded_exec(
             &mut self,
@@ -2720,7 +2759,42 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
             retired: Arc<Mutex<Option<mpsc::Sender<()>>>>,
             preempt_once: bool,
         }
-        impl IsaExitService<ClosingSeat, ClosingBinding> for ClosingService {
+
+        impl crate::vcpu_loop::executor::service::IsaLeaf<ClosingSeat, ClosingBinding> for ClosingService {
+            crate::vcpu_loop::executor::service::probe_leaf!(ClosingSeat, ClosingBinding);
+            fn operation(
+                &mut self,
+                _: &mut Lane<ClosingSeat, ClosingBinding>,
+                loaded: Option<
+                    crate::vcpu_loop::executor::carrier::LoadedSeat<
+                        '_,
+                        '_,
+                        ClosingSeat,
+                        ClosingBinding,
+                        Self::Ingress,
+                    >,
+                >,
+                op: Self::Operation,
+            ) -> Result<ServicedStop, TrapError> {
+                use crate::vcpu_loop::executor::service::Stopped;
+                let seat = match (loaded, op) {
+                    (Some(l), Stopped::Loaded(stop)) => StopSeat::Loaded(l, stop),
+                    (None, Stopped::Idle(stop)) => StopSeat::Idle(stop),
+                    _ => panic!("probe changed seat"),
+                };
+
+                let StopSeat::Loaded(_, ()) = seat else {
+                    return Ok(ServicedStop::Unsupported);
+                };
+                if self.preempt_once {
+                    self.preempt_once = false;
+                    Ok(ServicedStop::Settled(ExecutorExit::Preempted))
+                } else {
+                    Ok(ServicedStop::Returned)
+                }
+            }
+        }
+        impl ParkedContextCodec<ClosingSeat, ClosingBinding> for ClosingService {
             type Shared = (Arc<Mutex<Option<mpsc::Sender<()>>>>, bool);
             type RunExit = ();
             type Ingress = KernelContext;
@@ -2781,21 +2855,6 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
                 }
                 lane.publish_exit(())?;
                 Ok(Some(ExecutorExit::Exited))
-            }
-            fn service_stop(
-                &mut self,
-                _: &mut Lane<ClosingSeat, ClosingBinding>,
-                seat: StopSeat<'_, '_, ClosingSeat, ClosingBinding, KernelContext>,
-            ) -> Result<ServicedStop, TrapError> {
-                let StopSeat::Loaded(_, ()) = seat else {
-                    return Ok(ServicedStop::Unsupported);
-                };
-                if self.preempt_once {
-                    self.preempt_once = false;
-                    Ok(ServicedStop::Settled(ExecutorExit::Preempted))
-                } else {
-                    Ok(ServicedStop::Returned)
-                }
             }
             fn retarget_loaded_exec(
                 &mut self,
@@ -3149,7 +3208,66 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
             resumed_futex: Arc<AtomicUsize>,
             drop_control_quantum: bool,
         }
-        impl IsaExitService<BlockedSeat, BlockedBinding> for BlockedService {
+
+        impl crate::vcpu_loop::executor::service::IsaLeaf<BlockedSeat, BlockedBinding> for BlockedService {
+            crate::vcpu_loop::executor::service::probe_leaf!(BlockedSeat, BlockedBinding);
+            fn operation(
+                &mut self,
+                _: &mut Lane<BlockedSeat, BlockedBinding>,
+                loaded: Option<
+                    crate::vcpu_loop::executor::carrier::LoadedSeat<
+                        '_,
+                        '_,
+                        BlockedSeat,
+                        BlockedBinding,
+                        Self::Ingress,
+                    >,
+                >,
+                op: Self::Operation,
+            ) -> Result<ServicedStop, TrapError> {
+                use crate::vcpu_loop::executor::service::Stopped;
+                let seat = match (loaded, op) {
+                    (Some(l), Stopped::Loaded(stop)) => StopSeat::Loaded(l, stop),
+                    (None, Stopped::Idle(stop)) => StopSeat::Idle(stop),
+                    _ => panic!("probe changed seat"),
+                };
+
+                let StopSeat::Loaded(
+                    LoadedSeat {
+                        ingress,
+                        submission,
+                        ..
+                    },
+                    (),
+                ) = seat
+                else {
+                    return Ok(ServicedStop::Unsupported);
+                };
+                let wait = self.futex.prepare_wait(0x7000_1000);
+                let exit = super::block_on_continuation(
+                    &ingress,
+                    submission,
+                    SyscallRequest::new(98, SyscallArgs::new([0x7000_1000, 0, 0, 0, 0, 0])),
+                    match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+                        DispatchOutcome::FutexWait {
+                            wait,
+                            timeout: None,
+                        },
+                    ) {
+                        carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(
+                            blocking,
+                        ) => blocking,
+                        other => panic!("expected blocking futex wait: {other:?}"),
+                    },
+                    &self.futex,
+                )?;
+                if let Some(tx) = self.parked.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                Ok(ServicedStop::Settled(exit))
+            }
+        }
+        impl ParkedContextCodec<BlockedSeat, BlockedBinding> for BlockedService {
             type Shared = (
                 Arc<FutexTable>,
                 Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -3243,45 +3361,6 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                 _: &KernelContext,
             ) -> bool {
                 false
-            }
-            fn service_stop(
-                &mut self,
-                _: &mut Lane<BlockedSeat, BlockedBinding>,
-                seat: StopSeat<'_, '_, BlockedSeat, BlockedBinding, KernelContext>,
-            ) -> Result<ServicedStop, TrapError> {
-                let StopSeat::Loaded(
-                    LoadedSeat {
-                        ingress,
-                        submission,
-                        ..
-                    },
-                    (),
-                ) = seat
-                else {
-                    return Ok(ServicedStop::Unsupported);
-                };
-                let wait = self.futex.prepare_wait(0x7000_1000);
-                let exit = super::block_on_continuation(
-                    &ingress,
-                    submission,
-                    SyscallRequest::new(98, SyscallArgs::new([0x7000_1000, 0, 0, 0, 0, 0])),
-                    match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
-                        DispatchOutcome::FutexWait {
-                            wait,
-                            timeout: None,
-                        },
-                    ) {
-                        carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(
-                            blocking,
-                        ) => blocking,
-                        other => panic!("expected blocking futex wait: {other:?}"),
-                    },
-                    &self.futex,
-                )?;
-                if let Some(tx) = self.parked.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                Ok(ServicedStop::Settled(exit))
             }
             fn retarget_loaded_exec(
                 &mut self,

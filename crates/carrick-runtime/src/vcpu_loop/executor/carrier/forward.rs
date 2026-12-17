@@ -2,7 +2,7 @@
 //!
 //! A carrier stops a guest task on a call the ring hands to the host (a
 //! forward). Decoding the stopped register frame into a [`SyscallRequest`] is
-//! ISA mechanics and stays with each [`super::IsaExitService`]. What the host
+//! ISA mechanics and stays with each [`super::ParkedContextCodec`]. What the host
 //! then decides is not:
 //!
 //! - whose authority the forward runs under ([`ForwardAuthority`]): the

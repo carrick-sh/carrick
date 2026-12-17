@@ -7,7 +7,7 @@
 //!
 //! - [`CarrierSeat`]: the bound CPU seat (claim, arm, run, audit);
 //! - [`IsaTaskBinding`]: the task's identity and its register image;
-//! - [`IsaExitService`]: what a stopped entry means on this ISA.
+//! - [`ParkedContextCodec`]: entry, continuation and image mechanics.
 //!
 //! The x86 CPL0 implementors (KVM and the soft x86 CPU) are in
 //! `executor::cpl0`. The ARM load identity an ARM binding composes is in
@@ -69,7 +69,7 @@ pub(crate) type KickOf<S> = <<S as CarrierSeat>::Cpu as CarrierCpu>::Kick;
 /// The exit service of a binding on seat `S`.
 pub(crate) type ServiceOf<S, B> = <B as IsaTaskBinding<S>>::Service;
 /// What a run on seat `S` with binding `B` completes with.
-pub(crate) type RunExitOf<S, B> = <ServiceOf<S, B> as IsaExitService<S, B>>::RunExit;
+pub(crate) type RunExitOf<S, B> = <ServiceOf<S, B> as ParkedContextCodec<S, B>>::RunExit;
 /// The run's one completion: its terminal exit, or the lane error that ended it.
 pub(crate) type RunCompletion<S, B> = Result<RunExitOf<S, B>, String>;
 
@@ -267,7 +267,7 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
 pub(crate) trait IsaTaskBinding<S: CarrierSeat>:
     PersistentTaskBinding + Send + Sync + Sized + 'static
 {
-    type Service: IsaExitService<S, Self>;
+    type Service: super::service::IsaLeaf<S, Self>;
     /// State a save captures beside the CPU image and commits to the binding
     /// once the lease holds the image.
     type SavedSide;
@@ -344,7 +344,7 @@ pub(crate) enum ServicedStop {
     /// is the settled crossing ([`IdleRootExit::settle`] is its only
     /// constructor). The ring's owner already decided the process's exit, so
     /// the lane applies that verdict itself
-    /// ([`IsaExitService::root_exit_terminal`], then the run's completion):
+    /// ([`ParkedContextCodec::root_exit_terminal`], then the run's completion):
     /// no host thread owns it, and the exiting member may have none (a
     /// ring-owned birth, #4123).
     RootExit(IdleRootExit),
@@ -374,8 +374,9 @@ impl LoadedHostIngress {
     }
 }
 
-/// What a stopped guest entry means on one ISA, and the host work it needs.
-pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = Self>>:
+/// The state that outlives one stopped entry: ingress, parked continuations,
+/// and the binding changes at retirement or image replacement.
+pub(crate) trait ParkedContextCodec<S: CarrierSeat, B: IsaTaskBinding<S, Service = Self>>:
     Sized + 'static
 {
     /// What every executor of one carrier shares.
@@ -463,13 +464,6 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
         Ok(())
     }
 
-    /// Serve one stopped entry on the seat it stopped on.
-    fn service_stop(
-        &mut self,
-        lane: &mut Lane<S, B>,
-        seat: StopSeat<'_, '_, S, B, Self::Ingress>,
-    ) -> Result<ServicedStop, TrapError>;
-
     /// The run's terminal for the in-ring owner's root exit `status`, the
     /// ring's own verdict, lowered unchanged into this ISA's result domain
     /// after `exits` guest exits. A status the domain cannot carry is the
@@ -543,7 +537,7 @@ pub(crate) struct CarrierExecutorConfig<S: CarrierSeat, B: IsaTaskBinding<S>> {
     pub(crate) max_loaded_exits: usize,
     pub(crate) max_idle_exits: usize,
     pub(crate) scheduler: Arc<Scheduler>,
-    pub(crate) service: <ServiceOf<S, B> as IsaExitService<S, B>>::Shared,
+    pub(crate) service: <ServiceOf<S, B> as ParkedContextCodec<S, B>>::Shared,
     #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -559,7 +553,7 @@ pub(crate) struct CarrierExecutorFactory<S: CarrierSeat, B: IsaTaskBinding<S>> {
     max_loaded_exits: usize,
     max_idle_exits: usize,
     scheduler: Arc<Scheduler>,
-    service: <ServiceOf<S, B> as IsaExitService<S, B>>::Shared,
+    service: <ServiceOf<S, B> as ParkedContextCodec<S, B>>::Shared,
     #[cfg(feature = "carrier-pool-test-control")]
     loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -634,7 +628,8 @@ pub(crate) fn assemble_carrier_root_pool<S, B>(
     bind: impl FnOnce(&MigratableTaskState, ExecutionGeneration) -> Result<B, TrapError>,
     service: impl FnOnce(
         &Arc<B>,
-    ) -> Result<<ServiceOf<S, B> as IsaExitService<S, B>>::Shared, TrapError>,
+    )
+        -> Result<<ServiceOf<S, B> as ParkedContextCodec<S, B>>::Shared, TrapError>,
 ) -> Result<CarrierRootPool<S, B>, carrick_kernel::run_result::RuntimeError>
 where
     S: CarrierSeat,
@@ -1184,7 +1179,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             exited,
             submission,
         };
-        match service.service_stop(lane, StopSeat::Loaded(seat, stopped))? {
+        match super::service::dispatch(service, lane, StopSeat::Loaded(seat, stopped))? {
             ServicedStop::Settled(exit) => Ok(exit),
             // A kick preempts here or leaves its reschedule owed; re-entry
             // is not a syscall boundary, so the generic loop cannot preempt
@@ -1229,7 +1224,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         {
             return Ok(GuestIdleExit::DeferEntry(source.retain_wait(observed)));
         }
-        match service.service_stop(lane, StopSeat::Idle(stopped?))? {
+        match super::service::dispatch(service, lane, StopSeat::Idle(stopped?))? {
             ServicedStop::Returned => SettledIdleSlot::admit_source(lane.seat.idle_proof_source()?),
             ServicedStop::Unsupported => Ok(GuestIdleExit::Unsupported),
             ServicedStop::Service(service) => Ok(GuestIdleExit::Service(service)),

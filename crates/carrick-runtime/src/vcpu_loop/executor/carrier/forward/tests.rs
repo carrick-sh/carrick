@@ -1784,7 +1784,7 @@ mod non_blocking_outcome_routing_witnesses {
         syscall_request,
     };
     use crate::vcpu_loop::executor::carrier::{
-        CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane, ServicedStop,
+        CarrierSeat, CarrierSeatFactory, IsaTaskBinding, Lane, ParkedContextCodec, ServicedStop,
         StopSeat,
     };
     use crate::vcpu_loop::executor::{
@@ -2163,7 +2163,39 @@ mod non_blocking_outcome_routing_witnesses {
     }
 
     struct ProbeService;
-    impl IsaExitService<RetainedProbeSeat, RetainedProbeBinding> for ProbeService {
+
+    impl crate::vcpu_loop::executor::service::IsaLeaf<RetainedProbeSeat, RetainedProbeBinding>
+        for ProbeService
+    {
+        crate::vcpu_loop::executor::service::probe_leaf!(RetainedProbeSeat, RetainedProbeBinding);
+        fn operation(
+            &mut self,
+            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
+            loaded: Option<
+                crate::vcpu_loop::executor::carrier::LoadedSeat<
+                    '_,
+                    '_,
+                    RetainedProbeSeat,
+                    RetainedProbeBinding,
+                    Self::Ingress,
+                >,
+            >,
+            op: Self::Operation,
+        ) -> Result<ServicedStop, TrapError> {
+            use crate::vcpu_loop::executor::service::Stopped;
+            let seat = match (loaded, op) {
+                (Some(l), Stopped::Loaded(stop)) => StopSeat::Loaded(l, stop),
+                (None, Stopped::Idle(stop)) => StopSeat::Idle(stop),
+                _ => panic!("probe changed seat"),
+            };
+
+            match seat {
+                StopSeat::Loaded(..) => Ok(ServicedStop::Settled(ExecutorExit::Syscall)),
+                StopSeat::Idle(()) => Ok(ServicedStop::Returned),
+            }
+        }
+    }
+    impl ParkedContextCodec<RetainedProbeSeat, RetainedProbeBinding> for ProbeService {
         type Shared = ();
         type RunExit = ();
         type Ingress = ();
@@ -2194,16 +2226,6 @@ mod non_blocking_outcome_routing_witnesses {
             _ingress: &(),
         ) -> bool {
             false
-        }
-        fn service_stop(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            seat: StopSeat<'_, '_, RetainedProbeSeat, RetainedProbeBinding, ()>,
-        ) -> Result<ServicedStop, TrapError> {
-            match seat {
-                StopSeat::Loaded(..) => Ok(ServicedStop::Settled(ExecutorExit::Syscall)),
-                StopSeat::Idle(()) => Ok(ServicedStop::Returned),
-            }
         }
         fn retarget_loaded_exec(
             &mut self,

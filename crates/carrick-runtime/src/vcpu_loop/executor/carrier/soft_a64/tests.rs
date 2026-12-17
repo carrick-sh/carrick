@@ -1788,7 +1788,7 @@ fn native_owner_cancel(
     let capabilities =
         carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
     let host_signal = Arc::clone(&dispatcher.lock().expect("dispatcher").host_signal);
-    let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+    let mut service = <super::SoftA64ExitService as super::super::ParkedContextCodec<
         SoftA64Seat,
         SoftA64TaskBinding,
     >>::create(&(
@@ -2162,7 +2162,7 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
         let capabilities =
             carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
-        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+        let mut service = <super::SoftA64ExitService as super::super::ParkedContextCodec<
             SoftA64Seat,
             SoftA64TaskBinding,
         >>::create(&(
@@ -2221,7 +2221,7 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
             "OwnerPhysicalWait must install PendingOwnerPhysical"
         );
         ready.store(true, Ordering::Release);
-        let resumed = <super::SoftA64ExitService as super::super::IsaExitService<
+        let resumed = <super::SoftA64ExitService as super::super::ParkedContextCodec<
             SoftA64Seat,
             SoftA64TaskBinding,
         >>::resume_pending_retry(
@@ -2294,7 +2294,7 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         assert!(!shared.table().is_woken(&prepared));
         let capabilities =
             carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
-        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+        let mut service = <super::SoftA64ExitService as super::super::ParkedContextCodec<
             SoftA64Seat,
             SoftA64TaskBinding,
         >>::create(&(
@@ -2383,7 +2383,7 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
         let capabilities =
             carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
-        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+        let mut service = <super::SoftA64ExitService as super::super::ParkedContextCodec<
             SoftA64Seat,
             SoftA64TaskBinding,
         >>::create(&(
