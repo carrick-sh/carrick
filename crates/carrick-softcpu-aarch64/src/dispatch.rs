@@ -92,8 +92,11 @@ impl<'a> BlockMemory<'a> {
     }
 }
 
-/// Checkpoint bound even for a path with no pending event or helper exit:
-/// the one quantum every soft CPU's chained launch shares.
+/// The block bound of a chained launch with the exclusive monitor open (and
+/// the default tenure quantum): such a launch returns to the dispatcher here
+/// even with no pending request or helper exit. A closed-monitor launch is
+/// granted the rest of the run budget instead, and its per-link poll of
+/// [`RunControl`] bounds it (`launch_bound`, #4171).
 pub use carrick_softmmu::block_cache::CHAIN_QUANTUM;
 
 /// Asynchronous requests for a single run seat. A timer provider asserts the
@@ -309,6 +312,11 @@ struct LaunchBound {
 /// stage 2 only under the borrow, which it asks for with a hand-off. So the
 /// run budget (`budget_left`) and the tenure quantum (`until_quantum`) bound
 /// a launch, not a fixed block count.
+///
+/// The polled IRQ is the [`RunControl`] request. No production timer or SGI
+/// sender sets it today: a seat samples its virtual timer and absorbs SGIs
+/// before each `run_controlled` call, so their latency is bounded by the run,
+/// not by a link (#4191).
 ///
 /// The one request a launch cannot see is a hand-off withheld while the
 /// exclusive monitor is open: the poll mask drops it so that each block does
