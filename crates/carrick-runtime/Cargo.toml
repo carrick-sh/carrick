@@ -196,7 +196,6 @@ carrick-vfs = { path = "../carrick-vfs", features = ["test-support"] }
 tempfile.workspace = true
 tokio.workspace = true
 carrick-image = { path = "../carrick-image" }
-carrick-softcpu-aarch64 = { path = "../carrick-softcpu-aarch64" }
 proptest.workspace = true
 static_assertions = "1"
 
