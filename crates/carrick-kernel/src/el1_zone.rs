@@ -4021,7 +4021,8 @@ mod tests {
         // SAFETY: the fixture stands for the host scheduler's running
         // preemption driver for the rest of this test.
         let _fairness =
-            unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver(zone) };
+            unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver(zone) }
+                .expect("fixture owns the zone grant");
         assert!(zone.slot_host_loaded_on_scheduler(slot));
         assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
             slot,
