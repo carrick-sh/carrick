@@ -3666,14 +3666,14 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                 next
             }
             Stopped::Idle(stopped) => {
+                if stopped.switched_current.is_none() && stopped.next.is_ok() {
+                    self.settle_non_syscall_el1_boundary(lane)?;
+                }
                 if stopped.switched_current.is_some()
                     || stopped.service.is_some()
                     || matches!(stopped.next, Err(TrapError::NativeRootExit { .. }))
                 {
                     return Ok(ExecutionStop::Carrier(SoftOperation::Idle(stopped)));
-                }
-                if stopped.next.is_ok() {
-                    self.settle_non_syscall_el1_boundary(lane)?;
                 }
                 return Ok(match stopped.next? {
                     Some(raw) => ExecutionStop::Crossing(raw),
@@ -3899,9 +3899,6 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                 } else {
                     false
                 };
-                if !switched && stopped.next.is_ok() {
-                    self.settle_non_syscall_el1_boundary(lane)?;
-                }
                 if let Some(service) = stopped.service {
                     if !switched {
                         let _ = stopped.next?;
