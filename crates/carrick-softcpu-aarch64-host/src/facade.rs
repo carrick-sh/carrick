@@ -3945,6 +3945,11 @@ impl SoftKickHandle {
         self.seat.sgis.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_requested(&self) -> bool {
+        self.seat.control.requested()
+    }
+
     /// Whether a hand-off request is currently pending on this seat (#3409).
     #[doc(hidden)]
     pub fn handoff_requested(&self) -> bool {

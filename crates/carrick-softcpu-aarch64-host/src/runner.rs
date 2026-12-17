@@ -3134,6 +3134,39 @@ mod tests {
         );
     }
 
+    /// #4208: a cancellation and a scheduling prompt can arrive in either
+    /// order before the first block. The production dispatcher must return
+    /// the cancellation and retain the independent scheduling request. No
+    /// block executor is called before this stop.
+    #[test]
+    fn soft_zone_reschedule_survives_a_concurrent_host_kick() {
+        use carrick_aarch64::{Aarch64Vcpu, vmm::Aarch64Exit};
+
+        for host_first in [false, true] {
+            let (_guard, mut carrier) = boot_fork_stock_witness("/soft-zone-kick");
+            carrier.start_zone().expect("start the root's zone");
+            let engine = carrier.engine.as_mut().expect("booted engine");
+            let handle = engine.kick_handle();
+            assert!(!handle.run_requested());
+            if host_first {
+                carrick_kernel::el1_zone::kick_slot(SOFT_ZONE_SLOT);
+            }
+            carrick_kernel::el1_zone::resched_slot(SOFT_ZONE_SLOT);
+            assert!(handle.run_requested(), "reschedule must interrupt a run");
+            if !host_first {
+                carrick_kernel::el1_zone::kick_slot(SOFT_ZONE_SLOT);
+            }
+            assert!(matches!(
+                Aarch64Vcpu::run(engine.vcpu_mut()),
+                Ok(Aarch64Exit::Kicked)
+            ));
+            assert!(
+                handle.run_requested(),
+                "host cancellation consumed the reschedule (host_first={host_first})"
+            );
+        }
+    }
+
     /// #4141: `ZoneTables::queued_on_cpu(cpu)` sums only the slots bound to
     /// `cpu`. The soft A64 carrier runs guest CPU 0 on `SOFT_ZONE_SLOT`, so
     /// starting its zone, vacating for idle, and reloading a task must publish

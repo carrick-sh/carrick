@@ -106,6 +106,7 @@ vm_free = [
   "carrick-aarch64::stopped_abi::tests::root_exit_authenticates_only_the_stopped_lane_that_wrote_it",
   "carrick-aarch64::stopped_abi::tests::entry_binding_fatal_context_captures_frame_x8_and_queue_head",
   "carrick-softcpu-aarch64-host::facade::tests::soft_current_el_fault_captures_entry_binding_context_and_falls_back_when_unmapped",
+  "carrick-softcpu-aarch64-host::runner::tests::soft_zone_reschedule_survives_a_concurrent_host_kick",
   "carrick-softcpu-aarch64-host::runner::tests::boot_soft_root_applies_stdio_mode_and_refuses_piped (#4078 C3: boot_soft_root wires SoftSingleProcessConfig::stdio using shared StdioMode, streaming under Inherit, capturing under Captured, and refusing Piped)",
   "carrick-cli::debug_soft_run::tests::soft_run_config_uses_inherited_stdio (#4078 C3: carrick debug soft-run selects StdioMode::Inherit matching carrick run; hosted arm64 live-streaming witness carrick-cli::a64_soft_run::soft_run_streams_stdout_and_stderr_before_guest_exit)",
   "carrick-kernel::run_result::tests::native_terminal_exit_keeps_codes_and_names_signals",

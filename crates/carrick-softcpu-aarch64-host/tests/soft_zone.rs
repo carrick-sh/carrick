@@ -431,6 +431,20 @@ fn soft_zone_host_futex_wake_reaches_the_parked_ring_waiter() {
         "the host wake found the waiter"
     );
     assert_eq!(run.exit_code, 0, "the woken wait returns 0");
+    // A placement wakes WFI through the scheduler SGI. Turning that same
+    // request into host work as well strands a returning owner (#4208).
+    let (reschedules, kicks) = run
+        .engine
+        .backend()
+        .with_el1_counters(|c| {
+            (
+                c.irq_taken[carrick_el1_abi::GIC_RESCHED_INTID as usize].load(Ordering::Acquire),
+                c.irq_taken[carrick_el1_abi::GIC_KICK_INTID as usize].load(Ordering::Acquire),
+            )
+        })
+        .expect("retained EL1 counters");
+    assert!(reschedules > 0, "the host wake must reach EL1");
+    assert_eq!(kicks, 0, "a reschedule must not become a host kick");
     assert!(
         elapsed < LONG_WAIT,
         "the wake must end the wait before its {LONG_WAIT:?} timeout ({elapsed:?})"
