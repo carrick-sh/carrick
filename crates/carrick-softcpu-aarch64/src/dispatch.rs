@@ -92,15 +92,14 @@ impl<'a> BlockMemory<'a> {
     }
 }
 
-/// The block bound of a chained launch with the exclusive monitor open (and
-/// the default tenure quantum): such a launch returns to the dispatcher here
-/// even with no pending request or helper exit. A closed-monitor launch is
-/// granted the rest of the run budget instead, and its per-link poll of
-/// [`RunControl`] bounds it (`launch_bound`, #4171).
+/// The maximum block grant for a chained launch with the exclusive monitor
+/// open. Closed-monitor launches use the run and tenure budgets and poll
+/// [`RunControl`] at each link (#4171).
 pub use carrick_softmmu::block_cache::CHAIN_QUANTUM;
 
-/// Asynchronous requests for a single run seat. A timer provider asserts the
-/// IRQ request when its deadline is reached; the dispatcher owns delivery.
+/// Asynchronous requests for a single run seat. The dispatcher owns delivery.
+/// The soft AArch64 facade handles virtual timers and SGIs at the run
+/// boundary (#4191).
 #[derive(Default)]
 pub struct RunControl(AtomicU8);
 
@@ -128,6 +127,8 @@ impl RunControl {
         self.0.fetch_and(!Self::HANDOFF, Ordering::AcqRel);
     }
 
+    /// Request an IRQ at a dispatcher boundary with IRQs unmasked. The
+    /// synthetic IRQ witnesses use this request.
     pub fn request_irq(&self) {
         self.0.fetch_or(Self::IRQ, Ordering::Release);
     }
