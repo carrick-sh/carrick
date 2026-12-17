@@ -34,9 +34,17 @@ static HOST_FAIRNESS_TOKENS: AtomicU64 = AtomicU64::new(1);
 /// }
 /// ```
 ///
-/// ```compile_fail,E0599
-/// fn duplicate(owner: &carrick_kernel::kernel::HostFairnessOwner) {
-///     let _copy = owner.clone();
+/// ```compile_fail,E0382
+/// fn duplicate(owner: carrick_kernel::kernel::HostFairnessOwner) {
+///     drop(owner);
+///     drop(owner);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn cloneable<T: Clone>() {}
+/// fn duplicate() {
+///     cloneable::<carrick_kernel::kernel::HostFairnessOwner>();
 /// }
 /// ```
 #[must_use = "dropping the claim hands fairness back to EL1's slice clock"]
