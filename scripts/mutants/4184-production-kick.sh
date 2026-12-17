@@ -56,6 +56,29 @@ grep -F -q "test result: ok. 1 passed" "$log" || {
 }
 echo "PASS baseline $test"
 
+# The witness races two threads (the driver's kick against the native chain),
+# so it must hold under load: 10 runs beside one busy loop per CPU.
+export CARRICK_ALLOW_LOAD=1
+hogs=()
+stop_hogs() { for pid in "${hogs[@]+"${hogs[@]}"}"; do kill "$pid" 2>/dev/null || true; done; hogs=(); }
+trap 'stop_hogs; restore' EXIT
+for _ in $(seq "$(nproc)"); do
+    bash -c 'while :; do :; done' &
+    hogs+=("$!")
+done
+loaded=0
+for run in $(seq 1 10); do
+    log="$logs/load-$run.log"
+    if witness > "$log" 2>&1 && grep -F -q "test result: ok. 1 passed" "$log"; then
+        loaded=$((loaded + 1))
+    else
+        echo "LOAD-FAILED run $run (log: $log)"; tail -30 "$log"
+    fi
+done
+stop_hogs
+echo "LOAD $loaded/10 green beside $(nproc) busy loops"
+[ "$loaded" -eq 10 ] || exit 1
+
 failed=0
 mutant() {
     local name=$1 file=$2 expected=$3 from=$4 to=$5 log="$logs/$1.log" rc=0
