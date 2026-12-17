@@ -2065,8 +2065,11 @@ mod non_blocking_outcome_routing_witnesses {
         fn physical_slot(&self) -> Option<CpuId> {
             None
         }
-        fn can_save_loaded_leader(&self, _task: u64) -> Result<bool, TrapError> {
-            Ok(true)
+        fn leader_save_point(
+            &self,
+            _task: u64,
+        ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+            Ok(carrick_hal::carrier::stop::LeaderSavePoint::Saveable)
         }
         fn prepare_entry(&mut self) -> Result<(), TrapError> {
             Ok(())
