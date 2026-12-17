@@ -2777,10 +2777,11 @@ impl ThreadLifecyclePage {
     }
 
     /// Shared state-machine transition for host `stock`, ring `stock_ring_entry`,
-    /// and `Lifecycle::reserve_stock`: validates index and stockable entry state
-    /// before claiming host stock (when `claim_host`), performs the `Stocking`
-    /// CAS, and (when `payload` is `Some`) publishes the entry's identity/control
-    /// and moves `Stocking -> Reserved` (#4118).
+    /// and `Lifecycle::reserve_stock`: validates index and stockable entry state,
+    /// wins the `Stocking` CAS, then claims host stock (when `claim_host`,
+    /// restoring the entry exactly if a ring owner refuses it), and (when
+    /// `payload` is `Some`) publishes the entry's identity/control and moves
+    /// `Stocking -> Reserved` (#4118).
     ///
     /// Host `stock` / `reserve_stock` intentionally do not check the gate: under
     /// Carrick's Dekker lifecycle protocol, host replenishment may race a closing
@@ -2809,10 +2810,11 @@ impl ThreadLifecyclePage {
         ) {
             return Err(TransitionError::WrongState(state));
         }
-        if claim_host && !self.try_claim_host_stock() {
-            return Err(TransitionError::GateClosed(GateState::HostOnly));
-        }
         let next = generation + 1;
+        // The entry CAS is the last validation, and it mutates nothing when it
+        // loses: only a won `Stocking` custody may claim host stock ownership,
+        // so a lost CAS can never leave the page host-claimed with nothing
+        // stocked (validate, then mutate).
         e.state
             .compare_exchange(
                 cur,
@@ -2821,6 +2823,19 @@ impl ThreadLifecyclePage {
                 Ordering::Acquire,
             )
             .map_err(|now| TransitionError::WrongState(unpack(now).1))?;
+        if claim_host && !self.try_claim_host_stock() {
+            // A ring stock admission owns or is claiming the page. This call
+            // holds the entry's exclusive `Stocking` custody and issued no
+            // reference to `next`: give the entry back byte-identical.
+            let restored = e.state.compare_exchange(
+                pack(next, EntryState::Stocking),
+                cur,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            debug_assert!(restored.is_ok(), "Stocking custody is exclusive");
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
         let reference = EntryRef::new(index as u32, next);
         if let Some((identity, control_va)) = payload {
             e.tid.store(identity.tid, Ordering::Relaxed);
