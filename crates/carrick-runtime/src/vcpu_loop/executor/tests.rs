@@ -1913,7 +1913,7 @@ impl PersistentExecutor for FakeExecutor {
     }
 }
 
-pub(super) fn bootstrap(pid: i32) -> (Arc<Kernel>, KernelContext) {
+fn bootstrap(pid: i32) -> (Arc<Kernel>, KernelContext) {
     let input = RootBootstrap::for_reference_model(
         pid,
         ThreadId::synthetic_for_tests(pid),

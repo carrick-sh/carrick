@@ -26,8 +26,8 @@
 //!
 //! Nothing therefore has to find and break links when a block dies. What a
 //! chain must still bound is how long it runs between checks for asynchronous
-//! work (kicks, interrupts, timers) that its per-link check does not see:
-//! [`CHAIN_QUANTUM`] is that bound.
+//! work. The dispatchers use [`CHAIN_QUANTUM`] where a request requires a
+//! bounded return from the chain.
 
 use crate::slow_path::LinkDropCause;
 use crate::tlb::VaMatch;
@@ -41,15 +41,13 @@ use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The most blocks one chained launch runs before the dispatcher polls for
-/// asynchronous work its per-link check does not see. Shared by the soft x86
-/// and soft AArch64 dispatchers.
+/// A checkpoint budget shared by the soft x86 and soft AArch64 dispatchers.
 ///
-/// Soft x86 polls its timer only between launches, so it bounds every
-/// launch. Soft AArch64 polls kicks, IRQs and due hand-offs at every link and
-/// meets every other source at a handler that ends the launch, so it bounds
-/// only a launch that runs with a hand-off withheld under an open exclusive
-/// monitor (#4171); its other launches end at the run budget or the tenure.
+/// Soft x86 checks its timer between launches, so this caps every launch.
+/// Soft AArch64 uses it while the exclusive monitor is open to bound a
+/// withheld hand-off (#4171). Closed-monitor launches use the run and tenure
+/// budgets. The facade samples virtual timers and absorbs SGIs between runs
+/// (#4191).
 pub const CHAIN_QUANTUM: u64 = 256;
 
 /// The chained launch bound an owner uses: [`CHAIN_QUANTUM`], or one block
