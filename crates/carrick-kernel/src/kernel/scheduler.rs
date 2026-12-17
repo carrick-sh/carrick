@@ -6212,10 +6212,10 @@ impl Scheduler {
     fn claim_host_fairness(driver: &RunningDriver<'_>) -> Result<(), PreemptionDriverError> {
         let scheduler = driver.scheduler();
         let mut preemption = scheduler.preemption.lock();
-        if !preemption.is_driver_attached()
-            || preemption.is_shutdown()
-            || scheduler.queue.inner.lifecycle() != QueueLifecycle::Open
-        {
+        if scheduler.queue.inner.lifecycle() != QueueLifecycle::Open {
+            return Err(PreemptionDriverError::SchedulerClosed);
+        }
+        if !preemption.is_driver_attached() || preemption.is_shutdown() {
             return Err(PreemptionDriverError::NotAttached);
         }
         if preemption.host_fairness.is_none() {
@@ -12491,7 +12491,7 @@ mod tests {
                 // scheduler's closed run queue still cannot serve fairness.
                 assert!(matches!(
                     crate::kernel::PreemptionDriver::start_with(Arc::clone(&closing), true),
-                    Err(crate::kernel::PreemptionDriverError::NotAttached)
+                    Err(crate::kernel::PreemptionDriverError::SchedulerClosed)
                 ));
                 assert!(
                     !bit(),
@@ -12505,7 +12505,7 @@ mod tests {
                 closed.close();
                 assert!(matches!(
                     crate::kernel::PreemptionDriver::start_with(Arc::clone(&closed), true),
-                    Err(crate::kernel::PreemptionDriverError::NotAttached)
+                    Err(crate::kernel::PreemptionDriverError::SchedulerClosed)
                 ));
                 assert!(
                     !bit(),

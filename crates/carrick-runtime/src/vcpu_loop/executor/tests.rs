@@ -9185,17 +9185,67 @@ fn preemption_driver_duplicate_attachment_fails_with_typed_error() {
 }
 
 #[test]
+fn preemption_driver_foreign_zone_claim_refuses_pool_before_workers() {
+    if crate::carrier::tests::isolated_fixture_process(&[("CARRICK_FAIR_PREEMPTION", "1")]) {
+        return;
+    }
+    use carrick_el1_abi::SlotId;
+    use carrick_sched_core::OwedPasses;
+
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+    let region = carrick_test_support::TestEl1Region::zeroed();
+    let _published = host_globals.publish_el1_region(region.as_ptr());
+    let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+    let slot = SlotId::new(0);
+    zone.drive(slot, 1, &OwedPasses::new());
+    zone.publish_slot(slot, 0x4142_8000, Some(0), 0, &OwedPasses::new());
+
+    let (owner_kernel, _owner_root) = bootstrap(68_122);
+    let owner = Arc::new(single_cpu_scheduler(owner_kernel));
+    let mut driver = PreemptionDriver::start(Arc::clone(&owner)).expect("owner driver starts");
+    assert!(zone.slot_host_fairness_owner(slot));
+
+    let (foreign_kernel, _foreign_root) = bootstrap(68_123);
+    let foreign = Arc::new(single_cpu_scheduler(foreign_kernel));
+    let factory = Arc::new(FakeFactory::default());
+    let error = ExecutorPool::start(
+        config(1),
+        Arc::clone(&foreign),
+        Arc::clone(&factory),
+        Arc::clone(&factory),
+        ExecutorBoundaryAudit::production(),
+    )
+    .expect_err("foreign pool must not start without a fairness driver");
+    assert_eq!(
+        error.driver_error(),
+        Some(&PreemptionDriverError::FairnessZoneClaimed)
+    );
+    assert_eq!(factory.create_calls.load(Ordering::SeqCst), 0);
+    assert!(!foreign.is_preemption_driver_attached());
+    assert_eq!(Arc::strong_count(&foreign), 1, "refused worker is joined");
+    assert!(
+        zone.slot_host_fairness_owner(slot),
+        "foreign refusal leaves the owner bit intact"
+    );
+
+    driver.shutdown();
+    assert!(!zone.slot_host_fairness_owner(slot));
+}
+
+#[test]
 fn preemption_driver_close_before_start_shuts_down_cleanly() {
     let (kernel, _root) = bootstrap(68_101);
     let scheduler = Arc::new(Scheduler::new(kernel));
 
     scheduler.close();
 
-    let mut driver = PreemptionDriver::start(Arc::clone(&scheduler))
-        .expect("preemption driver starts on closed scheduler");
-
-    driver.shutdown();
+    assert!(matches!(
+        PreemptionDriver::start(Arc::clone(&scheduler)),
+        Err(PreemptionDriverError::SchedulerClosed)
+    ));
     assert!(!scheduler.is_preemption_driver_attached());
+    assert_eq!(Arc::strong_count(&scheduler), 1, "refused worker is joined");
 }
 
 // The running task remains owned by this test until shutdown is observed.

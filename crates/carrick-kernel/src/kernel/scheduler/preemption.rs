@@ -219,6 +219,8 @@ pub enum PreemptionDriverError {
     /// may own host fairness (`HostFairnessOwner`).
     #[error("no running preemption driver is attached to this scheduler")]
     NotAttached,
+    #[error("the scheduler is closed to preemption driver work")]
+    SchedulerClosed,
     #[error("another preemption driver owns this zone's host fairness")]
     FairnessZoneClaimed,
 }
