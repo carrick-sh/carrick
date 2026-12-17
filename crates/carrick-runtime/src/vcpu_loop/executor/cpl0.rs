@@ -62,9 +62,10 @@ use super::carrier::forward::{
     settle_shared_futex_outcome,
 };
 use super::carrier::{
-    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane,
-    ServicedStop, StopSeat,
+    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaTaskBinding, Lane, LoadedSeat,
+    ParkedContextCodec, ServicedStop,
 };
+use crate::vcpu_loop::executor::service::{ExecutionStop, IsaLeaf, Stopped};
 use crate::vcpu_loop::executor::{
     ExecBindingReplacement, ExecBindingTransition, ExecSuccessorCustody, PersistentTaskBinding,
     TaskBindingDirectory, TaskBindingResolver, TaskLoadIdentity,
@@ -1194,8 +1195,192 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardBinding<ProductionCpuLease<M,
     }
 }
 
+impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaLeaf<ProductionCpuLease<M, Mem>, Cpl0TaskBinding>
+    for Cpl0ExitService<M, Mem>
+{
+    type Crossing = Option<TaskIdentity>;
+    type Fault = u32;
+    type Operation = CarrierRunExit;
+    fn decode(
+        &mut self,
+        lane: &mut Cpl0Lane<M, Mem>,
+        loaded: Option<
+            &mut LoadedSeat<'_, '_, ProductionCpuLease<M, Mem>, Cpl0TaskBinding, Cpl0Ingress>,
+        >,
+        stopped: Stopped<ProductionCpuLease<M, Mem>>,
+    ) -> Result<ExecutionStop<Self::Crossing, u32, CarrierRunExit>, TrapError> {
+        let (exit, forward_task) = match stopped {
+            Stopped::Idle(stopped) => {
+                // The exit the shared issuer's next verdict follows: #4010's witness
+                // tells a kicked idle peer from one that left to be served.
+                #[cfg(feature = "carrier-pool-test-control")]
+                tracing::trace!(
+                    target: "carrick::idle_stop",
+                    slot_id = lane.seat().physical_slot().map_or(u64::MAX, |slot| u64::from(slot.raw())),
+                    kick = matches!(stopped, CarrierRunExit::Kick),
+                    stopped = ?stopped,
+                    "idle CPL0 peer stopped"
+                );
+                (stopped, None)
+            }
+            Stopped::Loaded(stopped) => {
+                let seat = loaded
+                    .ok_or_else(|| TrapError::Hypervisor("CPL0 loaded stop lost custody".into()))?;
+                // The guest may have changed its mask or dispositions during
+                // this run. A forwarded wait enrolls after this boundary, so
+                // its host readiness mirror must reflect the retained native
+                // owner before enrollment.
+                if let Some(owner) = lane.seat().loaded_ring_owner_control(seat.task)? {
+                    let _ = cpl0_host_ingress_target(&seat.ingress.context, owner, seat.generation);
+                }
+                #[cfg(feature = "carrier-pool-test-control")]
+                if let Some(armed) = seat.ingress.armed_off_root.take() {
+                    self.observe_off_root_kick(lane, seat.task, armed, &stopped)?;
+                }
+                // A syscall trap forwards for the task the stop's snapshot
+                // names.
+                let forward_task = stopped
+                    .state
+                    .as_ref()
+                    .map_or(seat.task, |state| state.binding().task());
+                (stopped.exit, Some(forward_task))
+            }
+        };
+
+        Ok(match exit {
+            doorbell @ CarrierRunExit::PhysicalDoorbell { .. } => ExecutionStop::Carrier(doorbell),
+            CarrierRunExit::SyscallTrap => ExecutionStop::Crossing(forward_task),
+            CarrierRunExit::Kick => ExecutionStop::Kick,
+            CarrierRunExit::FaultDoorbellWord(first) => ExecutionStop::Fault(first),
+            CarrierRunExit::Halt => ExecutionStop::Halt,
+            other @ CarrierRunExit::FaultException { .. } => {
+                return Err(TrapError::Hypervisor(if forward_task.is_some() {
+                    "unexpected KVM task exit".into()
+                } else {
+                    format!("idle CPL0 peer needs a host task handback: {other:?}")
+                }));
+            }
+        })
+    }
+    fn crossing(
+        &mut self,
+        lane: &mut Cpl0Lane<M, Mem>,
+        loaded: Option<
+            &mut LoadedSeat<'_, '_, ProductionCpuLease<M, Mem>, Cpl0TaskBinding, Cpl0Ingress>,
+        >,
+        frame: Self::Crossing,
+    ) -> Result<ExecutorExit, TrapError> {
+        match (loaded, frame) {
+            (Some(seat), Some(task)) => {
+                self.service_syscall_trap(lane, task, seat.exited, Some(seat.submission))
+            }
+            (None, None) => {
+                let exited = lane.charge_idle_stop()?;
+                let task = lane.seat_mut().idle_peer_task()?;
+                self.service_syscall_trap(lane, task, exited, None)
+            }
+            _ => Err(TrapError::Hypervisor("CPL0 crossing changed venue".into())),
+        }
+    }
+    fn fault(
+        &mut self,
+        lane: &mut Cpl0Lane<M, Mem>,
+        loaded: Option<
+            &mut LoadedSeat<'_, '_, ProductionCpuLease<M, Mem>, Cpl0TaskBinding, Cpl0Ingress>,
+        >,
+        first: u32,
+    ) -> Result<ExecutorExit, TrapError> {
+        let (stopped_seat, exits) = match &loaded {
+            Some(seat) => (StoppedSeat::Loaded(seat.task), seat.exited),
+            None => {
+                let exits = lane.charge_idle_stop()?;
+                // The record's later words are separate entries, each
+                // armed on its own: retire the idle arm first, because
+                // the CPU holds one live arm at a time.
+                lane.disarm_idle();
+                (StoppedSeat::IdlePeer, exits)
+            }
+        };
+        let record = lane.seat_mut().capture_fault_record(stopped_seat, first)?;
+        lane.publish_exit(InitialProcessExit::Fault { record, exits })?;
+
+        Ok(ExecutorExit::Exited)
+    }
+    fn operation(
+        &mut self,
+        lane: &mut Cpl0Lane<M, Mem>,
+        loaded: Option<
+            LoadedSeat<'_, '_, ProductionCpuLease<M, Mem>, Cpl0TaskBinding, Cpl0Ingress>,
+        >,
+        doorbell: CarrierRunExit,
+    ) -> Result<ServicedStop, TrapError> {
+        let bound = loaded.as_ref().map(|seat| (seat.task, seat.binding));
+        let status = self.service_doorbell(lane, bound, &doorbell)?;
+        if loaded.is_some() {
+            lane.scheduler().poke_executor_control();
+        }
+        if let Some(status) = status {
+            let exits = loaded
+                .as_ref()
+                .map_or_else(|| lane.total_exits(), |seat| seat.exited);
+            lane.publish_exit(initial_process_exit(status, exits))?;
+            return Ok(if loaded.is_some() {
+                ServicedStop::Settled(ExecutorExit::Exited)
+            } else {
+                ServicedStop::Returned
+            });
+        }
+        let Some(seat) = loaded else {
+            #[cfg(feature = "carrier-pool-test-control")]
+            self.maybe_inject_death_after_exec_seal(lane)?;
+            return Ok(ServicedStop::Returned);
+        };
+        let Some(settled) = lane.seat_mut().take_root_exec_settlement() else {
+            #[cfg(feature = "carrier-pool-test-control")]
+            {
+                self.maybe_inject_death_after_exec_seal(lane)?;
+                if let CarrierRunExit::PhysicalDoorbell { port, .. } = &doorbell {
+                    self.maybe_arm_off_root_kick_after_doorbell(lane, *port, seat.binding.arch())?;
+                }
+            }
+            return Ok(ServicedStop::Settled(ExecutorExit::ResumeEl1));
+        };
+        // The run root's exec settled on this lane (#2142): its Kernel
+        // half commits now, and the worker retargets the root before
+        // this CPU enters the guest again.
+        let killed = {
+            let dispatcher = self
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("CPL0 dispatcher poisoned".into()))?;
+            root_exec::serve_root_exec(
+                &dispatcher,
+                seat.binding,
+                settled,
+                seat.submission,
+                #[cfg(feature = "carrier-pool-test-control")]
+                self.inject_root_exec_fail_past_no_return,
+            )?
+        };
+        let Some(killed) = killed else {
+            return Ok(ServicedStop::Settled(ExecutorExit::ResumeEl1));
+        };
+        let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
+        tracing::error!(
+            target: "carrick::exec",
+            cause = %killed.cause,
+            "x86 root exec failed past its point of no return"
+        );
+        lane.publish_exit(InitialProcessExit::signaled(
+            signal.number() as u8,
+            killed.core,
+            seat.exited,
+        ))?;
+        Ok(ServicedStop::Settled(ExecutorExit::Exited))
+    }
+}
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
-    IsaExitService<ProductionCpuLease<M, Mem>, Cpl0TaskBinding> for Cpl0ExitService<M, Mem>
+    ParkedContextCodec<ProductionCpuLease<M, Mem>, Cpl0TaskBinding> for Cpl0ExitService<M, Mem>
 {
     type Shared = Cpl0ServiceShared;
     type RunExit = InitialProcessExit;
@@ -1334,161 +1519,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             ingress.armed_off_root = self.arm_pending_off_root_kick_on_entry(lane)?;
         }
         Ok(())
-    }
-
-    fn service_stop(
-        &mut self,
-        lane: &mut Cpl0Lane<M, Mem>,
-        seat: StopSeat<'_, '_, ProductionCpuLease<M, Mem>, Cpl0TaskBinding, Cpl0Ingress>,
-    ) -> Result<ServicedStop, TrapError> {
-        let (exit, loaded) = match seat {
-            StopSeat::Idle(stopped) => {
-                // The exit the shared issuer's next verdict follows: #4010's witness
-                // tells a kicked idle peer from one that left to be served.
-                #[cfg(feature = "carrier-pool-test-control")]
-                tracing::trace!(
-                    target: "carrick::idle_stop",
-                    slot_id = lane.seat().physical_slot().map_or(u64::MAX, |slot| u64::from(slot.raw())),
-                    kick = matches!(stopped, CarrierRunExit::Kick),
-                    stopped = ?stopped,
-                    "idle CPL0 peer stopped"
-                );
-                (stopped, None)
-            }
-            StopSeat::Loaded(seat, stopped) => {
-                // The guest may have changed its mask or dispositions during
-                // this run. A forwarded wait enrolls after this boundary, so
-                // its host readiness mirror must reflect the retained native
-                // owner before enrollment.
-                if let Some(owner) = lane.seat().loaded_ring_owner_control(seat.task)? {
-                    let _ = cpl0_host_ingress_target(&seat.ingress.context, owner, seat.generation);
-                }
-                #[cfg(feature = "carrier-pool-test-control")]
-                let mut seat = seat;
-                #[cfg(feature = "carrier-pool-test-control")]
-                if let Some(armed) = seat.ingress.armed_off_root.take() {
-                    self.observe_off_root_kick(lane, seat.task, armed, &stopped)?;
-                }
-                // A syscall trap forwards for the task the stop's snapshot
-                // names.
-                let forward_task = stopped
-                    .state
-                    .as_ref()
-                    .map_or(seat.task, |state| state.binding().task());
-                (stopped.exit, Some((seat, forward_task)))
-            }
-        };
-        // What a stop that published the run's terminal yields on its seat.
-        let published = |loaded: &Option<_>, idle: ServicedStop| {
-            loaded
-                .as_ref()
-                .map_or(idle, |_| ServicedStop::Settled(ExecutorExit::Exited))
-        };
-        match exit {
-            doorbell @ CarrierRunExit::PhysicalDoorbell { .. } => {
-                let bound = loaded.as_ref().map(|(seat, _)| (seat.task, seat.binding));
-                let status = self.service_doorbell(lane, bound, &doorbell)?;
-                if loaded.is_some() {
-                    lane.scheduler().poke_executor_control();
-                }
-                if let Some(status) = status {
-                    let exits = loaded
-                        .as_ref()
-                        .map_or_else(|| lane.total_exits(), |(seat, _)| seat.exited);
-                    lane.publish_exit(initial_process_exit(status, exits))?;
-                    return Ok(published(&loaded, ServicedStop::Returned));
-                }
-                let Some((seat, _)) = loaded else {
-                    #[cfg(feature = "carrier-pool-test-control")]
-                    self.maybe_inject_death_after_exec_seal(lane)?;
-                    return Ok(ServicedStop::Returned);
-                };
-                let Some(settled) = lane.seat_mut().take_root_exec_settlement() else {
-                    #[cfg(feature = "carrier-pool-test-control")]
-                    {
-                        self.maybe_inject_death_after_exec_seal(lane)?;
-                        if let CarrierRunExit::PhysicalDoorbell { port, .. } = &doorbell {
-                            self.maybe_arm_off_root_kick_after_doorbell(
-                                lane,
-                                *port,
-                                seat.binding.arch(),
-                            )?;
-                        }
-                    }
-                    return Ok(ServicedStop::Settled(ExecutorExit::ResumeEl1));
-                };
-                // The run root's exec settled on this lane (#2142): its Kernel
-                // half commits now, and the worker retargets the root before
-                // this CPU enters the guest again.
-                let killed = {
-                    let dispatcher = self
-                        .dispatcher
-                        .lock()
-                        .map_err(|_| TrapError::Hypervisor("CPL0 dispatcher poisoned".into()))?;
-                    root_exec::serve_root_exec(
-                        &dispatcher,
-                        seat.binding,
-                        settled,
-                        seat.submission,
-                        #[cfg(feature = "carrier-pool-test-control")]
-                        self.inject_root_exec_fail_past_no_return,
-                    )?
-                };
-                let Some(killed) = killed else {
-                    return Ok(ServicedStop::Settled(ExecutorExit::ResumeEl1));
-                };
-                let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
-                tracing::error!(
-                    target: "carrick::exec",
-                    cause = %killed.cause,
-                    "x86 root exec failed past its point of no return"
-                );
-                lane.publish_exit(InitialProcessExit::signaled(
-                    signal.number() as u8,
-                    killed.core,
-                    seat.exited,
-                ))?;
-                Ok(ServicedStop::Settled(ExecutorExit::Exited))
-            }
-            CarrierRunExit::SyscallTrap => match loaded {
-                Some((seat, forward_task)) => self
-                    .service_syscall_trap(lane, forward_task, seat.exited, Some(seat.submission))
-                    .map(ServicedStop::Settled),
-                None => {
-                    let exited = lane.charge_idle_stop()?;
-                    let task = lane.seat_mut().idle_peer_task()?;
-                    self.service_syscall_trap(lane, task, exited, None)?;
-                    Ok(ServicedStop::Returned)
-                }
-            },
-            // A loaded seat's reschedule rule decides; the shared idle issuer
-            // reads the stopped physical peer's zone and owes a guest KICK
-            // reentry if the slot still has an owner.
-            CarrierRunExit::Kick => Ok(ServicedStop::Returned),
-            CarrierRunExit::FaultDoorbellWord(first) => {
-                let (stopped_seat, exits) = match &loaded {
-                    Some((seat, _)) => (StoppedSeat::Loaded(seat.task), seat.exited),
-                    None => {
-                        let exits = lane.charge_idle_stop()?;
-                        // The record's later words are separate entries, each
-                        // armed on its own: retire the idle arm first, because
-                        // the CPU holds one live arm at a time.
-                        lane.disarm_idle();
-                        (StoppedSeat::IdlePeer, exits)
-                    }
-                };
-                let record = lane.seat_mut().capture_fault_record(stopped_seat, first)?;
-                lane.publish_exit(InitialProcessExit::Fault { record, exits })?;
-                Ok(published(&loaded, ServicedStop::Unsupported))
-            }
-            CarrierRunExit::Halt if loaded.is_none() => Ok(ServicedStop::Unsupported),
-            other @ (CarrierRunExit::FaultException { .. } | CarrierRunExit::Halt) => {
-                Err(TrapError::Hypervisor(match loaded {
-                    Some(_) => "unexpected KVM task exit".into(),
-                    None => format!("idle CPL0 peer needs a host task handback: {other:?}"),
-                }))
-            }
-        }
     }
 
     fn retarget_loaded_exec(

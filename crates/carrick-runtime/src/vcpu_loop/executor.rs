@@ -56,6 +56,7 @@ pub use pool::*;
 // entry (`carrier::soft_a64::run_soft_a64_root`); its seat, binding and
 // service traits stay crate-private.
 pub mod carrier;
+mod service;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) mod cpl0;
@@ -1941,43 +1942,7 @@ fn next_runnable<F: PersistentExecutor>(
             drop(idle_wait);
             let waited = waited.map_err(NextError::from_idle_error)?;
             let waited = settle_owed_guest_idle(backend, kick, waited)?;
-            // A ring-owned member running while this seat was idle may have
-            // entered Closing (`page.exit_wait().is_some()`); wake every
-            // host-blocked member so it can publish its retirement receipt
-            // (#4118).
-            crate::vcpu_loop::threads::wake_closing_tasks_on_idle_exit(scheduler)
-                .map_err(|error| NextError::Fatal(error.to_string()))?;
-            match waited {
-                GuestIdleExit::DeferEntry(wait) => {
-                    return wait_for_idle_admission(wait, kick, || {
-                        Ok(match scheduler.try_take(registration)? {
-                            Some(running) => ZoneProbe::Consumed(Some(running)),
-                            None => ZoneProbe::Empty,
-                        })
-                    });
-                }
-                GuestIdleExit::Idle(_settled) => return Ok(None),
-                GuestIdleExit::Service(service) => {
-                    service
-                        .finish(scheduler.kernel())
-                        .map_err(|error| NextError::Fatal(error.to_string()))?;
-                    return Ok(None);
-                }
-                GuestIdleExit::RootExit(exit) => {
-                    deliver_idle_root_exit(scheduler, &exit)?;
-                    return Ok(None);
-                }
-                GuestIdleExit::NativeMemberForwardUnsupported(refusal) => {
-                    return Err(NextError::Fatal(refusal.to_string()));
-                }
-                GuestIdleExit::Unsupported => {}
-                GuestIdleExit::OwedKick(owed) => {
-                    return Err(NextError::Fatal(format!(
-                        "physical idle lane leaked an owed KICK past reentry: phase={:?}",
-                        owed.phase()
-                    )));
-                }
-            }
+            return finish_guest_idle(scheduler, backend, registration, kick, None, waited);
         }
         // A vCPU with no guest idle entry is out of the guest for this whole
         // wait: its slot lends its timed parks to the CPUs in the guest
@@ -2021,14 +1986,38 @@ fn next_runnable<F: PersistentExecutor>(
     backend.disarm_guest_idle();
     drop(idle_wait);
     let waited = waited.map_err(NextError::from_idle_error)?;
-    // A ring-owned member running while this seat was idle may have entered
-    // Closing (`page.exit_wait().is_some()`); wake every host-blocked member
-    // across Soft A64 and HVF so it can publish its retirement receipt (#4118).
+    finish_guest_idle(
+        scheduler,
+        backend,
+        registration,
+        kick,
+        Some((zone, slot)),
+        waited,
+    )
+}
+
+/// Physical reentry has already settled all owed kicks. Only the admission
+/// probe and timer lending on an unsupported lane depend on the venue.
+fn finish_guest_idle<F: PersistentExecutor>(
+    scheduler: &Arc<Scheduler>,
+    backend: &F,
+    registration: &carrick_kernel::kernel::ExecutorRegistration,
+    kick: &WorkerKick,
+    zone: Option<(&carrick_el1_abi::ZoneTables, carrick_el1_abi::SlotId)>,
+    waited: GuestIdleExit,
+) -> Result<Option<carrick_kernel::kernel::RunnableThread>, NextError> {
     crate::vcpu_loop::threads::wake_closing_tasks_on_idle_exit(scheduler)
         .map_err(|error| NextError::Fatal(error.to_string()))?;
     match waited {
         GuestIdleExit::DeferEntry(wait) => wait_for_idle_admission(wait, kick, || {
-            probe_zone_runnable(scheduler, zone, slot, registration)
+            if let Some((zone, slot)) = zone {
+                probe_zone_runnable(scheduler, zone, slot, registration)
+            } else {
+                Ok(match scheduler.try_take(registration)? {
+                    Some(running) => ZoneProbe::Consumed(Some(running)),
+                    None => ZoneProbe::Empty,
+                })
+            }
         }),
         GuestIdleExit::Idle(_settled) => Ok(None),
         GuestIdleExit::Service(service) => {
@@ -2044,7 +2033,18 @@ fn next_runnable<F: PersistentExecutor>(
         GuestIdleExit::NativeMemberForwardUnsupported(refusal) => {
             Err(NextError::Fatal(refusal.to_string()))
         }
-        GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
+        GuestIdleExit::Unsupported => {
+            if zone.is_none()
+                && let Some(slot) = backend.carrier_away_slot()
+            {
+                scheduler.kernel().lend_carrier_slot_timers(slot);
+            }
+            Ok(Some(scheduler.take(registration)?))
+        }
+        GuestIdleExit::OwedKick(owed) if zone.is_none() => Err(NextError::Fatal(format!(
+            "physical idle lane leaked an owed KICK past reentry: phase={:?}",
+            owed.phase()
+        ))),
         GuestIdleExit::OwedKick(owed) => Err(NextError::Fatal(format!(
             "zone idle lane returned a physical owed KICK: phase={:?}",
             owed.phase()
