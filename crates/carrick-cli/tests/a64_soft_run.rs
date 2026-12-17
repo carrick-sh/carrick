@@ -443,6 +443,60 @@ fn soft_run_bounded_inner(
         Some(status) => (status.code(), None),
         None => {
             let threads = stalled_threads(child.id(), Duration::from_millis(500));
+            // DIAGNOSTIC ONLY (never lands, #4189): sample the stalled guest's
+            // soft CPU state (pc, pstate, EL1 registers) from the carrier's
+            // run_inner frame with gdb, and record the Go toolchain version.
+            let script = std::env::temp_dir().join(format!("guest-pc-{}.py", child.id()));
+            std::fs::write(
+                &script,
+                "import gdb, time\n\
+                 for i in range(12):\n\
+                 \x20   gdb.execute('interrupt') if False else None\n\
+                 \x20   for t in gdb.selected_inferior().threads():\n\
+                 \x20       if 'executo' not in (t.name or ''):\n\
+                 \x20           continue\n\
+                 \x20       t.switch()\n\
+                 \x20       f = gdb.newest_frame()\n\
+                 \x20       while f is not None:\n\
+                 \x20           n = f.name() or ''\n\
+                 \x20           if 'run_inner' in n:\n\
+                 \x20               st = f.read_var('cpu').dereference()\n\
+                 \x20               print('SAMPLE', i, 'pc', st['pc'], 'pstate', st['pstate'], 'sp_el0', st['sp_el0'])\n\
+                 \x20               print('EL1REGS', i, st['el1'])\n\
+                 \x20               break\n\
+                 \x20           f = f.older()\n\
+                 \x20   gdb.execute('detach')\n\
+                 \x20   time.sleep(0.25)\n\
+                 \x20   gdb.execute('attach %d' % PID)\n",
+            )
+            .ok();
+            let _ = std::fs::write(
+                &script,
+                std::fs::read_to_string(&script)
+                    .unwrap_or_default()
+                    .replace("PID", &child.id().to_string()),
+            );
+            let gdb = std::process::Command::new("sudo")
+                .args([
+                    "-n",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "command -v gdb >/dev/null || {{ apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq gdb >/dev/null 2>&1; }}; gdb -p {} -batch -nx -x {} 2>&1 | grep -E '^(SAMPLE|EL1REGS|Python|Error|Traceback)' | head -60",
+                        child.id(),
+                        script.display()
+                    ),
+                ])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_else(|error| format!("no gdb: {error}"));
+            let go_version = std::process::Command::new(go_tool())
+                .arg("version")
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            let threads =
+                format!("{threads}\nGUEST SAMPLES ({go_version}):\n{gdb}\nEND GUEST SAMPLES\n");
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
@@ -875,7 +929,7 @@ fn soft_run_static_go_os_pipe_netpoller_roundtrip_exits_zero() {
 fn soft_run_static_go_big_rat_huge_exponents_exit_zero() {
     let rootfs = go_fixture_rootfs("a64_go_big_rat_exponent", "big_rat_exponent");
     let (status, out, stderr, record, stall) =
-        soft_run_bounded(rootfs.path(), "/big_rat_exponent", Duration::from_secs(180));
+        soft_run_bounded(rootfs.path(), "/big_rat_exponent", Duration::from_secs(90));
     let expected = "1e-1000001 ok=false\n1e-1000000 ok=true\n1e+1000000 ok=true\n\
                     1e+1000001 ok=false\n0p1000000000000 ok=true\n1p-10000001 ok=false\n\
                     1p-10000000 ok=true\n1p+10000000 ok=true\n1p+10000001 ok=false\n\
