@@ -290,9 +290,12 @@ impl PoolEntry {
         }
     }
 
+    /// Become [`Self::new`]'s vacant entry, each word stored at its own
+    /// width. The vacant state word is the constructor's, never restated.
     fn reset_unpublished(&self) {
+        let vacant = Self::new();
         self.state
-            .store(pack(0, EntryState::Vacant), Ordering::Relaxed);
+            .store(vacant.state.load(Ordering::Relaxed), Ordering::Relaxed);
         self.tid.store(0, Ordering::Relaxed);
         self.visible_tid.store(0, Ordering::Relaxed);
         self.thread_serial.store(0, Ordering::Relaxed);
