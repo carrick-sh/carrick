@@ -8332,6 +8332,37 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         result.ok_or_else(|| fail("fixture slot lock busy"))
     }
 
+    /// Run `body` while the host holds `cpu`'s timer tree lock, as a guest
+    /// CPU inside its idle pass's timer read holds it: a guest CPL0 path on
+    /// that slot spins in Ring 0 until `body` returns (#4197).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_with_slot_timers_held<R>(
+        &self,
+        cpu: carrick_guest_arch::CpuId,
+        body: impl FnOnce() -> R,
+    ) -> Result<R, TrapError> {
+        if cpu.raw() >= 2 {
+            return Err(fail("unknown native fixture CPU"));
+        }
+        let pointer = {
+            let custody = self
+                .custody
+                .lock()
+                .map_err(|_| fail("physical custody poisoned"))?;
+            custody
+                .ram
+                .host_ptr(
+                    META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                    size_of::<X86Cpl0Zone>(),
+                )
+                .ok_or_else(|| fail("fixture native zone backing"))?
+        };
+        // SAFETY: boot initialized the aligned zone in this retained window,
+        // and this factory (borrowed for the whole call) retains the RAM.
+        let zone = unsafe { &*pointer.cast::<X86Cpl0Zone>() };
+        Ok(zone.fixture_with_slot_timers_held(SlotId::new(cpu.raw() as u8), body))
+    }
+
     /// Whether a guest CPU holds futex bucket `bucket`'s lock now (a waker
     /// inside its wake). Takes and drops the lock if free; changes nothing.
     pub fn fixture_futex_bucket_held(&self, bucket: usize) -> Result<bool, TrapError> {
