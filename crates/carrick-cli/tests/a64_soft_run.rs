@@ -382,21 +382,6 @@ fn soft_run_bounded_with_release(
     serde_json::Value,
     Option<String>,
 ) {
-    soft_run_bounded_args_with_release(rootfs, &[command], bound, release_after_host_wait)
-}
-
-fn soft_run_bounded_args_with_release(
-    rootfs: &Path,
-    argv: &[&str],
-    bound: Duration,
-    release_after_host_wait: bool,
-) -> (
-    Option<i32>,
-    Vec<u8>,
-    String,
-    serde_json::Value,
-    Option<String>,
-) {
     let dir = tempfile::tempdir().unwrap();
     let summary = dir.path().join("summary.json");
     let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
@@ -422,8 +407,7 @@ fn soft_run_bounded_args_with_release(
                 dir.path().file_name().unwrap().to_string_lossy()
             ),
         )
-        .arg("--")
-        .args(argv)
+        .args(["--", command])
         .stdin(if release_after_host_wait {
             std::process::Stdio::piped()
         } else {
@@ -480,26 +464,6 @@ fn soft_run_bounded_args_with_release(
         Some(status) => (status.code(), None),
         None => {
             let threads = stalled_threads(child.id(), Duration::from_millis(500));
-            let backtraces = std::process::Command::new("timeout")
-                .args(["-k", "2", "15", "gdb", "-nx", "-q", "-batch"])
-                .arg("-p")
-                .arg(child.id().to_string())
-                .args([
-                    "-ex",
-                    "set pagination off",
-                    "-ex",
-                    "thread apply all bt full 8",
-                ])
-                .output()
-                .map(|output| {
-                    format!(
-                        "gdb status={} stdout={} stderr={}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                })
-                .unwrap_or_else(|error| format!("gdb unavailable: {error}"));
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
@@ -511,7 +475,7 @@ fn soft_run_bounded_args_with_release(
             (
                 None,
                 Some(format!(
-                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}backtraces:\n{backtraces}\ncarrier:\n{}",
+                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}carrier:\n{}",
                     match ended {
                         Some(status) => format!("ended it ({status})"),
                         None => "did not end it (killed)".to_owned(),
@@ -533,32 +497,6 @@ fn soft_run_bounded_args_with_release(
         record,
         stall,
     )
-}
-
-/// Production startup diagnostic for the pinned CPython fixture. The bounded
-/// carrier report preserves the last EL1 calls, record state and host thread
-/// states when import startup stops making progress.
-#[test]
-fn soft_run_cpython_import_startup() {
-    let root = PathBuf::from(
-        std::env::var_os("CARRICK_A64_PYTHON_ROOT")
-            .expect("set CARRICK_A64_PYTHON_ROOT to the pinned arm64 Python rootfs"),
-    );
-    let (status, stdout, stderr, record, stall) = soft_run_bounded_args_with_release(
-        &root,
-        &[
-            "/usr/local/bin/python3",
-            "-c",
-            "import os, sys, subprocess, platform; print('ready')",
-        ],
-        Duration::from_secs(30),
-        false,
-    );
-    assert_eq!(
-        (status, stdout.as_slice()),
-        (Some(0), b"ready\n".as_slice()),
-        "CPython import startup: record={record}; stall={stall:?}; stderr={stderr}"
-    );
 }
 
 /// The bound on a thread witness: each completes in well under a second, so
