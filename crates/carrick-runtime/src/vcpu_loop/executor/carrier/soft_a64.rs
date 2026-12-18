@@ -427,6 +427,14 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
+                    let before = carrick_kernel::el1_zone::zone().map(|tables| {
+                        let slot = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u32);
+                        (
+                            tables.slot(slot).current(),
+                            tables.slot(slot).host_record(),
+                            tables.installed_space(slot),
+                        )
+                    });
                     let exit = zone
                         .settle_exit_for_stop(allow_vacated)
                         .map_err(|error| {
@@ -436,7 +444,7 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                             let elr = engine.vcpu().get_reg(carrick_hal::Reg::ElrEl1).ok();
                             let last_syscall = engine.last_syscall_nr();
                             TrapError::Hypervisor(format!(
-                                "{error}; stopped pc={pc:#x?} elr={elr:#x?} last_syscall={last_syscall:?}"
+                                "{error}; pre_settlement={before:?} stop={next:?} stopped pc={pc:#x?} elr={elr:#x?} last_syscall={last_syscall:?}"
                             ))
                         })?;
                     (next, exit)
