@@ -2779,12 +2779,16 @@ fn soft_run_bounded_with_wait_release(
 }
 
 /// #4102 L6a-2 slice 3: root `vfork` + `execve` + `wait4` (CPython libregrtest
-/// shape) through `carrick debug soft-run`. Covers both `posix_spawn`-shaped
-/// (`child_stack != 0`) and raw shared-stack (`child_stack == 0`) vfork,
-/// borrowing-child HostFile `openat`/`read`/`close` before `execve`, successor
-/// `AARCH64_STAGE1_TABLES_ALIAS_BASE` edits (`mmap`/`mprotect`/`munmap`/`brk`),
-/// isolated `LINUX_IDENTITY_PAGE_BASE` (`getpid() != parent_pid`), realtime
-/// clock + `getrandom`, `uname`, pipe stdout capture, and `wait4` reap.
+/// shape) through `carrick debug soft-run`. Three rounds: `posix_spawn`-shaped
+/// (`child_stack != 0`) and raw shared-stack (`child_stack == 0`) vfork from a
+/// single-threaded root, then a `posix_spawn`-shaped vfork from a
+/// multi-threaded root. Each child does HostFile `openat`/`read`/`close` before
+/// `execve`; the successor edits its tables through
+/// `AARCH64_STAGE1_TABLES_ALIAS_BASE` (`mmap`/`mprotect`/`munmap`/`brk`), sees
+/// an isolated `LINUX_IDENTITY_PAGE_BASE` (`getpid() != parent_pid`), reads the
+/// realtime clock, `getrandom` and `uname`, and writes to a pipe the parent
+/// drains before its `wait4` reaps exit 55. CLONE_VM store visibility is
+/// reported per round and not claimed (#4192).
 #[test]
 fn soft_run_vfork_exec_wait_libregrtest_shape() {
     let rootfs = fixture_rootfs("a64_vfork_exec_wait.c", "vfork_exec_wait");
@@ -2811,6 +2815,18 @@ fn soft_run_vfork_exec_wait_libregrtest_shape() {
         executor_entries(&record) > 0,
         "must execute through the shared executor pool: {record}"
     );
+    // Every round reached its clone return and reported whether the child's
+    // store was visible. On ARM the root's vfork child is a copy-on-write
+    // child today (the root is host-loaded, so `fork_answer` serves vfork as
+    // fork), so visibility is reported, not asserted, until #4192 admits the
+    // ARM root as a native task.
+    for round in 1..=3 {
+        let prefix = format!("VFORK_DIAG share_round {round} ");
+        assert!(
+            stderr.lines().any(|line| line.starts_with(&prefix)),
+            "round {round} never returned from its vfork clone; stderr={stderr}\nrecord={record}"
+        );
+    }
 }
 
 /// #4102 L6a-2 slice 3: two live processes on soft AArch64 — two-page two-way

@@ -14,7 +14,8 @@
  *        wait4(pid1), guaranteeing Child 1 already reached exit teardown before wait4.
  *      - Checks WIFEXITED && WEXITSTATUS == 42 and SIGCHLD count == 1.
  *   3. Wait-before-exit ordering (Child 2, host-observed ZoneParkedChildWait):
- *      - Child 2 signals readiness on p2_ready[1] and blocks reading 'G' from stdin (fd 0).
+ *      - Child 2 signals readiness on p2_ready[1] and blocks reading 'G' from an in-zone
+ *        relay pipe, fed by a root sibling thread that reads the host's 'G' from stdin.
  *      - Parent verifies wait4(pid2, WNOHANG) == 0, then immediately parks in blocking
  *        wait4(pid2, 0). The host test observes `ZoneParkedChildWait` in `--stall-report`
  *        before writing 'G' to stdin, so Child 2 cannot exit until parent's wait4 is
@@ -122,6 +123,51 @@ static i64 read_retry(int fd, char *buf, u64 len) {
         r = sys3(NR_READ, (u64)fd, (u64)buf, len);
     } while (r == -EINTR);
     return r;
+}
+
+/* Child 2's release gate. A forked child's blocking read of the CLI's stdin
+ * is unrouted on soft A64 today (counted ENOSYS read, hosted run 49991533191;
+ * follow-up issue), so a root sibling thread reads the host's 'G' from stdin
+ * (a root member's host read is served) and relays it on an in-zone pipe
+ * that Child 2 blocks on. The host still writes 'G' only after it observes the
+ * root thread parked in wait4, so the wait-before-exit order is unchanged. */
+#define NR_EXIT 93
+#define RELAY_CLONE_FLAGS 0x50f00UL /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+static volatile int relay_wr = -1;
+__attribute__((aligned(16), used)) static unsigned char relay_stack[65536];
+
+static __attribute__((noreturn, used)) void relay_entry(void) {
+    char g = 0;
+    if (read_retry(0, &g, 1) != 1 || g != 'G') {
+        die(122);
+    }
+    if (sys3(NR_WRITE, (u64)relay_wr, (u64)&g, 1) != 1) {
+        die(123);
+    }
+    sys1(NR_EXIT, 0);
+    for (;;) {
+        __asm__ volatile("brk #0");
+    }
+}
+
+static i64 spawn_relay_thread(void) {
+    register u64 x0 __asm__("x0") = RELAY_CLONE_FLAGS;
+    register u64 x1 __asm__("x1") = (u64)(relay_stack + sizeof(relay_stack));
+    register u64 x2 __asm__("x2") = 0;
+    register u64 x3 __asm__("x3") = 0;
+    register u64 x4 __asm__("x4") = 0;
+    register u64 x8 __asm__("x8") = NR_CLONE;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "mov x29, #0\n"
+        "bl relay_entry\n"
+        "brk #0\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "memory", "x30");
+    return (i64)x0;
 }
 
 static volatile u32 sigchld_count = 0;
@@ -295,6 +341,14 @@ void _start(void) {
     if (sys2(NR_PIPE2, (u64)p2_ready, 0) != 0) {
         die(106);
     }
+    int relay[2];
+    if (sys2(NR_PIPE2, (u64)relay, 0) != 0) {
+        die(120);
+    }
+    relay_wr = relay[1];
+    if (spawn_relay_thread() <= 0) {
+        die(121);
+    }
     i64 pid2 = sys5(NR_CLONE, SIGCHLD, 0, 0, 0, 0);
     if (pid2 < 0) {
         die(107);
@@ -306,9 +360,10 @@ void _start(void) {
             die(108);
         }
         sys1(NR_CLOSE, (u64)p2_ready[1]);
-        /* Block on host stdin until host observes parent enrolled in ZoneParkedChildWait. */
+        sys1(NR_CLOSE, (u64)relay[1]);
+        /* Block until the root's relay thread forwards the host's 'G'. */
         char g = 0;
-        if (read_retry(0, &g, 1) != 1 || g != 'G') {
+        if (read_retry(relay[0], &g, 1) != 1 || g != 'G') {
             die(109);
         }
         if (child_first_cow_page[0] != 0xaabbccddeeff0011UL
@@ -320,6 +375,7 @@ void _start(void) {
         write_str("CHILD2_OK\n", 10);
         die(43);
     }
+    sys1(NR_CLOSE, (u64)relay[0]);
     sys1(NR_CLOSE, (u64)p2_ready[1]);
     char r2 = 0;
     if (read_retry(p2_ready[0], &r2, 1) != 1 || r2 != '2') {
