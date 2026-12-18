@@ -11372,11 +11372,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// installed again ([`carrick_sched_core::VacatedSpace::Retiring`]), and
     /// the parked owner's CPU leaves the MM while it waits; the woken owner
     /// must install the MM again to finish its exit. Only `retire_mm` closes
-    /// the gate, while this owner runs on the MM and with no park after it;
-    /// an editor admitted before that close is the retirement crossing's to
-    /// settle (`ChildRetireOutcome::QuarantinedDeferredPoolRelease` on
-    /// AArch64, the `Unpublish` release wait on x86 CPL0), as for any
-    /// retirement.
+    /// the gate, while this owner runs on the MM and with no park after it.
+    /// An editor admitted before that close is "not now" for the
+    /// retirement, as for any retirement: AArch64 op 5 answers
+    /// `ChildRetireOutcome::QuarantinedDeferredPoolRelease`, the retired-space
+    /// drain keeps the entry queued while `Reservations::retire_final`
+    /// refuses `Busy` for a foreign editor on the closed space, and the x86
+    /// CPL0 host release waits for `Unpublish`.
     #[inline(never)]
     fn quiesce_exit_mm_editor(
         &mut self,
