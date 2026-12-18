@@ -39,6 +39,9 @@ typedef unsigned long u64;
 typedef long i64;
 typedef unsigned int u32;
 
+#define NR_OPENAT 56
+#define NR_MUNMAP 215
+#define NR_MMAP 222
 #define NR_CLOSE 57
 #define NR_PIPE2 59
 #define NR_READ 63
@@ -110,16 +113,17 @@ static inline i64 sys4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     return x0;
 }
 
-static inline i64 sys5(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) {
+static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     register u64 x8 __asm__("x8") = nr;
     register i64 x0 __asm__("x0") = (i64)a0;
     register u64 x1 __asm__("x1") = a1;
     register u64 x2 __asm__("x2") = a2;
     register u64 x3 __asm__("x3") = a3;
     register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
     __asm__ volatile("svc #0"
                      : "+r"(x0)
-                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
                      : "memory");
     return x0;
 }
@@ -251,6 +255,18 @@ void _start(void) {
         die(88);
     }
 
+    /* #4182: a read-only MAP_SHARED file uses the host alias arena.
+     * Its lifetime must cross fork even after both close and parent unmap. */
+    i64 fd = sys4(NR_OPENAT, (u64)-100, (u64)"/shared-page", 0, 0);
+    if (fd < 0) {
+        die(116);
+    }
+    i64 view = sys6(NR_MMAP, 0, 4096, 1 /* PROT_READ */, 1 /* MAP_SHARED */, (u64)fd, 0);
+    if (view <= 0 || sys1(NR_CLOSE, (u64)fd) != 0
+        || *(volatile const u64 *)view != 0xc3a59e370f1e2d4bUL) {
+        die(117);
+    }
+
     i64 tid_a = spawn_worker_a();
     i64 tid_b = spawn_worker_b();
     if (tid_a <= 0 || tid_a == parent_tid || tid_b <= 0 || tid_b == parent_tid || tid_a == tid_b) {
@@ -286,7 +302,7 @@ void _start(void) {
         die(94);
     }
 
-    i64 pid = sys5(NR_CLONE, SIGCHLD, 0, 0, 0, 0);
+    i64 pid = sys6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
     if (pid < 0) {
         die(95);
     }
@@ -337,6 +353,9 @@ void _start(void) {
         if (read_retry(p_child_exit[0], &e, 1) != 1 || e != 'E') {
             die(107);
         }
+        if (*(volatile const u64 *)view != 0xc3a59e370f1e2d4bUL) {
+            die(118);
+        }
         write_str("FORK_CHILD\n", 11);
         die(37);
     }
@@ -365,6 +384,9 @@ void _start(void) {
         die(98);
     }
 
+    if (sys2(NR_MUNMAP, (u64)view, 4096) != 0) {
+        die(119);
+    }
     /* Now let forked child exit 37 and reap it. */
     char e_go = 'E';
     if (sys3(NR_WRITE, (u64)p_child_exit[1], (u64)&e_go, 1) != 1) {

@@ -134,6 +134,7 @@ vm_free = [
   "carrick-el1-abi::fork_stock::tests::residency_refusal_round_trips_as_its_own_reply (#2655: wire code 5 is distinct from the capacity EAGAIN reply)",
   "carrick-core-abi::mm::grant_slot::layout_manifest::cow_take_leaves_a_selection_stamped_for_another_request (#3040: a withdrawal takes only the selection stamped for its own request; red on main, which took by window alone)",
   "carrick-core-abi::mm::grant_slot::layout_manifest::cow_selection_lease_is_withdrawn_unless_the_carrier_takes_it (#3040: each end of a lease, dropped, unwound, settled unserved, taken, replaced, reserved elsewhere, is exactly one take or withdrawal, and a same-page successor of another generation is never consumed)",
+  "carrick-softcpu-aarch64-host::facade::fork_stock::crossing::tests::soft_op3_inherits_shared_file_without_writable_access",
   "carrick-core-abi::service::tests::refused_cow_supply_leaves_the_lane_slot_for_the_next_request (#3040: after every supply outcome another MM's unselected fault on that CPU is served; a leaked selection makes it Stale)",
   "carrick-el1-linux::aarch64_process::refused_cow_supply_keeps_the_crossing_refusal_and_frees_the_slot (#3040: both ISAs read a supply through NativeProcessError::from_cow_supply; an occupied slot is Busy once, then the rerun is supplied)",
   "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: one editor-then-root order; the root-first grant target is deleted)",
