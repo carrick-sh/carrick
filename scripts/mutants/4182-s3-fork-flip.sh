@@ -11,10 +11,11 @@ mkdir -p "$log_dir"
 facade=crates/carrick-softcpu-aarch64-host/src/facade.rs
 evidence=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 routing=crates/carrick-kernel/src/dispatch/routing.rs
+mmap=crates/carrick-kernel/src/dispatch/mem/mmap.rs
 hogs=()
 
 restore() {
-    git restore --source=HEAD -- "$facade" "$evidence" "$routing"
+    git restore --source=HEAD -- "$facade" "$evidence" "$routing" "$mmap"
 }
 
 cleanup() {
@@ -90,6 +91,54 @@ cargo test --locked -p carrick-kernel --lib "$scope_witness" > "$log_dir/m9.log"
 printf 'm9 exit=%s\n' "$rc"
 [[ "$rc" == 101 ]]
 grep -Fm1 'dispatch/mem/backing.rs:1493' "$log_dir/m9.log"
+restore
+
+# The host's eager file venue retires what a mapping replaces, and arms
+# its new-mapping publication before the content-loading edit (#4182
+# cpython-hashlib, run 50220456930). Dropping either must turn both
+# production-entry witnesses red.
+file_witness=eager_file_fixed_mapping_retires_
+rc=0
+cargo test --locked -p carrick-kernel --lib "$file_witness" > "$log_dir/m10-head.log" 2>&1 || rc=$?
+printf 'm10-head exit=%s\n' "$rc"
+[[ "$rc" == 0 ]]
+grep -Fq 'test result: ok. 2 passed;' "$log_dir/m10-head.log"
+perl -0pi -e 's/            if !owner_file_backed\n                && let Err\(error\) = retire_mapping_predecessor\(/            if false && !owner_file_backed\n                && let Err(error) = retire_mapping_predecessor(/' "$mmap"
+if git diff --quiet -- "$mmap"; then exit 2; fi
+rc=0
+cargo test --locked -p carrick-kernel --lib "$file_witness" > "$log_dir/m10.log" 2>&1 || rc=$?
+printf 'm10 exit=%s\n' "$rc"
+[[ "$rc" == 101 ]]
+grep -Fq '0 passed; 2 failed' "$log_dir/m10.log"
+restore
+# m11: arm the new-mapping publication after the content load instead.
+python3 - "$mmap" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+blk = """            if !owner_file_backed {
+                memory.set_mapping_protection_and_sharing(
+                    address,
+                    length_usize,
+                    prot_none,
+                    !prot_none && !prot_flags.contains(LinuxProtFlags::WRITE),
+                    map_sharing.guest_mapping_sharing(),
+                );
+            }
+"""
+anchor = """            // Make the requested protection guest-visible (also restores RW for
+            // a reused range)."""
+assert s.count(blk) == 1 and s.count(anchor) == 1
+s = s.replace(blk, blk.replace("if !owner_file_backed {", "if !owner_file_backed && bytes.is_empty() {"))
+s = s.replace(anchor, blk.replace("if !owner_file_backed {", "if !owner_file_backed && !bytes.is_empty() {") + anchor)
+open(path, "w").write(s)
+PY
+if git diff --quiet -- "$mmap"; then exit 2; fi
+rc=0
+cargo test --locked -p carrick-kernel --lib "$file_witness" > "$log_dir/m11.log" 2>&1 || rc=$?
+printf 'm11 exit=%s\n' "$rc"
+[[ "$rc" == 101 ]]
+grep -Fq '0 passed; 2 failed' "$log_dir/m11.log"
 restore
 
 export CARRICK_ALLOW_LOAD=1
