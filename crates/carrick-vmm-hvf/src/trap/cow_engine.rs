@@ -4752,12 +4752,14 @@ impl HvfVmState {
         ttbr0: u64,
         flush_stage1: &mut dyn carrick_aarch64::vmm::Stage1Services,
     ) -> Result<carrick_hal::CowFaultResolution, TrapError> {
+        use carrick_observability::probes::{HvfAdapterSiteEvent, hvf_adapter_site};
         if is_stage1_cow_write_fault(syndrome) {
             let fault_va = strip_pointer_tag(far);
             let custody = std::sync::Arc::clone(&self.carrier_foreign_mm_transport.custody);
             // EL1 found no grant for a fault it could resolve itself: refill
             // the MM's pool and let EL1 take the retry, with no host COW.
             if self.task.refill_guest_cow_pool(&custody, fault_va)? {
+                hvf_adapter_site(HvfAdapterSiteEvent::HostCowPoolRefilled, fault_va, syndrome);
                 return Ok(carrick_hal::CowFaultResolution::Resolved {
                     translation: self.translate_va(fault_va),
                     arm_generation: self.task.cow_armed.lock().generation(),
@@ -4776,8 +4778,10 @@ impl HvfVmState {
                 flush_stage1,
             )?;
             if !resolved {
+                hvf_adapter_site(HvfAdapterSiteEvent::HostCowUnresolved, fault_va, syndrome);
                 return Ok(carrick_hal::CowFaultResolution::NotCow);
             }
+            hvf_adapter_site(HvfAdapterSiteEvent::HostCowResolved, fault_va, syndrome);
             // The refault livelock detector keys on this live post-resolution
             // translation: a fork loop legitimately re-COWs the same VA to a
             // FRESH frame every iteration (fork re-arms the span, the wait loop
@@ -4791,6 +4795,11 @@ impl HvfVmState {
 
         // Anonymous first touch belongs to the runtime resident-fault plan,
         // which owns exact page permissions, residency and rollback authority.
+        hvf_adapter_site(
+            HvfAdapterSiteEvent::HostCowNotWriteFault,
+            strip_pointer_tag(far),
+            syndrome,
+        );
         Ok(carrick_hal::CowFaultResolution::NotCow)
     }
 
