@@ -546,9 +546,9 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_observability::probes::{HvfAdapterSiteEvent as Site, hvf_adapter_site};
+        use carrick_observability::probes::{AdapterSiteEvent as Site, adapter_site};
         let census_mm = self.request().identity.birth.mm.mm().raw();
-        let census = |event| hvf_adapter_site(event, census_mm, window.fault_page);
+        let census = |event| adapter_site(event, census_mm, window.fault_page);
         let Some(NativeServiceReply::Fault(reply)) = self.reply else {
             census(Site::BackingRefused);
             return self.refuse();

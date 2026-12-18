@@ -697,8 +697,8 @@ fn spawn_signal_pump_inner(
                     let kernel_retry_owed = kernel_retry.as_ref().is_some_and(|retry| retry());
                     // #3956 census: whether this re-kick is ever reached, and
                     // which owner still owed a retry when it fired.
-                    crate::probes::hvf_adapter_site(
-                        crate::probes::HvfAdapterSiteEvent::PumpRekickTimeout,
+                    crate::probes::adapter_site(
+                        crate::probes::AdapterSiteEvent::PumpRekickTimeout,
                         u64::from(host_retry_owed),
                         u64::from(kernel_retry_owed),
                     );

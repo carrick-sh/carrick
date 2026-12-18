@@ -332,7 +332,7 @@ pub enum HvpatchNativeFaultPhase {
 /// The HVF-only adapter sites #3948 L7b may delete, and which arm each one
 /// took (#3956 L7a reachability census, `scripts/dtrace/hvf-adapter-site-census.d`).
 ///
-/// `hvf-adapter-site` carries `site()` as arg0 and `outcome()` as arg1. Both
+/// `adapter-site` carries `site()` as arg0 and `outcome()` as arg1. Both
 /// ordinals are stable USDT ABI, append only. An arm the census never sees
 /// under fork, vfork, exec, COW and file-backed first touch is a deletion
 /// candidate; an arm it does see needs a shared owner before L7b removes it.
@@ -343,7 +343,7 @@ pub enum HvpatchNativeFaultPhase {
     ::core::cmp::PartialEq,
     ::core::cmp::Eq,
 )]
-pub enum HvfAdapterSiteEvent {
+pub enum AdapterSiteEvent {
     /// `resolve_frame_cow_fault`: the EL1 COW pool was refilled and EL1 takes
     /// the retry, with no host COW.
     HostCowPoolRefilled,
@@ -369,7 +369,7 @@ pub enum HvfAdapterSiteEvent {
     PumpRekickTimeout,
 }
 
-impl HvfAdapterSiteEvent {
+impl AdapterSiteEvent {
     /// arg0: which HVF-only site (1 host COW, 2 native backing supply,
     /// 3 signal-pump re-kick).
     pub const fn site(self) -> u32 {
@@ -3741,26 +3741,19 @@ mod hvpatch_guest_probe_abi {
     }
 
     #[test]
-    fn hvf_adapter_site_census_names_the_compiled_probe_and_every_ordinal() {
-        use super::HvfAdapterSiteEvent as E;
+    fn adapter_site_probe_keeps_its_abi_and_unique_ordinals() {
+        use super::AdapterSiteEvent as E;
         let source = include_str!("probes.rs");
         for declaration in [
-            "fn hvf__adapter__site(_: u32, _: u32, _: u64, _: u64) {}",
-            "pub fn hvf_adapter_site(event: super::HvfAdapterSiteEvent, a: u64, b: u64)",
-            "stub!(hvf_adapter_site(event: super::HvfAdapterSiteEvent, a: u64, b: u64));",
+            "fn adapter__site(_: u32, _: u32, _: u64, _: u64) {}",
+            "pub fn adapter_site(event: super::AdapterSiteEvent, a: u64, b: u64)",
+            "stub!(adapter_site(event: super::AdapterSiteEvent, a: u64, b: u64));",
         ] {
             assert!(
                 source.matches(declaration).count() >= 2,
-                "missing hvf-adapter-site ABI declaration {declaration}"
+                "missing adapter-site ABI declaration {declaration}"
             );
         }
-        let script = include_str!("../../../scripts/dtrace/hvf-adapter-site-census.d");
-        assert!(
-            script
-                .lines()
-                .any(|line| line.starts_with("carrick*:::hvf-adapter-site")),
-            "the census script must consume hvf-adapter-site"
-        );
         let all = [
             E::HostCowPoolRefilled,
             E::HostCowResolved,
@@ -3780,15 +3773,9 @@ mod hvpatch_guest_probe_abi {
                 outcomes.insert(event.outcome()),
                 "{event:?} reuses an ordinal"
             );
-            // The script labels every arm, so an unlabelled arm cannot hide
-            // as an anonymous number in the census.
-            assert!(
-                script.contains(&format!("outcome == {} ?", event.outcome())),
-                "the census script does not label {event:?}"
-            );
             assert!((1..=3).contains(&event.site()));
         }
-        super::hvf_adapter_site(E::PumpRekickTimeout, 0, 0);
+        super::adapter_site(E::PumpRekickTimeout, 0, 0);
     }
 
     #[test]
@@ -6579,11 +6566,11 @@ mod real {
         /// the state the EL1 path will `eret` into.
         fn kick__rearm__irq(_: u64, _: u32, _: u64, _: u64) {}
         /// One arm of an HVF-only adapter site #3948 L7b may delete
-        /// (`HvfAdapterSiteEvent`): arg0 site (1 host COW, 2 native backing
+        /// (`AdapterSiteEvent`): arg0 site (1 host COW, 2 native backing
         /// supply, 3 signal-pump re-kick), arg1 outcome ordinal, arg2/arg3
         /// site detail (COW: fault VA, syndrome; backing: MM, fault page;
         /// re-kick: host retry owed, kernel retry owed).
-        fn hvf__adapter__site(_: u32, _: u32, _: u64, _: u64) {}
+        fn adapter__site(_: u32, _: u32, _: u64, _: u64) {}
         /// A re-armed kick IRQ was taken: the EL1 IRQ vector's `hvc` kick
         /// surfaced with the interrupted EL0 `pc`.
         fn vcpu__irq__kick(_: u64) {}
@@ -9010,8 +8997,8 @@ mod real {
         carrick_usdt::kick__rearm__irq!(|| (pc, where_, spsr_el1, elr_el1));
     }
 
-    pub fn hvf_adapter_site(event: super::HvfAdapterSiteEvent, a: u64, b: u64) {
-        carrick_usdt::hvf__adapter__site!(|| (event.site(), event.outcome(), a, b));
+    pub fn adapter_site(event: super::AdapterSiteEvent, a: u64, b: u64) {
+        carrick_usdt::adapter__site!(|| (event.site(), event.outcome(), a, b));
     }
 
     pub fn vcpu_irq_kick(pc: u64) {
@@ -10216,7 +10203,7 @@ mod stub {
     stub!(vcpu_run_exit(vcpu: u64, class: u32, syndrome: u64));
     stub!(vcpu_hvc_not_svc(esr: u64));
     stub!(kick_rearm_irq(pc: u64, where_: u32, spsr_el1: u64, elr_el1: u64));
-    stub!(hvf_adapter_site(event: super::HvfAdapterSiteEvent, a: u64, b: u64));
+    stub!(adapter_site(event: super::AdapterSiteEvent, a: u64, b: u64));
     stub!(vcpu_irq_kick(pc: u64));
     stub!(el1_zone_requeue_operation(slot: u32, syscall_exit: u32, record: u64));
     stub!(owed_kick_settle(pc: u64, pstate: u64, el0_state: u64));

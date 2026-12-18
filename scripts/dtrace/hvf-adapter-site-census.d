@@ -3,14 +3,14 @@
  * hvf-adapter-site-census.d — which arm of each HVF-only adapter site runs
  * (#3956, program #3948 L7a).
  *
- * WHAT: counts `hvf-adapter-site` by site and outcome, beside the guest
+ * WHAT: counts `adapter-site` by site and outcome, beside the guest
  * lifecycle phases and the kick probes that give each count its context. Run
  * it once per scenario (fork, vfork, exec, COW, file-backed first touch, and a
  * no-fork control) so every count belongs to one workload. An arm that stays
  * at zero across every scenario is a deletion candidate for L7b; an arm that
  * fires needs a shared owner before L7b removes it.
  *
- * Sites (crates/carrick-observability/src/probes.rs `HvfAdapterSiteEvent`):
+ * Sites (crates/carrick-observability/src/probes.rs `AdapterSiteEvent`):
  *   1 host COW            crates/carrick-vmm-hvf/src/trap/cow_engine.rs
  *                         `resolve_frame_cow_fault`
  *   2 native backing      crates/carrick-vmm-hvf/src/metadata_grant/native_service.rs
@@ -19,7 +19,7 @@
  *                         retry timeout in `spawn_signal_pump_inner`
  *
  * Provider ABI:
- *   hvf-adapter-site:        arg0 site, arg1 outcome, arg2/arg3 detail.
+ *   adapter-site:        arg0 site, arg1 outcome, arg2/arg3 detail.
  *   hvpatch-guest-lifecycle: arg0 phase (0 root, 1 fork, 2 exec, 3 thread
  *                            start, 4 thread exit, 5 process exit, 6 exec begin).
  *   vcpu-kick:               arg0 vCPU, arg1 valid, arg2 hv_vcpus_exit rc.
@@ -66,7 +66,7 @@ dtrace:::BEGIN
 	printf("HVFSITE1|header|version=1\n");
 }
 
-carrick*:::hvf-adapter-site
+carrick*:::adapter-site
 /pid == $target || progenyof($target)/
 {
 	this->site = (uint32_t)arg0;
@@ -88,7 +88,7 @@ carrick*:::hvf-adapter-site
 	sites++;
 }
 
-carrick*:::hvf-adapter-site
+carrick*:::adapter-site
 /(pid == $target || progenyof($target)) && (uint32_t)arg1 == 20/
 {
 	/* Re-kick detail: arg2 host retry still owed, arg3 kernel retry owed. */

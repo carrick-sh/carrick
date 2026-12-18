@@ -161,7 +161,7 @@ Two capacities matter, and each needs its own release source.
 
 ## Fact 4: the HVF-only site census
 
-`hvf-adapter-site` (`HvfAdapterSiteEvent`, `carrick-observability`) fires on
+`adapter-site` (`AdapterSiteEvent`, `carrick-observability`) fires on
 every arm of the three sites #3956 names. Their line ranges have moved since
 #3956 was written. On main at the base of this PR they are:
 
