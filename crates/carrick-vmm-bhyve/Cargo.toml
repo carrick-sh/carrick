@@ -8,10 +8,6 @@ license.workspace = true
 name = "carrick_vmm_bhyve"
 path = "src/lib.rs"
 
-[[bin]]
-name = "carrick-vmm-bhyve"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
