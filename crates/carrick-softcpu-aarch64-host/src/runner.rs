@@ -1062,6 +1062,12 @@ pub fn soft_stall_census() -> String {
         let counters = unsafe {
             &*((region + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize) as *const Counters)
         };
+        let _ = writeln!(
+            census,
+            "fork diagnostic={:?} pin={:?}",
+            crate::facade::FIRST_FORK_DIAGNOSTIC.get(),
+            crate::facade::FIRST_PIN_FAILURE.get()
+        );
         let forks = &counters.capacity.fork_refusals;
         let _ = writeln!(
             census,
