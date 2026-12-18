@@ -697,6 +697,25 @@ enum WindowRetirement {
     /// A fork pin holds the window's extent: the core keeps it `Retiring`,
     /// reserved and unreachable, until the last pin's release unmaps it.
     Deferred,
+    /// A fork child maps the window shared (#4182): another stage 1 still
+    /// names its IPA, so it stays live and reachable. The last shared
+    /// inheritor's pin release retires it.
+    Inherited,
+}
+
+/// The fork children that map one window `MAP_SHARED` (#4182), and whether
+/// the mapping owner that installed it has retired it since.
+///
+/// A private row's pin only keeps bytes for a copy, so a retired window may
+/// become unreachable. A shared row is a mapping: the child's stage 1 keeps
+/// naming the parent's IPA, so the window must stay reachable for as long as
+/// any shared inheritor holds it, whatever the parent does.
+#[derive(Clone, Copy, Debug)]
+struct SharedInheritors {
+    extent: GpaExtent,
+    count: NonZeroU64,
+    /// The owner retired the window while inheritors still map it.
+    owner_retired: bool,
 }
 
 /// A copy of one installed window's geometry, read from the core.
@@ -988,6 +1007,8 @@ pub struct SoftStage2 {
     last_abort: Option<Stage2Abort>,
     granules: Arc<ExclusiveGranuleTable>,
     host_shared: HostSharedAbiTable,
+    /// Windows fork children map shared, by window start (#4182).
+    shared_inheritors: BTreeMap<u64, SharedInheritors>,
     _ipc_pin: Option<Arc<dyn IpcWindowBacking>>,
 }
 
@@ -1028,6 +1049,7 @@ impl SoftStage2 {
             last_abort: None,
             granules: Arc::new(ExclusiveGranuleTable::new()),
             host_shared: HostSharedAbiTable::default(),
+            shared_inheritors: BTreeMap::new(),
             _ipc_pin: None,
         })
     }
@@ -1521,8 +1543,13 @@ impl SoftStage2 {
     /// [`WindowRetirement::Deferred`]: the core keeps its extent `Retiring`,
     /// so the window stays reserved (no GPA reuse) and keeps its bytes, but
     /// the stage 2 no longer reaches it; the last pin's release
-    /// ([`Self::release_frame_pin`]) finishes the unmap.
+    /// ([`Self::release_frame_pin`]) finishes the unmap. A window fork
+    /// children map shared is [`WindowRetirement::Inherited`] and stays
+    /// whole, live and reachable ([`Self::retain_for_inheritors`]).
     fn retire_window(&mut self, extent: GpaExtent) -> Result<WindowRetirement, TrapError> {
+        if self.retain_for_inheritors(extent) {
+            return Ok(WindowRetirement::Inherited);
+        }
         let view = self
             .core
             .installed_at_or_below(extent.ipa())
@@ -1557,6 +1584,21 @@ impl SoftStage2 {
         }
         let host = self.unmap_mapping(mapping, extent)?;
         Ok(WindowRetirement::Unmapped { host_ptr, host })
+    }
+
+    /// Whether fork children map `extent` shared (#4182). If they do, the
+    /// owner's retirement is recorded and the window is left untouched: its
+    /// bytes, permissions and code record stay for the children's stage 1,
+    /// and the last inheritor's release retires it
+    /// ([`Self::release_frame_pin`]).
+    fn retain_for_inheritors(&mut self, extent: GpaExtent) -> bool {
+        match self.shared_inheritors.get_mut(&extent.ipa()) {
+            Some(inheritors) if inheritors.extent == extent => {
+                inheritors.owner_retired = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Unmap one installed mapping with nothing carved inside, and hand its
@@ -1880,6 +1922,10 @@ impl SoftStage2 {
                 window.start, window.end
             )));
         }
+        let extent = Self::checked_window_extent(window.start, window.end)?;
+        if self.retain_for_inheritors(extent) {
+            return Ok(());
+        }
         self.retire_code_record(gpa)?;
         let stale_keys: Vec<u64> = self
             .page_perms
@@ -1889,7 +1935,6 @@ impl SoftStage2 {
         for key in stale_keys {
             self.page_perms.remove(&key);
         }
-        let extent = Self::checked_window_extent(window.start, window.end)?;
         let prev_dyn = self.host_shared.dynamic_publication_count();
         self.host_shared
             .unregister_range(window.start, window.end - window.start);
@@ -1985,6 +2030,11 @@ impl SoftStage2 {
             self.bump_tlb_generation_by(prev_dyn.saturating_sub(cur_dyn).saturating_add(1));
         }
         for extent in overlapping {
+            // A window fork children map shared is pinned, so the cut covers
+            // it whole (`stage2_cut`); it stays as it is for them.
+            if self.retain_for_inheritors(extent) {
+                continue;
+            }
             let win_start = extent.ipa();
             let win_end = extent.end();
             let cut_start = gpa.max(win_start);
