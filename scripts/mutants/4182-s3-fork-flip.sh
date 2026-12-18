@@ -58,7 +58,7 @@ restore
 # sources at the real HostFile entry instead to witness the surviving path.
 sed -i 's/if !is_descendant {/if is_descendant {/' "$facade"
 if git diff --quiet -- "$facade"; then exit 2; fi
-expect_red m5 soft_run_vfork_exec_wait_libregrtest_shape soft_run_vfork_exec_wait_libregrtest_shape 'VFORK_DIAG child_openat'
+expect_red m5 soft_run_vfork_exec_wait_libregrtest_shape soft_run_vfork_exec_wait_libregrtest_shape '56(openat)x1'
 restore
 
 sed -i '/Some(carrick_abi::syscall::nr::WAIT4) => RootReadWaitEvidence::ZoneParkedChildWait,/d' "$evidence"
