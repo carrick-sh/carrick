@@ -1,9 +1,14 @@
 # HVF adapter facts for the cutover (#3956, #3948 L7a)
 
 **Status:** the witnesses are written and compile for `aarch64-apple-darwin`.
-The m4 results are **pending**: every "m4 result" cell below reads
-`pending` until the signed run is recorded. A fact counts only once its
-witness has run green on m4 with the run recorded here.
+m4 round 1 (#4213, director, head `ee0518f60e`, carrick SHA-256
+`211990d1a6…79d8`) produced the census (fact 4, below) and a green
+`just test-hvf-shutdown-kick` (fact 1e). The raw-HVF fact tests did not run
+in round 1: test-signed refused their executable because it linked no
+`__dof_carrick`. Round 2 fixes that by firing Carrick's `vcpu-kick` probe at
+every kick. Every other "m4 result" cell reads `pending` until a signed run is
+recorded. A fact counts only once its witness has run green on m4 with the
+run recorded here.
 
 Program #3948 moves every backend onto one neutral executor. Its layer L7b
 puts Hypervisor.framework (HVF) behind the shared `CarrierCpu` lane and
@@ -39,7 +44,7 @@ return codes, exit reasons, registers and timings.
 | 1b | The owed kick is consumed by that one return, and several kicks coalesce into it. | `hvf_fact_owed_kicks_coalesce_into_one_exit` (3 kicks); the run after the owed exit must reach `hvc #1` with `x0 == 2^20` | a second run also returns `CANCELED` | pending |
 | 1c | The owner thread's own kick is owed the same way. | `hvf_fact_owner_thread_self_kick_is_owed` | as 1a | pending |
 | 1d | A kick racing a guest exit is never lost: 2000 serialized kicks against a guest that exits on every `hvc` are each answered by exactly one `CANCELED`. | `hvf_fact_kicks_racing_guest_exits_are_never_lost` | any kick unanswered within 500 ms, or `CANCELED` count ≠ kicks + 1 | pending |
-| 1e | A kick before the first entry is owed (already covered for #978). | `trap_engine_hvf_shutdown_kick_before_entry` (`just test-hvf-shutdown-kick`) | the pre-entry WFI never returns | pending (no recorded m4 run found) |
+| 1e | A kick before the first entry is owed (already covered for #978). | `trap_engine_hvf_shutdown_kick_before_entry` (`just test-hvf-shutdown-kick`) | the pre-entry WFI never returns | **holds**: round 1, exit 0 (the run covers `before_entry` and `in_run`) |
 | 2a | A vCPU is bound to its creating thread: `get_reg`, `set_reg`, `run` and `destroy` from another thread are refused, and a refused write does not land. | `hvf_fact_vcpu_refuses_calls_from_a_foreign_thread` | any of the four returns `HV_SUCCESS`, or the owner reads the foreign write | pending |
 | 2b | `hv_vcpus_exit` works from any thread, and a foreign kick is owed to the owner's next run. | same test | rc ≠ 0, or the owner's next run is not `CANCELED` | pending |
 | 2c | `applevisor::vcpu::Vcpu` is `!Send`. | compile-time check in `hvf_adapter_facts.rs` | the crate stops compiling for `aarch64-apple-darwin` | holds (compiled) |
@@ -151,39 +156,88 @@ deletion candidate, with the census as its negative evidence. An arm that
 fires needs a shared owner in the same L7b PR before its HVF code goes. The
 deep HVF memory-owner code stays outside the program (v2 §E.4).
 
-| Site arm | control | fork | vfork | exec | file first touch |
+### Round 1 results (m4, `ee0518f60e`)
+
+The round-1 script had no exit bound, so `carrick trace` stopped it 60 s
+after each run and DTrace printed its aggregations unlabelled. The rows below
+are read by aggregation order (`@site`, `@lifecycle`, `@kick`, `@canceled`,
+`@rearm`). `@rekick` printed nothing. Round 2's script exits on the root CLI's
+exit and labels every line.
+
+| Site arm (outcome) | control | fork | vfork | exec | file first touch |
 |---|---|---|---|---|---|
-| (all) | pending | pending | pending | pending | pending |
+| host COW: pool refilled (1) | 0 | 5 | 5 | 5 | 4 |
+| host COW: resolved, host frame COW (2) | 0 | 0 | 0 | 0 | 0 |
+| host COW: unresolved (3) | 0 | 0 | 0 | 0 | 0 |
+| host COW: not a write fault (4) | 68 | 97 | 146 | 96 | 96 |
+| backing: root supply (10) | 0 | 0 | 0 | 0 | 0 |
+| backing: refused (11) | 0 | 0 | 0 | 0 | 0 |
+| backing: absent source (12) | 0 | 0 | 0 | 0 | 0 |
+| backing: file read (13) | 0 | 24 | 72 | 64 | 116 |
+| backing: file empty (14) | 0 | 0 | 0 | 0 | 0 |
+| backing: anonymous staged (15) | 0 | 0 | 40 | 16 | 20 |
+| pump: 1 ms re-kick timeout (20) | 0 | 0 | 0 | 0 | 0 |
+| context: `vcpu-kick` valid=1 rc=0 | 8 | 97 | 238 | 180 | 297 |
+| context: `vcpu-canceled` at EL1, resumed / surfaced | 7 / 0 | 87 / 4 | 226 / 2 | 174 / 2 | 291 / 2 |
+| context: `kick-rearm-irq` where=1 (vector) | 0 | 1 | 0 | 1 | 1 |
+| context: guest lifecycle root / process-exit | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
+
+**What round 1 settles** (one run per scenario; a recurrence is round 2's job):
+
+- **The host frame COW is unreached.** `perform_frame_cow` resolved or
+  refused nothing in any scenario (arms 2 and 3 are zero). The function's
+  entry still runs. Arm 4 (68–146 per run) is the fall-through that hands a
+  non-COW fault to the runtime resident-fault plan. Arm 1 (4–5 per forking
+  run) refills the EL1 COW pool so EL1 retries the write itself. L7b may
+  delete the host COW body (arms 2 and 3), with this census as negative
+  evidence. The pool refill and the fault-routing fall-through still fire and
+  need a shared owner (the memory owner's typed adapter, v2 §L7b) before
+  `resolve_frame_cow_fault` goes.
+- **The native child backing supply is live.** File reads (24–116) and
+  anonymous staging (16–40) run under every forking scenario, so
+  `supply_backing` stays behind a typed memory-owner adapter in L7b. Its root
+  supply, refusal, absent-source and empty-file arms were not reached. Those
+  are error and race arms (#3912), so zero hits is not evidence of deletion.
+  They go only with the function.
+- **The signal pump's 1 ms re-kick never fired** in any scenario, while
+  97–297 kicks per run were answered. Nearly all landed inside Carrick's EL1
+  code and were resumed (`resumed=1`); `owed_kick` absorbs that case. These
+  workloads deliver no signals, so the re-kick's own trigger (a pending signal
+  whose kick was swallowed) was not exercised. Its deletion waits for fact 1
+  on m4 plus a signal-heavy census row (round 2 adds one).
+- **Caveat on attribution.** `hvpatch-guest-lifecycle` saw only the root and
+  its exit, never a guest `fork` or `exec`, even under the fork and exec
+  workloads. Native children evidently skip that probe. So each column is
+  attributed by its workload alone, and the backing rows (which are
+  child-only) are what show that children ran.
 
 ## Commands for carrick-m4
 
-At this PR's head, on carrick-m4. Never run Docker at the same time.
+At this PR's head, on carrick-m4. Never run Docker at the same time. m4 has no
+`timeout`, so `perl -e 'alarm N; exec @ARGV'` bounds each run.
 
 ```sh
-just test-hvf-adapter-facts 2>&1 | tee target/l7a/facts.log; echo "exit=${PIPESTATUS[0]}"
-just test-hvf-shutdown-kick 2>&1 | tee target/l7a/shutdown-kick.log; echo "exit=${PIPESTATUS[0]}"
+mkdir -p target/l7a
+just test-hvf-adapter-facts > target/l7a/facts.log 2>&1; echo "facts exit=$?"
 just build
-for s in control fork vfork exec file; do
-  case $s in
-    control) cmd='/bin/true' ;;
-    fork) cmd='for i in 1 2 3 4 5 6 7 8; do (x=$i; : $x); done' ;;
-    vfork) cmd='' ;;
-    exec) cmd='for i in 1 2 3 4 5 6 7 8; do /bin/true; done' ;;
-    file) cmd='for i in 1 2 3 4; do /usr/bin/env true; done' ;;
-  esac
+census() { # name, then the carrick run arguments
+  s=$1; shift
   export CARRICK_RUN_ID="l7a-census-$s-$$"
-  if [ "$s" = vfork ]; then
-    set -- run ubuntu:24.04 /usr/bin/mawk 'BEGIN { for (i = 0; i < 8; i++) system("true") }'
-  else
-    set -- run ubuntu:24.04 /bin/sh -c "$cmd"
-  fi
-  timeout 600 target/release/carrick trace --script scripts/dtrace/hvf-adapter-site-census.d \
+  perl -e 'alarm 600; exec @ARGV' target/release/carrick trace \
+    --script scripts/dtrace/hvf-adapter-site-census.d \
     --trace-out "target/l7a/census-$s.txt" -- "$@"
   echo "census $s exit=$?"
   scripts/sudo/kill.sh "$CARRICK_RUN_ID"
-done
+}
+census control run ubuntu:24.04 /bin/true
+census fork    run ubuntu:24.04 /bin/sh -c 'for i in 1 2 3 4 5 6 7 8; do (x=$i; : $x); done'
+census vfork   run ubuntu:24.04 /usr/bin/mawk 'BEGIN { for (i = 0; i < 8; i++) system("true") }'
+census exec    run ubuntu:24.04 /bin/sh -c 'for i in 1 2 3 4 5 6 7 8; do /bin/true; done'
+census file    run ubuntu:24.04 /bin/sh -c 'for i in 1 2 3 4; do /usr/bin/env true; done'
+census signal  run ubuntu:24.04 /bin/sh -c 'trap : USR1; p=$$; (i=0; while [ $i -lt 200 ]; do kill -USR1 $p; i=$((i+1)); done) & j=0; while [ $j -lt 200000 ]; do j=$((j+1)); done; wait'
 ```
 
-Return `target/l7a/facts.log`, `target/l7a/shutdown-kick.log` and every
-`target/l7a/census-*.txt`, each with its exit status and the binary's
-SHA-256 (from `just build`).
+In the `signal` row, a subshell sends 200 `SIGUSR1`s to its parent while the
+parent spins in guest code, so each signal needs a kick to reach a running
+vCPU. That is the re-kick's own trigger. Return `target/l7a/facts.log`, every
+`target/l7a/census-*.txt`, each exit status, and the binary's SHA-256.
