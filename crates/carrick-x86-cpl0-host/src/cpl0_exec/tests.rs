@@ -635,10 +635,24 @@ fn a_pending_fork_parks_the_exec_until_its_release_wakes_it_then_stages() {
         ParkedProbe::Still
     ));
 
+    let mut lifecycle_region = carrick_test_support::TestEl1Region::zeroed();
+    let lifecycle_ptr = lifecycle_region.as_mut_ptr() as usize;
+    // The guest has touched its loan before the exact abort. Settlement must
+    // scrub the retained page before the waiting exec can reuse the stock.
+    unsafe { *(lifecycle_ptr as *mut u8) = 0x7d };
     let stock = &mut fixture.stock;
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut abort = ForkStockSettlement::abort(fork);
+            // SAFETY: the fixture retains this aligned mapping for the whole
+            // scoped settlement, at the loan's lifecycle guest address.
+            let window = unsafe {
+                carrick_hal::fork_stock::LifecycleWindow::new(
+                    core::ptr::NonNull::new_unchecked(lifecycle_ptr as *mut u8),
+                    EL1_DYNAMIC_METADATA_BASE + 0x4000,
+                    0x4000,
+                )
+            };
             stock
                 .settle(
                     &mut NoTableLedger,
@@ -646,12 +660,13 @@ fn a_pending_fork_parks_the_exec_until_its_release_wakes_it_then_stages() {
                     &mut abort,
                     |_| true,
                     |_| true,
-                    |_| true,
+                    window,
                     &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .unwrap();
         });
     });
+    assert_eq!(unsafe { *(lifecycle_ptr as *const u8) }, 0);
     assert_eq!(fixture.stock.release_waiters(), 0, "woken once");
     let ParkedProbe::Rerun(claim, rerun) = fixture
         .preparations
@@ -1000,7 +1015,7 @@ fn terminal_table_exhaustion_refuses_exec_with_enomem_and_committed_fork_wakes_p
             &mut commit_settlement,
             |_| true,
             |_| true,
-            |_| true,
+            carrick_hal::fork_stock::LifecycleWindows([]),
             &mut carrick_hal::fork_stock::DropReleases::new(fixture.stock.carrier()),
         )
         .unwrap();

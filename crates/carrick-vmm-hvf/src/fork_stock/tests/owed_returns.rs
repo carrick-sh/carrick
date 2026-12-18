@@ -199,7 +199,7 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
                 &mut commit,
                 |_| true,
                 |_| true,
-                |_| true,
+                carrick_hal::fork_stock::LifecycleWindows([]),
                 &mut sink,
             )
             .unwrap();

@@ -680,10 +680,30 @@ impl<const N: usize> LifecycleHygiene for LifecycleWindows<N> {
     }
 }
 
+mod lifecycle_hygiene_seal {
+    pub trait Sealed {}
+    impl Sealed for super::LifecycleWindow {}
+    impl<const N: usize> Sealed for super::LifecycleWindows<N> {}
+    impl Sealed for Option<super::LifecycleWindow> {}
+    #[cfg(test)]
+    impl<F: Fn(super::ForkLifecycleLoan) -> bool> Sealed for F {}
+}
+
 /// The one lifecycle hygiene policy every carrier implements: an issued
 /// record must be proven cold (all zero) and a returned record is cleared
 /// before it reenters the stock. A dirty record at loan time is withdrawn.
-pub trait LifecycleHygiene {
+///
+/// External callers cannot claim settlement with a no-op hygiene policy.
+/// ```compile_fail,E0277
+/// use carrick_el1_abi::ForkLifecycleLoan;
+/// use carrick_hal::fork_stock::LifecycleHygiene;
+/// struct NoOp;
+/// impl LifecycleHygiene for NoOp {
+///     fn is_zero(&self, _: ForkLifecycleLoan) -> bool { true }
+///     fn clear(&self, _: ForkLifecycleLoan) -> bool { true }
+/// }
+/// ```
+pub trait LifecycleHygiene: lifecycle_hygiene_seal::Sealed {
     fn is_zero(&self, lifecycle: ForkLifecycleLoan) -> bool;
     fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool;
 }
@@ -694,6 +714,25 @@ impl LifecycleHygiene for LifecycleWindow {
     }
     fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
         LifecycleWindow::clear(*self, lifecycle)
+    }
+}
+
+impl LifecycleHygiene for Option<LifecycleWindow> {
+    fn is_zero(&self, lifecycle: ForkLifecycleLoan) -> bool {
+        self.is_some_and(|window| window.is_zero(lifecycle))
+    }
+    fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
+        self.is_some_and(|window| window.clear(lifecycle))
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn(ForkLifecycleLoan) -> bool> LifecycleHygiene for F {
+    fn is_zero(&self, lifecycle: ForkLifecycleLoan) -> bool {
+        self(lifecycle)
+    }
+    fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
+        self(lifecycle)
     }
 }
 
@@ -6190,7 +6229,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ///
     /// `is_resolvable` proves the host can reach each loaned page,
     /// `is_clean` that pages returning to stock are zero, and
-    /// `clear_lifecycle` clears an aborted lifecycle record the guest may
+    /// `lifecycle_hygiene` clears an aborted lifecycle record the guest may
     /// already have initialized. An abort hands the admitted custody, if
     /// any, to `sink` ([`CustodyRetirement::Aborted`]).
     #[allow(clippy::too_many_arguments)]
@@ -6201,7 +6240,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         settlement: &mut ForkStockSettlement,
         is_resolvable: impl Fn(&[RootGpa]) -> bool,
         is_clean: impl Fn(&[RootGpa]) -> bool,
-        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
+        lifecycle_hygiene: impl LifecycleHygiene,
         sink: &mut impl ForkCustodySink<C>,
     ) -> Result<(), ForkStockServiceError> {
         self.admit_sink(sink)?;
@@ -6225,7 +6264,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             if !is_clean(&pending.child_tables) || !is_clean(&pending.parent_tables) {
                 return Err(ForkStockServiceError::ExposedDirtyTable);
             }
-            if !clear_lifecycle(pending.lifecycle) {
+            if !lifecycle_hygiene.clear(pending.lifecycle) {
                 return Err(ForkStockServiceError::MemoryAccessFailed);
             }
             self.tags.release_unpublished(pending.tag)?;

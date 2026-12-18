@@ -3791,7 +3791,7 @@ fn accepted_cold_lifecycle_publishes_all_affinity_aliases_and_abort_scrubs_them(
             &mut abort,
             |_| true,
             |_| true,
-            |life| window.clear(life),
+            window,
             &mut sink(),
         )
         .unwrap();
