@@ -4433,7 +4433,7 @@ mod birth_source_tests {
                     &mut commit,
                     |_| true,
                     |_| true,
-                    |_| true,
+                    carrick_hal::fork_stock::LifecycleWindows([]),
                     &mut sink,
                 )
                 .unwrap();

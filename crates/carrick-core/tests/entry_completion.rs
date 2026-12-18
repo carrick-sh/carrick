@@ -2071,6 +2071,19 @@ fn fork_loan_outliving_finish_wakes_and_serves_the_original_mapping() {
                 _ => panic!("unexpected settlement reply: {reply:?}"),
             })
         };
+        let mut lifecycle_region = carrick_test_support::TestEl1Region::zeroed();
+        let lifecycle_ptr = lifecycle_region.as_mut_ptr();
+        // SAFETY: this aligned region is retained for the whole abort and
+        // backs the fixture's lifecycle page and control guest addresses.
+        let lifecycle_window = unsafe {
+            carrick_hal::fork_stock::LifecycleWindow::new(
+                core::ptr::NonNull::new(lifecycle_ptr).unwrap(),
+                base + 0x4000,
+                0x4000,
+            )
+        };
+        // The outstanding guest loan has initialized its retained page.
+        unsafe { *lifecycle_ptr = 0x5a };
         let finish_loan = || {
             let mut abort = carrick_el1_abi::ForkStockSettlement::abort(loan);
             let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.borrow().carrier());
@@ -2082,10 +2095,11 @@ fn fork_loan_outliving_finish_wakes_and_serves_the_original_mapping() {
                     &mut abort,
                     |_| true,
                     |_| true,
-                    |_| true,
+                    lifecycle_window,
                     &mut sink,
                 )
                 .unwrap();
+            assert_eq!(unsafe { *lifecycle_ptr }, 0, "abort scrubbed the loan");
             assert!(!stock.borrow().loan_names(mm));
             release.publish(source.reserve(SpaceWaitCause::PendingEdit));
         };
