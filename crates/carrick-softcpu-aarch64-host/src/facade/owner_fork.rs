@@ -207,16 +207,9 @@ impl SoftStage2 {
         let span_len = usize::try_from(span.len().get())
             .map_err(|_| TrapError::Hypervisor("soft pin span exceeds usize".into()))?;
         let Some(mut window) = self.window_for_range(span.ipa(), span_len) else {
-            super::FIRST_PIN_FAILURE.get_or_init(|| format!("no window ipa={ipa:#x} len={len:#x}"));
             return Ok(None);
         };
         if window.access != HostAccess::ReadWrite {
-            super::FIRST_PIN_FAILURE.get_or_init(|| {
-                format!(
-                    "access={:?} ipa={ipa:#x} len={len:#x} shared={}",
-                    window.access, window.shared
-                )
-            });
             return Ok(None);
         }
         if (window.start, window.end) != (span.ipa(), span.end()) && self.window_pins(window) == 0 {

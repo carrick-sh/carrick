@@ -1062,37 +1062,6 @@ pub fn soft_stall_census() -> String {
         let counters = unsafe {
             &*((region + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize) as *const Counters)
         };
-        let _ = writeln!(
-            census,
-            "fork diagnostic={:?} pin={:?}",
-            crate::facade::FIRST_FORK_DIAGNOSTIC.get(),
-            crate::facade::FIRST_PIN_FAILURE.get()
-        );
-        let forks = &counters.capacity.fork_refusals;
-        let _ = writeln!(
-            census,
-            "fork attempts={:?} completed={} missing={:?}",
-            forks.attempts,
-            forks.completed.load(Relaxed),
-            carrick_aarch64::fork_crossing::FIRST_MISSING_ROW.get(),
-        );
-        for (stage, counts) in carrick_el1_abi::NativeForkStage::NAMES
-            .iter()
-            .zip(&forks.counts)
-        {
-            for outcome in carrick_el1_abi::ForkRefusalOutcome::ALL {
-                let count = counts[outcome as usize].load(Relaxed);
-                if count != 0 {
-                    let _ = writeln!(census, "fork {stage}/{}={count}", outcome.name());
-                }
-            }
-        }
-        for cause in carrick_el1_abi::ForkRerunCause::ALL {
-            let count = forks.rerun_cause_count(cause);
-            if count != 0 {
-                let _ = writeln!(census, "fork rerun {}={count}", cause.name());
-            }
-        }
         let calls: Vec<(usize, u64, u64)> = (0..512)
             .map(|nr| {
                 (
