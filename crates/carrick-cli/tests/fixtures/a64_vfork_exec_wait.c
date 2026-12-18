@@ -117,6 +117,37 @@ static void format_u64(u64 v, char *out) {
     out[n] = '\0';
 }
 
+/* One stderr line naming the failing stage and its observed values, so a red
+ * run reports the cause (child refusal versus unshared CLONE_VM memory)
+ * instead of a bare exit code. */
+static void diag(const char *stage, i64 a, i64 b) {
+    char line[160];
+    u64 n = 0;
+    const char *prefix = "VFORK_DIAG ";
+    for (u64 i = 0; prefix[i]; i++) {
+        line[n++] = prefix[i];
+    }
+    for (u64 i = 0; stage[i] && n < 96; i++) {
+        line[n++] = stage[i];
+    }
+    i64 values[2] = { a, b };
+    for (u64 v = 0; v < 2; v++) {
+        char num[32];
+        line[n++] = ' ';
+        if (values[v] < 0) {
+            line[n++] = '-';
+            format_u64((u64)(-values[v]), num);
+        } else {
+            format_u64((u64)values[v], num);
+        }
+        for (u64 i = 0; num[i]; i++) {
+            line[n++] = num[i];
+        }
+    }
+    line[n++] = '\n';
+    sys3(NR_WRITE, 2, (u64)line, n);
+}
+
 static int buf_eq(const char *a, const char *b, u64 n) {
     for (u64 i = 0; i < n; i++) {
         if (a[i] != b[i]) {
@@ -159,12 +190,14 @@ static __attribute__((noreturn, used)) void vfork_child_entry(void) {
         static const char probe_path[] = "/vfork_probe";
         i64 fd = sys4(NR_OPENAT, AT_FDCWD, (u64)probe_path, O_RDONLY, 0);
         if (fd < 0) {
+            diag("child_openat", fd, 0);
             vfork_child_die(81);
         }
         char pbuf[32];
         i64 n = sys3(NR_READ, (u64)fd, (u64)pbuf, sizeof(pbuf));
         sys1(NR_CLOSE, (u64)fd);
         if (n != 15 || !buf_eq(pbuf, "VFORK_PROBE_OK\n", 15)) {
+            diag("child_read", n, fd);
             vfork_child_die(82);
         }
     }
@@ -173,7 +206,9 @@ static __attribute__((noreturn, used)) void vfork_child_entry(void) {
     __atomic_store_n(&vfork_sentinel, vfork_expected_sentinel, __ATOMIC_RELEASE);
 
     sys1(NR_CLOSE, (u64)vfork_pipe_rd);
-    if (sys3(NR_DUP3, (u64)vfork_pipe_wr, 1, 0) != 1) {
+    i64 duped = sys3(NR_DUP3, (u64)vfork_pipe_wr, 1, 0);
+    if (duped != 1) {
+        diag("child_dup3", duped, vfork_pipe_wr);
         vfork_child_die(83);
     }
     sys1(NR_CLOSE, (u64)vfork_pipe_wr);
@@ -181,7 +216,8 @@ static __attribute__((noreturn, used)) void vfork_child_entry(void) {
     static const char helper_path[] = "/vfork_exec_helper";
     const char *argv[3] = { helper_path, parent_pid_str, (const char *)0 };
     const char *envp[1] = { (const char *)0 };
-    sys3(NR_EXECVE, (u64)helper_path, (u64)argv, (u64)envp);
+    i64 exec_error = sys3(NR_EXECVE, (u64)helper_path, (u64)argv, (u64)envp);
+    diag("child_execve", exec_error, 0);
     vfork_child_die(84);
 }
 
@@ -253,7 +289,14 @@ void _start(void) {
     if (pid1 <= 0) {
         die(91);
     }
-    if (__atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE) != 0x56464f52U) {
+    u32 seen1 = __atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE);
+    if (seen1 != 0x56464f52U) {
+        /* Reap the child to tell a refused child (its exit code) from a
+         * child that ran on unshared memory (helper exit 55). */
+        u32 diag_status = 0;
+        i64 diag_waited = sys4(NR_WAIT4, (u64)pid1, (u64)&diag_status, 0, 0);
+        diag("parent_sentinel", (i64)seen1, diag_waited);
+        diag("parent_child_status", (i64)diag_status, (i64)pid1);
         die(92);
     }
     sys1(NR_CLOSE, (u64)p1[1]);
@@ -287,7 +330,14 @@ void _start(void) {
     if (pid2 <= 0) {
         die(97);
     }
-    if (__atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE) != 0x52415756U) {
+    u32 seen2 = __atomic_load_n(&vfork_sentinel, __ATOMIC_ACQUIRE);
+    if (seen2 != 0x52415756U) {
+        /* Reap the child to tell a refused child (its exit code) from a
+         * child that ran on unshared memory (helper exit 55). */
+        u32 diag_status = 0;
+        i64 diag_waited = sys4(NR_WAIT4, (u64)pid2, (u64)&diag_status, 0, 0);
+        diag("parent_sentinel", (i64)seen2, diag_waited);
+        diag("parent_child_status", (i64)diag_status, (i64)pid2);
         die(98);
     }
     sys1(NR_CLOSE, (u64)p2[1]);
