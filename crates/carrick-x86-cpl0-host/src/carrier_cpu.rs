@@ -357,12 +357,29 @@ impl CarrierRunExit {
     }
 }
 
+/// How a loaded CPU last stopped, which decides whether a CPL0 stop on the
+/// slot's private kernel stack is a save point (#4197).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedStop {
+    /// Loaded from a saved image and not yet run: the image is the save
+    /// point it was saved at.
+    Loaded,
+    /// A deliberate guest exit (a doorbell, a syscall or fault record, a
+    /// halt). The guest kernel crosses only outside its critical sections.
+    Crossing,
+    /// A host kick, which stops the CPU at any instruction: in CPL0 that can
+    /// be inside a critical section holding a guest lock, such as a timer
+    /// tree or a run queue.
+    Interrupted,
+}
+
 enum Custody {
     Idle,
     Loaded {
         binding: GuestArchBinding,
         resume: [u8; X86_TASK_RESUME_PAYLOAD_LEN],
         pending_io: bool,
+        stop: LoadedStop,
     },
     // A partial ioctl or failed readback cannot advertise detach or allow reuse.
     Poisoned,
@@ -716,8 +733,12 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
         match result {
             Ok(CarrierRunExit::Kick) => {
-                if let Custody::Loaded { pending_io, .. } = &mut self.custody {
+                if let Custody::Loaded {
+                    pending_io, stop, ..
+                } = &mut self.custody
+                {
                     *pending_io = false;
+                    *stop = LoadedStop::Interrupted;
                 }
                 Ok(CarrierRunExit::Kick)
             }
@@ -1018,6 +1039,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             binding,
             resume,
             pending_io: false,
+            stop: LoadedStop::Loaded,
         };
         Ok(())
     }
@@ -1106,11 +1128,13 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             // scheduler at HLT after `leave_space`) (#2962). The kick keeps
             // loaded custody and captures no snapshot: a save attributes the
             // stopped image itself (`save_and_detach`), and the executor
-            // saves only where `can_save_loaded` holds.
+            // saves only where `can_save_loaded` holds and the stop is a
+            // save point: a kicked CPL0 stop may be mid critical section.
             self.custody = Custody::Loaded {
                 binding,
                 resume,
                 pending_io,
+                stop: LoadedStop::Interrupted,
             };
             return Ok(StoppedTaskExit { state: None, exit });
         }
@@ -1139,6 +1163,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 binding,
                 resume,
                 pending_io,
+                stop: LoadedStop::Crossing,
             };
             return Ok(StoppedTaskExit { state: None, exit });
         }
@@ -1190,6 +1215,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             binding,
             resume,
             pending_io,
+            stop: LoadedStop::Crossing,
         };
         Ok(StoppedTaskExit {
             state: Some(state),
@@ -1225,6 +1251,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 binding,
                 resume,
                 pending_io,
+                ..
             } if binding.task() == task => (binding, resume, pending_io),
             _ => {
                 return Err(boundary_error(
@@ -1260,12 +1287,25 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
         Ok(saved)
     }
+    /// How `task`'s loaded CPU last stopped (#4197). A CPL0 stop by
+    /// [`LoadedStop::Interrupted`] may be inside a guest critical section,
+    /// so it is no save point even where [`Self::can_save_loaded`] holds.
+    pub fn loaded_stop(&self, task: TaskIdentity) -> Result<LoadedStop, TrapError> {
+        match self.custody {
+            Custody::Loaded { binding, stop, .. } if binding.task() == task => Ok(stop),
+            _ => Err(boundary_error(
+                "carrier stop check requires its exact loaded task generation",
+            )),
+        }
+    }
     /// Whether the loaded CPU stands on `task`'s own root address space, so
     /// [`Self::save_and_detach`] produces an image that reloads under the
     /// lease's binding. A user stop and a CPL0 supervisor stop both qualify:
     /// the save captures the slot's kernel stack, and the image resumes on
     /// this slot exactly where it stopped. On `maintenance_root` or a forked
     /// child's root there is no reloadable image for this lease (#2962).
+    /// Reloadable is not the same as a save point: a kicked CPL0 stop can
+    /// hold a guest lock ([`Self::loaded_stop`], #4197).
     pub fn can_save_loaded(&self, task: TaskIdentity) -> Result<bool, TrapError> {
         let Custody::Loaded { binding, .. } = self.custody else {
             return Err(boundary_error(
