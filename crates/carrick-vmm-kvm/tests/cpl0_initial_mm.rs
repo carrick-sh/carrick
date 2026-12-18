@@ -7913,6 +7913,93 @@ fn reschedule_owed_inside_cpl0_preempts_inside_a_crossing_free_user_spin() {
     );
 }
 
+/// #4233: a kick stops the loaded CPU wherever it stands, also inside a CPL0
+/// critical section holding a zone lock, and only this lane's next entry can
+/// finish that section. A peer serving a guest call holds the run's shared
+/// dispatcher while it spins on such a lock (a socket send's
+/// `notify_host_ready` waiting for the receiver's host-readiness queue, which
+/// the kicked receiver holds), so the lane's way back into the guest must
+/// not wait for the dispatcher. It did: `publish_ingress` locked it to read
+/// the host signal bridge, and the three threads deadlocked.
+///
+/// Call 2 holds the dispatcher on a peer thread, as that serving peer does,
+/// and kicks the armed entry: an immediate stop inside CPL0. Call 3, the
+/// entry after that kicked stop, must come while the peer still holds the
+/// dispatcher. The peer gives up after a bound, so the red verdict is a
+/// failed assertion, not a hang.
+#[test]
+fn kicked_cpl0_stop_reenters_while_a_peer_holds_the_dispatcher() {
+    use carrick_hal::VcpuKick;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    let elf = native_exit_fixture("owed_reschedule_spin.S");
+    let dispatcher: Arc<
+        OnceLock<Arc<std::sync::Mutex<carrick_kernel::dispatch::SyscallDispatcher>>>,
+    > = Arc::new(OnceLock::new());
+    let held = Arc::new(AtomicBool::new(false));
+    let reentered_while_held = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, released) = mpsc::channel::<()>();
+    let release = Mutex::new(Some(release));
+    let released = Arc::new(Mutex::new(Some(released)));
+    let tap_dispatcher = Arc::clone(&dispatcher);
+    let (hook_dispatcher, hook_held, hook_reentered, hook_calls) = (
+        Arc::clone(&dispatcher),
+        Arc::clone(&held),
+        Arc::clone(&reentered_while_held),
+        Arc::clone(&calls),
+    );
+    let test_control = carrick_runtime::prepare::KvmPoolTestControl {
+        dispatcher_tap: Some(Arc::new(move |shared| {
+            let _ = tap_dispatcher.set(Arc::clone(shared));
+        })),
+        loaded_pre_entry_hook: Some(Arc::new(move |_, kick| {
+            match hook_calls.fetch_add(1, Ordering::AcqRel) + 1 {
+                2 => {
+                    let shared = Arc::clone(hook_dispatcher.get().expect("dispatcher tapped"));
+                    let peer_held = Arc::clone(&hook_held);
+                    let released = released.lock().unwrap().take().expect("one holder");
+                    let (holding, is_holding) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let guard = shared.lock().expect("dispatcher");
+                        peer_held.store(true, Ordering::Release);
+                        holding.send(()).expect("report the hold");
+                        // Bounded: on the red path the lane never re-enters
+                        // while this is held.
+                        let _ = released.recv_timeout(Duration::from_secs(10));
+                        peer_held.store(false, Ordering::Release);
+                        drop(guard);
+                    });
+                    is_holding.recv().expect("peer holds the dispatcher");
+                    kick.kick();
+                }
+                3 => {
+                    hook_reentered.store(hook_held.load(Ordering::Acquire), Ordering::Release);
+                    if let Some(release) = release.lock().unwrap().take() {
+                        let _ = release.send(());
+                    }
+                }
+                _ => {}
+            }
+        })),
+        ..Default::default()
+    };
+    let outcome =
+        try_run_pool_fixture_with_test_control(&elf, 256, ROOT_AFFINITY_LOADED, test_control)
+            .expect("kicked CPL0 stop run");
+    assert_eq!(outcome.run.exit_code, 7);
+    assert_eq!(outcome.run.stdout, b"A\nB\n");
+    assert!(
+        calls.load(Ordering::Acquire) >= 3,
+        "the lane never re-entered after the kick"
+    );
+    assert!(
+        reentered_while_held.load(Ordering::Acquire),
+        "the lane's entry after a kicked CPL0 stop waited for the dispatcher a peer held"
+    );
+}
+
 /// #2991: a reschedule published while the loaded x86 CPL0 leader is stopped
 /// inside `carrick_x86_user_page_fault` (`OWNER_GRANT_PORT`, outer frame on
 /// TSS `RSP0` `fault_stack` and `fault_active == 1`) must NOT save and preempt
