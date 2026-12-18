@@ -44,6 +44,14 @@
 //! | Live, n pins | unmap or retire of the whole window | Retiring | `retire_window`: `retire_extent` = `Deferred` |
 //! | Live, n pins, more than one page | a cut of part of the window | Live, n pins (refused) | `unmap_stage2_range` |
 //! | Retiring, 1 pin | the neutral custody's release | Gone | [`SoftStage2::release_frame_pin`]: `unpin` = `Released`, then the core unmap |
+//! | Live, n pins, k of them shared inheritances | unmap or retire of the whole window | Live, owner retired, reachable | `retire_window` = `Inherited` (#4182) |
+//! | Live, owner retired, last shared inheritance | the neutral custody's release | Gone, or Retiring under its private pins | [`SoftStage2::release_frame_pin`] → `end_shared_inheritance` → `retire_window` |
+//!
+//! **A shared row is a mapping, not a copy source (#4182).** A `MAP_SHARED`
+//! row's child keeps naming the parent's IPA in its own stage 1, so its pin
+//! ([`PinUse::SharedInheritance`]) keeps the window live and reachable after
+//! the parent unmaps it. The window retires when its owner has retired it
+//! and the last shared inheritor's pin is released.
 
 use core::cell::RefCell;
 use core::num::NonZeroU64;
@@ -106,6 +114,9 @@ pub(crate) struct SoftFramePin {
     pin: Pin,
     /// The whole window the pinned extent covers.
     window: GpaExtent,
+    /// What the pin holds the window for: a shared inheritance keeps it
+    /// reachable for the child's stage 1 (#4182).
+    usage: PinUse,
 }
 
 impl SoftFramePin {
@@ -176,15 +187,21 @@ impl SoftNativeOwner {
             super::WindowRetirement::Unmapped { .. } => {
                 Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released)
             }
-            super::WindowRetirement::Deferred => {
+            super::WindowRetirement::Deferred | super::WindowRetirement::Inherited => {
                 Ok(carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement)
             }
         }
     }
 }
 
+/// What a fork pin holds its window for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PinUse {
+    /// The bytes, for a private row's copy or a structural copy: a retired
+    /// window may become unreachable while the pin keeps its bytes.
     ReadWrite,
+    /// A `MAP_SHARED` row's mapping (#4182): the child's stage 1 names the
+    /// window's IPA, so it stays reachable until this pin is released.
     SharedInheritance,
 }
 
@@ -255,6 +272,9 @@ impl SoftStage2 {
                 )));
             }
         };
+        if usage == PinUse::SharedInheritance {
+            self.begin_shared_inheritance(extent);
+        }
         let record = OwnerForkRecordSnapshot {
             record_id: CarrierStage2RecordId(pin.extent().token()),
             ipa: extent.ipa(),
@@ -267,10 +287,83 @@ impl SoftStage2 {
             pin: SoftFramePin {
                 pin,
                 window: extent,
+                usage,
             },
             mapping: SoftWindowView { host: window.host },
             record,
         }))
+    }
+
+    /// Count one more fork child mapping `extent` shared (#4182).
+    fn begin_shared_inheritance(&mut self, extent: GpaExtent) {
+        use std::collections::btree_map::Entry;
+        match self.shared_inheritors.entry(extent.ipa()) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(super::SharedInheritors {
+                    extent,
+                    count: NonZeroU64::MIN,
+                    owner_retired: false,
+                });
+            }
+            Entry::Occupied(mut occupied) => {
+                let inheritors = occupied.get_mut();
+                if inheritors.extent != extent {
+                    soft_carrier_broken(format_args!(
+                        "soft shared inheritance of {:#x}..{:#x} met another window {:#x}..{:#x}",
+                        extent.ipa(),
+                        extent.end(),
+                        inheritors.extent.ipa(),
+                        inheritors.extent.end()
+                    ));
+                }
+                // The core's own pin count, which admitted this pin, bounds it.
+                inheritors.count = inheritors.count.saturating_add(1);
+            }
+        }
+    }
+
+    /// One fork child stopped mapping `window` shared. When the last goes
+    /// and the window's owner has already retired it, the window retires
+    /// now: unmapped at once, or deferred to its last private pin.
+    fn end_shared_inheritance(&mut self, window: GpaExtent) {
+        let Some(inheritors) = self
+            .shared_inheritors
+            .get_mut(&window.ipa())
+            .filter(|inheritors| inheritors.extent == window)
+        else {
+            soft_carrier_broken(format_args!(
+                "soft shared inheritance release of {:#x}..{:#x} has no record",
+                window.ipa(),
+                window.end()
+            ));
+        };
+        if let Some(count) = NonZeroU64::new(inheritors.count.get() - 1) {
+            inheritors.count = count;
+            return;
+        }
+        let owner_retired = inheritors.owner_retired;
+        self.shared_inheritors.remove(&window.ipa());
+        if !owner_retired {
+            return;
+        }
+        let prev_dyn = self.host_shared.dynamic_publication_count();
+        self.host_shared
+            .unregister_range(window.ipa(), window.len().get());
+        let cur_dyn = self.host_shared.dynamic_publication_count();
+        self.bump_tlb_generation_by(prev_dyn.saturating_sub(cur_dyn).saturating_add(1));
+        match self.retire_window(window) {
+            Ok(WindowRetirement::Unmapped { host, .. }) => drop(host),
+            Ok(WindowRetirement::Deferred) => {}
+            Ok(WindowRetirement::Inherited) => soft_carrier_broken(format_args!(
+                "soft window {:#x}..{:#x} kept an inheritor after its last release",
+                window.ipa(),
+                window.end()
+            )),
+            Err(error) => soft_carrier_broken(format_args!(
+                "orphaned shared soft window at {:#x} refused its retirement: {error:?}",
+                window.ipa()
+            )),
+        }
     }
 
     /// Pins outstanding on `window`'s frame extent.
@@ -343,7 +436,7 @@ impl SoftStage2 {
         &mut self,
         pin: SoftFramePin,
     ) -> Result<(), Refused<SoftFramePin>> {
-        let SoftFramePin { pin, window } = pin;
+        let SoftFramePin { pin, window, usage } = pin;
         let released = match self.core.unpin(pin) {
             Ok(released) => released,
             Err(refused) => {
@@ -351,11 +444,15 @@ impl SoftStage2 {
                     offered: SoftFramePin {
                         pin: refused.offered,
                         window,
+                        usage,
                     },
                     reason: refused.reason,
                 });
             }
         };
+        if usage == PinUse::SharedInheritance {
+            self.end_shared_inheritance(window);
+        }
         let Some(released) = released else {
             return Ok(());
         };
