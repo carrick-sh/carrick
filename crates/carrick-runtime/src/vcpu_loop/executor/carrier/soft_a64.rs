@@ -5083,10 +5083,10 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     }
     let evidence = match zone
         .parked_futex_snapshot(reference)
-        .map(|wait| wait.registers.number)
+        .map(|wait| carrick_abi::CanonicalNr(wait.registers.number))
     {
-        Some(98) => RootReadWaitEvidence::ZoneParkedFutexWait,
-        Some(260) => RootReadWaitEvidence::ZoneParkedChildWait,
+        Some(carrick_abi::syscall::nr::FUTEX) => RootReadWaitEvidence::ZoneParkedFutexWait,
+        Some(carrick_abi::syscall::nr::WAIT4) => RootReadWaitEvidence::ZoneParkedChildWait,
         _ if !parked.holds_custody() => RootReadWaitEvidence::Absent,
         _ => match parked.object_wait_census() {
             Some(wait) if wait.queue != 0 && wait.operation != 0 => {
