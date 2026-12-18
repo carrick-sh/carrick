@@ -19,7 +19,7 @@
  * and exits 0.
  *
  * Linux shares the parent's MM with a vfork child. On ARM the root's vfork
- * child is copy-on-write today (#4192), so each round reports whether the
+ * child is copy-on-write today (#1393), so each round reports whether the
  * sentinel was visible as "VFORK_DIAG share_round <n> <0|1>" on stderr instead
  * of failing on it. Every failure writes one VFORK_DIAG line naming its stage.
  */
