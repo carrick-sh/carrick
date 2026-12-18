@@ -27,9 +27,12 @@
  *   kick-rearm-irq:          arg1 where (1 vector, 2 EL1 image, 3 clock stub,
  *                            4 idle-entry EL0).
  *
- * Every line starts with `HVFSITE1|`. The summary line counts DTrace errors;
- * a census with errors > 0, or a `watchdog` line (300 s bound, exit 1), is
- * not evidence. Read libdtrace's drop report beside it.
+ * Every line, aggregations included, starts with `HVFSITE1|` and labels each
+ * column. The consumer exits when the root carrick CLI exits
+ * (`proc:::exit` on `$target`), printing `complete=1`. A `tick-1s` counter
+ * bounds it at 300 s (`watchdog` line, `complete=0`). The summary line counts
+ * DTrace errors; a census with errors > 0 or complete=0 is not evidence.
+ * Read libdtrace's drop report beside it.
  *
  * PERTURBATION: low. Each probe here fires once per COW fault, backing supply,
  * kick or lifecycle edge; no syscall provider is enabled.
@@ -48,8 +51,10 @@
 dtrace:::BEGIN
 {
 	started = timestamp;
+	secs = 0;
 	errors = 0;
 	sites = 0;
+	complete = 0;
 	printf("HVFSITE1|header|version=1\n");
 }
 
@@ -114,12 +119,23 @@ carrick*:::kick-rearm-irq
 	@rearm[(uint32_t)arg1] = count();
 }
 
-tick-1s
-/timestamp - started > 300000000000/
+proc:::exit
+/pid == $target/
 {
-	printf("HVFSITE1|watchdog|seconds=300\n");
-	errors++;
-	exit(1);
+	complete = 1;
+	exit(0);
+}
+
+tick-1s
+{
+	secs++;
+}
+
+tick-1s
+/secs >= 300/
+{
+	printf("HVFSITE1|watchdog|seconds=%d\n", secs);
+	exit(0);
 }
 
 dtrace:::ERROR
@@ -130,8 +146,8 @@ dtrace:::ERROR
 
 dtrace:::END
 {
-	printf("HVFSITE1|summary|site_events=%d|errors=%d|elapsed_ms=%d\n",
-	    sites, errors, (timestamp - started) / 1000000);
+	printf("HVFSITE1|summary|complete=%d|site_events=%d|errors=%d|elapsed_ms=%d\n",
+	    complete, sites, errors, (timestamp - started) / 1000000);
 	printa("HVFSITE1|site|site=%u|outcome=%u|label=%s|count=%@d\n", @site);
 	printa("HVFSITE1|lifecycle|phase=%u|label=%s|count=%@d\n", @lifecycle);
 	printa("HVFSITE1|rekick|host_owed=%llu|kernel_owed=%llu|count=%@d\n", @rekick);
