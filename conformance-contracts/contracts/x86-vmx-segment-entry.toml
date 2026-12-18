@@ -1,3 +1,7 @@
+# #4202 deletes the standalone run-elf service loop, its host-fd poll bridge
+# and load_x86_elf_image from bringup_fns.rs. The long-mode segment
+# programming, its VMX entry checks and the VM-free fixtures named below are
+# unchanged.
 # #1580 derives KVM lifecycle sidecar placement from the shared guest layout.
 # cpl0_lifecycle::x5_shared_clone_exit and cpl0_fork_e2e are the real-KVM
 # red/green controls; this contract's guest semantics and budgets are unchanged.
