@@ -1481,7 +1481,6 @@ fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
                 source_calls += 1;
                 c.stock.with_live_child_sources(c.child_owner, f)
             },
-            || None,
             |_cap, _req, _bytes, _exe| {
                 serve_calls += 1;
                 Ok(NativeHostFileReply::Replied(None))
@@ -1515,7 +1514,6 @@ fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
         .supply_host_file_with_sources(
             |cap| c.stock.authenticate_exec_capability(cap).then_some(cap),
             |f| c.stock.with_live_child_sources(c.child_owner, f),
-            || None,
             |cap, _req, _bytes, _exe| {
                 assert_eq!(cap, valid_cap);
                 serve_calls += 1;
@@ -1566,7 +1564,6 @@ fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
         .supply_host_file_with_sources(
             |cap| c.stock.authenticate_exec_capability(cap).then_some(cap),
             |f| c.stock.with_live_child_sources(c.child_owner, f),
-            || None,
             |_cap, _req, _bytes, _exe| {
                 serve_calls += 1;
                 Ok(NativeHostFileReply::Replied(None))

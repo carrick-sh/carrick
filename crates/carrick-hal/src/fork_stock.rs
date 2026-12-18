@@ -6718,9 +6718,7 @@ mod lifecycle_loan;
 pub use custody_sink::{
     CustodyRetirement, DropReleases, ForkCustodySink, ReleasesOnDrop, RetiredCustody,
 };
-pub use lifecycle_loan::{
-    BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId, LiveVforkRootBorrower,
-};
+pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
 
 #[cfg(test)]
 mod tests;
