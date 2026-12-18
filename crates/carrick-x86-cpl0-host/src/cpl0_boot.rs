@@ -6986,10 +6986,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// Whether a reschedule may save the host root lease here (#2962, #2991):
     /// the loaded CPU stands on the lease's root (`CarrierCpu::can_save_loaded`),
     /// the CPL0 execution issued on this slot is the lease's own leader thread,
-    /// and the stopped CPU is at a reloadable save point (`UserMode` or
-    /// `PrivateStack`) rather than on the per-CPU TSS `RSP0` fault stack
-    /// (`fault_active != 0` or `rsp` in `fault_stack`), an IST stack, or a
-    /// Ring 0 `swapgs` prologue/epilogue.
+    /// and the stopped CPU is at a reloadable save point (`UserMode`, or
+    /// `PrivateStack` at a crossing) rather than on the per-CPU TSS `RSP0`
+    /// fault stack (`fault_active != 0` or `rsp` in `fault_stack`), an IST
+    /// stack, a Ring 0 `swapgs` prologue/epilogue, or a kicked Ring 0 stop
+    /// that may hold a guest lock (`SuspendedRingOperation`, #4197).
     pub fn leader_save_point(
         &self,
         task: carrick_guest_arch::TaskIdentity,
@@ -7025,9 +7026,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .cpu
             .with_stopped_io_ref(task, |io| Self::classify_slot_stack(&custody, slot, io))?;
         match stack {
-            StoppedCpl0Stack::UserMode | StoppedCpl0Stack::PrivateStack => {
-                Ok(LeaderSavePoint::Saveable)
-            }
+            StoppedCpl0Stack::UserMode => Ok(LeaderSavePoint::Saveable),
+            // A kick stops CPL0 at any instruction, also inside a critical
+            // section holding a guest lock (a timer tree, a run queue).
+            // Saving there parks the holder off its CPU, and this executor
+            // may need that lock before it reloads it (its own timer lend,
+            // #4197). The guest crosses only outside critical sections, so
+            // the enrolled kick surfaces at its next crossing, which saves.
+            StoppedCpl0Stack::PrivateStack => match self.cpu.loaded_stop(task)? {
+                crate::carrier_cpu::LoadedStop::Interrupted => Ok(
+                    LeaderSavePoint::DeferredTransient(TransientSaveReason::SuspendedRingOperation),
+                ),
+                crate::carrier_cpu::LoadedStop::Loaded
+                | crate::carrier_cpu::LoadedStop::Crossing => Ok(LeaderSavePoint::Saveable),
+            },
             StoppedCpl0Stack::InFlightEvent => Ok(LeaderSavePoint::DeferredTransient(
                 TransientSaveReason::InFlightEvent,
             )),
@@ -7053,6 +7065,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// MSI. Because `#PF`, IST, and `swapgs` prologue run with `RFLAGS.IF = 0`,
     /// the LAPIC holds `RESCHED_VECTOR` pending in IRR until `iretq`/`sysretq`
     /// restores Ring 3 `IF = 1`, surfacing immediately with zero polling (#2991).
+    /// A kicked Ring 0 operation (`SuspendedRingOperation`, #4197) surfaces
+    /// the marked host work at its next crossing (`settle_current_work`, or
+    /// the idle pass before it sleeps); the vector wakes a halted CPU.
     pub fn enrol_deferred_reschedule_kick(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
