@@ -11361,12 +11361,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// Quiesce any active `SpaceEditor` on a child MM this exiting process is
-    /// about to retire (#4170 P0-1): close the space gate so no new editor can
-    /// be admitted, observe `SpaceWaitCause::Editor`, and if an editor is still
-    /// held, park this exit owner on `SpaceWaitCause::Editor` in
-    /// `zone.object_wait` (releasing its execution slot; zero host polling).
-    /// When the holder drops `SpaceEditor`, it publishes `SpaceWaitCause::Editor`
-    /// and wakes this owner to rerun `exit_with_status`.
+    /// about to retire (#4170 P0-1): observe `SpaceWaitCause::Editor`, and if
+    /// an editor is still held, park this exit owner on
+    /// `SpaceWaitCause::Editor` in `zone.object_wait` (releasing its execution
+    /// slot; zero host polling). When the holder drops `SpaceEditor`, it
+    /// publishes `SpaceWaitCause::Editor` and wakes this owner to rerun
+    /// `exit_with_status`.
+    ///
+    /// The space gate stays open here (#4226). A closed space is never
+    /// installed again ([`carrick_sched_core::VacatedSpace::Retiring`]), and
+    /// the parked owner's CPU leaves the MM while it waits; the woken owner
+    /// must install the MM again to finish its exit. Only `retire_mm` closes
+    /// the gate, while this owner runs on the MM and with no park after it;
+    /// an editor admitted before that close is the retirement crossing's to
+    /// settle (`ChildRetireOutcome::QuarantinedDeferredPoolRelease` on
+    /// AArch64, the `Unpublish` release wait on x86 CPL0), as for any
+    /// retirement.
     #[inline(never)]
     fn quiesce_exit_mm_editor(
         &mut self,
@@ -11401,7 +11411,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let Some(index) = zone.spaces.find(mm_nonzero.get()) else {
             return Ok(None);
         };
-        zone.spaces.close(index);
         if zone.spaces.active_editor(index).is_none() {
             return Ok(None);
         }
@@ -11546,9 +11555,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if let Some(outcome) = self.exit_owed_fork_abort(entry)? {
                 return Ok(outcome);
             }
-            // #4170 P0-1: if this exit will retire a child MM, close its space
-            // gate and park on `SpaceWaitCause::Editor` while any editor holds
-            // it (releasing execution capacity; never host polling).
+            // #4170 P0-1: if this exit will retire a child MM, park on
+            // `SpaceWaitCause::Editor` while any editor holds it (releasing
+            // execution capacity; never host polling). The gate stays open
+            // so the woken owner can install its MM again (#4226).
             if !root_exit && let Some(outcome) = self.quiesce_exit_mm_editor(page, entry)? {
                 return Ok(outcome);
             }
