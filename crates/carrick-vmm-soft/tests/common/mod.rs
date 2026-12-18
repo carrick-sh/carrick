@@ -47,10 +47,17 @@ pub fn inventory() -> Arc<dyn carrick_hal::PhysicalFrameInventory> {
         .physical_projection(Arc::new(carrick_kernel::kernel::ObjectIdRegistry::new()))
 }
 
-/// The KVM production witnesses' stopped-carrier sequence
-/// (`boot_program_carrier`): publish the retained IPC table map to the
-/// kernel-issued root, bind the carrier's birth source into the kernel, and
-/// bind that exact root as the initial task.
+/// The production stopped-carrier sequence (`prepare_cpl0_pool` in
+/// `carrick-runtime`): bind the carrier's zone to the kernel's IPC
+/// authority, publish the retained IPC table map to the kernel-issued root,
+/// bind the carrier's birth source into the kernel, and bind that exact root
+/// as the initial task.
+///
+/// The zone binding is what lets the host boundary that consumes a
+/// host-work doorbell (`settle_host_work_boundary`) settle the carrier's
+/// completion chain. Without it a wake the ring defers to that chain (a
+/// waiter no running CPU could take) stays `Transferring` while every vCPU
+/// halts, and the run hangs (#4167).
 pub fn bind_issued_root(
     carrier: &mut SoftCarrier,
     root: &carrick_kernel::kernel::KernelContext,
@@ -59,6 +66,13 @@ pub fn bind_issued_root(
         .kernel()
         .ipc()
         .map_err(|error| format!("IPC owner: {error:?}"))?;
+    let zone_wake = carrier
+        .custody()
+        .carrier_zone_wake()
+        .map_err(|error| format!("carrier zone wake: {error}"))?;
+    owner
+        .bind_carrier_zone(zone_wake)
+        .map_err(|_| "IPC authority already bound a carrier zone".to_owned())?;
     let map = carrier
         .custody()
         .ipc_table_map()
