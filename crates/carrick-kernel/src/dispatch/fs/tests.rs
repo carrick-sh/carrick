@@ -11687,6 +11687,7 @@ impl FsCrossSubsystem for FsViewFixture {
     fn captured_file_table(&self) -> Arc<crate::kernel::FileTable> {
         self.task_context.resources().files()
     }
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         self.task_context.shared().mm()
     }
