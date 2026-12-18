@@ -121,9 +121,16 @@ impl CarrierWatchdog for ProbeWatchdog {
 
 /// A CPU with a real armed-kick latch: `run` blocks until a kick arrives
 /// while armed, so a kick sent before `arm_run_kick` is lost.
+///
+/// It is also thread-bound, like a Hypervisor.framework vCPU (#3956): every
+/// hardware call and its drop must happen on the thread that created it. So
+/// every lane test that drives a `ProbeCpu` is a witness that the shared lane
+/// creates, runs and retires a CPU on one worker thread, which is the
+/// affinity contract an HVF `CarrierCpu` needs (`docs/design/hvf-adapter-facts-l7a.md`).
 struct ProbeCpu {
     arm_cell: ArmCell,
     fail_arm: bool,
+    owner: std::thread::ThreadId,
 }
 
 impl ProbeCpu {
@@ -131,6 +138,25 @@ impl ProbeCpu {
         Self {
             arm_cell: ArmCell::new(),
             fail_arm: false,
+            owner: std::thread::current().id(),
+        }
+    }
+
+    /// Panic if `call` runs off the creating thread.
+    fn on_owner(&self, call: &str) {
+        let current = std::thread::current().id();
+        assert_eq!(
+            current, self.owner,
+            "the carrier CPU moved threads: {call} ran on {current:?}, created on {:?}",
+            self.owner
+        );
+    }
+}
+
+impl Drop for ProbeCpu {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.on_owner("drop");
         }
     }
 }
@@ -147,15 +173,18 @@ impl CarrierCpu for ProbeCpu {
         ProbeKick::default()
     }
     fn read_image(&self) -> Result<(), TrapError> {
+        self.on_owner("read_image");
         Ok(())
     }
     fn write_image(&mut self, (): &()) -> Result<(), TrapError> {
+        self.on_owner("write_image");
         Ok(())
     }
     fn arm_cell(&self) -> &ArmCell {
         &self.arm_cell
     }
     fn run(&mut self, entry: ArmedEntry<'_, ProbeKick>) -> Result<(), TrapError> {
+        self.on_owner("run");
         let (lock, cvar) = &*entry.kick().0;
         let mut state = lock.lock().expect("probe kick latch");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -175,9 +204,11 @@ impl CarrierCpu for ProbeCpu {
         Ok(())
     }
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+        self.on_owner("complete_pending_io");
         Ok(())
     }
     fn arm_run_kick(&mut self, kick: &ProbeKick, _: KickCustody) -> Result<(), TrapError> {
+        self.on_owner("arm_run_kick");
         if self.fail_arm {
             return Err(TrapError::Hypervisor("probe arm refused".into()));
         }
@@ -196,13 +227,34 @@ impl CarrierCpu for ProbeCpu {
         None
     }
     fn get_reg(&self, (): ()) -> Result<u64, TrapError> {
+        self.on_owner("get_reg");
         Ok(0)
     }
     fn read_sys_reg(&self, (): ()) -> Result<u64, TrapError> {
+        self.on_owner("read_sys_reg");
         Ok(0)
     }
     fn write_sys_reg(&mut self, (): (), _: u64) -> Result<(), TrapError> {
+        self.on_owner("write_sys_reg");
         Ok(())
+    }
+}
+
+/// Negative control for the affinity witness: a probe CPU driven from a
+/// thread other than its creator's fails, so the lane tests above would fail
+/// if the lane ever moved a seat's CPU (#3956).
+#[test]
+#[should_panic(expected = "the carrier CPU moved threads")]
+fn probe_cpu_refuses_to_run_on_a_thread_that_did_not_create_it() {
+    let cpu = ProbeCpu::new();
+    let moved = std::thread::spawn(move || {
+        let result = cpu.read_image();
+        std::mem::forget(cpu);
+        result
+    })
+    .join();
+    if let Err(panic) = moved {
+        std::panic::resume_unwind(panic);
     }
 }
 
