@@ -12,8 +12,11 @@
 //!   `hv_vcpu_run` stays pending: the next run returns `CANCELED` before any
 //!   guest instruction retires. It is consumed by that one return, several
 //!   kicks coalesce into it, and a kick racing a guest exit is never lost.
-//! - **Affinity.** A vCPU is bound to the thread that created it: register
-//!   access, run and destroy from another thread are refused, and only
+//! - **Affinity.** A vCPU's run and destroy are bound to the thread that
+//!   created it: from another thread both return `HV_NO_DEVICE`
+//!   (`0xfae94006`, "no VM or vCPU was available"). Register get and set are
+//!   NOT refused off-thread (m4 round 2), so HVF itself does not stop an
+//!   unsynchronised register access; Carrick's types must.
 //!   `hv_vcpus_exit` works from any thread. `applevisor::vcpu::Vcpu` is
 //!   `!Send` (checked at compile time below).
 //! - **Capacity release.** A VM's vCPU capacity is exhausted with a
@@ -44,6 +47,9 @@ const GPA: u64 = 0x10000;
 const SIZE: usize = 0x4000;
 const HV_SUCCESS: hv::hv_return_t = 0;
 const HV_NO_RESOURCES: hv::hv_return_t = hv::hv_error_t::HV_NO_RESOURCES as hv::hv_return_t;
+/// `HV_NO_DEVICE`: "no VM or vCPU was available" (Hypervisor.framework
+/// `hv_error.h`, mirrored by applevisor-sys `hv_error_t`).
+const HV_NO_DEVICE: hv::hv_return_t = hv::hv_error_t::HV_NO_DEVICE as hv::hv_return_t;
 /// EL1h with DAIF masked; translation stays off, so VA == IPA.
 const EL1H_DAIF_MASKED: u64 = 0x3c5;
 /// Iterations of the counting loop before its `hvc #1`.
@@ -481,12 +487,16 @@ fn hvf_fact_kicks_racing_guest_exits_are_never_lost() {
     );
 }
 
-/// The affinity contract: only `hv_vcpus_exit` works across threads.
+/// The affinity contract HVF enforces, as observed on m4 (round 2): a
+/// foreign thread's `hv_vcpu_run` and `hv_vcpu_destroy` return
+/// `HV_NO_DEVICE`, while its `hv_vcpu_get_reg` and `hv_vcpu_set_reg` succeed
+/// and `hv_vcpus_exit` works. Red if HVF starts refusing register access,
+/// starts accepting a foreign run or destroy, or refuses a foreign kick.
 #[test]
 #[ignore = "requires signed HVF execution through just test-hvf-adapter-facts"]
-fn hvf_fact_vcpu_refuses_calls_from_a_foreign_thread() {
+fn hvf_fact_vcpu_run_and_destroy_are_thread_bound_but_registers_are_not() {
     isolated(
-        "hvf_fact_vcpu_refuses_calls_from_a_foreign_thread",
+        "hvf_fact_vcpu_run_and_destroy_are_thread_bound_but_registers_are_not",
         Duration::from_secs(10),
         || {
             // SAFETY: fresh fact child, one VM, one owner-thread vCPU.
@@ -497,30 +507,36 @@ fn hvf_fact_vcpu_refuses_calls_from_a_foreign_thread() {
             let foreign = std::thread::spawn(move || {
                 let mut value = 0_u64;
                 // SAFETY: each call names a live vCPU this thread does not
-                // own; HVF must refuse it, which is the fact under test.
+                // own; which ones HVF refuses is the fact under test. The
+                // vCPU is stopped, so the register calls race nothing here.
                 unsafe {
                     let get = hv::hv_vcpu_get_reg(id, hv::hv_reg_t::X0, &mut value);
                     let set = hv::hv_vcpu_set_reg(id, hv::hv_reg_t::X0, 7);
                     let run = hv::hv_vcpu_run(id);
                     let destroy = hv::hv_vcpu_destroy(id);
                     let exit = hv::hv_vcpus_exit(&id, 1);
-                    (get, set, run, destroy, exit)
+                    (get, value, set, run, destroy, exit)
                 }
             })
             .join()
             .expect("foreign thread");
-            let (get, set, run, destroy, exit) = foreign;
+            let (get, read, set, run, destroy, exit) = foreign;
+            let owner_x0 = cpu.get(hv::hv_reg_t::X0);
             println!(
-                "HVF_FACT foreign_thread get_reg={get:#x} set_reg={set:#x} run={run:#x} \
-                 destroy={destroy:#x} vcpus_exit={exit:#x}"
+                "HVF_FACT foreign_thread get_reg={get:#x} read_x0={read:#x} set_reg={set:#x} \
+                 owner_x0_after_foreign_set={owner_x0:#x} run={run:#x} destroy={destroy:#x} \
+                 vcpus_exit={exit:#x}"
             );
-            assert_ne!(get, HV_SUCCESS, "a foreign thread read a vCPU register");
-            assert_ne!(set, HV_SUCCESS, "a foreign thread wrote a vCPU register");
-            assert_ne!(run, HV_SUCCESS, "a foreign thread ran the vCPU");
-            assert_ne!(destroy, HV_SUCCESS, "a foreign thread destroyed the vCPU");
+            assert_eq!(get, HV_SUCCESS, "HVF now refuses a foreign register read");
+            assert_eq!(set, HV_SUCCESS, "HVF now refuses a foreign register write");
+            assert_eq!(run, HV_NO_DEVICE, "a foreign hv_vcpu_run was not refused");
+            assert_eq!(
+                destroy, HV_NO_DEVICE,
+                "a foreign hv_vcpu_destroy was not refused"
+            );
             assert_eq!(exit, HV_SUCCESS, "hv_vcpus_exit must work from any thread");
-            assert_eq!(cpu.get(hv::hv_reg_t::X0), 0x5a5a, "a foreign write landed");
-            // The foreign kick is owed to the owner's next run.
+            // The foreign kick is owed to the owner's next run, and the
+            // refused destroy left the vCPU whole for its owner.
             let owed = cpu.run();
             println!("HVF_FACT foreign_thread owner_next_run={owed:?}");
             assert_eq!(owed.reason, hv::hv_exit_reason_t::CANCELED);
