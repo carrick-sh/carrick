@@ -110,6 +110,40 @@ impl MemView<'_> {
         (spans, stock)
     }
 
+    /// #4182 diagnostic for a refused host mapping: whether this MM has a
+    /// delegated root, the root holes, owed returns and first-touch stock
+    /// spans that meet `[address, address + length)`. Failure path only.
+    pub(in crate::dispatch) fn root_view_for_refusal(&self, address: u64, length: u64) -> String {
+        let Some(range) = ReservationRange::new(address, address.saturating_add(length)) else {
+            return "root: malformed range".to_owned();
+        };
+        let meets =
+            |other: &ReservationRange| other.start() < range.end() && range.start() < other.end();
+        let (root, stock) = {
+            let authority = self.mem();
+            let mem = authority.lock();
+            let stock: Vec<(u64, u64)> = mem
+                .first_touch_stock
+                .iter()
+                .filter(|span| meets(span))
+                .map(|span| (span.start(), span.end()))
+                .collect();
+            (mem.delegated_root().cloned(), stock)
+        };
+        let Some(root) = root else {
+            return format!("root: none; stock {stock:x?}");
+        };
+        let holes = root.with_root(|model| super::super::fault::root_holes(model, range));
+        let owed: Vec<(u64, u64)> = root
+            .with_root(|model| Ok(owed_returns(model).0))
+            .unwrap_or_default()
+            .iter()
+            .filter(|owed| meets(owed))
+            .map(|owed| (owed.start(), owed.end()))
+            .collect();
+        format!("root holes {holes:x?}; owed {owed:x?}; stock spans {stock:x?}")
+    }
+
     pub(in crate::dispatch) fn restore_first_touch_stock(&self, spans: Vec<ReservationRange>) {
         self.mem().lock().first_touch_stock.extend(spans);
     }

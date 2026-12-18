@@ -3052,6 +3052,9 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         };
         if let Err(error) = self.apply_stage1_rules((address, len), &plan) {
             self.trace_read_fault(address, len, 3);
+            if new_mapping {
+                self.report_refused_new_mapping_leaf(address, len, &error);
+            }
             return Err(error);
         }
         self.vm
@@ -3188,6 +3191,47 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
 
     /// Fire `guest-internal-read-fault` for the page of `va` with its live
     /// terminal descriptor (the evidence of why a host read refused).
+    /// #4182 diagnostic: a new mapping's protection refused by the stage-1
+    /// rule (an `Occupied` or `Malformed` terminal lowers to an anonymous
+    /// `OutOfBounds`). Name the first page of `[va, va + len)` whose live
+    /// leaf still holds EL1-private custody, with its descriptor and state.
+    /// Read-only, and only on the refusal path.
+    fn report_refused_new_mapping_leaf(&self, va: u64, len: usize, error: &MemoryError) {
+        use carrick_mmu_core::aarch64::{El1PrivateLeafState, el1_private_leaf_state};
+        const PAGE: u64 = 0x1000;
+        let end = va.saturating_add(len as u64);
+        let mut page = va & !(PAGE - 1);
+        while page < end {
+            if let Some((_, walk)) = self.diagnostic_fault_page_tables(page) {
+                let leaf = carrick_mmu_core::aarch64::terminal_descriptor(walk);
+                let state = el1_private_leaf_state(leaf);
+                if matches!(
+                    state,
+                    El1PrivateLeafState::Prepared
+                        | El1PrivateLeafState::Resident
+                        | El1PrivateLeafState::Malformed
+                ) {
+                    tracing::warn!(
+                        range = format_args!("{va:#x}+{len:#x}"),
+                        page = format_args!("{page:#x}"),
+                        leaf = format_args!("{leaf:#018x}"),
+                        ?state,
+                        walk = ?walk,
+                        %error,
+                        "new mapping refused over a live EL1-private leaf"
+                    );
+                    return;
+                }
+            }
+            page += PAGE;
+        }
+        tracing::warn!(
+            range = format_args!("{va:#x}+{len:#x}"),
+            %error,
+            "new mapping refused with no EL1-private leaf in range"
+        );
+    }
+
     fn trace_read_fault(&self, va: u64, length: usize, phase: u32) {
         let live = self
             .diagnostic_fault_page_tables(va)
