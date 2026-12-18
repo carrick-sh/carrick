@@ -7,7 +7,7 @@ use carrick_vfs::ProcMapSharing;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 #[derive(::core::clone::Clone, ::core::marker::Copy)]
-struct AnonymousBackingRetirement {
+struct PredecessorRetirement {
     address: u64,
     length: u64,
     length_usize: usize,
@@ -15,7 +15,13 @@ struct AnonymousBackingRetirement {
     sparse: bool,
 }
 
-fn retire_anonymous_mapping_backing(
+/// Retire the backing a new mapping at `[address, address + length)`
+/// replaces (`fixed`), or may land on (`sparse`: a sparse backend's fresh
+/// VA can hold EL1-prepared backing): the residency rows, the backend's
+/// stage-1 leaves and frames, then the dispatcher's mapping metadata. Every
+/// host venue that publishes a new mapping (anonymous and eager file) runs
+/// it before publication.
+fn retire_mapping_predecessor(
     dispatcher: &MemView<'_>,
     memory: &mut impl CurrentMmMemory,
     address: u64,
@@ -24,7 +30,7 @@ fn retire_anonymous_mapping_backing(
     fixed: bool,
     sparse: bool,
 ) -> Result<(), MemoryError> {
-    let request = AnonymousBackingRetirement {
+    let request = PredecessorRetirement {
         address,
         length,
         length_usize,
@@ -33,20 +39,18 @@ fn retire_anonymous_mapping_backing(
     };
     if let Some(view) = carrick_hal::host_residency::current_host_residency() {
         let table = view.table();
-        retire_anonymous_mapping_backing_with_residency(dispatcher, memory, request, Some(&table))
+        retire_mapping_predecessor_with_residency(dispatcher, memory, request, Some(&table))
     } else {
-        retire_anonymous_mapping_backing_with_residency::<carrick_el1_abi::ResidencyStorage>(
+        retire_mapping_predecessor_with_residency::<carrick_el1_abi::ResidencyStorage>(
             dispatcher, memory, request, None,
         )
     }
 }
 
-fn retire_anonymous_mapping_backing_with_residency<
-    S: carrick_el1_abi::FrameGrantResidencyAccess,
->(
+fn retire_mapping_predecessor_with_residency<S: carrick_el1_abi::FrameGrantResidencyAccess>(
     dispatcher: &MemView<'_>,
     memory: &mut impl CurrentMmMemory,
-    request: AnonymousBackingRetirement,
+    request: PredecessorRetirement,
     residency: Option<&carrick_el1_abi::FrameGrantResidencyTable<S>>,
 ) -> Result<(), MemoryError> {
     if request.fixed || request.sparse {
@@ -84,17 +88,17 @@ fn retire_anonymous_mapping_backing_with_residency<
 }
 
 #[cfg(test)]
-pub(super) fn retire_anonymous_mapping_backing_with_residency_for_test(
+pub(super) fn retire_mapping_predecessor_with_residency_for_test(
     dispatcher: &MemView<'_>,
     memory: &mut impl CurrentMmMemory,
     request: (u64, u64, usize, bool, bool),
     residency: &carrick_el1_abi::FrameGrantResidencyTable,
 ) -> Result<(), MemoryError> {
     let (address, length, length_usize, fixed, sparse) = request;
-    retire_anonymous_mapping_backing_with_residency(
+    retire_mapping_predecessor_with_residency(
         dispatcher,
         memory,
-        AnonymousBackingRetirement {
+        PredecessorRetirement {
             address,
             length,
             length_usize,
@@ -1781,7 +1785,7 @@ impl<'a> MemView<'a> {
             let prot_none = prot_flags.is_empty();
             if prot_none && map_flags.contains(LinuxMmapFlags::ANONYMOUS) {
                 let locked_range = this.prepare_mmap_locked_range(map_flags, address, length)?;
-                if let Err(error) = retire_anonymous_mapping_backing(
+                if let Err(error) = retire_mapping_predecessor(
                     this, memory, address, length, length_usize,
                     fixed_anonymous, sparse_anonymous_backing,
                 ) {
@@ -1874,7 +1878,7 @@ impl<'a> MemView<'a> {
                 && (!address_uses_alias || defer_anonymous)
             {
                 let locked_range = this.prepare_mmap_locked_range(map_flags, address, length)?;
-                if let Err(error) = retire_anonymous_mapping_backing(
+                if let Err(error) = retire_mapping_predecessor(
                     this, memory, address, length, length_usize,
                     fixed_anonymous, sparse_anonymous_backing,
                 ) {
@@ -2383,6 +2387,24 @@ impl<'a> MemView<'a> {
             }
 
             let locked_range = this.prepare_mmap_locked_range(map_flags, address, length)?;
+            // The host's eager file venue retires what it replaces, as the
+            // anonymous venue above does and the owner venue does once its
+            // source is retained: a predecessor page that still holds EL1
+            // private custody (a reservation EL1 prepared or made resident)
+            // would otherwise outlive it, and the new-mapping publication
+            // below refuses a live private leaf (#4182 cpython-hashlib).
+            if !owner_file_backed
+                && let Err(error) = retire_mapping_predecessor(
+                    this, memory, address, length, length_usize,
+                    map_flags.contains(LinuxMmapFlags::FIXED), sparse_anonymous_backing,
+                )
+            {
+                return Ok(request.refused_by(
+                    MmapRefusal::Internal("file predecessor retirement failed"),
+                    LINUX_ENOMEM,
+                    format_args!("at {address:#x}+{length:#x}: {error}"),
+                ));
+            }
             // Move-3 E1, phase 2: replace the arena backing with the host file
             // mapping now that every fallible pre-step has passed. On backend
             // refusal (alignment, ownership, may-execute, linux4k, host mmap
@@ -2553,6 +2575,25 @@ impl<'a> MemView<'a> {
             } else {
                 None
             };
+            // An owner-backed private file map publishes nothing: the root
+            // decides its pages, and the venue settle releases their host
+            // facts. Recording them would arm a new-mapping publication no
+            // `protect_range` here consumes, failing a later edit of a
+            // touched page. Any other venue arms its new-mapping publication
+            // BEFORE its first protection edit, the temporary writable one
+            // that loads file content included: that edit is the one that
+            // must drop the retired predecessor's leaves. Published without
+            // the reset, a retired EL1-private leaf revives as a resident
+            // one, which the final publication then refuses (#4182).
+            if !owner_file_backed {
+                memory.set_mapping_protection_and_sharing(
+                    address,
+                    length_usize,
+                    prot_none,
+                    !prot_none && !prot_flags.contains(LinuxProtFlags::WRITE),
+                    map_sharing.guest_mapping_sharing(),
+                );
+            }
             // Stamp file content through the unchecked path: this is carrick
             // loading the mapping, not a guest write. The dynamic loader often
             // reserves a whole DSO as PROT_NONE before MAP_FIXED segment loads;
@@ -2605,20 +2646,6 @@ impl<'a> MemView<'a> {
                         format_args!("at {address:#x}+{length:#x}: {error}"),
                     ));
                 }
-            }
-            // An owner-backed private file map publishes nothing: the root
-            // decides its pages, and the venue settle releases their host
-            // facts. Recording them would arm a new-mapping publication no
-            // `protect_range` here consumes, failing a later edit of a
-            // touched page.
-            if !owner_file_backed {
-                memory.set_mapping_protection_and_sharing(
-                    address,
-                    length_usize,
-                    prot_none,
-                    !prot_none && !prot_flags.contains(LinuxProtFlags::WRITE),
-                    map_sharing.guest_mapping_sharing(),
-                );
             }
             // Make the requested protection guest-visible (also restores RW for
             // a reused range). prot==0 here means file-backed PROT_NONE.
