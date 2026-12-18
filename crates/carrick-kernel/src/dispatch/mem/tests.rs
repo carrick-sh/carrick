@@ -229,7 +229,7 @@ fn semantic_arena_fixed_retirement_refuses_before_backend_while_residency_is_pin
         .unwrap();
     let transfer = residency.pin_transfer(page).unwrap();
 
-    let result = mmap::retire_anonymous_mapping_backing_with_residency_for_test(
+    let result = mmap::retire_mapping_predecessor_with_residency_for_test(
         &dispatcher.mem_view(),
         &mut memory,
         (
@@ -258,7 +258,7 @@ fn semantic_arena_fixed_retirement_refuses_before_backend_while_residency_is_pin
 fn semantic_arena_fixed_retirement_commits_residency_after_backend_success() {
     let (dispatcher, mut memory, residency, identity) = semantic_arena_retirement_fixture();
 
-    mmap::retire_anonymous_mapping_backing_with_residency_for_test(
+    mmap::retire_mapping_predecessor_with_residency_for_test(
         &dispatcher.mem_view(),
         &mut memory,
         (
@@ -292,7 +292,7 @@ fn semantic_arena_fixed_retirement_reopens_residency_after_backend_failure() {
         .unwrap();
     memory.set_fail_unmap_at(Some(identity.semantic_base));
 
-    let result = mmap::retire_anonymous_mapping_backing_with_residency_for_test(
+    let result = mmap::retire_mapping_predecessor_with_residency_for_test(
         &dispatcher.mem_view(),
         &mut memory,
         (
@@ -714,7 +714,10 @@ fn eager_file_fixed_mapping_retires_private_backing(resident: bool) {
         outcome,
         DispatchOutcome::Returned {
             value: target as i64
-        }
+        },
+        "refusal: {:?}; unmaps {:x?}",
+        reporter.snapshot().partial_syscalls,
+        memory.inner.unmap_log.borrow()
     );
     assert!(
         memory
