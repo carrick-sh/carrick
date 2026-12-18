@@ -3008,3 +3008,71 @@ fn soft_op5_child_retire_requeues_not_now_exec_predecessor_and_drains_on_reclaim
 fn soft_op5_child_retire_requeues_refused_exec_predecessor_and_drains_on_reclaim() {
     run_soft_op5_post_commit_exec_predecessor_deferral_witness(true);
 }
+
+/// A shared file can outlive the parent's mapping without granting writable
+/// access to the carrier. The same bytes must still fail private admission.
+#[test]
+fn soft_op3_inherits_shared_file_without_writable_access() {
+    use carrick_guest_arch::FrameGpa;
+    use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt as _;
+
+    let mut carrier = carrier();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(GUEST_PAGE_BYTES).unwrap();
+    file.write_all_at(&FRAME_BYTES, 0).unwrap();
+    carrier
+        .stage2
+        .map_file_alias(
+            UNMAPPED,
+            GUEST_PAGE_BYTES,
+            crate::facade::FileAliasSpec {
+                raw_fd: file.as_raw_fd(),
+                offset: 0,
+                host_prot: libc::PROT_READ,
+                sharing: carrick_hal::HostAliasSharing::Shared,
+                perms: MemPerms::ReadWriteExec,
+            },
+        )
+        .unwrap();
+    drop(file);
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(UNMAPPED)]),
+        METADATA_GRANT_ERR_DENIED
+    );
+    assert_eq!(carrier.pins(UNMAPPED), 0);
+    assert_eq!(
+        carrier.cross(ForkStockSettlement::abort(loan)).0,
+        METADATA_GRANT_SUCCESS
+    );
+
+    let shared = PortalForkCustody::Frame {
+        va: 0x100_0000_0000,
+        ipa: UNMAPPED,
+        len: GUEST_PAGE_BYTES,
+        shared: true,
+    };
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[shared]),
+        METADATA_GRANT_SUCCESS,
+        "shared file custody refused by the production reserve"
+    );
+    assert_eq!(carrier.pins(UNMAPPED), 1);
+    assert!(
+        carrier
+            .stage2
+            .frame_host(FrameGpa::new(UNMAPPED), 1)
+            .is_none()
+    );
+    let mut tag = [0; 8];
+    carrier.stage2.read_gpa_bytes(UNMAPPED, &mut tag).unwrap();
+    assert_eq!(tag, FRAME_BYTES);
+    assert_eq!(
+        carrier.cross(ForkStockSettlement::abort(loan)).0,
+        METADATA_GRANT_SUCCESS
+    );
+    assert_eq!(carrier.pins(UNMAPPED), 0);
+}

@@ -2911,6 +2911,9 @@ fn soft_run_fork_child_execs_helper_and_parent_waits() {
 #[test]
 fn soft_run_non_last_thread_raw_exit_during_fork() {
     let rootfs = fixture_rootfs("a64_fork_live_thread.c", "fork_live_thread");
+    let mut page = [0u8; 4096];
+    page[..8].copy_from_slice(&0xc3a5_9e37_0f1e_2d4b_u64.to_le_bytes());
+    std::fs::write(rootfs.path().join("shared-page"), page).expect("write shared fork mapping");
     let (status, out, stderr, record, stall, observed_wait) = soft_run_bounded_with_wait_release(
         rootfs.path(),
         "/fork_live_thread",
