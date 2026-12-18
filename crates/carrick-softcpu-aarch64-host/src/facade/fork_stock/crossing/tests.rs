@@ -3076,3 +3076,38 @@ fn soft_op3_inherits_shared_file_without_writable_access() {
     );
     assert_eq!(carrier.pins(UNMAPPED), 0);
 }
+
+/// A shared custody word cannot turn an external mapping into a file lease.
+#[test]
+fn soft_op3_shared_row_cannot_pin_external_storage() {
+    let backing = crate::facade::anonymous_host_mmap(GUEST_PAGE_BYTES as usize, true).unwrap();
+    let mut carrier = carrier();
+    // SAFETY: the external storage outlives the carrier.
+    unsafe {
+        carrier.stage2.map_external_stage2(
+            UNMAPPED,
+            backing.base,
+            GUEST_PAGE_BYTES,
+            MemPerms::ReadWriteExec,
+            true,
+        )
+    }
+    .unwrap();
+    let loan = carrier.loan();
+    let row = PortalForkCustody::Frame {
+        va: 0x100_0000_0000,
+        ipa: UNMAPPED,
+        len: GUEST_PAGE_BYTES,
+        shared: true,
+    };
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME), row]),
+        METADATA_GRANT_ERR_DENIED
+    );
+    assert_eq!(carrier.pins(FRAME), 0);
+    assert_eq!(carrier.pins(UNMAPPED), 0);
+    assert_eq!(
+        carrier.cross(ForkStockSettlement::abort(loan)).0,
+        METADATA_GRANT_SUCCESS
+    );
+}
