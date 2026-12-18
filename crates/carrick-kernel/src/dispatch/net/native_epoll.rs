@@ -32,7 +32,35 @@ pub(crate) struct NativeSocketEpolls {
     source: HostReadinessToken,
     poll_fd: RawFd,
     state: Mutex<State>,
-    pending: Mutex<HashSet<u64>>,
+    pending: PendingTokens,
+}
+
+/// The tokens of registrations whose wait queue fired since the reactor
+/// last drained them. A member's wait-queue callback records its token
+/// here from inside its producer's wake, and a producer may wake with its
+/// own object locks held: an in-memory stream wakes its peer while it holds
+/// both halves' state (#4007). Draining samples members' levels, which takes
+/// those same object locks. So this lock is a leaf: its guard never leaves
+/// [`Self::insert`] or [`Self::take`], and nothing is sampled or locked while
+/// it is held. Holding it across a sample deadlocked the reactor against a
+/// stream send (the guest's select and the sending task hung for good).
+#[derive(Default)]
+struct PendingTokens(Mutex<HashSet<u64>>);
+
+impl PendingTokens {
+    fn insert(&self, token: u64) {
+        self.0.lock().insert(token);
+    }
+
+    /// Every recorded token, taken whole; the lock is released on return.
+    fn take(&self) -> HashSet<u64> {
+        std::mem::take(&mut *self.0.lock())
+    }
+
+    #[cfg(test)]
+    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, HashSet<u64>>> {
+        self.0.try_lock()
+    }
 }
 
 impl std::fmt::Debug for NativeSocketEpolls {
@@ -275,7 +303,7 @@ impl NativeSocketEpolls {
             reactor: reactor.clone(),
             source: HostReadinessToken::new(),
             poll_fd: mux.poll_fd(),
-            pending: Mutex::new(HashSet::new()),
+            pending: PendingTokens::default(),
             state: Mutex::new(State {
                 mux,
                 registrations: HashMap::new(),
@@ -353,7 +381,7 @@ impl NativeSocketEpolls {
             let producer = Arc::downgrade(self);
             queue.enroll_callback(move |_| {
                 if let Some(producer) = producer.upgrade() {
-                    producer.pending.lock().insert(token);
+                    producer.pending.insert(token);
                     producer.reactor.schedule_event(producer.source.source());
                 }
             })
@@ -373,7 +401,8 @@ impl NativeSocketEpolls {
     }
 
     fn drain_zone(&self, state: &State, owner: &HostIpc) -> Vec<carrick_el1_abi::ipc::IpcWake> {
-        std::mem::take(&mut *self.pending.lock())
+        self.pending
+            .take()
             .into_iter()
             .filter_map(|token| state.registrations.get(&token))
             .filter_map(|registration| state.sample(owner, registration, true))
@@ -463,7 +492,7 @@ impl NativeSocketEpolls {
             _ => return Err(LINUX_EINVAL),
         };
         let wakes = new.map_or_else(Vec::new, |token| {
-            state.drain(owner, &[token], std::mem::take(&mut *self.pending.lock()))
+            state.drain(owner, &[token], self.pending.take())
         });
         drop(state);
         owner.deliver_socket_epoll_wakes(wakes);
@@ -594,7 +623,7 @@ impl NativeSocketEpolls {
                 }
             }
         }
-        let wakes = state.drain(owner, &added, std::mem::take(&mut *self.pending.lock()));
+        let wakes = state.drain(owner, &added, self.pending.take());
         drop(state);
         owner.deliver_socket_epoll_wakes(wakes);
         Ok(())
@@ -687,7 +716,7 @@ impl HostEventSource for NativeSocketEpolls {
             let wakes = {
                 let mut state = self.state.lock();
                 if fd_ready {
-                    state.drain(&owner, &[], std::mem::take(&mut *self.pending.lock()))
+                    state.drain(&owner, &[], self.pending.take())
                 } else {
                     self.drain_zone(&state, &owner)
                 }
