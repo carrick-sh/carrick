@@ -2461,7 +2461,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 &mut record,
                 |pages| tables_resolve(memory, pages),
                 |pages| tables_are_zero(memory, pages),
-                |lifecycle| window.clear(lifecycle),
+                window,
                 &mut carrick_hal::fork_stock::DropReleases::new(self.fork_stock.carrier()),
             )
             .map_err(|e: ForkStockServiceError| fail(format!("physical fork settlement: {e:?}")))?;

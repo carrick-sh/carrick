@@ -413,6 +413,10 @@ pub unsafe fn serve_settle<T: super::ChildAddressTags, C>(
     settlement: &mut ForkStockSettlement,
     sink: &mut impl ForkCustodySink<C>,
 ) -> bool {
+    let window = owner.pending(execution).and_then(|pending| {
+        // SAFETY: as in `serve_loan`; the carrier retains this extent.
+        unsafe { lifecycle_window(venue, pending.lifecycle) }
+    });
     let settled = owner.settle(
         ledger,
         execution,
@@ -420,10 +424,7 @@ pub unsafe fn serve_settle<T: super::ChildAddressTags, C>(
         |pages| tables_resolvable(venue, pages),
         // SAFETY: as in `serve_reserve`.
         |pages| unsafe { tables_clean(venue, pages) },
-        |life| {
-            // SAFETY: as in `serve_loan`.
-            unsafe { lifecycle_window(venue, life) }.is_some_and(|window| window.clear(life))
-        },
+        window,
         sink,
     );
     match settled {

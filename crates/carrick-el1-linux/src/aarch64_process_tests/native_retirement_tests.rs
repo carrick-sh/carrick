@@ -355,7 +355,7 @@ impl PhysicalStock {
                 settlement,
                 |_| true,
                 |_| true,
-                |life| window.clear(life),
+                window,
                 &mut carrick_hal::fork_stock::DropReleases::new(self.owner.carrier()),
             )
             .inspect_err(|error| {
