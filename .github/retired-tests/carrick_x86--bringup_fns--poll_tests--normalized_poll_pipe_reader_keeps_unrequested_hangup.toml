@@ -1,0 +1,3 @@
+test = "carrick_x86::bringup_fns::poll_tests::normalized_poll_pipe_reader_keeps_unrequested_hangup"
+reason = "#4202: the standalone run-elf service loop and its private host-fd poll bridge (StandaloneHostFds, sys_poll) are deleted; this test drove only that deleted code. Production x86 poll(2) runs through the kernel dispatcher (CARRICK_PRIVATE_X86_POLL -> net.rs ppoll) and stays covered on the production entry by carrick-cli x86_kvm_run (mounted_static_x86_poll_* and mounted_static_x86_ppoll_waits_and_rejects_bad_nsec)."
+pr = 4217

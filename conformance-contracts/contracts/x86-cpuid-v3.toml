@@ -1,3 +1,5 @@
+# #4202 drops the run_elf_service_loop and load_x86_elf_image re-exports
+# from carrick-x86's lib.rs (both deleted). No CPUID or XCR0 code changes.
 # #1580 derives KVM lifecycle sidecar placement from the shared guest layout.
 # cpl0_lifecycle::x5_shared_clone_exit and cpl0_fork_e2e are the real-KVM
 # red/green controls; this contract's guest semantics and budgets are unchanged.
