@@ -427,9 +427,9 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
-                    let exit = zone
-                        .settle_exit_for_stop(allow_vacated)
-                        .map_err(TrapError::Hypervisor)?;
+                    let exit = zone.settle_exit_for_stop(allow_vacated).map_err(|error| {
+                        TrapError::Hypervisor(format!("{error}; stop={next:?}"))
+                    })?;
                     (next, exit)
                 }
                 _ => (engine.next_syscall_armed(armed), SoftZoneExit::Root),
