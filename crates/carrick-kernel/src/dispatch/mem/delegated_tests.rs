@@ -11779,3 +11779,84 @@ fn owner_grant_carrier_capabilities() -> carrick_core_abi::carrier_capabilities:
         })
     }
 }
+
+/// The dynamic loader's shape (#4182 cpython-hashlib, run 50189684622): a
+/// file-backed reservation of the whole object, a file-backed MAP_FIXED of a
+/// later segment over it, then an anonymous MAP_FIXED for its bss, through
+/// the production dispatch entry. `owed` first leaves an EL1-served munmap
+/// owed, so each step also settles a return inside the syscall scope.
+fn loader_maps_segments_over_its_reservation(owed: bool) {
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = Root::admit(&dispatcher);
+    install_host_file_fd(&dispatcher, FILE_FD, &[0x5a; 4 * PAGE as usize]);
+    let mut memory = arena_memory();
+    if owed {
+        let guest = root
+            .guest_mmap(
+                Placement::Anywhere,
+                2 * PAGE,
+                ReservationProtection::READ_WRITE,
+            )
+            .unwrap();
+        root.guest_munmap_resident(guest, 2 * PAGE);
+        assert!(dispatcher.el1_returns_owed());
+    }
+    crate::dispatch::test_mm_escapes::drain();
+    let base = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        0,
+        3 * PAGE,
+        LINUX_PROT_READ,
+        LINUX_MAP_PRIVATE,
+        FILE_FD,
+    ));
+    assert!(base > 0, "reservation failed: {base}");
+    let base = base as u64;
+    let segment = call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_MMAP,
+        [
+            base + PAGE,
+            PAGE,
+            RW,
+            LINUX_MAP_PRIVATE | LINUX_MAP_FIXED,
+            FILE_FD as i64 as u64,
+            2 * PAGE,
+        ],
+    );
+    let described = format!("{segment:?}");
+    assert_eq!(
+        returned(segment) as u64,
+        base + PAGE,
+        "file-backed MAP_FIXED over the reservation failed: {described}"
+    );
+    let bss = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        base + 2 * PAGE,
+        PAGE,
+        RW,
+        ANON | LINUX_MAP_FIXED,
+        -1,
+    ));
+    assert_eq!(bss as u64, base + 2 * PAGE, "bss MAP_FIXED failed: {bss}");
+    if owed {
+        assert!(!dispatcher.el1_returns_owed());
+    }
+    assert_eq!(
+        crate::dispatch::test_mm_escapes::drain(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn delegated_loader_maps_file_segments_over_its_reservation() {
+    loader_maps_segments_over_its_reservation(false);
+}
+
+#[test]
+fn delegated_loader_maps_file_segments_over_its_reservation_with_returns_owed() {
+    loader_maps_segments_over_its_reservation(true);
+}
