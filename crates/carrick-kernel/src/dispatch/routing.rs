@@ -234,8 +234,24 @@ impl SyscallDispatcher {
         mut ctx: MutationSyscallCtx<'_, 'authority, 'lease, M>,
     ) -> Option<Result<DispatchOutcome, DispatchError>> {
         let handler = resolve_mutation_handler(ctx.request.number.raw())?;
-        if let Some(outcome) = self.mem_view().resume_completed_host_venue(&mut ctx) {
-            return Some(outcome);
+        // The whole mutation runs in the syscall's captured KernelContext:
+        // the owed-return settlement below drops host mapping facts, which
+        // read this MM through `captured_mm` exactly as the handler does
+        // (#4182: it ran ahead of the scope and ended the carrier).
+        let kernel = ctx.kernel;
+        Some(resources::with_captured_resources(kernel, || {
+            self.dispatch_mutation_in_scope(handler, &mut ctx)
+        }))
+    }
+
+    /// [`Self::dispatch_normalized_mutation`] inside its captured scope.
+    fn dispatch_mutation_in_scope<'authority, 'lease, M: CurrentMmMemory>(
+        &self,
+        handler: MutationSyscallHandler<M>,
+        ctx: &mut MutationSyscallCtx<'_, 'authority, 'lease, M>,
+    ) -> Result<DispatchOutcome, DispatchError> {
+        if let Some(outcome) = self.mem_view().resume_completed_host_venue(ctx) {
+            return outcome;
         }
         // A delegated MM's host mapping syscall first reconciles the returns
         // its EL1 root owes, so no host step plans over retired memory.
@@ -247,12 +263,12 @@ impl SyscallDispatcher {
         match reconciled {
             Ok(_) => {}
             Err(mem::el1_reservations::El1ReturnError::Authority(refusal)) => {
-                return Some(Err(mem::anonymous::root_refusal(refusal)));
+                return Err(mem::anonymous::root_refusal(refusal));
             }
             // The backend could not retire the extents (they stay owed):
             // the same answer a failed `munmap` backend retirement gives.
             Err(mem::el1_reservations::El1ReturnError::Backend { .. }) => {
-                return Some(Ok(DispatchOutcome::errno(carrick_abi::LINUX_ENOMEM)));
+                return Ok(DispatchOutcome::errno(carrick_abi::LINUX_ENOMEM));
             }
         }
         match self.secure_host_venue_metadata(&ctx.request) {
@@ -260,23 +276,21 @@ impl SyscallDispatcher {
             // Not now: nothing committed; park on the observed Metadata
             // cause and rerun (#3085).
             Some(Ok(mem::anonymous::HostVenueMetadata::NotNow(wait))) => {
-                return Some(Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }));
+                return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
             }
             Some(Ok(mem::anonymous::HostVenueMetadata::Refused(errno))) => {
-                return Some(if ctx.request.number == carrick_abi::syscall::nr::BRK {
+                return if ctx.request.number == carrick_abi::syscall::nr::BRK {
                     // Linux's raw brk ABI reports allocation failure with the
                     // unchanged break; libc translates that to ENOMEM.
                     DispatchOutcome::returned_u64(self.mem().lock().program_break())
                         .map_err(Into::into)
                 } else {
                     Ok(DispatchOutcome::errno(errno))
-                });
+                };
             }
-            Some(Err(error)) => return Some(Err(error)),
+            Some(Err(error)) => return Err(error),
         }
-        Some(resources::with_captured_resources(ctx.kernel, || {
-            handler(self, &mut ctx)
-        }))
+        handler(self, ctx)
     }
 
     /// A delegated MM's mapping syscall secures the root nodes its host
