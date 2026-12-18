@@ -839,6 +839,16 @@ pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync
     pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
     pub inject_root_exec_fail_past_no_return: bool,
     pub guest_idle_hooks: Option<crate::vcpu_loop::executor::GuestIdleTestHooks>,
+    /// Handed the run's shared dispatcher once, before any executor starts,
+    /// so a fixture can hold it as a peer serving a guest call does (#4233).
+    #[allow(clippy::type_complexity)]
+    pub dispatcher_tap: Option<
+        Arc<
+            dyn Fn(&Arc<std::sync::Mutex<carrick_kernel::dispatch::SyscallDispatcher>>)
+                + Send
+                + Sync,
+        >,
+    >,
 }
 
 #[cfg(all(
@@ -854,6 +864,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0
             off_root_kick_probe: self.off_root_kick_probe.clone(),
             inject_root_exec_fail_past_no_return: self.inject_root_exec_fail_past_no_return,
             guest_idle_hooks: self.guest_idle_hooks.clone(),
+            dispatcher_tap: self.dispatcher_tap.clone(),
         }
     }
 }
@@ -873,6 +884,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
             off_root_kick_probe: None,
             inject_root_exec_fail_past_no_return: false,
             guest_idle_hooks: None,
+            dispatcher_tap: None,
         }
     }
 }
@@ -969,6 +981,10 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     let reporter = Arc::new(carrick_kernel::compat::CompatReporter::default());
     let stats = Arc::new(executor::carrier::forward::ForwardStats::default());
     let dispatcher = Arc::new(std::sync::Mutex::new(dispatcher));
+    #[cfg(feature = "carrier-pool-test-control")]
+    if let Some(tap) = &test_control.dispatcher_tap {
+        tap(&dispatcher);
+    }
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),
         mm: root_context.shared().mm().id(),
