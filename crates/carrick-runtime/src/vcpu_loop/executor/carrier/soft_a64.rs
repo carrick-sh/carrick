@@ -427,29 +427,9 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
-                    let before = carrick_kernel::el1_zone::zone().map(|tables| {
-                        let slot = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u8);
-                        (
-                            tables.slot(slot).current(),
-                            tables.slot(slot).host_record(),
-                            tables.installed_space(slot),
-                        )
-                    });
                     let exit = zone
                         .settle_exit_for_stop(allow_vacated)
-                        .map_err(|error| {
-                            // A stopped vCPU is the authority for its guest PC. The
-                            // zone census cannot read it after the record is parked.
-                            let pc = engine.vcpu().get_reg(carrick_hal::Reg::Pc).ok();
-                            let elr = engine.vcpu().get_reg(carrick_hal::Reg::ElrEl1).ok();
-                            let last_syscall = engine.last_syscall_nr();
-                            let registers = [0, 1, 2, 9, 30].map(|index| {
-                                engine.vcpu().get_reg(carrick_hal::Reg::X(index)).ok()
-                            });
-                            TrapError::Hypervisor(format!(
-                                "{error}; pre_settlement={before:?} stop={next:?} stopped pc={pc:#x?} elr={elr:#x?} last_syscall={last_syscall:?} registers(x0,x1,x2,x9,x30)={registers:#x?}"
-                            ))
-                        })?;
+                        .map_err(TrapError::Hypervisor)?;
                     (next, exit)
                 }
                 _ => (engine.next_syscall_armed(armed), SoftZoneExit::Root),
