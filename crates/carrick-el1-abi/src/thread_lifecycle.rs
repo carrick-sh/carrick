@@ -289,6 +289,21 @@ impl PoolEntry {
             birth: carrick_core_abi::entry::AtomicBirthSerial::new(),
         }
     }
+
+    fn reset_unpublished(&self) {
+        self.state
+            .store(pack(0, EntryState::Vacant), Ordering::Relaxed);
+        self.tid.store(0, Ordering::Relaxed);
+        self.visible_tid.store(0, Ordering::Relaxed);
+        self.thread_serial.store(0, Ordering::Relaxed);
+        self.uid_credit.store(0, Ordering::Relaxed);
+        self.caller_task.store(0, Ordering::Relaxed);
+        self.caller_serial.store(0, Ordering::Relaxed);
+        self.clone_flags.store(0, Ordering::Relaxed);
+        self.clear_child_tid.store(0, Ordering::Relaxed);
+        self.blocked.store(0, Ordering::Relaxed);
+        self.birth.clear(Ordering::Relaxed);
+    }
 }
 
 /// The shared pending-signal summary of the process.
@@ -1236,6 +1251,13 @@ impl ClosingVerdictRecord {
         }
     }
 
+    fn reset_unpublished(&self) {
+        self.seq.store(0, Ordering::Relaxed);
+        for word in &self.words {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn write(&self, verdict: &ClosingVerdict) {
         let start = self.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
         self.seq.store(start, Ordering::Relaxed);
@@ -1680,6 +1702,13 @@ impl HostBornMember {
         }
     }
 
+    fn reset_unpublished(&self) {
+        self.task.store(0, Ordering::Relaxed);
+        self.birth.clear(Ordering::Relaxed);
+        self.thread.store(0, Ordering::Relaxed);
+        self.state.store(0, Ordering::Relaxed);
+    }
+
     fn identity(&self) -> Option<carrick_core::terminal::ThreadBirthIdentity> {
         if self.state.load(Ordering::Acquire) < 2 {
             return None;
@@ -2038,15 +2067,40 @@ impl ThreadLifecyclePage {
     /// observers or live custody referring to its previous contents.
     #[inline(never)]
     pub unsafe fn initialize_at(storage: *mut Self) {
-        // Borrow the canonical constructor's immutable template. In particular,
-        // `storage.write(Self::new())` can put multiple 4 KiB aligned copies on
-        // a ring stack when copy elision changes between compiler drivers.
-        // No reference to the template escapes and nobody mutates its atomics.
-        static TEMPLATE: ThreadLifecyclePage = ThreadLifecyclePage::new();
-        const { assert!(!core::mem::needs_drop::<ThreadLifecyclePage>()) };
-        // SAFETY: the caller owns distinct storage; both pointers are aligned,
-        // and the template has no owning fields requiring clone/drop semantics.
-        unsafe { core::ptr::copy_nonoverlapping(&raw const TEMPLATE, storage, 1) };
+        // The entire page consists of atomic fields and padding. Every bit
+        // pattern is valid before initialization, and the caller owns this
+        // unpublished page exclusively. A page-sized memcpy would write
+        // across the 32-bit gate at its front with a 64-bit store, which the
+        // soft carrier must refuse for retained host-shared memory.
+        let page = unsafe { &mut *storage };
+        page.gate.store(GateState::Open as u32, Ordering::Relaxed);
+        page.live.store(1, Ordering::Relaxed);
+        page.pending.0.store(0, Ordering::Relaxed);
+        for entry in &page.entries {
+            entry.reset_unpublished();
+        }
+        page.serving
+            .store(LifecycleHatches::ON.bits(), Ordering::Relaxed);
+        page.root_identity.store(0, Ordering::Relaxed);
+        page.ledger_host.store(0, Ordering::Relaxed);
+        page.ledger_guest.store(0, Ordering::Relaxed);
+        for control in &page.controls {
+            control.store(0, Ordering::Relaxed);
+        }
+        page.exit_wait_mm.store(0, Ordering::Relaxed);
+        page.exit_wait_address.store(0, Ordering::Relaxed);
+        for member in &page.host_born {
+            member.reset_unpublished();
+        }
+        page.host_birth_mutations.store(0, Ordering::Relaxed);
+        unsafe { page.terminal.reset_unpublished() };
+        page.closing_verdict.reset_unpublished();
+        page.extension_host.store(0, Ordering::Relaxed);
+        page.extension_guest.store(0, Ordering::Relaxed);
+        page.extension_segments.store(0, Ordering::Relaxed);
+        page.exit_reservation_wait_mm.store(0, Ordering::Relaxed);
+        page.exit_reservation_wait_address
+            .store(0, Ordering::Relaxed);
     }
 
     /// Initialize a fork child's own page and carry only the parent's

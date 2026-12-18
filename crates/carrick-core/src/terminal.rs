@@ -589,6 +589,26 @@ impl ProcessExitCustody {
         }
     }
 
+    /// Reset an unpublished process record with exact-width atomic stores.
+    ///
+    /// Safe external code cannot reset terminal authority merely by holding a
+    /// mutable reference to a record:
+    ///
+    /// ```compile_fail,E0133
+    /// let mut custody = carrick_core::terminal::ProcessExitCustody::new();
+    /// custody.reset_unpublished();
+    /// ```
+    ///
+    /// # Safety
+    /// The caller must exclusively own an unpublished process record. No
+    /// thread or carrier may hold a copy of its authority.
+    pub unsafe fn reset_unpublished(&mut self) {
+        use core::sync::atomic::Ordering;
+        self.begun.store(0, Ordering::Relaxed);
+        self.external_work.store(0, Ordering::Relaxed);
+        self.cancellation = crate::cancellation::CancellationAuthority::new();
+    }
+
     /// First terminal publication wins. Delivery reservation and dequeue have
     /// no clearing operation on this authority. Exec publishes a temporary
     /// cause which a terminal request may upgrade and only settled exec custody
