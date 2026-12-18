@@ -70,6 +70,14 @@ impl CancellationAuthority {
     pub const fn new() -> Self {
         Self(AtomicU32::new(0))
     }
+
+    /// Reset the unpublished owner's word at its declared atomic width.
+    ///
+    /// # Safety
+    /// The caller must exclusively own an unpublished process record.
+    pub(crate) unsafe fn reset_unpublished(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 impl<W: CancellationWord> CancellationAuthority<W> {
     pub const fn with_word(word: W) -> Self {
