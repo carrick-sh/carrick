@@ -480,6 +480,21 @@ fn soft_run_bounded_args_with_release(
         Some(status) => (status.code(), None),
         None => {
             let threads = stalled_threads(child.id(), Duration::from_millis(500));
+            let backtraces = std::process::Command::new("timeout")
+                .args(["-k", "2", "15", "gdb", "-nx", "-q", "-batch"])
+                .arg("-p")
+                .arg(child.id().to_string())
+                .args(["-ex", "set pagination off", "-ex", "thread apply all bt 8"])
+                .output()
+                .map(|output| {
+                    format!(
+                        "gdb status={} stdout={} stderr={}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                })
+                .unwrap_or_else(|error| format!("gdb unavailable: {error}"));
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
@@ -491,7 +506,7 @@ fn soft_run_bounded_args_with_release(
             (
                 None,
                 Some(format!(
-                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}carrier:\n{}",
+                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}backtraces:\n{backtraces}\ncarrier:\n{}",
                     match ended {
                         Some(status) => format!("ended it ({status})"),
                         None => "did not end it (killed)".to_owned(),
