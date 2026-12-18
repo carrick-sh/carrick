@@ -936,11 +936,9 @@ fn grow_fork_residency(
     }
 }
 
-/// Clear a never-committed loan's lifecycle record and abort it over the
-/// stock port. True when the carrier accepted the abort.
+/// Abort a never-committed loan over the stock port. The host settlement
+/// clears its lifecycle record after validating the exact loan.
 fn abort_loan(loan: &ForkStockLoan) -> bool {
-    // SAFETY: the loan never published a birth; no reader remains.
-    unsafe { carrick_el1_linux::fork_loan::clear_lifecycle(loan) };
     let mut settlement = carrick_el1_abi::ForkStockSettlement::abort(*loan);
     // SAFETY: the aborted loan is still exclusively owned across this
     // stopped crossing; the host authenticates its exact execution key.

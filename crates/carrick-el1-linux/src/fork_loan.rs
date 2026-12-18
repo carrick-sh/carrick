@@ -11,30 +11,6 @@
 use carrick_el1_abi::{ForkStockLoan, THREAD_POOL_ENTRIES, ThreadControlSlot, ThreadLifecyclePage};
 use carrick_mmu_core::live_descriptor_words::LiveDescriptorWords;
 
-/// Zero the lifecycle page and thread controls the guest initialized for
-/// `loan`.
-///
-/// # Safety
-///
-/// The caller exclusively owns the never-committed loan: no birth was
-/// published from its record, so nothing else reads or writes it.
-pub unsafe fn clear_lifecycle(loan: &ForkStockLoan) {
-    // SAFETY: the caller's exclusive custody of the loaned record; both
-    // extents are the exact sizes the carrier loaned.
-    unsafe {
-        core::ptr::write_bytes(
-            loan.lifecycle.page.raw() as *mut u8,
-            0,
-            core::mem::size_of::<ThreadLifecyclePage>(),
-        );
-        core::ptr::write_bytes(
-            loan.lifecycle.controls.raw() as *mut u8,
-            0,
-            core::mem::size_of::<ThreadControlSlot>() * (THREAD_POOL_ENTRIES + 1),
-        );
-    }
-}
-
 /// Zero every nonzero word of the loan's child and parent table arenas.
 ///
 /// Valid only once no walker can reach those pages: the fork's publish
