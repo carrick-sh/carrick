@@ -28,11 +28,15 @@
  *                            4 idle-entry EL0).
  *
  * Every line, aggregations included, starts with `HVFSITE1|` and labels each
- * column. The consumer exits when the root carrick CLI exits
- * (`proc:::exit` on `$target`), printing `complete=1`. A `tick-1s` counter
- * bounds it at 300 s (`watchdog` line, `complete=0`). The summary line counts
- * DTrace errors; a census with errors > 0 or complete=0 is not evidence.
- * Read libdtrace's drop report beside it.
+ * column; END prints them, so they appear only when the script exits by
+ * itself. It exits two seconds after the root guest process's exit lifecycle event
+ * (`ended_by=guest-exit`, `complete=1`), or when the root CLI exits
+ * (`ended_by=cli-exit`, `complete=1`). A `tick-1s` counter bounds it at 45 s
+ * (`ended_by=tick-bound`, `complete=0`), inside `carrick trace`'s 60 s linger
+ * after the traced child. Round 2 on m4 showed `proc:::exit` on `$target`
+ * alone never fired. The summary line counts DTrace errors; a census with
+ * errors > 0 or complete=0 is not evidence. Read libdtrace's drop report
+ * beside it.
  *
  * PERTURBATION: low. Each probe here fires once per COW fault, backing supply,
  * kick or lifecycle edge; no syscall provider is enabled.
@@ -55,6 +59,10 @@ dtrace:::BEGIN
 	errors = 0;
 	sites = 0;
 	complete = 0;
+	guest_exited = 0;
+	root_pid = 0;
+	guest_exit_secs = 0;
+	ended_by = "running";
 	printf("HVFSITE1|header|version=1\n");
 }
 
@@ -101,6 +109,22 @@ carrick*:::hvpatch-guest-lifecycle
 	    this->phase == 6 ? "exec-begin" : "unknown"] = count();
 }
 
+carrick*:::hvpatch-guest-lifecycle
+/(pid == $target || progenyof($target)) && (uint32_t)arg0 == 0 && root_pid == 0/
+{
+	/* arg1 is the guest pid; phase 0 is the root's birth. */
+	root_pid = (int32_t)arg1;
+}
+
+carrick*:::hvpatch-guest-lifecycle
+/(pid == $target || progenyof($target)) && (uint32_t)arg0 == 5 &&
+ root_pid != 0 && (int32_t)arg1 == root_pid && !guest_exited/
+{
+	/* The root guest process exited: the workload is over. */
+	guest_exited = 1;
+	guest_exit_secs = secs;
+}
+
 carrick*:::vcpu-kick
 /pid == $target || progenyof($target)/
 {
@@ -123,6 +147,7 @@ proc:::exit
 /pid == $target/
 {
 	complete = 1;
+	ended_by = "cli-exit";
 	exit(0);
 }
 
@@ -132,9 +157,17 @@ tick-1s
 }
 
 tick-1s
-/secs >= 300/
+/guest_exited && secs >= guest_exit_secs + 2/
 {
-	printf("HVFSITE1|watchdog|seconds=%d\n", secs);
+	complete = 1;
+	ended_by = "guest-exit";
+	exit(0);
+}
+
+tick-1s
+/!complete && secs >= 45/
+{
+	ended_by = "tick-bound";
 	exit(0);
 }
 
@@ -146,8 +179,8 @@ dtrace:::ERROR
 
 dtrace:::END
 {
-	printf("HVFSITE1|summary|complete=%d|site_events=%d|errors=%d|elapsed_ms=%d\n",
-	    complete, sites, errors, (timestamp - started) / 1000000);
+	printf("HVFSITE1|summary|complete=%d|ended_by=%s|site_events=%d|errors=%d|elapsed_ms=%d\n",
+	    complete, ended_by, sites, errors, (timestamp - started) / 1000000);
 	printa("HVFSITE1|site|site=%u|outcome=%u|label=%s|count=%@d\n", @site);
 	printa("HVFSITE1|lifecycle|phase=%u|label=%s|count=%@d\n", @lifecycle);
 	printa("HVFSITE1|rekick|host_owed=%llu|kernel_owed=%llu|count=%@d\n", @rekick);
