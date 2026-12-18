@@ -467,6 +467,117 @@ fn boot_initial_mm(
     Ok(carrier)
 }
 
+/// #4167: the ring defers a wake it cannot place on a running CPU to the
+/// carrier's completion chain and rings only the waker's host-work
+/// doorbell. Every fixture run here serves that doorbell through
+/// `settle_host_work_boundary`, which settles the chain only through the
+/// carrier zone bound to the kernel's IPC authority, as the production
+/// runtime binds it. A harness that skips the binding consumes the doorbell
+/// and leaves the waiter `Transferring` while both vCPUs halt: the SIMD
+/// boundary fixture's main thread waited on `threads_done` for a worker
+/// stranded there until the CI job limit.
+///
+/// This drives that deferral on the carrier this file's runs boot: a waiter
+/// parked on a pipe's readable lane, allowed on CPU 1 only, is woken by the
+/// ring on CPU 0 while no executor drives CPU 1. The same boundary the
+/// fixture loops serve must take it off the chain.
+#[test]
+fn work_boundary_settles_the_soft_carrier_completion_chain() {
+    use carrick_sched_core::object_wait::{OperationToken, OwnedObjectWakeEffects};
+    use carrick_sched_core::{
+        Claim, OwedPasses, ParkedContextWords, ShortLockSpin, SlotId, ThreadIdentity, WakeEffects,
+    };
+    const MM: u64 = 0x4167;
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let carrier =
+        boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root).expect("initial MM");
+    if Cpl0BootCarrier::cpu_count(&carrier) < 2 {
+        return;
+    }
+    let wake = carrier
+        .custody()
+        .carrier_zone_wake()
+        .expect("carrier zone wake domain");
+    let zone = wake.zone();
+    let kernel = root.kernel();
+    let object = kernel
+        .ipc()
+        .expect("kernel IPC owner")
+        .create_pipe(65536)
+        .expect("pipe");
+    let key = carrick_el1_abi::ipc::object_wait_key(
+        object,
+        carrick_el1_abi::ipc::pipe::WaitFor::Readable,
+    )
+    .expect("lane key");
+    let discard = |owned: OwnedObjectWakeEffects<'_, ParkedContextWords>| {
+        let _ = owned.into_parts();
+    };
+    zone.bind_object_wait(key, &ShortLockSpin, &discard)
+        .expect("ring binds the lane");
+    let record = zone
+        .alloc_record(ThreadIdentity {
+            tid: 4167,
+            serial: 4167,
+            mm: MM,
+            file_table: 4167,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1 << 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .expect("record");
+    assert!(zone.mark_native_owned(record));
+    {
+        let queue = zone
+            .object_wait(key, &ShortLockSpin, &discard)
+            .expect("lane");
+        queue
+            .park(
+                queue.snapshot(),
+                record,
+                OperationToken::new(4167, 1).expect("token"),
+            )
+            .expect("park");
+    }
+    // The waker is the ring on CPU 0, running another address space; the
+    // waiter may run only on CPU 1, which no executor drives.
+    let here = SlotId::new(0);
+    zone.drive(here, 1, &OwedPasses::new());
+    zone.publish_slot(here, MM + 1, Some(0), 1, &OwedPasses::new());
+    zone.enter_guest(here);
+    let chained = std::cell::Cell::new(false);
+    let completion = |owned: OwnedObjectWakeEffects<'_, ParkedContextWords>| {
+        let (_, _, deferred) = owned.defer_handbacks();
+        chained.set(chained.get() || deferred);
+    };
+    let mut effects = WakeEffects::default();
+    {
+        let queue = zone
+            .object_wait(key, &ShortLockSpin, &completion)
+            .expect("lane");
+        queue.notify_object(here, &mut effects).expect("notify");
+    }
+    assert!(
+        effects.owes_host_boundary() || chained.get(),
+        "the wake owes the host boundary: {effects:?}"
+    );
+    assert!(
+        matches!(zone.record(record).claim(), Claim::Transferring { .. }),
+        "deferred to the completion chain: {:?}",
+        zone.record(record).claim()
+    );
+    // The boundary every fixture loop here runs for a consumed doorbell.
+    carrick_kernel::el1_delegation::settle_host_work_boundary(kernel, true, None);
+    assert!(
+        matches!(zone.record(record).claim(), Claim::Held { .. }),
+        "the host boundary left the deferred waiter {:?}",
+        zone.record(record).claim()
+    );
+}
+
 #[test]
 fn two_threads_execute_in_parallel_on_soft_x86() {
     if run_with_two_exposed_cpus("two_threads_execute_in_parallel_on_soft_x86") {
