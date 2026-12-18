@@ -183,7 +183,20 @@ impl SoftNativeOwner {
     }
 }
 
+enum PinUse {
+    ReadWrite,
+    SharedInheritance,
+}
+
 impl SoftStage2 {
+    pub(crate) fn pin_frame(
+        &mut self,
+        ipa: u64,
+        len: u64,
+    ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
+        self.pin_window(ipa, len, PinUse::ReadWrite)
+    }
+
     /// Pin `[ipa, ipa + len)` for a fork's custody, with a view of its bytes
     /// and its record. The page-aligned span holding the range is isolated
     /// first: a live, unpinned window wider than the span is split in place
@@ -191,15 +204,13 @@ impl SoftStage2 {
     /// one whole window and no later page-aligned cut can split it (#4128).
     /// A window some pin already holds is pinned again whole.
     ///
-    /// `None` when no live window holds the whole span (the owner may
-    /// select again), or when the window is not [`HostAccess::ReadWrite`]:
-    /// external memory (a retained metadata or IPC window) whose owner frees
-    /// it on its own retirement, so a deferred unmap would not keep it, or a
-    /// shared alias the host cannot read and write. Neither is split.
-    pub(crate) fn pin_frame(
+    /// Only shared inheritance may pin a protection-limited file mapping.
+    /// A pin cannot prolong external storage, even for a shared row.
+    fn pin_window(
         &mut self,
         ipa: u64,
         len: u64,
+        usage: PinUse,
     ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
         let Some(span) = page_span(ipa, len) else {
             return Ok(None);
@@ -209,8 +220,10 @@ impl SoftStage2 {
         let Some(mut window) = self.window_for_range(span.ipa(), span_len) else {
             return Ok(None);
         };
-        if window.access != HostAccess::ReadWrite {
-            return Ok(None);
+        match (window.access, usage) {
+            (HostAccess::ReadWrite, _)
+            | (HostAccess::SharedFilePinOnly, PinUse::SharedInheritance) => {}
+            _ => return Ok(None),
         }
         if (window.start, window.end) != (span.ipa(), span.end()) && self.window_pins(window) == 0 {
             self.isolate_span(window, span)?;
@@ -541,7 +554,8 @@ impl OwnerForkPinRelease<SoftFramePin> for &SoftOwnerForkBackend<'_, '_> {
 // host base (`record.host_addr == mapping.host_base()`) and whose record is
 // the whole window. The pin keeps the window installed and its backing alive
 // until it is released. Distinct record ids are distinct extents, and
-// windows never overlap in GPA or host bytes.
+// windows never overlap in GPA or host bytes. Shared inheritance uses the
+// same pin and record without requiring host access to the file bytes.
 unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_, '_> {
     type Pin = SoftFramePin;
     type Mapping = SoftWindowView;
@@ -557,6 +571,15 @@ unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_, '_> {
         len: u64,
     ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
         self.stage2.stage2().pin_frame(ipa, len)
+    }
+
+    fn retain_shared_frame(
+        &self,
+        ipa: u64,
+    ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
+        self.stage2
+            .stage2()
+            .pin_window(ipa, 1, PinUse::SharedInheritance)
     }
 
     fn upgrade_native_owner(&self, _ipa: u64, _generation: u64) -> Option<SoftNativeOwner> {
