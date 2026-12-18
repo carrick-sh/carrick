@@ -161,15 +161,7 @@ pub fn retain_custody_rows<F: crate::fork::ForkCustody>(
                     retained.push(row);
                     continue;
                 }
-                failure => {
-                    FIRST_MISSING_ROW.get_or_init(|| {
-                        format!(
-                            "row={index}/{count} selected={selected:?} error={:?}",
-                            failure.err()
-                        )
-                    });
-                    ForkStockRefusal::Inventory
-                }
+                Ok(None) | Err(_) => ForkStockRefusal::Inventory,
             },
         };
         retained.into_iter().for_each(&mut give_back);
@@ -177,9 +169,6 @@ pub fn retain_custody_rows<F: crate::fork::ForkCustody>(
     }
     Ok(retained)
 }
-
-/// Temporary read-only fork stall diagnostic for #4182.
-pub static FIRST_MISSING_ROW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Lifetime-bound resolved EL1 frame-grant residency table whose bootstrap
 /// pointers cannot outlive the [`RetainedAbiRegion<'a>`] that backs them

@@ -4238,7 +4238,6 @@ where
             Wfi(Option<std::time::Instant>),
             CheckRootExit,
             ForkStock,
-            Diagnostic,
             ForkLifecycleGrant(u64),
             CurrentElPanic {
                 x0: u64,
@@ -4396,9 +4395,6 @@ where
                                 }
                                 Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_ROOT_EXIT => {
                                     return InlineSessionStep::Done(SessionOutcome::CheckRootExit);
-                                }
-                                Ok(carrick_el1_abi::GRANT_OP_DIAGNOSTIC) => {
-                                    return InlineSessionStep::Done(SessionOutcome::Diagnostic);
                                 }
                                 Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_FORK_STOCK => {
                                     return InlineSessionStep::Done(SessionOutcome::ForkStock);
@@ -4595,28 +4591,6 @@ where
                             Some(exit) => return Ok(exit),
                             None => quanta += 1,
                         }
-                    }
-                    SessionOutcome::Diagnostic => {
-                        use carrick_aarch64::stopped_abi::{
-                            RetainedAbiRegion, StoppedAbiCrossing, diagnostic_stack_record,
-                        };
-                        let address = carrick_guest_arch::KernelVa::new(self.read_gpr(1)?);
-                        let len = EL1_REGION_SIZE as usize;
-                        if FIRST_FORK_DIAGNOSTIC.get().is_none()
-                            && let Some(base) = stage2.host_ptr(EL1_REGION_BASE, len)
-                            // SAFETY: stage 2 retains the EL1 region at this synchronous diagnostic.
-                            && let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) })
-                        {
-                            // SAFETY: the sole vCPU is stopped at this diagnostic HVC.
-                            let crossing = unsafe { StoppedAbiCrossing::new(region, SOFT_CPU) };
-                            if let Some(record) = diagnostic_stack_record(&crossing, address)
-                                && let Some(message) = record.message()
-                                && (message.contains("fork") || message.contains("Fork"))
-                            {
-                                let _ = FIRST_FORK_DIAGNOSTIC.set(message.to_owned());
-                            }
-                        }
-                        quanta += 1;
                     }
                     SessionOutcome::ForkStock => {
                         // The ring's fork-stock crossing (op 3), served on
@@ -10777,6 +10751,3 @@ mod tests {
         );
     }
 }
-
-pub(crate) static FIRST_FORK_DIAGNOSTIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-pub(crate) static FIRST_PIN_FAILURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
