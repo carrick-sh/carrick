@@ -8123,6 +8123,121 @@ fn leader_save_point_defers_and_refuses_detach_on_kvm_in_flight_event_and_shadow
     }
 }
 
+/// #4197: a host kick stops the loaded x86 CPL0 leader wherever it stands,
+/// including inside a Ring 0 critical section on its private kernel stack:
+/// here its idle pass's timer read, spinning on the slot-0 timer tree lock,
+/// which the host holds exactly as that guest CPU held it in the stalled
+/// owed-return full-table runs. Saving the leader there parked the lock
+/// holder off its vCPU, and the same executor's next timer lend
+/// (`lend_carrier_slot_timers`) then spun on that lock forever. A kicked
+/// Ring 0 stop is a suspended ring operation: the reschedule defers and
+/// enrols its kick, and once the critical section ends the leader crosses to
+/// the host at a doorbell, where it saves.
+#[test]
+fn production_kick_inside_a_ring0_critical_section_defers_the_leader_save() {
+    use carrick_hal::VcpuKick;
+    use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
+    use carrick_sched_core::Claim;
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+    let elf = native_exit_fixture("native_kill_wait.S");
+    let (parts, root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let child_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut parent = factory.claim(0).expect("root executor");
+    let task = root.binding().task();
+    parent.cpu_mut().load(root).expect("load root");
+    run_to_marker(&mut parent, task, 1, &factory);
+    // Pinned: CPU 0 would otherwise switch to the child once the parent
+    // parks, and the kick would stop the child instead of the leader.
+    factory
+        .fixture_pin_native_thread(child_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("child on peer");
+    let cpu0 = carrick_guest_arch::CpuId::new(0);
+    let kick = carrick_vmm_kvm::KvmKickHandle::for_current_thread();
+    let (exit, save_point) = factory
+        .fixture_with_slot_timers_held(cpu0, || {
+            std::thread::scope(|scope| {
+                // The parent parks in wait4, then its idle pass on CPU 0
+                // spins in Ring 0 on the held timer tree lock: it cannot
+                // reach `leave_space` or any crossing until the lock is
+                // released, so a kick after the park stops it in Ring 0 on
+                // its own root.
+                let watcher = scope.spawn(|| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        let claim = factory
+                            .fixture_native_wait_state(root_tid)
+                            .expect("wait4 record")
+                            .0;
+                        let parked = matches!(claim, Claim::Parked { .. });
+                        if parked || std::time::Instant::now() >= deadline {
+                            kick.kick();
+                            return parked;
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+                let exit = parent.fixture_run_loaded(task).expect("kicked leader").exit;
+                assert!(
+                    watcher.join().expect("bounded park watcher"),
+                    "the parent must park in wait4 before the kick: exit {exit:?}"
+                );
+                let save_point = parent.leader_save_point(task).expect("classify save point");
+                if save_point
+                    == LeaderSavePoint::DeferredTransient(
+                        TransientSaveReason::SuspendedRingOperation,
+                    )
+                {
+                    parent
+                        .enrol_deferred_reschedule_kick(
+                            task,
+                            TransientSaveReason::SuspendedRingOperation,
+                        )
+                        .expect("enrol deferred reschedule kick");
+                }
+                (exit, save_point)
+            })
+        })
+        .expect("slot 0 timer tree held");
+    assert_eq!(exit, CarrierRunExit::Kick);
+    assert_eq!(
+        save_point,
+        LeaderSavePoint::DeferredTransient(TransientSaveReason::SuspendedRingOperation),
+        "a kick inside a Ring 0 critical section must defer the leader save"
+    );
+    // Released: the idle pass finishes its timer read and crosses with the
+    // enrolled host work before it sleeps, at a saveable doorbell.
+    for _ in 0..16 {
+        let exit = parent
+            .fixture_run_loaded(task)
+            .expect("deferred leader progress")
+            .exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                if parent.leader_save_point(task).expect("doorbell save point")
+                    == LeaderSavePoint::Saveable
+                {
+                    parent
+                        .cpu_mut()
+                        .save_and_detach(task)
+                        .expect("leader saves at its crossing");
+                    return;
+                }
+                assert!(
+                    parent
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {
+                            panic!("unexpected completed host work")
+                        })
+                        .expect("physical service")
+                        .is_none()
+                );
+            }
+            other => panic!("deferred leader must cross at a doorbell: {other:?}"),
+        }
+    }
+    panic!("deferred leader never reached a saveable crossing");
+}
+
 /// #2962, pre-review P0 3: a kick that stops the production carrier off the
 /// loaded task's root keeps loaded custody for the same loaded generation,
 /// returns `StoppedTaskExit { state: None, exit: CarrierRunExit::Kick }`, and
