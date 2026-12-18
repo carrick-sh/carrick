@@ -2788,7 +2788,11 @@ fn soft_run_bounded_with_wait_release(
 #[test]
 fn soft_run_vfork_exec_wait_libregrtest_shape() {
     let rootfs = fixture_rootfs("a64_vfork_exec_wait.c", "vfork_exec_wait");
-    compile_fixture_into(rootfs.path(), "a64_vfork_exec_helper.c", "vfork_exec_helper");
+    compile_fixture_into(
+        rootfs.path(),
+        "a64_vfork_exec_helper.c",
+        "vfork_exec_helper",
+    );
     std::fs::write(rootfs.path().join("vfork_probe"), b"VFORK_PROBE_OK\n")
         .expect("write /vfork_probe in rootfs");
     let (status, out, stderr, record, stall) =
@@ -2852,7 +2856,11 @@ fn soft_run_fork_child_writes_cow_and_parent_waits() {
 #[test]
 fn soft_run_fork_child_execs_helper_and_parent_waits() {
     let rootfs = fixture_rootfs("a64_fork_exec_wait.c", "fork_exec_wait");
-    compile_fixture_into(rootfs.path(), "a64_vfork_exec_helper.c", "vfork_exec_helper");
+    compile_fixture_into(
+        rootfs.path(),
+        "a64_vfork_exec_helper.c",
+        "vfork_exec_helper",
+    );
     let (status, out, stderr, record, stall, observed_wait) = soft_run_bounded_with_wait_release(
         rootfs.path(),
         "/fork_exec_wait",

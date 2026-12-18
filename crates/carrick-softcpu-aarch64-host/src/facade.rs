@@ -6200,6 +6200,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
             carrick_el1_abi::service::ServiceOrigin::Descendant
         );
         let owner = request.identity.birth.mm;
+        let process = request.identity.birth.process;
         let stock = &self.stage2.fork_stock;
         service.supply_host_file_with_sources(
             |capability| {
@@ -6214,6 +6215,13 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
                 stock.with_live_child_sources(owner, |sources| {
                     edit(sources);
                 })
+            },
+            || {
+                if !is_descendant {
+                    return None;
+                }
+                carrick_el1_abi::VforkBorrower::of(process)
+                    .and_then(|borrower| stock.authenticate_vfork_root_borrower(owner, borrower))
             },
             |(), request, record, executable| serve(request, record, executable),
         )
@@ -6854,14 +6862,14 @@ where
     X::Error: core::fmt::Debug,
 {
     /// The soft carrier's executor pool adopts every born thread and gives
-    /// it its own task binding; the threads take turns on the one seat
-    /// Soft A64 serves sibling threads (#3901) and guest COW grant supply /
-    /// settlement (`CowSupply::GuestGrant`), while keeping `ProcessFork::Refused`
-    /// until Slice 3 flips native fork.
+    /// it its own task binding; the threads take turns on the one seat.
+    /// Soft A64 serves sibling threads (#3901), guest COW grant supply /
+    /// settlement (`CowSupply::GuestGrant`), and native process fork / vfork
+    /// (`ProcessFork::Native`, #4102 L6a-2 slice 3).
     const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
         policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
-            process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Refused,
+            process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,
             cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
             ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
         },

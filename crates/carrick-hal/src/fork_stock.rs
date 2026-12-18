@@ -1018,18 +1018,20 @@ impl ExecutionIdentity {
         })
     }
 
-    /// Whether a registered root row `(owner, root)` of the stock bound to
-    /// `carrier` is exactly this execution's MM, root and incarnation.
+    /// Whether a registered root row `(owner, root, context_generation)` of the
+    /// stock bound to `carrier` is exactly this execution's MM, root, and
+    /// execution `ContextGeneration`.
     fn matches_root(
         self,
         carrier: NonZeroU64,
         owner: carrick_el1_abi::El1MmHandle,
         root: RootGpa,
+        context_generation: carrick_guest_arch::ContextGeneration,
     ) -> bool {
         owner.carrier() == carrier
             && owner.mm() == self.mm
             && root == self.root
-            && owner.incarnation() == self.incarnation
+            && context_generation.raw() == self.incarnation
     }
 }
 
@@ -2726,7 +2728,18 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
     /// An initial root owns descriptor pages without a child lifecycle slot.
-    roots: BTreeMap<MmKey, (carrick_el1_abi::El1MmHandle, RootGpa)>,
+    /// Stores `(owner, root, context_generation)` so carriers whose EL1
+    /// notification incarnation (`owner.incarnation()`) and execution
+    /// `CurrentTask.root_generation()` (`context_generation`) differ across
+    /// runs in one process authenticate both exactly.
+    roots: BTreeMap<
+        MmKey,
+        (
+            carrick_el1_abi::El1MmHandle,
+            RootGpa,
+            carrick_guest_arch::ContextGeneration,
+        ),
+    >,
     exec_predecessors: BTreeMap<NonZeroU64, ExecPredecessor<T::Tag, C>>,
     /// Table pages each live MM consumed, as a child or as a fork parent.
     committed_tables: BTreeMap<MmKey, Vec<RootGpa>>,
@@ -3306,12 +3319,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     fn matches_root_or_unregistered_execution(&self, id: ExecutionIdentity) -> bool {
         self.roots
             .get(&id.key)
-            .is_none_or(|(owner, root)| id.matches_root(self.carrier, *owner, *root))
+            .is_none_or(|(owner, root, context_generation)| {
+                id.matches_root(self.carrier, *owner, *root, *context_generation)
+            })
     }
 
     fn matches_registered_root(&self, owner: carrick_el1_abi::El1MmHandle, root: RootGpa) -> bool {
         owner.carrier() == self.carrier
-            && MmKey::of(owner.mm()).and_then(|key| self.roots.get(&key)) == Some(&(owner, root))
+            && MmKey::of(owner.mm())
+                .and_then(|key| self.roots.get(&key))
+                .is_some_and(|&(stored_owner, stored_root, _)| {
+                    stored_owner == owner && stored_root == root
+                })
     }
 
     /// Positive root authentication: `true` iff `(owner, root)` matches a
@@ -3327,6 +3346,27 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             })
     }
 
+    /// Positive root execution authentication: `true` iff `owner` (carrier, MM,
+    /// notification incarnation) AND `execution` (stopped lane's binding MM,
+    /// context MM, live root GPA, and exact `ContextGeneration`) match a live
+    /// registered root on this carrier (not quarantined, not a child).
+    pub fn is_live_registered_root_execution(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        execution: GrantExecution,
+    ) -> bool {
+        let Some(key) = MmKey::of(owner.mm()) else {
+            return false;
+        };
+        owner.carrier() == self.carrier
+            && execution.binding.mm.raw() == owner.mm().raw()
+            && execution.context.mm.raw().get() == owner.mm().raw()
+            && !self.quarantine.contains_key(&key)
+            && !self.children.contains_key(&key)
+            && self.roots.get(&key)
+                == Some(&(owner, execution.context.root, execution.context.generation))
+    }
+
     /// Return the live registered root `(owner, root)` for `mm` when `mm` is
     /// registered as a root on this carrier (not quarantined, not a child).
     /// Private to `ForkStock` so external callers can never mint an
@@ -3339,7 +3379,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if self.quarantine.contains_key(&key) || self.children.contains_key(&key) {
             return None;
         }
-        self.roots.get(&key).copied()
+        self.roots.get(&key).map(|&(owner, root, _)| (owner, root))
     }
 
     /// Borrow inherited custody only for the exact committed owner and root.
@@ -3382,12 +3422,29 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Some(self.children.get(&MmKey::of(mm)?)?.owner)
     }
 
-    /// Admit an issued initial MM to the same table custody as children.
+    /// Admit an issued initial MM to the same table custody as children,
+    /// binding its execution `ContextGeneration` to `owner.incarnation()`.
     /// A retired root cannot be reissued until its tables have been cleared.
     pub fn register_root(
         &mut self,
         owner: carrick_el1_abi::El1MmHandle,
         root: RootGpa,
+    ) -> Result<(), ForkStockServiceError> {
+        self.register_root_with_context_generation(
+            owner,
+            root,
+            carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+        )
+    }
+
+    /// Admit an issued initial MM with an explicit execution
+    /// [`carrick_guest_arch::ContextGeneration`] (used when a carrier's initial
+    /// EL1 reservation incarnation differs from its `CurrentTask.root_generation()`).
+    pub fn register_root_with_context_generation(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        context_generation: carrick_guest_arch::ContextGeneration,
     ) -> Result<(), ForkStockServiceError> {
         let key = MmKey::of(owner.mm()).ok_or(ForkStockServiceError::InvalidRecord)?;
         if owner.carrier() != self.carrier
@@ -3398,7 +3455,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         {
             return Err(ForkStockServiceError::StaleExecution);
         }
-        self.roots.insert(key, (owner, root));
+        self.roots.insert(key, (owner, root, context_generation));
         Ok(())
     }
 
@@ -3683,7 +3740,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .children
                 .get(&key)
                 .map(|row| row.root)
-                .or_else(|| self.roots.get(&key).map(|(_, root)| *root))
+                .or_else(|| self.roots.get(&key).map(|&(_, root, _)| root))
                 .ok_or(ForkStockServiceError::StaleExecution)?;
             if !self.descriptor_owner_matches(owner, owner_root, ChildCustodyAccess::Committed) {
                 return Err(ForkStockServiceError::StaleExecution);
@@ -6661,7 +6718,9 @@ mod lifecycle_loan;
 pub use custody_sink::{
     CustodyRetirement, DropReleases, ForkCustodySink, ReleasesOnDrop, RetiredCustody,
 };
-pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
+pub use lifecycle_loan::{
+    BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId, LiveVforkRootBorrower,
+};
 
 #[cfg(test)]
 mod tests;

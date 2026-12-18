@@ -28,12 +28,12 @@ use std::sync::{Arc, MutexGuard};
 use carrick_aarch64::fork_crossing::{
     ArmExclusionSettlementVenue, ChildRetireOutcome, CowSupplyDecision, DynamicRingRead,
     DynamicRingWrite, ExcludedEditor, ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply,
-    NativeRootCowAuthenticator, RetainedRingRead, RetainedRingWrite, RingReadRecord,
-    RingWriteRecord, StoppedForkCrossing, classify_native_cow_supply, drain_arm_exec_predecessors,
-    reclaim_fork_stock, retain_custody_rows, retain_ring_read, retain_ring_write,
-    serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire, serve_exec_adopt,
-    serve_exec_cancel, serve_exec_settle, serve_return_settlement, serve_root_fork_seed,
-    serve_wait_channel_wake, settle_arm_exec_predecessor,
+    RetainedRingRead, RetainedRingWrite, RingReadRecord, RingWriteRecord, StoppedForkCrossing,
+    classify_native_cow_supply, drain_arm_exec_predecessors, reclaim_fork_stock,
+    retain_custody_rows, retain_ring_read, retain_ring_write, serve_child_descriptor_settlement,
+    serve_child_reclaim, serve_child_retire, serve_exec_adopt, serve_exec_cancel,
+    serve_exec_settle, serve_return_settlement, serve_root_fork_seed, serve_wait_channel_wake,
+    settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, StoppedAbiCrossing, stopped_records};
@@ -627,27 +627,9 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
             Ok(outcome.wire_reply())
         }
         GRANT_OP_COW_SUPPLY => {
-            struct SoftRootCowAuthenticator<'a>(
-                &'a std::collections::BTreeMap<u64, carrick_guest_arch::ContextGeneration>,
-            );
-            // SAFETY: positively authenticates both `ForkStock::is_live_registered_root`
-            // and the root's registered `ContextGeneration` (`CurrentTask.root_generation()`).
-            unsafe impl NativeRootCowAuthenticator for SoftRootCowAuthenticator<'_> {
-                type Proof = ();
-                fn authenticate_root<T: carrick_hal::fork_stock::ChildAddressTags, C>(
-                    &mut self,
-                    stock: &carrick_hal::fork_stock::ForkStock<T, C>,
-                    execution: GrantExecution,
-                    handle: carrick_el1_abi::El1MmHandle,
-                ) -> Option<()> {
-                    (stock.is_live_registered_root(handle, execution.context.root)
-                        && self.0.get(&handle.mm().raw()) == Some(&execution.context.generation))
-                    .then_some(())
-                }
-            }
             let decision = {
                 let state = stock.lock();
-                let mut auth = SoftRootCowAuthenticator(&state.root_context_generations);
+                let mut auth = carrick_aarch64::fork_crossing::RegisteredStockRootAuthenticator;
                 classify_native_cow_supply(
                     &state.owner,
                     region,
