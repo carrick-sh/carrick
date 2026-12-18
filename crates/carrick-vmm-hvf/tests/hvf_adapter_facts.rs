@@ -23,7 +23,8 @@
 //!   return code, and the owner thread's `hv_vcpu_destroy` returns it
 //!   synchronously: a create right after the destroy succeeds with no wait.
 //! - **A waiting guest.** A guest `wfi` with nothing pending does not spin the
-//!   host CPU; the test records whether HVF traps it or parks inside the run.
+//!   host CPU. With the in-kernel GIC HVF parks it inside the run until a
+//!   kick; without the GIC HVF traps it to the host.
 //!
 //! The contract mirrors `trap_engine_hvf.rs`: every test is `#[ignore]`d so a
 //! bare `cargo test` never selects it; `HV_DENIED` is a failure, never a skip;
@@ -528,7 +529,15 @@ fn hvf_fact_vcpu_run_and_destroy_are_thread_bound_but_registers_are_not() {
                  vcpus_exit={exit:#x}"
             );
             assert_eq!(get, HV_SUCCESS, "HVF now refuses a foreign register read");
+            assert_eq!(
+                read, 0x5a5a,
+                "the foreign read did not see the owner's register value"
+            );
             assert_eq!(set, HV_SUCCESS, "HVF now refuses a foreign register write");
+            assert_eq!(
+                owner_x0, 7,
+                "the foreign register write did not reach the owner's vCPU"
+            );
             assert_eq!(run, HV_NO_DEVICE, "a foreign hv_vcpu_run was not refused");
             assert_eq!(
                 destroy, HV_NO_DEVICE,
@@ -603,7 +612,15 @@ fn hvf_fact_vcpu_capacity_returns_when_its_owner_destroys_it() {
                 holders.len()
             );
             let refused = refused.expect("vCPU creation never refused past the reported max");
-            assert!(!holders.is_empty(), "no vCPU could be created at all");
+            assert_eq!(
+                holders.len(),
+                usize::try_from(max).unwrap(),
+                "the VM refused vCPU creation before its reported maximum"
+            );
+            assert_eq!(
+                refused, HV_NO_RESOURCES,
+                "vCPU creation past the maximum was not refused with HV_NO_RESOURCES"
+            );
             let (release, join) = holders.remove(0);
             release.send(()).expect("release the first holder");
             let destroyed = join.join().expect("first holder").expect("created");
@@ -632,8 +649,9 @@ fn hvf_fact_vcpu_capacity_returns_when_its_owner_destroys_it() {
 }
 
 /// A guest `wfi` with nothing pending, with or without the in-kernel GIC.
-/// Records whether HVF traps it to the host or parks inside the run (and
-/// what ends the park), and asserts the host CPU is not spun while it waits.
+/// Asserts how HVF handles it (observed on m4 rounds 2 and 3): with the GIC
+/// it parks inside the run until a kick ends the run, without the GIC it
+/// traps to the host at once. Either way the host CPU is not spun.
 fn wfi_wait(gic: bool) {
     const HOLD: Duration = Duration::from_millis(300);
     // SAFETY: fresh fact child, one VM, one owner-thread vCPU.
@@ -659,7 +677,19 @@ fn wfi_wait(gic: bool) {
          kick_rc={kick_rc:#x} {stop:?}",
         stop.elapsed
     );
-    assert_ne!(class, "other", "unexpected wfi exit: {stop:?}");
+    let expected = if gic {
+        "parks-until-kick"
+    } else {
+        "traps-to-host"
+    };
+    assert_eq!(class, expected, "gic={gic}: unexpected wfi exit {stop:?}");
+    if gic {
+        // Parked until the kick: the run lasted about HOLD, not less.
+        assert!(
+            stop.elapsed >= HOLD / 2,
+            "the parked wfi ended before the kick: {stop:?}"
+        );
+    }
     // Whatever HVF does with the WFI, it must not burn the host CPU: a
     // waiting guest's capacity is released to the host while it waits.
     let elapsed_ns = u64::try_from(stop.elapsed.as_nanos()).unwrap();
