@@ -443,8 +443,11 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                             let pc = engine.vcpu().get_reg(carrick_hal::Reg::Pc).ok();
                             let elr = engine.vcpu().get_reg(carrick_hal::Reg::ElrEl1).ok();
                             let last_syscall = engine.last_syscall_nr();
+                            let registers = [0, 1, 2, 9, 30].map(|index| {
+                                engine.vcpu().get_reg(carrick_hal::Reg::X(index)).ok()
+                            });
                             TrapError::Hypervisor(format!(
-                                "{error}; pre_settlement={before:?} stop={next:?} stopped pc={pc:#x?} elr={elr:#x?} last_syscall={last_syscall:?}"
+                                "{error}; pre_settlement={before:?} stop={next:?} stopped pc={pc:#x?} elr={elr:#x?} last_syscall={last_syscall:?} registers(x0,x1,x2,x9,x30)={registers:#x?}"
                             ))
                         })?;
                     (next, exit)
