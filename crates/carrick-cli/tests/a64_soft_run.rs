@@ -484,7 +484,12 @@ fn soft_run_bounded_args_with_release(
                 .args(["-k", "2", "15", "gdb", "-nx", "-q", "-batch"])
                 .arg("-p")
                 .arg(child.id().to_string())
-                .args(["-ex", "set pagination off", "-ex", "thread apply all bt full 8"])
+                .args([
+                    "-ex",
+                    "set pagination off",
+                    "-ex",
+                    "thread apply all bt full 8",
+                ])
                 .output()
                 .map(|output| {
                     format!(
