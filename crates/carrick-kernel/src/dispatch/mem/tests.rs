@@ -642,6 +642,109 @@ fn populated_prot_none_retires_prepared_private_backing_before_publication() {
     anonymous_mapping_retires_prepared_backing(LinuxMmapFlags::POPULATE.bits(), 0);
 }
 
+/// #4182 cpython-hashlib: the dynamic loader `MAP_FIXED`s a private file
+/// segment over its reservation, whose pages hold EL1-private custody
+/// (`resident`: a page EL1 made accessible). The host's eager file venue
+/// must retire that predecessor, as the anonymous and owner venues do,
+/// before it loads the file and publishes the new mapping; otherwise the
+/// new-mapping rule refuses the live private leaf and the loader sees
+/// ENOMEM ("failed to map segment from shared object").
+fn eager_file_fixed_mapping_retires_private_backing(resident: bool) {
+    use carrick_mmu_core::aarch64::{
+        El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state,
+    };
+    const FILE_FD: i32 = 41;
+    let dispatcher = SyscallDispatcher::new();
+    install_host_file_fd(&dispatcher, FILE_FD, &[0x5a; LINUX_PAGE_SIZE as usize]);
+    let registry =
+        crate::thread::ThreadRegistry::new(crate::thread::ThreadId::synthetic_for_tests(1000));
+    let reporter = CompatReporter::default();
+    let base = LINUX_MMAP_BASE;
+    let mut memory = Stage1MmapMemory::new(base, 4 * LINUX_PAGE_SIZE as usize);
+    memory.inner.defer_anon = true;
+    memory
+        .page_tables
+        .publish_private_pages(
+            GuestLeafPublication {
+                va: base,
+                ipa: carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x20_0000,
+                len: 4 * LINUX_PAGE_SIZE,
+                writable: true,
+                executable: false,
+            },
+            base,
+            None,
+        )
+        .unwrap();
+    let target = base + LINUX_PAGE_SIZE;
+    if resident {
+        memory
+            .page_tables
+            .set_rw(target, LINUX_PAGE_SIZE as usize, false, None)
+            .unwrap();
+    }
+    let expected = if resident {
+        El1PrivateLeafState::Resident
+    } else {
+        El1PrivateLeafState::Prepared
+    };
+    assert_eq!(
+        el1_private_leaf_state(memory.terminal_descriptor(target)),
+        expected
+    );
+    let neighbor = memory.terminal_descriptor(target + LINUX_PAGE_SIZE);
+    let outcome = threaded_memory_call(
+        &dispatcher,
+        &mut memory,
+        &registry,
+        &reporter,
+        SyscallRequest::new(
+            222,
+            SyscallArgs([
+                target,
+                LINUX_PAGE_SIZE,
+                LINUX_PROT_READ | carrick_abi::LINUX_PROT_EXEC,
+                LINUX_MAP_PRIVATE | LINUX_MAP_FIXED,
+                FILE_FD as u64,
+                0,
+            ]),
+        ),
+    );
+    assert_eq!(
+        outcome,
+        DispatchOutcome::Returned {
+            value: target as i64
+        }
+    );
+    assert!(
+        memory
+            .inner
+            .unmap_log
+            .borrow()
+            .contains(&(target, LINUX_PAGE_SIZE as usize)),
+        "the predecessor's backing is retired: {:x?}",
+        memory.inner.unmap_log.borrow()
+    );
+    assert_eq!(
+        el1_private_leaf_state(memory.terminal_descriptor(target)),
+        El1PrivateLeafState::Unowned
+    );
+    assert_eq!(
+        memory.terminal_descriptor(target + LINUX_PAGE_SIZE),
+        neighbor
+    );
+}
+
+#[test]
+fn eager_file_fixed_mapping_retires_prepared_private_backing() {
+    eager_file_fixed_mapping_retires_private_backing(false);
+}
+
+#[test]
+fn eager_file_fixed_mapping_retires_resident_private_backing() {
+    eager_file_fixed_mapping_retires_private_backing(true);
+}
+
 struct ConcurrentExecMemory(CountingMmapMemory);
 
 impl GuestMemory for ConcurrentExecMemory {
