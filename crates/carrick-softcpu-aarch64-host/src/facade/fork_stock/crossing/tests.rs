@@ -3111,3 +3111,121 @@ fn soft_op3_shared_row_cannot_pin_external_storage() {
         METADATA_GRANT_SUCCESS
     );
 }
+
+/// Map a read-only shared file alias at `UNMAPPED`, commit a fork whose child
+/// inherits it shared, and hand back the carrier with the child's custody.
+fn carrier_with_committed_shared_child() -> Carrier {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt as _;
+
+    let mut carrier = carrier();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(GUEST_PAGE_BYTES).unwrap();
+    file.write_all_at(&FRAME_BYTES, 0).unwrap();
+    carrier
+        .stage2
+        .map_file_alias(
+            UNMAPPED,
+            GUEST_PAGE_BYTES,
+            crate::facade::FileAliasSpec {
+                raw_fd: file.as_raw_fd(),
+                offset: 0,
+                host_prot: libc::PROT_READ,
+                sharing: carrick_hal::HostAliasSharing::Shared,
+                perms: MemPerms::ReadWriteExec,
+            },
+        )
+        .unwrap();
+    drop(file);
+    let shared = PortalForkCustody::Frame {
+        va: 0x100_0000_0000,
+        ipa: UNMAPPED,
+        len: GUEST_PAGE_BYTES,
+        shared: true,
+    };
+    let loan = carrier.loan();
+    assert_eq!(carrier.reserve(loan, &[shared]), METADATA_GRANT_SUCCESS);
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS, "the commit did not settle");
+    assert_eq!(
+        carrier.pins(UNMAPPED),
+        1,
+        "the child holds the shared frame"
+    );
+    carrier
+}
+
+/// #4182: the parent's `munmap` of a `MAP_SHARED` file it forked with
+/// retires only its own mapping. The child's stage 1 still names the same
+/// IPA, so the window stays reachable (and its GPA reserved) until the
+/// child's custody ends; only then does the stage 2 retire it. Red on
+/// cfd81abe2: the parent's cut left the window `Retiring`, unreachable, and
+/// the child's read faulted (`GPA=0x3000004000 ... Unmapped`, run
+/// 50110857295).
+#[test]
+fn soft_op3_shared_child_reaches_the_file_after_the_parent_unmaps_it() {
+    let Carrier {
+        mut stage2,
+        mut stock,
+        ..
+    } = carrier_with_committed_shared_child();
+
+    stage2
+        .unmap_stage2_range(UNMAPPED, GUEST_PAGE_BYTES)
+        .expect("the parent's alias retirement");
+
+    let mut tag = [0u8; 8];
+    stage2
+        .read_gpa_bytes(UNMAPPED, &mut tag)
+        .expect("the child's shared frame is unreachable after the parent's munmap");
+    assert_eq!(tag, FRAME_BYTES);
+    assert_ne!(
+        stage2.allocate_free_gpa(UNMAPPED, UNMAPPED + 2 * GUEST_PAGE_BYTES, GUEST_PAGE_BYTES),
+        Some(UNMAPPED),
+        "the inherited window's GPA was offered for reuse"
+    );
+
+    assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
+    assert!(
+        stage2.read_gpa_bytes(UNMAPPED, &mut tag).is_err(),
+        "the last shared inheritor's release left the orphaned window mapped"
+    );
+    assert!(
+        stage2
+            .core
+            .installed_at_or_below(UNMAPPED)
+            .is_none_or(|view| view.extent.end() <= UNMAPPED),
+        "the orphaned window was not unmapped"
+    );
+}
+
+/// #4182: the child's custody ending first leaves the parent's mapping
+/// intact; the parent's later `munmap` then retires the window at once.
+#[test]
+fn soft_op3_shared_child_release_leaves_the_parents_mapping() {
+    let Carrier {
+        mut stage2,
+        mut stock,
+        ..
+    } = carrier_with_committed_shared_child();
+
+    assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
+    let mut tag = [0u8; 8];
+    stage2
+        .read_gpa_bytes(UNMAPPED, &mut tag)
+        .expect("the parent's mapping went with the child's custody");
+    assert_eq!(tag, FRAME_BYTES);
+
+    stage2
+        .unmap_stage2_range(UNMAPPED, GUEST_PAGE_BYTES)
+        .expect("the parent's alias retirement");
+    assert!(stage2.read_gpa_bytes(UNMAPPED, &mut tag).is_err());
+    assert!(
+        stage2
+            .core
+            .installed_at_or_below(UNMAPPED)
+            .is_none_or(|view| view.extent.end() <= UNMAPPED),
+        "the parent's munmap left the window installed"
+    );
+}
