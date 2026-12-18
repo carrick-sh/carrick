@@ -89,6 +89,10 @@ const _: fn() = || {
 /// fact fails: a run that never returns is itself the observation.
 fn isolated(name: &str, limit: Duration, body: fn()) {
     if std::env::var_os(CHILD).is_some() {
+        // Register the provider so `dtrace -n 'carrick*:::vcpu-kick'` can
+        // watch a fact child, as it can any carrick process.
+        carrick_vmm_hvf::probes::register_dtrace_probes()
+            .expect("register the carrick USDT provider");
         body();
         return;
     }
@@ -287,9 +291,15 @@ impl Cpu {
     }
 }
 
+/// Kick through `hv_vcpus_exit` and record it on Carrick's `vcpu-kick` USDT
+/// probe, exactly as `VcpuKickHandle::kick` does. That call site is also what
+/// links the `carrick` provider (`__dof_carrick`) into this executable, which
+/// test-signed's identity check requires of every signed test binary.
 fn kick(id: hv::hv_vcpu_t) -> hv::hv_return_t {
     // SAFETY: `hv_vcpus_exit` reads one id; a stale id is HV_BAD_ARGUMENT.
-    unsafe { hv::hv_vcpus_exit(&id, 1) }
+    let rc = unsafe { hv::hv_vcpus_exit(&id, 1) };
+    carrick_vmm_hvf::probes::vcpu_kick(id, 1, rc);
+    rc
 }
 
 /// Kick from a different thread and wait for the call to return, so the kick
