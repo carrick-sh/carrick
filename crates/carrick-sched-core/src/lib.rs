@@ -4427,6 +4427,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         true
     }
 
+    /// Run `body` holding `slot`'s timer tree lock, as a guest CPU inside a
+    /// timer read (`first_timer`) holds it. A fixture for a stop inside that
+    /// critical section (#4197).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_with_slot_timers_held<R>(&self, slot: SlotId, body: impl FnOnce() -> R) -> R {
+        self.timers
+            .with_tree_held(timer_index::Serving::SlotTimer(slot), body)
+    }
+
     /// The vCPU of `slot` leaves the guest for the host run queue with no
     /// guest idle entry of its own (the x86 boot CPU while its executor
     /// waits on the host, #3563), so nothing serves the slot's timer until

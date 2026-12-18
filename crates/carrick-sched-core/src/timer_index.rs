@@ -417,6 +417,13 @@ impl Index {
         self.remove_locked(&guard, node);
         true
     }
+    /// Run `body` holding `slot`'s tree lock, as a CPU inside a timer read
+    /// or edit holds it. A fixture for a stop inside that critical section.
+    #[cfg(feature = "test-support")]
+    pub(super) fn with_tree_held<R>(&self, slot: Serving, body: impl FnOnce() -> R) -> R {
+        let _guard = self.lock(slot);
+        body()
+    }
     /// Move every live ticket of heap `from` that `movable` accepts into
     /// heap `to`, keeping each ticket's node, record, sequence, deadline and
     /// result: the same Parked claim, now served by `to`. Stale tickets met
