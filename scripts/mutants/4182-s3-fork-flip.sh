@@ -67,6 +67,13 @@ expect_red m7 fork_child soft_run_fork_child_writes_cow_and_parent_waits 'observ
 grep -Fq 'test soft_run_fork_child_execs_helper_and_parent_waits ... FAILED' "$log_dir/m7.log"
 restore
 
+# A parent's munmap of a MAP_SHARED file its child inherited must leave the
+# window reachable for the child (#4182, run 50110857295).
+sed -i 's/Some(inheritors) if inheritors.extent == extent => {/Some(inheritors) if false \&\& inheritors.extent == extent => {/' "$facade"
+if git diff --quiet -- "$facade"; then exit 2; fi
+expect_red m8 soft_run_non_last_thread_raw_exit_during_fork soft_run_non_last_thread_raw_exit_during_fork 'reason: Unmapped'
+restore
+
 export CARRICK_ALLOW_LOAD=1
 for _ in $(seq "$(nproc)"); do
     timeout 900 sh -c 'while :; do :; done' &
