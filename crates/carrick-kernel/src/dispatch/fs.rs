@@ -1415,6 +1415,7 @@ impl<'a> FsView<'a> {
         (resolved != path).then_some(resolved)
     }
 
+    #[track_caller]
     pub(super) fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         self.cross.captured_mm()
     }

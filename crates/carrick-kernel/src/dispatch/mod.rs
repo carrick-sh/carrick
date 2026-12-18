@@ -2284,6 +2284,7 @@ impl SyscallDispatcher {
         self.io.stderr.lock().clone()
     }
 
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         if let Some(mm) = resources::mm() {
             return mm;
@@ -2303,10 +2304,13 @@ impl SyscallDispatcher {
         }
         #[cfg(not(test))]
         {
-            tracing::error!("mm access escaped its captured KernelContext scope");
+            // Name the caller: a native process's scope has no host MM, and
+            // the escaping operation is the defect (#4182).
+            let site = ::core::panic::Location::caller();
+            tracing::error!(%site, "mm access escaped its captured KernelContext scope");
             carrick_fatal!(
                 "dispatch::mm_authority",
-                "mm access escaped its captured KernelContext scope"
+                "mm access escaped its captured KernelContext scope at {site}"
             );
         }
     }

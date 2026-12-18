@@ -1043,6 +1043,7 @@ pub(in crate::dispatch) trait FsCrossSubsystem: Send + Sync {
     }
     fn captured_fs_context(&self) -> Arc<crate::kernel::FsContext>;
     fn captured_file_table(&self) -> Arc<crate::kernel::FileTable>;
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm>;
     fn cred_snapshot(&self) -> Arc<crate::kernel::Credentials>;
     fn cwd(&self) -> String;
@@ -1193,6 +1194,7 @@ impl FsCrossSubsystem for SyscallDispatcher {
     fn captured_file_table(&self) -> Arc<crate::kernel::FileTable> {
         self.captured_file_table()
     }
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         self.captured_mm()
     }
@@ -2159,6 +2161,7 @@ pub(in crate::dispatch) trait MemCrossSubsystem {
         &self,
         call: &mut dyn FnMut(&SyscallDispatcher) -> super::DispatchOutcome,
     ) -> super::DispatchOutcome;
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm>;
 }
 
@@ -2221,6 +2224,7 @@ impl MemCrossSubsystem for SyscallDispatcher {
     ) -> super::DispatchOutcome {
         call(self)
     }
+    #[track_caller]
     fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         self.captured_mm()
     }
@@ -2270,6 +2274,7 @@ impl<'a> MemView<'a> {
     }
 
     #[inline]
+    #[track_caller]
     pub(super) fn captured_mm(&self) -> Arc<crate::kernel::Mm> {
         self.cross.captured_mm()
     }
