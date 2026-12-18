@@ -1130,8 +1130,7 @@ impl AdmittedCustodyToken {
 }
 
 fn abort_loan<X: ForkStockCrossing>(crossing: &X, worker: u32, loan: &ForkStockLoan) -> bool {
-    // SAFETY: the loan never published a birth; no reader remains.
-    unsafe { super::fork_loan::clear_lifecycle(loan) };
+    // The host settlement owns the scrub after it validates this exact loan.
     let mut settlement = carrick_el1_abi::ForkStockSettlement::abort(*loan);
     let _ = crossing.cross_fork_stock(&raw mut settlement as *mut _ as u64, u64::from(worker));
     matches!(settlement.take(*loan), Some(Ok(())))
