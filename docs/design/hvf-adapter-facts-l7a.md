@@ -9,8 +9,10 @@ written: a foreign thread *can* read and write a vCPU's registers, and only
 run and destroy are refused. Round 2 (`ac1ee0d407`) showed that, and the fact
 was restated (2a) and its witness rewritten to assert what HVF does. Round 1
 (`ee0518f60e`) gave the first census and a green
-`just test-hvf-shutdown-kick`. A fact counts only once its witness has run
-green on m4 with the run recorded here.
+`just test-hvf-shutdown-kick`. The independent review on #4213 tightened
+the witnesses for 2a, 3a and 3b to assert the values round 3 observed; those
+three re-run on m4 in round 4 (commands below), pending. A fact counts only
+once its witness has run green on m4 with the run recorded here.
 
 Program #3948 moves every backend onto one neutral executor. Its layer L7b
 puts Hypervisor.framework (HVF) behind the shared `CarrierCpu` lane and
@@ -47,12 +49,12 @@ return codes, exit reasons, registers and timings.
 | 1c | The owner thread's own kick is owed the same way. | `hvf_fact_owner_thread_self_kick_is_owed` | as 1a | **holds**, m4 rounds 2 and 3: `CANCELED`, `x0=0`, 208 ns / 250 ns; then the full loop |
 | 1d | A kick racing a guest exit is never lost: 2000 serialized kicks against a guest that exits on every `hvc` are each answered by exactly one `CANCELED`. | `hvf_fact_kicks_racing_guest_exits_are_never_lost` | any kick unanswered within 500 ms, or `CANCELED` count ≠ kicks + 1 | **holds**, m4 rounds 2 and 3: issued 2000, lost 0, `CANCELED` 2001 both times; 3115 / 2966 HVC exits interleaved; worst kick-to-cancel 8.9 µs / 3.9 µs |
 | 1e | A kick before the first entry is owed (already covered for #978). | `trap_engine_hvf_shutdown_kick_before_entry` (`just test-hvf-shutdown-kick`) | the pre-entry WFI never returns | **holds**: round 1, exit 0 (the run covers `before_entry` and `in_run`) |
-| 2a | Run and destroy are bound to the creating thread: from another thread `hv_vcpu_run` and `hv_vcpu_destroy` return `HV_NO_DEVICE` (`0xfae94006`, "no VM or vCPU was available"). Register `get_reg`/`set_reg` are **not** refused off-thread. | `hvf_fact_vcpu_run_and_destroy_are_thread_bound_but_registers_are_not` (round 3; renamed from `hvf_fact_vcpu_refuses_calls_from_a_foreign_thread`) | a foreign run or destroy succeeds, or HVF starts refusing register access | **holds**, m4 round 3 (`43aa29d876`), restated witness green: `get_reg=0x0 read_x0=0x5a5a set_reg=0x0 owner_x0_after_foreign_set=0x7 run=0xfae94006 destroy=0xfae94006`. The foreign read saw the owner's value and the foreign write reached the owner. Round 2 (old witness, which asserted register refusal) failed with the same codes. |
+| 2a | Run and destroy are bound to the creating thread: from another thread `hv_vcpu_run` and `hv_vcpu_destroy` return `HV_NO_DEVICE` (`0xfae94006`, "no VM or vCPU was available"). Register `get_reg`/`set_reg` are **not** refused off-thread. | `hvf_fact_vcpu_run_and_destroy_are_thread_bound_but_registers_are_not` (round 3; renamed from `hvf_fact_vcpu_refuses_calls_from_a_foreign_thread`) | a foreign run or destroy succeeds, HVF starts refusing register access, the foreign read does not return the owner's `0x5a5a`, or the owner does not see the foreign write's `x0 = 7` | **holds**, m4 round 3 (`43aa29d876`), restated witness green: `get_reg=0x0 read_x0=0x5a5a set_reg=0x0 owner_x0_after_foreign_set=0x7 run=0xfae94006 destroy=0xfae94006`. The foreign read saw the owner's value and the foreign write reached the owner. Round 2 (old witness, which asserted register refusal) failed with the same codes. |
 | 2b | `hv_vcpus_exit` works from any thread, and a foreign kick is owed to the owner's next run. | same test | rc ≠ 0, or the owner's next run is not `CANCELED` | **holds**, m4 round 3 (`43aa29d876`): `vcpus_exit=0x0`; the owner's next run `CANCELED` at `pc=0x10000` with `x0=7` (the foreign write), 1.3 µs |
 | 2c | `applevisor::vcpu::Vcpu` is `!Send`. | compile-time check in `hvf_adapter_facts.rs` | the crate stops compiling for `aarch64-apple-darwin` | holds (compiled) |
-| 2d | The shared lane creates, runs and drops a seat's CPU on one worker thread. | `ProbeCpu` in `carrick-runtime/.../carrier/tests.rs` is thread-bound: every hardware call and its drop assert the creating thread, so every lane test that drives it, including the pool tests whose seat factory builds it, is a witness. Negative control: `probe_cpu_refuses_to_run_on_a_thread_that_did_not_create_it`. | a lane change moves the CPU (the assertion panics) | holds (Linux) |
-| 3a | A VM's vCPU capacity is refused past its maximum, and returns as soon as the owner thread's `hv_vcpu_destroy` returns: a create right after it succeeds with no wait or retry. | `hvf_fact_vcpu_capacity_returns_when_its_owner_destroys_it` | no refusal at max + 1, or the create after the destroy is refused | **holds**, m4 rounds 2 and 3: `max_vcpu_count=64`, 64 created, the 65th refused `0xfae94005` (`HV_NO_RESOURCES`), the create right after one owner destroy `0x0` |
-| 3b | A guest `wfi` with nothing pending does not spin the host CPU. With the in-kernel GIC (Carrick's default), HVF parks the vCPU inside `hv_vcpu_run` until it is kicked. Without the GIC, HVF traps the WFI to the host (`EC 0x01`). | `hvf_fact_guest_wfi_does_not_spin_the_host_{with,without}_gic` | thread CPU time over the run > 25% of its wall time | **holds**, m4 rounds 2 and 3: with GIC `parks-until-kick`, 310 ms wall, 39 µs / 56 µs thread CPU, ended `CANCELED`; without GIC `traps-to-host` after 8.5 µs / 8.2 µs (`EXCEPTION`, EC 1, PC at the `wfi`) |
+| 2d | The shared lane creates, runs and drops a seat's CPU on one worker thread. | `ProbeCpu` in `carrick-runtime/.../carrier/tests.rs` is thread-bound: every hardware call and its drop assert the creating thread. The pool tests, whose seat factory builds the CPU on the pool's worker thread, are the witnesses that the lane keeps it on that worker. The other carrier tests create and drive it on the test thread, so they only show the assertion does not misfire. Negative control: `probe_cpu_refuses_to_run_on_a_thread_that_did_not_create_it`. | a lane change moves the CPU (the assertion panics) | holds (Linux) |
+| 3a | A VM's vCPU capacity is refused past its maximum, and returns as soon as the owner thread's `hv_vcpu_destroy` returns: a create right after it succeeds with no wait or retry. | `hvf_fact_vcpu_capacity_returns_when_its_owner_destroys_it` | fewer than `max_vcpu_count` vCPUs created, the refusal at max + 1 is not `HV_NO_RESOURCES`, or the create after the destroy is refused | **holds**, m4 rounds 2 and 3: `max_vcpu_count=64`, 64 created, the 65th refused `0xfae94005` (`HV_NO_RESOURCES`), the create right after one owner destroy `0x0` |
+| 3b | A guest `wfi` with nothing pending does not spin the host CPU. With the in-kernel GIC (Carrick's default), HVF parks the vCPU inside `hv_vcpu_run` until it is kicked. Without the GIC, HVF traps the WFI to the host (`EC 0x01`). | `hvf_fact_guest_wfi_does_not_spin_the_host_{with,without}_gic` | with the GIC the run does not end `CANCELED` after at least half the 300 ms hold (`class != parks-until-kick`); without it the run does not end in a WFI trap (`class != traps-to-host`); or thread CPU over the run > 25% of its wall time (+5 ms) | **holds**, m4 rounds 2 and 3: with GIC `parks-until-kick`, 310 ms wall, 39 µs / 56 µs thread CPU, ended `CANCELED`; without GIC `traps-to-host` after 8.5 µs / 8.2 µs (`EXCEPTION`, EC 1, PC at the `wfi`) |
 
 ## Decision: vCPU affinity (§B.4)
 
@@ -88,8 +90,9 @@ finding (facts 2a to 2d).
   inside that call (`executor/carrier.rs`). The executor is dropped on that
   thread: `WorkerOutcome` returns only an `ExecutorId` (`executor/pool.rs`).
   `PersistentExecutor` is not `Send` (`executor/backend.rs`). The
-  thread-bound `ProbeCpu` makes this executable: every lane test fails if a
-  CPU call or drop leaves its creating thread.
+  thread-bound `ProbeCpu` makes this executable: the pool tests, which build
+  the CPU on the pool's worker thread, fail if a CPU call or drop leaves that
+  thread.
 - **The kick crosses threads by design, and HVF allows it (2b).** So
   `Kick: Send + Sync` stays.
 
@@ -114,12 +117,12 @@ coalesce, and no kick racing an exit is lost. So:
   `hv_vcpus_exit`, as `VcpuKickHandle::kick` already does with
   `mark_pending_host_kick`/`mark_pending_host_work`;
 - the signal pump's 1 ms re-kick (`vcpu_kick.rs`) compensates for no HVF
-  loss. Its own comment names the real cause: a `CANCELED` exit inside
-  Carrick's EL1 code, which `carrick-aarch64/src/owed_kick.rs` now owes to the
-  EL0 boundary. The census (fact 4) shows it never firing in any of seven
-  scenarios across three rounds, including a SIGALRM interval timer
-  delivered three times to a guest spinning at EL0 (round 3, `itimer`). L7b
-  may delete it.
+  loss. Its own comment names the real cause: a `CANCELED` exit swallowed
+  inside Carrick's EL1 code (setidthreadchurn's 45 s livelock), which
+  `carrick-aarch64/src/owed_kick.rs` now owes to the EL0 boundary. The census
+  (fact 4) shows it unreached in all seven scenarios, but none of them ran
+  that livelock. It is a deletion candidate only, under the condition in
+  fact 4.
 
 ## Fact 3: the capacity-release source
 
@@ -146,11 +149,12 @@ Two capacities matter, and each needs its own release source.
 - **A waiting guest.** Under HVPatch, a guest wait parks the task in EL1, and
   an idle executor vCPU waits in EL1 (`owed_kick::run_idle_entry`). **3b
   holds:** with the in-kernel GIC, Carrick's default, HVF parks the vCPU
-  inside `hv_vcpu_run` (310 ms parked for 39 µs of thread CPU). So a waiting
-  guest holds its executor's host thread but no host CPU. The event that ends
-  the wait and returns the seat to the host is `hv_vcpus_exit` (`CANCELED`),
-  or an interrupt HVF delivers into the WFI: an SGI Carrick makes pending
-  (`gic.rs`) or the vtimer. That is the release source L7b's idle seat arms.
+  inside `hv_vcpu_run` (310 ms parked for 39–56 µs of thread CPU). So a
+  waiting guest holds its executor's host thread but no host CPU. The
+  witnessed event that ends the park and returns the seat to the host is
+  `hv_vcpus_exit` (`CANCELED`). An interrupt delivered into the WFI (an SGI
+  Carrick makes pending in `gic.rs`, or the vtimer) presumably ends it too,
+  but that is **unwitnessed** here; L7b must witness it before relying on it.
   Without the GIC (the `CARRICK_HVF_GIC=0` hatch), HVF traps the WFI at once
   (`EC 0x01`), and the host executor would have to park itself. L7b should
   treat the hatch as unsupported on the shared lane or give it that park.
@@ -182,8 +186,12 @@ belongs to one workload:
 | itimer (round 3) | `/usr/bin/perl -e '$SIG{ALRM} = sub { $n++; alarm 1 if $n < 3 }; alarm 1; 1 while $n < 3; print "alarms=$n\n"'` | `alarm(2)` three times into a guest spinning at EL0 |
 
 **Deletion rule for L7b.** An arm that stays at zero in every scenario is a
-deletion candidate, with the census as its negative evidence. An arm that
-fires needs a shared owner in the same L7b PR before its HVF code goes. The
+deletion candidate, with the census as its negative evidence, only if some
+scenario could have reached it. An arm that only a fallback, an error or a
+race reaches proves nothing by staying at zero: it goes only with a shared
+owner for its function, or with the function. An arm that fires needs a
+shared owner in the same L7b PR before its HVF code goes. Census counts are
+probe hits per arm, not pages or bytes. The
 deep HVF memory-owner code stays outside the program (v2 §E.4).
 
 ### Results (m4, rounds 1 to 3: `ee0518f60e`, `ac1ee0d407`, `43aa29d876`)
@@ -225,36 +233,57 @@ re-kick.
 
 **What the census settles** (three runs per scenario, identical site counts):
 
-- **The host frame COW is unreached.** `perform_frame_cow` resolved or
-  refused nothing in any scenario (arms 2 and 3 are zero). The function's
-  entry still runs. Arm 4 (68–146 per run) is the fall-through that hands a
-  non-COW fault to the runtime resident-fault plan. Arm 1 (4–5 per forking
-  run) refills the EL1 COW pool so EL1 retries the write itself. L7b may
-  delete the host COW body (arms 2 and 3), with this census as negative
-  evidence. The pool refill and the fault-routing fall-through still fire and
-  need a shared owner (the memory owner's typed adapter, v2 §L7b) before
-  `resolve_frame_cow_fault` goes.
-- **The native child backing supply is live.** File reads (24–116) and
-  anonymous staging (16–40) run under every forking scenario, so
+- **The host frame COW is a fallback, not dead code.** `perform_frame_cow`
+  resolved or refused nothing in any scenario (arms 2 and 3 are zero). But
+  it runs only when `refill_guest_cow_pool` (`trap/guest_cow.rs`) returns
+  false for a write fault: a carrier without a `GuestGrant` record, no COW
+  grant pool, a descriptor owner that is not the guest, an MM not published
+  for EL1, or a grant that cannot be provisioned (no frame, a full kernel
+  reservation). No scenario forced any of those, so zero hits is not
+  evidence for deletion. Arms 2 and 3 go only with a shared owner for
+  `resolve_frame_cow_fault`, or with the function. Arm 4 (68–166 per run)
+  is the fall-through that hands a non-COW fault to the runtime
+  resident-fault plan. Arm 1 (4–5 per forking run) refills the EL1 COW pool
+  so EL1 retries the write itself. Both fire and need a shared owner (the
+  memory owner's typed adapter, v2 §L7b) before the function goes.
+- **The native child backing supply is live.** File-read hits (24–116) and
+  anonymous-staging hits (16–40; arm hits, not pages) run under every forking scenario, so
   `supply_backing` stays behind a typed memory-owner adapter in L7b. Its root
   supply, refusal, absent-source and empty-file arms were not reached. Those
   are error and race arms (#3912), so zero hits is not evidence of deletion.
   They go only with the function.
-- **The signal pump's 1 ms re-kick is unreached and unneeded.** It never
-  fired in any scenario in any round, while 8–662 kicks per run were
-  answered. Nearly all landed inside Carrick's EL1 code and were resumed
-  (`resumed=1`); `owed_kick` absorbs that case. The `itimer` row delivered
-  three SIGALRMs to a guest spinning at EL0 with no re-kick. Fact 1 holds
-  (HVF loses no kick, and a kick outside the run is owed), so there is no
-  loss for the re-kick to recover. L7b may delete it. One limit: the census
-  does not say whether SIGALRM went through the host pump or an in-guest
-  timer path. Either way, timer signals reached a spinning guest without the
-  re-kick.
+- **The signal pump's 1 ms re-kick is unreached in these scenarios, and a
+  deletion candidate.** It never fired in any scenario in any round, while
+  8–662 kicks per run were answered. Nearly all landed inside Carrick's EL1
+  code and were resumed (`resumed=1`); `owed_kick` absorbs that case. The
+  `itimer` row delivered three SIGALRMs to a guest spinning at EL0 with no
+  re-kick. But the re-kick exists for setidthreadchurn's livelock
+  (`vcpu_kick.rs`: a delivery kick swallowed at an EL1 boundary while a
+  `__synccall` handshake starves), and no scenario here ran that. **L7b may
+  delete it only with** a census run and a
+  `CARRICK_PROBE_FILTER=setidthreadchurn` pass, both on a build with the
+  re-kick removed, recorded on the deleting PR.
 - **Caveat on attribution.** `hvpatch-guest-lifecycle` saw only the root and
   its exit, never a guest `fork` or `exec`, even under the fork and exec
   workloads. Native children evidently skip that probe. So each column is
   attributed by its workload alone, and the backing rows (which are
   child-only) are what show that children ran.
+
+## Commands for carrick-m4 (round 4: the tightened witnesses)
+
+Round 4 re-runs only the tests whose assertions the review tightened (3b's
+class and park, 3a's count and refusal code, 2a's observed values). Each
+`test-signed.sh` call holds the shared `carrick` lease itself.
+
+```sh
+mkdir -p target/l7a
+for f in hvf_fact_guest_wfi_ hvf_fact_vcpu_capacity_ hvf_fact_vcpu_run_and_destroy_; do
+  CARRICK_TEST_TARGET=hvf_adapter_facts perl -e 'alarm 900; exec @ARGV' \
+    ./scripts/test-signed.sh carrick-vmm-hvf "$f" --ignored --nocapture \
+    > "target/l7a/r4-$f.log" 2>&1
+  echo "$f exit=$?"
+done
+```
 
 ## Commands for carrick-m4 (as run in round 3)
 
