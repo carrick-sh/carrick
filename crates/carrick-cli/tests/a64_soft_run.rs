@@ -529,7 +529,7 @@ fn soft_run_cpython_import_startup() {
         &[
             "/usr/local/bin/python3",
             "-c",
-            "import test; print('ready')",
+            "import os, sys, subprocess, platform; print('ready')",
         ],
         Duration::from_secs(30),
         false,
