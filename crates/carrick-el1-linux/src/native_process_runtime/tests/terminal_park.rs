@@ -3900,12 +3900,8 @@ fn exit_quiesces_held_space_editor_via_object_wait<C, B>(
         "exiting owner must release its CPU slot while parked on SpaceWaitCause::Editor"
     );
     assert!(
-        fixture
-            .zone
-            .spaces
-            .closed_grant(space_index, mm_raw)
-            .is_some(),
-        "quiesce_exit_mm_editor must close the space gate before parking"
+        fixture.zone.spaces.is_open(mm_raw),
+        "quiesce_exit_mm_editor parks with the gate open: its owner installs the MM again (#4226)"
     );
     assert!(
         super::take_vfork_venue().retires.is_empty(),
