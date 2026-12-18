@@ -5240,6 +5240,46 @@ fn delegated_host_mmap_over_an_owed_range_reconciles_first() {
     assert!(root.lock().mapping(first).is_some_and(|m| m.anonymous));
 }
 
+/// #4182: a host mapping syscall settles the returns its EL1 root owes
+/// inside the syscall's captured KernelContext. The settlement drops each
+/// extent's host mapping facts (`remove_mapping_metadata`), which reads the
+/// MM's io_uring joins through `captured_mm`; before the fix it ran ahead
+/// of the scope, and production died with "mm access escaped its captured
+/// KernelContext scope at .../mem/backing.rs:1493" (cpython-float on the
+/// soft native fork profile, run 50136800679).
+#[test]
+fn delegated_owed_return_settlement_stays_in_the_syscall_scope() {
+    let (mut dispatcher, mut memory, _) = populated_host_setup_mm();
+    let root = Root::admit(&dispatcher);
+    let first = root
+        .guest_mmap(
+            Placement::Anywhere,
+            2 * PAGE,
+            ReservationProtection::READ_WRITE,
+        )
+        .unwrap();
+    root.guest_munmap_resident(first, 2 * PAGE);
+    assert!(dispatcher.el1_returns_owed());
+    crate::dispatch::test_mm_escapes::drain();
+
+    let mapped = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        0,
+        PAGE,
+        RW,
+        ANON,
+        -1,
+    ));
+    assert!(mapped > 0, "the host mmap failed: {mapped}");
+    assert!(root.owed().is_empty(), "the owed return was not settled");
+    assert_eq!(
+        crate::dispatch::test_mm_escapes::drain(),
+        Vec::<String>::new(),
+        "owed-return settlement reached the MM outside the syscall's captured scope"
+    );
+}
+
 #[test]
 fn delegated_final_settlement_drains_owed_returns() {
     let (dispatcher, _memory, _) = populated_host_setup_mm();

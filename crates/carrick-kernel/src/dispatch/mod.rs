@@ -2297,6 +2297,9 @@ impl SyscallDispatcher {
                 !resources::in_native_fs_scope(),
                 "mm access escaped its captured KernelContext scope"
             );
+            // Production fails here; the test fallback records where, so a
+            // witness on a production entry can require that none escaped.
+            test_mm_escapes::record(::core::panic::Location::caller());
             self.capture_one_task_context()
                 .expect("test mm context")
                 .shared()
@@ -3321,3 +3324,32 @@ fn write_eventfd(_this: &SyscallDispatcher, bytes: &[u8], state: &EventFdState) 
 
 #[cfg(test)]
 include!("tests.rs");
+
+/// The sites whose `captured_mm` found no captured KernelContext on this
+/// test thread. Production ends the carrier there (#4182); tests fall back
+/// to a test task, so a production-entry witness drains this and requires
+/// it empty.
+#[cfg(test)]
+pub(crate) mod test_mm_escapes {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ESCAPES: RefCell<Vec<&'static core::panic::Location<'static>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(site: &'static core::panic::Location<'static>) {
+        ESCAPES.with(|escapes| escapes.borrow_mut().push(site));
+    }
+
+    /// Every escape recorded on this thread since the last drain.
+    pub(crate) fn drain() -> Vec<String> {
+        ESCAPES.with(|escapes| {
+            escapes
+                .borrow_mut()
+                .drain(..)
+                .map(|site| site.to_string())
+                .collect()
+        })
+    }
+}
