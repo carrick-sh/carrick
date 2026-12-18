@@ -2666,6 +2666,23 @@ mod tests {
             .expect("prepare AArch64 child exec on any host");
         assert_eq!(arm_prepared.address_space.entry(), 0x400000);
         assert_eq!(arm_prepared.executable.display_path(), "/bin/arm-helper");
+        // Non-HVF carriers do not stamp per-process `vvar` offsets onto native
+        // child exec successors, so AArch64 child exec must attach the
+        // syscall-backed no-fastpaths vDSO (preserving `__kernel_rt_sigreturn`
+        // without reading an uncalibrated zero `vvar`).
+        let arm_vdso = arm_prepared
+            .address_space
+            .regions()
+            .iter()
+            .find(|region| region.start == carrick_mem::vdso::LINUX_VDSO_BASE)
+            .expect("AArch64 child exec vDSO region")
+            .bytes();
+        let no_fastpaths = carrick_mem::vdso::vdso_image_bytes_without_fastpaths();
+        assert_eq!(
+            &arm_vdso[..no_fastpaths.len()],
+            no_fastpaths.as_slice(),
+            "native child exec without vvar calibration must use no-fastpaths vDSO"
+        );
         let x86_prepared = prepare_native_child_exec::<carrick_hal::x8664_arch::X8664GuestArch>(
             &dispatcher,
             good_req,

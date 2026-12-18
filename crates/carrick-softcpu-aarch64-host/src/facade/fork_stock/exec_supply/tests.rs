@@ -1579,3 +1579,88 @@ fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
         Ok(ServiceResult::Refused)
     ));
 }
+
+#[test]
+fn soft_exec_successor_isolates_identity_page_and_preserves_stage1_alias_after_seal() {
+    let mut c = ExecCarrier::new();
+    let (image, _source_id) = sample_exec_image("/bin/isolated-pid");
+    let asids = c.stock.asids();
+    let prepared = super::prepare_soft_exec_successor(&mut c.stage2, &asids, image)
+        .expect("prepare soft exec successor");
+    let root_pa = prepared.root().address().raw();
+    let primary_size = carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE;
+    let host = c
+        .stage2
+        .host_ptr(root_pa, primary_size as usize)
+        .expect("successor stage-1 root slot mapped");
+
+    // 1. Primary stage-1 table alias (`AARCH64_STAGE1_TABLES_ALIAS_BASE`) translates
+    //    to `root_pa` across the full primary arena AFTER all sealing/provisioning.
+    let alias_base = carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE;
+    for offset in [0u64, 0x1000, primary_size - 0x1000] {
+        let va = alias_base + offset;
+        let walk = unsafe {
+            carrick_mmu_core::aarch64::walk_descriptors_host(
+                host.cast_const(),
+                primary_size as usize,
+                root_pa,
+                va,
+            )
+        };
+        assert_eq!(
+            carrick_mmu_core::aarch64::walk_output_ipa(walk, va),
+            Some(root_pa + offset),
+            "exec successor must keep AARCH64_STAGE1_TABLES_ALIAS_BASE+{offset:#x} -> root+{offset:#x} after seal"
+        );
+    }
+
+    // 2. Per-process identity page (`LINUX_IDENTITY_PAGE_BASE`) must NOT alias the
+    //    root's identity page (`LINUX_IDENTITY_PAGE_BASE` GPA): it must map to an
+    //    owned zeroed page so `IDENTITY_OFF_SHIM_ENABLED == 0` and `getpid()` never
+    //    returns the parent/root PID.
+    let identity_va = carrick_mem::memory::LINUX_IDENTITY_PAGE_BASE;
+    let identity_walk = unsafe {
+        carrick_mmu_core::aarch64::walk_descriptors_host(
+            host.cast_const(),
+            primary_size as usize,
+            root_pa,
+            identity_va,
+        )
+    };
+    let identity_ipa = carrick_mmu_core::aarch64::walk_output_ipa(identity_walk, identity_va)
+        .expect("exec successor must map LINUX_IDENTITY_PAGE_BASE");
+    assert_ne!(
+        identity_ipa, identity_va,
+        "exec successor LINUX_IDENTITY_PAGE_BASE must not alias root's identity GPA {identity_va:#x}"
+    );
+    let identity_host = c
+        .stage2
+        .host_ptr(
+            identity_ipa,
+            carrick_mem::memory::LINUX_IDENTITY_PAGE_SIZE as usize,
+        )
+        .expect("exec successor identity page must be stage-2 backed");
+    // SAFETY: `identity_host` points to `LINUX_IDENTITY_PAGE_SIZE` mapped bytes.
+    let identity_bytes = unsafe {
+        core::slice::from_raw_parts(
+            identity_host.cast_const(),
+            carrick_mem::memory::LINUX_IDENTITY_PAGE_SIZE as usize,
+        )
+    };
+    assert!(
+        identity_bytes.iter().all(|&b| b == 0),
+        "exec successor identity page must be zeroed so EL1 getpid shim stays closed"
+    );
+
+    // 3. Linear release unmaps both the stage-1 root slot and the owned identity page.
+    prepared.release_in(&mut c.stage2);
+    assert!(
+        c.stage2
+            .host_ptr(
+                identity_ipa,
+                carrick_mem::memory::LINUX_IDENTITY_PAGE_SIZE as usize
+            )
+            .is_none(),
+        "releasing exec successor must release its owned identity page window"
+    );
+}

@@ -2613,3 +2613,305 @@ fn soft_run_sibling_high_va_go_arena_getrandom_succeeds() {
         "sibling high-VA Go arena witness must have zero counted ENOSYS: {record}"
     );
 }
+
+/// Compile one static AArch64 fixture into an existing rootfs directory at `/name`.
+fn compile_fixture_into(rootfs: &Path, source: &str, name: &str) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let elf = rootfs.join(name);
+    let compile = Command::from_std(carrick_test_support::static_fixture_cc_command(
+        &source, &elf,
+    ))
+    .timeout(Duration::from_secs(30))
+    .output()
+    .expect("run cc");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+fn soft_root_has_child_wait(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| line.trim() == "root read wait evidence: ZoneParkedChildWait")
+}
+
+fn soft_root_has_futex_wait(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| line.trim() == "root read wait evidence: ZoneParkedFutexWait")
+}
+
+/// Run `command` under `carrick debug soft-run --stall-report`, wait until the
+/// carrier's live stall report satisfies `wait_predicate` (observing genuine
+/// kernel wait enrollment without any `sched_yield` or guest sleeps), write
+/// `release_bytes` to stdin, and collect the run's exit status, output, and
+/// summary record. Returns `(status, stdout, stderr, record, stall, observed_wait)`.
+fn soft_run_bounded_with_wait_release(
+    rootfs: &Path,
+    command: &str,
+    bound: Duration,
+    wait_predicate: fn(&str) -> bool,
+    release_bytes: &[u8],
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+    bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
+    let stall_report = dir.path().join("stall");
+    let watch = carrick_test_support::report_watch::ReportWatch::new(&stall_report)
+        .expect("watch stall report before starting run");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .arg("--stall-report")
+        .arg(&stall_report)
+        .env(
+            "CARRICK_RUN_ID",
+            format!(
+                "4102-cli-{}-{}",
+                std::process::id(),
+                dir.path().file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .args(["--", command])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .spawn()
+        .expect("run carrick debug soft-run");
+
+    let mut observed_wait = false;
+    let wait_deadline = std::time::Instant::now() + bound;
+    let mut exited_early = None;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll carrick") {
+            exited_early = Some(status);
+            break;
+        }
+        let remaining = wait_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining.min(Duration::from_millis(250));
+        if let Ok(report) = watch.wait_for(slice, wait_predicate)
+            && wait_predicate(&report)
+        {
+            observed_wait = true;
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .expect("release pipe")
+                .write_all(release_bytes)
+                .expect("write wait-release byte to guest stdin");
+            break;
+        }
+    }
+
+    let wait_exit = |child: &mut std::process::Child, bound: Duration| {
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait().expect("wait for carrick") {
+                Some(status) => return Some(status),
+                None if started.elapsed() >= bound => return None,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    };
+    let (status, stall) = if let Some(status) = exited_early {
+        (status.code(), None)
+    } else {
+        match wait_exit(&mut child, bound) {
+            Some(status) => (status.code(), None),
+            None => {
+                let threads = stalled_threads(child.id(), Duration::from_millis(500));
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status();
+                let ended = wait_exit(&mut child, Duration::from_secs(10));
+                if ended.is_none() {
+                    child.kill().expect("kill the stalled carrick");
+                    child.wait().expect("reap the stalled carrick");
+                }
+                (
+                    None,
+                    Some(format!(
+                        "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}carrier:\n{}",
+                        match ended {
+                            Some(status) => format!("ended it ({status})"),
+                            None => "did not end it (killed)".to_owned(),
+                        },
+                        std::fs::read_to_string(&stall_report)
+                            .unwrap_or_else(|error| format!("  no stall report ({error})\n")),
+                    )),
+                )
+            }
+        }
+    };
+    let record = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (
+        status,
+        std::fs::read(&stdout).unwrap_or_default(),
+        String::from_utf8_lossy(&std::fs::read(&stderr).unwrap_or_default()).into_owned(),
+        record,
+        stall,
+        observed_wait,
+    )
+}
+
+/// #4102 L6a-2 slice 3: root `vfork` + `execve` + `wait4` (CPython libregrtest
+/// shape) through `carrick debug soft-run`. Covers both `posix_spawn`-shaped
+/// (`child_stack != 0`) and raw shared-stack (`child_stack == 0`) vfork,
+/// borrowing-child HostFile `openat`/`read`/`close` before `execve`, successor
+/// `AARCH64_STAGE1_TABLES_ALIAS_BASE` edits (`mmap`/`mprotect`/`munmap`/`brk`),
+/// isolated `LINUX_IDENTITY_PAGE_BASE` (`getpid() != parent_pid`), realtime
+/// clock + `getrandom`, `uname`, pipe stdout capture, and `wait4` reap.
+#[test]
+fn soft_run_vfork_exec_wait_libregrtest_shape() {
+    let rootfs = fixture_rootfs("a64_vfork_exec_wait.c", "vfork_exec_wait");
+    compile_fixture_into(rootfs.path(), "a64_vfork_exec_helper.c", "vfork_exec_helper");
+    std::fs::write(rootfs.path().join("vfork_probe"), b"VFORK_PROBE_OK\n")
+        .expect("write /vfork_probe in rootfs");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/vfork_exec_wait", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        status,
+        Some(0),
+        "soft_run_vfork_exec_wait_libregrtest_shape failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        stdout.contains("VFORK_PARENT_OK\n"),
+        "expected VFORK_PARENT_OK marker; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
+/// #4102 L6a-2 slice 3: two live processes on soft AArch64 — two-page two-way
+/// live COW (including parent-first write on a still-shared untouched page),
+/// exit-before-wait (`p_exit` EOF), kernel-observed wait-before-exit
+/// (`ZoneParkedChildWait` before stdin release, zero `sched_yield`), and
+/// `SIGCHLD` delivery count.
+#[test]
+fn soft_run_fork_child_writes_cow_and_parent_waits() {
+    let rootfs = fixture_rootfs("a64_fork_wait.c", "fork_wait");
+    let (status, out, stderr, record, stall, observed_wait) = soft_run_bounded_with_wait_release(
+        rootfs.path(),
+        "/fork_wait",
+        THREAD_RUN_BOUND,
+        soft_root_has_child_wait,
+        b"G",
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        status,
+        Some(0),
+        "soft_run_fork_child_writes_cow_and_parent_waits failed: status={status:?} observed_wait={observed_wait}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        observed_wait,
+        "Child 2 must not be released before host observes parent enrolled in ZoneParkedChildWait"
+    );
+    assert!(
+        stdout.contains("CHILD_COW\n")
+            && stdout.contains("CHILD2_OK\n")
+            && stdout.contains("PARENT_OK\n"),
+        "expected CHILD_COW, CHILD2_OK, and PARENT_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
+/// #4102 L6a-2 slice 3: two live processes on soft AArch64 — `fork` + child
+/// `execve("/vfork_exec_helper")` + `wait4` + `SIGCHLD`, covering both
+/// exit-before-wait and kernel-observed wait-before-exit (`ZoneParkedChildWait`).
+#[test]
+fn soft_run_fork_child_execs_helper_and_parent_waits() {
+    let rootfs = fixture_rootfs("a64_fork_exec_wait.c", "fork_exec_wait");
+    compile_fixture_into(rootfs.path(), "a64_vfork_exec_helper.c", "vfork_exec_helper");
+    let (status, out, stderr, record, stall, observed_wait) = soft_run_bounded_with_wait_release(
+        rootfs.path(),
+        "/fork_exec_wait",
+        THREAD_RUN_BOUND,
+        soft_root_has_child_wait,
+        b"G",
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        status,
+        Some(0),
+        "soft_run_fork_child_execs_helper_and_parent_waits failed: status={status:?} observed_wait={observed_wait}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        observed_wait,
+        "Child 2 must not be released before host observes parent enrolled in ZoneParkedChildWait"
+    );
+    assert!(
+        stdout.matches("VFORK_EXEC_OK\n").count() == 2 && stdout.contains("PARENT_EXEC_OK\n"),
+        "expected two VFORK_EXEC_OK markers and PARENT_EXEC_OK; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
+/// #4102 L6a-2 slice 3: non-last thread's raw `SYS_exit(0)` during a fork
+/// beside a live sibling thread and a live forked child (checking single-thread
+/// child membership via `tgkill == -ESRCH`, child `exit_group(37)`, and
+/// kernel-observed `ZoneParkedFutexWait` join of the surviving sibling).
+#[test]
+fn soft_run_non_last_thread_raw_exit_during_fork() {
+    let rootfs = fixture_rootfs("a64_fork_live_thread.c", "fork_live_thread");
+    let (status, out, stderr, record, stall, observed_wait) = soft_run_bounded_with_wait_release(
+        rootfs.path(),
+        "/fork_live_thread",
+        THREAD_RUN_BOUND,
+        soft_root_has_futex_wait,
+        b"G",
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        status,
+        Some(0),
+        "soft_run_non_last_thread_raw_exit_during_fork failed: status={status:?} observed_wait={observed_wait}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        observed_wait,
+        "Worker A must not be released before host observes parent enrolled in ZoneParkedFutexWait"
+    );
+    assert!(
+        stdout.contains("FORK_CHILD\n")
+            && stdout.contains("WORKER_A_DONE\n")
+            && stdout.contains("FORK_THREAD_OK\n"),
+        "expected FORK_CHILD, WORKER_A_DONE, and FORK_THREAD_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
