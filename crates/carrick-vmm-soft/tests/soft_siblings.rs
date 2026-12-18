@@ -490,8 +490,7 @@ fn work_boundary_settles_the_soft_carrier_completion_chain() {
     const MM: u64 = 0x4167;
     let dispatcher = SyscallDispatcher::default();
     let root = dispatcher.capture_one_task_context().expect("issued root");
-    let carrier =
-        boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root).expect("initial MM");
+    let carrier = boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root).expect("initial MM");
     if Cpl0BootCarrier::cpu_count(&carrier) < 2 {
         return;
     }
