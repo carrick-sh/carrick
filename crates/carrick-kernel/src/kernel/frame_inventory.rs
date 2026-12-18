@@ -3148,7 +3148,7 @@ mod tests {
                     &mut settlement,
                     |_| true,
                     |_| true,
-                    |_| true,
+                    carrick_hal::fork_stock::LifecycleWindows([]),
                     &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .expect("commit");
@@ -5009,7 +5009,7 @@ mod inventory_origin_tests {
                 &mut commit,
                 |_| true,
                 |_| true,
-                |_| true,
+                carrick_hal::fork_stock::LifecycleWindows([]),
                 &mut sink,
             )
             .unwrap();
