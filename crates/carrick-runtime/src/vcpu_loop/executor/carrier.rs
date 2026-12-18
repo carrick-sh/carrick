@@ -400,6 +400,12 @@ pub(crate) trait ParkedContextCodec<S: CarrierSeat, B: IsaTaskBinding<S, Service
     fn create(shared: &Self::Shared) -> Self;
 
     /// Publish host signals to the loaded task before it is entered.
+    ///
+    /// This runs on every way back into the guest, also after a kick
+    /// stopped the CPU inside a ring critical section that only this entry
+    /// can finish. At such a stop it must not wait for the run's dispatcher:
+    /// a peer serving a guest call holds it while it spins on that
+    /// section's zone lock (#4233).
     fn publish_ingress(
         &mut self,
         lane: &mut Lane<S, B>,
