@@ -428,7 +428,7 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
                     let before = carrick_kernel::el1_zone::zone().map(|tables| {
-                        let slot = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u32);
+                        let slot = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u8);
                         (
                             tables.slot(slot).current(),
                             tables.slot(slot).host_record(),
