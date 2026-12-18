@@ -193,6 +193,10 @@ pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
 ///    allocations so two retained extents with distinct `record_id`s never
 ///    alias in host memory.
 ///
+/// [`Self::retain_shared_frame`] carries the same allocation, identity and
+/// pin lifetime requirements, but grants no access to the bytes. Its mapping
+/// can be used for address comparison only.
+///
 /// Safe external crates cannot implement a backend:
 ///
 /// ```compile_fail,E0200
@@ -249,6 +253,16 @@ pub unsafe trait OwnerForkPhysicalBackend {
         ipa: u64,
         len: u64,
     ) -> Result<Option<RetainedOwnerForkExtent<Self::Pin, Self::Mapping>>, TrapError>;
+
+    /// Hold the shared frame containing `ipa` for inheritance. The child
+    /// keeps the original mapping and permissions. No host copy is needed.
+    #[allow(clippy::type_complexity)]
+    fn retain_shared_frame(
+        &self,
+        ipa: u64,
+    ) -> Result<Option<RetainedOwnerForkExtent<Self::Pin, Self::Mapping>>, TrapError> {
+        self.retain_extent(ipa, 1)
+    }
 
     /// Upgrade any live native-frame backing owner for `(ipa, generation)`.
     fn upgrade_native_owner(&self, ipa: u64, generation: u64) -> Option<Self::NativeOwner>;
@@ -1013,7 +1027,9 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 source: Some(source),
                 _brand: PhantomData,
             })),
-            PortalForkCustody::Frame { ipa, len, .. } => {
+            PortalForkCustody::Frame {
+                ipa, len, shared, ..
+            } => {
                 let Some(end) = ipa.checked_add(len).filter(|_| len != 0) else {
                     return Ok(None);
                 };
@@ -1021,11 +1037,16 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 let mut frames = PinFunnel::new(&self.backend);
                 let mut native_owners = Vec::new();
                 while cursor < end {
+                    let extent = if shared {
+                        self.backend.retain_shared_frame(cursor)?
+                    } else {
+                        self.backend.retain_extent(cursor, 1)?
+                    };
                     let Some(RetainedOwnerForkExtent {
                         pin,
                         mapping,
                         record,
-                    }) = self.backend.retain_extent(cursor, 1)?
+                    }) = extent
                     else {
                         return Ok(None);
                     };

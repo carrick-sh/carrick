@@ -636,8 +636,10 @@ enum HostAccess {
     /// (`map_retained_metadata`), read-write. The only windows
     /// `retained_metadata` answers.
     RetainedMetadata,
-    /// Bytes the venue never answers: a shared file alias mapped without
-    /// read or write, or external memory another owner maps and frees.
+    /// A carrier-owned shared file mmap with limited host protection.
+    /// A child can pin its lifetime without acquiring host byte access.
+    SharedFilePinOnly,
+    /// External memory another owner maps and frees.
     Opaque,
 }
 
@@ -648,7 +650,7 @@ impl HostAccess {
         if host_prot & rw == rw {
             Self::ReadWrite
         } else {
-            Self::Opaque
+            Self::SharedFilePinOnly
         }
     }
 }
@@ -1614,9 +1616,8 @@ impl SoftStage2 {
 // `HostAccess::ReadWrite` window covers (bytes this carrier owns, host
 // readable and writable); `retained_metadata` answers only a whole
 // `HostAccess::RetainedMetadata` window inside the EL1 dynamic metadata
-// aperture, which EL1 maps identity (kernel VA = GPA). Opaque windows (a
-// shared alias without read and write, or external memory another owner
-// frees) are never answered.
+// aperture, which EL1 maps identity (kernel VA = GPA). Pin-only aliases
+// and opaque external windows are never answered.
 unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for SoftStage2 {
     fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<NonNull<u8>> {
         if len == 0 {
