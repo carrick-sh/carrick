@@ -606,7 +606,7 @@ impl ProcessExitCustody {
         use core::sync::atomic::Ordering;
         self.begun.store(0, Ordering::Relaxed);
         self.external_work.store(0, Ordering::Relaxed);
-        self.cancellation = crate::cancellation::CancellationAuthority::new();
+        unsafe { self.cancellation.reset_unpublished() };
     }
 
     /// First terminal publication wins. Delivery reservation and dequeue have
