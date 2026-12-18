@@ -1439,6 +1439,14 @@ test-hvf-trap-engine:
 test-hvf-shutdown-kick:
     CARRICK_TEST_TARGET=trap_engine_hvf {{_lease_runner}} host-lease --mode carrick -- ./scripts/test-signed.sh carrick-vmm-hvf trap_engine_hvf_shutdown_kick_ --ignored --nocapture
 
+# Raw Hypervisor.framework facts the HVF cutover rests on (#3956, #3948 L7a):
+# owed kick, vCPU thread affinity, vCPU capacity release, guest WFI. Each fact
+# runs in its own child under a watchdog; see
+# crates/carrick-vmm-hvf/tests/hvf_adapter_facts.rs and
+# docs/design/hvf-adapter-facts-l7a.md.
+test-hvf-adapter-facts:
+    CARRICK_TEST_TARGET=hvf_adapter_facts {{_lease_runner}} host-lease --mode carrick -- ./scripts/test-signed.sh carrick-vmm-hvf hvf_fact_ --ignored --nocapture
+
 # Guest-running tests of carrick-conformance-next from SIGNED cargo test executables.
 test-conformance-next *ARGS: build
     env -u CARRICK_TEST_TARGET {{_lease_runner}} host-lease --mode carrick -- ./scripts/test-signed.sh carrick-conformance-next {{ARGS}}
