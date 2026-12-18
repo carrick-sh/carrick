@@ -10,10 +10,11 @@ log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4182-fork.XXXXXX)}
 mkdir -p "$log_dir"
 facade=crates/carrick-softcpu-aarch64-host/src/facade.rs
 evidence=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+routing=crates/carrick-kernel/src/dispatch/routing.rs
 hogs=()
 
 restore() {
-    git restore --source=HEAD -- "$facade" "$evidence"
+    git restore --source=HEAD -- "$facade" "$evidence" "$routing"
 }
 
 cleanup() {
@@ -72,6 +73,23 @@ restore
 sed -i 's/Some(inheritors) if inheritors.extent == extent => {/Some(inheritors) if false \&\& inheritors.extent == extent => {/' "$facade"
 if git diff --quiet -- "$facade"; then exit 2; fi
 expect_red m8 soft_run_non_last_thread_raw_exit_during_fork soft_run_non_last_thread_raw_exit_during_fork 'reason: Unmapped'
+restore
+
+# A host mapping syscall settles its EL1 root's owed returns inside its
+# captured scope (#4182, run 50136800679). Dropping the scope must turn the
+# production-entry witness red at the escaping site.
+scope_witness=delegated_owed_return_settlement_stays_in_the_syscall_scope
+rc=0
+cargo test --locked -p carrick-kernel --lib "$scope_witness" > "$log_dir/m9-head.log" 2>&1 || rc=$?
+printf 'm9-head exit=%s\n' "$rc"
+[[ "$rc" == 0 ]]
+perl -0pi -e 's/Some\(resources::with_captured_resources\(kernel, \|\| \{\n\s*self\.dispatch_mutation_in_scope\(handler, &mut ctx\)\n\s*\}\)\)/{ let _ = kernel; Some(self.dispatch_mutation_in_scope(handler, &mut ctx)) }/' "$routing"
+if git diff --quiet -- "$routing"; then exit 2; fi
+rc=0
+cargo test --locked -p carrick-kernel --lib "$scope_witness" > "$log_dir/m9.log" 2>&1 || rc=$?
+printf 'm9 exit=%s\n' "$rc"
+[[ "$rc" == 101 ]]
+grep -Fm1 'dispatch/mem/backing.rs:1493' "$log_dir/m9.log"
 restore
 
 export CARRICK_ALLOW_LOAD=1
