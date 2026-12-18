@@ -197,7 +197,7 @@ __attribute__((aligned(16), used)) static unsigned char raw_vfork_tramp_stack[32
 
 static __attribute__((noreturn, used)) void vfork_child_entry(void) {
     if (vfork_do_probe) {
-        /* Root vfork borrower HostFile openat + read + close before execve. */
+        /* Root vfork child's HostFile openat + read + close before execve. */
         static const char probe_path[] = "/vfork_probe";
         i64 fd = sys4(NR_OPENAT, AT_FDCWD, (u64)probe_path, O_RDONLY, 0);
         if (fd < 0) {
