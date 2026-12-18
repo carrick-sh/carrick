@@ -2640,10 +2640,14 @@ impl<'a> MemView<'a> {
                         .retire(GuestVa::new(address), length_usize);
                 }
                 mark_range_unmapped(memory, address, length_usize);
+                // #4182 diagnostic: the root's view of the refused range.
+                let root_view = this.root_view_for_refusal(address, length);
                 return Ok(request.refused_by(
                     MmapRefusal::Internal("requested protection could not be published"),
                     LINUX_ENOMEM,
-                    format_args!("at {address:#x}+{length:#x} in_arena={in_arena}: {error}"),
+                    format_args!(
+                        "at {address:#x}+{length:#x} in_arena={in_arena}: {error}; {root_view}"
+                    ),
                 ));
             }
             if let Some(bus_offset) = bus_fault_offset
