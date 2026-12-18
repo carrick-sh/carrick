@@ -546,7 +546,11 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        use carrick_observability::probes::{HvfAdapterSiteEvent as Site, hvf_adapter_site};
+        let census_mm = self.request().identity.birth.mm.mm().raw();
+        let census = |event| hvf_adapter_site(event, census_mm, window.fault_page);
         let Some(NativeServiceReply::Fault(reply)) = self.reply else {
+            census(Site::BackingRefused);
             return self.refuse();
         };
         let custody = Arc::clone(&self.custody);
@@ -556,11 +560,13 @@ impl NativeService {
             && !stock.owner.is_quarantined(handle.mm())
         {
             drop(stock);
+            census(Site::BackingRootSupply);
             return self.supply_root(window);
         }
         if stock.owner.child_owner(handle.mm()) != Some(handle)
             || stock.owner.is_quarantined(handle.mm())
         {
+            census(Site::BackingRefused);
             return self.refuse();
         }
         let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
@@ -579,6 +585,7 @@ impl NativeService {
                 // invariant. It holds no carrier-wide stock custody.
                 None => {
                     drop(stock);
+                    census(Site::BackingAbsentSource);
                     return self.supply_absent_source(window, deliver);
                 }
             },
@@ -594,14 +601,21 @@ impl NativeService {
             )
             .ok_or_else(|| stale())?;
             match source.read(read) {
-                Ok(bytes) => Some(bytes),
+                Ok(bytes) => {
+                    census(Site::BackingFileRead);
+                    Some(bytes)
+                }
                 Err(
                     carrick_hal::fork_stock::HostBackingReadError::Inaccessible
                     | carrick_hal::fork_stock::HostBackingReadError::Unavailable,
                 ) => {
+                    census(Site::BackingFileEmpty);
                     return self.finish(None, false, true);
                 }
-                Err(_) => return self.refuse(),
+                Err(_) => {
+                    census(Site::BackingRefused);
+                    return self.refuse();
+                }
             }
         } else {
             None
@@ -650,18 +664,24 @@ impl NativeService {
             |backing| backing.release_unused(),
         )? {
             carrick_aarch64::fork_crossing::ArmChildBackingStage::Refused => {
+                census(Site::BackingRefused);
                 return self.refuse();
             }
             carrick_aarch64::fork_crossing::ArmChildBackingStage::Eof => {
+                census(Site::BackingFileEmpty);
                 return self.finish(None, false, true);
             }
             carrick_aarch64::fork_crossing::ArmChildBackingStage::Staged(staged) => staged,
         };
         let Some(txn) = staged else {
             drop(stock);
+            census(Site::BackingRefused);
             return self.refuse();
         };
         drop(stock);
+        if bytes.is_none() {
+            census(Site::BackingAnonymousStaged);
+        }
         self.finish_backing_supply(handle, root, reply_slot, &txn)
     }
     /// A native child's file fault whose selected host source this carrier
