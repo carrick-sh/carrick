@@ -1060,7 +1060,13 @@ pub fn settle_zone_exit(zone: &ZoneTables, slot: SlotId) -> ZoneExitSettlement {
     crate::el1_zone::hand_back_wanted(slot);
     crate::el1_zone::hand_back_foreign_timer(slot);
     let s = zone.slot(slot);
-    let (current, own) = (s.current(), s.host_record());
+    // A retained home at rest (#4225: soft A64's ring-resident root, not
+    // parked, queued or switched in) is the loaded thread's record, not a
+    // park: the exit is the thread's own.
+    let own = s
+        .host_record()
+        .filter(|record| !zone.is_resting_retained_home(slot, *record));
+    let current = s.current();
     if let (Some(switched), Some(own)) = (current, own)
         && switched == own
     {
@@ -1798,6 +1804,15 @@ mod tests {
             carrick_sched_core::RetainedHome::Record(root)
         );
         assert_eq!(zone.slot(slot).host_record(), Some(root));
+        // At rest, the retained home is the loaded thread's record: an exit
+        // settles as the thread's own, not as a park of it.
+        assert_eq!(
+            settle_zone_exit(zone, slot),
+            ZoneExitSettlement::Held {
+                current: None,
+                own: None
+            }
+        );
     }
 
     /// #4225: a host-owned lane record is never retained as a home: the

@@ -7932,6 +7932,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         Ok(())
     }
 
+    /// Whether `record` is `slot`'s retained home at rest (#4225): the
+    /// retained record, homed here, with no claim (not parked, queued or
+    /// switched in). An exit then belongs to the loaded thread itself.
+    pub fn is_resting_retained_home(&self, slot: SlotId, record: RecordId) -> bool {
+        self.slot(slot).retained_home.load(Ordering::Acquire) == record.raw()
+            && self.record(record).claim() == Claim::Free
+            && self.slot(slot).current.load(Ordering::Acquire) & !SWITCHED_WAKE != record.raw()
+    }
+
     /// EL1, at the end of an entry that did not park: whether `slot` keeps
     /// its home `record` (#4225). A retained record stays; while the slot
     /// awaits its first registration, a home the entry registered
