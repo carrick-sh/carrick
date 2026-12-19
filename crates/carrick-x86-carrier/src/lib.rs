@@ -133,6 +133,7 @@ macro_rules! export_carrier {
             // unresolved one goes to its own report, which an APIC fault
             // must not supersede.
             if code == 0 {
+                $crate::entry::settle_served_fault_return::<$personality>();
                 carrick_el1::isa::x86::interrupt::deliver_owed_resched_before_user(
                     carrick_el1::isa::x86::interrupt::UserReturn::PageFault,
                 );
