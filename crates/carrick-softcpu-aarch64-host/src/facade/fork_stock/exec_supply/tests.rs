@@ -1665,3 +1665,136 @@ fn soft_exec_successor_isolates_identity_page_and_preserves_stage1_alias_after_s
         "releasing exec successor must release its owned identity page window"
     );
 }
+
+/// A one-page static AArch64 ELF whose code runs at `EXEC_ENTRY_VA`.
+fn one_page_exec_elf() -> Vec<u8> {
+    let mut elf = vec![0u8; 0x2000];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&EXEC_ENTRY_VA.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    let phdr = 64;
+    elf[phdr..phdr + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf[phdr + 4..phdr + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    elf[phdr + 8..phdr + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[phdr + 16..phdr + 24].copy_from_slice(&EXEC_ENTRY_VA.to_le_bytes());
+    elf[phdr + 24..phdr + 32].copy_from_slice(&EXEC_ENTRY_VA.to_le_bytes());
+    elf[phdr + 32..phdr + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[phdr + 40..phdr + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[phdr + 48..phdr + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf
+}
+
+/// #4225: a successor image built by the production ELF loader holds every
+/// Linux runtime region, among them the 2 GiB `MAP_SHARED` aperture and the
+/// other carrier-wide windows that boot maps once, at their identity IPA.
+/// Preparing the successor keeps each on that boot backing, as HVF's exec
+/// rebuild keeps the global frames, and seals its leaves: it neither copies
+/// the window into fresh backing nor maps it leaf by leaf past the
+/// successor's 2 MiB table slot (`OutOfTables`).
+#[test]
+fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
+    let mut c = ExecCarrier::new();
+    let address_space = AddressSpace::load_elf_bytes_with_reader(&one_page_exec_elf(), &|_| None)
+        .expect("load the successor ELF")
+        .with_linux_initial_stack(["/bin/aperture"], ["TEST=1"])
+        .expect("attach initial stack");
+    // Boot maps each carrier-wide window once, at its identity IPA.
+    let mut windows = Vec::new();
+    for region in address_space.regions() {
+        let carrier_wide =
+            carrick_mem::memory::FRESH_IMAGE_SEALED_WINDOWS
+                .iter()
+                .any(|&(base, len)| {
+                    base != carrick_mem::memory::LINUX_HEAP_BASE
+                        && region.start >= base
+                        && region.end <= base + len
+                });
+        if carrier_wide {
+            let perms = MemPerms {
+                read: region.perms.read,
+                write: region.perms.write,
+                exec: region.perms.execute,
+            };
+            let boot = c
+                .stage2
+                .map_owned_anonymous(region.start, region.len(), perms, region.shared)
+                .expect("boot-map a carrier-wide window");
+            windows.push((region.start, region.len(), boot.as_ptr()));
+        }
+    }
+    assert!(
+        windows
+            .iter()
+            .any(|&(start, ..)| start == carrick_mem::memory::LINUX_SHARED_FILE_BASE),
+        "the loader's image holds the shared aperture"
+    );
+    let image = SoftNativeExecImage {
+        address_space,
+        lazy_regions: Vec::new(),
+        sources: Vec::new(),
+        executable: Arc::new(TestExecIdentity("/bin/aperture")),
+        root: None,
+    };
+    let asids = c.stock.asids();
+    let prepared = super::prepare_soft_exec_successor(&mut c.stage2, &asids, image)
+        .expect("prepare a successor whose image holds the shared aperture");
+    let root_pa = prepared.root().address().raw();
+    let primary_size = carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE;
+    let host = c
+        .stage2
+        .host_ptr(root_pa, primary_size as usize)
+        .expect("successor stage-1 root slot mapped");
+    for &(start, len, boot) in &windows {
+        assert_eq!(
+            c.stage2.host_ptr(start, len as usize),
+            Some(boot),
+            "the window at {start:#x} keeps its boot backing"
+        );
+        for va in [start, start + len - GUEST_PAGE_BYTES] {
+            // SAFETY: `host` maps the successor's whole primary table arena.
+            let walk = unsafe {
+                carrick_mmu_core::aarch64::walk_descriptors_host(
+                    host.cast_const(),
+                    primary_size as usize,
+                    root_pa,
+                    va,
+                )
+            };
+            assert_eq!(
+                carrick_mmu_core::aarch64::walk_output_ipa(walk, va),
+                None,
+                "the successor's leaf at {va:#x} is sealed: {walk:#x?}"
+            );
+            let terminal = walk
+                .iter()
+                .rev()
+                .copied()
+                .find(|&desc| desc != 0)
+                .expect("the sealed leaf keeps its descriptor");
+            let output = terminal & 0x0000_FFFF_FFFF_F000;
+            assert!(
+                [0x1000_u64, 0x20_0000, 0x4000_0000]
+                    .iter()
+                    .any(|&block| output == va & !(block - 1)),
+                "the sealed leaf at {va:#x} keeps its identity output, not {output:#x}"
+            );
+        }
+    }
+    prepared.release_in(&mut c.stage2);
+    for &(start, len, boot) in &windows {
+        assert_eq!(
+            c.stage2.host_ptr(start, len as usize),
+            Some(boot),
+            "releasing the successor leaves the window at {start:#x} to the carrier"
+        );
+    }
+}
