@@ -349,17 +349,29 @@ pub fn schedule(slot: SlotId) -> ! {
             let zone = source.zone;
             match unsafe {
                 context::resume_parked(words, state.address, || {
+                    // `resume_parked` installed this CPU's address context
+                    // (flushing CR3 and advancing `served[slot]`). Wake any
+                    // peer parked on vacated-slot shootdown settlement before
+                    // returning to user mode, and ring the host work that
+                    // wake marks on this CPU's task (#4223): nothing after
+                    // this point reaches a host boundary.
+                    let settled = carrick_x86_carrier::settle_user_return(
+                        || Ok::<(), core::convert::Infallible>(()),
+                        || carrick_el1::isa::x86::interrupt::has_shootdown_drained(slot.index()),
+                        || native_process::notify_drained_shootdowns(slot),
+                        || current.linux.has_pending_host_work(),
+                        || notify_work(&NativeFrame::default()),
+                    );
+                    match settled {
+                        Ok(()) => {}
+                        Err(never) => match never {},
+                    }
                     if let Ok(now) =
                         carrick_guest_arch::InterruptBackend::counter(&mut x86::X86Backend)
                     {
                         zone.cpu_enter_user(slot, Some(record), now);
                     }
                     arm_slice(zone, slot);
-                    // `resume_parked` installed this CPU's address context
-                    // (flushing CR3 and advancing `served[slot]`). Wake any
-                    // peer parked on vacated-slot shootdown settlement before
-                    // returning to user mode.
-                    native_process::notify_drained_shootdowns(slot);
                     // The return to user is the last-chance delivery point
                     // (#3083): the migration's kicks above may have owed an
                     // IPI, and a still-busy ICR is waited out here.
