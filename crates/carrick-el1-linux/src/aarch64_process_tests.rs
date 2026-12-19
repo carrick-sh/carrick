@@ -8619,9 +8619,24 @@ fn publish_test_carrier_record(
     zone: &carrick_el1_abi::ZoneTables,
     process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
 ) {
+    publish_test_carrier_record_with(
+        zone,
+        process_fork,
+        carrick_core_abi::carrier_capabilities::RootExec::HostForward,
+    );
+}
+
+/// Publish a carrier record whose varied rows are `process_fork` and
+/// `root_exec`.
+#[cfg(test)]
+fn publish_test_carrier_record_with(
+    zone: &carrick_el1_abi::ZoneTables,
+    process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
+    root_exec: carrick_core_abi::carrier_capabilities::RootExec,
+) {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     // SAFETY: a fresh fixture zone, published once before any entry reads it.
     assert!(unsafe {
@@ -8639,10 +8654,116 @@ fn publish_test_carrier_record(
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
-                    root_exec: RootExec::HostForward,
+                    root_exec,
                 },
             ))
     });
+}
+
+/// #4225: the owned ARM native exit's route for the run root's exec, on
+/// the root as the soft carrier admits it: a registered root on its
+/// host-loaded home record, the group's leader. That entry is never a
+/// native-owned venue, so the exit must not ask for one for an exec on a
+/// ring venue (`RootExec::Ring`): the leader's exec is the native exec
+/// service's, and a non-leader root thread's (no custody of the root's
+/// seat) is a counted ENOSYS in ring, attributed to the initial process.
+/// Neither may keep the host route: the carrier serves no host exec for a
+/// ring venue, so the forward would kill the run. Every other call, and
+/// every exec on a host-forward venue (HVF), keeps the host route.
+#[test]
+fn arm_root_exec_on_a_ring_venue_never_keeps_the_host_route() {
+    use super::dispatch::{ArmNativeExit, RootExecServer, arm_native_exit, arm_thread_group_owner};
+    use super::native_process_runtime::NativeThreadGroupOwner;
+    use carrick_core_abi::carrier_capabilities::{ProcessFork, RootExec};
+    use carrick_core_abi::service::ServiceOrigin;
+    const SVC: u64 = 0x15 << 26;
+    const DATA_ABORT: u64 = 0x24 << 26;
+    const READ: u64 = 63;
+    const READLINKAT: u64 = 78;
+
+    for venue in [RootExec::Ring, RootExec::HostForward] {
+        let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+        publish_test_carrier_record_with(fixture.zone, ProcessFork::Native, venue);
+        let mut service = fixture.process_service();
+        fixture
+            .enter(
+                fixture.control,
+                fixture_ttbr0(fixture),
+                &mut service,
+                |_| (),
+            )
+            .unwrap();
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let owner = || arm_thread_group_owner(fixture.zone, &fixture.task, fixture.page);
+        let exit = |control, esr, nr| {
+            arm_native_exit(source, &fixture.task, fixture.page, control, esr, nr, owner)
+        };
+        // The real values of the root at its exec.
+        assert_eq!(owner(), NativeThreadGroupOwner::Root, "{venue:?}");
+        assert!(
+            !super::native_process_runtime::native_entry_owned(
+                source,
+                &fixture.task,
+                fixture.page,
+                fixture.control,
+                carrick_sched_core::object_wait::OwnerEntry::Syscall,
+            ),
+            "the root's own syscall entry is its host-loaded venue"
+        );
+        let leader = RootExecServer::for_arm_task(fixture.zone, &fixture.task, fixture.control);
+
+        // A root thread that is not the leader: another control slot of
+        // the same group on the root's lane.
+        let worker_control = Box::leak(Box::new(ThreadControlSlot::new()));
+        assert!(worker_control.publish_visible_tid(fixture.leader.tid as u32 + 1));
+        fixture.task.publish_lifecycle(
+            fixture.page as *const _ as u64,
+            worker_control as *const _ as u64,
+        );
+        let worker = RootExecServer::for_arm_task(fixture.zone, &fixture.task, worker_control);
+        let worker_exits = [221, 281].map(|nr| exit(&*worker_control, SVC, nr));
+        fixture.task.publish_lifecycle(
+            fixture.page as *const _ as u64,
+            fixture.control as *const _ as u64,
+        );
+
+        match venue {
+            RootExec::Ring => {
+                assert_eq!(leader, RootExecServer::NativeService);
+                assert_eq!(worker, RootExecServer::NoCustody);
+                for nr in [221, 281] {
+                    assert_eq!(
+                        exit(fixture.control, SVC, nr),
+                        ArmNativeExit::Serve,
+                        "the leader's exec {nr} is the native exec service's"
+                    );
+                }
+                assert_eq!(
+                    worker_exits,
+                    [ArmNativeExit::Refuse(ServiceOrigin::Initial); 2],
+                    "a non-leader root thread's exec is a counted ENOSYS in ring"
+                );
+            }
+            RootExec::HostForward => {
+                assert_eq!(leader, RootExecServer::HostForward);
+                assert_eq!(worker, RootExecServer::HostForward);
+                for nr in [221, 281] {
+                    assert_eq!(exit(fixture.control, SVC, nr), ArmNativeExit::Host);
+                }
+                assert_eq!(worker_exits, [ArmNativeExit::Host; 2]);
+            }
+        }
+        for (esr, nr) in [(SVC, READ), (SVC, READLINKAT), (DATA_ABORT, 221)] {
+            assert_eq!(
+                exit(fixture.control, esr, nr),
+                ArmNativeExit::Host,
+                "{venue:?}: esr {esr:#x} nr {nr} keeps the root's host route"
+            );
+        }
+    }
 }
 
 /// #3675 slice 1: the ARM entry's owner claim. A clone that creates a
