@@ -289,7 +289,14 @@ capability word) says who serves it: the soft carrier advertises
 leader's execve to the native exec service
 (`RootExecServer::for_arm_capabilities`). `AARCH64_DEFAULT_PROFILE`, HVF and
 KVM aarch64 advertise `RootExec::HostForward` and keep their host path. A
-non-leader root thread's exec stays unrouted (`NoCustody`), as on x86.
+non-leader root thread's exec stays unrouted (`NoCustody`), as on x86: a
+counted ENOSYS in ring.
+
+- **Route.** The root's own entry is its host-loaded venue, never a
+  native-owned one, so the owned ARM exit (`arm_native_exit`) takes an exec
+  on a ring venue from any entry. An unclaimed exec there never keeps the
+  host route (`unclaimed_native_exec`): the carrier serves no root exec
+  from the host, so the forward would end the run.
 
 - **Load.** The shared loader (`prepare_native_guest_exec`) resolves the
   root's image under its retained filesystem authority
@@ -309,7 +316,8 @@ non-leader root thread's exec stays unrouted (`NoCustody`), as on x86.
   no return kills the run with SIGSEGV.
 
 Witnesses (Linux/aarch64, `a64_soft_run.rs`):
-`soft_run_root_exec_{from_two_threads_tears_down_the_sibling,failure_before_commit_keeps_the_predecessor,releases_the_predecessor_after_commit}`.
+`soft_run_root_exec_{from_two_threads_tears_down_the_sibling,failure_before_commit_keeps_the_predecessor,releases_the_predecessor_after_commit,from_a_non_leader_thread_is_a_counted_enosys}`.
+VM-free (any host): `arm_root_exec_on_a_ring_venue_never_keeps_the_host_route`.
 Mutants: `scripts/mutants/4225-root-exec-retarget.sh`.
 
 #1903: a native child's `/proc/self/exe` is not served on x86 at all today;
