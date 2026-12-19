@@ -1108,7 +1108,24 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             self.peak_slots = self.peak_slots.max(self.slots.len());
             installed.push(handle);
         }
+        self.publish_installed()?;
         Ok(installed)
+    }
+
+    /// An installed slot is reachable from every CPU of the carrier when
+    /// install returns, as a hardware memslot registration is: its caller
+    /// may hand a frame of it to the guest (a COW grant in a fresh arena
+    /// chunk) while another CPU still runs. A software MMU places it now,
+    /// not at the next stopped entry of the CPU this service runs on
+    /// (#4242). A refused publication is a broken carrier invariant.
+    fn publish_installed(&mut self) -> Result<(), MemoryError> {
+        if !M::needs_retained_slot_publication() {
+            return Ok(());
+        }
+        let published = crate::cpl0_boot::retained_slots::RetainedCarrierSlots::new(self)
+            .map_err(|refused| refused.to_string())
+            .and_then(|slots| M::publish_retained_slots(slots).map_err(|e| e.to_string()));
+        published.map_err(|reason| self.broken(&format!("slot publication: {reason}")))
     }
 
     fn rollback_slots(&mut self, handles: &[BackingHandle]) -> Result<(), MemoryError> {
