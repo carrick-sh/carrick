@@ -12777,6 +12777,7 @@ mod tests {
                             serial: root.thread().key().serial,
                             bound_cpu: Some(GuestCpuId::new(0)),
                             affinity: carrick_sched_core::AffinitySource::UNBOUND,
+                            retain_home: None,
                         },
                         &mut NoopStoppedBackend,
                     )

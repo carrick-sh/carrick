@@ -2025,6 +2025,11 @@ pub struct ZoneSlot {
     /// The host queued a thread here and forced the vCPU out: its run loop
     /// owes it a reschedule SGI before the vCPU runs on ([`ZoneTables::take_resched`]).
     resched_owed: AtomicU32,
+    /// The native-owned home a host load retained on this slot
+    /// ([`ZoneTables::retain_home`], #4225), NIL otherwise. Only that
+    /// publication sets it and [`ZoneTables::reset_slot`] clears it, so an
+    /// entry that ends without parking keeps exactly this record home.
+    retained_home: AtomicU32,
     /// Who drives this slot's vCPU: 0 nobody, else the driving executor's
     /// identity, with [`SLOT_AWAY`] set while it waits on the host with its
     /// guest CPU lent. The slot's only liveness authority, written under
@@ -2042,6 +2047,19 @@ pub struct ZoneSlot {
 /// The bit of [`ZoneSlot`]'s drive word set while its driver waits on the
 /// host ([`ZoneTables::step_away`]); driver identities never use it.
 pub const SLOT_AWAY: u64 = 1 << 63;
+
+/// Why [`ZoneTables::retain_home`] refused a home (#4225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedHomeRefusal {
+    /// The record was freed or reused since the caller named it.
+    Stale,
+    /// The record is not the ring's (a host-owned lane record).
+    NotNativeOwned,
+    /// The record is parked, queued, switched in or handed back.
+    Claimed,
+    /// Another slot, or a record already on this one, holds the home.
+    Homed,
+}
 
 /// Bit 0 of [`ZoneSlot::resched_owed`]: a host placement owes this slot a
 /// reschedule SGI before re-entry ([`ZoneTables::owe_resched`] /
@@ -2180,6 +2198,11 @@ impl ZoneSlot {
     /// The record of the host-loaded thread, if EL1 parked it.
     pub fn host_record(&self) -> Option<RecordId> {
         RecordId::from_raw(self.host_record.load(Ordering::Acquire))
+    }
+
+    /// The native-owned home the last host load retained here (#4225).
+    pub fn retained_home(&self) -> Option<RecordId> {
+        RecordId::from_raw(self.retained_home.load(Ordering::Acquire))
     }
 
     pub fn state(&self) -> SlotState {
@@ -6742,6 +6765,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if s.host_record.load(Ordering::Acquire) == record.raw() {
             s.host_record.store(NIL, Ordering::Release);
         }
+        let _ = s.retained_home.compare_exchange(
+            record.raw(),
+            NIL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.record(record).home.store(0, Ordering::Release);
         self.free_record(record);
     }
@@ -7777,6 +7806,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if s.host_record.load(Ordering::Acquire) == record.raw() {
             s.host_record.store(NIL, Ordering::Release);
         }
+        let _ = s.retained_home.compare_exchange(
+            record.raw(),
+            NIL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         if owned {
             self.free_record(record);
         }
@@ -7816,8 +7851,46 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let _ =
             s.host_record
                 .compare_exchange(record.raw(), NIL, Ordering::AcqRel, Ordering::Acquire);
+        // A retained home leaves with its record; the next load retains it
+        // again.
+        let _ = s.retained_home.compare_exchange(
+            record.raw(),
+            NIL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         rec.home.store(0, Ordering::Release);
         timer
+    }
+
+    /// Reinstall `record` as `slot`'s host home right after
+    /// [`Self::reset_slot`], for a host load of the thread that owns it
+    /// (#4225): the ring's registered record of a ring-resident thread
+    /// stays its record across the load. Refused unless `record` is that
+    /// exact incarnation, native-owned, not claimed or queued, and homed on
+    /// no other slot.
+    pub fn retain_home(&self, slot: SlotId, record: RecordRef) -> Result<(), RetainedHomeRefusal> {
+        let s = self.slot(slot);
+        let rec = self.record(record.id);
+        if rec.incarnation() != record.incarnation {
+            return Err(RetainedHomeRefusal::Stale);
+        }
+        if !rec.is_native_owned() {
+            return Err(RetainedHomeRefusal::NotNativeOwned);
+        }
+        if rec.claim() != Claim::Free {
+            return Err(RetainedHomeRefusal::Claimed);
+        }
+        if rec.home().is_some_and(|home| home != slot)
+            || s.current.load(Ordering::Acquire) != NIL
+            || s.host_record.load(Ordering::Acquire) != NIL
+        {
+            return Err(RetainedHomeRefusal::Homed);
+        }
+        rec.home.store(slot.plus_one(), Ordering::Release);
+        s.host_record.store(record.id.raw(), Ordering::Release);
+        s.retained_home.store(record.id.raw(), Ordering::Release);
+        Ok(())
     }
 
     /// Reset `slot` when the host loads a thread on it (nothing switched in);
@@ -7834,6 +7907,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.terminal[0].store(0, Ordering::Release);
         s.current.store(NIL, Ordering::Release);
         s.host_record.store(NIL, Ordering::Release);
+        s.retained_home.store(NIL, Ordering::Release);
 
         // The slot may name another vCPU now (a new mailbox lease): what EL1
         // armed on the old one says nothing about this one's timer.
@@ -9658,6 +9732,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneSlot {
                 affinity: _,
                 timer_cval: _,
                 resched_owed: _,
+                retained_home: _,
                 drive: _,
                 terminal: _,
             } = value;
@@ -9735,6 +9810,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneSlot {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.resched_owed,
             base_offset + ::core::mem::offset_of!(Self, resched_owed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home,
+            base_offset + ::core::mem::offset_of!(Self, retained_home) as u64,
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(

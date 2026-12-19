@@ -2807,10 +2807,15 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
         serial,
         bound_cpu: bound_cpu.map(carrick_hal::GuestCpuId::new),
         affinity,
+        // HVF keeps its host-owned root until L7b (#4225 seam).
+        retain_home: None,
     };
     match publish_stopped_zone_slot(load, &mut backend) {
         Ok(()) => Ok(()),
         Err(StoppedSlotRefusal::Backend(error)) => Err(error),
+        Err(StoppedSlotRefusal::RetainedHome(record, refusal)) => fail_zone_slot(format_args!(
+            "EL1 zone slot {slot} refused to retain home {record:?}: {refusal:?}"
+        )),
         Err(StoppedSlotRefusal::Held(held)) => fail_zone_slot(format_args!(
             "EL1 zone slot {slot} still held threads when a task was loaded on it: \
              {held} loading mm={:#x} serial={} driver={}",

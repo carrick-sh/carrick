@@ -513,6 +513,8 @@ impl SoftZone {
                 serial: root.thread().key().serial,
                 bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
+                // The root's first load: EL1 registers its record later.
+                retain_home: None,
             },
             &mut SoftStoppedSlot,
         )
@@ -520,6 +522,9 @@ impl SoftZone {
             StoppedSlotRefusal::Backend(error) => error,
             StoppedSlotRefusal::Held(held) => {
                 format!("soft zone slot 0 still held threads at the root's load: {held}")
+            }
+            StoppedSlotRefusal::RetainedHome(record, refusal) => {
+                format!("soft zone slot 0 refused the root's home {record:?}: {refusal:?}")
             }
         })?;
         zone.publication =
@@ -793,6 +798,8 @@ impl SoftZone {
                 serial: root.key().serial,
                 bound_cpu: self.bound_cpu,
                 affinity: root.control_slot().affinity_source(),
+                // The ring-resident root keeps its registered record (#4225).
+                retain_home: Self::registered_root_home(root),
             },
             &mut SoftStoppedSlot,
         )
@@ -801,7 +808,20 @@ impl SoftZone {
             StoppedSlotRefusal::Held(held) => {
                 format!("soft zone slot 0 still held threads at task reload: {held}")
             }
+            StoppedSlotRefusal::RetainedHome(record, refusal) => {
+                format!("soft zone slot 0 refused the root's home {record:?} at task reload: {refusal:?}")
+            }
         })
+    }
+
+    /// The record the ring registered for `root` (its control slot's zone
+    /// binding), when that record is the ring's: the home its reload keeps.
+    fn registered_root_home(
+        root: &carrick_kernel::kernel::Thread,
+    ) -> Option<carrick_el1_abi::RecordRef> {
+        let record = root.control_slot().zone_record()?;
+        let zone = carrick_kernel::el1_zone::zone()?;
+        zone.record(record.id).is_native_owned().then_some(record)
     }
 
     pub fn close(&mut self) -> Result<(), String> {
