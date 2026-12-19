@@ -6923,12 +6923,17 @@ where
     /// it its own task binding; the threads take turns on the one seat.
     /// Soft A64 serves sibling threads (#3901), guest COW grant supply /
     /// settlement (`CowSupply::GuestGrant`), and native process fork / vfork
-    /// (`ProcessFork::Native`, #4102 L6a-2 slice 3).
+    /// (`ProcessFork::Native`, #4102 L6a-2 slice 3). The ring serves the run
+    /// root's `execve` too (`ExecVenue::NativeSuccessor`, `RootExec::Ring`,
+    /// #4225): the loaded lane commits it and retargets the seat after the
+    /// successor's publication.
     const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
         policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
             process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,
             cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            exec_venue: carrick_guest_arch::carrier_capabilities::ExecVenue::NativeSuccessor,
+            root_exec: carrick_guest_arch::carrier_capabilities::RootExec::Ring,
             ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
         },
     };
