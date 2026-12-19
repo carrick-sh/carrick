@@ -1477,6 +1477,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         }))
     }
 
+    /// The host task generation of [`Self::identity`], alone: an exec
+    /// commit (`rebind_exec_owned`) issues the successor's.
+    pub fn execution_generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
     pub fn identity(&self) -> ThreadIdentity {
         ThreadIdentity {
             tid: self.tid.load(Ordering::Relaxed),
