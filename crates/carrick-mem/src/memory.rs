@@ -7593,7 +7593,9 @@ mod loader_tests {
     /// root's `UnresolvedArena(0x5a000000)` alias fatal).
     #[test]
     fn root_image_unowned_user_space_is_unmapped_and_takes_a_fixed_page() {
-        use carrick_mmu_core::aarch64::{LeafAccess, UserLeafAccess, terminal_descriptor_permits_el0};
+        use carrick_mmu_core::aarch64::{
+            LeafAccess, UserLeafAccess, terminal_descriptor_permits_el0,
+        };
         const FREE_PAGE: u64 = 0x5a00_0000;
         const ALIAS_IPA: u64 = 0x30_0000_4000;
         let image = AddressSpace::load_elf_bytes(&text_and_data_elf())
@@ -7633,8 +7635,14 @@ mod loader_tests {
         // The root's own image keeps its mappings.
         assert_eq!(mgr.translate(0x400000), Some(0x400000));
         assert!(
-            mgr.map_aliased(FREE_PAGE, ALIAS_IPA, 0x1000, UserLeafAccess::READ_WRITE, None)
-                .unwrap()
+            mgr.map_aliased(
+                FREE_PAGE,
+                ALIAS_IPA,
+                0x1000,
+                UserLeafAccess::READ_WRITE,
+                None
+            )
+            .unwrap()
         );
         // A resolver that backs the tables and nothing else: no frame of
         // this image may become newly executable.
