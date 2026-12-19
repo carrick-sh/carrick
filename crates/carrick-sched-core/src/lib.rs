@@ -3232,18 +3232,14 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
     /// saved context as the thread's state (#4225): its owner consumed its
     /// continuation and completed the call into that context, so the host
     /// resumes it as saved ([`Handback::Resumed`]) and applies no earlier
-    /// wake's value over it. A switch-in consumes the same wakes; a
-    /// service-parked record's switch-in left them for its owner, whose
-    /// resume has now run. A host-settled `Control`, `GroupStop`,
-    /// `Cancelled` or `Service` handback is kept.
+    /// wake's value over it. Only a plain wake (`Woken`, or none) is
+    /// replaced: a service-parked record's switch-in left it for its owner,
+    /// whose resume has now run. A pending `Signal` or `Timeout`, and a
+    /// host-settled `Control`, `GroupStop`, `Cancelled` or `Service`
+    /// handback, is kept for its own delivery.
     pub fn unswitch_completed(self, passes: &OwedPasses) -> bool {
         let rec = self.zone.record(self.record.id);
-        if !rec.service_parked()
-            && matches!(
-                rec.handback(),
-                None | Some(Handback::Woken | Handback::Timeout | Handback::Signal)
-            )
-        {
+        if !rec.service_parked() && matches!(rec.handback(), None | Some(Handback::Woken)) {
             let _ = rec.store_owner_wake(Handback::Resumed, None);
         }
         self.unswitch(passes)
