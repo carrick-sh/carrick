@@ -26,6 +26,8 @@ struct Cpu {
     rings: Cell<u32>,
     /// Threads the host drained from the chain and resumed.
     resumed: RefCell<Vec<u32>>,
+    /// A host whose ring leaves the doorbell word set.
+    host_keeps_work: Cell<bool>,
 }
 
 impl Cpu {
@@ -55,7 +57,9 @@ impl Cpu {
                 self.resumed
                     .borrow_mut()
                     .extend(self.chain.borrow_mut().drain(..));
-                self.host_work.set(false);
+                if !self.host_keeps_work.get() {
+                    self.host_work.set(false);
+                }
                 self.owed.set(self.owed.get() + self.posted_at_ring.take());
             },
         )
@@ -97,6 +101,39 @@ fn a_drain_after_the_ring_is_checked_and_rung_again() {
     assert_eq!(*cpu.resumed.borrow(), [2, 1]);
     assert_eq!(cpu.rings.get(), 2);
     assert_eq!(cpu.validations.get(), 3);
+}
+
+/// #4223 as the population found it: a served page fault's entry notified
+/// the drained shootdowns, so its wake is already on the chain and on this
+/// CPU's word, and the return itself drains nothing. That work is rung
+/// before user mode; before the fix only a drain seen by the return was.
+#[test]
+fn work_marked_before_the_return_is_rung_without_a_new_drain() {
+    let cpu = Cpu::default();
+    cpu.chain.borrow_mut().push(9);
+    cpu.host_work.set(true);
+    cpu.settle().unwrap();
+    assert!(!cpu.host_work.get(), "host work left unrung on user return");
+    assert!(
+        cpu.chain.borrow().is_empty(),
+        "handback stranded on the chain"
+    );
+    assert_eq!(*cpu.resumed.borrow(), [9]);
+    assert_eq!(cpu.rings.get(), 1);
+    // The ring is a host exit: the return's check runs again after it.
+    assert_eq!(cpu.validations.get(), 2);
+}
+
+/// A host that leaves the word set after a ring gets one ring per drain,
+/// never a ring loop on user return.
+#[test]
+fn a_word_the_host_leaves_set_is_rung_once() {
+    let cpu = Cpu::default();
+    cpu.host_work.set(true);
+    cpu.host_keeps_work.set(true);
+    cpu.settle().unwrap();
+    assert_eq!(cpu.rings.get(), 1);
+    assert_eq!(cpu.validations.get(), 2);
 }
 
 /// Without a drain the tail is the invalidation check alone.
