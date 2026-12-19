@@ -866,11 +866,28 @@ pub fn carrier_enter<P: Personality>(
     }
 }
 
+/// Where a return's ring stops this CPU, which decides the host work it
+/// rings.
+#[derive(Clone, Copy)]
+enum ReturnRing {
+    /// A syscall's return: every mark rings, the reschedule kick included.
+    Syscall,
+    /// A served page fault's return, still on the TSS fault stack
+    /// (`fault_active == 1`). The host can only defer a reschedule there
+    /// (`TransientSaveReason::FaultStack`), so a ring for a kick alone would
+    /// stop the CPU just to enrol the kick again. Only owed return work
+    /// rings; the kick surfaces through the reschedule vector the host
+    /// enrolled with it, which this CPU takes in user mode right after
+    /// IRETQ, where the host can save it (#2991).
+    FaultStack,
+}
+
 /// Settle what a return to user owes the host on this CPU, in the one order
 /// [`crate::settle_user_return`] fixes (#4223): `validate` the return, wake
 /// the peers parked on this CPU's drained shootdowns, then `ring` the host
 /// work that wake marked on this CPU's task, until no drain is left.
 fn settle_return_work<P: Personality, E>(
+    at: ReturnRing,
     validate: impl FnMut() -> Result<(), E>,
     ring: impl FnMut(),
 ) -> Result<(), E> {
@@ -894,7 +911,12 @@ fn settle_return_work<P: Personality, E>(
                 P::default().on_shootdown_drained(slot);
             }
         },
-        || task.is_some_and(|task| P::default().has_pending_host_work(task)),
+        || {
+            task.is_some_and(|task| match at {
+                ReturnRing::Syscall => P::default().has_pending_host_work(task),
+                ReturnRing::FaultStack => P::default().has_owed_return_work(task),
+            })
+        },
         ring,
     )
 }
@@ -903,9 +925,11 @@ fn settle_return_work<P: Personality, E>(
 /// boundary after it. Its entry notified the drained shootdowns (a wake that
 /// marks host work on this CPU's task), and serving it can drain more: ring
 /// that host work here, or the woken thread's handback strands on the
-/// completion chain (#4223).
+/// completion chain (#4223). A reschedule kick is not rung from here: the
+/// fault stack is no save point (`ReturnRing::FaultStack`).
 pub fn settle_served_fault_return<P: Personality>() {
     let settled = settle_return_work::<P, core::convert::Infallible>(
+        ReturnRing::FaultStack,
         || Ok(()),
         || notify_work(&NativeFrame::default()),
     );
@@ -923,6 +947,7 @@ pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &
         halt();
     }
     let settled = settle_return_work::<P, _>(
+        ReturnRing::Syscall,
         carrick_el1::isa::x86::interrupt::check_user_return_generation,
         || doorbell(WORK_PORT, frame),
     );
