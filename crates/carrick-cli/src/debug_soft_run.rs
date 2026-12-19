@@ -509,6 +509,11 @@ struct ZoneHandbackCounts {
     /// resume_returned, resume_left, resume_other, resume_err,
     /// drain_not_now]`.
     service_resume_steps: Vec<u64>,
+    /// The thread-group leader's member moved onto another lane record
+    /// (#4225): a ring-resident root keeps its registered record.
+    leader_rehomes: u64,
+    /// Slot publications that refused to retain a home (#4225).
+    retained_home_refusals: u64,
 }
 
 /// The zone's #4225 exec-0 handback counters, read through the engine's
@@ -551,6 +556,8 @@ fn zone_handback_counts(
         load_outcomes: counts(&zone.counters.load_outcomes),
         host_wanted_take_handbacks: counts(&zone.counters.host_wanted_take_handbacks),
         service_resume_steps: counts(&zone.counters.service_resume_steps),
+        leader_rehomes: zone.counters.leader_rehomes.load(Ordering::Relaxed),
+        retained_home_refusals: zone.counters.retained_home_refusals.load(Ordering::Relaxed),
     })
 }
 

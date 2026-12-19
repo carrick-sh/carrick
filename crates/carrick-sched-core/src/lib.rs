@@ -2480,6 +2480,12 @@ pub struct ZoneCounters {
     /// Native-handback routes whose table was not the carrier's `zone()`
     /// table.
     pub native_route_other_table: AtomicU64,
+    /// A thread-group leader's registered member moved onto another lane
+    /// record (`rehome_entry`, #4225): a ring-resident root never counts.
+    pub leader_rehomes: AtomicU64,
+    /// Slot publications refused because the home they were asked to
+    /// retain was not the exact native-owned record (#4225).
+    pub retained_home_refusals: AtomicU64,
     /// Records [`ZoneTables::take_host_wanted`] handed to their host
     /// continuation, by the owner flags they carried then
     /// ([`HostWantedFlags`], #4225 exec-0).
@@ -9796,6 +9802,8 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 native_member_forward_refusals: _,
                 native_routes: _,
                 native_route_other_table: _,
+                leader_rehomes: _,
+                retained_home_refusals: _,
                 host_wanted_takes: _,
                 service_park_clears: _,
                 load_outcomes: _,
@@ -10011,6 +10019,16 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.native_route_other_table,
             base_offset + ::core::mem::offset_of!(Self, native_route_other_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.leader_rehomes,
+            base_offset + ::core::mem::offset_of!(Self, leader_rehomes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_refusals,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_refusals) as u64,
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(

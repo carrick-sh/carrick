@@ -3086,3 +3086,60 @@ fn soft_run_root_exec_from_a_non_leader_thread_is_a_counted_enosys() {
         "must execute through the shared executor pool: {record}"
     );
 }
+
+/// #4225 (#3948 L6b): how often the run's thread-group leader moved onto
+/// another lane record (`rehome_entry`). A ring-resident root keeps its
+/// registered, native-owned record for the whole run: zero.
+fn leader_rehomes(record: &serde_json::Value) -> Option<u64> {
+    record["zone_handback_counts"]["leader_rehomes"].as_u64()
+}
+
+/// Run one `a64_root_resident.c` mode and check its status, its stdout, and
+/// that the root never left its registered record.
+fn assert_root_stays_resident(mode: &str, expected: (Option<i32>, &str)) {
+    let rootfs = fixture_rootfs("a64_root_resident.c", mode);
+    let command = format!("/{mode}");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &command, THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stdout.as_ref()),
+        expected,
+        "{mode} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert_eq!(
+        leader_rehomes(&record),
+        Some(0),
+        "{mode}: the root must keep its registered ring record across its waits: {record}"
+    );
+}
+
+/// #4225: the root parks 16 times inside the ring while its worker runs,
+/// and keeps its registered native-owned record throughout. Red before the
+/// root is ring-resident: each wait beside a live worker settles the root
+/// into a host zone wait, and its reload rehomes it onto a fresh record.
+#[test]
+fn soft_run_root_resident_wait_keeps_its_registered_record() {
+    assert_root_stays_resident("root_resident_wait", (Some(0), "RESIDENT_WAIT_OK\n"));
+}
+
+/// #4225: a non-last thread's raw `exit` while the root is parked on its
+/// tid word: the process continues on the root's own record.
+#[test]
+fn soft_run_root_resident_survives_a_workers_raw_exit() {
+    assert_root_stays_resident("root_resident_exit", (Some(0), "RESIDENT_EXIT_OK\n"));
+}
+
+/// #4225: `exit_group` from the running worker while the root is parked:
+/// the process exits with the worker's status, and nothing hangs.
+#[test]
+fn soft_run_root_resident_exit_group_from_a_running_worker() {
+    assert_root_stays_resident("root_resident_exit_group", (Some(7), ""));
+}
+
+/// #4225: a group stop and continue while the root is parked: the root
+/// stops, continues and returns on its record.
+#[test]
+fn soft_run_root_resident_group_stop_and_continue() {
+    assert_root_stays_resident("root_resident_stop", (Some(0), "RESIDENT_STOP_OK\n"));
+}

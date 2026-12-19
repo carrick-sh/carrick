@@ -4125,6 +4125,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if core::ptr::eq(resources.control, control) {
             resources.record = reference;
         }
+        if old_record != reference && process.id == key.task.id() {
+            source
+                .zone
+                .counters
+                .leader_rehomes
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         if old_record != reference || old_key != key {
             resources.interrupted_child_waits.remove(&old_record);
             resources.map_stash.remove(&old_record);
