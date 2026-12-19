@@ -7803,13 +7803,37 @@ fn capture_at_deadline(run: MountedRun, scoped_run_id: &str) -> DeadlineEvidence
         .output()
         .expect("run live KVM zonedump");
     std::fs::write(capture_dir.join("zonedump.txt"), &zonedump.stdout).expect("keep live zonedump");
-    assert!(
-        zonedump.status.success(),
-        "live zonedump failed: {}",
-        String::from_utf8_lossy(&zonedump.stderr)
-    );
     let endpoint = carrick_kernel::kernel::debug::DebugEndpoint::for_run_id(scoped_run_id)
         .expect("resolve KVM carrier endpoint");
+    if !zonedump.status.success() {
+        // The run may have ended on its own since `wait_timeout` gave up
+        // (#2994). Settle that race before naming the failure: kill the
+        // group, so its state can no longer change, and reap it. Only the
+        // run's own debug server removes its socket, when it is released at
+        // the end of the run; SIGKILL leaves a live server's socket behind.
+        // So an absent socket now means the run ended by itself after its
+        // deadline, and a present one that a live carrier failed its capture.
+        // SAFETY: this test created an exclusive process group for this run.
+        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+        let output = std::process::Output {
+            status: child.wait().expect("reap timed-out KVM run"),
+            stdout: out.join().unwrap().unwrap(),
+            stderr: err.join().unwrap().unwrap(),
+        };
+        let released = !endpoint
+            .socket_path()
+            .try_exists()
+            .expect("look up the run's debug socket");
+        if released {
+            return DeadlineEvidence::EndedAfterDeadline { output };
+        }
+        panic!(
+            "live zonedump failed (run status {:?}, run stderr {:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&zonedump.stderr)
+        );
+    }
     let stack_result = endpoint
         .live_owner_pid()
         .map_err(|error| error.to_string())
