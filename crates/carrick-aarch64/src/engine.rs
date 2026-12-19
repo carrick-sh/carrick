@@ -331,6 +331,93 @@ pub(crate) fn memory_error_to_trap_error(error: MemoryError, context: &str) -> T
     }
 }
 
+/// What a failed host alias publication saw, named in its cleanup fatal
+/// (#4238): the alias VA and the IPA its backing was given, the stage-1 walk
+/// of the VA in the edited manager and in the live tables, whether the
+/// stage-2 venue backs each walked output and the alias IPA, and every
+/// stage-1 table arena the manager owns.
+struct AliasMapFailure {
+    va: u64,
+    len: u64,
+    alias_ipa: u64,
+    writable: bool,
+    error: String,
+    manager_walk: [u64; 4],
+    live_walk: Option<[u64; 4]>,
+    alias_backed: bool,
+    arena_bases: Vec<u64>,
+    /// `(output IPA, stage-2 backed)` for each valid word of the live walk
+    /// (the manager walk when the live one is unreadable).
+    outputs: Vec<(u64, bool)>,
+}
+
+impl AliasMapFailure {
+    /// Output-address bits of a 4 KiB-granule descriptor.
+    const OUTPUT_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+
+    fn capture<V: Aarch64Vmm>(
+        vm: &V,
+        page_tables: &crate::stage1_authority::Stage1Authority,
+        alias: (u64, u64, u64, bool),
+        error: &MemoryError,
+        manager_walk: [u64; 4],
+        live_walk: Option<[u64; 4]>,
+    ) -> Self {
+        let (va, len, alias_ipa, writable) = alias;
+        // One 4 KiB granule page: the unit each walked output names.
+        let page = 0x1000_usize;
+        let backed = |ipa: u64, len: usize| vm.host_ptr(ipa, len).is_some();
+        let outputs = live_walk
+            .unwrap_or(manager_walk)
+            .iter()
+            .filter(|word| **word & 1 != 0)
+            .map(|word| {
+                let output = word & Self::OUTPUT_MASK;
+                (output, backed(output, page))
+            })
+            .collect();
+        Self {
+            va,
+            len,
+            alias_ipa,
+            writable,
+            error: error.to_string(),
+            manager_walk,
+            live_walk,
+            alias_backed: backed(alias_ipa, usize::try_from(len).unwrap_or(page)),
+            arena_bases: page_tables
+                .with_manager(|manager| {
+                    std::iter::once(manager.base())
+                        .chain(manager.extension_arena_bases())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            outputs,
+        }
+    }
+}
+
+impl core::fmt::Display for AliasMapFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "alias va {:#x} len {:#x} -> ipa {:#x} (writable {}, stage-2 backed {}); \
+             map error: {}; manager walk {:#x?}; live walk {:#x?}; \
+             walk outputs (ipa, stage-2 backed) {:#x?}; table arenas {:#x?}",
+            self.va,
+            self.len,
+            self.alias_ipa,
+            self.writable,
+            self.alias_backed,
+            self.error,
+            self.manager_walk,
+            self.live_walk,
+            self.outputs,
+            self.arena_bases,
+        )
+    }
+}
+
 struct EngineHostResolver<'a, V> {
     vm: &'a V,
     retained: Option<Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>>,
@@ -5522,6 +5609,14 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
             // MAP_SHARED map/unmap cycles reach a stage-1 failure and abort
             // deterministically. It is also the crash that killed
             // `cpython-multiprocessing_spawn`.
+            let failure = AliasMapFailure::capture(
+                &self.vm,
+                &self.page_tables,
+                (va.raw(), len, gpa, writable),
+                &error,
+                descriptors,
+                self.live_pt_debug_walk(va.raw()).ok(),
+            );
             self.vm.abandon_alias_inventory();
             let cleanup_len = usize::try_from(len).unwrap_or_else(|_| {
                 carrick_fatal!(
@@ -5532,14 +5627,15 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
             if let Err(unmap_error) = self.unmap_alias_range(va.raw(), cleanup_len) {
                 carrick_fatal!(
                     "aarch64::alias_cleanup",
-                    "failed to unmap staged alias range at {:#x} (len {:#x}) after hypervisor alias mapping failure: {unmap_error}",
+                    "failed to unmap staged alias range at {:#x} (len {:#x}) after hypervisor alias mapping failure (last syscall {:?}): {unmap_error}; {failure}",
                     va.raw(),
-                    cleanup_len
+                    cleanup_len,
+                    self.last_syscall_nr
                 );
             }
             return Err(memory_error_to_trap_error(
                 error,
-                "stage-1 alias page table mapping failed",
+                &format!("stage-1 alias page table mapping failed ({failure})"),
             ));
         }
         Ok(published)
