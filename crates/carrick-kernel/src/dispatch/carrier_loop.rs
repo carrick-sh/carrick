@@ -1104,7 +1104,7 @@ pub struct StoppedSlotLoad {
     /// The loaded thread's registered ring record, kept as the slot's home
     /// across the reset (#4225): soft A64's ring-resident root. `None` for
     /// every other load (HVF keeps its host-owned root until L7b).
-    pub retain_home: Option<carrick_sched_core::RecordRef>,
+    pub retain_home: Option<carrick_sched_core::HomeRetention>,
 }
 
 /// The backend mechanics of a stopped-slot publication: how the slot's vCPU
@@ -1154,7 +1154,7 @@ pub enum StoppedSlotRefusal<E> {
     /// The home the load asked to retain was not that exact, unclaimed,
     /// native-owned record (counted in `ZoneCounters::retained_home_refusals`).
     RetainedHome(
-        carrick_sched_core::RecordRef,
+        carrick_sched_core::HomeRetention,
         carrick_sched_core::RetainedHomeRefusal,
     ),
 }
@@ -1225,13 +1225,13 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
             queued,
         })));
     }
-    if let Some(record) = retain_home
-        && let Err(refusal) = zone.retain_home(slot, record)
+    if let Some(retention) = retain_home
+        && let Err(refusal) = zone.retain_home(slot, retention)
     {
         zone.counters
             .retained_home_refusals
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return Err(StoppedSlotRefusal::RetainedHome(record, refusal));
+        return Err(StoppedSlotRefusal::RetainedHome(retention, refusal));
     }
     // Threads queued here for another address space stay: EL1 leaves
     // the vCPU for this executor when one reaches the head, and the
@@ -1733,7 +1733,7 @@ mod tests {
         let published = crate::el1_zone::with_test_zone(zone, || {
             publish_stopped_zone_slot(
                 StoppedSlotLoad {
-                    retain_home: Some(home),
+                    retain_home: Some(carrick_sched_core::HomeRetention::Registered(home)),
                     ..stopped_load(slot)
                 },
                 &mut backend,
@@ -1741,7 +1741,10 @@ mod tests {
         });
         assert!(published.is_ok());
         assert_eq!(zone.slot(slot).host_record(), Some(record));
-        assert_eq!(zone.slot(slot).retained_home(), Some(record));
+        assert_eq!(
+            zone.slot(slot).retained_home(),
+            carrick_sched_core::RetainedHome::Record(record)
+        );
         assert_eq!(zone.record(record).home(), Some(slot));
         assert_eq!(
             zone.counters.retained_home_refusals.load(Ordering::Relaxed),
@@ -1752,7 +1755,49 @@ mod tests {
         });
         assert!(published.is_ok());
         assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(zone.slot(slot).retained_home(), None);
+        assert_eq!(
+            zone.slot(slot).retained_home(),
+            carrick_sched_core::RetainedHome::None
+        );
+    }
+
+    /// #4225: a first load awaits the root's registration: an entry's
+    /// host-owned home is still discarded, and the first home the ring
+    /// registered native-owned becomes the retained record.
+    #[test]
+    fn first_registration_retains_only_the_registered_home() {
+        let zone = heap_zone();
+        let slot = SlotId::new(4);
+        let mut backend = RecordingSlotBackend {
+            target: Ok(0x55),
+            targets: 0,
+            drivers: Vec::new(),
+        };
+        let published = crate::el1_zone::with_test_zone(zone, || {
+            publish_stopped_zone_slot(
+                StoppedSlotLoad {
+                    retain_home: Some(carrick_sched_core::HomeRetention::FirstRegistration),
+                    ..stopped_load(slot)
+                },
+                &mut backend,
+            )
+        });
+        assert!(published.is_ok());
+        assert_eq!(
+            zone.slot(slot).retained_home(),
+            carrick_sched_core::RetainedHome::AwaitingRegistration
+        );
+        let lane = zone.current_or_new(slot, retained_identity(13)).unwrap();
+        assert!(!zone.keeps_retained_home(slot, lane));
+        zone.discard_unpublished(slot, lane);
+        let root = zone.current_or_new(slot, retained_identity(13)).unwrap();
+        assert!(zone.mark_native_owned(root));
+        assert!(zone.keeps_retained_home(slot, root));
+        assert_eq!(
+            zone.slot(slot).retained_home(),
+            carrick_sched_core::RetainedHome::Record(root)
+        );
+        assert_eq!(zone.slot(slot).host_record(), Some(root));
     }
 
     /// #4225: a host-owned lane record is never retained as a home: the
@@ -1771,7 +1816,7 @@ mod tests {
         let published = crate::el1_zone::with_test_zone(zone, || {
             publish_stopped_zone_slot(
                 StoppedSlotLoad {
-                    retain_home: Some(home),
+                    retain_home: Some(carrick_sched_core::HomeRetention::Registered(home)),
                     ..stopped_load(slot)
                 },
                 &mut backend,
@@ -1782,14 +1827,17 @@ mod tests {
             Err(StoppedSlotRefusal::RetainedHome(
                 refused,
                 carrick_sched_core::RetainedHomeRefusal::NotNativeOwned
-            )) if refused == home
+            )) if refused == carrick_sched_core::HomeRetention::Registered(home)
         ));
         assert_eq!(
             zone.counters.retained_home_refusals.load(Ordering::Relaxed),
             1
         );
         assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(zone.slot(slot).retained_home(), None);
+        assert_eq!(
+            zone.slot(slot).retained_home(),
+            carrick_sched_core::RetainedHome::None
+        );
     }
 
     #[test]

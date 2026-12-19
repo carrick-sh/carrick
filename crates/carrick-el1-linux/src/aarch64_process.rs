@@ -769,8 +769,10 @@ impl Drop for AdmissionHome {
         // A home the host load retained (#4225: soft A64's ring-resident
         // root) stays the slot's across entries; only that publication
         // sets the marker, so every other lane discards as before.
-        let retained =
-            self.source.zone.slot(self.source.slot).retained_home() == Some(self.record.id);
+        let retained = self
+            .source
+            .zone
+            .keeps_retained_home(self.source.slot, self.record.id);
         // A genuine park/switch owns its publication; a retired/reused record
         // is somebody else's custody. Neither may be undone by this entry.
         if !retained

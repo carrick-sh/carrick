@@ -2025,10 +2025,11 @@ pub struct ZoneSlot {
     /// The host queued a thread here and forced the vCPU out: its run loop
     /// owes it a reschedule SGI before the vCPU runs on ([`ZoneTables::take_resched`]).
     resched_owed: AtomicU32,
-    /// The native-owned home a host load retained on this slot
-    /// ([`ZoneTables::retain_home`], #4225), NIL otherwise. Only that
-    /// publication sets it and [`ZoneTables::reset_slot`] clears it, so an
-    /// entry that ends without parking keeps exactly this record home.
+    /// The home a host load retained on this slot ([`HomeRetention`],
+    /// #4225): NIL for none, [`RETAIN_FIRST_REGISTRATION`] until the loaded
+    /// thread's first ring registration, else that record. Only a retaining
+    /// publication sets it; [`ZoneTables::reset_slot`], an unhome and the
+    /// record's release clear it.
     retained_home: AtomicU32,
     /// Who drives this slot's vCPU: 0 nobody, else the driving executor's
     /// identity, with [`SLOT_AWAY`] set while it waits on the host with its
@@ -2047,6 +2048,28 @@ pub struct ZoneSlot {
 /// The bit of [`ZoneSlot`]'s drive word set while its driver waits on the
 /// host ([`ZoneTables::step_away`]); driver identities never use it.
 pub const SLOT_AWAY: u64 = 1 << 63;
+
+/// The retained-home word while the loaded thread has no registered ring
+/// record yet: its first native-owned home becomes the retained one.
+const RETAIN_FIRST_REGISTRATION: u32 = u32::MAX;
+
+/// What a host load asks its slot to keep as home across entries (#4225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeRetention {
+    /// The loaded thread's registered, native-owned ring record.
+    Registered(RecordRef),
+    /// The loaded thread has no ring record yet: keep the home its first
+    /// ring registration marks native-owned.
+    FirstRegistration,
+}
+
+/// A slot's retained home ([`ZoneSlot::retained_home`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedHome {
+    None,
+    AwaitingRegistration,
+    Record(RecordId),
+}
 
 /// Why [`ZoneTables::retain_home`] refused a home (#4225).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2200,9 +2223,13 @@ impl ZoneSlot {
         RecordId::from_raw(self.host_record.load(Ordering::Acquire))
     }
 
-    /// The native-owned home the last host load retained here (#4225).
-    pub fn retained_home(&self) -> Option<RecordId> {
-        RecordId::from_raw(self.retained_home.load(Ordering::Acquire))
+    /// The home the last host load retained here (#4225).
+    pub fn retained_home(&self) -> RetainedHome {
+        match self.retained_home.load(Ordering::Acquire) {
+            NIL => RetainedHome::None,
+            RETAIN_FIRST_REGISTRATION => RetainedHome::AwaitingRegistration,
+            raw => RecordId::from_raw(raw).map_or(RetainedHome::None, RetainedHome::Record),
+        }
     }
 
     pub fn state(&self) -> SlotState {
@@ -7869,8 +7896,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// stays its record across the load. Refused unless `record` is that
     /// exact incarnation, native-owned, not claimed or queued, and homed on
     /// no other slot.
-    pub fn retain_home(&self, slot: SlotId, record: RecordRef) -> Result<(), RetainedHomeRefusal> {
+    pub fn retain_home(
+        &self,
+        slot: SlotId,
+        retention: HomeRetention,
+    ) -> Result<(), RetainedHomeRefusal> {
         let s = self.slot(slot);
+        let record = match retention {
+            HomeRetention::FirstRegistration => {
+                s.retained_home
+                    .store(RETAIN_FIRST_REGISTRATION, Ordering::Release);
+                return Ok(());
+            }
+            HomeRetention::Registered(record) => record,
+        };
         let rec = self.record(record.id);
         if rec.incarnation() != record.incarnation {
             return Err(RetainedHomeRefusal::Stale);
@@ -7891,6 +7930,30 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.host_record.store(record.id.raw(), Ordering::Release);
         s.retained_home.store(record.id.raw(), Ordering::Release);
         Ok(())
+    }
+
+    /// EL1, at the end of an entry that did not park: whether `slot` keeps
+    /// its home `record` (#4225). A retained record stays; while the slot
+    /// awaits its first registration, a home the entry registered
+    /// native-owned becomes the retained record.
+    pub fn keeps_retained_home(&self, slot: SlotId, record: RecordId) -> bool {
+        let s = self.slot(slot);
+        match s.retained_home.load(Ordering::Acquire) {
+            NIL => false,
+            RETAIN_FIRST_REGISTRATION => {
+                self.record(record).is_native_owned()
+                    && s.host_record.load(Ordering::Acquire) == record.raw()
+                    && s.retained_home
+                        .compare_exchange(
+                            RETAIN_FIRST_REGISTRATION,
+                            record.raw(),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+            }
+            raw => raw == record.raw(),
+        }
     }
 
     /// Reset `slot` when the host loads a thread on it (nothing switched in);

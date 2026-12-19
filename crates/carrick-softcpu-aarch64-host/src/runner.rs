@@ -513,8 +513,8 @@ impl SoftZone {
                 serial: root.thread().key().serial,
                 bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
-                // The root's first load: EL1 registers its record later.
-                retain_home: None,
+                // The root's first load: keep the home EL1 registers.
+                retain_home: Some(carrick_el1_abi::HomeRetention::FirstRegistration),
             },
             &mut SoftStoppedSlot,
         )
@@ -814,14 +814,24 @@ impl SoftZone {
         })
     }
 
-    /// The record the ring registered for `root` (its control slot's zone
-    /// binding), when that record is the ring's: the home its reload keeps.
+    /// The home `root`'s reload keeps (#4225): the record the ring
+    /// registered for it (its control slot's zone binding) when that record
+    /// is the ring's, else the home its first ring registration marks.
     fn registered_root_home(
         root: &carrick_kernel::kernel::Thread,
-    ) -> Option<carrick_el1_abi::RecordRef> {
-        let record = root.control_slot().zone_record()?;
+    ) -> Option<carrick_el1_abi::HomeRetention> {
+        use carrick_el1_abi::HomeRetention;
         let zone = carrick_kernel::el1_zone::zone()?;
-        zone.record(record.id).is_native_owned().then_some(record)
+        Some(
+            match root
+                .control_slot()
+                .zone_record()
+                .filter(|record| zone.record(record.id).is_native_owned())
+            {
+                Some(record) => HomeRetention::Registered(record),
+                None => HomeRetention::FirstRegistration,
+            },
+        )
     }
 
     pub fn close(&mut self) -> Result<(), String> {
