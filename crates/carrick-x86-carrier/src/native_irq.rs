@@ -199,20 +199,30 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
         if personality.has_pending_host_work(task) {
             crate::entry::notify_work(&crate::entry::NativeFrame::default());
         }
-    }
-    if frame.cs & 3 == 3 && interrupt::check_user_return_generation().is_err() {
-        // SAFETY: generation mismatch on user return must notify fatal doorbell and halt.
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") carrick_el1::isa::x86::context::native::FATAL_PORT,
-                in("al") 0u8,
-                options(nostack)
-            );
+        let settled = crate::settle_user_return(
+            interrupt::check_user_return_generation,
+            || irq_slot.is_some_and(|slot| interrupt::has_shootdown_drained(slot.index())),
+            || {
+                if let Some(slot) = irq_slot {
+                    P::default().on_shootdown_drained(slot);
+                }
+            },
+            || P::default().has_pending_host_work(task),
+            || crate::entry::notify_work(&crate::entry::NativeFrame::default()),
+        );
+        if settled.is_err() {
+            // SAFETY: generation mismatch on user return must notify fatal doorbell and halt.
+            unsafe {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") carrick_el1::isa::x86::context::native::FATAL_PORT,
+                    in("al") 0u8,
+                    options(nostack)
+                );
+            }
+            crate::entry::halt();
         }
-        crate::entry::halt();
-    }
-    if let Some(slot) = irq_slot
+    } else if let Some(slot) = irq_slot
         && interrupt::has_shootdown_drained(slot.index())
     {
         let mut personality = P::default();

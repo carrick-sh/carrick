@@ -873,15 +873,32 @@ pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &
         doorbell(FATAL_PORT, frame);
         halt();
     }
-    if carrick_el1::isa::x86::interrupt::check_user_return_generation().is_err() {
+    let binding = carrick_el1::isa::x86::context::current_cpu_binding();
+    let slot = binding
+        .and_then(|binding| carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize));
+    // SAFETY: bootstrap retains the binding's issued current task until the
+    // VM retires.
+    let task = binding
+        .filter(|binding| binding.task_address != 0)
+        .map(|binding| unsafe { &*(binding.task_address as *const CurrentTask) });
+    let settled = crate::settle_user_return(
+        carrick_el1::isa::x86::interrupt::check_user_return_generation,
+        || {
+            slot.is_some_and(|slot| {
+                carrick_el1::isa::x86::interrupt::has_shootdown_drained(slot.index())
+            })
+        },
+        || {
+            if let Some(slot) = slot {
+                P::default().on_shootdown_drained(slot);
+            }
+        },
+        || task.is_some_and(|task| P::default().has_pending_host_work(task)),
+        || doorbell(WORK_PORT, frame),
+    );
+    if settled.is_err() {
         doorbell(FATAL_PORT, frame);
         halt();
-    }
-    if let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding()
-        && let Some(slot) = carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize)
-        && carrick_el1::isa::x86::interrupt::has_shootdown_drained(slot.index())
-    {
-        personality.on_shootdown_drained(slot);
     }
     // A return to user is the last-chance delivery point for the
     // reschedule IPIs this CPU owes after a busy ICR (#3083): the thread

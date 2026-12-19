@@ -39,6 +39,32 @@ pub fn settle_owed_before_switch(
     }
 }
 
+/// The invalidation check that ends a return to user mode, after the
+/// return's host-work doorbell check, and the wakes its drain owes.
+///
+/// `validate` is the return's TLB generation check; it may drain a
+/// shootdown this CPU owed, and `drained` then reports it. `notify_drained`
+/// wakes the waiters parked on that drain. `pending` reads this CPU's
+/// host-work doorbell word and `ring` crosses to the host for it.
+pub fn settle_user_return<E>(
+    mut validate: impl FnMut() -> Result<(), E>,
+    mut drained: impl FnMut() -> bool,
+    mut notify_drained: impl FnMut(),
+    mut pending: impl FnMut() -> bool,
+    mut ring: impl FnMut(),
+) -> Result<(), E> {
+    // The return's doorbell check already ran before this tail.
+    let _ = (&mut pending, &mut ring);
+    validate()?;
+    if drained() {
+        notify_drained();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod user_return_tests;
+
 #[macro_export]
 macro_rules! export_carrier {
     ($personality:ty) => {
