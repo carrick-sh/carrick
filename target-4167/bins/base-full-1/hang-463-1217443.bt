@@ -1,0 +1,145 @@
+[New LWP 1217575]
+[New LWP 1217451]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+
+warning: 38	../sysdeps/unix/sysv/linux/x86_64/syscall.S: No such file or directory
+warning: Missing auto-load script at offset 0 in section .debug_gdb_scripts
+of file /var/lib/carrick-conductor/tmp/wt-4167/target-4167/bins/ss-base.
+Use `info auto-load python-scripts [REGEXP]' to list them.
+  Id   Target Id                                             Frame 
+* 1    Thread 0x7f85b637b180 (LWP 1217443) "ss-base"         syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+  2    Thread 0x7f83925ff6c0 (LWP 1217575) "guest_simd_stat" syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+  3    Thread 0x7f85b5f776c0 (LWP 1217451) "guest_simd_stat" syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+
+Thread 3 (Thread 0x7f85b5f776c0 (LWP 1217451) "guest_simd_stat"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x0000563b94c0651b in std::sys::pal::unix::futex::futex_wait () at library/std/src/sys/pal/unix/futex.rs:73
+#2  std::sys::sync::condvar::futex::Condvar::wait_optional_timeout () at library/std/src/sys/sync/condvar/futex.rs:49
+#3  0x0000563b94561e39 in std::sync::poison::condvar::Condvar::wait_timeout<u64> (self=0x7f85a001dcc8, guard=..., dur=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sync/poison/condvar.rs:330
+#4  std::sync::poison::condvar::Condvar::wait_timeout_while<u64, carrick_softcpu_x86::apic::{impl#9}::wait_for_event_enrolled::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}, carrick_softcpu_x86::apic::{impl#9}::wait_for_event::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}>>> (self=0x7f85a001dcc8, guard=..., dur=..., condition=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sync/poison/condvar.rs:408
+#5  0x0000563b94555e2d in carrick_softcpu_x86::apic::ApicNode::wait_for_event_enrolled<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}, carrick_softcpu_x86::apic::{impl#9}::wait_for_event::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}>> (self=0x7f85a001dc50, timeout=..., ready=..., enrolled=...) at crates/carrick-softcpu-x86/src/apic.rs:737
+#6  carrick_softcpu_x86::apic::ApicNode::wait_for_event<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}> (ready=..., self=<optimized out>, timeout=...) at crates/carrick-softcpu-x86/src/apic.rs:696
+#7  carrick_softcpu_x86::apic::{impl#3}::wait_until (self=0x7f85a0013680, deadline_tsc=..., tsc_hz=2000000000, kick=0x7f85a001dc50, max_wait=..., ready=...) at crates/carrick-softcpu-x86/src/apic.rs:339
+#8  0x0000563b945614a9 in carrick_softcpu_x86::machine::wait_for_apic_event (cpu=<optimized out>, max_wait=..., wait_for_armed_timer=<optimized out>, host_kicked=...) at crates/carrick-softcpu-x86/src/machine.rs:522
+#9  0x0000563b944ff976 in carrick_softcpu_x86::machine::handle_cpu_exit<carrick_vmm_soft::memory::SoftCarrierMemory> (cpu=0x7f85b5f6baf8, mem=0x7f85b5f6bfa8, exit=..., hlt_wait_timeout=..., wait_for_armed_timer=true, host_kicked=...) at crates/carrick-softcpu-x86/src/machine.rs:564
+#10 0x0000563b94500a0e in carrick_softcpu_x86::machine::RunningMachine<carrick_vmm_soft::memory::SoftCarrierMemory>::run_chain<carrick_vmm_soft::memory::SoftCarrierMemory, carrick_vmm_soft::carrier::{impl#4}::run::{closure_env#5}> (self=<optimized out>, budget=256, host_kicked=..., retired=...) at crates/carrick-softcpu-x86/src/machine.rs:441
+#11 0x0000563b944eedf7 in carrick_vmm_soft::carrier::SoftRunner::run (self=0x7f85b5f6ba40, kicked=...) at crates/carrick-vmm-soft/src/carrier.rs:410
+#12 0x0000563b944fdff8 in carrick_vmm_soft::backend::{impl#4}::run_guest (self=0x7f85b5f6ba40) at crates/carrick-vmm-soft/src/backend.rs:184
+#13 0x0000563b944d2d1f in carrick_x86_cpl0_host::cpl0_boot::run_production_member<carrick_vmm_soft::backend::SoftCpuBackend> (cpu=0x7f85b5f6ba40, table=0x7f850cd91000, slot=0, actual_run=..., execution=<optimized out>) at crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:13381
+#14 0x0000563b945042a7 in carrick_vmm_soft::backend::{impl#5}::run (self=0x7f85b5f6ba40) at crates/carrick-vmm-soft/src/backend.rs:320
+#15 0x0000563b94368500 in carrick_x86_cpl0_host::carrier_cpu::{impl#5}::run<carrick_vmm_soft::backend::SoftCpuBackend> (self=0x7f85b5f6ba40, entry=...) at crates/carrick-x86-cpl0-host/src/carrier_cpu.rs:244
+#16 0x0000563b9436d1a2 in carrick_hal::carrier::ArmedKick<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>>::run<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>> (self=0x7f85b648a439 <syscall+25>, cpu=0x89) at crates/carrick-hal/src/carrier.rs:439
+#17 carrick_x86_cpl0_host::carrier_cpu::CarrierCpu<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>>::run_loaded<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>> (self=0x89, task=..., armed=0x7f85b648a439 <syscall+25>) at crates/carrick-x86-cpl0-host/src/carrier_cpu.rs:1047
+#18 0x0000563b9444a578 in carrick_x86_cpl0_host::cpl0_boot::{impl#11}::fixture_run_loaded::{closure#0}<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm> () at crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:6877
+#19 carrick_hal::carrier::{impl#10}::during_guest<core::result::Result<carrick_x86_cpl0_host::carrier_cpu::StoppedTaskExit, carrick_hal::trap::TrapError>, carrick_x86_cpl0_host::cpl0_boot::{impl#11}::fixture_run_loaded::{closure_env#0}<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm>> (self=<optimized out>, run=...) at crates/carrick-hal/src/carrier.rs:282
+#20 0x0000563b94307e33 in carrick_x86_cpl0_host::cpl0_boot::ProductionCpuLease<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm>::fixture_run_loaded<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm> (self=0x7f85b5f6ba40, task=...) at crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:6875
+#21 0x0000563b943e73d0 in soft_siblings::run_production_c_fixture_diag_on::{closure#0} (scope=0x7f85b5f6d860) at crates/carrick-vmm-soft/tests/soft_siblings.rs:871
+#22 std::thread::scoped::scope::{closure#0}<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/thread/scoped.rs:158
+#23 core::panic::unwind_safe::{impl#23}::call_once<(), std::thread::scoped::scope::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()>> (self=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/core/src/panic/unwind_safe.rs:275
+#24 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::scoped::scope::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()>>, ()> (data=<optimized out>) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panicking.rs:581
+#25 std::panicking::catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::scoped::scope::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()>>> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panicking.rs:544
+#26 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::scoped::scope::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()>>, ()> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panic.rs:359
+#27 std::thread::scoped::scope<soft_siblings::run_production_c_fixture_diag_on::{closure_env#0}, ()> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/thread/scoped.rs:158
+#28 0x0000563b9432c18c in soft_siblings::run_production_c_fixture_diag_on (rel_source=..., flags=..., floor_ticks=...) at crates/carrick-vmm-soft/tests/soft_siblings.rs:808
+#29 0x0000563b9432af27 in soft_siblings::run_production_c_fixture_on (rel_source=..., flags=..., floor_ticks=...) at crates/carrick-vmm-soft/tests/soft_siblings.rs:766
+#30 soft_siblings::run_production_c_fixture_with (rel_source=..., flags=...) at crates/carrick-vmm-soft/tests/soft_siblings.rs:756
+#31 soft_siblings::run_simd_boundary (only=0) at crates/carrick-vmm-soft/tests/soft_siblings.rs:660
+#32 0x0000563b94340e40 in soft_siblings::guest_simd_state_crosses_every_boundary_in_one_process () at crates/carrick-vmm-soft/tests/soft_siblings.rs:696
+#33 soft_siblings::guest_simd_state_crosses_every_boundary_in_one_process::{closure#0} () at crates/carrick-vmm-soft/tests/soft_siblings.rs:695
+#34 core::ops::function::FnOnce::call_once<soft_siblings::guest_simd_state_crosses_every_boundary_in_one_process::{closure_env#0}, ()> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/core/src/ops/function.rs:250
+#35 0x0000563b944605ab in core::ops::function::FnOnce::call_once<fn() -> core::result::Result<(), alloc::string::String>, ()> () at library/core/src/ops/function.rs:250
+#36 test::__rust_begin_short_backtrace<core::result::Result<(), alloc::string::String>, fn() -> core::result::Result<(), alloc::string::String>> () at library/test/src/lib.rs:663
+#37 0x0000563b9446cf7b in test::run_test_in_process::{closure#0} () at library/test/src/lib.rs:686
+#38 core::panic::unwind_safe::{impl#23}::call_once<core::result::Result<(), alloc::string::String>, test::run_test_in_process::{closure_env#0}> () at library/core/src/panic/unwind_safe.rs:275
+#39 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>> () at library/std/src/panicking.rs:581
+#40 std::panicking::catch_unwind<core::result::Result<(), alloc::string::String>, core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>> () at library/std/src/panicking.rs:544
+#41 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>> () at library/std/src/panic.rs:359
+#42 test::run_test_in_process () at library/test/src/lib.rs:686
+#43 test::run_test::{closure#0} () at library/test/src/lib.rs:607
+#44 0x0000563b94468694 in test::run_test::{closure#1} () at library/test/src/lib.rs:637
+#45 std::sys::backtrace::__rust_begin_short_backtrace<test::run_test::{closure_env#1}, ()> () at library/std/src/sys/backtrace.rs:166
+#46 0x0000563b9446fb82 in std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure#0}<test::run_test::{closure_env#1}, ()> () at library/std/src/thread/lifecycle.rs:91
+#47 core::panic::unwind_safe::{impl#23}::call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>> () at library/core/src/panic/unwind_safe.rs:275
+#48 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()> () at library/std/src/panicking.rs:581
+#49 std::panicking::catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>> () at library/std/src/panicking.rs:544
+#50 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()> () at library/std/src/panic.rs:359
+#51 std::thread::lifecycle::spawn_unchecked::{closure#1}<test::run_test::{closure_env#1}, ()> () at library/std/src/thread/lifecycle.rs:89
+#52 core::ops::function::FnOnce::call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<test::run_test::{closure_env#1}, ()>, ()> () at library/core/src/ops/function.rs:250
+#53 0x0000563b94c275cf in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=()> + core::marker::Send), alloc::alloc::Global> () at library/alloc/src/boxed.rs:2249
+#54 std::sys::thread::unix::{impl#2}::new::thread_start () at library/std/src/sys/thread/unix.rs:118
+#55 0x00007f85b640e73b in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:448
+#56 0x00007f85b648c4f8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7f83925ff6c0 (LWP 1217575) "guest_simd_stat"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x0000563b94c0651b in std::sys::pal::unix::futex::futex_wait () at library/std/src/sys/pal/unix/futex.rs:73
+#2  std::sys::sync::condvar::futex::Condvar::wait_optional_timeout () at library/std/src/sys/sync/condvar/futex.rs:49
+#3  0x0000563b94561e39 in std::sync::poison::condvar::Condvar::wait_timeout<u64> (self=0x7f85a002c948, guard=..., dur=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sync/poison/condvar.rs:330
+#4  std::sync::poison::condvar::Condvar::wait_timeout_while<u64, carrick_softcpu_x86::apic::{impl#9}::wait_for_event_enrolled::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}, carrick_softcpu_x86::apic::{impl#9}::wait_for_event::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}>>> (self=0x7f85a002c948, guard=..., dur=..., condition=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sync/poison/condvar.rs:408
+#5  0x0000563b94555e2d in carrick_softcpu_x86::apic::ApicNode::wait_for_event_enrolled<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}, carrick_softcpu_x86::apic::{impl#9}::wait_for_event::{closure_env#0}<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}>> (self=0x7f85a002c8d0, timeout=..., ready=..., enrolled=...) at crates/carrick-softcpu-x86/src/apic.rs:737
+#6  carrick_softcpu_x86::apic::ApicNode::wait_for_event<carrick_softcpu_x86::apic::{impl#3}::wait_until::{closure_env#1}> (ready=..., self=<optimized out>, timeout=...) at crates/carrick-softcpu-x86/src/apic.rs:696
+#7  carrick_softcpu_x86::apic::{impl#3}::wait_until (self=0x7f85a0013680, deadline_tsc=..., tsc_hz=2000000000, kick=0x7f85a002c8d0, max_wait=..., ready=...) at crates/carrick-softcpu-x86/src/apic.rs:339
+#8  0x0000563b945614a9 in carrick_softcpu_x86::machine::wait_for_apic_event (cpu=<optimized out>, max_wait=..., wait_for_armed_timer=<optimized out>, host_kicked=...) at crates/carrick-softcpu-x86/src/machine.rs:522
+#9  0x0000563b944ff976 in carrick_softcpu_x86::machine::handle_cpu_exit<carrick_vmm_soft::memory::SoftCarrierMemory> (cpu=0x7f83925fdb88, mem=0x7f83925fe038, exit=..., hlt_wait_timeout=..., wait_for_armed_timer=true, host_kicked=...) at crates/carrick-softcpu-x86/src/machine.rs:564
+#10 0x0000563b94500a0e in carrick_softcpu_x86::machine::RunningMachine<carrick_vmm_soft::memory::SoftCarrierMemory>::run_chain<carrick_vmm_soft::memory::SoftCarrierMemory, carrick_vmm_soft::carrier::{impl#4}::run::{closure_env#5}> (self=<optimized out>, budget=256, host_kicked=..., retired=...) at crates/carrick-softcpu-x86/src/machine.rs:441
+#11 0x0000563b944eedf7 in carrick_vmm_soft::carrier::SoftRunner::run (self=0x7f83925fdad0, kicked=...) at crates/carrick-vmm-soft/src/carrier.rs:410
+#12 0x0000563b944fdff8 in carrick_vmm_soft::backend::{impl#4}::run_guest (self=0x7f83925fdad0) at crates/carrick-vmm-soft/src/backend.rs:184
+#13 0x0000563b944d2d1f in carrick_x86_cpl0_host::cpl0_boot::run_production_member<carrick_vmm_soft::backend::SoftCpuBackend> (cpu=0x7f83925fdad0, table=0x7f850cd91000, slot=1, actual_run=..., execution=<optimized out>) at crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:13381
+#14 0x0000563b945042a7 in carrick_vmm_soft::backend::{impl#5}::run (self=0x7f83925fdad0) at crates/carrick-vmm-soft/src/backend.rs:320
+#15 0x0000563b94368500 in carrick_x86_cpl0_host::carrier_cpu::{impl#5}::run<carrick_vmm_soft::backend::SoftCpuBackend> (self=0x7f83925fdad0, entry=...) at crates/carrick-x86-cpl0-host/src/carrier_cpu.rs:244
+#16 0x0000563b9436ed9a in carrick_hal::carrier::ArmedKick<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>>::run<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>> (self=0x2, cpu=0x7f83925fdad0) at crates/carrick-hal/src/carrier.rs:439
+#17 carrick_x86_cpl0_host::carrier_cpu::CarrierCpu<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>>::run_idle_peer<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>> (self=0x7f83925fdad0, armed=0x2) at crates/carrick-x86-cpl0-host/src/carrier_cpu.rs:779
+#18 0x0000563b94307723 in carrick_x86_cpl0_host::cpl0_boot::ProductionCpuLease<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm>::run_idle_peer<carrick_x86_cpl0_host::carrier_cpu::OwnedCpuIo<carrick_vmm_soft::backend::SoftCpuBackend>, carrick_vmm_soft::memory::SoftVm> (self=0x89, armed=0x2) at crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:7243
+#19 0x0000563b943e6834 in soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure#0} () at crates/carrick-vmm-soft/tests/soft_siblings.rs:818
+#20 std::sys::backtrace::__rust_begin_short_backtrace<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sys/backtrace.rs:166
+#21 0x0000563b9433d2d7 in std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure#0}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/thread/lifecycle.rs:91
+#22 core::panic::unwind_safe::{impl#23}::call_once<core::result::Result<(), alloc::string::String>, std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>>> (self=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/core/src/panic/unwind_safe.rs:275
+#23 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>>>, core::result::Result<(), alloc::string::String>> (data=<error reading variable: Cannot access memory at address 0x0>) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panicking.rs:581
+#24 std::panicking::catch_unwind<core::result::Result<(), alloc::string::String>, core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>>>> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panicking.rs:544
+#25 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>>>, core::result::Result<(), alloc::string::String>> (f=...) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/panic.rs:359
+#26 std::thread::lifecycle::spawn_unchecked::{closure#1}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/thread/lifecycle.rs:89
+#27 core::ops::function::FnOnce::call_once<std::thread::lifecycle::spawn_unchecked::{closure_env#1}<soft_siblings::run_production_c_fixture_diag_on::{closure#0}::{closure_env#0}, core::result::Result<(), alloc::string::String>>, ()> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/core/src/ops/function.rs:250
+#28 0x0000563b94c275cf in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=()> + core::marker::Send), alloc::alloc::Global> () at library/alloc/src/boxed.rs:2249
+#29 std::sys::thread::unix::{impl#2}::new::thread_start () at library/std/src/sys/thread/unix.rs:118
+#30 0x00007f85b640e73b in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:448
+#31 0x00007f85b648c4f8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7f85b637b180 (LWP 1217443) "ss-base"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x0000563b94c11476 in std::sys::pal::unix::futex::futex_wait () at library/std/src/sys/pal/unix/futex.rs:73
+#2  std::sys::sync::thread_parking::futex::Parker::park_timeout () at library/std/src/sys/sync/thread_parking/futex.rs:75
+#3  std::thread::thread::Thread::park_timeout () at library/std/src/thread/thread.rs:132
+#4  0x0000563b9446dc49 in std::sync::mpmc::context::Context::wait_until () at library/std/src/sync/mpmc/context.rs:133
+#5  std::sync::mpmc::list::{impl#3}::recv::{closure#1}<test::event::CompletedTest> () at library/std/src/sync/mpmc/list.rs:453
+#6  0x0000563b94477c6c in std::sync::mpmc::context::{impl#0}::with::{closure#0}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:49
+#7  std::sync::mpmc::context::{impl#0}::with::{closure#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:57
+#8  std::thread::local::LocalKey::try_with<core::cell::Cell<core::option::Option<std::sync::mpmc::context::Context>>, std::sync::mpmc::context::{impl#0}::with::{closure_env#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()>, ()> () at library/std/src/thread/local.rs:462
+#9  std::sync::mpmc::context::Context::with<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:53
+#10 std::sync::mpmc::list::Channel::recv<test::event::CompletedTest> () at library/std/src/sync/mpmc/list.rs:442
+#11 0x0000563b94484b14 in std::sync::mpmc::Receiver::recv_deadline<test::event::CompletedTest> () at library/std/src/sync/mpmc/mod.rs:1147
+#12 std::sync::mpmc::Receiver::recv_timeout<test::event::CompletedTest> () at library/std/src/sync/mpmc/mod.rs:1079
+#13 std::sync::mpsc::Receiver::recv_timeout<test::event::CompletedTest> () at library/std/src/sync/mpsc.rs:932
+#14 test::run_tests<test::console::run_tests_console::{closure_env#2}> () at library/test/src/lib.rs:456
+#15 test::console::run_tests_console () at library/test/src/console.rs:327
+#16 0x0000563b944730b9 in test::test_main_with_exit_callback<test::test_main::{closure_env#0}> () at library/test/src/lib.rs:160
+#17 test::test_main () at library/test/src/lib.rs:101
+#18 0x0000563b9447090b in test::test_main_static () at library/test/src/lib.rs:183
+#19 0x0000563b943e6756 in core::ops::function::FnOnce::call_once<fn(), ()> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/core/src/ops/function.rs:250
+#20 std::sys::backtrace::__rust_begin_short_backtrace<fn(), ()> (f=0x563bc618cfa8) at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/sys/backtrace.rs:166
+#21 0x0000563b9437519c in std::rt::lang_start::{closure#0}<()> () at /rustc/ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96/library/std/src/rt.rs:206
+#22 0x0000563b94c1d0b4 in core::ops::function::impls::{impl#2}::call_once<(), (dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe)> () at library/core/src/ops/function.rs:287
+#23 std::panicking::catch_unwind::do_call<&(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe), i32> () at library/std/src/panicking.rs:581
+#24 std::panicking::catch_unwind<i32, &(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe)> () at library/std/src/panicking.rs:544
+#25 std::panic::catch_unwind<&(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe), i32> () at library/std/src/panic.rs:359
+#26 std::rt::lang_start_internal::{closure#0} () at library/std/src/rt.rs:175
+#27 std::panicking::catch_unwind::do_call<std::rt::lang_start_internal::{closure_env#0}, isize> () at library/std/src/panicking.rs:581
+#28 std::panicking::catch_unwind<isize, std::rt::lang_start_internal::{closure_env#0}> () at library/std/src/panicking.rs:544
+#29 std::panic::catch_unwind<std::rt::lang_start_internal::{closure_env#0}, isize> () at library/std/src/panic.rs:359
+#30 std::rt::lang_start_internal () at library/std/src/rt.rs:171
+#31 0x0000563b9434e754 in main ()
+#32 0x00007f85b63a5ca8 in __libc_start_call_main (main=main@entry=0x563b9434e720 <main>, argc=argc@entry=1, argv=argv@entry=0x7fff4ad94478) at ../sysdeps/nptl/libc_start_call_main.h:58
+#33 0x00007f85b63a5d65 in __libc_start_main_impl (main=0x563b9434e720 <main>, argc=1, argv=0x7fff4ad94478, init=<optimized out>, fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fff4ad94468) at ../csu/libc-start.c:360
+#34 0x0000563b941dfa51 in _start ()
+[Inferior 1 (process 1217443) detached]

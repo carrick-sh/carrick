@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'guest_simd_state_crosses_every_boundary_in_one_process' (1200030) panicked at crates/carrick-vmm-soft/tests/soft_siblings.rs:871:58:
+root run: Hypervisor("soft carrier stopped: Some(StepBudget { rip: 4199797 }) (rip=0x401575 cpl=3 cr3=0x4e03000 blocks=400000000 hot of last 512: [0x401575 x 512])")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test guest_simd_state_crosses_every_boundary_in_one_process ... FAILED
+
+failures:
+
+failures:
+    guest_simd_state_crosses_every_boundary_in_one_process
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 4.21s
+

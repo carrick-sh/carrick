@@ -1,0 +1,26 @@
+
+running 21 tests
+test guest_simd_state_crosses_signal_delivery_and_sigreturn ... ok
+test guest_simd_state_reaches_the_fxsave_and_xsave_images ... ok
+test soft_runner_counter_reads_include_chained_and_sibling_blocks ... ok
+test per_seat_apic_id_and_per_seat_kick ... ok
+test soft_x86_boot_publishes_carrier_frequency_before_cpl0 ... ok
+test soft_x86_armed_kick_before_entry_retires_nothing ... ok
+test soft_x86_one_cpu_worker_handoff ... ok
+test soft_x86_production_boot_uses_topology_count ... ok
+test soft_x86_production_boot_reaches_three_four_and_eight_cpus ... ok
+test guest_simd_state_crosses_fork ... ok
+test peer_code_write_invalidates_cached_instruction_and_executes_new_bytes ... ok
+test guest_simd_state_crosses_every_boundary_in_one_process ... ok
+test guest_simd_state_crosses_thread_switches ... ok
+test two_views_one_host_write_retranslates_both ... ok
+test chained_blocks_are_unlinked_under_a_concurrent_munmap_and_mmap ... ok
+test two_threads_on_one_exposed_cpu_fail_with_single_apic_and_one_vcpu ... ok
+test cow_break_of_an_executed_page_retranslates_on_two_live_cpus ... ok
+test two_threads_execute_in_parallel_on_soft_x86 ... ok
+test two_threads_observe_monotonic_clock_through_chained_code ... ok
+test two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read ... ok
+test two_soft_vcpus_agree_on_clock_monotonic_under_block_floor ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+

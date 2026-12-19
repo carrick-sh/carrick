@@ -1,0 +1,438 @@
+   4 carrick_el1::isa::futex_grant_observation [isa.rs:125] <- <carrick_core_abi::mm::residency::FrameGrantReside..
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:125] <- carrick_core_abi::mm::residency::FrameGrantResiden..
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:125] <- carrick_el1::isa::futex_grant_observation
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:128] <- carrick_el1::isa::futex_grant_observation
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:126] <- carrick_el1::isa::futex_grant_observation
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:129] <- carrick_el1::isa::futex_grant_observation
+   1 carrick_el1::isa::futex_grant_observation [isa.rs:?] <- carrick_el1::isa::futex_grant_observation
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:4753] <- carrick_sched_core::ZoneTables<C>::enqueue_observe..
+   2 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:4764] <- carrick_sched_core::ZoneTables<C>::alloc_bit
+   2 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:?] <- carrick_sched_core::ZoneTables<C>::enqueue_observe..
+   1 carrick_sched_core::FutexEnrollmentWords::store [lib.rs:156] <- carrick_sched_core::FutexEnrollmentWords::store
+   1 carrick_sched_core::FutexEnrollmentWords::store [lib.rs:157] <- carrick_sched_core::FutexEnrollmentWords::store
+   2 carrick_sched_core::FutexEnrollmentWords::store [option.rs:?] <- carrick_sched_core::FutexEnrollmentWords::store
+   1 carrick_sched_core::FutexEnrollmentWords::store [lib.rs:168] <- core::sync::atomic::atomic_store
+   1 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:?] <- carrick_sched_core::ZoneTables<C>::enqueue_observe..
+   1 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:4782] <- carrick_sched_core::ZoneTables<C>::link_tail
+   1 carrick_sched_core::ZoneTables<C>::enqueue_observed [lib.rs:4782] <- core::sync::atomic::atomic_store
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- carrick_el1_linux::native_process_runtime::futex::..
+   1 carrick_el1_linux::native_process_runtime::RegistryPointer<M,C>::get [native_process_runtime.rs:3489] <- carrick_el1_linux::native_process_runtime::Registr..
+   1 carrick_el1_linux::native_process_runtime::RegistryPointer<M,C>::get [native_process_runtime.rs:3490] <- carrick_el1_linux::native_process_runtime::Registr..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- core::option::Option<T>::is_some_and
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:229] <- <carrick_el1_linux::native_process_runtime::futex:..
+   2 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_el1_linux::native_process_runtime::NativeP..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <core::ptr::non_null::NonNull<T> as core::cmp::Par..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- core::tuple::<impl core::cmp::Ord for (V,U,T)>::cm..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <u32 as core::cmp::Ord>::cmp
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <u64 as core::cmp::Ord>::cmp
+   3 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- alloc::collections::btree::search::<impl alloc::co..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_el1_linux::native_process_runtime::NativeP..
+   1 alloc::collections::btree::map::BTreeMap<K,V,A>::get [map.rs:722] <- core::option::Option<T>::as_ref
+   2 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_el1_linux::native_process_runtime::NativeP..
+   1 carrick_el1_abi::thread_lifecycle::ThreadControlSlot::host_exit_reques.. [thread_lifecycle.rs:1171] <- carrick_el1_abi::thread_lifecycle::ThreadControlSl..
+   1 carrick_core::lifecycle::MemberExitCustody::host_exit_requested [lifecycle.rs:292] <- carrick_core::lifecycle::MemberExitCustody::host_e..
+   4 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_el1_linux::native_process_runtime::NativeP..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <i32 as core::cmp::Ord>::cmp
+   2 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- alloc::collections::btree::search::<impl alloc::co..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <carrick_el1_linux::process_owner::GuestTask<C,U,N..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- <u64 as core::cmp::PartialEq>::eq
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- core::sync::atomic::atomic_load
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:?] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 carrick_el1_abi::thread_lifecycle::ThreadControlSlot::blocked [thread_lifecycle.rs:1008] <- carrick_el1_abi::thread_lifecycle::ThreadControlSl..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_signal_core::SignalSet::without
+   1 carrick_el1_linux::native_process_signals::NativeProcessSignals<T>::de.. [native_process_signals.rs:650] <- carrick_el1_linux::native_process_signals::NativeP..
+   1 carrick_el1_linux::native_process_signals::NativeProcessSignals<T>::de.. [native_process_signals.rs:657] <- carrick_el1_linux::native_process_signals::NativeP..
+   1 carrick_el1_linux::native_process_signals::NativeProcessSignals<T>::de.. [native_process_signals.rs:658] <- carrick_signal_core::SignalSet::union
+   1 carrick_el1_linux::native_process_signals::NativeProcessSignals<T>::de.. [native_process_signals.rs:675] <- alloc::raw_vec::RawVecInner<A>::non_null
+   1 carrick_el1_linux::native_process_signals::NativeProcessSignals<T>::de.. [native_process_signals.rs:676] <- core::sync::atomic::atomic_store
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- carrick_el1_linux::native_process_signals::NativeP..
+   1 <carrick_el1_linux::native_process_runtime::futex::Adapter<M,C,S> as c.. [futex.rs:230] <- core::sync::atomic::atomic_store
+   2 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- carrick_sched_core::ZoneTables<C>::set_deadline
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:312] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:?] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::record_binding [entry.rs:219] <- carrick_core::entry::record_binding
+   1 carrick_sched_core::occupancy::Occupancy::running_raw [occupancy.rs:198] <- carrick_sched_core::occupancy::Occupancy::running_..
+   1 carrick_core::entry::record_binding [entry.rs:230] <- carrick_core::entry::record_binding
+   1 carrick_sched_core::ZoneSlot::current [lib.rs:2162] <- carrick_sched_core::ZoneSlot::current
+   1 carrick_core::entry::record_binding [entry.rs:?] <- carrick_core::entry::record_binding
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:320] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:320] <- <core::ptr::non_null::NonNull<T> as core::cmp::Par..
+   4 carrick_core::entry::publish_handoff_park_with [entry.rs:320] <- <carrick_core_abi::entry::EntryRecordBinding<C> as..
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:?] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:321] <- carrick_sched_core::ZoneTables<C>::record
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:?] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::record::ZoneRecord<C>::deadlin..
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- core::sync::atomic::atomic_load
+   2 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::Claim::decode
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::ZoneTables<C>::publish_guest_p..
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::record::ZoneRecord<C>::clear_o..
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- core::sync::atomic::atomic_store
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::ZoneTables<C>::publish_guest_p..
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::Claim::encode
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:327] <- carrick_sched_core::ZoneTables<C>::publish_guest_p..
+   1 carrick_core::entry::publish_handoff_park_with [lib.rs:?] <- carrick_core::entry::publish_handoff_park_with
+   1 carrick_core::entry::publish_handoff_park_with [entry.rs:349] <- carrick_core::entry::publish_handoff_park_with
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- carrick_core::entry::publish_handoff_park
+   1 carrick_el1_linux::native_process_runtime::NativeProcessService::send_.. [native_process_runtime.rs:1399] <- carrick_el1_linux::native_process_runtime::NativeP..
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2308] <- core::sync::atomic::atomic_swap
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2311] <- core::sync::atomic::atomic_load
+   1 carrick_el1_linux::native_process_runtime::NativeProcessService::send_.. [native_process_runtime.rs:1402] <- carrick_el1_linux::native_process_runtime::NativeP..
+   3 carrick_el1_linux::native_process_runtime::NativeProcessService::send_.. [native_process_runtime.rs:1402] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 carrick_el1_linux::native_process_runtime::NativeProcessService::send_.. [native_process_runtime.rs:1405] <- carrick_el1_linux::native_process_runtime::NativeP..
+   2 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- <carrick_el1_linux::native_process_runtime::futex:..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- carrick_sched_core::ZoneTables<C>::clear_current
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13395] <- carrick_el1_linux::native_process_runtime::futex::..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13396] <- <carrick_el1_linux::native_process_runtime::Native..
+   1 <carrick_el1_linux::dispatch::El1PendingFamilies<F,C,U,G,Context> as c.. [dispatch.rs:4944] <- <carrick_el1_linux::dispatch::El1PendingFamilies<F..
+   1 carrick_el1_linux::dispatch::futex_lifecycle_effect [dispatch.rs:54] <- carrick_personality_linux::lifecycle::lifecycle_ef..
+   1 carrick_el1_linux::dispatch::futex_lifecycle_effect [lifecycle.rs:?] <- carrick_el1_linux::dispatch::futex_lifecycle_effec..
+   1 <carrick_el1_linux::dispatch::El1PendingFamilies<F,C,U,G,Context> as c.. [dispatch.rs:4944] <- <carrick_el1_linux::dispatch::El1PendingFamilies<F..
+   1 carrick_el1_linux::dispatch::dispatch_syscall_with_native [dispatch.rs:3756] <- carrick_personality_linux::dispatch::serve_family
+   1 carrick_el1_linux::dispatch::dispatch_syscall_with_native [dispatch.rs:3756] <- carrick_personality_linux::dispatch::dispatch
+   1 carrick_el1_linux::dispatch::dispatch_syscall_with_native [dispatch.rs:3756] <- <carrick_personality_linux::dispatch::FamilyComple..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1795] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [option.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- <&mut T as core::ops::deref::DerefMut>::deref_mut
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13531] <- <carrick_el1_linux::native_process_runtime::Native..
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13579] <- <carrick_el1_linux::native_process_runtime::Native..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- core::option::Option<T>::as_mut
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- <&mut T as core::ops::deref::DerefMut>::deref_mut
+   1 <carrick_x86_cpl0::anonymous::X86AnonymousVenue as carrick_personality.. [anonymous.rs:496] <- <carrick_x86_cpl0::anonymous::X86AnonymousVenue as..
+   2 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- core::option::Option<T>::and_then
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- <&mut T as core::ops::deref::DerefMut>::deref_mut
+   1 <carrick_el1_linux::native_process_runtime::NativeProcessEntry<M,C,S> .. [native_process_runtime.rs:13580] <- <carrick_el1_linux::native_process_runtime::Native..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1797] <- core::option::Option<T>::or_else
+   1 carrick_personality_linux::dispatch::finish [option.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1798] <- <carrick_core_abi::entry::SnapshotGeneration as co..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1798] <- <core::ptr::non_null::NonNull<T> as core::cmp::Par..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1798] <- carrick_core::entry::handoff
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1798] <- core::option::Option<T>::is_some_and
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1798] <- <core::ptr::non_null::NonNull<T> as core::cmp::Par..
+   1 carrick_personality_linux::dispatch::finish [non_null.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1815] <- carrick_personality_linux::dispatch::finish
+   2 carrick_personality_linux::dispatch::finish [dispatch.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1825] <- <carrick_personality_linux::dispatch::FamilyComple..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1827] <- carrick_personality_linux::dispatch::finish
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1908] <- carrick_personality_linux::dispatch::finish
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1914] <- carrick_el1_linux::dispatch::El1PendingFamilies<F,..
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   1 carrick_personality_linux::dispatch::finish [dispatch.rs:1914] <- core::ops::function::FnOnce::call_once
+   3 carrick_personality_linux::dispatch::finish [dispatch.rs:?] <- carrick_personality_linux::dispatch::finish
+   1 carrick_el1_linux::dispatch::dispatch_syscall_with_native [dispatch.rs:3764] <- carrick_el1_linux::dispatch::dispatch_syscall_with..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:1977] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 carrick_personality_linux::signal::signal_delivery_before_work [signal.rs:270] <- carrick_personality_linux::signal::signal_delivery..
+   1 carrick_personality_linux::signal::signal_delivery_before_work [signal.rs:?] <- carrick_personality_linux::signal::signal_delivery..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2311] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [signal_delivery.rs:?] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2324] <- core::ptr::drop_in_place<core::option::Option<carr..
+   1 <core::sync::atomic::Atomic<u32> as carrick_core::cancellation::Cancel.. [cancellation.rs:46] <- <core::sync::atomic::Atomic<u32> as carrick_core::..
+   1 <core::sync::atomic::Atomic<u32> as carrick_core::cancellation::Cancel.. [cancellation.rs:47] <- core::sync::atomic::atomic_load
+   1 core::ptr::drop_in_place<carrick_el1_linux::native_process_runtime::Na.. [mod.rs:810] <- carrick_core::lifecycle::finish_member_word
+   1 <core::sync::atomic::Atomic<u32> as carrick_core::cancellation::Cancel.. [cancellation.rs:49] <- <core::sync::atomic::Atomic<u32> as carrick_core::..
+   2 <core::sync::atomic::Atomic<u32> as carrick_core::cancellation::Cancel.. [cancellation.rs:56] <- core::sync::atomic::atomic_compare_exchange
+   1 core::ptr::drop_in_place<carrick_el1_linux::native_process_runtime::Na.. [mod.rs:810] <- carrick_core::lifecycle::finish_member_word
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- __rustc::__rust_dealloc
+   2 __rustc::__rust_dealloc [alloc.rs:614] <- carrick_el1::lock::SpinLock<T>::lock_irqsave
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate [capacity.rs:639] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate_with_met.. [capacity.rs:474] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate [capacity.rs:640] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_el1_abi::capacity_census::KernelHeapGauge::publish [capacity_census.rs:555] <- carrick_el1_abi::capacity_census::KernelHeapGauge:..
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- core::sync::atomic::atomic_store
+   1 core::ptr::drop_in_place<carrick_el1_linux::native_process_runtime::Na.. [mod.rs:810] <- core::ptr::drop_in_place<carrick_el1_linux::native..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2324] <- alloc::alloc::dealloc_nonnull
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- __rustc::__rust_dealloc
+   2 __rustc::__rust_dealloc [alloc.rs:614] <- carrick_el1::lock::SpinLock<T>::lock_irqsave
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate [capacity.rs:639] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate_with_met.. [capacity.rs:474] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate_with_met.. [capacity.rs:528] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_core::mm::capacity::MetadataAllocatorCore::deallocate [capacity.rs:640] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- carrick_core::mm::capacity::MetadataAllocatorCore:..
+   1 carrick_el1_abi::capacity_census::KernelHeapGauge::publish [capacity_census.rs:555] <- carrick_el1_abi::capacity_census::KernelHeapGauge:..
+   1 __rustc::__rust_dealloc [alloc.rs:614] <- core::sync::atomic::atomic_store
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2324] <- core::sync::atomic::atomic_sub
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2342] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   2 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:?] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 carrick_x86_enter [lib.rs:53] <- carrick_x86_carrier::entry::carrier_enter
+   1 carrick_x86_enter [lib.rs:?] <- carrick_x86_enter
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2402] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2403] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   2 carrick_x86_enter [lib.rs:53] <- carrick_x86_carrier::settle_owed_before_switch
+   1 carrick_el1_abi::entry_state::LinuxTaskState::served_boundary_pending [entry_state.rs:96] <- carrick_el1_abi::entry_state::LinuxTaskState::serv..
+   1 carrick_x86_enter [lib.rs:53] <- carrick_x86_carrier::settle_owed_before_switch
+   2 carrick_x86_enter [lib.rs:53] <- carrick_x86_carrier::entry::carrier_enter
+   1 <carrick_x86_carrier::entry::user_fault_gate::GateGuard as core::ops::.. [entry.rs:258] <- <carrick_x86_carrier::entry::user_fault_gate::Gate..
+   1 <carrick_x86_carrier::entry::user_fault_gate::GateGuard as core::ops::.. [entry.rs:262] <- carrick_el1::isa::x86::interrupts::hardware::mask_..
+   1 <carrick_x86_carrier::entry::user_fault_gate::GateGuard as core::ops::.. [entry.rs:266] <- carrick_el1::isa::x86::interrupts::hardware::resto..
+   2 carrick_x86_enter [lib.rs:53] <- carrick_x86_carrier::entry::carrier_enter
+   1 <carrick_x86_cpl0::linux_personality::LinuxPersonality as carrick_x86_.. [linux_personality.rs:2378] <- <carrick_x86_cpl0::linux_personality::LinuxPersona..
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:23] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:29] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_x86_carrier::entry::leave_user_page_fault [entry.rs:326] <- carrick_x86_carrier::entry::leave_user_page_fault
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:32] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_x86_carrier::native_execution::task [native_execution.rs:20] <- carrick_x86_carrier::native_execution::task
+   1 carrick_x86_carrier::native_execution::task [native_execution.rs:22] <- carrick_x86_carrier::native_execution::task
+   1 carrick_x86_carrier::native_execution::task [native_execution.rs:27] <- carrick_x86_carrier::native_execution::task
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:32] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:33] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::leave_slot [cpu_time.rs:132] <- carrick_sched_core::cpu_time::ZoneCpuLedger::leave..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:184] <- carrick_guest_arch::SlotId::index
+   2 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:?] <- carrick_sched_core::cpu_time::ZoneCpuLedger::trans..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:230] <- carrick_sched_core::cpu_time::ZoneCpuLedger::trans..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:?] <- carrick_sched_core::cpu_time::ZoneCpuLedger::trans..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:262] <- core::sync::atomic::atomic_store
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::leave_slot [cpu_time.rs:134] <- carrick_sched_core::cpu_time::ZoneCpuLedger::leave..
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:52] <- carrick_x86_cpl0::native_execution::settle_current..
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   2 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:52] <- carrick_x86_carrier::settle_owed_before_switch
+   1 carrick_el1_abi::entry_state::LinuxTaskState::served_boundary_pending [entry_state.rs:96] <- carrick_el1_abi::entry_state::LinuxTaskState::serv..
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:52] <- carrick_x86_carrier::settle_owed_before_switch
+   1 carrick_x86_cpl0::native_execution::schedule [entry.rs:?] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_x86_cpl0::native_execution::schedule [native_execution.rs:57] <- carrick_x86_cpl0::native_execution::schedule
+   1 carrick_sched_core::idle::idle_pass [idle.rs:129] <- carrick_sched_core::idle::idle_pass
+   3 carrick_sched_core::idle::idle_pass [idle.rs:134] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_el1::isa::x86::interrupt::deliver_owed_resched [interrupt.rs:980] <- carrick_el1::isa::x86::interrupt::deliver_owed_res..
+   1 carrick_el1::isa::x86::interrupt::resend_owed [interrupt.rs:996] <- carrick_el1::isa::x86::interrupt::resend_owed
+   1 carrick_el1::isa::x86::interrupt::deliver_owed_resched [interrupt.rs:982] <- carrick_el1::isa::x86::interrupt::deliver_owed_res..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:140] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:542] <- carrick_x86_cpl0::native_execution::expire_timers
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:544] <- alloc::collections::btree::map::BTreeMap<K,V,A>::i..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:?] <- carrick_x86_cpl0::native_execution::expire_timers
+   1 carrick_sched_core::timer_index::Index::heap_len [timer_index.rs:384] <- carrick_sched_core::timer_index::Index::heap_len
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:550] <- carrick_sched_core::ZoneTables<C>::carrier_deadlin..
+   2 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:552] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1328] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1329] <- core::sync::atomic::atomic_load
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1331] <- core::option::Option<T>::ok_or
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:553] <- core::result::Result<T,E>::unwrap_or_else
+   1 carrick_x86_cpl0::native_execution::expire_timers [result.rs:?] <- carrick_x86_cpl0::native_execution::expire_timers
+   1 carrick_sched_core::process_alarm::ProcessAlarmWord::claim [process_alarm.rs:57] <- carrick_sched_core::process_alarm::ProcessAlarmWor..
+   1 carrick_sched_core::process_alarm::ProcessAlarmWord::claim [process_alarm.rs:?] <- carrick_sched_core::process_alarm::ProcessAlarmWor..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- carrick_sched_core::ZoneTables<C>::expire_timer
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:393] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_sched_core::timer_index::Index::lock [timer_index.rs:105] <- carrick_sched_core::timer_index::Index::lock
+   1 carrick_sched_core::timer_index::Index::lock [timer_index.rs:117] <- carrick_sched_core::timer_index::Index::lock
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:?] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_sched_core::timer_index::Index::minimum [lib.rs:?] <- carrick_sched_core::timer_index::Index::minimum
+   1 <carrick_sched_core::timer_index::Guard as core::ops::drop::Drop>::dro.. [timer_index.rs:87] <- <carrick_sched_core::timer_index::Guard as core::o..
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:406] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- core::option::Option<T>::filter
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- carrick_sched_core::ZoneTables<C>::expire_timer_an..
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:393] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_sched_core::timer_index::Index::lock [timer_index.rs:105] <- carrick_sched_core::timer_index::Index::lock
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:?] <- carrick_sched_core::timer_index::Index::minimum
+   1 <carrick_sched_core::timer_index::Guard as core::ops::drop::Drop>::dro.. [timer_index.rs:87] <- <carrick_sched_core::timer_index::Guard as core::o..
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:406] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- core::option::Option<T>::map
+   1 carrick_sched_core::process_alarm::ProcessAlarmWord::due [process_alarm.rs:48] <- carrick_sched_core::process_alarm::ProcessAlarmWor..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- core::option::Option<T>::map
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:556] <- carrick_sched_core::ZoneTables<C>::hardware_deadli..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:573] <- core::option::Option<T>::map
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2308] <- core::sync::atomic::atomic_swap
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:567] <- carrick_el1::substrate::sched::object_wait::delive..
+   3 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:567] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:570] <- <carrick_sched_core::WakeEffects as core::default:..
+   4 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:570] <- <carrick_sched_core::WakeEffects as core::cmp::Par..
+   1 memcmp [macros.rs:415] <- memcmp
+   1 memcmp [macros.rs:416] <- <compiler_builtins::mem::impls::compare_bytes::{cl..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:570] <- <T as core::array::equality::SpecArrayEq<U,_>>::sp..
+   1 carrick_x86_cpl0::native_execution::expire_timers [object_wait.rs:?] <- carrick_x86_cpl0::native_execution::expire_timers
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1333] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [context.rs:?] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1343] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:?] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   2 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [interrupt.rs:1367] <- carrick_el1::isa::x86::interrupts::hardware::arm_t..
+   1 carrick_el1::isa::x86::interrupt::<impl carrick_guest_arch::InterruptB.. [mod.rs:?] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:573] <- core::result::Result<T,E>::unwrap_or_else
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:573] <- carrick_x86_cpl0::native_execution::set_slot_timer
+   1 carrick_sched_core::ZoneSlot::set_timer_cval [lib.rs:2244] <- carrick_sched_core::ZoneSlot::set_timer_cval
+   1 carrick_x86_cpl0::native_execution::expire_timers [native_execution.rs:574] <- carrick_x86_cpl0::native_execution::expire_timers
+   1 carrick_sched_core::idle::idle_pass [idle.rs:140] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:140] <- carrick_sched_core::ZoneTables<C>::process_alarm_p..
+   1 carrick_sched_core::process_alarm::ProcessAlarmWord::pending [process_alarm.rs:75] <- carrick_sched_core::process_alarm::ProcessAlarmWor..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:140] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_sched_core::idle::idle_pass [result.rs:?] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::ZoneSlot::has_pending_switch_in [lib.rs:2166] <- carrick_sched_core::ZoneSlot::has_pending_switch_i..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:143] <- carrick_sched_core::ZoneTables<C>::take_idle_work
+   1 carrick_sched_core::idle::idle_pass [idle.rs:143] <- carrick_sched_core::ZoneTables<C>::enter_idle
+   1 carrick_sched_core::ZoneSlot::has_pending_switch_in [lib.rs:2166] <- carrick_sched_core::ZoneSlot::has_pending_switch_i..
+   2 carrick_sched_core::idle::idle_pass [idle.rs:143] <- carrick_sched_core::ZoneTables<C>::switch_in_full
+   1 carrick_sched_core::ZoneTables<C>::runnable_head [lib.rs:6106] <- carrick_sched_core::ZoneTables<C>::runnable_head
+   1 carrick_sched_core::idle::idle_pass [idle.rs:143] <- <core::option::Option<T> as core::ops::try_trait::..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:143] <- carrick_sched_core::ZoneTables<C>::switch_in_full
+   1 carrick_sched_core::ZoneTables<C>::steal [lib.rs:7778] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::ZoneSlot::has_pending_switch_in [lib.rs:2166] <- carrick_sched_core::ZoneSlot::has_pending_switch_i..
+   1 carrick_sched_core::ZoneTables<C>::steal [lib.rs:7779] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::ZoneTables<C>::steal [lib.rs:?] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::ZoneTables<C>::steal [macros.rs:?] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::ZoneTables<C>::steal [lib.rs:7782] <- <core::iter::adapters::enumerate::Enumerate<I> as ..
+   1 carrick_sched_core::ZoneTables<C>::steal [macros.rs:?] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::ZoneTables<C>::steal [lib.rs:?] <- carrick_sched_core::ZoneTables<C>::steal
+   1 carrick_sched_core::idle::idle_pass [idle.rs:144] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2308] <- core::sync::atomic::atomic_swap
+   1 carrick_sched_core::idle::idle_pass [idle.rs:144] <- carrick_el1::substrate::sched::object_wait::delive..
+   3 carrick_sched_core::idle::idle_pass [idle.rs:144] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:?] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::idle::idle_pass [idle.rs:156] <- carrick_sched_core::idle::idle_pass
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:443] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:445] <- carrick_el1::isa::x86::interrupt::<impl carrick_gu..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::leave_slot [cpu_time.rs:132] <- carrick_sched_core::cpu_time::ZoneCpuLedger::leave..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [atomic.rs:?] <- carrick_sched_core::cpu_time::ZoneCpuLedger::trans..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:241] <- carrick_sched_core::cpu_time::ZoneCpuLedger::trans..
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::transition [cpu_time.rs:262] <- core::sync::atomic::atomic_store
+   1 carrick_sched_core::cpu_time::ZoneCpuLedger::leave_slot [cpu_time.rs:134] <- carrick_sched_core::cpu_time::ZoneCpuLedger::leave..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:448] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   2 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:448] <- carrick_x86_carrier::settle_owed_before_switch
+   1 carrick_el1_abi::entry_state::LinuxTaskState::served_boundary_pending [entry_state.rs:96] <- carrick_el1_abi::entry_state::LinuxTaskState::serv..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:448] <- carrick_x86_carrier::settle_owed_before_switch
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:449] <- carrick_x86_cpl0::native_process::leave_space
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:153] <- carrick_x86_carrier::native_execution::leave_space
+   1 carrick_sched_core::spaces::AddressSpaces::idle_ttbr [spaces.rs:1307] <- carrick_sched_core::spaces::AddressSpaces::idle_tt..
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- carrick_x86_carrier::native_execution::park_on_mai..
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- carrick_guest_arch::RootGpa::page_aligned
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- carrick_x86_carrier::native_execution::park_on_mai..
+   1 carrick_el1::isa::x86::mmu::hardware_live_root [mmu.rs:112] <- carrick_el1::isa::x86::mmu::hardware_live_root
+   1 carrick_el1::isa::x86::mmu::hardware_live_root [mmu.rs:113] <- carrick_el1::isa::x86::context::current_cpu_bindin..
+   2 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- <core::option::Option<T> as core::cmp::PartialEq>:..
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- carrick_x86_carrier::native_execution::park_on_mai..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:204] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:205] <- carrick_el1::isa::x86::context::current_cpu_bindin..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:205] <- core::sync::atomic::atomic_load
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:205] <- carrick_el1::isa::x86::mmu::live_root
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:?] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:209] <- carrick_el1_abi::x86_cpl0_table_alias
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:209] <- core::option::Option<T>::ok_or
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [option.rs:?] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:210] <- carrick_el1_abi::x86_cpl0_table_alias
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:210] <- <u64>::checked_add
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [option.rs:?] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:18] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   2 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   2 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   2 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   2 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- <carrick_mmu_core::x86::owner_mmu::X86Mmu as carri..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:19] <- core::iter::range::<impl core::iter::traits::itera..
+   1 carrick_mmu_core::x86::owner_mmu::maintenance_root_matches [owner_mmu.rs:?] <- carrick_mmu_core::x86::owner_mmu::maintenance_root..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:208] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:214] <- carrick_el1::isa::x86::context::current_cpu_bindin..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:215] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   2 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:217] <- <usize as core::slice::index::SliceIndex<[T]>>::ge..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:234] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:235] <- core::sync::atomic::atomic_umax
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:235] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:238] <- core::sync::atomic::atomic_umax
+   6 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:234] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:?] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:242] <- core::sync::atomic::atomic_store
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:326] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:331] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:331] <- core::ptr::non_null::NonNull<T>::add
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:332] <- core::sync::atomic::atomic_load
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:331] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:331] <- core::ptr::non_null::NonNull<T>::add
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:331] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 <core::slice::iter::Iter<T> as core::iter::traits::iterator::Iterator>.. [macros.rs:?] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:247] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:251] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_el1::isa::x86::interrupt::install_maintenance_root [interrupt.rs:257] <- carrick_el1::isa::x86::interrupt::install_maintena..
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- core::result::Result<T,E>::is_ok
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:157] <- carrick_sched_core::occupancy::ExecutionSlot::zone
+   1 carrick_sched_core::occupancy::Occupancy::running_raw [occupancy.rs:198] <- carrick_sched_core::occupancy::Occupancy::running_..
+   1 carrick_sched_core::occupancy::Occupancy::running_raw [occupancy.rs:199] <- core::sync::atomic::atomic_load
+   2 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:157] <- carrick_sched_core::ZoneTables<C>::release_space
+   1 carrick_sched_core::occupancy::Occupancy::replace [occupancy.rs:163] <- carrick_sched_core::occupancy::Occupancy::replace
+   1 carrick_sched_core::occupancy::Occupancy::replace [occupancy.rs:166] <- core::sync::atomic::atomic_compare_exchange
+   1 carrick_sched_core::occupancy::Occupancy::replace [occupancy.rs:171] <- carrick_sched_core::occupancy::Occupancy::replace
+   1 carrick_sched_core::occupancy::Occupancy::replace [occupancy.rs:174] <- carrick_sched_core::occupancy::Occupancy::replace
+   1 carrick_sched_core::occupancy::Occupancy::replace [occupancy.rs:180] <- carrick_sched_core::occupancy::Occupancy::replace
+   2 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:157] <- carrick_sched_core::ZoneTables<C>::release_space
+   1 carrick_sched_core::spaces::AddressSpaces::find [spaces.rs:1318] <- carrick_sched_core::spaces::AddressSpaces::find
+   1 carrick_sched_core::spaces::AddressSpaces::find [spaces.rs:?] <- carrick_sched_core::spaces::AddressSpaces::find
+   1 carrick_sched_core::spaces::AddressSpaces::find [spaces.rs:1324] <- carrick_sched_core::spaces::AddressSpaces::find
+   1 carrick_sched_core::spaces::AddressSpaces::find [spaces.rs:1327] <- carrick_sched_core::spaces::AddressSpaces::find
+   1 carrick_sched_core::spaces::AddressSpaces::find [spaces.rs:?] <- carrick_sched_core::spaces::AddressSpaces::find
+   2 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:157] <- carrick_sched_core::ZoneTables<C>::release_space
+   1 carrick_sched_core::spaces::AddressSpaces::gate [spaces.rs:1533] <- carrick_sched_core::spaces::SpaceIndex::index
+   1 carrick_sched_core::spaces::AddressSpaces::gate [spaces.rs:1533] <- carrick_sched_core::spaces::AddressSpaces::entry
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:157] <- carrick_sched_core::ZoneTables<C>::release_space
+   1 carrick_x86_carrier::native_execution::leave_space [native_execution.rs:156] <- carrick_x86_carrier::native_execution::park_on_mai..
+   2 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:449] <- carrick_x86_cpl0::native_process::leave_space
+   1 carrick_x86_cpl0::native_process::notify_drained_shootdowns [native_process.rs:96] <- carrick_x86_cpl0::native_process::notify_drained_s..
+   1 carrick_x86_cpl0::native_process::notify_drained_shootdowns [native_process.rs:97] <- alloc::collections::btree::map::BTreeMap<K,V,A>::i..
+   1 carrick_x86_cpl0::native_process::notify_drained_shootdowns [native_process.rs:100] <- carrick_x86_cpl0::native_process::notify_drained_s..
+   1 carrick_el1::isa::x86::interrupt::take_shootdown_drained [interrupt.rs:56] <- carrick_el1::isa::x86::interrupt::take_shootdown_d..
+   1 carrick_el1::isa::x86::interrupt::take_shootdown_drained [interrupt.rs:57] <- <usize as core::slice::index::SliceIndex<[T]>>::ge..
+   1 carrick_el1::isa::x86::interrupt::take_shootdown_drained [interrupt.rs:?] <- carrick_el1::isa::x86::interrupt::take_shootdown_d..
+   1 carrick_x86_cpl0::native_process::notify_drained_shootdowns [native_process.rs:100] <- core::option::Option<T>::is_some
+   1 carrick_x86_cpl0::native_process::notify_drained_shootdowns [native_process.rs:131] <- carrick_x86_cpl0::native_process::notify_drained_s..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:450] <- carrick_sched_core::ZoneTables<C>::first_timer
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:393] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_sched_core::timer_index::Index::lock [timer_index.rs:105] <- carrick_sched_core::timer_index::Index::lock
+   1 carrick_sched_core::timer_index::Index::lock [timer_index.rs:117] <- carrick_sched_core::timer_index::Index::lock
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:?] <- carrick_sched_core::timer_index::Index::minimum
+   1 carrick_sched_core::timer_index::Index::minimum [lib.rs:?] <- carrick_sched_core::timer_index::Index::minimum
+   1 <carrick_sched_core::timer_index::Guard as core::ops::drop::Drop>::dro.. [timer_index.rs:87] <- <carrick_sched_core::timer_index::Guard as core::o..
+   1 carrick_sched_core::timer_index::Index::minimum [timer_index.rs:406] <- carrick_sched_core::timer_index::Index::minimum
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:450] <- core::option::Option<T>::map
+   1 carrick_sched_core::process_alarm::ProcessAlarmWord::due [process_alarm.rs:48] <- carrick_sched_core::process_alarm::ProcessAlarmWor..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:450] <- carrick_sched_core::ZoneTables<C>::hardware_deadli..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:450] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:451] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 <carrick_x86_cpl0::native_execution::X86Idle as carrick_sched_core::id.. [native_execution.rs:455] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:156] <- carrick_sched_core::idle::idle_pass
+   2 carrick_sched_core::idle::idle_pass [idle.rs:158] <- carrick_sched_core::ZoneTables<C>::enter_idle
+   2 core::ptr::drop_in_place<carrick_sched_core::SlotGuard<carrick_sched_c.. [mod.rs:810] <- core::ptr::drop_in_place<carrick_sched_core::SlotG..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:159] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2308] <- core::sync::atomic::atomic_swap
+   3 carrick_sched_core::OwedPasses::fold_into [lib.rs:2311] <- core::sync::atomic::atomic_load
+   1 carrick_sched_core::OwedPasses::fold_into [lib.rs:2311] <- carrick_sched_core::OwedPasses::fold_into
+   1 carrick_sched_core::idle::idle_pass [idle.rs:159] <- carrick_el1::substrate::sched::object_wait::delive..
+   3 carrick_sched_core::idle::idle_pass [idle.rs:159] <- <core::slice::iter::Iter<T> as core::iter::traits:..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:158] <- carrick_sched_core::ZoneTables<C>::enter_idle
+   1 carrick_sched_core::idle::idle_pass [idle.rs:160] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::idle::idle_pass [idle.rs:164] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_el1_abi::entry_state::LinuxTaskState::has_pending_host_work [entry_state.rs:111] <- carrick_el1_abi::entry_state::LinuxTaskState::has_..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:164] <- carrick_sched_core::idle::idle_pass
+   1 carrick_sched_core::idle::idle_pass [idle.rs:165] <- core::sync::atomic::atomic_and
+   1 carrick_sched_core::idle::idle_pass [idle.rs:166] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..
+   1 carrick_el1::isa::x86::interrupt::deliver_owed_resched [interrupt.rs:980] <- carrick_el1::isa::x86::interrupt::deliver_owed_res..
+   1 carrick_el1::isa::x86::interrupt::resend_owed [interrupt.rs:996] <- carrick_el1::isa::x86::interrupt::resend_owed
+   5 carrick_el1::isa::x86::interrupt::resend_owed [interrupt.rs:?] <- carrick_el1::isa::x86::interrupt::resend_owed
+   1 carrick_el1::isa::x86::interrupt::resend_owed [interrupt.rs:1036] <- carrick_el1::isa::x86::interrupt::resend_owed
+   1 carrick_el1::isa::x86::interrupt::deliver_owed_resched [interrupt.rs:982] <- carrick_el1::isa::x86::interrupt::deliver_owed_res..
+   1 carrick_sched_core::idle::idle_pass [idle.rs:166] <- carrick_sched_core::idle::idle_pass
+   2 carrick_sched_core::idle::idle_pass [idle.rs:169] <- <carrick_x86_cpl0::native_execution::X86Idle as ca..

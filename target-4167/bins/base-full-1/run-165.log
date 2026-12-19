@@ -1,0 +1,38 @@
+
+running 21 tests
+test guest_simd_state_crosses_signal_delivery_and_sigreturn ... ok
+test per_seat_apic_id_and_per_seat_kick ... ok
+test soft_runner_counter_reads_include_chained_and_sibling_blocks ... ok
+test guest_simd_state_reaches_the_fxsave_and_xsave_images ... ok
+test soft_x86_boot_publishes_carrier_frequency_before_cpl0 ... ok
+test soft_x86_armed_kick_before_entry_retires_nothing ... ok
+test soft_x86_one_cpu_worker_handoff ... ok
+test soft_x86_production_boot_uses_topology_count ... ok
+test peer_code_write_invalidates_cached_instruction_and_executes_new_bytes ... ok
+test soft_x86_production_boot_reaches_three_four_and_eight_cpus ... ok
+test guest_simd_state_crosses_fork ... ok
+test guest_simd_state_crosses_thread_switches ... ok
+test guest_simd_state_crosses_every_boundary_in_one_process ... ok
+test two_views_one_host_write_retranslates_both ... ok
+test two_threads_on_one_exposed_cpu_fail_with_single_apic_and_one_vcpu ... ok
+test chained_blocks_are_unlinked_under_a_concurrent_munmap_and_mmap ... ok
+test two_threads_execute_in_parallel_on_soft_x86 ... ok
+test two_threads_observe_monotonic_clock_through_chained_code ... ok
+test two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read ... ok
+test two_soft_vcpus_agree_on_clock_monotonic_under_block_floor ... ok
+test cow_break_of_an_executed_page_retranslates_on_two_live_cpus ... FAILED
+
+failures:
+
+---- cow_break_of_an_executed_page_retranslates_on_two_live_cpus stdout ----
+
+thread 'cow_break_of_an_executed_page_retranslates_on_two_live_cpus' (1100959) panicked at crates/carrick-vmm-soft/tests/soft_siblings.rs:871:58:
+root run: Hypervisor("soft carrier stopped: Some(StepBudget { rip: 18446744071563661410 }) (rip=0xffffffff80185062 cpl=0 cr3=0x4e0d000 blocks=400000000 hot of last 512: [0xffffffff80015c68 x 116, 0xffffffff8017f730 x 116, 0xffffffff8017f73a x 116, 0xffffffff80185030 x 116, 0xffffffff80185090 x 30, 0xffffffff801850ae x 8, 0xffffffff801850ba x 8, 0xffffffff80185062 x 2])")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    cow_break_of_an_executed_page_retranslates_on_two_live_cpus
+
+test result: FAILED. 20 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.41s
+

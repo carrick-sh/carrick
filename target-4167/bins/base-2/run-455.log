@@ -1,0 +1,7 @@
+
+running 1 test
+[soft_siblings diag] exit=Some(7) cpu0(blocks=596992, irqs=7) cpu1(blocks=458509, irqs=2) zone(parks=3, wakes=4, switches=8, steals=1, misplaced=0) first_user_blocks=[FirstUserBlock { apic_id: 0, stack_page: 1099511558144, first_rip: 4201731, first_rsp: 1099511561872, at_block: 59907 }, FirstUserBlock { apic_id: 1, stack_page: 1073803264, first_rip: 4200237, first_rsp: 1073807360, at_block: 3428 }, FirstUserBlock { apic_id: 0, stack_page: 1073868800, first_rip: 4200237, first_rsp: 1073872896, at_block: 464803 }]
+test guest_simd_state_crosses_every_boundary_in_one_process ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.80s
+

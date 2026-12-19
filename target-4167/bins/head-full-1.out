@@ -1,0 +1,2 @@
+./loop.sh: line 29: 1387601 Killed                  "$BIN" "${args[@]}" > "$log" 2>&1
+DONE runs=600 hangs=1 fails=0
