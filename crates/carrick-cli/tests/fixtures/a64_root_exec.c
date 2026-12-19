@@ -222,6 +222,12 @@ static __attribute__((noreturn)) void die_exec(u64 code, i64 r) {
     die(code);
 }
 
+/* A stage marker on the guest's stderr (`<tag>\n`): a run that dies past
+ * one names how far it got. */
+static void mark(const char *tag) {
+    sys3(NR_WRITE, 2, (u64)tag, str_len(tag));
+}
+
 static int ready_pipe[2];
 static int go_pipe[2];
 static volatile u32 worker_tid = 1;
@@ -299,7 +305,10 @@ static i64 two_live_threads(u32 mode) {
     __atomic_store_n(&worker_mode, mode, __ATOMIC_RELEASE);
     i64 tid = spawn_worker();
     char ready = 0;
-    if (tid <= 0 || read_retry(ready_pipe[0], &ready, 1) != 1 || ready != 'W'
+    mark("MARK ready_read_before\n");
+    i64 got = tid > 0 ? read_retry(ready_pipe[0], &ready, 1) : -1;
+    mark("MARK ready_read_after\n");
+    if (tid <= 0 || got != 1 || ready != 'W'
         || __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE) != (u32)tid)
     {
         die(21);
@@ -324,6 +333,7 @@ static __attribute__((noreturn)) void run_threaded(void) {
         decimal(worker_text, (u64)worker),
         0,
     };
+    mark("MARK exec_before\n");
     i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)empty_env);
     /* Only a failed exec returns. */
     die_exec(r == -ENOENT ? 23 : 24, r);
@@ -347,6 +357,7 @@ static __attribute__((noreturn)) void run_fail(void) {
     i64 worker = two_live_threads(1);
 
     char *const argv[] = {"/missing", 0};
+    mark("MARK exec_before\n");
     i64 missing = sys3(NR_EXECVE, (u64)"/missing", (u64)argv, (u64)empty_env);
     if (missing != -ENOENT) {
         die_exec(32, missing);
@@ -417,12 +428,15 @@ static __attribute__((noreturn)) void run_release(void) {
     if (sys3(NR_WRITE, (u64)inherited[1], (u64)&k, 1) != 1) {
         die(51);
     }
+    mark("MARK release_mmap_before\n");
     i64 page = sys6(NR_MMAP, RELEASE_PAGE, 4096, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, (u64)(i64)-1, 0);
+    mark("MARK release_mmap_after\n");
     if (page != (i64)RELEASE_PAGE) {
-        die(52);
+        die_exec(52, page);
     }
     *(volatile u64 *)RELEASE_PAGE = 0x4225feedUL;
+    mark("MARK release_page_touched\n");
     char pid_text[21];
     char cloexec_read[21];
     char cloexec_write[21];
