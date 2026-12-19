@@ -131,6 +131,29 @@ fn ipc_ring_wait(record: &serde_json::Value, cause: &str) -> u64 {
         .unwrap_or_else(|| panic!("summary missing ipc_ring_waits.{cause}: {record}"))
 }
 
+/// #4225 (#3948 L6b): the root's blocking IPC wait stayed in the ring on
+/// its registered record. Its wait enrolled and parked in the ring
+/// (`ipc_ring_waits.parked >= 1`), it never moved onto another lane record
+/// (`leader_rehomes == 0`), and no host zone-wait custody resume served it
+/// (`ipc_custody_resumes == 0`): the host `ZoneWaitEnding::Custody` path
+/// these rows asserted before is the host-parked root this design removes.
+fn assert_root_waited_resident_in_ring(record: &serde_json::Value, row: &str) {
+    assert!(
+        ipc_ring_wait(record, "parked") >= 1,
+        "{row}: no IPC wait enrolled and parked in the ring: {record}"
+    );
+    assert_eq!(
+        leader_rehomes(record),
+        Some(0),
+        "{row}: the root left its registered ring record: {record}"
+    );
+    assert_eq!(
+        ipc_custody_resumes(record),
+        0,
+        "{row}: a host zone-wait custody resume served the root's wait: {record}"
+    );
+}
+
 /// The ring path really waits: no pipe, eventfd or epoll call left the ring
 /// for the host (`ipc_ring_waits.leaves`, the host-pipe counter), no ring
 /// wake was left to the host (`woke_deferred`), and no read, poll or epoll
@@ -792,8 +815,9 @@ fn soft_run_last_sibling_raw_exit_reports_its_status() {
 /// The old total (`ipc_custody_resumes >= 2`) counted one host custody resume
 /// per host-adopted waiter; a ring-owned sibling is never host-adopted, so
 /// only the host-loaded root takes one. Each cause is asserted from its own
-/// counter instead: the root's `ZoneWaitEnding::Custody` resume through
-/// `zone::resume_ipc_operation` (`ipc_custody_resumes >= 1`); a read that
+/// counter instead: since #4225 the root waits resident in the ring on its
+/// registered record, with no host custody resume
+/// ([`assert_root_waited_resident_in_ring`]); a read that
 /// enrolled on its pipe's wait queue and parked in the ring
 /// (`ipc_ring_waits.parked >= 1`); the ring writer's wake of it, queued in
 /// the ring (`woke_in_ring >= 1`, none deferred); and no host-pipe leave and
@@ -806,10 +830,7 @@ fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
         b"PIPE\n",
         "soft A64 threads did not resume blocking ring pipe reads through IPC custody",
     );
-    assert!(
-        ipc_custody_resumes(&record) >= 1,
-        "pipe wait row: the root did not take its ZoneWaitEnding::Custody resume: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "pipe wait row");
     assert!(
         ipc_ring_wait(&record, "parked") >= 1,
         "pipe wait row: no read enrolled on the pipe's wait queue and parked in ring: {record}"
@@ -824,9 +845,9 @@ fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
 /// #3901 Runtime P0-1 (`epoll_pwait` Custody): zero-sleep two-thread protocol
 /// where `root` blocks in ring `epoll_pwait(epfd, ..., -1)` on a pipe while
 /// `worker` forces a host crossing (`mmap`+`munmap`), writes the pipe, and
-/// exits, resuming `root`'s `epoll_pwait` through `ZoneWaitEnding::Custody` ->
-/// shared `zone::resume_ipc_operation` (stdout `EPOLL\n`, exit 42,
-/// `ipc_custody_resumes >= 1`, zero forwarded `epoll_pwait`).
+/// exits, resuming `root`'s `epoll_pwait` in the ring on its registered
+/// record (#4225, [`assert_root_waited_resident_in_ring`]; stdout `EPOLL\n`,
+/// exit 42, zero forwarded `epoll_pwait`).
 ///
 /// #4118 (director ruling, 2026-12-15): each further cause from its own
 /// counter: the root's `epoll_pwait` enrolled on the epoll's wait queue and
@@ -847,10 +868,7 @@ fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
         executor_entries(&record) > 0,
         "the soft threads did not run in the shared executor pool: {record}"
     );
-    assert!(
-        ipc_custody_resumes(&record) >= 1,
-        "epoll_pwait row did not take the ZoneWaitEnding::Custody resume path: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "epoll_pwait row");
     assert!(
         ipc_ring_wait(&record, "parked") >= 1,
         "epoll_pwait row: the root's epoll_pwait did not enrol and park in ring: {record}"
@@ -888,8 +906,9 @@ fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
 
 /// #3901 N1 / IPC convergence: zero-sleep three-thread protocol reading from
 /// ring pipes into fresh untouched anonymous `mmap` pages (blocking reads
-/// through `ZoneWaitEnding::Custody` plus a ready read across a non-inlined
-/// frame, stdout `MMAPPAGE\n`, exit 42), asserting `ipc_custody_resumes > 0`.
+/// parked in the ring plus a ready read across a non-inlined frame, stdout
+/// `MMAPPAGE\n`, exit 42), the root resident on its registered record
+/// (#4225, [`assert_root_waited_resident_in_ring`]).
 #[test]
 fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
     let record = assert_thread_fixture(
@@ -898,10 +917,7 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
         b"MMAPPAGE\n",
         "two soft A64 threads did not read from ring pipes into untouched mmap pages",
     );
-    assert!(
-        ipc_custody_resumes(&record) > 0,
-        "pipe-read-into-untouched-mmap row did not take the ZoneWaitEnding::Custody resume path: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "pipe-read-into-untouched-mmap row");
 }
 
 /// #3918 N1: a pipe read parked in EL1 whose resumed copy targets an
