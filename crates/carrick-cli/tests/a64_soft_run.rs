@@ -3137,8 +3137,9 @@ fn soft_run_root_resident_exit_group_from_a_running_worker() {
     assert_root_stays_resident("root_resident_exit_group", (Some(7), ""));
 }
 
-/// #4225: a group stop and continue while the root is parked: the root
-/// stops, continues and returns on its record.
+/// #4225: a group stop and continue while the root is parked in a pipe
+/// read beside a parked worker: the root stops, continues and returns on
+/// its record.
 #[test]
 fn soft_run_root_resident_group_stop_and_continue() {
     assert_root_stays_resident("root_resident_stop", (Some(0), "RESIDENT_STOP_OK\n"));

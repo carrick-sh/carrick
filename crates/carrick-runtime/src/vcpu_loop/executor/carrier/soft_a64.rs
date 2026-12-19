@@ -1749,10 +1749,11 @@ impl SoftA64ExitService {
         // The registered root stays ring-resident beside live siblings
         // (#4225, #3948 L6b): while its record is the ring's and no thread
         // at slot 0's head needs this executor, EL1 runs the siblings and
-        // wakes the root on the seat it holds, as x86 CPL0 does.
+        // wakes the root on the seat it holds, as x86 CPL0 does. Under a
+        // sibling's exit_group the ring delivers the root's terminal there
+        // too: a host zone wait over the ring's record would never see it.
         let stays_resident = |lane: &Lane<SoftA64Seat<X>, SoftA64TaskBinding>| {
-            lifecycle.exit_wait().is_none()
-                && Self::root_stays_resident(lane.seat().zone_slot(), own)
+            Self::root_stays_resident(lane.seat().zone_slot(), own)
         };
         let settle_host_work =
             |lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>| -> Result<(), TrapError> {
@@ -1999,16 +2000,7 @@ impl SoftA64ExitService {
         // The registered root keeps its seat while the sibling EL1 ran stays
         // the ring's (#4225): EL1 runs the next ring thread, or wakes the
         // root, from the idle entry on this seat.
-        if current_is_ring
-            && !exec_service
-            && context
-                .thread()
-                .control_lease()
-                .lifecycle()
-                .exit_wait()
-                .is_none()
-            && Self::root_stays_resident(Some(slot), own)
-        {
+        if current_is_ring && !exec_service && Self::root_stays_resident(Some(slot), own) {
             if let Some(service) = service {
                 self.finish_service(lane, Some((binding, &*submission)), service)?;
             }

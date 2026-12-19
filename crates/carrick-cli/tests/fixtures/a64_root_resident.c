@@ -19,11 +19,12 @@
  *                             running worker calls exit_group(7). The
  *                             process exits 7.
  *
- *   /root_resident_stop       The root parks on a word while a forked child
- *                             sends the process SIGSTOP, then SIGCONT, then
- *                             tells the worker over a pipe. The worker wakes
- *                             the root, which joins the worker, reaps the
- *                             child (status 0), prints RESIDENT_STOP_OK and
+ *   /root_resident_stop       The root parks in a pipe read while a forked
+ *                             child sends the process SIGSTOP, then SIGCONT,
+ *                             then writes the pipe; the worker stays parked
+ *                             on a futex word throughout. The root then
+ *                             releases and joins the worker, reaps the child
+ *                             (status 0), prints RESIDENT_STOP_OK and
  *                             exits 0.
  *
  * Exits 20..59 name the failed check. No sleeps, no sched_yield.
@@ -191,15 +192,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         run_a_little();
         sys1(NR_EXIT_GROUP, 7);
     } else if (m == MODE_STOP) {
-        char c = 0;
-        i64 r;
-        do {
-            r = sys3(NR_READ, (u64)child_pipe[0], (u64)&c, 1);
-        } while (r == -EINTR);
-        if (r != 1 || c != 'C') {
-            die(23);
-        }
-        store_and_wake(&released, 1);
+        wait_while(&released, 0);
     }
     sys1(NR_EXIT, 0);
     for (;;) {
@@ -310,7 +303,15 @@ static int run(const char *name) {
     if (child < 0) {
         die(45);
     }
-    wait_while(&released, 0);
+    char c = 0;
+    i64 got;
+    do {
+        got = sys3(NR_READ, (u64)child_pipe[0], (u64)&c, 1);
+    } while (got == -EINTR);
+    if (got != 1 || c != 'C') {
+        die(23);
+    }
+    store_and_wake(&released, 1);
     join_worker();
     int status = -1;
     i64 r;
