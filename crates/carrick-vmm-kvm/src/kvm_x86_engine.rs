@@ -120,6 +120,31 @@ fn restore_segment_state(
     Ok(())
 }
 
+/// `reg`'s value in a `KVM_GET_REGS` frame; `reg` is a GPR, RIP or RFLAGS.
+fn kvm_gpr(r: &kvm_bindings::kvm_regs, reg: X86Reg) -> u64 {
+    match reg {
+        X86Reg::Rax => r.rax,
+        X86Reg::Rbx => r.rbx,
+        X86Reg::Rcx => r.rcx,
+        X86Reg::Rdx => r.rdx,
+        X86Reg::Rsi => r.rsi,
+        X86Reg::Rdi => r.rdi,
+        X86Reg::Rbp => r.rbp,
+        X86Reg::Rsp => r.rsp,
+        X86Reg::R8 => r.r8,
+        X86Reg::R9 => r.r9,
+        X86Reg::R10 => r.r10,
+        X86Reg::R11 => r.r11,
+        X86Reg::R12 => r.r12,
+        X86Reg::R13 => r.r13,
+        X86Reg::R14 => r.r14,
+        X86Reg::R15 => r.r15,
+        X86Reg::Rip => r.rip,
+        X86Reg::Rflags => r.rflags,
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn restore_kvm_vcpu(
     vcpu: &mut KvmVcpu,
     layout: BringupLayout,
@@ -290,27 +315,7 @@ impl X86Vcpu for KvmVcpu {
                     .fd()
                     .get_regs()
                     .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_REGS: {e}")))?;
-                match reg {
-                    X86Reg::Rax => r.rax,
-                    X86Reg::Rbx => r.rbx,
-                    X86Reg::Rcx => r.rcx,
-                    X86Reg::Rdx => r.rdx,
-                    X86Reg::Rsi => r.rsi,
-                    X86Reg::Rdi => r.rdi,
-                    X86Reg::Rbp => r.rbp,
-                    X86Reg::Rsp => r.rsp,
-                    X86Reg::R8 => r.r8,
-                    X86Reg::R9 => r.r9,
-                    X86Reg::R10 => r.r10,
-                    X86Reg::R11 => r.r11,
-                    X86Reg::R12 => r.r12,
-                    X86Reg::R13 => r.r13,
-                    X86Reg::R14 => r.r14,
-                    X86Reg::R15 => r.r15,
-                    X86Reg::Rip => r.rip,
-                    X86Reg::Rflags => r.rflags,
-                    _ => unreachable!(),
-                }
+                kvm_gpr(&r, reg)
             }
         })
     }
@@ -357,6 +362,51 @@ impl X86Vcpu for KvmVcpu {
         self.fd()
             .set_sregs(&sregs)
             .map_err(|e| TrapError::Hypervisor(format!("KVM_SET_SREGS(sysret): {e}")))
+    }
+
+    fn get_gprs(&self, regs: &[X86Reg], out: &mut [u64]) -> Result<(), TrapError> {
+        // At most one KVM_GET_REGS and one KVM_GET_SREGS for the whole slice
+        // (a stop's snapshot reads 23 registers, #4250), each read only when
+        // the slice names a register it holds. Both are the authoritative
+        // ioctls, never the sync-out mirror, so a write earlier in this stop
+        // is seen.
+        let mut gprs = None;
+        let mut sregs = None;
+        for (slot, reg) in out.iter_mut().zip(regs) {
+            *slot = match reg {
+                X86Reg::Cr0 | X86Reg::Cr2 | X86Reg::Cr3 | X86Reg::Cr4 | X86Reg::Efer => {
+                    let s = match &sregs {
+                        Some(s) => s,
+                        None => {
+                            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
+                            sregs.insert(self.fd().get_sregs().map_err(|e| {
+                                TrapError::Hypervisor(format!("KVM_GET_SREGS: {e}"))
+                            })?)
+                        }
+                    };
+                    match reg {
+                        X86Reg::Cr0 => s.cr0,
+                        X86Reg::Cr2 => s.cr2,
+                        X86Reg::Cr3 => s.cr3,
+                        X86Reg::Cr4 => s.cr4,
+                        _ => s.efer,
+                    }
+                }
+                _ => {
+                    let r = match &gprs {
+                        Some(r) => r,
+                        None => {
+                            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
+                            gprs.insert(self.fd().get_regs().map_err(|e| {
+                                TrapError::Hypervisor(format!("KVM_GET_REGS: {e}"))
+                            })?)
+                        }
+                    };
+                    kvm_gpr(r, *reg)
+                }
+            };
+        }
+        Ok(())
     }
 
     fn set_gpr(&mut self, reg: X86Reg, v: u64) -> Result<(), TrapError> {
