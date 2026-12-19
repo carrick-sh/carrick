@@ -6064,6 +6064,78 @@ mod host_tests {
         );
     }
 
+    /// #4225: a service-parked record's switch-in leaves its owner's wake
+    /// state for the owner. After the owner's resume consumes the park, the
+    /// host yield of the completed context (`unswitch_completed`, which
+    /// `carrick_core::entry::yield_current_to_host` runs) replaces only a
+    /// plain wake with `Resumed`: a pending `Signal` survives for its own
+    /// delivery.
+    #[test]
+    fn service_parked_owner_signal_survives_the_completed_host_yield() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        // SAFETY: the test owns the switched-in context.
+        assert!(unsafe { rec.take_object_operation() }.is_some());
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap()
+        };
+        zone.clear_current(SLOT);
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        let passes = OwedPasses::new();
+        let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+        assert_eq!(switched.record(), record);
+        assert_eq!(zone.commit_switch_in(SLOT, switched), None);
+        assert_eq!(rec.handback(), Some(Handback::Signal));
+        rec.consume_service_park(link)
+            .unwrap()
+            .discharge(|record, sequence| record == record_ref && sequence == SERVICE_SEQUENCE)
+            .unwrap();
+        assert!(!rec.service_parked());
+        assert!(
+            zone.running_record(SLOT, record)
+                .unwrap()
+                .unswitch_completed(&passes)
+        );
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "the completed host yield must keep the owner's pending Signal"
+        );
+    }
+
     #[test]
     fn host_claim_defers_during_service_park_and_writer_refuses_direct_settlement() {
         let zone = fixture(true);
