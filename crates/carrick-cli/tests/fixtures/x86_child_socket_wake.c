@@ -150,7 +150,11 @@ int main(void) {
         value("d.write", syscall(SYS_write, shared_peer, &byte, 1));
         // Row f: a send under SO_SNDTIMEO into a full buffer answers EAGAIN
         // when the timeout passes (the root never reads `shared` again).
-        static char chunk[4096];
+        // The fill is setup, not the row's claim: 64 KiB chunks fill the
+        // 4 MiB buffer in 64 sends rather than 1024, each a host crossing
+        // that took 0.3 to 0.5 ms on a debug KVM carrier and kept the run
+        // within 0.35 s of its 5 s deadline under load (#2994).
+        static char chunk[65536];
         long filled = 0;
         for (int i = 0; i < 100000; i++) {
             long sent = syscall(SYS_sendto, shared_peer, chunk, sizeof chunk, MSG_DONTWAIT, NULL, 0);
