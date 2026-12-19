@@ -2473,15 +2473,25 @@ pub struct ZoneCounters {
     /// that does not yet route native-owned member forwards through the shared
     /// member-service owner (#4118 P0 #1 / #4125).
     pub native_member_forward_refusals: AtomicU64,
-    /// Native-handback routes of a record whose table entry was
-    /// service-parked when the route began, by how they ended
-    /// ([`ServiceRouteEnd`], #4225 exec-0).
-    pub service_routes: [AtomicU64; ServiceRouteEnd::COUNT],
+    /// Native-handback routes, by whether the record was service-parked
+    /// when the route began and how it ended ([`NativeRouteEnd::index`],
+    /// #4225 exec-0).
+    pub native_routes: [AtomicU64; NativeRouteEnd::ROWS],
+    /// Native-handback routes whose table was not the carrier's `zone()`
+    /// table.
+    pub native_route_other_table: AtomicU64,
+    /// Records [`ZoneTables::take_host_wanted`] handed to their host
+    /// continuation, by the owner flags they carried then
+    /// ([`HostWantedFlags`], #4225 exec-0).
+    pub host_wanted_takes: [AtomicU64; HostWantedFlags::COUNT],
+    /// `SERVICE_PARK` ends, by who ended it ([`ServiceParkClear`], #4225
+    /// exec-0).
+    pub service_park_clears: [AtomicU64; ServiceParkClear::COUNT],
 }
 
-/// How a native-handback route of a service-parked record ended.
+/// How a native-handback route ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ServiceRouteEnd {
+pub enum NativeRouteEnd {
     /// The handed-back reference no longer named the table's incarnation.
     NotLive = 0,
     /// `needs_native_handback` was false.
@@ -2490,13 +2500,49 @@ pub enum ServiceRouteEnd {
     Refused = 2,
     Held = 3,
     Placed = 4,
-    /// The route's table was not the carrier's `zone()` table (counted
-    /// beside its end).
-    OtherTable = 5,
 }
 
-impl ServiceRouteEnd {
-    pub const COUNT: usize = 6;
+impl NativeRouteEnd {
+    const ENDS: usize = 5;
+    pub const ROWS: usize = 2 * Self::ENDS;
+
+    /// The row of [`ZoneCounters::native_routes`]: the first five for a
+    /// record that was not service-parked when the route began, the last
+    /// five for one that was.
+    pub const fn index(self, service_parked: bool) -> usize {
+        service_parked as usize * Self::ENDS + self as usize
+    }
+}
+
+/// The owner flags a record taken by [`ZoneTables::take_host_wanted`]
+/// carried when it was handed over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostWantedFlags {
+    ServicePark = 0,
+    /// An owner continuation without `SERVICE_PARK`.
+    OwnerContinuation = 1,
+    Neither = 2,
+}
+
+impl HostWantedFlags {
+    pub const COUNT: usize = 3;
+}
+
+/// Who ended a record's `SERVICE_PARK`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceParkClear {
+    /// The service's resume consumed its link.
+    Resume = 0,
+    /// A woken or held service parked again under its row.
+    Repark = 1,
+    /// A service link's enrollment unwound before it parked.
+    EnrollmentRollback = 2,
+    /// The allocator reset a recycled record still carrying it.
+    Reallocated = 3,
+}
+
+impl ServiceParkClear {
+    pub const COUNT: usize = 4;
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -2504,6 +2550,28 @@ impl ServiceRouteEnd {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForeignInstalledSpace {
     pub running: u64,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
+    /// Count one `SERVICE_PARK` end (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_service_park_clear(&self, by: ServiceParkClear) {
+        self.counters.service_park_clears[by as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one record [`Self::take_host_wanted`] hands over, by the owner
+    /// flags it carries then (#4225 exec-0): passive.
+    #[cold]
+    fn count_host_wanted_take(&self, rec: &ZoneRecord<C>) {
+        let flags = if rec.service_parked() {
+            HostWantedFlags::ServicePark
+        } else if rec.has_owner_continuation() {
+            HostWantedFlags::OwnerContinuation
+        } else {
+            HostWantedFlags::Neither
+        };
+        self.counters.host_wanted_takes[flags as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The zone: every table, as one `repr(C)` object in the shared EL1 region.
@@ -4058,7 +4126,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         unsafe {
             *record.ctx.get() = C::new_zeroed();
         }
-        record.object.reset_completion_flags();
+        if record.object.reset_completion_flags() {
+            self.count_service_park_clear(ServiceParkClear::Reallocated);
+        }
         record.reset_owner_wake_for_alloc();
         record.first_entry.store(NIL, Ordering::Relaxed);
         record.entry_count.store(0, Ordering::Relaxed);
@@ -4632,6 +4702,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     self.begin_host_transfer(identity, Claim::Queued { slot, seq })
             {
                 self.remove_locked(&guard, record);
+                self.count_host_wanted_take(rec);
                 if rec.is_cancelled() {
                     let _ = rec.store_owner_wake(Handback::Cancelled, None);
                 } else if !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service)) {
@@ -9622,7 +9693,10 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 el1_cow_invalidations: _,
                 bucket_contentions: _,
                 native_member_forward_refusals: _,
-                service_routes: _,
+                native_routes: _,
+                native_route_other_table: _,
+                host_wanted_takes: _,
+                service_park_clears: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9826,8 +9900,23 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.service_routes,
-            base_offset + ::core::mem::offset_of!(Self, service_routes) as u64,
+            |value: &Self| &value.native_routes,
+            base_offset + ::core::mem::offset_of!(Self, native_routes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_route_other_table,
+            base_offset + ::core::mem::offset_of!(Self, native_route_other_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_wanted_takes,
+            base_offset + ::core::mem::offset_of!(Self, host_wanted_takes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_park_clears,
+            base_offset + ::core::mem::offset_of!(Self, service_park_clears) as u64,
             sink,
         );
     }

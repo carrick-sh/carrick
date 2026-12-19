@@ -3633,6 +3633,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.source.slot,
             self.source.zone.record(self.record.id).identity(),
             link,
+            carrick_sched_core::ServiceParkClear::Repark,
         )
         .map_err(|_| NativeProcessError::Stale)?;
         self.record_service_link(None);
@@ -3993,6 +3994,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.source.slot,
             self.source.zone.record(self.record.id).identity(),
             link,
+            carrick_sched_core::ServiceParkClear::Resume,
         ) {
             Ok(obligation) => obligation,
             Err(_) => return Some(Err(NativeProcessError::Stale)),

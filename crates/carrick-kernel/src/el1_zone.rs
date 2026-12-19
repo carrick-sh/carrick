@@ -1701,30 +1701,30 @@ pub(crate) fn notify_zone_demand_changed() {
     deliver_handback_event(HandbackEvent::ZoneDemandChanged);
 }
 
-/// Count how a native-handback route of a service-parked record ended
-/// (#4225 exec-0): passive, in the zone's own counters.
+/// Count how a native-handback route ended, by whether its record was
+/// service-parked when it began (#4225 exec-0): passive, in the zone's own
+/// counters.
 #[cold]
-fn count_service_route(zone: &ZoneTables, end: carrick_sched_core::ServiceRouteEnd) {
-    zone.counters.service_routes[end as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn count_native_route(zone: &ZoneTables, parked: bool, end: carrick_sched_core::NativeRouteEnd) {
+    zone.counters.native_routes[end.index(parked)]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn route_native_handback_in_zone(zone: &ZoneTables, record: RecordRef) -> bool {
-    use carrick_sched_core::ServiceRouteEnd;
-    // Read before the route, deciding nothing: a service park's table entry.
-    let probed = zone.record(record.id).service_parked();
-    if probed && self::zone().is_none_or(|tables| !core::ptr::eq(tables, zone)) {
-        count_service_route(zone, ServiceRouteEnd::OtherTable);
+    use carrick_sched_core::NativeRouteEnd;
+    // Read before the route, deciding nothing: the record's table entry.
+    let parked = zone.record(record.id).service_parked();
+    if self::zone().is_none_or(|tables| !core::ptr::eq(tables, zone)) {
+        zone.counters
+            .native_route_other_table
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(rec) = zone.live(record) else {
-        if probed {
-            count_service_route(zone, ServiceRouteEnd::NotLive);
-        }
+        count_native_route(zone, parked, NativeRouteEnd::NotLive);
         return false;
     };
     if !rec.needs_native_handback() {
-        if probed {
-            count_service_route(zone, ServiceRouteEnd::NotNeeded);
-        }
+        count_native_route(zone, parked, NativeRouteEnd::NotNeeded);
         return false;
     }
     let Some(outcome) = ({
@@ -1733,20 +1733,17 @@ fn route_native_handback_in_zone(zone: &ZoneTables, record: RecordRef) -> bool {
         passes.deliver(crate::el1_zone::resched_slot);
         owed
     }) else {
-        if probed {
-            count_service_route(zone, ServiceRouteEnd::Refused);
-        }
+        count_native_route(zone, parked, NativeRouteEnd::Refused);
         return false;
     };
-    if probed {
-        count_service_route(
-            zone,
-            match outcome {
-                carrick_sched_core::NativePlacement::Placed(_) => ServiceRouteEnd::Placed,
-                carrick_sched_core::NativePlacement::Held => ServiceRouteEnd::Held,
-            },
-        );
-    }
+    count_native_route(
+        zone,
+        parked,
+        match outcome {
+            carrick_sched_core::NativePlacement::Placed(_) => NativeRouteEnd::Placed,
+            carrick_sched_core::NativePlacement::Held => NativeRouteEnd::Held,
+        },
+    );
     if let carrick_sched_core::NativePlacement::Placed(placement) = outcome {
         deliver_placement(Some(placement));
         if !zone.slot(placement.slot).is_live() {

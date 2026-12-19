@@ -372,18 +372,22 @@ pub fn hold_service_record<C: carrick_core_abi::EntryContext>(
 }
 
 /// The service's resume under the lane's exact record: end its link flag and
-/// mint the row's one obligation. The owner's slot is not read.
+/// mint the row's one obligation. The owner's slot is not read. `by` names
+/// the caller for the zone's `SERVICE_PARK` end counters.
 pub fn consume_service_record<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
     slot: SlotId,
     expected: ThreadIdentity,
     link: carrick_sched_core::object_wait::ServiceLink,
+    by: carrick_sched_core::ServiceParkClear,
 ) -> Result<carrick_sched_core::object_wait::ServiceObligation, ObjectWaitError> {
     let record = lane_record_id(zone, slot, expected)?;
     if record != link.record().id {
         return Err(ObjectWaitError::Stale);
     }
-    zone.record(record).consume_service_park(link)
+    let obligation = zone.record(record).consume_service_park(link)?;
+    zone.count_service_park_clear(by);
+    Ok(obligation)
 }
 
 fn lane_record_id<C: carrick_core_abi::EntryContext>(
