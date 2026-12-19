@@ -113,6 +113,34 @@ static void write_out(const char *s, u64 len) {
     }
 }
 
+/* A stage marker on the guest's stderr: `<tag> <value>`, the value as a
+ * signed decimal. The harness keeps stderr in its failure message, so a run
+ * that dies past a marker names the call it died in. */
+static void note(const char *tag, i64 value) {
+    char text[24];
+    u64 n = 0;
+    u64 magnitude = value < 0 ? (u64)(-value) : (u64)value;
+    char digits[21];
+    u64 d = 0;
+    do {
+        digits[d++] = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude != 0);
+    if (value < 0) {
+        text[n++] = '-';
+    }
+    while (d > 0) {
+        text[n++] = digits[--d];
+    }
+    text[n++] = '\n';
+    u64 tag_len = 0;
+    while (tag[tag_len]) {
+        tag_len++;
+    }
+    sys3(NR_WRITE, 2, (u64)tag, tag_len);
+    sys3(NR_WRITE, 2, (u64)text, n);
+}
+
 /* The exec kept the caller's pid, and only the calling thread remains. */
 static void check_identity(const char *pid_text) {
     i64 expected = parse_decimal(pid_text);
@@ -131,6 +159,7 @@ __attribute__((noreturn, used)) void successor_main(u64 *sp) {
         die(62);
     }
     const char *mode = argv[1];
+    note("SUCCESSOR_ENTERED ", (i64)argc);
     check_identity(argv[2]);
     i64 pid = sys0(NR_GETPID);
 
@@ -170,12 +199,16 @@ __attribute__((noreturn, used)) void successor_main(u64 *sp) {
         if (got != 1 || k != 'K') {
             die(68);
         }
-        if (sys3(NR_MPROTECT, RELEASE_PAGE, 4096, PROT_READ) != -ENOMEM) {
+        note("RELEASE_STAGE mprotect ", NR_MPROTECT);
+        i64 protected = sys3(NR_MPROTECT, RELEASE_PAGE, 4096, PROT_READ);
+        note("RELEASE_MPROTECT ", protected);
+        if (protected != -ENOMEM) {
             die(69);
         }
+        note("RELEASE_STAGE chain ", NR_EXECVE);
         char *const chain_argv[] = {"/root_exec_successor", "chain", (char *)argv[2], 0};
         i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)chain_argv, (u64)empty_env);
-        (void)r;
+        note("RELEASE_CHAIN_EXEC ", r);
         die(70);
     }
 
