@@ -315,8 +315,14 @@ impl CarrierMemoryIo for SoftVm {
         true
     }
 
+    /// Publish the retained slots and place them in the shared extent table
+    /// and placement now, so every view reaches a slot once the custody's
+    /// install returns, whichever vCPU is still running (#4242). The views
+    /// still observe the epoch at their own stopped refresh.
     fn publish_retained_slots(slots: RetainedCarrierSlots<'_, Self>) -> Result<(), TrapError> {
-        Self::publish_backings(slots)
+        let vm = slots.vm().clone();
+        Self::publish_backings(slots)?;
+        vm.sync_extents().map(|_| ())
     }
 }
 
