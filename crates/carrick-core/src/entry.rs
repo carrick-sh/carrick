@@ -436,7 +436,7 @@ pub fn yield_current_to_host<C: EntryContext>(
             source
                 .zone
                 .running_record(source.slot, record)
-                .is_some_and(|running| running.unswitch(passes)),
+                .is_some_and(|running| running.unswitch_completed(passes)),
         )
         .ok_or(HostYieldRefusal::Unpublished)
 }
