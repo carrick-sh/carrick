@@ -493,6 +493,12 @@ struct ZoneHandbackCounts {
     /// `SERVICE_PARK` ends, `[resume, repark, enrollment_rollback,
     /// reallocated]`.
     service_park_clears: Vec<u64>,
+    /// EL1 loads, `[affinity_refused, space_refused, no_pending,
+    /// retry_saved_syscall, retry_syscall, returned, left]`.
+    load_outcomes: Vec<u64>,
+    /// `take_host_wanted` handbacks, `[none, resumed_or_service, woken,
+    /// other]`.
+    host_wanted_take_handbacks: Vec<u64>,
 }
 
 /// The zone's #4225 exec-0 handback counters, read through the engine's
@@ -532,6 +538,8 @@ fn zone_handback_counts(
             .load(Ordering::Relaxed),
         host_wanted_takes: counts(&zone.counters.host_wanted_takes),
         service_park_clears: counts(&zone.counters.service_park_clears),
+        load_outcomes: counts(&zone.counters.load_outcomes),
+        host_wanted_take_handbacks: counts(&zone.counters.host_wanted_take_handbacks),
     })
 }
 

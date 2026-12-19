@@ -2487,6 +2487,44 @@ pub struct ZoneCounters {
     /// `SERVICE_PARK` ends, by who ended it ([`ServiceParkClear`], #4225
     /// exec-0).
     pub service_park_clears: [AtomicU64; ServiceParkClear::COUNT],
+    /// EL1 loads of a switched-in record, by how they ended
+    /// ([`LoadOutcome`], #4225 exec-0).
+    pub load_outcomes: [AtomicU64; LoadOutcome::COUNT],
+    /// Records [`ZoneTables::take_host_wanted`] handed over, by their
+    /// handback then ([`TakenHandback`], #4225 exec-0).
+    pub host_wanted_take_handbacks: [AtomicU64; TakenHandback::COUNT],
+}
+
+/// How an EL1 load of a switched-in record ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadOutcome {
+    /// Refused before the resume: affinity excludes this CPU.
+    AffinityRefused = 0,
+    /// Refused before the resume: its address space was not installable.
+    SpaceRefused = 1,
+    NoPending = 2,
+    RetrySavedSyscall = 3,
+    RetrySyscall = 4,
+    Returned = 5,
+    Left = 6,
+}
+
+impl LoadOutcome {
+    pub const COUNT: usize = 7;
+}
+
+/// A record's handback when [`ZoneTables::take_host_wanted`] took it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TakenHandback {
+    None = 0,
+    /// `Resumed` or `Service`: the take keeps it.
+    Kept = 1,
+    Woken = 2,
+    Other = 3,
+}
+
+impl TakenHandback {
+    pub const COUNT: usize = 4;
 }
 
 /// How a native-handback route ended.
@@ -2571,6 +2609,19 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             HostWantedFlags::Neither
         };
         self.counters.host_wanted_takes[flags as usize].fetch_add(1, Ordering::Relaxed);
+        let handback = match rec.handback() {
+            None => TakenHandback::None,
+            Some(Handback::Resumed | Handback::Service) => TakenHandback::Kept,
+            Some(Handback::Woken) => TakenHandback::Woken,
+            Some(_) => TakenHandback::Other,
+        };
+        self.counters.host_wanted_take_handbacks[handback as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one EL1 load (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_load_outcome(&self, outcome: LoadOutcome) {
+        self.counters.load_outcomes[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -9697,6 +9748,8 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 native_route_other_table: _,
                 host_wanted_takes: _,
                 service_park_clears: _,
+                load_outcomes: _,
+                host_wanted_take_handbacks: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9917,6 +9970,16 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.service_park_clears,
             base_offset + ::core::mem::offset_of!(Self, service_park_clears) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.load_outcomes,
+            base_offset + ::core::mem::offset_of!(Self, load_outcomes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_wanted_take_handbacks,
+            base_offset + ::core::mem::offset_of!(Self, host_wanted_take_handbacks) as u64,
             sink,
         );
     }
