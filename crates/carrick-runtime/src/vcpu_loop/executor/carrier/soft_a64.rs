@@ -1756,7 +1756,20 @@ impl SoftA64ExitService {
                     .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))? =
                     Some(siblings);
             }
-            if !siblings && !is_host_owned() {
+            // A native-owned thread whose exec completion queued it back in
+            // the ring is the ring owner's to resume: that owner returns the
+            // exec's errno. A host zone wait beside it would be a second
+            // resume of the same record, ending the call with its wake
+            // value (#4225 exec-0). The vCPU goes back to EL1's idle entry,
+            // which runs it (or a sibling at the queue's head) as for a sole
+            // thread.
+            let ring_resumes = exec_service
+                && carrick_kernel::el1_zone::zone().is_some_and(|zone| {
+                    let rec = zone.record(own);
+                    rec.is_native_owned()
+                        && matches!(rec.claim(), carrick_el1_abi::Claim::Queued { .. })
+                });
+            if (!siblings || ring_resumes) && !is_host_owned() {
                 settle_host_work(lane)?;
                 if !is_host_owned() {
                     return self.service_idle_exit(lane, Ok(None));
