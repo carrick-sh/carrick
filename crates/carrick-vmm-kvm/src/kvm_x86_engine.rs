@@ -393,15 +393,16 @@ impl X86Vcpu for KvmVcpu {
                     }
                 }
                 _ => {
-                    let r = match &gprs {
-                        Some(r) => r,
-                        None => {
-                            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
-                            gprs.insert(self.fd().get_regs().map_err(|e| {
-                                TrapError::Hypervisor(format!("KVM_GET_REGS: {e}"))
-                            })?)
-                        }
-                    };
+                    let r =
+                        match &gprs {
+                            Some(r) => r,
+                            None => {
+                                crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
+                                gprs.insert(self.fd().get_regs().map_err(|e| {
+                                    TrapError::Hypervisor(format!("KVM_GET_REGS: {e}"))
+                                })?)
+                            }
+                        };
                     kvm_gpr(r, *reg)
                 }
             };
