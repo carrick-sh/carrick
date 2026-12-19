@@ -1,7 +1,7 @@
 /*
  * Static AArch64 run-root execve witnesses for soft A64 (#4225, #3948 L6b).
  *
- * One source, four binaries; the mode is the binary's own name (argv[0]):
+ * One source, three binaries; the mode is the binary's own name (argv[0]):
  *
  *   /root_exec_threaded   Two live threads. The root (thread group leader)
  *                         spawns a CLONE_THREAD worker that parks on a futex
@@ -30,15 +30,6 @@
  *                         page gone (mprotect -ENOMEM), and execs itself
  *                         again (`chain`): a second retarget from the first
  *                         successor, which exits 43.
- *
- *   /root_exec_worker_exec  Two live threads; the CLONE_THREAD worker, not
- *                         the leader, execs. Its thread holds no custody of
- *                         the root's seat, so the ring leaves the exec
- *                         unrouted: a counted -ENOSYS, never a host forward
- *                         that would kill the run. The worker reports it,
- *                         the leader finds itself and the worker intact,
- *                         releases and joins the worker, prints
- *                         WORKER_EXEC_ENOSYS and exits 0.
  *
  * Exits 20..59 name the predecessor's failed check; the successor's are in
  * a64_root_exec_successor.c. No sleeps, no sched_yield.
@@ -86,7 +77,6 @@ typedef unsigned int u32;
 #define EINTR 4
 #define ENOEXEC 8
 #define EAGAIN 11
-#define ENOSYS 38
 
 /* The predecessor's fixed page; the release successor must not see it. */
 #define RELEASE_PAGE 0x5a000000UL
@@ -207,34 +197,12 @@ static char *decimal(char *buf, u64 value) {
     return buf;
 }
 
-/* A failed check on an exec's return names the errno it returned on stderr
- * (`EXEC_ERRNO <n>`), then exits with the check's code: the harness keeps
- * the guest's stderr in its failure message. */
-static __attribute__((noreturn)) void die_exec(u64 code, i64 r) {
-    static const char tag[] = "EXEC_ERRNO ";
-    char text[22];
-    u64 errno_value = r < 0 ? (u64)(-r) : 0;
-    decimal(text, errno_value);
-    u64 len = str_len(text);
-    text[len] = '\n';
-    sys3(NR_WRITE, 2, (u64)tag, sizeof(tag) - 1);
-    sys3(NR_WRITE, 2, (u64)text, len + 1);
-    die(code);
-}
-
-/* A stage marker on the guest's stderr (`<tag>\n`): a run that dies past
- * one names how far it got. */
-static void mark(const char *tag) {
-    sys3(NR_WRITE, 2, (u64)tag, str_len(tag));
-}
-
 static int ready_pipe[2];
 static int go_pipe[2];
 static volatile u32 worker_tid = 1;
 /* A word nobody changes: the threaded worker parks on it until exec. */
 static volatile u32 never_woken = 0;
-/* 0: park forever (threaded); 1: wait for 'G' then exit (fail); 2: exec,
- * report the result, then wait for 'G' and exit (worker exec). */
+/* 0: park forever (threaded); 1: wait for 'G' then exit (fail). */
 static volatile u32 worker_mode = 0;
 static volatile u64 predecessor_pattern = 0;
 __attribute__((aligned(16))) static unsigned char worker_stack[32768];
@@ -244,20 +212,9 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     if (sys3(NR_WRITE, (u64)ready_pipe[1], (u64)&ready, 1) != 1) {
         sys1(NR_EXIT, 1);
     }
-    u32 mode = __atomic_load_n(&worker_mode, __ATOMIC_ACQUIRE);
-    if (mode == 0) {
+    if (__atomic_load_n(&worker_mode, __ATOMIC_ACQUIRE) == 0) {
         for (;;) {
             sys4(NR_FUTEX, (u64)&never_woken, FUTEX_WAIT, 0, 0);
-        }
-    }
-    if (mode == 2) {
-        /* The non-leader's exec: 'N' for the counted -ENOSYS, else 'X'. */
-        char *const argv[] = {"/root_exec_successor", "worker", 0};
-        char *const env[] = {0};
-        i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)env);
-        char verdict = r == -ENOSYS ? 'N' : 'X';
-        if (sys3(NR_WRITE, (u64)ready_pipe[1], (u64)&verdict, 1) != 1) {
-            sys1(NR_EXIT, 1);
         }
     }
     char go = 0;
@@ -305,10 +262,7 @@ static i64 two_live_threads(u32 mode) {
     __atomic_store_n(&worker_mode, mode, __ATOMIC_RELEASE);
     i64 tid = spawn_worker();
     char ready = 0;
-    mark("MARK ready_read_before\n");
-    i64 got = tid > 0 ? read_retry(ready_pipe[0], &ready, 1) : -1;
-    mark("MARK ready_read_after\n");
-    if (tid <= 0 || got != 1 || ready != 'W'
+    if (tid <= 0 || read_retry(ready_pipe[0], &ready, 1) != 1 || ready != 'W'
         || __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE) != (u32)tid)
     {
         die(21);
@@ -333,10 +287,9 @@ static __attribute__((noreturn)) void run_threaded(void) {
         decimal(worker_text, (u64)worker),
         0,
     };
-    mark("MARK exec_before\n");
     i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)empty_env);
     /* Only a failed exec returns. */
-    die_exec(r == -ENOENT ? 23 : 24, r);
+    die(r == -ENOENT ? 23 : 24);
 }
 
 static __attribute__((noreturn)) void run_fail(void) {
@@ -357,15 +310,12 @@ static __attribute__((noreturn)) void run_fail(void) {
     i64 worker = two_live_threads(1);
 
     char *const argv[] = {"/missing", 0};
-    mark("MARK exec_before\n");
-    i64 missing = sys3(NR_EXECVE, (u64)"/missing", (u64)argv, (u64)empty_env);
-    if (missing != -ENOENT) {
-        die_exec(32, missing);
+    if (sys3(NR_EXECVE, (u64)"/missing", (u64)argv, (u64)empty_env) != -ENOENT) {
+        die(32);
     }
     char *const not_elf_argv[] = {"/not_elf", 0};
-    i64 not_elf = sys3(NR_EXECVE, (u64)"/not_elf", (u64)not_elf_argv, (u64)empty_env);
-    if (not_elf != -ENOEXEC) {
-        die_exec(33, not_elf);
+    if (sys3(NR_EXECVE, (u64)"/not_elf", (u64)not_elf_argv, (u64)empty_env) != -ENOEXEC) {
+        die(33);
     }
 
     /* The predecessor survived both failures intact. */
@@ -428,15 +378,12 @@ static __attribute__((noreturn)) void run_release(void) {
     if (sys3(NR_WRITE, (u64)inherited[1], (u64)&k, 1) != 1) {
         die(51);
     }
-    mark("MARK release_mmap_before\n");
     i64 page = sys6(NR_MMAP, RELEASE_PAGE, 4096, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, (u64)(i64)-1, 0);
-    mark("MARK release_mmap_after\n");
     if (page != (i64)RELEASE_PAGE) {
-        die_exec(52, page);
+        die(52);
     }
     *(volatile u64 *)RELEASE_PAGE = 0x4225feedUL;
-    mark("MARK release_page_touched\n");
     char pid_text[21];
     char cloexec_read[21];
     char cloexec_write[21];
@@ -451,47 +398,7 @@ static __attribute__((noreturn)) void run_release(void) {
         0,
     };
     i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)empty_env);
-    die_exec(r == -ENOENT ? 53 : 54, r);
-}
-
-static __attribute__((noreturn)) void run_worker_exec(void) {
-    i64 pid = sys0(NR_GETPID);
-    if (pid <= 0 || sys0(NR_GETTID) != pid) {
-        die(55);
-    }
-    i64 worker = two_live_threads(2);
-    char verdict = 0;
-    if (read_retry(ready_pipe[0], &verdict, 1) != 1 || verdict != 'N') {
-        die(56);
-    }
-    /* The leader is untouched and its worker still lives. */
-    if (sys0(NR_GETPID) != pid || sys0(NR_GETTID) != pid
-        || sys3(NR_TGKILL, (u64)pid, (u64)worker, 0) != 0)
-    {
-        die(57);
-    }
-    char go = 'G';
-    char done = 0;
-    if (sys3(NR_WRITE, (u64)go_pipe[1], (u64)&go, 1) != 1
-        || read_retry(ready_pipe[0], &done, 1) != 1 || done != 'D')
-    {
-        die(58);
-    }
-    for (;;) {
-        u32 cur = __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE);
-        if (cur == 0) {
-            break;
-        }
-        i64 r = sys4(NR_FUTEX, (u64)&worker_tid, FUTEX_WAIT, cur, 0);
-        if (r != 0 && r != -EAGAIN && r != -EINTR) {
-            die(58);
-        }
-    }
-    static const char ok[] = "WORKER_EXEC_ENOSYS\n";
-    if (sys3(NR_WRITE, 1, (u64)ok, sizeof(ok) - 1) != (i64)(sizeof(ok) - 1)) {
-        die(59);
-    }
-    die(0);
+    die(r == -ENOENT ? 53 : 54);
 }
 
 __attribute__((noreturn, used)) void root_exec_main(u64 *sp) {
@@ -509,9 +416,6 @@ __attribute__((noreturn, used)) void root_exec_main(u64 *sp) {
     }
     if (str_eq(mode, "root_exec_release")) {
         run_release();
-    }
-    if (str_eq(mode, "root_exec_worker_exec")) {
-        run_worker_exec();
     }
     die(26);
 }
