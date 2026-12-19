@@ -866,13 +866,14 @@ pub fn carrier_enter<P: Personality>(
     }
 }
 
-pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &mut XsaveArea) {
-    let mut personality = P::default();
-    personality.on_user_return(frame, xsave);
-    if !frame.valid_user_return() {
-        doorbell(FATAL_PORT, frame);
-        halt();
-    }
+/// Settle what a return to user owes the host on this CPU, in the one order
+/// [`crate::settle_user_return`] fixes (#4223): `validate` the return, wake
+/// the peers parked on this CPU's drained shootdowns, then `ring` the host
+/// work that wake marked on this CPU's task, until no drain is left.
+fn settle_return_work<P: Personality, E>(
+    validate: impl FnMut() -> Result<(), E>,
+    ring: impl FnMut(),
+) -> Result<(), E> {
     let binding = carrick_el1::isa::x86::context::current_cpu_binding();
     let slot = binding
         .and_then(|binding| carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize));
@@ -881,8 +882,8 @@ pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &
     let task = binding
         .filter(|binding| binding.task_address != 0)
         .map(|binding| unsafe { &*(binding.task_address as *const CurrentTask) });
-    let settled = crate::settle_user_return(
-        carrick_el1::isa::x86::interrupt::check_user_return_generation,
+    crate::settle_user_return(
+        validate,
         || {
             slot.is_some_and(|slot| {
                 carrick_el1::isa::x86::interrupt::has_shootdown_drained(slot.index())
@@ -894,6 +895,35 @@ pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &
             }
         },
         || task.is_some_and(|task| P::default().has_pending_host_work(task)),
+        ring,
+    )
+}
+
+/// A served user page fault returns to user by IRETQ, with no other host
+/// boundary after it. Its entry notified the drained shootdowns (a wake that
+/// marks host work on this CPU's task), and serving it can drain more: ring
+/// that host work here, or the woken thread's handback strands on the
+/// completion chain (#4223).
+pub fn settle_served_fault_return<P: Personality>() {
+    let settled = settle_return_work::<P, core::convert::Infallible>(
+        || Ok(()),
+        || notify_work(&NativeFrame::default()),
+    );
+    match settled {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &mut XsaveArea) {
+    let mut personality = P::default();
+    personality.on_user_return(frame, xsave);
+    if !frame.valid_user_return() {
+        doorbell(FATAL_PORT, frame);
+        halt();
+    }
+    let settled = settle_return_work::<P, _>(
+        carrick_el1::isa::x86::interrupt::check_user_return_generation,
         || doorbell(WORK_PORT, frame),
     );
     if settled.is_err() {
