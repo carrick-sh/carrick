@@ -159,8 +159,31 @@ extern "C" fn print_kvm_stats_at_exit() {
     print_kvm_stats_once("atexit");
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// This test thread's register-file ioctls (`KVM_GET_REGS`,
+    /// `KVM_GET_SREGS`), whatever `CARRICK_KVM_STATS` says: a witness counts
+    /// only the reads its own vCPU calls made.
+    static TEST_REGISTER_READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// This test thread's `(KVM_GET_REGS, KVM_GET_SREGS)` ioctl counts so far.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn test_register_reads() -> (u64, u64) {
+    TEST_REGISTER_READS.with(std::cell::Cell::get)
+}
+
 #[inline]
 pub(crate) fn record_kvm_stat(stat: KvmStat) {
+    #[cfg(all(test, target_arch = "x86_64"))]
+    TEST_REGISTER_READS.with(|reads| {
+        let (regs, sregs) = reads.get();
+        match stat {
+            KvmStat::GetRegs => reads.set((regs + 1, sregs)),
+            KvmStat::GetSregs => reads.set((regs, sregs + 1)),
+            _ => {}
+        }
+    });
     if !kvm_stats_enabled() {
         return;
     }

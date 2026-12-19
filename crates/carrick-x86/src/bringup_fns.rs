@@ -429,19 +429,38 @@ const RFLAGS_RESERVED_BIT: u64 = 0x2;
 
 /// Capture the vCPU's full dynamic state at a syscall trap.
 pub fn snapshot<C: X86Vcpu>(c: &C) -> Result<X86VcpuSnapshot, TrapError> {
+    // One batched read for the whole frame: a stopped vCPU is snapshotted at
+    // every host crossing, and a backend with a whole-register-file read
+    // answers it with one ioctl rather than one per register (#4250).
+    const FRAME: [X86Reg; 23] = {
+        let mut frame = [X86Reg::Rax; 23];
+        let mut i = 0;
+        while i < GPR_ORDER.len() {
+            frame[i] = GPR_ORDER[i];
+            i += 1;
+        }
+        frame[16] = X86Reg::Rip;
+        frame[17] = X86Reg::Rsp;
+        frame[18] = X86Reg::Rflags;
+        frame[19] = X86Reg::Cr0;
+        frame[20] = X86Reg::Cr3;
+        frame[21] = X86Reg::Cr4;
+        frame[22] = X86Reg::Efer;
+        frame
+    };
+    let mut values = [0u64; FRAME.len()];
+    c.get_gprs(&FRAME, &mut values)?;
     let mut gprs = [0u64; 16];
-    for (slot, reg) in gprs.iter_mut().zip(GPR_ORDER) {
-        *slot = c.get_gpr(reg)?;
-    }
+    gprs.copy_from_slice(&values[..16]);
     Ok(X86VcpuSnapshot {
         gprs,
-        rip: c.get_gpr(X86Reg::Rip)?,
-        rsp: c.get_gpr(X86Reg::Rsp)?,
-        rflags: c.get_gpr(X86Reg::Rflags)?,
-        cr0: c.get_gpr(X86Reg::Cr0)?,
-        cr3: c.get_gpr(X86Reg::Cr3)?,
-        cr4: c.get_gpr(X86Reg::Cr4)?,
-        efer: c.get_gpr(X86Reg::Efer)?,
+        rip: values[16],
+        rsp: values[17],
+        rflags: values[18],
+        cr0: values[19],
+        cr3: values[20],
+        cr4: values[21],
+        efer: values[22],
         fs_base: c.get_fs_base()?,
         gs_base: c.get_gs_base()?,
         xsave: c.get_xsave()?,

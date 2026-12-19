@@ -120,6 +120,31 @@ fn restore_segment_state(
     Ok(())
 }
 
+/// `reg`'s value in a `KVM_GET_REGS` frame; `reg` is a GPR, RIP or RFLAGS.
+fn kvm_gpr(r: &kvm_bindings::kvm_regs, reg: X86Reg) -> u64 {
+    match reg {
+        X86Reg::Rax => r.rax,
+        X86Reg::Rbx => r.rbx,
+        X86Reg::Rcx => r.rcx,
+        X86Reg::Rdx => r.rdx,
+        X86Reg::Rsi => r.rsi,
+        X86Reg::Rdi => r.rdi,
+        X86Reg::Rbp => r.rbp,
+        X86Reg::Rsp => r.rsp,
+        X86Reg::R8 => r.r8,
+        X86Reg::R9 => r.r9,
+        X86Reg::R10 => r.r10,
+        X86Reg::R11 => r.r11,
+        X86Reg::R12 => r.r12,
+        X86Reg::R13 => r.r13,
+        X86Reg::R14 => r.r14,
+        X86Reg::R15 => r.r15,
+        X86Reg::Rip => r.rip,
+        X86Reg::Rflags => r.rflags,
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn restore_kvm_vcpu(
     vcpu: &mut KvmVcpu,
     layout: BringupLayout,
@@ -290,27 +315,7 @@ impl X86Vcpu for KvmVcpu {
                     .fd()
                     .get_regs()
                     .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_REGS: {e}")))?;
-                match reg {
-                    X86Reg::Rax => r.rax,
-                    X86Reg::Rbx => r.rbx,
-                    X86Reg::Rcx => r.rcx,
-                    X86Reg::Rdx => r.rdx,
-                    X86Reg::Rsi => r.rsi,
-                    X86Reg::Rdi => r.rdi,
-                    X86Reg::Rbp => r.rbp,
-                    X86Reg::Rsp => r.rsp,
-                    X86Reg::R8 => r.r8,
-                    X86Reg::R9 => r.r9,
-                    X86Reg::R10 => r.r10,
-                    X86Reg::R11 => r.r11,
-                    X86Reg::R12 => r.r12,
-                    X86Reg::R13 => r.r13,
-                    X86Reg::R14 => r.r14,
-                    X86Reg::R15 => r.r15,
-                    X86Reg::Rip => r.rip,
-                    X86Reg::Rflags => r.rflags,
-                    _ => unreachable!(),
-                }
+                kvm_gpr(&r, reg)
             }
         })
     }
@@ -357,6 +362,52 @@ impl X86Vcpu for KvmVcpu {
         self.fd()
             .set_sregs(&sregs)
             .map_err(|e| TrapError::Hypervisor(format!("KVM_SET_SREGS(sysret): {e}")))
+    }
+
+    fn get_gprs(&self, regs: &[X86Reg], out: &mut [u64]) -> Result<(), TrapError> {
+        // At most one KVM_GET_REGS and one KVM_GET_SREGS for the whole slice
+        // (a stop's snapshot reads 23 registers, #4250), each read only when
+        // the slice names a register it holds. Both are the authoritative
+        // ioctls, never the sync-out mirror, so a write earlier in this stop
+        // is seen.
+        let mut gprs = None;
+        let mut sregs = None;
+        for (slot, reg) in out.iter_mut().zip(regs) {
+            *slot = match reg {
+                X86Reg::Cr0 | X86Reg::Cr2 | X86Reg::Cr3 | X86Reg::Cr4 | X86Reg::Efer => {
+                    let s = match &sregs {
+                        Some(s) => s,
+                        None => {
+                            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
+                            sregs.insert(self.fd().get_sregs().map_err(|e| {
+                                TrapError::Hypervisor(format!("KVM_GET_SREGS: {e}"))
+                            })?)
+                        }
+                    };
+                    match reg {
+                        X86Reg::Cr0 => s.cr0,
+                        X86Reg::Cr2 => s.cr2,
+                        X86Reg::Cr3 => s.cr3,
+                        X86Reg::Cr4 => s.cr4,
+                        _ => s.efer,
+                    }
+                }
+                _ => {
+                    let r =
+                        match &gprs {
+                            Some(r) => r,
+                            None => {
+                                crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
+                                gprs.insert(self.fd().get_regs().map_err(|e| {
+                                    TrapError::Hypervisor(format!("KVM_GET_REGS: {e}"))
+                                })?)
+                            }
+                        };
+                    kvm_gpr(r, *reg)
+                }
+            };
+        }
+        Ok(())
     }
 
     fn set_gpr(&mut self, reg: X86Reg, v: u64) -> Result<(), TrapError> {
@@ -811,6 +862,51 @@ fn vmx_segments(s: &kvm_bindings::kvm_sregs, rflags: u64) -> carrick_x86::LongMo
 #[cfg(test)]
 mod vmx_segment_tests {
     use super::*;
+
+    /// A stopped vCPU's image is read once per host crossing (`read_image`
+    /// snapshots it at every stop), so its register file must cost one
+    /// `KVM_GET_REGS` and one `KVM_GET_SREGS` for the whole frame, not one
+    /// ioctl per register (#4250). The fs/gs bases are read from the
+    /// segment state on their own.
+    #[test]
+    fn snapshot_reads_the_register_file_once() {
+        carrick_test_support::require_kvm!();
+        let mut vm = crate::KvmVm::create_empty().expect("create kvm vm");
+        let mut vcpu = carrick_hal::HvVm::add_vcpu(&mut vm).expect("add vcpu");
+        let layout = crate::cpl0_boot::LAYOUT;
+        carrick_x86::program_longmode_entry(&mut vcpu, layout, 0x1000, 0x2000).expect("long mode");
+        vcpu.set_gpr(X86Reg::R13, 0x1313).expect("r13");
+        let regs = vcpu.fd().get_regs().expect("get_regs");
+        let sregs = vcpu.fd().get_sregs().expect("get_sregs");
+
+        let (regs_before, sregs_before) = crate::kvm::test_register_reads();
+        let snapshot = carrick_x86::snapshot(&vcpu).expect("snapshot");
+        let (regs_after, sregs_after) = crate::kvm::test_register_reads();
+
+        assert_eq!(snapshot.gprs[13], 0x1313);
+        assert_eq!(snapshot.rip, regs.rip);
+        assert_eq!(snapshot.rsp, regs.rsp);
+        assert_eq!(snapshot.rflags, regs.rflags);
+        assert_eq!(
+            (snapshot.cr0, snapshot.cr3, snapshot.cr4, snapshot.efer),
+            (sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer)
+        );
+        assert_eq!(
+            (snapshot.fs_base, snapshot.gs_base),
+            (sregs.fs.base, sregs.gs.base)
+        );
+        assert_eq!(
+            regs_after - regs_before,
+            1,
+            "one KVM_GET_REGS for the 16 GPRs, RIP, RSP and RFLAGS"
+        );
+        assert!(
+            sregs_after - sregs_before <= 3,
+            "one KVM_GET_SREGS for CR0, CR3, CR4 and EFER, plus the fs and gs \
+             bases: {} reads",
+            sregs_after - sregs_before
+        );
+    }
     #[test]
     fn vmx_restore_user_and_cpl0_segments_are_valid() {
         let layout = BringupLayout {

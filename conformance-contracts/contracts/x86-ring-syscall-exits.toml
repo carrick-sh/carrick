@@ -1,3 +1,7 @@
+# #4250: KVM's record_kvm_stat also feeds a cfg(test) per-thread census of
+# KVM_GET_REGS/KVM_GET_SREGS for the register-read witness
+# (snapshot_reads_the_register_file_once). Production builds and this
+# contract's exits and bindings are unchanged.
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing
