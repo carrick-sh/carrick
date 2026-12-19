@@ -1,3 +1,11 @@
+# #4242: CarrierMemory::install now publishes the installed slots through
+# CarrierMemoryIo::publish_retained_slots before it returns, so a slot is
+# reachable from every vCPU of the carrier when install returns, as a KVM
+# memslot registration already is. The hook is a no-op for KVM
+# (needs_retained_slot_publication is false); only the soft carrier places
+# the slot earlier. Witness: carrick-vmm-soft memory::tests::
+# a_slot_is_reachable_from_a_running_peer_view_when_its_install_returns.
+# This contract's guest semantics, bindings and work budgets are unchanged.
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing
