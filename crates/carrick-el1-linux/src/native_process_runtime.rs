@@ -231,31 +231,6 @@ pub enum NativeResume {
     Left(Option<LinuxWaitStatus>),
     Invalid,
 }
-/// Who continues a resumed record after its owner's checkpoint (#4225).
-/// A native owner's record stays on its ring lane. A host-owned record
-/// (a borrowed ring continuation) returns its completed call to its host
-/// executor, unless the checkpoint committed an exec: the ring's commit
-/// rebinds the record to the successor (`rebind_exec_owned` issues a new
-/// execution generation; nothing else changes a live record's), so the
-/// record no longer carries the generation this entry was admitted with,
-/// and the successor's first entry is its own lane's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResumedOwner {
-    Native,
-    HostCompleted,
-    HostExecSuccessor,
-}
-
-impl ResumedOwner {
-    fn of(host_owned: bool, admitted_generation: u64, record_generation: u64) -> Self {
-        match (host_owned, record_generation != admitted_generation) {
-            (false, _) => Self::Native,
-            (true, false) => Self::HostCompleted,
-            (true, true) => Self::HostExecSuccessor,
-        }
-    }
-}
-
 /// Last native-service owner entered by this admitted dispatch. Diagnostic
 /// provenance only: it grants no binding, retry or completion authority.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -10413,14 +10388,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         );
         let record = self.source.zone.record(self.record.id);
         let host_owned = !record.is_native_owned() && record.requires_native_entry();
-        let result = self.resume_owned_checkpoint().and_then(|resumed| {
-            let owner = ResumedOwner::of(
-                host_owned,
-                self.binding.generation.raw(),
-                record.execution_generation(),
-            );
-            self.finish_host_resume(resumed, owner, checkpoint)
-        });
+        let result = self
+            .resume_owned_checkpoint()
+            .and_then(|resumed| self.finish_host_resume(resumed, host_owned, checkpoint));
         self.exit_venue = previous_venue;
         result
     }
@@ -10431,7 +10401,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     fn finish_host_resume(
         &mut self,
         resumed: NativeResume,
-        owner: ResumedOwner,
+        host_owned: bool,
         checkpoint: impl FnOnce(
             &mut Self,
         )
@@ -10441,10 +10411,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // A borrowed ring continuation must return its completed context to
         // the host executor. Returning it directly to EL0 would leave the next
         // host syscall on a hostless vCPU. Native births keep their ring lane.
-        // A committed exec has no completed context to return: its record
-        // now holds the successor's first entry, which its own lane enters,
-        // as a native owner's does (#4225).
-        if owner == ResumedOwner::HostCompleted
+        if host_owned
             && !record.requires_native_entry()
             && !record.holds_custody()
             && matches!(
