@@ -324,6 +324,10 @@ type Cpl0Lane<M, Mem> = Lane<ProductionCpuLease<M, Mem>, Cpl0TaskBinding>;
 /// What every executor of one x86 CPL0 carrier shares to serve its stops.
 pub(crate) struct Cpl0ServiceShared {
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
+    /// The dispatcher's host signal bridge, fixed at its construction.
+    /// Read here, never through the dispatcher lock, on a lane's way back
+    /// into the guest (#4233).
+    host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
     reporter: Arc<CompatReporter>,
     stats: Arc<ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
@@ -341,18 +345,22 @@ impl Cpl0ServiceShared {
         stats: Arc<ForwardStats>,
         root_binding: Arc<Cpl0TaskBinding>,
     ) -> Result<Self, TrapError> {
-        let bound_host_fds = {
+        let (bound_host_fds, host_signal) = {
             let dispatcher = dispatcher
                 .lock()
                 .map_err(|_| TrapError::Hypervisor("CPL0 dispatcher poisoned".into()))?;
-            Arc::new(bind_stdio_readiness([
-                dispatcher.stdio_readiness(0),
-                dispatcher.stdio_readiness(1),
-                dispatcher.stdio_readiness(2),
-            ])?)
+            (
+                Arc::new(bind_stdio_readiness([
+                    dispatcher.stdio_readiness(0),
+                    dispatcher.stdio_readiness(1),
+                    dispatcher.stdio_readiness(2),
+                ])?),
+                Arc::clone(&dispatcher.host_signal),
+            )
         };
         Ok(Self {
             dispatcher,
+            host_signal,
             reporter,
             stats,
             root_binding: Arc::new(RootBinding::new(root_binding)),
@@ -383,6 +391,7 @@ impl Cpl0ServiceShared {
 /// One executor's x86 CPL0 exit service: doorbells, forwards and faults.
 pub(crate) struct Cpl0ExitService<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
+    host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
     reporter: Arc<CompatReporter>,
     stats: Arc<ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
@@ -1474,6 +1483,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     fn create(shared: &Cpl0ServiceShared) -> Self {
         Self {
             dispatcher: Arc::clone(&shared.dispatcher),
+            host_signal: Arc::clone(&shared.host_signal),
             reporter: Arc::clone(&shared.reporter),
             stats: Arc::clone(&shared.stats),
             root_binding: Arc::clone(&shared.root_binding),
@@ -1512,13 +1522,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         {
             custody.commit_native_signal_owner();
         }
-        let host_signal = Arc::clone(
-            &self
-                .dispatcher
-                .lock()
-                .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?
-                .host_signal,
-        );
+        // Never the dispatcher lock here: a kicked stop may be inside a CPL0
+        // critical section that only this entry can finish, while a peer
+        // holding the dispatcher spins on that section's zone lock (#4233).
+        let host_signal = Arc::clone(&self.host_signal);
         let step = self
             .external_signals
             .publish(lane.seat().signal_ingress()?, target, |tid| {
