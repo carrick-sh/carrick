@@ -1614,6 +1614,24 @@ impl SoftA64ExitService {
         Ok(())
     }
 
+    /// Whether the loaded thread, parked on `own` beside live siblings,
+    /// keeps slot 0's seat (#4225, #3948 L6b): `own` is the ring's record,
+    /// not handed to the host, and no thread at the slot's run-queue head
+    /// needs this executor. The ring then serves every wake of it on this
+    /// seat, as on x86 CPL0.
+    fn root_stays_resident(
+        slot: Option<carrick_el1_abi::SlotId>,
+        own: carrick_el1_abi::RecordId,
+    ) -> bool {
+        let (Some(zone), Some(slot)) = (carrick_kernel::el1_zone::zone(), slot) else {
+            return false;
+        };
+        let record = zone.record(own);
+        record.is_native_owned()
+            && !matches!(record.claim(), carrick_el1_abi::Claim::Host { .. })
+            && !zone.head_needs_host(slot)
+    }
+
     /// Settle the loaded thread's parked zone record `own` into a host
     /// `BlockedContinuation::from_zone_park`, releasing the seat.
     fn park_in_zone_wait<X: PoolExecutor>(
@@ -1728,6 +1746,14 @@ impl SoftA64ExitService {
                 )
             })
         };
+        // The registered root stays ring-resident beside live siblings
+        // (#4225, #3948 L6b): while its record is the ring's and no thread
+        // at slot 0's head needs this executor, EL1 runs the siblings and
+        // wakes the root on the seat it holds, as x86 CPL0 does.
+        let stays_resident = |lane: &Lane<SoftA64Seat<X>, SoftA64TaskBinding>| {
+            lifecycle.exit_wait().is_none()
+                && Self::root_stays_resident(lane.seat().zone_slot(), own)
+        };
         let settle_host_work =
             |lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>| -> Result<(), TrapError> {
                 let dispatcher =
@@ -1763,9 +1789,13 @@ impl SoftA64ExitService {
                     .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))? =
                     Some((siblings, own));
             }
-            if !siblings && !is_host_owned() {
+            // An exec's stop keeps its own seat rule (`exec_stop_armed`).
+            let resident = |lane: &Lane<SoftA64Seat<X>, SoftA64TaskBinding>| {
+                !siblings || (!exec_service && stays_resident(lane))
+            };
+            if resident(lane) && !is_host_owned() {
                 settle_host_work(lane)?;
-                if !is_host_owned() {
+                if !is_host_owned() && resident(lane) {
                     return self.service_idle_exit(lane, Ok(None));
                 }
             }
@@ -1776,14 +1806,14 @@ impl SoftA64ExitService {
                 "EL1's idle exit with the loaded thread parked surfaced as {next:?}"
             )));
         }
-        if !siblings && !is_host_owned() {
+        if (!siblings || stays_resident(lane)) && !is_host_owned() {
             // Settle pending host work (such as a native child's retired IPC
             // table closing a pipe write-end) BEFORE deciding whether `own`
             // stays in-zone: if host work handed `own` back to `Claim::Host`,
             // re-entering EL1's idle entry would sleep in WFI forever while
             // `own` waits for host resumption.
             settle_host_work(lane)?;
-            if !is_host_owned() {
+            if !is_host_owned() && (!siblings || stays_resident(lane)) {
                 return self.service_idle_exit(lane, Ok(None));
             }
         }
@@ -1920,6 +1950,9 @@ impl SoftA64ExitService {
             TrapError::Hypervisor("soft A64 switched exit without zone slot".into())
         })?;
         let expected = crate::vcpu_loop::zone::SwitchedRecordIdentity::capture(zone, current);
+        // A ring-owned `current` stays the ring's whatever its stop: the
+        // settlement requeues it or serves its forward below.
+        let current_is_ring = zone.record(current).is_native_owned();
         let disposition = {
             let dispatcher = self
                 .host
@@ -1963,6 +1996,24 @@ impl SoftA64ExitService {
                 carrick_core_abi::service::ServiceOperation::Exec { .. }
             )
         });
+        // The registered root keeps its seat while the sibling EL1 ran stays
+        // the ring's (#4225): EL1 runs the next ring thread, or wakes the
+        // root, from the idle entry on this seat.
+        if current_is_ring
+            && !exec_service
+            && context
+                .thread()
+                .control_lease()
+                .lifecycle()
+                .exit_wait()
+                .is_none()
+            && Self::root_stays_resident(Some(slot), own)
+        {
+            if let Some(service) = service {
+                self.finish_service(lane, Some((binding, &*submission)), service)?;
+            }
+            return self.service_idle_exit(lane, Ok(None));
+        }
         let parked =
             self.park_in_zone_wait(lane, binding, &context, own, exec_service, submission)?;
         if let Some(service) = service {

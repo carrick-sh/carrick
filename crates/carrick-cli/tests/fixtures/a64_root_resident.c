@@ -244,20 +244,21 @@ static void join_worker(void) {
     }
 }
 
-/* The forked child: stop and continue its parent's group, then tell it. */
+/* The forked child: stop and continue its parent's group, then tell it.
+ * It leaves by exit_group, as libc's _exit does. */
 static __attribute__((noreturn)) void stopper(void) {
     i64 parent = sys1(NR_GETPPID, 0);
     if (parent <= 0 || sys2(NR_KILL, (u64)parent, SIGSTOP) != 0) {
-        sys1(NR_EXIT, 30);
+        sys1(NR_EXIT_GROUP, 30);
     }
     if (sys2(NR_KILL, (u64)parent, SIGCONT) != 0) {
-        sys1(NR_EXIT, 31);
+        sys1(NR_EXIT_GROUP, 31);
     }
     char c = 'C';
     if (sys3(NR_WRITE, (u64)child_pipe[1], (u64)&c, 1) != 1) {
-        sys1(NR_EXIT, 32);
+        sys1(NR_EXIT_GROUP, 32);
     }
-    sys1(NR_EXIT, 0);
+    sys1(NR_EXIT_GROUP, 0);
     for (;;) {
         __asm__ volatile("brk #0");
     }
