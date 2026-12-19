@@ -606,6 +606,13 @@ pub(super) fn process_record_for_call(
             .address_context()
             .is_some()
     {
+        // A retained home (#4225) names the loaded execution again: a host
+        // load renews the thread's execution generation between entries.
+        let _ = source.zone.refresh_retained_home(
+            source.slot,
+            record,
+            crate::sched::identity_of(task, lane.affinity()),
+        );
         return Ok(record);
     }
     init_process_record(source, task, entry, ttbr0, existing, control)

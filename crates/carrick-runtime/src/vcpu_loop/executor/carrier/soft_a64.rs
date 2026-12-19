@@ -2000,7 +2000,17 @@ impl SoftA64ExitService {
         // The registered root keeps its seat while the sibling EL1 ran stays
         // the ring's (#4225): EL1 runs the next ring thread, or wakes the
         // root, from the idle entry on this seat.
-        if current_is_ring && !exec_service && Self::root_stays_resident(Some(slot), own) {
+        // The sibling left its space installed on the slot; the idle entry
+        // runs on the maintenance root, so the space leaves the slot first
+        // and EL1 installs it again for the next thread it switches in.
+        if current_is_ring
+            && !exec_service
+            && Self::root_stays_resident(Some(slot), own)
+            && matches!(
+                zone.release_space(slot),
+                carrick_sched_core::VacatedSpace::Open
+            )
+        {
             if let Some(service) = service {
                 self.finish_service(lane, Some((binding, &*submission)), service)?;
             }

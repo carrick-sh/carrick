@@ -7941,6 +7941,24 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             && self.slot(slot).current.load(Ordering::Acquire) & !SWITCHED_WAKE != record.raw()
     }
 
+    /// EL1, entering on `slot` with its resting retained home `record`
+    /// (#4225): the record names the loaded thread's current execution
+    /// (`identity`), which a host load may have renewed since the record
+    /// last ran. Refused (false) for any record that is not the slot's
+    /// resting retained home.
+    pub fn refresh_retained_home(
+        &self,
+        slot: SlotId,
+        record: RecordId,
+        identity: ThreadIdentity,
+    ) -> bool {
+        if !self.is_resting_retained_home(slot, record) {
+            return false;
+        }
+        self.record(record).set_identity(identity);
+        true
+    }
+
     /// EL1, at the end of an entry that did not park: whether `slot` keeps
     /// its home `record` (#4225). A retained record stays; while the slot
     /// awaits its first registration, a home the entry registered
