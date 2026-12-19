@@ -914,6 +914,15 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             .store(ctx.native.x[0], Ordering::Relaxed);
         if let Some(result) = result {
             frame.x[0] = result;
+            // The value the ring returns a resumed `execve` with (#4225
+            // exec-0): its frame again, now carrying the result.
+            if frame.x[8] == carrick_syscall_abi::nr::EXECVE.raw() {
+                self.counters.record_syscall_frame(
+                    carrick_el1_abi::SyscallFrameSource::SchedulerSavedReturn,
+                    frame,
+                    carrick_core::entry::binding(&self.task.execution, &self.task.mm),
+                );
+            }
         }
         if zone.slot(slot).queued() != 0 {
             zone.slot(slot).restart_slice(self.cpu.now());

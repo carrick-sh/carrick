@@ -80,6 +80,11 @@ struct SoftRunSummary {
     /// a zone wait, and the first such wait's park and resume (#4225).
     exec_zone_parks: u64,
     exec_zone_resume: Option<String>,
+    /// The first loaded stop after an exec service (#4225 exec-0).
+    exec_first_stop: Option<String>,
+    /// EL1's recorded `execve` frames: `(source, elr, x0)`, where source is
+    /// `SyscallFrameSource` (1 fresh trap, 4 scheduler saved return, ...).
+    exec_syscall_frames: Option<Vec<(u64, u64, u64)>>,
     /// The EL1 adapter's ring pipe/eventfd/epoll wait census
     /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
@@ -294,6 +299,8 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         ipc_handbacks: 0,
         exec_zone_parks: 0,
         exec_zone_resume: None,
+        exec_first_stop: None,
+        exec_syscall_frames: None,
         ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
@@ -331,6 +338,8 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.ipc_handbacks = metrics.ipc_handbacks;
             summary.exec_zone_parks = metrics.exec_zone_parks;
             summary.exec_zone_resume = metrics.exec_zone_resume.map(|resume| format!("{resume:?}"));
+            summary.exec_first_stop = metrics.exec_first_stop.map(|stop| format!("{stop:?}"));
+            summary.exec_syscall_frames = el1_counters(&run.engine).map(exec_syscall_frames);
             summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
@@ -424,6 +433,26 @@ fn publish_census(
 
 /// The EL1 image's live counters in the engine's EL1 region, the record a
 /// carrier's terminal census is cut from. `None` when nothing is mapped there.
+/// EL1's recorded `execve` frames (#4225 exec-0): `(source, elr, x0)`.
+fn exec_syscall_frames(counters: &carrick_el1_abi::Counters) -> Vec<(u64, u64, u64)> {
+    use std::sync::atomic::Ordering;
+    let execve = carrick_syscall_abi::nr::EXECVE.raw();
+    counters
+        .syscall_frames
+        .iter()
+        .filter(|row| {
+            row[0].load(Ordering::Acquire) == 1 && row[2].load(Ordering::Relaxed) == execve
+        })
+        .map(|row| {
+            (
+                row[1].load(Ordering::Relaxed),
+                row[3].load(Ordering::Relaxed),
+                row[9].load(Ordering::Relaxed),
+            )
+        })
+        .collect()
+}
+
 fn el1_counters(
     engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
         carrick_softcpu_aarch64_host::HostBlockRunner,

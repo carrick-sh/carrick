@@ -4755,7 +4755,11 @@ impl Counters {
         frame: &TrapFrame,
         binding: ExecutionBinding,
     ) {
-        if frame.x[8] != carrick_syscall_abi::nr::PPOLL.raw() {
+        // `ppoll` (#2620) and `execve`, whose refused return the soft
+        // carrier loses (#4225 exec-0).
+        if frame.x[8] != carrick_syscall_abi::nr::PPOLL.raw()
+            && frame.x[8] != carrick_syscall_abi::nr::EXECVE.raw()
+        {
             return;
         }
         self.publish_syscall_frame([

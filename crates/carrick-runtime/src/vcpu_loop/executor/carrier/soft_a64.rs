@@ -746,6 +746,9 @@ pub(crate) struct SoftA64TaskBinding {
     /// The loaded thread settled into a zone wait right after the carrier
     /// finished its exec service: what its resume reports (#4225).
     exec_zone_park: Mutex<Option<ExecZonePark>>,
+    /// The carrier just finished this thread's exec service (`Some`:
+    /// whether siblings were live): its next loaded stop is reported.
+    exec_stop_armed: Mutex<Option<bool>>,
 }
 
 /// A zone park that followed the parked thread's exec service.
@@ -764,6 +767,9 @@ fn zone_record_look(rec: &carrick_el1_abi::ZoneRecord) -> super::ZoneRecordLook 
             carrick_sched_core::object_wait::ResumeDisposition::OwnerContinuation(_)
         ),
         result: rec.result(),
+        incarnation: rec.incarnation(),
+        claim: rec.claim(),
+        home: rec.home(),
     }
 }
 
@@ -830,6 +836,7 @@ impl SoftA64TaskBinding {
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
             exec_zone_park: Mutex::new(None),
+            exec_stop_armed: Mutex::new(None),
         })
     }
 
@@ -861,6 +868,7 @@ impl SoftA64TaskBinding {
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
             exec_zone_park: Mutex::new(None),
+            exec_stop_armed: Mutex::new(None),
         })
     }
 
@@ -1259,6 +1267,49 @@ impl SoftA64ExitService {
     /// EL1 left its idle loop with the root parked in the zone: settle the
     /// host work it left for and return the vCPU to the idle entry. EL1
     /// keeps the root's wait and runs it again when the wait ends.
+    /// Report the loaded thread's registers at its first stop after the
+    /// carrier finished its exec service (#4225 exec-0), deciding nothing.
+    #[cold]
+    fn report_exec_first_stop<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        binding: &SoftA64TaskBinding,
+        next: &Result<Option<RawSyscall>, TrapError>,
+    ) -> Result<(), TrapError> {
+        let Some(siblings) = binding
+            .exec_stop_armed
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))?
+            .take()
+        else {
+            return Ok(());
+        };
+        let state = lane
+            .seat_mut()
+            .engine_mut()?
+            .snapshot_task_state_from_live_executor()?;
+        let GuestCpuState::Aarch64V1(v1) = &state else {
+            return Ok(());
+        };
+        let stop = super::ExecFirstStop {
+            siblings,
+            x0: v1.gprs[0],
+            x8: v1.gprs[8],
+            pc: v1.pc,
+            next_nr: next
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|raw| raw.number.raw()),
+        };
+        self.report
+            .exec_first_stop
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 run report poisoned".into()))?
+            .get_or_insert(stop);
+        Ok(())
+    }
+
     fn service_idle_exit<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1698,6 +1749,13 @@ impl SoftA64ExitService {
                 )
             };
             self.finish_service(lane, Some((binding, &*submission)), service)?;
+            if exec_service {
+                *binding
+                    .exec_stop_armed
+                    .lock()
+                    .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))? =
+                    Some(siblings);
+            }
             if !siblings && !is_host_owned() {
                 settle_host_work(lane)?;
                 if !is_host_owned() {
@@ -3815,6 +3873,7 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                     exit,
                     service,
                 } = stopped;
+                self.report_exec_first_stop(lane, binding, &next)?;
                 if let Some(settled) = lane
                     .seat()
                     .engine()
@@ -5396,6 +5455,10 @@ fn drive_root_pool<X: PoolExecutor>(
         .exec_zone_resume
         .into_inner()
         .map_err(|_| "soft A64 run report poisoned".to_owned())?;
+    let exec_first_stop = report
+        .exec_first_stop
+        .into_inner()
+        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
     let report = report
         .tally
         .into_inner()
@@ -5410,6 +5473,7 @@ fn drive_root_pool<X: PoolExecutor>(
             ipc_handbacks,
             exec_zone_parks,
             exec_zone_resume,
+            exec_first_stop,
         },
     })
 }

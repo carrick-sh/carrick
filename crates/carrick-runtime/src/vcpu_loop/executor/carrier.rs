@@ -86,6 +86,22 @@ pub(crate) struct CarrierRunReport<T = ()> {
     pub(crate) exec_zone_parks: AtomicU64,
     /// The first such thread's zone-wait resume.
     pub(crate) exec_zone_resume: std::sync::Mutex<Option<ExecZoneResume>>,
+    /// The first loaded stop of a thread whose exec service the carrier
+    /// had just finished, in either shape (zone wait or idle entry).
+    pub(crate) exec_first_stop: std::sync::Mutex<Option<ExecFirstStop>>,
+}
+
+/// A thread's registers at its first loaded stop after its exec service
+/// finished (soft A64, #4225 exec-0), read from the live executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecFirstStop {
+    /// The service finished with siblings live (the zone-wait shape).
+    pub siblings: bool,
+    pub x0: u64,
+    pub x8: u64,
+    pub pc: u64,
+    /// The syscall the stop surfaced, if any.
+    pub next_nr: Option<u64>,
 }
 
 /// Snapshot of carrier-level counters returned at the end of a carrier run.
@@ -96,6 +112,7 @@ pub struct CarrierRunMetrics {
     pub ipc_handbacks: u64,
     pub exec_zone_parks: u64,
     pub exec_zone_resume: Option<ExecZoneResume>,
+    pub exec_first_stop: Option<ExecFirstStop>,
 }
 
 /// A zone record's wait state, read where a carrier parks or resumes it.
@@ -108,6 +125,9 @@ pub struct ZoneRecordLook {
     /// `OWNER_CONTINUATION`: the owner, not a wake value, ends the call.
     pub owner_continuation: bool,
     pub result: u64,
+    pub incarnation: u64,
+    pub claim: carrick_el1_abi::Claim,
+    pub home: Option<carrick_el1_abi::SlotId>,
 }
 
 /// How a zone wait ended when its thread resumed.
