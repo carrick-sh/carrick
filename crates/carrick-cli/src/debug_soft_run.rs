@@ -76,6 +76,10 @@ struct SoftRunSummary {
     ipc_custody_resumes: u64,
     /// `IPC_HANDBACK_NR` traps settled through the shared `drive_ipc_route` path.
     ipc_handbacks: u64,
+    /// Exec services the carrier finished before settling their thread into
+    /// a zone wait, and the first such wait's park and resume (#4225).
+    exec_zone_parks: u64,
+    exec_zone_resume: Option<String>,
     /// The EL1 adapter's ring pipe/eventfd/epoll wait census
     /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
@@ -288,6 +292,8 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         ipc_custody_resumes: 0,
         ipc_handbacks: 0,
+        exec_zone_parks: 0,
+        exec_zone_resume: None,
         ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
@@ -323,6 +329,8 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
             summary.ipc_handbacks = metrics.ipc_handbacks;
+            summary.exec_zone_parks = metrics.exec_zone_parks;
+            summary.exec_zone_resume = metrics.exec_zone_resume.map(|resume| format!("{resume:?}"));
             summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),

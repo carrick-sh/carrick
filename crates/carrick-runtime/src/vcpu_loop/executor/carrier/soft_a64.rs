@@ -743,6 +743,28 @@ pub(crate) struct SoftA64TaskBinding {
     /// Pending IPC or forwarded-syscall operation parked on a physical-backing
     /// wait (`OwnerPhysicalWait`).
     pending_owner_physical: Mutex<Option<PendingOwnerPhysical>>,
+    /// The loaded thread settled into a zone wait right after the carrier
+    /// finished its exec service: what its resume reports (#4225).
+    exec_zone_park: Mutex<Option<ExecZonePark>>,
+}
+
+/// A zone park that followed the parked thread's exec service.
+struct ExecZonePark {
+    parked: super::ZoneRecordLook,
+}
+
+/// `rec`'s wait state, for a carrier's park and resume report.
+fn zone_record_look(rec: &carrick_el1_abi::ZoneRecord) -> super::ZoneRecordLook {
+    super::ZoneRecordLook {
+        handback: rec.handback(),
+        service_park: rec.service_parked(),
+        object_operation: rec.has_object_operation(),
+        owner_continuation: matches!(
+            rec.resume_disposition(),
+            carrick_sched_core::object_wait::ResumeDisposition::OwnerContinuation(_)
+        ),
+        result: rec.result(),
+    }
 }
 
 impl SoftA64TaskBinding {
@@ -807,6 +829,7 @@ impl SoftA64TaskBinding {
             pending_thread_exit: Mutex::new(None),
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
+            exec_zone_park: Mutex::new(None),
         })
     }
 
@@ -837,6 +860,7 @@ impl SoftA64TaskBinding {
             pending_thread_exit: Mutex::new(None),
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
+            exec_zone_park: Mutex::new(None),
         })
     }
 
@@ -1540,6 +1564,7 @@ impl SoftA64ExitService {
         binding: &Arc<SoftA64TaskBinding>,
         context: &KernelContext,
         own: carrick_el1_abi::RecordId,
+        exec_service: bool,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ServicedStop, TrapError> {
         use carrick_kernel::kernel::continuation::{
@@ -1562,6 +1587,21 @@ impl SoftA64ExitService {
             })
             .map_err(TrapError::Hypervisor)?
         };
+        if exec_service {
+            // The loaded thread's own record, just parked: read its wait
+            // state for the report, deciding nothing.
+            let parked = carrick_kernel::el1_zone::zone()
+                .map(|zone| zone_record_look(zone.record(record.id)))
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("a parked soft A64 thread needs the soft zone".into())
+                })?;
+            self.report.exec_zone_parks.fetch_add(1, Ordering::Relaxed);
+            *binding
+                .exec_zone_park
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 exec zone park poisoned".into()))? =
+                Some(ExecZonePark { parked });
+        }
         // The seat is released whole: nothing of an earlier idle-entry
         // stay of this thread carries over to the next task it holds.
         lane.seat_mut().idle_parked = false;
@@ -1650,6 +1690,13 @@ impl SoftA64ExitService {
             // seat into a zone wait so a sibling at the run-queue head can be
             // adopted or `own`'s host handback can resume without stranding
             // in WFI.
+            let exec_service = {
+                use carrick_aarch64::persistent::Aarch64NativeService as _;
+                matches!(
+                    service.request().operation,
+                    carrick_core_abi::service::ServiceOperation::Exec { .. }
+                )
+            };
             self.finish_service(lane, Some((binding, &*submission)), service)?;
             if !siblings && !is_host_owned() {
                 settle_host_work(lane)?;
@@ -1657,7 +1704,7 @@ impl SoftA64ExitService {
                     return self.service_idle_exit(lane, Ok(None));
                 }
             }
-            return self.park_in_zone_wait(lane, binding, &context, own, submission);
+            return self.park_in_zone_wait(lane, binding, &context, own, exec_service, submission);
         }
         if !requeued && !matches!(next, Ok(None)) {
             return Err(TrapError::Hypervisor(format!(
@@ -1675,7 +1722,7 @@ impl SoftA64ExitService {
                 return self.service_idle_exit(lane, Ok(None));
             }
         }
-        self.park_in_zone_wait(lane, binding, &context, own, submission)
+        self.park_in_zone_wait(lane, binding, &context, own, false, submission)
     }
 
     /// `current`, a ring-owned member of the root's process EL1 switched
@@ -1844,7 +1891,15 @@ impl SoftA64ExitService {
             )
         })?;
         let context = binding.fresh_context()?;
-        let parked = self.park_in_zone_wait(lane, binding, &context, own, submission)?;
+        let exec_service = service.as_ref().is_some_and(|service| {
+            use carrick_aarch64::persistent::Aarch64NativeService as _;
+            matches!(
+                service.request().operation,
+                carrick_core_abi::service::ServiceOperation::Exec { .. }
+            )
+        });
+        let parked =
+            self.park_in_zone_wait(lane, binding, &context, own, exec_service, submission)?;
         if let Some(service) = service {
             self.finish_service(lane, Some((binding, &*submission)), service)?;
         }
@@ -2005,6 +2060,15 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
+        let exec_park = binding
+            .exec_zone_park
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 exec zone park poisoned".into()))?
+            .take();
+        // Read before the ending is decided, deciding nothing: the record
+        // this resume was handed, as its park left it and its wake set it.
+        let exec_resume =
+            exec_park.map(|park| (park.parked, zone_record_look(zone.record(record.id))));
         let ending =
             super::aarch64::zone_wait_ending(zone, record, super::aarch64::ZoneWaitResume::Active)
                 .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?;
@@ -2018,6 +2082,33 @@ impl SoftA64ExitService {
             ));
         };
         let mut resumed = (**resumed).clone();
+        if let Some((parked, resumed_look)) = exec_resume {
+            let mut first = self
+                .report
+                .exec_zone_resume
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 run report poisoned".into()))?;
+            first.get_or_insert(super::ExecZoneResume {
+                parked,
+                resumed: resumed_look,
+                ending: match &ending {
+                    super::aarch64::ZoneWaitEnding::Finished { .. } => {
+                        super::ZoneResumeEnding::Finished
+                    }
+                    super::aarch64::ZoneWaitEnding::Custody(_) => super::ZoneResumeEnding::Custody,
+                    super::aarch64::ZoneWaitEnding::TerminalRetired { .. } => {
+                        super::ZoneResumeEnding::TerminalRetired
+                    }
+                },
+                wait_value: super::aarch64::zone_wait_return(
+                    resumed_look.handback,
+                    resumed_look.result,
+                )
+                .ok()
+                .flatten(),
+                resumed_x0: resumed.gprs[0],
+            });
+        }
         // The soft engine owns one stage 1 whose kernel half is not the
         // task's user root: the image keeps the roots it was loaded with.
         resumed.ttbr1 = base.ttbr1;
@@ -5300,6 +5391,11 @@ fn drive_root_pool<X: PoolExecutor>(
         .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?;
     let ipc_custody_resumes = report.ipc_custody_resumes.into_inner();
     let ipc_handbacks = report.ipc_handbacks.into_inner();
+    let exec_zone_parks = report.exec_zone_parks.into_inner();
+    let exec_zone_resume = report
+        .exec_zone_resume
+        .into_inner()
+        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
     let report = report
         .tally
         .into_inner()
@@ -5312,6 +5408,8 @@ fn drive_root_pool<X: PoolExecutor>(
             executor_entries,
             ipc_custody_resumes,
             ipc_handbacks,
+            exec_zone_parks,
+            exec_zone_resume,
         },
     })
 }

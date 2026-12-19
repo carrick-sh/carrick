@@ -81,6 +81,11 @@ pub(crate) struct CarrierRunReport<T = ()> {
     pub(crate) tally: std::sync::Mutex<T>,
     pub(crate) ipc_custody_resumes: AtomicU64,
     pub(crate) ipc_handbacks: AtomicU64,
+    /// Exec services a loaded thread finished and then settled into a zone
+    /// wait (soft A64, #4225).
+    pub(crate) exec_zone_parks: AtomicU64,
+    /// The first such thread's zone-wait resume.
+    pub(crate) exec_zone_resume: std::sync::Mutex<Option<ExecZoneResume>>,
 }
 
 /// Snapshot of carrier-level counters returned at the end of a carrier run.
@@ -89,6 +94,42 @@ pub struct CarrierRunMetrics {
     pub executor_entries: u64,
     pub ipc_custody_resumes: u64,
     pub ipc_handbacks: u64,
+    pub exec_zone_parks: u64,
+    pub exec_zone_resume: Option<ExecZoneResume>,
+}
+
+/// A zone record's wait state, read where a carrier parks or resumes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneRecordLook {
+    pub handback: Option<carrick_el1_abi::Handback>,
+    /// `SERVICE_PARK`: a native service owns the thread's resume.
+    pub service_park: bool,
+    pub object_operation: bool,
+    /// `OWNER_CONTINUATION`: the owner, not a wake value, ends the call.
+    pub owner_continuation: bool,
+    pub result: u64,
+}
+
+/// How a zone wait ended when its thread resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneResumeEnding {
+    Finished,
+    Custody,
+    TerminalRetired,
+}
+
+/// One zone-wait park and resume of a thread whose exec service the
+/// carrier had just finished (#4225 exec-0: a failed root exec read 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecZoneResume {
+    /// The thread's record after its park settled.
+    pub parked: ZoneRecordLook,
+    /// The record when its thread held a CPU again.
+    pub resumed: ZoneRecordLook,
+    pub ending: ZoneResumeEnding,
+    /// The value the wait's handback ends a call with, if any.
+    pub wait_value: Option<i64>,
+    pub resumed_x0: u64,
 }
 
 /// Hands each bound CPU's seat to the one executor created for it.
