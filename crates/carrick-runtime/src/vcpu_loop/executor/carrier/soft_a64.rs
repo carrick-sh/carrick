@@ -748,7 +748,7 @@ pub(crate) struct SoftA64TaskBinding {
     exec_zone_park: Mutex<Option<ExecZonePark>>,
     /// The carrier just finished this thread's exec service (`Some`:
     /// whether siblings were live): its next loaded stop is reported.
-    exec_stop_armed: Mutex<Option<bool>>,
+    exec_stop_armed: Mutex<Option<(bool, carrick_el1_abi::RecordId)>>,
 }
 
 /// A zone park that followed the parked thread's exec service.
@@ -1276,7 +1276,7 @@ impl SoftA64ExitService {
         binding: &SoftA64TaskBinding,
         next: &Result<Option<RawSyscall>, TrapError>,
     ) -> Result<(), TrapError> {
-        let Some(siblings) = binding
+        let Some((siblings, own)) = binding
             .exec_stop_armed
             .lock()
             .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))?
@@ -1284,18 +1284,18 @@ impl SoftA64ExitService {
         else {
             return Ok(());
         };
-        let state = lane
-            .seat_mut()
-            .engine_mut()?
-            .snapshot_task_state_from_live_executor()?;
-        let GuestCpuState::Aarch64V1(v1) = &state else {
-            return Ok(());
-        };
+        // A passive register read: the task-state snapshot would take the
+        // executor's mailbox continuation (`take_task_continuation_*`).
+        let vcpu = lane.seat().engine()?.vcpu().snapshot()?;
         let stop = super::ExecFirstStop {
             siblings,
-            x0: v1.gprs[0],
-            x8: v1.gprs[8],
-            pc: v1.pc,
+            x0: vcpu.gprs[0],
+            x8: vcpu.gprs[8],
+            pc: vcpu.pc,
+            elr_el1: vcpu.elr_el1,
+            spsr_el1: vcpu.spsr_el1,
+            pstate: vcpu.pstate,
+            record: carrick_kernel::el1_zone::zone().map(|zone| zone_record_look(zone.record(own))),
             next_nr: next
                 .as_ref()
                 .ok()
@@ -1754,7 +1754,7 @@ impl SoftA64ExitService {
                     .exec_stop_armed
                     .lock()
                     .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))? =
-                    Some(siblings);
+                    Some((siblings, own));
             }
             if !siblings && !is_host_owned() {
                 settle_host_work(lane)?;

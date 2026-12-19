@@ -91,8 +91,10 @@ pub(crate) struct CarrierRunReport<T = ()> {
     pub(crate) exec_first_stop: std::sync::Mutex<Option<ExecFirstStop>>,
 }
 
-/// A thread's registers at its first loaded stop after its exec service
-/// finished (soft A64, #4225 exec-0), read from the live executor.
+/// The vCPU's registers at a thread's first loaded stop after its exec
+/// service finished (soft A64, #4225 exec-0), read passively: at a stop
+/// EL1 took these are EL1's registers (`pstate` names the level), and the
+/// thread's parked record says whether the ring resumed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecFirstStop {
     /// The service finished with siblings live (the zone-wait shape).
@@ -100,6 +102,11 @@ pub struct ExecFirstStop {
     pub x0: u64,
     pub x8: u64,
     pub pc: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub pstate: u64,
+    /// The thread's record (the one its exec service parked) at this stop.
+    pub record: Option<ZoneRecordLook>,
     /// The syscall the stop surfaced, if any.
     pub next_nr: Option<u64>,
 }
