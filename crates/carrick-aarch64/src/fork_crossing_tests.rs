@@ -2394,7 +2394,8 @@ impl carrick_hal::physical_grants::NativePreparedSupplyCustody for SupplyTestChi
 fn test_guest_grant_admission() -> carrick_el1_abi::CowSupplyAdmission {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     // SAFETY: test constructs a valid stamped capability record advertising GuestGrant.
     let record = unsafe {
@@ -2412,6 +2413,7 @@ fn test_guest_grant_admission() -> carrick_el1_abi::CowSupplyAdmission {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
+            root_exec: RootExec::HostForward,
         })
     };
     carrick_el1_abi::CowSupplyAdmission::of_record(Some(record))

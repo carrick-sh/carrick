@@ -26,7 +26,8 @@ use carrick_el1_abi::{
 };
 use carrick_guest_arch::carrier_capabilities::{
     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-    PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+    PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+    VcpuBudget,
 };
 use carrick_guest_arch::{
     Access, CounterFrequency, CpuId, FaultCause, FaultInfo, FrameGpa, KernelVa, RootGpa, SlotId,
@@ -299,6 +300,7 @@ impl FaultCarrier {
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
+                    root_exec: RootExec::HostForward,
                 })
             };
             assert!(unsafe {

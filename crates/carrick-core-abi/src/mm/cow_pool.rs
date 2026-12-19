@@ -767,8 +767,8 @@ mod tests {
     ) -> crate::carrier_capabilities::CarrierCapabilities {
         use crate::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
-            PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery,
-            VcpuBudget,
+            PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors,
+            TimerDelivery, VcpuBudget,
         };
         unsafe {
             CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
@@ -783,6 +783,7 @@ mod tests {
                 job_control: JobControl::Served,
                 cow_supply,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
+                root_exec: RootExec::HostForward,
             })
         }
     }

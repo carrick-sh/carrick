@@ -2078,7 +2078,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         table: Option<[u64; 3]>,
         call: NativeServiceCall<'_>,
     ) -> Result<NativeResume, NativeProcessError> {
-        // The carrier's exec service resolves and checks access with exactly
+        // The initial host root retains its filesystem custody in the
+        // carrier (#1714 option A, #2142), on every ISA whose carrier serves
+        // the root's exec in the ring (x86 CPL0; soft A64, #4225): its
+        // request crosses unsealed and resolves under the root's own
+        // capability.
+        if self.host_root_retains_filesystem() {
+            return match carrick_core_abi::service::ExecPayloadView::parse(&payload) {
+                Ok(view) if view.access().is_none() => self.publish_exec(payload, call),
+                _ => Ok(NativeResume::Returned(SyscallResult::from_errno(
+                    carrick_syscall_abi::LINUX_EINVAL,
+                ))),
+            };
+        }
+        // Every other caller's exec resolves and checks access with exactly
         // the caller's own cwd and credentials, which the ring seals into
         // the payload from the caller's task row (#1392), and resolves a
         // descriptor `execveat` names in the caller's ring table (#1530).
@@ -2106,9 +2119,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Begin a staged exec through the same owner on every ISA, for an entry
     /// whose service settles inline (x86): the copyout drain and handoff
     /// receipt are this call's, as for [`Self::begin_host_file_call`]. The
-    /// initial host root retains its filesystem custody in the carrier
-    /// (#1714 option A, #2142): its request crosses unsealed and resolves
-    /// under the root's own capability.
+    /// initial host root's request crosses unsealed (`begin_exec_service`).
     ///
     /// External crates must enter through this drained entry rather than the
     /// crate-private undrained `begin_exec_service` helper (#4164):
@@ -2132,16 +2143,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         table: Option<[u64; 3]>,
         call: NativeServiceCall<'_>,
     ) -> Result<NativeResume, NativeProcessError> {
-        let result = if self.host_root_retains_filesystem() {
-            match carrick_core_abi::service::ExecPayloadView::parse(&payload) {
-                Ok(view) if view.access().is_none() => self.publish_exec(payload, call),
-                _ => Ok(NativeResume::Returned(SyscallResult::from_errno(
-                    carrick_syscall_abi::LINUX_EINVAL,
-                ))),
-            }
-        } else {
-            self.begin_exec_service(payload, table, call)
-        };
+        let result = self.begin_exec_service(payload, table, call);
         self.drain_and_settle_service_exit(result)
     }
     fn publish_exec(

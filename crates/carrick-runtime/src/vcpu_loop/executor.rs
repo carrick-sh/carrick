@@ -60,6 +60,12 @@ mod service;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) mod cpl0;
+/// The ring venue of the run root's exec, shared by x86 CPL0 and soft A64.
+#[cfg(any(
+    feature = "carrier-pool-test-control",
+    all(feature = "platform-linux", target_os = "linux")
+))]
+pub(crate) mod root_exec;
 
 pub(crate) fn probe_executor_lifecycle(
     executor: ExecutorId,

@@ -9515,25 +9515,20 @@ fn root_exec_access_refusal_is_counted_before_service_publication() {
     assert_eq!(counters.refused_child[257].load(Ordering::Relaxed), 0);
     assert!(root.take_handoff_receipt().is_none());
     assert!(fixture.task.service_notice.take().unwrap().is_none());
-    for ordinal in [221, 281, 600] {
-        assert!(matches!(
-            root.begin_exec_service(test_exec_payload(b"/bin/static"), None, NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(ordinal), counters)),
-            Ok(NativeResume::Returned(result)) if result.raw() == carrick_syscall_abi::LINUX_ENOSYS.guest_retval()
-        ));
-        let bucket = ordinal.min(512) as usize;
-        assert_eq!(counters.refused[bucket].load(Ordering::Relaxed), 1);
-        assert_eq!(counters.refused_child[bucket].load(Ordering::Relaxed), 0);
-        assert_eq!(counters.venue_refused[bucket].load(Ordering::Relaxed), 0);
-        assert!(root.take_handoff_receipt().is_none());
-        assert!(fixture.task.service_notice.take().unwrap().is_none());
-    }
-    // A vanished caller is an ordinary ESRCH, not a routing refusal.
-    root.calling_tid = u32::MAX;
+    // The root's exec is not refused: the initial host root keeps its
+    // filesystem custody in the carrier, so its unsealed request crosses to
+    // the carrier's exec service on every ISA whose carrier serves the root's
+    // exec in the ring (x86 CPL0; soft A64, #4225). EL1 sends it there only
+    // on such a carrier (`RootExecServer::for_arm_capabilities`).
     assert!(matches!(
         root.begin_exec_service(test_exec_payload(b"/bin/static"), None, NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(221), counters)),
-        Ok(NativeResume::Returned(result)) if result.raw() == carrick_syscall_abi::LINUX_ESRCH.guest_retval()
+        Ok(NativeResume::Left(_))
     ));
-    assert_eq!(counters.refused[221].load(Ordering::Relaxed), 1);
+    assert_eq!(counters.refused[221].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.refused_child[221].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.venue_refused[221].load(Ordering::Relaxed), 0);
+    assert!(root.take_handoff_receipt().is_some());
+    assert!(fixture.task.service_notice.take().unwrap().is_some());
 }
 
 /// #1392 (supersedes the #905 refusal): a native caller's exec and path

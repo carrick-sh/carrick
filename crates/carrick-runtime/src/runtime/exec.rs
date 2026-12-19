@@ -37,11 +37,12 @@ pub(crate) struct LoadedX86ExecImage {
     pub(crate) source: carrick_kernel::dispatch::executable_authority::ExecSource,
 }
 
-/// The Kernel's half of the x86 run root's exec, resolved by its loader and
-/// carried by the carrier to the root's settlement (#2142): what the
-/// successor's `/proc/self/{exe,cmdline,environ}` report.
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub(crate) struct X86RootExecLoad {
+/// The Kernel's half of the run root's ring-served exec, resolved by its
+/// loader and carried by the carrier to the root's settlement (x86 CPL0
+/// #2142, soft A64 #4225): what the successor's
+/// `/proc/self/{exe,cmdline,environ}` report.
+#[cfg_attr(not(feature = "platform-linux"), allow(dead_code))]
+pub(crate) struct RingRootExecLoad {
     pub(crate) identity: carrick_kernel::kernel::exec_transaction::ExecImageIdentity,
 }
 
@@ -107,10 +108,12 @@ impl NativeExecCapability {
     }
 }
 
-/// Parse a sealed native exec request, run `load_image`, and publish the run's
-/// calibrated vvar realtime epoch into the loaded image before the carrier maps it.
-fn load_sealed_native_exec_image(
+/// Parse a native exec request under `authority`, run `load_image`, and
+/// publish the run's calibrated vvar realtime epoch into the loaded image
+/// before the carrier maps it.
+fn load_native_exec_image(
     capability: &NativeExecCapability,
+    authority: NativeExecAuthority,
     payload: &[u8],
     descriptor_source: impl Fn(
         [u64; 3],
@@ -128,7 +131,7 @@ fn load_sealed_native_exec_image(
 ) -> Result<LoadedExecImage, LinuxErrno> {
     prepare_native_exec(
         capability,
-        NativeExecAuthority::Sealed,
+        authority,
         payload,
         descriptor_source,
         |files, target, argv, env| {
@@ -159,8 +162,9 @@ fn prepare_native_exec_image(
         LinuxErrno,
     >,
 ) -> Result<LoadedExecImage, LinuxErrno> {
-    load_sealed_native_exec_image(
+    load_native_exec_image(
         capability,
+        NativeExecAuthority::Sealed,
         payload,
         descriptor_source,
         |files, target, argv, env| {
@@ -183,6 +187,10 @@ pub(crate) struct PreparedNativeExec {
     pub(crate) address_space: AddressSpace,
     pub(crate) successor: carrick_kernel::dispatch::NativeSuccessorImage,
     pub(crate) executable: std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>,
+    /// The run root's exec only: its Kernel half, which the carrier carries
+    /// to the root's settlement.
+    #[allow(dead_code)] // HVF never serves the root's exec in the ring
+    pub(crate) root: Option<RingRootExecLoad>,
 }
 
 /// Import a loaded native exec image's lazy ELF rows into `successor`'s
@@ -191,6 +199,7 @@ fn finish_prepared_native_exec(
     dispatcher: &SyscallDispatcher,
     loaded: LoadedExecImage,
     successor: carrick_el1_abi::ReservationMm,
+    root: Option<RingRootExecLoad>,
 ) -> Result<PreparedNativeExec, carrick_core_abi::service::ServiceFailureCode> {
     let successor = dispatcher
         .prepare_native_successor(&loaded.image, successor)
@@ -200,16 +209,21 @@ fn finish_prepared_native_exec(
         address_space: loaded.image,
         successor,
         executable,
+        root,
     })
 }
 
-/// Prepare one native forked child's `execve` successor image for guest
-/// architecture `G`. Always parses `G::elf_machine()` (independent of the
-/// host ISA), attaches `G`'s vDSO and calibrated vvar epoch, imports lazy ELF
-/// rows into `successor`'s reservation root, and retains the executable
-/// identity and lazy byte sources for the carrier.
+/// Prepare one native `execve` successor image for guest architecture `G`:
+/// a forked child's under its sealed access, or the run root's under the
+/// root's own filesystem authority, which the carrier retains (soft A64,
+/// #4225; the same resolution as x86's `load_native_x86_exec`). Always
+/// parses `G::elf_machine()` (independent of the host ISA), attaches `G`'s
+/// vDSO and calibrated vvar epoch, imports lazy ELF rows into `successor`'s
+/// reservation root, and retains the executable identity and lazy byte
+/// sources for the carrier. The root's preparation also carries its Kernel
+/// half ([`RingRootExecLoad`]).
 #[allow(dead_code)] // HVF prepares native exec via NativeExecHostService::prepare; non-HVF GuestArch carriers call this helper
-pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
+pub(crate) fn prepare_native_guest_exec<G: carrick_hal::GuestArch>(
     dispatcher: &SyscallDispatcher,
     request: carrick_core_abi::service::ServiceRequest,
     payload: &[u8],
@@ -219,18 +233,14 @@ pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
     else {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
     };
-    if !matches!(
-        request.identity.birth.origin,
-        carrick_core_abi::service::ServiceOrigin::Descendant
-    ) {
-        return Err(carrick_hal::native_exec::UNROUTED_EXEC);
-    }
+    let authority = NativeExecAuthority::for_origin(request.identity.birth.origin);
     let cap = capture_native_exec_capability(dispatcher).map_err(service_failure_from_errno)?;
     if cap.id != capability {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
     }
-    let loaded = load_sealed_native_exec_image(
+    let loaded = load_native_exec_image(
         &cap,
+        authority,
         payload,
         |table, fd| dispatcher.native_descriptor_exec_source(table, fd),
         |files, target, argv, env| {
@@ -240,7 +250,14 @@ pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
         },
     )
     .map_err(service_failure_from_errno)?;
-    finish_prepared_native_exec(dispatcher, loaded, successor)
+    let root = match authority {
+        NativeExecAuthority::Sealed => None,
+        NativeExecAuthority::HostRoot => Some(RingRootExecLoad {
+            identity: root_exec_identity(payload, loaded.source.clone())
+                .map_err(service_failure_from_errno)?,
+        }),
+    };
+    finish_prepared_native_exec(dispatcher, loaded, successor, root)
 }
 
 /// The x86 CPL0 successor of a native child's exec: the same request,
@@ -284,10 +301,7 @@ pub(crate) fn load_native_x86_exec(
         .lock()
         .map_err(|_| crate::linux_abi::LINUX_ENOSYS)?;
     let capability = capture_native_exec_capability(&dispatcher)?;
-    let authority = match origin {
-        carrick_core_abi::service::ServiceOrigin::Initial => NativeExecAuthority::HostRoot,
-        carrick_core_abi::service::ServiceOrigin::Descendant => NativeExecAuthority::Sealed,
-    };
+    let authority = NativeExecAuthority::for_origin(origin);
     let LoadedX86ExecImage { image, source } =
         prepare_native_x86_exec_image(&capability, authority, payload, |table, fd| {
             dispatcher.native_descriptor_exec_source(table, fd)
@@ -297,8 +311,8 @@ pub(crate) fn load_native_x86_exec(
         NativeExecAuthority::Sealed => None,
         NativeExecAuthority::HostRoot => {
             Some(
-                Box::new(X86RootExecLoad {
-                    identity: x86_root_exec_identity(payload, source)?,
+                Box::new(RingRootExecLoad {
+                    identity: root_exec_identity(payload, source)?,
                 }) as carrick_x86_cpl0_host::cpl0_boot::exec_service::RootExecLoad,
             )
         }
@@ -306,12 +320,12 @@ pub(crate) fn load_native_x86_exec(
     Ok(carrick_x86_cpl0_host::cpl0_boot::exec_service::NativeExecLoad { image, root })
 }
 
-/// The identity the x86 root's successor reports, as the caller named it:
-/// the requested path (`/dev/fd/N` for `fexecve`) and the caller's own argv
-/// and environment, before any `#!` expansion. x86 guests take no Rosetta
-/// redirect, so there are no binfmt argv.
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-fn x86_root_exec_identity(
+/// The identity the ring-served root's successor reports, as the caller
+/// named it: the requested path (`/dev/fd/N` for `fexecve`) and the
+/// caller's own argv and environment, before any `#!` expansion. Neither
+/// ring venue (x86 CPL0, soft A64 on Linux) takes a Rosetta redirect, so
+/// there are no binfmt argv.
+fn root_exec_identity(
     payload: &[u8],
     source: carrick_kernel::dispatch::executable_authority::ExecSource,
 ) -> Result<carrick_kernel::kernel::exec_transaction::ExecImageIdentity, LinuxErrno> {
@@ -357,11 +371,18 @@ pub(crate) enum NativeExecAuthority {
     /// The initial host root's: the carrier retains the root's filesystem
     /// custody (#1714 option A), so its request crosses unsealed and
     /// resolves with the capability's own root context (#2142).
-    #[cfg_attr(
-        not(all(feature = "platform-linux", target_arch = "x86_64")),
-        allow(dead_code)
-    )]
     HostRoot,
+}
+
+impl NativeExecAuthority {
+    /// Whose authority resolves the exec of a caller of `origin`: the run
+    /// root's own (`Initial`), or the caller's sealed access (`Descendant`).
+    pub(crate) fn for_origin(origin: carrick_core_abi::service::ServiceOrigin) -> Self {
+        match origin {
+            carrick_core_abi::service::ServiceOrigin::Initial => Self::HostRoot,
+            carrick_core_abi::service::ServiceOrigin::Descendant => Self::Sealed,
+        }
+    }
 }
 
 /// Parse a native exec request under `authority`, and hand what it names to
@@ -529,8 +550,10 @@ impl carrick_hal::native_exec::NativeExecHostService<carrick_vmm_hvf::trap::Gues
         let plan = carrick_vmm_hvf::trap::GuestMappingPlan::from_address_space(&loaded.image)
             .map_err(|_| service_failure_from_errno(crate::linux_abi::LINUX_ENOMEM))?;
         // The successor's ELF images become its own root's lazy nodes; the
-        // carrier maps only what the root records as opaque.
-        let prepared = finish_prepared_native_exec(&run.dispatcher, loaded, successor)?;
+        // carrier maps only what the root records as opaque. HVF's run root
+        // execs through the host (`RootExec::HostForward`), so no ring root
+        // exec load rides this preparation.
+        let prepared = finish_prepared_native_exec(&run.dispatcher, loaded, successor, None)?;
         Ok(Box::new(NativePreparedExecImage {
             executable: prepared.executable,
             _request: request.identity,
@@ -2242,7 +2265,7 @@ mod tests {
         let identity = loaded
             .root
             .expect("the root's load carries its Kernel half")
-            .downcast::<X86RootExecLoad>()
+            .downcast::<RingRootExecLoad>()
             .expect("the runtime's root load")
             .identity;
         assert_eq!(
@@ -2445,6 +2468,8 @@ mod tests {
         }
     }
 
+    // The name predates `prepare_native_guest_exec`, which now also serves
+    // the run root; the receipt gate tracks the test by this name.
     #[test]
     fn prepare_native_child_exec_loads_target_guest_arch_and_refuses_unauthenticated() {
         use carrick_core_abi::service::{
@@ -2500,7 +2525,7 @@ mod tests {
                 }
             }
         }
-        struct ExecTestView(Arc<ExecTestRegion>, [(ReservationMm, usize); 2]);
+        struct ExecTestView(Arc<ExecTestRegion>, [(ReservationMm, usize); 3]);
         impl carrick_kernel::dispatch::mem::el1_reservations::PreparedHostReservations for ExecTestView {
             fn lock(
                 &self,
@@ -2537,7 +2562,7 @@ mod tests {
                 venue.lock(index, mm, wait)
             }
         }
-        struct ExecTestProvider(Arc<ExecTestRegion>, [(ReservationMm, usize); 2]);
+        struct ExecTestProvider(Arc<ExecTestRegion>, [(ReservationMm, usize); 3]);
         impl carrick_kernel::dispatch::mem::el1_reservations::HostReservationProvider for ExecTestProvider {
             fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
                 carrick_guest_mem::PrivateFileVenue::OwnerGrant
@@ -2558,6 +2583,7 @@ mod tests {
         }));
         let successor_arm = ReservationMm::new(7).unwrap();
         let successor_x86 = ReservationMm::new(8).unwrap();
+        let successor_root = ReservationMm::new(9).unwrap();
         let mem_layout = carrick_kernel::memory::MemoryLayout::hvf_default();
         let res_layout = carrick_core_abi::Layout {
             heap: carrick_el1_abi::ReservationRange::new(
@@ -2598,10 +2624,24 @@ mod tests {
             .reservations()
             .publish(x86_idx, successor_x86, res_layout)
             .unwrap();
+        let root_idx = region
+            .zone()
+            .spaces
+            .publish_closed(successor_root.raw(), 0x50000, 0x50000)
+            .unwrap()
+            .index();
+        region
+            .reservations()
+            .publish(root_idx, successor_root, res_layout)
+            .unwrap();
         dispatcher
             .install_reservation_provider(Arc::new(ExecTestProvider(
                 Arc::clone(&region),
-                [(successor_arm, arm_idx), (successor_x86, x86_idx)],
+                [
+                    (successor_arm, arm_idx),
+                    (successor_x86, x86_idx),
+                    (successor_root, root_idx),
+                ],
             )))
             .unwrap();
 
@@ -2659,7 +2699,7 @@ mod tests {
             },
         );
         let arm_prepared =
-            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+            prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
                 &dispatcher,
                 good_req,
                 &arm_payload,
@@ -2685,7 +2725,7 @@ mod tests {
             no_fastpaths.as_slice(),
             "native child exec without vvar calibration must use no-fastpaths vDSO"
         );
-        let x86_prepared = prepare_native_child_exec::<carrick_hal::x8664_arch::X8664GuestArch>(
+        let x86_prepared = prepare_native_guest_exec::<carrick_hal::x8664_arch::X8664GuestArch>(
             &dispatcher,
             good_req,
             &x86_payload,
@@ -2696,7 +2736,7 @@ mod tests {
         assert_eq!(x86_prepared.executable.display_path(), "/bin/x86-helper");
 
         // Negative: wrong ELF machine for the requested GuestArch -> ENOEXEC (8).
-        let wrong_arch = prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+        let wrong_arch = prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
             &dispatcher,
             good_req,
             &x86_payload,
@@ -2716,7 +2756,7 @@ mod tests {
             },
         );
         assert_eq!(
-            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+            prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
                 &dispatcher,
                 non_exec,
                 &arm_payload,
@@ -2726,7 +2766,12 @@ mod tests {
             Some(carrick_hal::native_exec::UNROUTED_EXEC)
         );
 
-        // Negative: Initial (non-Descendant) origin -> UNROUTED_EXEC.
+        // A child's preparation carries no root load.
+        assert!(arm_prepared.root.is_none());
+
+        // The run root (`Initial`) resolves under its own retained
+        // filesystem authority (#4225): its request crosses unsealed, and
+        // its preparation carries the Kernel half its settlement commits.
         let initial_req = make_request(
             ServiceOrigin::Initial,
             ServiceOperation::Exec {
@@ -2734,15 +2779,31 @@ mod tests {
                 payload: payload_desc,
             },
         );
+        let root_prepared =
+            prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+                &dispatcher,
+                initial_req,
+                &native_exec_payload(ExecCall::Execve, "/bin/arm-helper"),
+                successor_root,
+            )
+            .expect("prepare the run root's AArch64 exec");
+        assert_eq!(root_prepared.address_space.entry(), 0x400000);
+        assert_eq!(root_prepared.executable.display_path(), "/bin/arm-helper");
+        let identity = root_prepared.root.expect("the root's Kernel half").identity;
+        assert_eq!(identity.path, "/bin/arm-helper");
+        assert!(identity.binfmt_argv.is_none());
+        // A sealed request is never the root's: a counted ENOSYS, not a
+        // resolution under another task's access.
         assert_eq!(
-            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+            prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
                 &dispatcher,
                 initial_req,
                 &arm_payload,
                 successor,
             )
-            .err(),
-            Some(carrick_hal::native_exec::UNROUTED_EXEC)
+            .err()
+            .map(|code| code.raw()),
+            Some(crate::linux_abi::LINUX_ENOSYS.get() as u32)
         );
 
         // Negative: mismatched capability id -> UNROUTED_EXEC.
@@ -2756,7 +2817,7 @@ mod tests {
             },
         );
         assert_eq!(
-            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+            prepare_native_guest_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
                 &dispatcher,
                 bad_cap_req,
                 &arm_payload,

@@ -99,6 +99,25 @@ pub enum PrivateFileVenue {
     HostEager = 2,
 }
 
+/// Who serves the run root's `execve`/`execveat` (#4225, design v2 L6b).
+///
+/// A ring venue stages, settles and publishes the root's exec in the ring and
+/// hands the settlement to the loaded lane, which retargets the seat after the
+/// successor is published. A host-forward venue still forwards the root's exec
+/// to the host (HVF, until L7b retires it). The two have no common fallback:
+/// a ring venue has no host exec to forward to, and a host-forward venue has
+/// no ring settlement to retarget from, so the stamp must name its venue
+/// exactly. Fail-closed reading: [`RootExec::HostForward`], the venue every
+/// carrier stamped before this row existed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum RootExec {
+    /// The ring serves the root's exec; the loaded lane retargets its seat.
+    Ring = 1,
+    /// The root's exec forwards to the host.
+    HostForward = 2,
+}
+
 /// Nonzero guest-visible CPU count (plan §3 row 14).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -144,6 +163,7 @@ pub struct CarrierCapabilitiesInit {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
+    pub root_exec: RootExec,
 }
 
 /// Immutable facts constructed by the carrier before any guest boot code.
@@ -178,6 +198,7 @@ pub struct CarrierCapabilities {
     job_control: JobControl,
     cow_supply: CowSupply,
     private_file_venue: PrivateFileVenue,
+    root_exec: RootExec,
 }
 
 impl CarrierCapabilities {
@@ -198,6 +219,7 @@ impl CarrierCapabilities {
             job_control: init.job_control,
             cow_supply: init.cow_supply,
             private_file_venue: init.private_file_venue,
+            root_exec: init.root_exec,
         }
     }
 
@@ -245,8 +267,13 @@ impl CarrierCapabilities {
         self.private_file_venue
     }
 
+    pub const fn root_exec(self) -> RootExec {
+        self.root_exec
+    }
+
     /// Encode the policy rows into the 64-bit wire word (4 bits per row).
-    /// Nibbles 7..=12 are retired (rows 9, 17, 18, 19, 20, 21) and stay zero.
+    /// Nibbles 7..=12 are retired (rows 9, 17, 18, 19, 20, 21) and stay zero;
+    /// nibble 13 is the root exec row.
     pub const fn encode_policies(self) -> u64 {
         (self.process_fork as u64)
             | ((self.exec_venue as u64) << 4)
@@ -255,13 +282,14 @@ impl CarrierCapabilities {
             | ((self.job_control as u64) << 16)
             | ((self.cow_supply as u64) << 20)
             | ((self.private_file_venue as u64) << 24)
+            | ((self.root_exec as u64) << ROOT_EXEC_SHIFT)
     }
 
     /// Decode the wire words with fail-closed semantics:
     /// - Required fields (`executors`, `cpu_count`, `vcpu_budget`, `counter_frequency`,
     ///   return `None` when absent or invalid.
     /// - Any bit outside the live policy nibbles (the retired rows 9, 17, 18,
-    ///   19, 20 and 21, and everything above nibble 6) returns `None`: a stamp this
+    ///   19, 20 and 21, and everything above nibble 13) returns `None`: a stamp this
     ///   reader cannot interpret never boots.
     /// - Non-required policy rows decode any unstamped (`0`) or unknown nibble to
     ///   their refusing variant.
@@ -312,6 +340,10 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
+        let root_exec = match (policies >> ROOT_EXEC_SHIFT) & 0xf {
+            1 => RootExec::Ring,
+            _ => RootExec::HostForward,
+        };
         Some(Self {
             executors,
             cpu_count: CpuCount::new(cpus),
@@ -324,6 +356,7 @@ impl CarrierCapabilities {
             job_control,
             cow_supply,
             private_file_venue,
+            root_exec,
         })
     }
 
@@ -376,12 +409,20 @@ impl CarrierCapabilities {
         {
             return Err(PolicyConflict::PrivateFileVenue);
         }
+        // The root exec row must match exactly: neither venue can serve the
+        // other's root exec (see [`RootExec`]).
+        if self.root_exec as u8 != implemented.root_exec as u8 {
+            return Err(PolicyConflict::RootExec);
+        }
         Ok(())
     }
 }
 
-/// Every bit of the policy word a live row owns: nibbles 0..=6.
-pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_0000_0fff_ffff;
+/// The root exec row's nibble (13), past the retired rows 7..=12.
+const ROOT_EXEC_SHIFT: u32 = 52;
+
+/// Every bit of the policy word a live row owns: nibbles 0..=6 and 13.
+pub const LIVE_POLICY_NIBBLES: u64 = 0x00f0_0000_0fff_ffff;
 
 /// What one carrier's backend and execution venue really implement, declared
 /// beside the code that implements it (never derived from its stamp), and
@@ -395,6 +436,7 @@ pub struct ImplementedPolicies {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
+    pub root_exec: RootExec,
 }
 
 /// The row of a stamp that advertises more than its carrier implements.
@@ -407,6 +449,7 @@ pub enum PolicyConflict {
     JobControl,
     CowSupply,
     PrivateFileVenue,
+    RootExec,
 }
 
 /// Identity issued for one process, never inherited by its fork child.
@@ -446,8 +489,8 @@ impl RootIdentity {
 }
 
 /// Separate ABI layout rows for the carrier and process lifetime records.
-pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
-    2,
+pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 34] = [
+    3,
     24,
     8,
     0,
@@ -461,6 +504,7 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     20,
     21,
     22,
+    23,
     ThreadExecutors::Siblings as u64,
     ThreadExecutors::RingScheduled as u64,
     ThreadExecutors::RootOnly as u64,
@@ -478,6 +522,8 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     CowSupply::HostOnly as u64,
     PrivateFileVenue::OwnerGrant as u64,
     PrivateFileVenue::HostEager as u64,
+    RootExec::Ring as u64,
+    RootExec::HostForward as u64,
 ];
 
 pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
@@ -503,6 +549,7 @@ const _: () = {
     assert!(core::mem::offset_of!(CarrierCapabilities, job_control) == 20);
     assert!(core::mem::offset_of!(CarrierCapabilities, cow_supply) == 21);
     assert!(core::mem::offset_of!(CarrierCapabilities, private_file_venue) == 22);
+    assert!(core::mem::offset_of!(CarrierCapabilities, root_exec) == 23);
     assert!(ThreadExecutors::Siblings as u64 == 1);
     assert!(ThreadExecutors::RingScheduled as u64 == 2);
     assert!(ThreadExecutors::RootOnly as u64 == 3);
@@ -520,6 +567,8 @@ const _: () = {
     assert!(CowSupply::HostOnly as u64 == 2);
     assert!(PrivateFileVenue::OwnerGrant as u64 == 1);
     assert!(PrivateFileVenue::HostEager as u64 == 2);
+    assert!(RootExec::Ring as u64 == 1);
+    assert!(RootExec::HostForward as u64 == 2);
 
     assert!(core::mem::size_of::<RootIdentity>() == 8);
     assert!(core::mem::align_of::<RootIdentity>() == 4);
@@ -572,6 +621,7 @@ mod layout_manifest {
                      job_control: _,
                      cow_supply: _,
                      private_file_venue: _,
+                     root_exec: _,
                  }: CarrierCapabilities| {};
         field!(CarrierCapabilities, executors, ThreadExecutors, 0, 1, 1);
         field!(CarrierCapabilities, cpu_count, CpuCount, 1, 1, 1);
@@ -605,11 +655,12 @@ mod layout_manifest {
             1,
             1
         );
+        field!(CarrierCapabilities, root_exec, RootExec, 23, 1, 1);
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                3, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
     }
@@ -646,7 +697,7 @@ mod layout_manifest {
         assert!(CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 0).is_some());
         // A stamp in any retired nibble (rows 9, 17, 18, 19, 20, 21) or above
         // the live word is uninterpretable: it never boots.
-        for shift in [28u32, 32, 33, 36, 39, 40, 44, 48, 52, 60, 63] {
+        for shift in [28u32, 32, 33, 36, 39, 40, 44, 48, 56, 60, 63] {
             assert_eq!(
                 CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 1 << shift),
                 None,
@@ -657,7 +708,7 @@ mod layout_manifest {
         // every non-required field MUST decode to its refusing/fail-closed variant.
         for noise in [0u64, 0xfu64] {
             let mut word = 0u64;
-            for shift in [0, 4, 8, 12, 16, 20, 24] {
+            for shift in [0, 4, 8, 12, 16, 20, 24, 52] {
                 word |= noise << shift;
             }
             let decoded = CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, word)
@@ -669,6 +720,7 @@ mod layout_manifest {
             assert_eq!(decoded.job_control(), JobControl::Refused);
             assert_eq!(decoded.cow_supply(), CowSupply::HostOnly);
             assert_eq!(decoded.private_file_venue(), PrivateFileVenue::HostEager);
+            assert_eq!(decoded.root_exec(), RootExec::HostForward);
         }
     }
 
@@ -686,6 +738,7 @@ mod layout_manifest {
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
+                root_exec: RootExec::Ring,
             })
         }
     }
@@ -698,6 +751,7 @@ mod layout_manifest {
         job_control: JobControl::Refused,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
+        root_exec: RootExec::HostForward,
     };
 
     #[test]
@@ -710,10 +764,11 @@ mod layout_manifest {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
+            root_exec: RootExec::Ring,
         };
         assert_eq!(serving().admit(all), Ok(()));
         // Each row alone, refused by the implementation, is named.
-        let cases: [(ImplementedPolicies, PolicyConflict); 7] = [
+        let cases: [(ImplementedPolicies, PolicyConflict); 8] = [
             (
                 ImplementedPolicies {
                     process_fork: REFUSING.process_fork,
@@ -763,6 +818,13 @@ mod layout_manifest {
                 },
                 PolicyConflict::PrivateFileVenue,
             ),
+            (
+                ImplementedPolicies {
+                    root_exec: REFUSING.root_exec,
+                    ..all
+                },
+                PolicyConflict::RootExec,
+            ),
         ];
         for (implemented, row) in cases {
             assert_eq!(serving().admit(implemented), Err(row));
@@ -774,10 +836,40 @@ mod layout_manifest {
         assert_eq!(
             refusing.admit(ImplementedPolicies {
                 cow_supply: CowSupply::HostOnly,
+                root_exec: RootExec::HostForward,
                 ..all
             }),
             Ok(())
         );
+    }
+
+    /// The root exec row admits only an exact match, and an unstamped or
+    /// unknown nibble reads as the host-forward venue every carrier stamped
+    /// before the row existed.
+    #[test]
+    fn root_exec_admits_only_its_exact_venue() {
+        let facts = (1 << 16) | (1 << 8) | 3;
+        let ring_venue = ImplementedPolicies {
+            root_exec: RootExec::Ring,
+            ..REFUSING
+        };
+        let ring = CarrierCapabilities::decode_from_wire(
+            facts,
+            1,
+            (RootExec::Ring as u64) << ROOT_EXEC_SHIFT,
+        )
+        .expect("decodable");
+        let forward = CarrierCapabilities::decode_from_wire(facts, 1, 0).expect("decodable");
+        assert_eq!(ring.root_exec(), RootExec::Ring);
+        assert_eq!(forward.root_exec(), RootExec::HostForward);
+        assert_eq!(
+            CarrierCapabilities::decode_from_wire(facts, 1, ring.encode_policies()),
+            Some(ring)
+        );
+        assert_eq!(ring.admit(ring_venue), Ok(()));
+        assert_eq!(forward.admit(REFUSING), Ok(()));
+        assert_eq!(ring.admit(REFUSING), Err(PolicyConflict::RootExec));
+        assert_eq!(forward.admit(ring_venue), Err(PolicyConflict::RootExec));
     }
 
     /// Row 7 admits only an exact match: a grant venue (HVF) refuses a

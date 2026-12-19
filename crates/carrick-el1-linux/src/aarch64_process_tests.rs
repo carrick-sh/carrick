@@ -8621,7 +8621,7 @@ fn publish_test_carrier_record(
 ) {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     // SAFETY: a fresh fixture zone, published once before any entry reads it.
     assert!(unsafe {
@@ -8639,6 +8639,7 @@ fn publish_test_carrier_record(
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
+                    root_exec: RootExec::HostForward,
                 },
             ))
     });
@@ -14010,54 +14011,67 @@ fn resume_closing_root(
 
 #[test]
 fn arm_unadmitted_thread_runs_ordinary_calls_and_refuses_owner_calls() {
-    use super::dispatch::{arm_owner_must_serve, arm_thread_group_owner};
+    use super::dispatch::{RootExecServer, arm_owner_must_serve, arm_thread_group_owner};
     use super::native_process_runtime::NativeThreadGroupOwner;
     // A non-last thread's raw exit is the host's; the last thread's and the
     // process-family calls stay with a retained owner.
     assert!(!arm_owner_must_serve(
         62,
         3,
+        RootExecServer::HostForward,
         || panic!("not a process call"),
         1
     ));
     assert!(!arm_owner_must_serve(
         93,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Root,
         2
     ));
     assert!(arm_owner_must_serve(
         93,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Root,
         1
     ));
     assert!(arm_owner_must_serve(
         94,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Root,
         2
     ));
     assert!(arm_owner_must_serve(
         260,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Root,
         2
     ));
     assert!(!arm_owner_must_serve(
         260,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Unowned,
         2
     ));
     assert!(!arm_owner_must_serve(
         94,
         0,
+        RootExecServer::HostForward,
         || NativeThreadGroupOwner::Unowned,
         2
     ));
     assert!(
-        arm_owner_must_serve(220, 17, || NativeThreadGroupOwner::Unowned, 1),
+        arm_owner_must_serve(
+            220,
+            17,
+            RootExecServer::HostForward,
+            || NativeThreadGroupOwner::Unowned,
+            1
+        ),
         "fork"
     );
     let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
@@ -14084,6 +14098,7 @@ fn arm_unadmitted_thread_runs_ordinary_calls_and_refuses_owner_calls() {
             !arm_owner_must_serve(
                 ordinal,
                 0,
+                RootExecServer::HostForward,
                 || arm_thread_group_owner(fixture.zone, &fixture.task, fixture.page),
                 1,
             ),
@@ -14091,7 +14106,13 @@ fn arm_unadmitted_thread_runs_ordinary_calls_and_refuses_owner_calls() {
         );
     }
     assert!(
-        !arm_owner_must_serve(221, 0, || NativeThreadGroupOwner::Unowned, 1),
+        !arm_owner_must_serve(
+            221,
+            0,
+            RootExecServer::HostForward,
+            || NativeThreadGroupOwner::Unowned,
+            1
+        ),
         "an unowned task's execve keeps the host route"
     );
     let mut exec_frame = carrick_el1_abi::TrapFrame::default();

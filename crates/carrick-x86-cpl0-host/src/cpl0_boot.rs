@@ -402,7 +402,7 @@ pub fn initialize_bootstrap_descriptors(
 pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
         CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
-        SignalDelivery, TimerDelivery,
+        RootExec, SignalDelivery, TimerDelivery,
     };
     carrick_hal::carrier::CarrierProfile {
         executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
@@ -414,6 +414,9 @@ pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            // The ring serves the root's exec and the lane retargets the
+            // root (#2142).
+            root_exec: RootExec::Ring,
         },
     }
 };
@@ -3282,8 +3285,8 @@ mod forward_execution_tests {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                3, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(

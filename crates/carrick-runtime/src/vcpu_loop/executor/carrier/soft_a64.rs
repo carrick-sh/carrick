@@ -1362,7 +1362,7 @@ impl SoftA64ExitService {
                         carrick_core_abi::service::ServiceFailureCode::new(12)
                             .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
                     })?;
-                    let prepared = crate::runtime::exec::prepare_native_child_exec::<
+                    let prepared = crate::runtime::exec::prepare_native_guest_exec::<
                         carrick_hal::aarch64_arch::Aarch64GuestArch,
                     >(&dispatcher, request, payload, successor)?;
                     Ok(carrick_softcpu_aarch64_host::SoftNativeExecImage {

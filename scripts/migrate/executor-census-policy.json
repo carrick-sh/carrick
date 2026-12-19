@@ -368,6 +368,13 @@
       "target_kind": "lib"
     },
     {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/root_exec.rs",
+      "backend": "shared",
+      "role": "r8_lifecycle",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
       "path": "crates/carrick-runtime/src/vcpu_loop/executor/preemption.rs",
       "backend": "shared",
       "role": "r6_timers_kicks",
