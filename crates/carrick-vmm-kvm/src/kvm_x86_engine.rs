@@ -811,6 +811,51 @@ fn vmx_segments(s: &kvm_bindings::kvm_sregs, rflags: u64) -> carrick_x86::LongMo
 #[cfg(test)]
 mod vmx_segment_tests {
     use super::*;
+
+    /// A stopped vCPU's image is read once per host crossing (`read_image`
+    /// snapshots it at every stop), so its register file must cost one
+    /// `KVM_GET_REGS` and one `KVM_GET_SREGS` for the whole frame, not one
+    /// ioctl per register (#4250). The fs/gs bases are read from the
+    /// segment state on their own.
+    #[test]
+    fn snapshot_reads_the_register_file_once() {
+        carrick_test_support::require_kvm!();
+        let mut vm = crate::KvmVm::create_empty().expect("create kvm vm");
+        let mut vcpu = carrick_hal::HvVm::add_vcpu(&mut vm).expect("add vcpu");
+        let layout = crate::cpl0_boot::LAYOUT;
+        carrick_x86::program_longmode_entry(&mut vcpu, layout, 0x1000, 0x2000).expect("long mode");
+        vcpu.set_gpr(X86Reg::R13, 0x1313).expect("r13");
+        let regs = vcpu.fd().get_regs().expect("get_regs");
+        let sregs = vcpu.fd().get_sregs().expect("get_sregs");
+
+        let (regs_before, sregs_before) = crate::kvm::test_register_reads();
+        let snapshot = carrick_x86::snapshot(&vcpu).expect("snapshot");
+        let (regs_after, sregs_after) = crate::kvm::test_register_reads();
+
+        assert_eq!(snapshot.gprs[13], 0x1313);
+        assert_eq!(snapshot.rip, regs.rip);
+        assert_eq!(snapshot.rsp, regs.rsp);
+        assert_eq!(snapshot.rflags, regs.rflags);
+        assert_eq!(
+            (snapshot.cr0, snapshot.cr3, snapshot.cr4, snapshot.efer),
+            (sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer)
+        );
+        assert_eq!(
+            (snapshot.fs_base, snapshot.gs_base),
+            (sregs.fs.base, sregs.gs.base)
+        );
+        assert_eq!(
+            regs_after - regs_before,
+            1,
+            "one KVM_GET_REGS for the 16 GPRs, RIP, RSP and RFLAGS"
+        );
+        assert!(
+            sregs_after - sregs_before <= 3,
+            "one KVM_GET_SREGS for CR0, CR3, CR4 and EFER, plus the fs and gs \
+             bases: {} reads",
+            sregs_after - sregs_before
+        );
+    }
     #[test]
     fn vmx_restore_user_and_cpl0_segments_are_valid() {
         let layout = BringupLayout {
