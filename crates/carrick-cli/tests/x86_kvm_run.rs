@@ -7690,37 +7690,88 @@ fn run_mounted_binary_within_on_cpus(
     if let Some(cpus) = cpus {
         command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
     }
-    let cli = assert_cmd::cargo::cargo_bin("carrick");
-    let mut child = command
-        .spawn()
-        .expect("run mounted x86 Linux binary through carrick");
-    // Drain stdout and stderr concurrently while waiting so a run whose JSON
-    // receipt exceeds the 64 KiB Linux pipe buffer cannot deadlock on write(1)
-    // until the deadline fires after the carrier has already exited.
-    let mut stdout = child.stdout.take().expect("piped mounted run stdout");
-    let mut stderr = child.stderr.take().expect("piped mounted run stderr");
-    let out = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let err = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    if let Some(status) = child
+    let mut run = MountedRun::spawn(command);
+    if let Some(status) = run
+        .child
         .wait_timeout(deadline)
         .expect("wait for mounted x86 Linux binary")
     {
-        return (
-            std::process::Output {
-                status,
-                stdout: out.join().unwrap().unwrap(),
-                stderr: err.join().unwrap().unwrap(),
-            },
-            None,
-        );
+        return (run.output(status), None);
+    }
+    match capture_at_deadline(run, &scoped_run_id) {
+        DeadlineEvidence::Captured {
+            output,
+            capture_path,
+        } => (output, Some(capture_path)),
+        DeadlineEvidence::EndedAfterDeadline { output } => panic!(
+            "the run overran its {deadline:?} deadline and then ended (status {:?}) before the \
+             deadline capture reached it\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+/// A spawned mounted run whose stdout and stderr drain concurrently, so a
+/// run whose JSON receipt exceeds the 64 KiB Linux pipe buffer cannot
+/// deadlock on write(1) until the deadline fires after the carrier has
+/// already exited.
+struct MountedRun {
+    child: Child,
+    out: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    err: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+}
+
+impl MountedRun {
+    fn spawn(mut command: std::process::Command) -> Self {
+        let mut child = command
+            .spawn()
+            .expect("run mounted x86 Linux binary through carrick");
+        let mut stdout = child.stdout.take().expect("piped mounted run stdout");
+        let mut stderr = child.stderr.take().expect("piped mounted run stderr");
+        let out = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let err = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        Self { child, out, err }
     }
 
+    fn output(self, status: std::process::ExitStatus) -> std::process::Output {
+        std::process::Output {
+            status,
+            stdout: self.out.join().unwrap().unwrap(),
+            stderr: self.err.join().unwrap().unwrap(),
+        }
+    }
+}
+
+/// What the deadline path found for a run still unreaped at its deadline.
+enum DeadlineEvidence {
+    /// The carrier was live: its post-mortem, zone dump and host stacks are
+    /// beside `capture_path`, and its process group was then killed.
+    Captured {
+        output: std::process::Output,
+        capture_path: std::path::PathBuf,
+    },
+    /// The run released its kernel debug endpoint before the capture reached
+    /// it: it ended by itself after the deadline, so there was no live
+    /// carrier to capture.
+    EndedAfterDeadline { output: std::process::Output },
+}
+
+/// Capture a mounted run that `wait_timeout` left unreaped at its deadline.
+fn capture_at_deadline(run: MountedRun, scoped_run_id: &str) -> DeadlineEvidence {
+    let MountedRun {
+        mut child,
+        out,
+        err,
+    } = run;
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
     // The carrier is still live here. Request evidence before killing its
     // scoped process group; a failed capture is a named test failure.
     let capture_dir = std::env::var_os("CARRICK_KVM_CAPTURE_DIR")
@@ -7739,7 +7790,7 @@ fn run_mounted_binary_within_on_cpus(
             "debug",
             "capture",
             "--run-id",
-            &scoped_run_id,
+            scoped_run_id,
             "--output-dir",
         ])
         .arg(&capture_dir)
@@ -7748,7 +7799,7 @@ fn run_mounted_binary_within_on_cpus(
     // capture for the deadline witness.
     let zonedump = clean_command(&cli)
         .timeout(Duration::from_secs(4))
-        .args(["debug", "zonedump", "--run-id", &scoped_run_id])
+        .args(["debug", "zonedump", "--run-id", scoped_run_id])
         .output()
         .expect("run live KVM zonedump");
     std::fs::write(capture_dir.join("zonedump.txt"), &zonedump.stdout).expect("keep live zonedump");
@@ -7757,7 +7808,7 @@ fn run_mounted_binary_within_on_cpus(
         "live zonedump failed: {}",
         String::from_utf8_lossy(&zonedump.stderr)
     );
-    let endpoint = carrick_kernel::kernel::debug::DebugEndpoint::for_run_id(&scoped_run_id)
+    let endpoint = carrick_kernel::kernel::debug::DebugEndpoint::for_run_id(scoped_run_id)
         .expect("resolve KVM carrier endpoint");
     let stack_result = endpoint
         .live_owner_pid()
@@ -7767,7 +7818,7 @@ fn run_mounted_binary_within_on_cpus(
             let request = carrick_kernel::wedge_capture::WedgeCaptureRequest {
                 label: "kvm-deadline".to_owned(),
                 pid,
-                run_id: Some(scoped_run_id.clone()),
+                run_id: Some(scoped_run_id.to_owned()),
                 budget_ms: 5_000,
                 elapsed_ms: 5_000,
                 out_root: capture_dir.clone(),
@@ -7798,7 +7849,62 @@ fn run_mounted_binary_within_on_cpus(
         String::from_utf8_lossy(&capture.stderr)
     );
     eprintln!("KVM deadline capture: {}", capture_path.display());
-    (output, Some(capture_path))
+    DeadlineEvidence::Captured {
+        output,
+        capture_path,
+    }
+}
+
+/// #2994: a run that ends on its own after `wait_timeout` gave up, but
+/// before the deadline capture reaches it, overran its deadline; it is not a
+/// live carrier whose capture failed. Under load, 32 of 198 runs of
+/// `mounted_static_x86_child_socket_wake_matches_native` on main ended 0 to
+/// 250 ms past the 5 s deadline with status 0; the capture, started 8 ms
+/// after the deadline, found the debug socket already released and the test
+/// reported "live zonedump failed". This forces that order on a real
+/// carrier: the run has exited, unreaped, when the deadline path starts.
+#[test]
+fn deadline_capture_names_a_run_that_ended_after_its_deadline() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("hello");
+    compile_assembly("x86_hello.S", &elf);
+    let run_dir = tempfile::tempdir().unwrap();
+    let (command, scoped_run_id) = mounted_run_command(
+        &elf,
+        "deadline-ended",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    let run = MountedRun::spawn(command);
+    // Wait for the carrier's exit without reaping it: the state the deadline
+    // path meets when the run ends between `wait_timeout` and the capture.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid siginfo_t; the pid is this test's own child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            run.child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(rc, 0, "waitid: {}", std::io::Error::last_os_error());
+    match capture_at_deadline(run, &scoped_run_id) {
+        DeadlineEvidence::EndedAfterDeadline { output } => {
+            assert_eq!(output.status.code(), Some(7), "{output:?}");
+            assert_eq!(output.stdout, b"hello\n");
+        }
+        DeadlineEvidence::Captured { capture_path, .. } => panic!(
+            "a run that had already exited was reported live, capture {}",
+            capture_path.display()
+        ),
+    }
 }
 
 /// #3153: four threads of one MM each map, touch and unmap 16 fresh pages
