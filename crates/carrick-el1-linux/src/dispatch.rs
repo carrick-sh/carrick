@@ -764,7 +764,6 @@ pub fn native_exec_claimed(
     }
 }
 
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(super) fn arm_process_call_claimed(
     nr: u64,
     flags: u64,
@@ -2524,9 +2523,8 @@ where
 
 /// How an exception that dispatch left unserved (or served with owed work)
 /// leaves the owned ARM native exit (`arm_native_service_exit`).
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ArmNativeExit {
+pub enum ArmNativeExit {
     /// Not the native services': the exception keeps its action.
     Host,
     /// Answered in ring with a counted ENOSYS, attributed to `origin`.
@@ -2540,8 +2538,7 @@ pub(super) enum ArmNativeExit {
 /// owned native entry reaches the native services. A host-served root
 /// retains its exec and executable-link dispatcher; descendants use their
 /// own MM custody through the native services.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-pub(super) fn arm_native_exit(
+pub fn arm_native_exit(
     source: carrick_el1_abi::BornInZoneSource<'_, carrick_el1_abi::Aarch64ParkedContext>,
     task: &CurrentTask,
     page: &carrick_el1_abi::ThreadLifecyclePage,

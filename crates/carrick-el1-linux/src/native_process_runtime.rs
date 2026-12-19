@@ -533,7 +533,6 @@ impl<'a> NativeLifecycleResources<'a> {
 /// only to `NativeEntryVenue::NativeProcess(_)`; a host-loaded `SignalOwner`
 /// keeps its host executor for forwarded syscalls, IRQ host work and first-touch
 /// supply, and delivers declined permission faults in-ring.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(crate) fn native_entry_owned(
     source: BornInZoneSource<'_, carrick_el1_abi::Aarch64ParkedContext>,
     current: &CurrentTask,
