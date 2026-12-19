@@ -326,9 +326,11 @@ impl CarrierMemoryIo for SoftVm {
     }
 }
 
-/// The soft CPU's view of the registered slots. Each view retains its
-/// placement snapshot until its next stopped refresh while sharing the VM's
-/// [`ExtentTable`] invalidation domain.
+/// The soft CPU's view of the registered slots. Each view reads [`SoftVm`]'s
+/// currently published placement live through
+/// [`SoftMmuMemory::with_placement`] while sharing the VM's [`ExtentTable`]
+/// invalidation domain and advancing its own [`ExtentViewCursor`] at its
+/// next stopped [`Self::refresh`].
 pub struct SoftCarrierMemory {
     vm: SoftVm,
     extent_cursor: ExtentViewCursor,
@@ -458,9 +460,14 @@ impl SoftCarrierMemory {
     }
 }
 
-// SAFETY: each placement points to allocations held by its retained
-// snapshot. Refresh completes removals in the shared invalidation domain
-// before replacing the placement or releasing the previous snapshot.
+// SAFETY: each `PublishedPlacement` retains the `Arc<RetainedSlots>` snapshot
+// whose allocations its `LinearPlacement` references, and `with_placement`
+// reads that placement live under `self.vm.placement`'s read lock.
+// `SoftVm::sync_extents` (called by `publish_retained_slots`,
+// `SoftCarrierMemory::new`, and `SoftCarrierMemory::refresh`) completes
+// removals and reclamations in the shared `ExtentTable` invalidation domain
+// and installs new extents before replacing `self.vm.placement` (releasing
+// the previous `PublishedPlacement`).
 unsafe impl SoftMmuMemory for SoftCarrierMemory {
     fn acquire_split_lock(&self) {
         SpinYield.until_ready((), |()| {
