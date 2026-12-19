@@ -1692,24 +1692,25 @@ fn one_page_exec_elf() -> Vec<u8> {
     elf
 }
 
-/// #4225: a successor image built by the production ELF loader holds every
-/// Linux runtime region, among them the 2 GiB `MAP_SHARED` aperture and the
-/// other carrier-wide windows that boot maps once, at their identity IPA.
-/// Preparing the successor keeps each on that boot backing, as HVF's exec
-/// rebuild keeps the global frames, and seals its leaves: it neither copies
-/// the window into fresh backing nor maps it leaf by leaf past the
-/// successor's 2 MiB table slot (`OutOfTables`).
+/// #4225: a successor image built by the production ELF loader holds the
+/// 2 GiB `MAP_SHARED` aperture and the 2 GiB private overlay. Each window must
+/// get its own fresh, 2 MiB-aligned owned backing (disjoint from the carrier's
+/// boot backing) so it maps with block descriptors without exhausting the
+/// successor's 2 MiB table slot (`OutOfTables`), stays sealed (`PROT_NONE`)
+/// pointing at its new frames, and is released back to stage 2 when the
+/// successor is released without touching the carrier's boot backing.
 #[test]
-fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
+fn soft_exec_successor_isolates_sealed_windows_on_fresh_block_backing() {
     let mut c = ExecCarrier::new();
     let address_space = AddressSpace::load_elf_bytes_with_reader(&one_page_exec_elf(), &|_| None)
         .expect("load the successor ELF")
         .with_linux_initial_stack(["/bin/aperture"], ["TEST=1"])
         .expect("attach initial stack");
-    // Boot maps each carrier-wide window once, at its identity IPA.
+    // Boot maps each non-heap sealed window present in the loader's image once,
+    // at its identity IPA, and writes a sentinel byte so any aliasing shows up.
     let mut windows = Vec::new();
     for region in address_space.regions() {
-        let carrier_wide =
+        let non_heap_sealed =
             carrick_mem::memory::FRESH_IMAGE_SEALED_WINDOWS
                 .iter()
                 .any(|&(base, len)| {
@@ -1717,7 +1718,7 @@ fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
                         && region.start >= base
                         && region.end <= base + len
                 });
-        if carrier_wide {
+        if non_heap_sealed {
             let perms = MemPerms {
                 read: region.perms.read,
                 write: region.perms.write,
@@ -1726,7 +1727,9 @@ fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
             let boot = c
                 .stage2
                 .map_owned_anonymous(region.start, region.len(), perms, region.shared)
-                .expect("boot-map a carrier-wide window");
+                .expect("boot-map a sealed window");
+            // SAFETY: `boot` points to a newly mapped writable anonymous page.
+            unsafe { boot.as_ptr().write(0xA5) };
             windows.push((region.start, region.len(), boot.as_ptr()));
         }
     }
@@ -1736,6 +1739,12 @@ fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
             .any(|&(start, ..)| start == carrick_mem::memory::LINUX_SHARED_FILE_BASE),
         "the loader's image holds the shared aperture"
     );
+    assert!(
+        windows
+            .iter()
+            .any(|&(start, ..)| start == carrick_mem::memory::LINUX_PRIVATE_OVERLAY_BASE),
+        "the loader's image holds the private overlay"
+    );
     let image = SoftNativeExecImage {
         address_space,
         lazy_regions: Vec::new(),
@@ -1744,19 +1753,16 @@ fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
     };
     let asids = c.stock.asids();
     let prepared = super::prepare_soft_exec_successor(&mut c.stage2, &asids, image)
-        .expect("prepare a successor whose image holds the shared aperture");
+        .expect("prepare a successor whose image holds the sealed windows");
     let root_pa = prepared.root().address().raw();
     let primary_size = carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE;
     let host = c
         .stage2
         .host_ptr(root_pa, primary_size as usize)
         .expect("successor stage-1 root slot mapped");
+    let mut isolated = Vec::with_capacity(windows.len());
     for &(start, len, boot) in &windows {
-        assert_eq!(
-            c.stage2.host_ptr(start, len as usize),
-            Some(boot),
-            "the window at {start:#x} keeps its boot backing"
-        );
+        let mut succ_ipa = None;
         for va in [start, start + len - GUEST_PAGE_BYTES] {
             // SAFETY: `host` maps the successor's whole primary table arena.
             let walk = unsafe {
@@ -1772,27 +1778,87 @@ fn soft_exec_successor_keeps_carrier_wide_windows_on_their_boot_backing() {
                 None,
                 "the successor's leaf at {va:#x} is sealed: {walk:#x?}"
             );
-            let terminal = walk
+            let (level, terminal) = walk
                 .iter()
-                .rev()
                 .copied()
-                .find(|&desc| desc != 0)
+                .enumerate()
+                .rev()
+                .find(|&(_, desc)| desc != 0)
                 .expect("the sealed leaf keeps its descriptor");
-            let output = terminal & 0x0000_FFFF_FFFF_F000;
+            assert_eq!(
+                terminal & 1,
+                0,
+                "the sealed leaf at {va:#x} is invalid (PROT_NONE): {terminal:#x}"
+            );
+            let mask = match level {
+                1 => 0x0000_FFFF_C000_0000_u64,
+                2 => 0x0000_FFFF_FFE0_0000_u64,
+                other => panic!(
+                    "the sealed window leaf at {va:#x} must be an L1/L2 block, got L{other}: {walk:#x?}"
+                ),
+            };
+            let output = terminal & mask;
+            let base_ipa = *succ_ipa.get_or_insert(output);
             assert!(
-                [0x1000_u64, 0x20_0000, 0x4000_0000]
-                    .iter()
-                    .any(|&block| output == va & !(block - 1)),
-                "the sealed leaf at {va:#x} keeps its identity output, not {output:#x}"
+                base_ipa.is_multiple_of(0x20_0000),
+                "the successor's window backing at {base_ipa:#x} must be 2 MiB-aligned"
+            );
+            assert!(
+                base_ipa >= start.saturating_add(len) || start >= base_ipa.saturating_add(len),
+                "the successor's window at {va:#x} must not share the carrier's boot backing {start:#x}..{:#x} (got IPA {base_ipa:#x})",
+                start + len
+            );
+            assert_eq!(
+                output,
+                (base_ipa + (va - start)) & mask,
+                "the sealed leaf at {va:#x} points into the successor's contiguous backing at {base_ipa:#x}, not {output:#x}"
             );
         }
+        let succ_ipa = succ_ipa.expect("window start walked");
+        let succ_host = c
+            .stage2
+            .host_ptr(succ_ipa, len as usize)
+            .expect("successor's owned window backing is mapped in stage 2");
+        let boot_addr = boot.addr();
+        let succ_addr = succ_host.addr();
+        let n = len as usize;
+        assert!(
+            succ_addr >= boot_addr.saturating_add(n) || boot_addr >= succ_addr.saturating_add(n),
+            "the successor's host backing for {start:#x} must not overlap the carrier's boot backing"
+        );
+        // SAFETY: `succ_host` maps `len` readable bytes of the successor's fresh window.
+        assert_eq!(
+            unsafe { succ_host.read() },
+            0,
+            "the successor's window at {start:#x} must not observe the carrier's sentinel byte"
+        );
+        assert_eq!(
+            c.stage2.host_ptr(start, n),
+            Some(boot),
+            "the carrier's boot backing at {start:#x} stays mapped"
+        );
+        isolated.push((start, len, boot, succ_ipa));
     }
     prepared.release_in(&mut c.stage2);
-    for &(start, len, boot) in &windows {
+    for &(start, len, boot, succ_ipa) in &isolated {
+        assert!(
+            c.stage2.host_ptr(succ_ipa, len as usize).is_none(),
+            "releasing the successor must unmap its owned window backing at {succ_ipa:#x}"
+        );
+        assert!(
+            c.stage2.core.live_extent_at(succ_ipa).is_none(),
+            "releasing the successor must drop its live extent at {succ_ipa:#x}"
+        );
         assert_eq!(
             c.stage2.host_ptr(start, len as usize),
             Some(boot),
-            "releasing the successor leaves the window at {start:#x} to the carrier"
+            "releasing the successor leaves the carrier's boot backing at {start:#x} alone"
+        );
+        // SAFETY: `boot` remains mapped in the carrier after releasing the successor.
+        assert_eq!(
+            unsafe { boot.read() },
+            0xA5,
+            "releasing the successor leaves the carrier's bytes at {start:#x} untouched"
         );
     }
 }
