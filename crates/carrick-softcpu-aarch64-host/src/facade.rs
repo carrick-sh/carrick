@@ -6128,6 +6128,11 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         )
     }
 
+    /// The first native exec this carrier refused, by where (#4225 exec-0).
+    pub fn exec_refusal(&self) -> Option<String> {
+        self.stage2.fork_stock.exec_refusal()
+    }
+
     /// Take the run root's exec the ring settled on this carrier (#4225),
     /// for the loaded lane to commit its Kernel half and retarget the seat.
     pub fn take_root_exec_settlement(&self) -> Option<SoftRootExecSettlement> {

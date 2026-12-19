@@ -194,6 +194,9 @@ pub(crate) struct SoftForkStock {
     /// The run root's ring-served exec between its adoption and the loaded
     /// lane's Kernel commit (#4225).
     root_exec: Mutex<SoftRootExec>,
+    /// The first native exec this carrier refused, by where (#4225 exec-0):
+    /// read passively by `debug soft-run`.
+    exec_refusal: Mutex<Option<String>>,
 }
 
 /// The run root's Kernel half of its exec, as its loader resolved it: an
@@ -252,6 +255,7 @@ impl SoftForkStock {
             exec_preparations: Mutex::new(exec_preparations),
             exec_predecessors: Mutex::new(exec_predecessors),
             root_exec: Mutex::new(SoftRootExec::Idle),
+            exec_refusal: Mutex::new(None),
         }
     }
 
@@ -336,6 +340,23 @@ impl SoftForkStock {
     }
 
     /// Attach the run root's Kernel half to its claimed, unsealed row.
+    /// Record the first native exec refusal (#4225 exec-0): passive.
+    #[cold]
+    pub(super) fn note_exec_refusal(&self, site: &str, detail: &dyn core::fmt::Debug) {
+        self.exec_refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(|| format!("{site}: {detail:?}"));
+    }
+
+    /// The first native exec refusal on this carrier (#4225 exec-0).
+    pub(crate) fn exec_refusal(&self) -> Option<String> {
+        self.exec_refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub(super) fn attach_root_exec_load(
         &self,
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,

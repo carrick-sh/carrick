@@ -87,6 +87,8 @@ struct SoftRunSummary {
     exec_syscall_frames: Option<Vec<(u64, u64, u64)>>,
     /// The zone's #4225 exec-0 handback counters.
     zone_handback_counts: Option<ZoneHandbackCounts>,
+    /// The first native exec the carrier refused, by where.
+    exec_refusal: Option<String>,
     /// The EL1 adapter's ring pipe/eventfd/epoll wait census
     /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
@@ -304,6 +306,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         exec_first_stop: None,
         exec_syscall_frames: None,
         zone_handback_counts: None,
+        exec_refusal: None,
         ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
@@ -344,6 +347,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.exec_first_stop = metrics.exec_first_stop.map(|stop| format!("{stop:?}"));
             summary.exec_syscall_frames = el1_counters(&run.engine).map(exec_syscall_frames);
             summary.zone_handback_counts = zone_handback_counts(&run.engine);
+            summary.exec_refusal = run.engine.vm().exec_refusal();
             summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),

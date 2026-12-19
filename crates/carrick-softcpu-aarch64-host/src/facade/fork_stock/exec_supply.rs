@@ -560,7 +560,8 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
     let receipt =
         match stock.claim_exec_preparation(request.identity, successor_mm, root_generation) {
             Ok(receipt) => receipt,
-            Err(_) => {
+            Err(error) => {
+                stock.note_exec_refusal("claim_exec_preparation", &error);
                 return service.complete_exec_failure(
                     ServiceFailureCode::new(11).unwrap_or(ServiceFailureCode::MINIMUM),
                 );
@@ -569,6 +570,7 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
     let mut image = match prepare_image(request, &payload, successor_mm) {
         Ok(image) => image,
         Err(failure) => {
+            stock.note_exec_refusal("prepare_image", &failure);
             stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
             return service.complete_exec_failure(failure);
         }
@@ -578,6 +580,7 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
     if let Some(root) = image.root.take()
         && !stock.attach_root_exec_load(receipt, root)
     {
+        stock.note_exec_refusal("attach_root_exec_load", &receipt);
         stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
         return service.complete_exec_failure(
             ServiceFailureCode::new(12).unwrap_or(ServiceFailureCode::MINIMUM),
@@ -586,7 +589,8 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
     let asids = stock.asids();
     let prepared = match prepare_soft_exec_successor(stage2, &asids, image) {
         Ok(prepared) => prepared,
-        Err(_) => {
+        Err(error) => {
+            stock.note_exec_refusal("prepare_soft_exec_successor", &error);
             stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
             return service.complete_exec_failure(
                 ServiceFailureCode::new(12).unwrap_or(ServiceFailureCode::MINIMUM),
@@ -595,6 +599,7 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
     };
     let asid = prepared.prepared_asid();
     let Some(asid_generation) = NonZeroU64::new(asid.generation()) else {
+        stock.note_exec_refusal("asid_generation", &asid.generation());
         prepared.release_in(stage2);
         stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
         return service.complete_exec_failure(
