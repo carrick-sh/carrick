@@ -135,6 +135,11 @@ pub struct ZoneRecordLook {
     pub incarnation: u64,
     pub claim: carrick_el1_abi::Claim,
     pub home: Option<carrick_el1_abi::SlotId>,
+    pub native_owned: bool,
+    /// Zone totals when read: queued records a vacating slot handed to the
+    /// host (`reconcile_woken`) and host handbacks published.
+    pub zone_vacated_woken: u64,
+    pub zone_host_handbacks: u64,
 }
 
 /// How a zone wait ended when its thread resumed.

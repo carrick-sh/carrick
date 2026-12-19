@@ -770,6 +770,13 @@ fn zone_record_look(rec: &carrick_el1_abi::ZoneRecord) -> super::ZoneRecordLook 
         incarnation: rec.incarnation(),
         claim: rec.claim(),
         home: rec.home(),
+        native_owned: rec.is_native_owned(),
+        zone_vacated_woken: carrick_kernel::el1_zone::zone().map_or(0, |zone| {
+            zone.counters.reconcile_woken.load(Ordering::Relaxed)
+        }),
+        zone_host_handbacks: carrick_kernel::el1_zone::zone().map_or(0, |zone| {
+            zone.counters.host_handbacks.load(Ordering::Relaxed)
+        }),
     }
 }
 
