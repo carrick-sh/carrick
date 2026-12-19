@@ -1,0 +1,6 @@
+schema = "carrick.conformance-exemption.v1"
+base = "5d49d5e7761e9245e9dec26197aaf5d1431cd53e"
+head = "f4ebf93d164b1a960481a4f0cc7f348dae1fb2a3"
+paths = ["crates/carrick-vmm-soft/src/memory.rs"]
+contracts = ["softmmu.x86.tlb-walker"]
+rationale = "#4248 follow-up from the #4247 review: comments only. The change corrects the doc comment on SoftCarrierMemory (a view reads the published placement live through with_placement) and the SAFETY comment on unsafe impl SoftMmuMemory (names sync_extents as the publisher). No code, type, signature or attribute changes; the compiled output is unchanged and no guest-visible behaviour or work is affected."
