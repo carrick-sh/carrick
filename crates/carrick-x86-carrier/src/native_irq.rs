@@ -196,9 +196,8 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
         // SAFETY: the binding names this CPU's issued current task, which
         // bootstrap retains until the VM retires.
         let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
-        if personality.has_pending_host_work(task) {
-            crate::entry::notify_work(&crate::entry::NativeFrame::default());
-        }
+        // The settlement rings the host work on this CPU's task, whether
+        // its handlers or the return's own drain published it (#4223).
         let settled = crate::settle_user_return(
             interrupt::check_user_return_generation,
             || irq_slot.is_some_and(|slot| interrupt::has_shootdown_drained(slot.index())),

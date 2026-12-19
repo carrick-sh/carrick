@@ -39,8 +39,8 @@ pub fn settle_owed_before_switch(
     }
 }
 
-/// The invalidation check that ends a return to user mode, after the
-/// return's host-work doorbell check, and the wakes its drain owes.
+/// The tail of a return to user mode: its invalidation check, the wakes its
+/// drain owes, and the host work this CPU's task carries.
 ///
 /// `validate` is the return's TLB generation check; it may drain a
 /// shootdown this CPU owed, and `drained` then reports it. `notify_drained`
@@ -49,13 +49,15 @@ pub fn settle_owed_before_switch(
 ///
 /// The notification can wake a fault parked on the carrier's reservation
 /// pool, and handing that homed record to the host's completion chain marks
-/// this CPU's task with host work (#4223). The return's own doorbell check
-/// already ran, and only a host boundary drains the chain: a mark left here
-/// stays behind while this CPU runs user code, and the woken thread never
-/// runs. So every notification is followed by its own doorbell check, and a
-/// ring, a host exit, by the invalidation check again. Each further pass
-/// needs a further drain, so the tail ends with the shootdowns posted to
-/// this CPU.
+/// this CPU's task with host work (#4223). Only a host boundary drains the
+/// chain: a mark left at a return stays behind while this CPU runs user
+/// code, and the woken thread never runs. The mark may come from this
+/// return's drain, or from earlier on the same kernel entry (a page fault's
+/// entry notifies the drains it finds). So the tail rings whatever the word
+/// holds before user mode, and runs the invalidation check again after the
+/// ring, a host exit. It rings again only for a further drain, so a host
+/// that leaves the word set costs one ring, and the tail ends with the
+/// shootdowns posted to this CPU.
 pub fn settle_user_return<E>(
     mut validate: impl FnMut() -> Result<(), E>,
     mut drained: impl FnMut() -> bool,
@@ -63,16 +65,18 @@ pub fn settle_user_return<E>(
     mut pending: impl FnMut() -> bool,
     mut ring: impl FnMut(),
 ) -> Result<(), E> {
+    let mut rang = false;
     loop {
         validate()?;
-        if !drained() {
-            return Ok(());
+        let drain = drained();
+        if drain {
+            notify_drained();
         }
-        notify_drained();
-        if !pending() {
+        if !pending() || (rang && !drain) {
             return Ok(());
         }
         ring();
+        rang = true;
     }
 }
 
