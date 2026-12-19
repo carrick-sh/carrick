@@ -1218,23 +1218,38 @@ pub fn count_unclaimed_native_refusal(
     ordinal: carrick_guest_arch::NativeOrdinal,
     counters: &Counters,
 ) -> carrick_guest_arch::NativeReturnWord {
-    counters.record_refusal(
+    count_unclaimed_native_refusal_from(
         ordinal,
         carrick_core_abi::service::ServiceOrigin::Descendant,
-        carrick_el1_abi::RefusalVenue::Ring,
-    );
+        counters,
+    )
+}
+
+/// [`count_unclaimed_native_refusal`] attributed to `origin`.
+fn count_unclaimed_native_refusal_from(
+    ordinal: carrick_guest_arch::NativeOrdinal,
+    origin: carrick_core_abi::service::ServiceOrigin,
+    counters: &Counters,
+) -> carrick_guest_arch::NativeReturnWord {
+    counters.record_refusal(ordinal, origin, carrick_el1_abi::RefusalVenue::Ring);
     if let Some(served) = counters.served.get(ordinal.raw() as usize) {
         served.fetch_add(1, Ordering::Relaxed);
     }
     carrick_guest_arch::NativeReturnWord(carrick_syscall_abi::LINUX_ENOSYS.guest_retval() as u64)
 }
 
-/// Answer an unclaimed native syscall with a counted ENOSYS in ring.
+/// Answer an unclaimed native syscall with a counted ENOSYS in ring,
+/// attributed to `origin`.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-fn refuse_unclaimed_native_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
+fn refuse_unclaimed_native_syscall(
+    frame: &mut TrapFrame,
+    counters: &Counters,
+    origin: carrick_core_abi::service::ServiceOrigin,
+) -> Action {
     counters.record_futex_refusal(frame);
-    frame.x[0] = count_unclaimed_native_refusal(
+    frame.x[0] = count_unclaimed_native_refusal_from(
         carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
+        origin,
         counters,
     )
     .0;
@@ -1293,7 +1308,11 @@ pub(super) fn native_unstaged_exit(
                 ) {
                     return NativeUnstagedExit::OwnedFamilyForward;
                 }
-                NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(frame, counters))
+                NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(
+                    frame,
+                    counters,
+                    carrick_core_abi::service::ServiceOrigin::Descendant,
+                ))
             }
             // The task's process holds a host task context (a root's member,
             // or a thread the venue could not admit): the call leaves as the
@@ -2472,6 +2491,68 @@ where
     )
 }
 
+/// How an exception that dispatch left unserved (or served with owed work)
+/// leaves the owned ARM native exit (`arm_native_service_exit`).
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ArmNativeExit {
+    /// Not the native services': the exception keeps its action.
+    Host,
+    /// Answered in ring with a counted ENOSYS, attributed to `origin`.
+    Refuse(carrick_core_abi::service::ServiceOrigin),
+    /// The native services stage and serve it.
+    Serve,
+}
+
+/// The one route decision of the owned ARM native exit, for `task` on
+/// `source`'s lane trapped with syndrome `esr` and syscall `nr`. Only an
+/// owned native entry reaches the native services. A host-served root
+/// retains its exec and executable-link dispatcher; descendants use their
+/// own MM custody through the native services.
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+pub(super) fn arm_native_exit(
+    source: carrick_el1_abi::BornInZoneSource<'_, carrick_el1_abi::Aarch64ParkedContext>,
+    task: &CurrentTask,
+    page: &carrick_el1_abi::ThreadLifecyclePage,
+    control: &carrick_el1_abi::ThreadControlSlot,
+    esr: u64,
+    nr: u64,
+    owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
+) -> ArmNativeExit {
+    let svc = (esr >> 26) & 0x3f == 0x15;
+    let entry = if svc {
+        carrick_sched_core::object_wait::OwnerEntry::Syscall
+    } else {
+        carrick_sched_core::object_wait::OwnerEntry::Exception
+    };
+    if !super::native_process_runtime::native_entry_owned(source, task, page, control, entry) {
+        return ArmNativeExit::Host;
+    }
+    if svc
+        && matches!(nr, 221 | 281)
+        && !arm_process_call_claimed(
+            nr,
+            0,
+            RootExecServer::for_arm_task(source.zone, task, control),
+            &owner,
+        )
+    {
+        return match unclaimed_native_syscall(owner()) {
+            UnclaimedNativeSyscall::HostRoute => ArmNativeExit::Host,
+            UnclaimedNativeSyscall::CountedEnosys => {
+                ArmNativeExit::Refuse(carrick_core_abi::service::ServiceOrigin::Descendant)
+            }
+        };
+    }
+    if svc
+        && nr == carrick_personality_linux::crossing::nr::READLINKAT.raw()
+        && unclaimed_native_syscall(owner()) == UnclaimedNativeSyscall::HostRoute
+    {
+        return ArmNativeExit::Host;
+    }
+    ArmNativeExit::Serve
+}
+
 /// The native owner of this exception's task, when its entry is owned:
 /// the task, its slot, the zone and its lifecycle page and control slot.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -2651,31 +2732,25 @@ fn arm_native_service_exit(
     counters: &Counters,
 ) -> Option<Action> {
     use super::native_process_runtime::NativeResume;
-    let (task, slot, zone, page, control) = arm_native_entry(frame)?;
-    // A host-served root retains its exec and executable-link dispatcher.
-    // Descendants use their own MM custody through the native services.
-    if (frame.esr >> 26) & 0x3f == 0x15
-        && matches!(frame.x[8], 221 | 281)
-        && !arm_process_call_claimed(
-            frame.x[8],
-            0,
-            RootExecServer::for_arm_task(zone, task, control),
-            || arm_thread_group_owner(zone, task, page),
-        )
-    {
-        return match unclaimed_native_syscall(arm_thread_group_owner(zone, task, page)) {
-            UnclaimedNativeSyscall::HostRoute => None,
-            UnclaimedNativeSyscall::CountedEnosys => {
-                Some(refuse_unclaimed_native_syscall(frame, counters))
-            }
-        };
-    }
-    if (frame.esr >> 26) & 0x3f == 0x15
-        && frame.x[8] == carrick_personality_linux::crossing::nr::READLINKAT.raw()
-        && unclaimed_native_syscall(arm_thread_group_owner(zone, task, page))
-            == UnclaimedNativeSyscall::HostRoute
-    {
-        return None;
+    let task = carrick_el1_abi::current_task_guest(frame.slot as usize)?;
+    let slot = SlotId::from_index(frame.slot as usize)?;
+    // SAFETY: the fixed initialized zone mapping of this carrier.
+    let zone: &'static ZoneTables = unsafe { &*(EL1_ZONE_BASE as *const ZoneTables) };
+    let (page, control) = task.lifecycle_refs()?;
+    match arm_native_exit(
+        carrick_el1_abi::BornInZoneSource { zone, slot },
+        task,
+        page,
+        control,
+        frame.esr,
+        frame.x[8],
+        || arm_thread_group_owner(zone, task, page),
+    ) {
+        ArmNativeExit::Host => return None,
+        ArmNativeExit::Refuse(origin) => {
+            return Some(refuse_unclaimed_native_syscall(frame, counters, origin));
+        }
+        ArmNativeExit::Serve => {}
     }
     let child = || {
         arm_thread_group_owner(zone, task, page)
@@ -10098,7 +10173,11 @@ mod tests {
         }
         let counters = Counters::new();
         assert_eq!(
-            refuse_unclaimed_native_syscall(&mut frame, &counters),
+            refuse_unclaimed_native_syscall(
+                &mut frame,
+                &counters,
+                carrick_core_abi::service::ServiceOrigin::Descendant
+            ),
             Action::Served
         );
         assert_eq!(frame.x[0] as i64, -38);
