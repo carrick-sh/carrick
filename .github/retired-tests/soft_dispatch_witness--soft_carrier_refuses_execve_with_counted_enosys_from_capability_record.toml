@@ -1,0 +1,4 @@
+test = "soft_dispatch_witness::soft_carrier_refuses_execve_with_counted_enosys_from_capability_record"
+reason = "#4225 L6b: soft A64 now publishes ExecVenue::NativeSuccessor and RootExec::Ring instead of ExecVenue::Refused, so the run root's execve is served in ring and retargets the seat rather than returning counted ENOSYS."
+replaced_by = "a64_soft_run::soft_run_root_exec_failure_before_commit_keeps_the_predecessor"
+pr = 4231
