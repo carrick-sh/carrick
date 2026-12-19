@@ -1,3 +1,11 @@
+# #4223: an x86 return to user (IRQ return, SYSCALL return validator and the
+# scheduler's resume of a parked thread) rings the host-work doorbell its own
+# drained-shootdown notification marked, through one ordering function,
+# settle_user_return. Before, that wake was published after the return's
+# doorbell check and stranded its handback on the completion chain (a lost
+# wake). Witnessed by carrick-x86-carrier::user_return_tests (red on the
+# pre-fix order) and an interleaved soft_siblings population. This family's
+# semantics, bindings and work budgets are unchanged.
 # #4022 diagnostic-only: split NativeRunFailureReason so run_failure_reason
 # reports the exact NativeServiceQuarantine variant rather than collapsing
 # into generic NativeQuarantined. No guest-visible semantics, errno (-5), or
