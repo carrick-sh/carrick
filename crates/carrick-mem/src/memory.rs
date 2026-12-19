@@ -2513,7 +2513,7 @@ impl AddressSpace {
     /// the runtime `PageTableManager` is later rebuilt from these live bytes
     /// and re-discovers its bump cursor from the last non-zero spare page.
     pub fn with_stage1_page_tables(self) -> Result<Self, AddressSpaceError> {
-        self.with_stage1_page_tables_from(stage1_identity_page_tables())
+        self.with_stage1_page_tables_from(stage1_identity_page_tables(), UnownedUserSpace::Identity)
     }
 
     /// Append HVPatch's ASID-scoped stage-1 image.
@@ -2522,13 +2522,21 @@ impl AddressSpace {
     /// [`Self::with_stage1_page_tables`], but every terminal descriptor is nG
     /// so `TLBI ASIDE1IS` can retire the exact logical mm without flushing
     /// compatibility mappings or unrelated HVPatch ASIDs.
+    ///
+    /// Like every exec successor's image (#4238), the root's maps only what
+    /// it owns: each EL0 address outside its regions and the windows this
+    /// image builder appends is sealed PROT_NONE
+    /// ([`seal_unowned_user_space`]), so an address Linux has nothing mapped
+    /// at faults, and a later `mmap` there installs its own backing over a
+    /// retained leaf instead of splitting a live identity block.
     pub fn with_hvpatch_stage1_page_tables(self) -> Result<Self, AddressSpaceError> {
-        self.with_stage1_page_tables_from(stage1_hvpatch_page_tables())
+        self.with_stage1_page_tables_from(stage1_hvpatch_page_tables(), UnownedUserSpace::Seal)
     }
 
     fn with_stage1_page_tables_from(
         self,
         initial_tables: Vec<u8>,
+        unowned: UnownedUserSpace,
     ) -> Result<Self, AddressSpaceError> {
         let mut mgr = carrick_mmu_core::aarch64::PageTableManager::new(
             initial_tables,
@@ -2537,6 +2545,21 @@ impl AddressSpace {
         );
         mgr.set_multi_vcpu(true); // no coalesce: keep spare allocation sequential
         apply_image_protections(&mut mgr, &self.regions, &self.ro_spans, &self.rw_spans)?;
+        if unowned == UnownedUserSpace::Seal {
+            let owned: Vec<(u64, u64)> = self
+                .regions
+                .iter()
+                .map(|region| (region.start, region.end))
+                .chain(HVPATCH_ROOT_APPENDED_WINDOWS)
+                .collect();
+            seal_unowned_user_space(&mut mgr, &owned).map_err(|error| {
+                AddressSpaceError::Stage1Protection {
+                    start: LINUX_NULL_GUARD_END,
+                    end: LINUX_HIGH_VA_THRESHOLD,
+                    reason: format!("seal unowned user space: {error:?}"),
+                }
+            })?;
+        }
         let bytes = match mgr.into_bytes() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -3788,6 +3811,36 @@ pub fn el1_stack_guard_tables() -> Vec<u8> {
     }
     bytes
 }
+
+/// What an image builder does with the EL0 addresses its regions do not
+/// cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnownedUserSpace {
+    /// Keep the template's identity user leaves (the compatibility image).
+    Identity,
+    /// Seal them PROT_NONE ([`seal_unowned_user_space`]): an HVPatch MM owns
+    /// only what it maps.
+    Seal,
+}
+
+/// The windows an HVPatch root image owns beyond its regions when its
+/// stage-1 tables are built: the tables and EL1 maintenance trampoline
+/// [`AddressSpace::with_stage1_page_tables`] appends with them, and the
+/// vvar/vDSO/clock-stub window a vDSO appended afterwards maps.
+const HVPATCH_ROOT_APPENDED_WINDOWS: [(u64, u64); 3] = [
+    (
+        LINUX_PAGE_TABLES_BASE,
+        LINUX_PAGE_TABLES_BASE + LINUX_PAGE_TABLES_SIZE,
+    ),
+    (
+        LINUX_EL1_MAINT_BASE,
+        LINUX_EL1_MAINT_BASE + LINUX_EL1_MAINT_SIZE,
+    ),
+    (
+        crate::vdso::LINUX_VVAR_BASE,
+        LINUX_EL0_CLOCK_STUB_BASE + LINUX_EL0_CLOCK_STUB_SIZE,
+    ),
+];
 
 /// Make every EL0 address of a rebuilt image that none of its `owned`
 /// mappings covers unmapped.
@@ -7528,6 +7581,71 @@ mod loader_tests {
             leaf(LINUX_SIGRETURN_TRAMPOLINE_BASE) & (AP_MASK | UXN),
             AP_RO,
             "sigreturn trampoline: RO, executable"
+        );
+    }
+
+    /// #4238 (VM-free): a root's EL0 address that none of its mappings
+    /// covers translates to nothing, as on Linux, and a `MAP_FIXED` page
+    /// there publishes only its own leaf. Red before the root image sealed
+    /// its unowned user space: VA 0x5a000000 sat in a live, executable 1 GiB
+    /// identity block, the page split it, and the sync published 511
+    /// executable identity pages no stage-2 window backs (the soft A64
+    /// root's `UnresolvedArena(0x5a000000)` alias fatal).
+    #[test]
+    fn root_image_unowned_user_space_is_unmapped_and_takes_a_fixed_page() {
+        use carrick_mmu_core::aarch64::{LeafAccess, UserLeafAccess, terminal_descriptor_permits_el0};
+        const FREE_PAGE: u64 = 0x5a00_0000;
+        const ALIAS_IPA: u64 = 0x30_0000_4000;
+        let image = AddressSpace::load_elf_bytes(&text_and_data_elf())
+            .unwrap()
+            .with_linux_initial_stack(["probe"], std::iter::empty::<&str>())
+            .unwrap()
+            .with_hvpatch_stage1_page_tables()
+            .unwrap();
+        assert!(
+            image
+                .regions()
+                .iter()
+                .all(|region| !(region.start..region.end).contains(&FREE_PAGE)),
+            "the witness page is one no region owns"
+        );
+        let pt_region = image
+            .regions()
+            .iter()
+            .find(|r| r.start == LINUX_PAGE_TABLES_BASE)
+            .expect("stage-1 page-table region");
+        let mut host = pt_region.bytes().to_vec();
+        let mut mgr = carrick_mmu_core::aarch64::PageTableManager::new(
+            pt_region.bytes().to_vec(),
+            LINUX_PAGE_TABLES_BASE,
+            AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        let leaf = |mgr: &carrick_mmu_core::aarch64::PageTableManager, va: u64| {
+            carrick_mmu_core::aarch64::terminal_descriptor(mgr.debug_walk(va))
+        };
+        assert_eq!(mgr.translate(FREE_PAGE), None, "an unowned VA is unmapped");
+        for access in [LeafAccess::Read, LeafAccess::Write, LeafAccess::Execute] {
+            assert!(
+                !terminal_descriptor_permits_el0(leaf(&mgr, FREE_PAGE), access),
+                "{access:?} of an unowned VA faults"
+            );
+        }
+        // The root's own image keeps its mappings.
+        assert_eq!(mgr.translate(0x400000), Some(0x400000));
+        assert!(
+            mgr.map_aliased(FREE_PAGE, ALIAS_IPA, 0x1000, UserLeafAccess::READ_WRITE, None)
+                .unwrap()
+        );
+        // A resolver that backs the tables and nothing else: no frame of
+        // this image may become newly executable.
+        let resolver = (LINUX_PAGE_TABLES_BASE, host.as_mut_ptr());
+        // SAFETY: `host` is a writable copy of the whole primary arena.
+        unsafe { mgr.sync_to_host(resolver) }.expect("the fixed page publishes alone");
+        assert_eq!(mgr.translate(FREE_PAGE), Some(ALIAS_IPA));
+        assert_eq!(
+            mgr.translate(FREE_PAGE + 0x1000),
+            None,
+            "its neighbours stay unmapped"
         );
     }
 
