@@ -124,6 +124,7 @@ fn sample_exec_image(path: &'static str) -> (SoftNativeExecImage, HostBackingIde
             lazy_regions: vec![(EXEC_ENTRY_VA, EXEC_ENTRY_VA + GUEST_PAGE_BYTES)],
             sources: vec![source],
             executable: Arc::new(TestExecIdentity(path)),
+            root: None,
         },
         source_id,
     )

@@ -326,39 +326,39 @@ pub struct ExecutorSubmissionContext<'a> {
 /// A committed exec waiting for its worker to retarget, typed by the venue
 /// that installed the successor image. The Kernel transition names the
 /// successor's thread key and MM; the venue custody carries what the backend
-/// binding needs to load that successor.
+/// binding needs to load that successor, and an HVPatch venue also hands back
+/// the predecessor MM's retirement.
 pub(crate) struct PendingExecReplacement {
     transition: carrick_kernel::kernel::exec::CommittedExecTransition,
-    venue: ExecReplacementVenue,
-}
-
-enum ExecReplacementVenue {
-    /// HVPatch stage-1: the successor's fresh MM/ASID lease and the
-    /// predecessor MM's retirement.
-    Stage1 {
-        replacement_mm: Arc<crate::hvpatch::Stage1MmLease>,
-        retired_mm: Option<crate::hvpatch::Stage1MmRetirement>,
-    },
-    /// x86 CPL0: the successor's issued task and address-context binding.
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    Cpl0 {
-        arch: carrick_hal::guest_arch_binding::GuestArchBinding,
-    },
+    custody: ExecSuccessorCustody,
+    retired_mm: Option<crate::hvpatch::Stage1MmRetirement>,
 }
 
 impl PendingExecReplacement {
+    /// A venue's replacement: its successor `custody`, and the predecessor
+    /// MM retirement only HVPatch stage-1 settles after the retarget.
+    pub(crate) fn new(
+        transition: carrick_kernel::kernel::exec::CommittedExecTransition,
+        custody: ExecSuccessorCustody,
+        retired_mm: Option<crate::hvpatch::Stage1MmRetirement>,
+    ) -> Self {
+        Self {
+            transition,
+            custody,
+            retired_mm,
+        }
+    }
+
     pub(crate) fn stage1(
         transition: carrick_kernel::kernel::exec::CommittedExecTransition,
         replacement_mm: Arc<crate::hvpatch::Stage1MmLease>,
         retired_mm: Option<crate::hvpatch::Stage1MmRetirement>,
     ) -> Self {
-        Self {
+        Self::new(
             transition,
-            venue: ExecReplacementVenue::Stage1 {
-                replacement_mm,
-                retired_mm,
-            },
-        }
+            ExecSuccessorCustody::Stage1(replacement_mm),
+            retired_mm,
+        )
     }
 
     /// The x86 venue's replacement: `arch` must name the committed
@@ -373,10 +373,11 @@ impl PendingExecReplacement {
                 "CPL0 exec replacement binding names another MM".to_owned(),
             ));
         }
-        Ok(Self {
+        Ok(Self::new(
             transition,
-            venue: ExecReplacementVenue::Cpl0 { arch },
-        })
+            ExecSuccessorCustody::Cpl0(arch),
+            None,
+        ))
     }
 
     /// The Kernel transition, the successor binding's venue custody, and the
@@ -388,20 +389,7 @@ impl PendingExecReplacement {
         ExecSuccessorCustody,
         Option<crate::hvpatch::Stage1MmRetirement>,
     ) {
-        match self.venue {
-            ExecReplacementVenue::Stage1 {
-                replacement_mm,
-                retired_mm,
-            } => (
-                self.transition,
-                ExecSuccessorCustody::Stage1(replacement_mm),
-                retired_mm,
-            ),
-            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-            ExecReplacementVenue::Cpl0 { arch } => {
-                (self.transition, ExecSuccessorCustody::Cpl0(arch), None)
-            }
-        }
+        (self.transition, self.custody, self.retired_mm)
     }
 }
 
@@ -601,6 +589,17 @@ pub(crate) enum ExecSuccessorCustody {
     /// x86 CPL0: the successor's issued task and address-context binding.
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     Cpl0(carrick_hal::guest_arch_binding::GuestArchBinding),
+    /// Soft A64's run root: the ring installed the successor's space
+    /// before it settled (#4225).
+    #[cfg(any(
+        feature = "carrier-pool-test-control",
+        all(
+            feature = "platform-linux",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )
+    ))]
+    SoftA64,
 }
 
 /// The exact successor a committed exec publishes: its thread key, execution
@@ -1436,9 +1435,11 @@ impl TaskBindingResolver<crate::vcpu_loop::continuation::HvpatchTaskBinding>
                 Some(ExecSuccessorCustody::Stage1(replacement_mm)) => {
                     predecessor.replacement_with_stage1_mm(successor.identity, replacement_mm)
                 }
-                #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-                Some(ExecSuccessorCustody::Cpl0(_)) => Err(TrapError::Hypervisor(
-                    "HVPatch exec replacement refused CPL0 custody".to_owned(),
+                // Another venue's custody (x86 CPL0, soft A64) names no
+                // stage-1 lease for HVPatch to load.
+                #[allow(unreachable_patterns)]
+                Some(_) => Err(TrapError::Hypervisor(
+                    "HVPatch exec replacement refused another venue's custody".to_owned(),
                 )),
                 None => {
                     #[cfg(test)]

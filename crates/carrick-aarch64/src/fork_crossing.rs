@@ -2894,8 +2894,8 @@ impl ValidatedArmExecSuccessor {
 
 /// Validate a sealed native-exec preparation against its ring manifest and
 /// stopped execution without consuming it, minting [`ValidatedArmExecSuccessor`].
-pub fn arm_validate_exec_preparation<P, C>(
-    owner: &carrick_hal::exec_owner::ExecPreparations<P>,
+pub fn arm_validate_exec_preparation<P, C, A>(
+    owner: &carrick_hal::exec_owner::ExecPreparations<P, (), A>,
     carrier: core::num::NonZeroU64,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     manifest: &carrick_core_abi::service::ExecSuccessorManifest,
@@ -2924,8 +2924,11 @@ where
 /// Consume a sealed native-exec preparation authenticated against `manifest`
 /// and `execution`, returning its staged successor payload, authenticated
 /// manifest view, and linear owner-branded [`carrick_hal::exec_owner::AdoptedExecCustody`].
-pub fn arm_take_exec_preparation<P, C>(
-    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+/// A child's adoption needs nothing more ([`arm_adopt_exec_preparation`]
+/// also returns the authenticated MM and attachment a ring-served root
+/// exec carries to its settlement).
+pub fn arm_take_exec_preparation<P, C, A>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P, (), A>,
     carrier: core::num::NonZeroU64,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     manifest: &carrick_core_abi::service::ExecSuccessorManifest,
@@ -2938,6 +2941,28 @@ pub fn arm_take_exec_preparation<P, C>(
 where
     P: ArmPreparedExecSuccessor<C>,
 {
+    arm_adopt_exec_preparation(owner, carrier, receipt, manifest, execution)
+        .map(|(adoption, view)| (adoption.data, view, adoption.custody))
+}
+
+/// [`arm_take_exec_preparation`], returning the whole
+/// [`carrick_hal::exec_owner::ExecAdoption`]: with the successor MM the exec
+/// owner authenticated and the row's attachment, which a carrier serving
+/// the run root's exec in the ring carries to the root's settlement
+/// (soft A64, #4225).
+pub fn arm_adopt_exec_preparation<P, C, A>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P, (), A>,
+    carrier: core::num::NonZeroU64,
+    receipt: carrick_core_abi::service::ExecAdoptionReceipt,
+    manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+    execution: GrantExecution,
+) -> Option<(
+    carrick_hal::exec_owner::ExecAdoption<P, A>,
+    carrick_core_abi::service::ExecSuccessorManifestView,
+)>
+where
+    P: ArmPreparedExecSuccessor<C>,
+{
     let (claim, _) = owner.sealed(receipt)?;
     let view = manifest.open(claim.identity(), receipt)?;
     if !claim.names_execution(carrier, execution) {
@@ -2945,14 +2970,14 @@ where
     }
     let predecessor = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())?;
     let adoption = owner.adopt(receipt, predecessor).ok()?;
-    Some((adoption.data, view, adoption.custody))
+    Some((adoption, view))
 }
 
 /// Cancel a sealed native-exec preparation only when it names `execution`'s
 /// exact MM incarnation on `carrier`, returning its retained successor payload
 /// so the caller can release it linearly outside the owner's lock.
-pub fn arm_cancel_exec_preparation<P>(
-    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+pub fn arm_cancel_exec_preparation<P, A>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P, (), A>,
     carrier: core::num::NonZeroU64,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     execution: GrantExecution,
@@ -2967,17 +2992,54 @@ pub fn arm_cancel_exec_preparation<P>(
 }
 
 /// Consume a native-exec settlement through the exec owner on a root-custody
-/// ARM lane (HVF or soft A64) once authenticated.
-pub fn arm_route_exec_settlement<P>(
-    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+/// ARM lane (HVF) once authenticated. A root settlement is consumed whole:
+/// this carrier serves no root exec in the ring.
+pub fn arm_route_exec_settlement<P, A>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P, (), A>,
     predecessor: carrick_el1_abi::ReservationMm,
     successor: carrick_el1_abi::ReservationMm,
     effects: carrick_el1_abi::ExecCommitEffects,
 ) -> Option<carrick_hal::exec_owner::SettledExec> {
+    arm_settle_exec(owner, predecessor, successor, effects).map(|settled| match settled {
+        ArmExecSettled::Child(settled) => settled,
+        ArmExecSettled::Root(settled, custody) => {
+            custody.consume();
+            settled
+        }
+    })
+}
+
+/// A settlement an ARM root-custody lane routed through its exec owner.
+#[derive(Debug)]
+#[must_use]
+pub enum ArmExecSettled {
+    /// A descendant's exec: the carrier releases its predecessor.
+    Child(carrick_hal::exec_owner::SettledExec),
+    /// The run root's exec: the carrier releases its predecessor with the
+    /// linear half, and carries the root custody to the lane that commits
+    /// the root's Kernel half and retargets its seat (soft A64, #4225).
+    Root(
+        carrick_hal::exec_owner::SettledExec,
+        carrick_hal::exec_owner::RootExecCustody,
+    ),
+}
+
+/// Route a native-exec settlement through the exec owner on a root-custody
+/// ARM lane, keeping a root settlement's custody apart from the linear half
+/// its predecessor release spends.
+pub fn arm_settle_exec<P, A>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P, (), A>,
+    predecessor: carrick_el1_abi::ReservationMm,
+    successor: carrick_el1_abi::ReservationMm,
+    effects: carrick_el1_abi::ExecCommitEffects,
+) -> Option<ArmExecSettled> {
     use carrick_hal::exec_owner::{ExecSettleLane, ExecSettlement};
     match owner.settle(predecessor, successor, effects, ExecSettleLane::RootCustody) {
-        Ok(ExecSettlement::Child(settled)) => Some(settled),
-        Ok(ExecSettlement::Root(root)) => Some(root.consume()),
+        Ok(ExecSettlement::Child(settled)) => Some(ArmExecSettled::Child(settled)),
+        Ok(ExecSettlement::Root(root)) => {
+            let (settled, custody) = root.split_predecessor();
+            Some(ArmExecSettled::Root(settled, custody))
+        }
         Ok(ExecSettlement::NotHere) | Err(_) => None,
     }
 }

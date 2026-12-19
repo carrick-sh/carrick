@@ -499,6 +499,7 @@ pub(crate) trait ParkedContextCodec<S: CarrierSeat, B: IsaTaskBinding<S, Service
         seat: &mut S,
         predecessor: &Arc<B>,
         successor: &Arc<B>,
+        successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
     ) -> Result<(), TrapError>;
 }
 
@@ -1341,8 +1342,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
                     .into(),
             ));
         }
-        self.service
-            .retarget_loaded_exec(&mut lane.seat, &predecessor, &successor)?;
+        self.service.retarget_loaded_exec(
+            &mut lane.seat,
+            &predecessor,
+            &successor,
+            successor_generation,
+        )?;
         lane.task = Some(successor.task());
         lane.loaded_generation = Some(successor_generation);
         lane.binding = Some(successor);

@@ -2234,6 +2234,7 @@ mod non_blocking_outcome_routing_witnesses {
             _seat: &mut RetainedProbeSeat,
             _predecessor: &Arc<RetainedProbeBinding>,
             _successor: &Arc<RetainedProbeBinding>,
+            _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
         ) -> Result<(), TrapError> {
             Ok(())
         }

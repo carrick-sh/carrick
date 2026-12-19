@@ -739,7 +739,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-pub use fork_stock::SoftNativeExecImage;
+pub use fork_stock::{SoftNativeExecImage, SoftRootExecLoad, SoftRootExecSettlement};
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -6126,6 +6126,21 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
             service,
             prepare_image,
         )
+    }
+
+    /// Take the run root's exec the ring settled on this carrier (#4225),
+    /// for the loaded lane to commit its Kernel half and retarget the seat.
+    pub fn take_root_exec_settlement(&self) -> Option<SoftRootExecSettlement> {
+        self.stage2.fork_stock.take_root_exec_settlement()
+    }
+
+    /// The successor MM of the run root's exec the ring settled on this
+    /// carrier, until the loaded lane takes it.
+    pub fn settled_root_exec_successor(&self) -> Option<u64> {
+        self.stage2
+            .fork_stock
+            .settled_root_exec_successor()
+            .map(|mm| mm.raw())
     }
 
     /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,

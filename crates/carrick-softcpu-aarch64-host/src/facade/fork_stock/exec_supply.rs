@@ -55,6 +55,9 @@ pub struct SoftNativeExecImage {
     pub lazy_regions: Vec<(u64, u64)>,
     pub sources: Vec<Arc<dyn HostBackingRetention>>,
     pub executable: Arc<dyn ExecutableIdentity>,
+    /// The run root's exec only: its Kernel half, which the exec owner's row
+    /// carries to the root's settlement (#4225).
+    pub root: Option<super::SoftRootExecLoad>,
 }
 
 /// Unpublished soft AArch64 native-exec successor staged in `ExecPreparations`.
@@ -563,13 +566,23 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
                 );
             }
         };
-    let image = match prepare_image(request, &payload, successor_mm) {
+    let mut image = match prepare_image(request, &payload, successor_mm) {
         Ok(image) => image,
         Err(failure) => {
             stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
             return service.complete_exec_failure(failure);
         }
     };
+    // The root's Kernel half rides the exec owner's row from here, and
+    // retires with it on any refusal or cancellation (#4225).
+    if let Some(root) = image.root.take()
+        && !stock.attach_root_exec_load(receipt, root)
+    {
+        stock.retire_exec_preparation(receipt, ExecRetireReason::Refused, stage2);
+        return service.complete_exec_failure(
+            ServiceFailureCode::new(12).unwrap_or(ServiceFailureCode::MINIMUM),
+        );
+    }
     let asids = stock.asids();
     let prepared = match prepare_soft_exec_successor(stage2, &asids, image) {
         Ok(prepared) => prepared,
