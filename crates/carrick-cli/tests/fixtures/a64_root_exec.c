@@ -207,6 +207,21 @@ static char *decimal(char *buf, u64 value) {
     return buf;
 }
 
+/* A failed check on an exec's return names the errno it returned on stderr
+ * (`EXEC_ERRNO <n>`), then exits with the check's code: the harness keeps
+ * the guest's stderr in its failure message. */
+static __attribute__((noreturn)) void die_exec(u64 code, i64 r) {
+    static const char tag[] = "EXEC_ERRNO ";
+    char text[22];
+    u64 errno_value = r < 0 ? (u64)(-r) : 0;
+    decimal(text, errno_value);
+    u64 len = str_len(text);
+    text[len] = '\n';
+    sys3(NR_WRITE, 2, (u64)tag, sizeof(tag) - 1);
+    sys3(NR_WRITE, 2, (u64)text, len + 1);
+    die(code);
+}
+
 static int ready_pipe[2];
 static int go_pipe[2];
 static volatile u32 worker_tid = 1;
@@ -311,7 +326,7 @@ static __attribute__((noreturn)) void run_threaded(void) {
     };
     i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)empty_env);
     /* Only a failed exec returns. */
-    die(r == -ENOENT ? 23 : 24);
+    die_exec(r == -ENOENT ? 23 : 24, r);
 }
 
 static __attribute__((noreturn)) void run_fail(void) {
@@ -332,12 +347,14 @@ static __attribute__((noreturn)) void run_fail(void) {
     i64 worker = two_live_threads(1);
 
     char *const argv[] = {"/missing", 0};
-    if (sys3(NR_EXECVE, (u64)"/missing", (u64)argv, (u64)empty_env) != -ENOENT) {
-        die(32);
+    i64 missing = sys3(NR_EXECVE, (u64)"/missing", (u64)argv, (u64)empty_env);
+    if (missing != -ENOENT) {
+        die_exec(32, missing);
     }
     char *const not_elf_argv[] = {"/not_elf", 0};
-    if (sys3(NR_EXECVE, (u64)"/not_elf", (u64)not_elf_argv, (u64)empty_env) != -ENOEXEC) {
-        die(33);
+    i64 not_elf = sys3(NR_EXECVE, (u64)"/not_elf", (u64)not_elf_argv, (u64)empty_env);
+    if (not_elf != -ENOEXEC) {
+        die_exec(33, not_elf);
     }
 
     /* The predecessor survived both failures intact. */
@@ -420,7 +437,7 @@ static __attribute__((noreturn)) void run_release(void) {
         0,
     };
     i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)empty_env);
-    die(r == -ENOENT ? 53 : 54);
+    die_exec(r == -ENOENT ? 53 : 54, r);
 }
 
 static __attribute__((noreturn)) void run_worker_exec(void) {
