@@ -739,7 +739,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-pub use fork_stock::SoftNativeExecImage;
+pub use fork_stock::{SoftNativeExecImage, SoftRootExecLoad, SoftRootExecSettlement};
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -6128,6 +6128,26 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         )
     }
 
+    /// The first native exec this carrier refused, by where (#4225 exec-0).
+    pub fn exec_refusal(&self) -> Option<String> {
+        self.stage2.fork_stock.exec_refusal()
+    }
+
+    /// Take the run root's exec the ring settled on this carrier (#4225),
+    /// for the loaded lane to commit its Kernel half and retarget the seat.
+    pub fn take_root_exec_settlement(&self) -> Option<SoftRootExecSettlement> {
+        self.stage2.fork_stock.take_root_exec_settlement()
+    }
+
+    /// The successor MM of the run root's exec the ring settled on this
+    /// carrier, until the loaded lane takes it.
+    pub fn settled_root_exec_successor(&self) -> Option<u64> {
+        self.stage2
+            .fork_stock
+            .settled_root_exec_successor()
+            .map(|mm| mm.raw())
+    }
+
     /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,
     /// `Prepared`, `Cow`, or unselected) under this carrier's stage-2 borrow.
     ///
@@ -6908,12 +6928,17 @@ where
     /// it its own task binding; the threads take turns on the one seat.
     /// Soft A64 serves sibling threads (#3901), guest COW grant supply /
     /// settlement (`CowSupply::GuestGrant`), and native process fork / vfork
-    /// (`ProcessFork::Native`, #4102 L6a-2 slice 3).
+    /// (`ProcessFork::Native`, #4102 L6a-2 slice 3). The ring serves the run
+    /// root's `execve` too (`ExecVenue::NativeSuccessor`, `RootExec::Ring`,
+    /// #4225): the loaded lane commits it and retargets the seat after the
+    /// successor's publication.
     const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
         policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
             process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,
             cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            exec_venue: carrick_guest_arch::carrier_capabilities::ExecVenue::NativeSuccessor,
+            root_exec: carrick_guest_arch::carrier_capabilities::RootExec::Ring,
             ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
         },
     };

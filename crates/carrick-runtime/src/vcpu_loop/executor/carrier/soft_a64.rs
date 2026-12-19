@@ -427,9 +427,12 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
-                    let exit = zone.settle_exit_for_stop(allow_vacated).map_err(|error| {
-                        TrapError::Hypervisor(format!("{error}; stop={next:?}"))
-                    })?;
+                    let root_exec = engine.vm().settled_root_exec_successor();
+                    let exit = zone
+                        .settle_exit_for_stop(allow_vacated, root_exec)
+                        .map_err(|error| {
+                            TrapError::Hypervisor(format!("{error}; stop={next:?}"))
+                        })?;
                     (next, exit)
                 }
                 _ => (engine.next_syscall_armed(armed), SoftZoneExit::Root),
@@ -740,6 +743,41 @@ pub(crate) struct SoftA64TaskBinding {
     /// Pending IPC or forwarded-syscall operation parked on a physical-backing
     /// wait (`OwnerPhysicalWait`).
     pending_owner_physical: Mutex<Option<PendingOwnerPhysical>>,
+    /// The loaded thread settled into a zone wait right after the carrier
+    /// finished its exec service: what its resume reports (#4225).
+    exec_zone_park: Mutex<Option<ExecZonePark>>,
+    /// The carrier just finished this thread's exec service (`Some`:
+    /// whether siblings were live): its next loaded stop is reported.
+    exec_stop_armed: Mutex<Option<(bool, carrick_el1_abi::RecordId)>>,
+}
+
+/// A zone park that followed the parked thread's exec service.
+struct ExecZonePark {
+    parked: super::ZoneRecordLook,
+}
+
+/// `rec`'s wait state, for a carrier's park and resume report.
+fn zone_record_look(rec: &carrick_el1_abi::ZoneRecord) -> super::ZoneRecordLook {
+    super::ZoneRecordLook {
+        handback: rec.handback(),
+        service_park: rec.service_parked(),
+        object_operation: rec.has_object_operation(),
+        owner_continuation: matches!(
+            rec.resume_disposition(),
+            carrick_sched_core::object_wait::ResumeDisposition::OwnerContinuation(_)
+        ),
+        result: rec.result(),
+        incarnation: rec.incarnation(),
+        claim: rec.claim(),
+        home: rec.home(),
+        native_owned: rec.is_native_owned(),
+        zone_vacated_woken: carrick_kernel::el1_zone::zone().map_or(0, |zone| {
+            zone.counters.reconcile_woken.load(Ordering::Relaxed)
+        }),
+        zone_host_handbacks: carrick_kernel::el1_zone::zone().map_or(0, |zone| {
+            zone.counters.host_handbacks.load(Ordering::Relaxed)
+        }),
+    }
 }
 
 impl SoftA64TaskBinding {
@@ -804,6 +842,40 @@ impl SoftA64TaskBinding {
             pending_thread_exit: Mutex::new(None),
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
+            exec_zone_park: Mutex::new(None),
+            exec_stop_armed: Mutex::new(None),
+        })
+    }
+
+    /// The binding of a committed exec successor `context`, whose load
+    /// identity the Kernel commit issued: the predecessor's process futex
+    /// table, a fresh forward slot and no image until the seat retargets.
+    fn exec_successor(
+        &self,
+        context: &KernelContext,
+        identity: TaskLoadIdentity,
+    ) -> Result<Self, TrapError> {
+        if identity.abi != carrick_abi::LinuxGuestAbi::Aarch64
+            || identity.mm != context.shared().mm().id()
+        {
+            return Err(TrapError::Hypervisor(
+                "soft A64 exec successor names another MM or ABI".into(),
+            ));
+        }
+        Ok(Self {
+            load: Aarch64LoadIdentity::engine_owned_stage1(identity),
+            thread: context.thread().key(),
+            exec_transferred: AtomicBool::new(false),
+            kernel_binding: context.task_binding(),
+            retained: RetainedForwardSlot::default(),
+            futex: Arc::clone(&self.futex),
+            loaded_image: Mutex::new(None),
+            zone_parked: AtomicBool::new(false),
+            pending_thread_exit: Mutex::new(None),
+            pending_owner_zone: Mutex::new(None),
+            pending_owner_physical: Mutex::new(None),
+            exec_zone_park: Mutex::new(None),
+            exec_stop_armed: Mutex::new(None),
         })
     }
 
@@ -952,6 +1024,67 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
 
     fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
         Ok(())
+    }
+}
+
+/// Stamp an AArch64 entry image with the MM and root generation its load
+/// identity names.
+fn stamp_task_identity(
+    state: GuestCpuState,
+    mm: u64,
+    asid_generation: u64,
+) -> Result<GuestCpuState, TrapError> {
+    match state {
+        GuestCpuState::Aarch64V1(v1) => {
+            let mut stamped = (*v1).clone();
+            stamped.mm_generation = mm;
+            stamped.asid_generation = asid_generation;
+            Ok(GuestCpuState::from_aarch64_v1(stamped))
+        }
+        GuestCpuState::X86_64V1(_) => Err(TrapError::Hypervisor(
+            "soft A64 seat snapshot is not an AArch64 image".into(),
+        )),
+    }
+}
+
+/// Soft A64's settled root exec and the AArch64 mechanics of its successor:
+/// the seat's own entry image, and a successor binding the ring's space
+/// already backs.
+struct SoftA64RootExecSettlement {
+    custody: Option<carrick_hal::exec_owner::RootExecCustody>,
+    mm: Option<carrick_hal::exec_owner::AuthenticatedExecMm>,
+    successor_mm: u64,
+    generation: u64,
+    cpu: Option<GuestCpuState>,
+}
+
+impl crate::vcpu_loop::executor::root_exec::RingRootExecSettlement for SoftA64RootExecSettlement {
+    fn take_authenticated_mm(&mut self) -> Option<carrick_hal::exec_owner::AuthenticatedExecMm> {
+        self.custody.take()?.consume();
+        self.mm.take()
+    }
+
+    fn successor_mm(&self) -> u64 {
+        self.successor_mm
+    }
+
+    fn successor_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn take_entry_cpu(&mut self) -> Option<GuestCpuState> {
+        self.cpu.take()
+    }
+
+    fn replacement(
+        &mut self,
+        committed: carrick_kernel::kernel::exec::CommittedExecTransition,
+    ) -> Result<crate::vcpu_loop::executor::PendingExecReplacement, TrapError> {
+        Ok(crate::vcpu_loop::executor::PendingExecReplacement::new(
+            committed,
+            crate::vcpu_loop::executor::ExecSuccessorCustody::SoftA64,
+            None,
+        ))
     }
 }
 
@@ -1141,6 +1274,49 @@ impl SoftA64ExitService {
     /// EL1 left its idle loop with the root parked in the zone: settle the
     /// host work it left for and return the vCPU to the idle entry. EL1
     /// keeps the root's wait and runs it again when the wait ends.
+    /// Report the loaded thread's registers at its first stop after the
+    /// carrier finished its exec service (#4225 exec-0), deciding nothing.
+    #[cold]
+    fn report_exec_first_stop<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        binding: &SoftA64TaskBinding,
+        next: &Result<Option<RawSyscall>, TrapError>,
+    ) -> Result<(), TrapError> {
+        let Some((siblings, own)) = binding
+            .exec_stop_armed
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))?
+            .take()
+        else {
+            return Ok(());
+        };
+        // A passive register read: the task-state snapshot would take the
+        // executor's mailbox continuation (`take_task_continuation_*`).
+        let vcpu = lane.seat().engine()?.vcpu().snapshot()?;
+        let stop = super::ExecFirstStop {
+            siblings,
+            x0: vcpu.gprs[0],
+            x8: vcpu.gprs[8],
+            pc: vcpu.pc,
+            elr_el1: vcpu.elr_el1,
+            spsr_el1: vcpu.spsr_el1,
+            pstate: vcpu.pstate,
+            record: carrick_kernel::el1_zone::zone().map(|zone| zone_record_look(zone.record(own))),
+            next_nr: next
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|raw| raw.number.raw()),
+        };
+        self.report
+            .exec_first_stop
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 run report poisoned".into()))?
+            .get_or_insert(stop);
+        Ok(())
+    }
+
     fn service_idle_exit<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1346,8 +1522,9 @@ impl SoftA64ExitService {
         Ok(())
     }
 
-    /// Serve a native forked child's `ServiceOperation::Exec` ticket on soft
-    /// A64 through `SoftAarch64Vmm::serve_native_child_exec`.
+    /// Serve a native `ServiceOperation::Exec` ticket on soft A64 through
+    /// `SoftAarch64Vmm::serve_native_child_exec`: a forked child's, or the
+    /// run root's under its retained filesystem authority (#4225).
     fn finish_exec_service<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1362,7 +1539,7 @@ impl SoftA64ExitService {
                         carrick_core_abi::service::ServiceFailureCode::new(12)
                             .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
                     })?;
-                    let prepared = crate::runtime::exec::prepare_native_child_exec::<
+                    let prepared = crate::runtime::exec::prepare_native_guest_exec::<
                         carrick_hal::aarch64_arch::Aarch64GuestArch,
                     >(&dispatcher, request, payload, successor)?;
                     Ok(carrick_softcpu_aarch64_host::SoftNativeExecImage {
@@ -1370,6 +1547,9 @@ impl SoftA64ExitService {
                         lazy_regions: prepared.successor.lazy_regions,
                         sources: prepared.successor.sources,
                         executable: prepared.executable,
+                        root: prepared.root.map(|load| {
+                            Box::new(load) as carrick_softcpu_aarch64_host::SoftRootExecLoad
+                        }),
                     })
                 })?;
         for target in effects.sgi_slots() {
@@ -1442,6 +1622,7 @@ impl SoftA64ExitService {
         binding: &Arc<SoftA64TaskBinding>,
         context: &KernelContext,
         own: carrick_el1_abi::RecordId,
+        exec_service: bool,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ServicedStop, TrapError> {
         use carrick_kernel::kernel::continuation::{
@@ -1464,6 +1645,21 @@ impl SoftA64ExitService {
             })
             .map_err(TrapError::Hypervisor)?
         };
+        if exec_service {
+            // The loaded thread's own record, just parked: read its wait
+            // state for the report, deciding nothing.
+            let parked = carrick_kernel::el1_zone::zone()
+                .map(|zone| zone_record_look(zone.record(record.id)))
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("a parked soft A64 thread needs the soft zone".into())
+                })?;
+            self.report.exec_zone_parks.fetch_add(1, Ordering::Relaxed);
+            *binding
+                .exec_zone_park
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 exec zone park poisoned".into()))? =
+                Some(ExecZonePark { parked });
+        }
         // The seat is released whole: nothing of an earlier idle-entry
         // stay of this thread carries over to the next task it holds.
         lane.seat_mut().idle_parked = false;
@@ -1552,14 +1748,28 @@ impl SoftA64ExitService {
             // seat into a zone wait so a sibling at the run-queue head can be
             // adopted or `own`'s host handback can resume without stranding
             // in WFI.
+            let exec_service = {
+                use carrick_aarch64::persistent::Aarch64NativeService as _;
+                matches!(
+                    service.request().operation,
+                    carrick_core_abi::service::ServiceOperation::Exec { .. }
+                )
+            };
             self.finish_service(lane, Some((binding, &*submission)), service)?;
+            if exec_service {
+                *binding
+                    .exec_stop_armed
+                    .lock()
+                    .map_err(|_| TrapError::Hypervisor("soft A64 exec stop poisoned".into()))? =
+                    Some((siblings, own));
+            }
             if !siblings && !is_host_owned() {
                 settle_host_work(lane)?;
                 if !is_host_owned() {
                     return self.service_idle_exit(lane, Ok(None));
                 }
             }
-            return self.park_in_zone_wait(lane, binding, &context, own, submission);
+            return self.park_in_zone_wait(lane, binding, &context, own, exec_service, submission);
         }
         if !requeued && !matches!(next, Ok(None)) {
             return Err(TrapError::Hypervisor(format!(
@@ -1577,7 +1787,7 @@ impl SoftA64ExitService {
                 return self.service_idle_exit(lane, Ok(None));
             }
         }
-        self.park_in_zone_wait(lane, binding, &context, own, submission)
+        self.park_in_zone_wait(lane, binding, &context, own, false, submission)
     }
 
     /// `current`, a ring-owned member of the root's process EL1 switched
@@ -1746,7 +1956,15 @@ impl SoftA64ExitService {
             )
         })?;
         let context = binding.fresh_context()?;
-        let parked = self.park_in_zone_wait(lane, binding, &context, own, submission)?;
+        let exec_service = service.as_ref().is_some_and(|service| {
+            use carrick_aarch64::persistent::Aarch64NativeService as _;
+            matches!(
+                service.request().operation,
+                carrick_core_abi::service::ServiceOperation::Exec { .. }
+            )
+        });
+        let parked =
+            self.park_in_zone_wait(lane, binding, &context, own, exec_service, submission)?;
         if let Some(service) = service {
             self.finish_service(lane, Some((binding, &*submission)), service)?;
         }
@@ -1907,6 +2125,15 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
+        let exec_park = binding
+            .exec_zone_park
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 exec zone park poisoned".into()))?
+            .take();
+        // Read before the ending is decided, deciding nothing: the record
+        // this resume was handed, as its park left it and its wake set it.
+        let exec_resume =
+            exec_park.map(|park| (park.parked, zone_record_look(zone.record(record.id))));
         let ending =
             super::aarch64::zone_wait_ending(zone, record, super::aarch64::ZoneWaitResume::Active)
                 .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?;
@@ -1920,6 +2147,33 @@ impl SoftA64ExitService {
             ));
         };
         let mut resumed = (**resumed).clone();
+        if let Some((parked, resumed_look)) = exec_resume {
+            let mut first = self
+                .report
+                .exec_zone_resume
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 run report poisoned".into()))?;
+            first.get_or_insert(super::ExecZoneResume {
+                parked,
+                resumed: resumed_look,
+                ending: match &ending {
+                    super::aarch64::ZoneWaitEnding::Finished { .. } => {
+                        super::ZoneResumeEnding::Finished
+                    }
+                    super::aarch64::ZoneWaitEnding::Custody(_) => super::ZoneResumeEnding::Custody,
+                    super::aarch64::ZoneWaitEnding::TerminalRetired { .. } => {
+                        super::ZoneResumeEnding::TerminalRetired
+                    }
+                },
+                wait_value: super::aarch64::zone_wait_return(
+                    resumed_look.handback,
+                    resumed_look.result,
+                )
+                .ok()
+                .flatten(),
+                resumed_x0: resumed.gprs[0],
+            });
+        }
         // The soft engine owns one stage 1 whose kernel half is not the
         // task's user root: the image keeps the roots it was loaded with.
         resumed.ttbr1 = base.ttbr1;
@@ -3585,6 +3839,10 @@ pub(crate) enum SoftOperation {
     },
     Idle(SoftA64IdleStop),
     Terminal(carrick_sched_core::process::TerminationStatus),
+    /// The ring settled the run root's exec (#4225): EL1 bounced to the
+    /// host before the successor's first EL0 instruction, and the loaded
+    /// lane commits the root's Kernel half before it enters the guest again.
+    RootExec(Box<carrick_softcpu_aarch64_host::SoftRootExecSettlement>),
 }
 
 impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64ExitService {
@@ -3622,6 +3880,29 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                     exit,
                     service,
                 } = stopped;
+                self.report_exec_first_stop(lane, binding, &next)?;
+                if let Some(settled) = lane
+                    .seat()
+                    .engine()
+                    .ok()
+                    .and_then(|engine| engine.vm().take_root_exec_settlement())
+                {
+                    // The settlement marked a host kick: EL1 left for the
+                    // host at the successor's EL0 entry, on the root's own
+                    // slot, with nothing else owed.
+                    if !matches!(exit, SoftZoneExit::Root)
+                        || service.is_some()
+                        || !matches!(next, Ok(None))
+                    {
+                        return Err(TrapError::Hypervisor(format!(
+                            "soft A64 root exec settled at an unexpected stop: next={next:?}"
+                        )));
+                    }
+                    lane.seat_mut().idle_parked = false;
+                    return Ok(ExecutionStop::Carrier(SoftOperation::RootExec(Box::new(
+                        settled,
+                    ))));
+                }
                 match exit {
                     SoftZoneExit::Parked { own } | SoftZoneExit::Requeued { own } => {
                         return Ok(ExecutionStop::Carrier(SoftOperation::Parked {
@@ -3649,6 +3930,15 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                 next
             }
             Stopped::Idle(stopped) => {
+                // The root's exec settles on the root's own slot, which the
+                // idle peer never runs. A bare seat has no carrier to settle on.
+                if let Ok(engine) = lane.seat().engine()
+                    && engine.vm().take_root_exec_settlement().is_some()
+                {
+                    return Err(TrapError::Hypervisor(
+                        "soft A64 root exec settled on the idle peer".into(),
+                    ));
+                }
                 if stopped.switched_current.is_none() && stopped.next.is_ok() {
                     self.settle_non_syscall_el1_boundary(lane)?;
                 }
@@ -3758,6 +4048,9 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
             (Some(_), SoftOperation::Terminal(status)) => self
                 .publish_native_root_exit(lane, status)
                 .map(ServicedStop::Settled),
+            (Some(seat), SoftOperation::RootExec(settled)) => {
+                self.serve_root_exec(lane, seat.binding, *settled, seat.submission)
+            }
             (None, SoftOperation::Idle(stopped)) => {
                 if let Err(TrapError::NativeRootExit { status, binding }) = stopped.next {
                     let slot = lane.seat().zone_slot().ok_or_else(|| {
@@ -4197,13 +4490,57 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
             .map_err(TrapError::Hypervisor)
     }
 
+    /// Move the seat from the run root's exec predecessor to its published
+    /// successor (#4225): the carrier's root and context, the slot's loaded
+    /// thread and its published identity. Only the root execs through the
+    /// lane; any other loaded task's retarget is refused unchanged.
     fn retarget_loaded_exec(
         &mut self,
-        _seat: &mut SoftA64Seat<X>,
-        _predecessor: &Arc<SoftA64TaskBinding>,
-        _successor: &Arc<SoftA64TaskBinding>,
+        seat: &mut SoftA64Seat<X>,
+        predecessor: &Arc<SoftA64TaskBinding>,
+        successor: &Arc<SoftA64TaskBinding>,
+        successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
     ) -> Result<(), TrapError> {
-        Err(Self::unserved("an exec retarget"))
+        seat.holding(predecessor.task(), "an exec retarget")?;
+        let predecessor_thread = seat
+            .loaded_thread
+            .clone()
+            .ok_or_else(|| TrapError::Hypervisor("soft A64 exec retarget has no thread".into()))?;
+        let context = successor.fresh_context()?;
+        let thread = Arc::clone(context.thread());
+        let identity = successor.load.identity();
+        let image = {
+            let engine = seat.engine_mut()?;
+            stamp_task_identity(
+                engine.snapshot_initial_task_state()?,
+                identity.mm.raw(),
+                identity.asid_generation,
+            )?
+        };
+        let file_table_id = context.resources().files().id().raw();
+        let visible_pid = thread
+            .task()
+            .and_then(|task| carrick_kernel::namespace::pid::ns_visible_task_pid(&task))
+            .unwrap_or(0);
+        let traced = thread.task().is_some_and(|task| task.ptrace_traced());
+        let carrier = seat.carrier_mut()?;
+        carrier
+            .retarget_root_exec(&predecessor_thread, Arc::clone(&thread), context)
+            .map_err(TrapError::Hypervisor)?;
+        carrier
+            .publish_loaded_thread(
+                &thread,
+                successor_generation,
+                identity.asid_generation,
+                file_table_id,
+                visible_pid,
+                traced,
+            )
+            .map_err(TrapError::Hypervisor)?;
+        *successor.image_slot()? = Some(image);
+        seat.loaded = Some(successor.task());
+        seat.loaded_thread = Some(thread);
+        Ok(())
     }
 
     fn root_exit_terminal(
@@ -4216,6 +4553,74 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
 }
 
 impl SoftA64ExitService {
+    /// Commit the run root's settled exec on its loaded lane through the
+    /// shared ring venue (#4225). The successor's entry image is the seat's
+    /// own: EL1 bounced to the host at its first EL0 instruction. On
+    /// success the worker retargets the seat after the successor's
+    /// publication, before this CPU enters the guest again; a failure past
+    /// the point of no return ends the run with the exec's verdict.
+    fn serve_root_exec<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        predecessor: &Arc<SoftA64TaskBinding>,
+        settled: carrick_softcpu_aarch64_host::SoftRootExecSettlement,
+        submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<ServicedStop, TrapError> {
+        let carrick_softcpu_aarch64_host::SoftRootExecSettlement { custody, mm, load } = settled;
+        let identity = load
+            .downcast::<crate::runtime::exec::RingRootExecLoad>()
+            .map_err(|_| TrapError::Hypervisor("root exec settled another loader's load".into()))?
+            .identity;
+        let successor_mm = mm.successor().raw();
+        let generation = mm.root_generation().get();
+        let cpu = stamp_task_identity(
+            lane.seat_mut()
+                .engine_mut()?
+                .snapshot_initial_task_state()?,
+            successor_mm,
+            generation,
+        )?;
+        let context = predecessor.fresh_context()?;
+        let killed = {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            crate::vcpu_loop::executor::root_exec::serve_ring_root_exec(
+                &dispatcher,
+                context,
+                SoftA64RootExecSettlement {
+                    custody: Some(custody),
+                    mm: Some(mm),
+                    successor_mm,
+                    generation,
+                    cpu: Some(cpu),
+                },
+                identity,
+                submission,
+                false,
+            )?
+        };
+        let Some(killed) = killed else {
+            return Ok(ServicedStop::Settled(ExecutorExit::ResumeEl1));
+        };
+        tracing::error!(
+            target: "carrick::exec",
+            cause = %killed.cause,
+            "soft A64 root exec failed past its point of no return"
+        );
+        let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
+        self.publish_native_root_exit(
+            lane,
+            carrick_sched_core::process::TerminationStatus::signaled(
+                signal.number() as u32,
+                killed.core.core_dumped(),
+            ),
+        )
+        .map(ServicedStop::Settled)
+    }
+
     /// Settle any EL1 `ServedBoundary` and pending host work on a non-syscall
     /// stop (`Ok(None)` kick, `EL0Fault`, or idle stop), mirroring HVF
     /// (`binding.rs` / `executor.rs`). Without this, an EL1 ring-served
@@ -4271,9 +4676,8 @@ impl SoftA64ExitService {
     }
 }
 
-/// The soft A64 pool's binding directory: the neutral directory's lookups.
-/// Soft A64 has no exec yet, so an exec replacement is the resolver's
-/// default typed refusal.
+/// The soft A64 pool's binding directory: the neutral directory's lookups,
+/// and the run root's exec replacement (#4225).
 impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64TaskBinding> {
     fn install_scheduler(self: &Arc<Self>, scheduler: &Arc<Scheduler>) -> Result<(), TrapError> {
         TaskBindingDirectory::install_scheduler(self, scheduler)
@@ -4304,6 +4708,23 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 
     fn retire(&self, thread: ThreadKey, generation: ExecutionGeneration) {
         TaskBindingDirectory::retire(self, thread, generation);
+    }
+
+    fn replace_exec(
+        &self,
+        scheduler: &carrick_kernel::kernel::Scheduler,
+        transition: crate::vcpu_loop::executor::ExecBindingTransition,
+    ) -> Result<crate::vcpu_loop::executor::ExecBindingReplacement<SoftA64TaskBinding>, TrapError>
+    {
+        self.replace_exec_with(scheduler, transition, |predecessor, successor| {
+            let Some(crate::vcpu_loop::executor::ExecSuccessorCustody::SoftA64) = successor.custody
+            else {
+                return Err(TrapError::Hypervisor(
+                    "soft A64 exec replacement requires the soft A64 venue".to_owned(),
+                ));
+            };
+            predecessor.exec_successor(&successor.context, successor.identity)
+        })
     }
 }
 
@@ -5036,6 +5457,15 @@ fn drive_root_pool<X: PoolExecutor>(
         .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?;
     let ipc_custody_resumes = report.ipc_custody_resumes.into_inner();
     let ipc_handbacks = report.ipc_handbacks.into_inner();
+    let exec_zone_parks = report.exec_zone_parks.into_inner();
+    let exec_zone_resume = report
+        .exec_zone_resume
+        .into_inner()
+        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
+    let exec_first_stop = report
+        .exec_first_stop
+        .into_inner()
+        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
     let report = report
         .tally
         .into_inner()
@@ -5048,6 +5478,9 @@ fn drive_root_pool<X: PoolExecutor>(
             executor_entries,
             ipc_custody_resumes,
             ipc_handbacks,
+            exec_zone_parks,
+            exec_zone_resume,
+            exec_first_stop,
         },
     })
 }

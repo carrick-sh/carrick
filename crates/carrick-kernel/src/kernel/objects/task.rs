@@ -1518,6 +1518,12 @@ impl Task {
         self.job_control.lock().ptrace_tracer
     }
 
+    /// Whether a ptrace tracer owns this task, for a carrier that publishes
+    /// the task's identity outside an execution lease (an exec retarget).
+    pub fn ptrace_traced(&self) -> bool {
+        self.ptrace_tracer().is_some()
+    }
+
     pub(in crate::kernel) fn add_ptrace_tracee(&self, tracee: TaskKey) -> bool {
         self.ptrace_tracees.lock().insert(tracee)
     }

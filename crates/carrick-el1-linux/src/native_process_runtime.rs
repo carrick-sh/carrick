@@ -533,7 +533,6 @@ impl<'a> NativeLifecycleResources<'a> {
 /// only to `NativeEntryVenue::NativeProcess(_)`; a host-loaded `SignalOwner`
 /// keeps its host executor for forwarded syscalls, IRQ host work and first-touch
 /// supply, and delivers declined permission faults in-ring.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(crate) fn native_entry_owned(
     source: BornInZoneSource<'_, carrick_el1_abi::Aarch64ParkedContext>,
     current: &CurrentTask,
@@ -10568,7 +10567,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(result) = self.resume_service() {
             let result = match self.drain_copyout(result) {
                 Ok(result) => result,
-                Err(error) => return self.resume_not_now(error),
+                Err(error) => {
+                    self.source.zone.count_service_resume_step(
+                        carrick_sched_core::ServiceResumeStep::DrainNotNow,
+                    );
+                    return self.resume_not_now(error);
+                }
             };
             match result {
                 NativeResume::NoPending => {}

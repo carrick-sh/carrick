@@ -188,8 +188,47 @@ pub(crate) struct SoftForkStock {
     root_fork_seed: Mutex<Option<SoftRootForkSeed>>,
     root_host_backing: Mutex<Option<RootHostBackingRetainer>>,
     return_settlement: carrick_hal::return_settlement::SettlementLock,
-    exec_preparations: Mutex<ExecPreparations<exec_supply::PreparedSoftExecSuccessor>>,
+    exec_preparations:
+        Mutex<ExecPreparations<exec_supply::PreparedSoftExecSuccessor, (), SoftRootExecLoad>>,
     exec_predecessors: Mutex<ExecPredecessorCustody<AsidGeneration>>,
+    /// The run root's ring-served exec between its adoption and the loaded
+    /// lane's Kernel commit (#4225).
+    root_exec: Mutex<SoftRootExec>,
+    /// The first native exec this carrier refused, by where (#4225 exec-0):
+    /// read passively by `debug soft-run`.
+    exec_refusal: Mutex<Option<String>>,
+}
+
+/// The run root's Kernel half of its exec, as its loader resolved it: an
+/// opaque load the runtime that prepared it downcasts at the settlement.
+pub type SoftRootExecLoad = Box<dyn core::any::Any + Send>;
+
+/// Where the run root's ring-served exec stands on this carrier.
+#[derive(Default)]
+enum SoftRootExec {
+    #[default]
+    Idle,
+    /// The ring adopted the root's successor under `receipt`: its
+    /// authenticated MM and the Kernel half wait for the settlement, or
+    /// for the adoption's refusal, which returns the root to `Idle`.
+    Adopted {
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        mm: carrick_hal::exec_owner::AuthenticatedExecMm,
+        load: SoftRootExecLoad,
+    },
+    /// The ring settled the root's exec: the loaded lane commits its Kernel
+    /// half and retargets the seat before the successor's first EL0 entry.
+    Settled(SoftRootExecSettlement),
+}
+
+/// The run root's settled exec, for the loaded lane: the root custody the
+/// exec owner split from the predecessor release, the successor MM it
+/// authenticated at the adoption, and the root's Kernel half.
+#[must_use = "the root's settled exec commits on its loaded lane"]
+pub struct SoftRootExecSettlement {
+    pub custody: carrick_hal::exec_owner::RootExecCustody,
+    pub mm: carrick_hal::exec_owner::AuthenticatedExecMm,
+    pub load: SoftRootExecLoad,
 }
 
 impl SoftForkStock {
@@ -215,6 +254,8 @@ impl SoftForkStock {
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
             exec_preparations: Mutex::new(exec_preparations),
             exec_predecessors: Mutex::new(exec_predecessors),
+            root_exec: Mutex::new(SoftRootExec::Idle),
+            exec_refusal: Mutex::new(None),
         }
     }
 
@@ -298,6 +339,39 @@ impl SoftForkStock {
         )
     }
 
+    /// Attach the run root's Kernel half to its claimed, unsealed row.
+    /// Record the first native exec refusal (#4225 exec-0): passive.
+    #[cold]
+    pub(super) fn note_exec_refusal(&self, site: &str, detail: &dyn core::fmt::Debug) {
+        self.exec_refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(|| format!("{site}: {detail:?}"));
+    }
+
+    /// The first native exec refusal on this carrier (#4225 exec-0).
+    pub(crate) fn exec_refusal(&self) -> Option<String> {
+        self.exec_refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn attach_root_exec_load(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        load: SoftRootExecLoad,
+    ) -> bool {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .attach(receipt, load)
+            .is_ok()
+    }
+
+    /// Adopt a sealed preparation. The run root's adoption also keeps its
+    /// authenticated successor MM and Kernel half for its settlement; a
+    /// child's needs neither.
     pub(super) fn take_exec_preparation(
         &self,
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
@@ -312,13 +386,50 @@ impl SoftForkStock {
             .exec_preparations
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        carrick_aarch64::fork_crossing::arm_take_exec_preparation(
+        let (adoption, view) = carrick_aarch64::fork_crossing::arm_adopt_exec_preparation(
             &mut owner,
             self.carrier,
             receipt,
             manifest,
             execution,
-        )
+        )?;
+        if adoption.mm.origin() == carrick_el1_abi::service::ServiceOrigin::Initial {
+            let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
+            // A root adoption without its Kernel half, or beside another
+            // root exec in flight, keeps nothing: its settlement finds no
+            // adoption here and is refused, so the ring kills the process
+            // past its no-return point rather than run an uncommitted
+            // successor.
+            if let (SoftRootExec::Idle, Some(load)) = (&*root, adoption.attachment) {
+                *root = SoftRootExec::Adopted {
+                    receipt,
+                    mm: adoption.mm,
+                    load,
+                };
+            }
+        }
+        Some((adoption.data, view, adoption.custody))
+    }
+
+    /// The successor MM of the run root's settled exec, still waiting for
+    /// its loaded lane.
+    pub(crate) fn settled_root_exec_successor(&self) -> Option<carrick_el1_abi::ReservationMm> {
+        match &*self.root_exec.lock().unwrap_or_else(|p| p.into_inner()) {
+            SoftRootExec::Settled(settled) => Some(settled.mm.successor()),
+            _ => None,
+        }
+    }
+
+    /// Take the run root's settled exec, for its loaded lane.
+    pub(crate) fn take_root_exec_settlement(&self) -> Option<SoftRootExecSettlement> {
+        let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
+        match core::mem::take(&mut *root) {
+            SoftRootExec::Settled(settled) => Some(settled),
+            other => {
+                *root = other;
+                None
+            }
+        }
     }
 
     pub(super) fn cancel_exec_preparation(
@@ -344,16 +455,48 @@ impl SoftForkStock {
         successor: carrick_el1_abi::ReservationMm,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Option<carrick_hal::exec_owner::SettledExec> {
-        let mut owner = self
-            .exec_preparations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        carrick_aarch64::fork_crossing::arm_route_exec_settlement(
-            &mut owner,
-            predecessor,
-            successor,
-            effects,
-        )
+        use carrick_aarch64::fork_crossing::ArmExecSettled;
+        let settled = {
+            let mut owner = self
+                .exec_preparations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            carrick_aarch64::fork_crossing::arm_settle_exec(
+                &mut owner,
+                predecessor,
+                successor,
+                effects,
+            )?
+        };
+        match settled {
+            ArmExecSettled::Child(settled) => Some(settled),
+            ArmExecSettled::Root(settled, custody) => {
+                // The predecessor's release spends the linear half now, as
+                // on x86 CPL0. The root custody, its authenticated MM and its
+                // Kernel half wait for the loaded lane, which EL1 bounces to
+                // before the successor's first EL0 instruction: the seat is
+                // retargeted only after the lane publishes the successor.
+                let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
+                match core::mem::take(&mut *root) {
+                    SoftRootExec::Adopted { mm, load, .. }
+                        if mm.successor() == custody.successor() =>
+                    {
+                        *root = SoftRootExec::Settled(SoftRootExecSettlement { custody, mm, load });
+                        carrick_el1_abi::mark_pending_host_kick(
+                            crate::runner::SOFT_ZONE_SLOT.index(),
+                        );
+                        Some(settled)
+                    }
+                    other => {
+                        // A root settlement this carrier never adopted
+                        // cannot reach its lane: the ring kills the process.
+                        *root = other;
+                        custody.consume();
+                        None
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn abandon_exec_settling(&self, successor: carrick_el1_abi::El1MmHandle) {
@@ -363,6 +506,9 @@ impl SoftForkStock {
             .abandon_settling_incarnation(successor.mm(), successor.incarnation());
     }
 
+    /// The ring refused the adoption `receipt` before its commit: the exec
+    /// owner forgets it, and a run root's adoption under it no longer
+    /// waits for a settlement, so the root's next exec adopts afresh.
     pub(super) fn abort_exec_adopted_refusal(
         &self,
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
@@ -371,6 +517,10 @@ impl SoftForkStock {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .abort_adopted_refusal(receipt);
+        let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*root, SoftRootExec::Adopted { receipt: adopted, .. } if *adopted == receipt) {
+            *root = SoftRootExec::Idle;
+        }
     }
 
     /// Register the carrier's initial root `(owner, root, context_generation)`

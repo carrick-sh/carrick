@@ -297,7 +297,7 @@ impl Drop for El1ApertureScope {
 }
 
 /// The soft carrier's one execution slot: mailbox slot 0, its single vCPU.
-const SOFT_ZONE_SLOT: SlotId = SlotId::new(0);
+pub(crate) const SOFT_ZONE_SLOT: SlotId = SlotId::new(0);
 /// The zone driver identity of the soft carrier's only executor.
 const SOFT_ZONE_DRIVER: ZoneSlotDriver = ZoneSlotDriver::new(NonZeroU64::MIN);
 
@@ -380,6 +380,14 @@ impl SoftZone {
     /// The root process's `TTBR0_EL1` value (stage-1 base GPA + the root's ASID).
     pub const fn root_ttbr0(&self) -> u64 {
         self.lease_ttbr0
+    }
+
+    /// The root exec'd (#4225): the zone's root is now the successor's MM
+    /// and stage-1 root, which the ring installed on this slot. The boot
+    /// publication stays until the zone closes.
+    fn retarget_root_exec(&mut self, mm: carrick_kernel::kernel::MmId, ttbr0: u64) {
+        self.mm = mm;
+        self.lease_ttbr0 = ttbr0;
     }
 
     /// Update the guest CPU published on slot 0 at the next load or idle entry
@@ -541,17 +549,37 @@ impl SoftZone {
     /// Settle slot 0 at a vCPU exit, as an HVF executor does
     /// ([`settle_zone_exit`]).
     pub fn settle_exit(&self) -> Result<SoftZoneExit, String> {
-        self.settle_exit_for_stop(false)
+        self.settle_exit_for_stop(false, None)
     }
 
     /// Settle slot 0 at a vCPU exit. When `native_root_exit` is true, EL1
     /// crossed `NativeRootExit` and abandoned its stack, so slot 0 may
-    /// already have released its installed space to `0`.
-    pub fn settle_exit_for_stop(&self, native_root_exit: bool) -> Result<SoftZoneExit, String> {
+    /// already have released its installed space to `0`. When the ring
+    /// settled the root's exec (`root_exec_successor`), EL1 left at the
+    /// successor's first EL0 entry with the successor's space installed on
+    /// the root's own slot (#4225).
+    pub fn settle_exit_for_stop(
+        &self,
+        native_root_exit: bool,
+        root_exec_successor: Option<u64>,
+    ) -> Result<SoftZoneExit, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
         let installed = zone.installed_space(SOFT_ZONE_SLOT);
+        if let Some(successor) = root_exec_successor {
+            return match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
+                ZoneExitSettlement::Released
+                | ZoneExitSettlement::Held {
+                    current: None,
+                    own: None,
+                } if installed == successor => Ok(SoftZoneExit::Root),
+                other => Err(format!(
+                    "soft zone slot 0 settled the root's exec at {other:?} with space \
+                     {installed:#x} (successor {successor:#x})"
+                )),
+            };
+        }
         let (exit, space_ok) = match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
             ZoneExitSettlement::Released
             | ZoneExitSettlement::Held {
@@ -1600,6 +1628,40 @@ where
     /// The booted root's kernel context (`None`: a bare engine).
     pub fn root_context(&self) -> Option<&carrick_kernel::kernel::KernelContext> {
         self.context.as_ref()
+    }
+
+    /// Move the booted root's custody to its committed exec successor
+    /// (#4225): its thread, its kernel context (whose filesystem view the
+    /// host-file service resolves through) and the zone's MM and stage-1
+    /// root, which the ring already installed on slot 0. The predecessor
+    /// must be the carrier's root; nothing changes otherwise.
+    pub fn retarget_root_exec(
+        &mut self,
+        predecessor: &Arc<carrick_kernel::kernel::Thread>,
+        successor: Arc<carrick_kernel::kernel::Thread>,
+        context: carrick_kernel::kernel::KernelContext,
+    ) -> Result<(), String> {
+        if !self
+            .root
+            .as_ref()
+            .is_some_and(|root| Arc::ptr_eq(root, predecessor))
+        {
+            return Err("soft root exec retarget names a stale root".to_owned());
+        }
+        let mm = context.shared().mm().id();
+        if let Some(zone) = self.zone.as_mut() {
+            let ttbr0 = self
+                .engine
+                .as_ref()
+                .ok_or_else(|| "the soft A64 carrier has retired".to_owned())?
+                .vcpu()
+                .get_sys_reg(carrick_hal::SysReg::Ttbr0)
+                .map_err(|e| format!("read the soft root successor's TTBR0: {e}"))?;
+            zone.retarget_root_exec(mm, ttbr0);
+        }
+        self.root = Some(successor);
+        self.context = Some(context);
+        Ok(())
     }
 
     /// The booted root's borrow (`None`: a bare engine).

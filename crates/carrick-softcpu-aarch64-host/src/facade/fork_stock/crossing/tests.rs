@@ -2728,6 +2728,7 @@ fn run_soft_op5_post_commit_exec_predecessor_deferral_witness(trigger_refused: b
         lazy_regions: Vec::new(),
         sources: Vec::new(),
         executable: Arc::new(TestExecId),
+        root: None,
     };
     let asids = carrier.stock.asids();
     let prepared =

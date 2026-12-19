@@ -9515,25 +9515,243 @@ fn root_exec_access_refusal_is_counted_before_service_publication() {
     assert_eq!(counters.refused_child[257].load(Ordering::Relaxed), 0);
     assert!(root.take_handoff_receipt().is_none());
     assert!(fixture.task.service_notice.take().unwrap().is_none());
+    // The root's exec is not refused: the initial host root keeps its
+    // filesystem custody in the carrier, so its unsealed request crosses to
+    // the carrier's exec service on every ISA whose carrier serves the root's
+    // exec in the ring (x86 CPL0; soft A64, #4225). EL1 sends it there only
+    // on such a carrier (`RootExecServer::for_arm_capabilities`).
+    assert!(matches!(
+        root.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(221), counters)
+        ),
+        Ok(NativeResume::Left(_))
+    ));
+    assert_eq!(counters.refused[221].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.refused_child[221].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.venue_refused[221].load(Ordering::Relaxed), 0);
+    assert!(root.take_handoff_receipt().is_some());
+    assert!(fixture.task.service_notice.take().unwrap().is_some());
+}
+
+/// #4225 exec-0: the run root's leader, admitted as production admits it
+/// (no fixture cwd) and with a live sibling thread, execs a missing path.
+/// Its carrier answers ENOENT; the leader's resume through the production
+/// checkpoint must return -2 to the old image, never 0 (the soft A64
+/// canaries read `EXEC_RETURNED 0`, runs 50422512826 and 50406816060).
+#[cfg(test)]
+#[test]
+fn root_leader_exec_failure_with_a_live_sibling_returns_its_errno() {
+    use carrick_core_abi::service::{ServiceCell, ServiceFailureCode};
+    use carrick_sched_core::object_wait::ObjectWaitKey;
+
+    let fixture = NativeSignalFixture::admit_host_root(
+        ExecutionBinding {
+            task: carrick_core_abi::EntryTaskKey::from_raw(41),
+            generation: carrick_core_abi::SnapshotGeneration::from_raw(11),
+            mm: carrick_core_abi::EntryMmKey::from_raw(1),
+            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(101),
+        },
+        carrick_core_abi::EntryTaskKey::from_raw(41),
+        carrick_core_abi::BirthSerial::of_task(TaskSerial::from_raw_u64(11).unwrap()),
+    );
+    let sibling = add_exec_sibling(&fixture, false);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    let mut service = fixture.service();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(entry.is_root_process());
+        let begun = entry.begin_exec_service(
+            test_exec_payload(b"/missing"),
+            None,
+            NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(221), counters),
+        );
+        if let Ok(NativeResume::Returned(result)) = &begun {
+            panic!(
+                "the leader's exec returned {} before its service",
+                result.raw()
+            );
+        }
+        assert!(
+            matches!(begun, Ok(NativeResume::Left(None))),
+            "the leader's exec parks on its service"
+        );
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    // The carrier's exec service: the path does not resolve.
+    let selector = fixture.task.service_notice.take().unwrap().unwrap();
+    let key = ObjectWaitKey::native_service(selector.record).unwrap();
+    let queue = fixture
+        .zone
+        .object_wait(key, &carrick_sched_core::ShortLockSpin, &|owned| {
+            crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+        })
+        .unwrap();
+    let member = fixture.zone.record(selector.record.id).identity();
+    // SAFETY: this test owns the announced exact service member and
+    // consumes its ticket once before releasing the queue.
+    let ticket = unsafe {
+        ServiceCell::claim_notice(&fixture.control.service, selector, NonZeroU64::MIN, member)
+    }
+    .unwrap();
+    assert!(matches!(
+        ticket.request().operation,
+        carrick_core_abi::service::ServiceOperation::Exec { .. }
+    ));
+    assert!(
+        ticket
+            .complete_failure(ServiceFailureCode::new(2).unwrap())
+            .is_ok()
+    );
+    let mut effects = WakeEffects::default();
+    queue.notify_object(fixture.slot, &mut effects).unwrap();
+    drop(queue);
+    service.wake_effects(effects);
+
+    let resume_slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|slot| {
+            fixture.zone.runnable_head(*slot) == Some(fixture.record.id)
+                || fixture.zone.slot(*slot).queued() != 0
+        })
+        .expect("the leader is runnable after its service");
+    let selected = fixture
+        .zone
+        .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id, "the leader resumes");
+    // SAFETY: the lane selected the leader's retained record once.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: resume_slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    match resumed {
+        Ok(NativeResume::Returned(result)) => assert_eq!(
+            result.raw(),
+            -2,
+            "the leader's failed exec returns ENOENT to its old image"
+        ),
+        other => panic!(
+            "the leader's failed exec resumed as {:?}, not -ENOENT",
+            other.map(|resume| core::mem::discriminant(&resume))
+        ),
+    }
+    assert!(
+        !sibling.control.host_exit_requested(),
+        "a failed exec drains no sibling"
+    );
+}
+
+/// The exec refusals the run root no longer reaches (#4225): a caller that
+/// is not the root, with the same missing cwd, is refused before any
+/// service publication, every exec ordinal and an out-of-table one alike;
+/// a vanished caller is an ordinary ESRCH, not a routing refusal.
+#[cfg(test)]
+#[test]
+fn non_root_exec_access_refusal_is_counted_before_service_publication() {
+    let fixture = NativeSignalFixture::admit_host_root(
+        ExecutionBinding {
+            task: carrick_core_abi::EntryTaskKey::from_raw(7001),
+            generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+            mm: carrick_core_abi::EntryMmKey::from_raw(1),
+            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(1),
+        },
+        carrick_core_abi::EntryTaskKey::from_raw(7001),
+        carrick_core_abi::BirthSerial::of_task(TaskSerial::from_registry_allocation(
+            NonZeroU64::MIN,
+        )),
+    );
+    let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    let mut service = fixture.service();
+    let mut caller = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &words(fixture.address),
+            &mut service,
+        )
+        .unwrap();
+    // The same admitted task row, with no cwd, no longer the run root.
+    let admitted_key = caller.key;
+    fixture.runtime.graph.lock().root_key = TaskKey {
+        serial: TaskSerial::from_registry_allocation(NonZeroU64::new(u64::MAX).unwrap()),
+        ..admitted_key
+    };
+    assert!(!caller.is_root_process());
     for ordinal in [221, 281, 600] {
         assert!(matches!(
-            root.begin_exec_service(test_exec_payload(b"/bin/static"), None, NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(ordinal), counters)),
-            Ok(NativeResume::Returned(result)) if result.raw() == carrick_syscall_abi::LINUX_ENOSYS.guest_retval()
+            caller.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(ordinal), counters)
+            ),
+            Ok(NativeResume::Returned(result))
+                if result.raw() == carrick_syscall_abi::LINUX_ENOSYS.guest_retval()
         ));
         let bucket = ordinal.min(512) as usize;
-        assert_eq!(counters.refused[bucket].load(Ordering::Relaxed), 1);
-        assert_eq!(counters.refused_child[bucket].load(Ordering::Relaxed), 0);
-        assert_eq!(counters.venue_refused[bucket].load(Ordering::Relaxed), 0);
-        assert!(root.take_handoff_receipt().is_none());
+        assert_eq!(
+            counters.refused[bucket].load(Ordering::Relaxed),
+            1,
+            "{ordinal}"
+        );
+        assert_eq!(
+            counters.venue_refused[bucket].load(Ordering::Relaxed),
+            0,
+            "{ordinal}"
+        );
+        assert!(caller.take_handoff_receipt().is_none());
         assert!(fixture.task.service_notice.take().unwrap().is_none());
     }
     // A vanished caller is an ordinary ESRCH, not a routing refusal.
-    root.calling_tid = u32::MAX;
+    caller.calling_tid = u32::MAX;
     assert!(matches!(
-        root.begin_exec_service(test_exec_payload(b"/bin/static"), None, NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(221), counters)),
-        Ok(NativeResume::Returned(result)) if result.raw() == carrick_syscall_abi::LINUX_ESRCH.guest_retval()
+        caller.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(221), counters)
+        ),
+        Ok(NativeResume::Returned(result))
+            if result.raw() == carrick_syscall_abi::LINUX_ESRCH.guest_retval()
     ));
     assert_eq!(counters.refused[221].load(Ordering::Relaxed), 1);
+    assert!(caller.take_handoff_receipt().is_none());
+    assert!(fixture.task.service_notice.take().unwrap().is_none());
+    fixture.runtime.graph.lock().root_key = admitted_key;
 }
 
 /// #1392 (supersedes the #905 refusal): a native caller's exec and path

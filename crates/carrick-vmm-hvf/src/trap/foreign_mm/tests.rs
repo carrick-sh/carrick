@@ -12926,7 +12926,7 @@ mod guest_cow {
     fn granted() -> carrick_el1_abi::CowSupplyAdmission {
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
+            JobControl, PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors,
             TimerDelivery, VcpuBudget,
         };
         carrick_el1_abi::CowSupplyAdmission::of_record(Some(unsafe {
@@ -12944,6 +12944,7 @@ mod guest_cow {
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
+                root_exec: RootExec::HostForward,
             })
         }))
         .expect("a GuestGrant record admits guest COW supply")

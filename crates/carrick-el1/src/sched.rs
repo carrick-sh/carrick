@@ -842,10 +842,12 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             let mut effects = WakeEffects::default();
             zone.migrate_queued(slot, &mut effects);
             self.send_sgis(&effects);
+            zone.count_load_outcome(carrick_sched_core::LoadOutcome::AffinityRefused);
             return LoadResult::NeedsHost;
         }
         if !self.enter_space(rec.identity().mm, rec.has_native_execution_owner()) {
             self.owing(|passes| zone.unswitch_refused(slot, switched, passes));
+            zone.count_load_outcome(carrick_sched_core::LoadOutcome::SpaceRefused);
             return LoadResult::NeedsHost;
         }
         zone.cpu_bind_record(
@@ -866,6 +868,13 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         let record = switched.record();
         let selected_result = zone.commit_switch_in(slot, switched);
         let resumed = self.cpu.resume_lifecycle(zone, self.task, slot, record);
+        zone.count_load_outcome(match resumed {
+            ResumeAction::NoPending => carrick_sched_core::LoadOutcome::NoPending,
+            ResumeAction::RetrySavedSyscall => carrick_sched_core::LoadOutcome::RetrySavedSyscall,
+            ResumeAction::RetrySyscall => carrick_sched_core::LoadOutcome::RetrySyscall,
+            ResumeAction::Returned(_) => carrick_sched_core::LoadOutcome::Returned,
+            ResumeAction::Left => carrick_sched_core::LoadOutcome::Left,
+        });
         let retry_syscall = resumed == ResumeAction::RetrySyscall;
         let result = match resumed {
             ResumeAction::Returned(result) => Some(result.0),
@@ -914,6 +923,15 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             .store(ctx.native.x[0], Ordering::Relaxed);
         if let Some(result) = result {
             frame.x[0] = result;
+            // The value the ring returns a resumed `execve` with (#4225
+            // exec-0): its frame again, now carrying the result.
+            if frame.x[8] == carrick_syscall_abi::nr::EXECVE.raw() {
+                self.counters.record_syscall_frame(
+                    carrick_el1_abi::SyscallFrameSource::SchedulerSavedReturn,
+                    frame,
+                    carrick_core::entry::binding(&self.task.execution, &self.task.mm),
+                );
+            }
         }
         if zone.slot(slot).queued() != 0 {
             zone.slot(slot).restart_slice(self.cpu.now());

@@ -1383,7 +1383,9 @@ fn two_native_children_service_waits(witness: ServiceWitness) {
         assert!((frame.x[0] as i64) > 0, "actual native fork must succeed");
     }
     if matches!(witness, ServiceWitness::ExecRefusal) {
-        use super::super::dispatch::{arm_owner_must_serve, arm_thread_group_owner};
+        use super::super::dispatch::{
+            RootExecServer, arm_owner_must_serve, arm_thread_group_owner,
+        };
         use super::super::native_process_runtime::NativeThreadGroupOwner;
 
         assert_eq!(
@@ -1394,6 +1396,7 @@ fn two_native_children_service_waits(witness: ServiceWitness) {
             !arm_owner_must_serve(
                 221,
                 0x6000_0010,
+                RootExecServer::HostForward,
                 || arm_thread_group_owner(fixture.zone, &fixture.task, fixture.page),
                 carrick_el1_abi::Lifecycle::live(fixture.page),
             ),
@@ -1467,7 +1470,9 @@ fn two_native_children_service_waits(witness: ServiceWitness) {
                 carrick_el1_abi::Action::ServedWithWork
             }
             ServiceWitness::ExecRefusal => {
-                use super::super::dispatch::{arm_owner_must_serve, arm_thread_group_owner};
+                use super::super::dispatch::{
+                    RootExecServer, arm_owner_must_serve, arm_thread_group_owner,
+                };
                 use super::super::native_process_runtime::NativeThreadGroupOwner;
 
                 frame.x[8] = 221;
@@ -1485,6 +1490,7 @@ fn two_native_children_service_waits(witness: ServiceWitness) {
                         arm_owner_must_serve(
                             221,
                             0x6000_0010,
+                            RootExecServer::HostForward,
                             || arm_thread_group_owner(fixture.zone, &fixture.task, page),
                             carrick_el1_abi::Lifecycle::live(page),
                         )

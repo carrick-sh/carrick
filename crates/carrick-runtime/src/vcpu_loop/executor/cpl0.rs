@@ -1618,6 +1618,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         seat: &mut ProductionCpuLease<M, Mem>,
         predecessor: &Arc<Cpl0TaskBinding>,
         successor: &Arc<Cpl0TaskBinding>,
+        _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
     ) -> Result<(), TrapError> {
         self.root_binding
             .replace_exec(predecessor, Arc::clone(successor), || {

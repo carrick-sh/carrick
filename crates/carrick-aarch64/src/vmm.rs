@@ -95,7 +95,7 @@ pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
 pub const AARCH64_DEFAULT_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
         CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
-        SignalDelivery, ThreadExecutors, TimerDelivery,
+        RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
     };
     carrick_hal::carrier::CarrierProfile {
         executors: ThreadExecutors::RootOnly,
@@ -107,6 +107,7 @@ pub const AARCH64_DEFAULT_PROFILE: carrick_hal::carrier::CarrierProfile = {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            root_exec: RootExec::HostForward,
             // The ARM EL1 venue settles owed work only by re-entering the
             // original call (`Forward`); it has no continuation boundary.
         },

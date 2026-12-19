@@ -4739,7 +4739,7 @@ mod inventory_origin_tests {
     fn guest_grant_admission() -> carrick_el1_abi::CowSupplyAdmission {
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
+            JobControl, PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors,
             TimerDelivery, VcpuBudget,
         };
         // SAFETY: test constructs a valid stamped capability record advertising GuestGrant.
@@ -4756,6 +4756,7 @@ mod inventory_origin_tests {
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
+                root_exec: RootExec::HostForward,
             })
         };
         carrick_el1_abi::CowSupplyAdmission::of_record(Some(record))

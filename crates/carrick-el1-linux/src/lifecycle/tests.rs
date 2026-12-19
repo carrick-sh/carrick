@@ -4360,7 +4360,7 @@ fn publish_process_fork(
 ) {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     // SAFETY: a fresh test zone, published once before any entry reads it.
     assert!(unsafe {
@@ -4380,6 +4380,7 @@ fn publish_process_fork(
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
+                    root_exec: RootExec::HostForward,
                 },
             ))
     });

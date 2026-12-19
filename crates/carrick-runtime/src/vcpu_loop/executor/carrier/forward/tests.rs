@@ -1220,7 +1220,8 @@ mod deferred_sink {
 fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     use carrick_el1_abi::MetadataResolutionError;
     use carrick_hal::retained_metadata::{
@@ -1291,6 +1292,7 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::HostOnly,
                     private_file_venue: PrivateFileVenue::HostEager,
+                    root_exec: RootExec::HostForward,
                 })
             };
             assert!(unsafe {
@@ -2232,6 +2234,7 @@ mod non_blocking_outcome_routing_witnesses {
             _seat: &mut RetainedProbeSeat,
             _predecessor: &Arc<RetainedProbeBinding>,
             _successor: &Arc<RetainedProbeBinding>,
+            _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
         ) -> Result<(), TrapError> {
             Ok(())
         }

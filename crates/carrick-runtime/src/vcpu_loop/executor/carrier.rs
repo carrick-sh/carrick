@@ -81,6 +81,34 @@ pub(crate) struct CarrierRunReport<T = ()> {
     pub(crate) tally: std::sync::Mutex<T>,
     pub(crate) ipc_custody_resumes: AtomicU64,
     pub(crate) ipc_handbacks: AtomicU64,
+    /// Exec services a loaded thread finished and then settled into a zone
+    /// wait (soft A64, #4225).
+    pub(crate) exec_zone_parks: AtomicU64,
+    /// The first such thread's zone-wait resume.
+    pub(crate) exec_zone_resume: std::sync::Mutex<Option<ExecZoneResume>>,
+    /// The first loaded stop of a thread whose exec service the carrier
+    /// had just finished, in either shape (zone wait or idle entry).
+    pub(crate) exec_first_stop: std::sync::Mutex<Option<ExecFirstStop>>,
+}
+
+/// The vCPU's registers at a thread's first loaded stop after its exec
+/// service finished (soft A64, #4225 exec-0), read passively: at a stop
+/// EL1 took these are EL1's registers (`pstate` names the level), and the
+/// thread's parked record says whether the ring resumed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecFirstStop {
+    /// The service finished with siblings live (the zone-wait shape).
+    pub siblings: bool,
+    pub x0: u64,
+    pub x8: u64,
+    pub pc: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub pstate: u64,
+    /// The thread's record (the one its exec service parked) at this stop.
+    pub record: Option<ZoneRecordLook>,
+    /// The syscall the stop surfaced, if any.
+    pub next_nr: Option<u64>,
 }
 
 /// Snapshot of carrier-level counters returned at the end of a carrier run.
@@ -89,6 +117,51 @@ pub struct CarrierRunMetrics {
     pub executor_entries: u64,
     pub ipc_custody_resumes: u64,
     pub ipc_handbacks: u64,
+    pub exec_zone_parks: u64,
+    pub exec_zone_resume: Option<ExecZoneResume>,
+    pub exec_first_stop: Option<ExecFirstStop>,
+}
+
+/// A zone record's wait state, read where a carrier parks or resumes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneRecordLook {
+    pub handback: Option<carrick_el1_abi::Handback>,
+    /// `SERVICE_PARK`: a native service owns the thread's resume.
+    pub service_park: bool,
+    pub object_operation: bool,
+    /// `OWNER_CONTINUATION`: the owner, not a wake value, ends the call.
+    pub owner_continuation: bool,
+    pub result: u64,
+    pub incarnation: u64,
+    pub claim: carrick_el1_abi::Claim,
+    pub home: Option<carrick_el1_abi::SlotId>,
+    pub native_owned: bool,
+    /// Zone totals when read: queued records a vacating slot handed to the
+    /// host (`reconcile_woken`) and host handbacks published.
+    pub zone_vacated_woken: u64,
+    pub zone_host_handbacks: u64,
+}
+
+/// How a zone wait ended when its thread resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneResumeEnding {
+    Finished,
+    Custody,
+    TerminalRetired,
+}
+
+/// One zone-wait park and resume of a thread whose exec service the
+/// carrier had just finished (#4225 exec-0: a failed root exec read 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecZoneResume {
+    /// The thread's record after its park settled.
+    pub parked: ZoneRecordLook,
+    /// The record when its thread held a CPU again.
+    pub resumed: ZoneRecordLook,
+    pub ending: ZoneResumeEnding,
+    /// The value the wait's handback ends a call with, if any.
+    pub wait_value: Option<i64>,
+    pub resumed_x0: u64,
 }
 
 /// Hands each bound CPU's seat to the one executor created for it.
@@ -499,6 +572,7 @@ pub(crate) trait ParkedContextCodec<S: CarrierSeat, B: IsaTaskBinding<S, Service
         seat: &mut S,
         predecessor: &Arc<B>,
         successor: &Arc<B>,
+        successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
     ) -> Result<(), TrapError>;
 }
 
@@ -1341,8 +1415,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
                     .into(),
             ));
         }
-        self.service
-            .retarget_loaded_exec(&mut lane.seat, &predecessor, &successor)?;
+        self.service.retarget_loaded_exec(
+            &mut lane.seat,
+            &predecessor,
+            &successor,
+            successor_generation,
+        )?;
         lane.task = Some(successor.task());
         lane.loaded_generation = Some(successor_generation);
         lane.binding = Some(successor);

@@ -779,7 +779,8 @@ fn guest_grant_record(
 ) -> carrick_core_abi::carrier_capabilities::CarrierCapabilities {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     unsafe {
         CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
@@ -794,6 +795,7 @@ fn guest_grant_record(
             job_control: JobControl::Served,
             cow_supply,
             private_file_venue: PrivateFileVenue::HostEager,
+            root_exec: RootExec::HostForward,
         })
     }
 }

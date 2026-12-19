@@ -439,7 +439,9 @@ pub fn dispatch_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
             let carrier_refused = arm_carrier_refuses_process_creation(zone, nr, flags);
             // Without a published lifecycle no owner can retain this thread.
             let unowned = !carrier_refused
-                && arm_process_call_claimed(nr, flags, || NativeThreadGroupOwner::Unowned);
+                && arm_process_call_claimed(nr, flags, RootExecServer::HostForward, || {
+                    NativeThreadGroupOwner::Unowned
+                });
             let (Some(slot), Some(task)) = (slot, current_tasks.get(frame.slot as usize)) else {
                 return refuse_owner_process_call(frame, counters, current_tasks);
             };
@@ -468,6 +470,7 @@ pub fn dispatch_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
                     && arm_owner_must_serve(
                         nr,
                         flags,
+                        RootExecServer::for_arm_task(zone, task, control),
                         || arm_thread_group_owner(zone, task, page),
                         carrick_el1_abi::Lifecycle::live(page),
                     )
@@ -700,6 +703,50 @@ impl RootExecServer {
             _ => Self::NoCustody,
         }
     }
+
+    /// The AArch64 server of the root's exec, from the venue the carrier
+    /// published in its capability record (#4225): a ring venue's native
+    /// service serves it and the carrier retargets the root's seat; every
+    /// other venue, and a zone with no published record, forwards it to the
+    /// host. Only the root's leader holds its seat's custody: on a ring
+    /// venue a non-leader root thread's exec is left unrouted
+    /// ([`Self::NoCustody`]) until its settlement can take the leader's
+    /// seat.
+    pub fn for_arm_capabilities(
+        capabilities: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+        leader: bool,
+    ) -> Self {
+        use carrick_core_abi::carrier_capabilities::RootExec;
+        match capabilities.map(|record| record.root_exec()) {
+            Some(RootExec::Ring) if leader => Self::NativeService,
+            Some(RootExec::Ring) => Self::NoCustody,
+            Some(RootExec::HostForward) | None => Self::HostForward,
+        }
+    }
+
+    /// Whether the run root's exec is served in the ring here, whether or
+    /// not this caller holds the root's custody: never forwarded to the
+    /// host ([`unclaimed_native_exec`]).
+    pub fn is_ring_venue(self) -> bool {
+        match self {
+            Self::NativeService | Self::NoCustody => true,
+            Self::HostForward => false,
+        }
+    }
+
+    /// The server of `task`'s root exec on this zone's carrier: its
+    /// published venue, and whether `task` is its thread group's leader.
+    pub fn for_arm_task(
+        zone: &ZoneTables,
+        task: &CurrentTask,
+        control: &carrick_el1_abi::ThreadControlSlot,
+    ) -> Self {
+        Self::for_arm_capabilities(
+            zone.carrier_capabilities(),
+            task.visible_pid()
+                .is_some_and(|pid| Some(pid) == control.visible_tid()),
+        )
+    }
 }
 
 /// Whether the native exec service owns this exec: a ring-owned fork
@@ -717,24 +764,25 @@ pub fn native_exec_claimed(
     }
 }
 
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(super) fn arm_process_call_claimed(
     nr: u64,
     flags: u64,
+    root: RootExecServer,
     owner: impl FnOnce() -> super::native_process_runtime::NativeThreadGroupOwner,
 ) -> bool {
     use super::native_process_runtime::NativeThreadGroupOwner;
 
-    // On AArch64 only a ring-owned fork child's execve and execveat are the
-    // native owner's. A root or host-loaded task execs through the host
-    // (`RootExecServer::HostForward`) with its own
-    // live cwd, credentials, executable and descriptor table. A fork child
-    // has no host task: its execveat is served by the native exec service,
-    // which resolves a named descriptor in the child's ring table (#1530).
+    // A ring-owned fork child's execve and execveat are always the native
+    // owner's: it has no host task, and the native exec service resolves a
+    // descriptor its execveat names in the child's ring table (#1530). The
+    // root's are the owner's only where `root` says its carrier serves them
+    // in the ring (`RootExec::Ring`, #4225); otherwise the root execs
+    // through the host (`RootExecServer::HostForward`) with its own live
+    // cwd, credentials, executable and descriptor table.
     nr == 435
         || (nr == 220 && flags & 0x0001_0000 == 0)
         || match nr {
-            221 | 281 => native_exec_claimed(RootExecServer::HostForward, owner),
+            221 | 281 => native_exec_claimed(root, owner),
             260 | 93 | 94 | 95 | 58 | 139 => owner() != NativeThreadGroupOwner::Unowned,
             _ => false,
         }
@@ -776,11 +824,12 @@ fn arm_process_refusal_must_abort(nr: u64) -> bool {
 pub(super) fn arm_owner_must_serve(
     nr: u64,
     flags: u64,
+    root: RootExecServer,
     owner: impl FnOnce() -> super::native_process_runtime::NativeThreadGroupOwner,
     live: u32,
 ) -> bool {
     !(nr == carrick_personality_linux::lifecycle::SYS_EXIT as u64 && live > 1)
-        && arm_process_call_claimed(nr, flags, owner)
+        && arm_process_call_claimed(nr, flags, root, owner)
 }
 
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
@@ -1149,6 +1198,8 @@ pub enum UnclaimedNativeSyscall {
     /// raw host exit has no one to serve it: the executor would fail and the
     /// carrier with it (#1530). A crossing could only be refused by the
     /// carrier. Ring-first: counted ENOSYS, in ring, counted once here.
+    /// So is a root exec on a ring venue that no owner claimed
+    /// ([`unclaimed_native_exec`]).
     CountedEnosys,
 }
 
@@ -1169,6 +1220,25 @@ pub fn unclaimed_native_syscall(
     }
 }
 
+/// The route of an `execve`/`execveat` its native owner did not claim, by
+/// who serves the run root's exec on this carrier (`root`). A ring venue
+/// ([`RootExecServer::NativeService`], [`RootExecServer::NoCustody`])
+/// never forwards a root exec: its carrier serves none from the host, so
+/// the forward could only end the run (#4225). It is answered in ring
+/// with a counted ENOSYS: a root thread that holds no custody of the
+/// root's seat, or a task no owner admitted. A host-forward venue keeps
+/// [`unclaimed_native_syscall`]'s route.
+pub fn unclaimed_native_exec(
+    root: RootExecServer,
+    owner: super::native_process_runtime::NativeThreadGroupOwner,
+) -> UnclaimedNativeSyscall {
+    if root.is_ring_venue() {
+        UnclaimedNativeSyscall::CountedEnosys
+    } else {
+        unclaimed_native_syscall(owner)
+    }
+}
+
 /// Count an unclaimed native syscall's in-ring refusal and return the
 /// ENOSYS the caller installs in its ISA's return register. Only
 /// [`UnclaimedNativeSyscall::CountedEnosys`] reaches this boundary: its
@@ -1178,23 +1248,38 @@ pub fn count_unclaimed_native_refusal(
     ordinal: carrick_guest_arch::NativeOrdinal,
     counters: &Counters,
 ) -> carrick_guest_arch::NativeReturnWord {
-    counters.record_refusal(
+    count_unclaimed_native_refusal_from(
         ordinal,
         carrick_core_abi::service::ServiceOrigin::Descendant,
-        carrick_el1_abi::RefusalVenue::Ring,
-    );
+        counters,
+    )
+}
+
+/// [`count_unclaimed_native_refusal`] attributed to `origin`.
+fn count_unclaimed_native_refusal_from(
+    ordinal: carrick_guest_arch::NativeOrdinal,
+    origin: carrick_core_abi::service::ServiceOrigin,
+    counters: &Counters,
+) -> carrick_guest_arch::NativeReturnWord {
+    counters.record_refusal(ordinal, origin, carrick_el1_abi::RefusalVenue::Ring);
     if let Some(served) = counters.served.get(ordinal.raw() as usize) {
         served.fetch_add(1, Ordering::Relaxed);
     }
     carrick_guest_arch::NativeReturnWord(carrick_syscall_abi::LINUX_ENOSYS.guest_retval() as u64)
 }
 
-/// Answer an unclaimed native syscall with a counted ENOSYS in ring.
+/// Answer an unclaimed native syscall with a counted ENOSYS in ring,
+/// attributed to `origin`.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-fn refuse_unclaimed_native_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
+fn refuse_unclaimed_native_syscall(
+    frame: &mut TrapFrame,
+    counters: &Counters,
+    origin: carrick_core_abi::service::ServiceOrigin,
+) -> Action {
     counters.record_futex_refusal(frame);
-    frame.x[0] = count_unclaimed_native_refusal(
+    frame.x[0] = count_unclaimed_native_refusal_from(
         carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
+        origin,
         counters,
     )
     .0;
@@ -1253,7 +1338,11 @@ pub(super) fn native_unstaged_exit(
                 ) {
                     return NativeUnstagedExit::OwnedFamilyForward;
                 }
-                NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(frame, counters))
+                NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(
+                    frame,
+                    counters,
+                    carrick_core_abi::service::ServiceOrigin::Descendant,
+                ))
             }
             // The task's process holds a host task context (a root's member,
             // or a thread the venue could not admit): the call leaves as the
@@ -2432,6 +2521,74 @@ where
     )
 }
 
+/// How an exception that dispatch left unserved (or served with owed work)
+/// leaves the owned ARM native exit (`arm_native_service_exit`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArmNativeExit {
+    /// Not the native services': the exception keeps its action.
+    Host,
+    /// Answered in ring with a counted ENOSYS, attributed to `origin`.
+    Refuse(carrick_core_abi::service::ServiceOrigin),
+    /// The native services stage and serve it.
+    Serve,
+}
+
+/// The one route decision of the owned ARM native exit, for `task` on
+/// `source`'s lane trapped with syndrome `esr` and syscall `nr`. Only an
+/// owned native entry reaches the native services. A host-served root
+/// retains its exec and executable-link dispatcher; descendants use their
+/// own MM custody through the native services.
+pub fn arm_native_exit(
+    source: carrick_el1_abi::BornInZoneSource<'_, carrick_el1_abi::Aarch64ParkedContext>,
+    task: &CurrentTask,
+    page: &carrick_el1_abi::ThreadLifecyclePage,
+    control: &carrick_el1_abi::ThreadControlSlot,
+    esr: u64,
+    nr: u64,
+    owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
+) -> ArmNativeExit {
+    use super::native_process_runtime::NativeThreadGroupOwner;
+    use carrick_core_abi::service::ServiceOrigin;
+    let svc = (esr >> 26) & 0x3f == 0x15;
+    let entry = if svc {
+        carrick_sched_core::object_wait::OwnerEntry::Syscall
+    } else {
+        carrick_sched_core::object_wait::OwnerEntry::Exception
+    };
+    let exec = svc && matches!(nr, 221 | 281);
+    let root = RootExecServer::for_arm_task(source.zone, task, control);
+    // The run root's exec arrives from its own host-loaded venue, never a
+    // native-owned one. On a ring venue it is still this exit's: the
+    // carrier serves no root exec from the host, so keeping the host route
+    // would end the run (#4225).
+    let ring_exec = exec && root.is_ring_venue();
+    if !(ring_exec
+        || super::native_process_runtime::native_entry_owned(source, task, page, control, entry))
+    {
+        return ArmNativeExit::Host;
+    }
+    if exec && !arm_process_call_claimed(nr, 0, root, &owner) {
+        let owner = owner();
+        return match unclaimed_native_exec(root, owner) {
+            UnclaimedNativeSyscall::HostRoute => ArmNativeExit::Host,
+            UnclaimedNativeSyscall::CountedEnosys => {
+                ArmNativeExit::Refuse(if owner == NativeThreadGroupOwner::ForkChild {
+                    ServiceOrigin::Descendant
+                } else {
+                    ServiceOrigin::Initial
+                })
+            }
+        };
+    }
+    if svc
+        && nr == carrick_personality_linux::crossing::nr::READLINKAT.raw()
+        && unclaimed_native_syscall(owner()) == UnclaimedNativeSyscall::HostRoute
+    {
+        return ArmNativeExit::Host;
+    }
+    ArmNativeExit::Serve
+}
+
 /// The native owner of this exception's task, when its entry is owned:
 /// the task, its slot, the zone and its lifecycle page and control slot.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -2611,26 +2768,25 @@ fn arm_native_service_exit(
     counters: &Counters,
 ) -> Option<Action> {
     use super::native_process_runtime::NativeResume;
-    let (task, slot, zone, page, control) = arm_native_entry(frame)?;
-    // A host-served root retains its exec and executable-link dispatcher.
-    // Descendants use their own MM custody through the native services.
-    if (frame.esr >> 26) & 0x3f == 0x15
-        && matches!(frame.x[8], 221 | 281)
-        && !arm_process_call_claimed(frame.x[8], 0, || arm_thread_group_owner(zone, task, page))
-    {
-        return match unclaimed_native_syscall(arm_thread_group_owner(zone, task, page)) {
-            UnclaimedNativeSyscall::HostRoute => None,
-            UnclaimedNativeSyscall::CountedEnosys => {
-                Some(refuse_unclaimed_native_syscall(frame, counters))
-            }
-        };
-    }
-    if (frame.esr >> 26) & 0x3f == 0x15
-        && frame.x[8] == carrick_personality_linux::crossing::nr::READLINKAT.raw()
-        && unclaimed_native_syscall(arm_thread_group_owner(zone, task, page))
-            == UnclaimedNativeSyscall::HostRoute
-    {
-        return None;
+    let task = carrick_el1_abi::current_task_guest(frame.slot as usize)?;
+    let slot = SlotId::from_index(frame.slot as usize)?;
+    // SAFETY: the fixed initialized zone mapping of this carrier.
+    let zone: &'static ZoneTables = unsafe { &*(EL1_ZONE_BASE as *const ZoneTables) };
+    let (page, control) = task.lifecycle_refs()?;
+    match arm_native_exit(
+        carrick_el1_abi::BornInZoneSource { zone, slot },
+        task,
+        page,
+        control,
+        frame.esr,
+        frame.x[8],
+        || arm_thread_group_owner(zone, task, page),
+    ) {
+        ArmNativeExit::Host => return None,
+        ArmNativeExit::Refuse(origin) => {
+            return Some(refuse_unclaimed_native_syscall(frame, counters, origin));
+        }
+        ArmNativeExit::Serve => {}
     }
     let child = || {
         arm_thread_group_owner(zone, task, page)
@@ -9828,37 +9984,53 @@ mod tests {
     #[test]
     fn host_loaded_arm_task_keeps_terminal_calls_on_legacy_route() {
         assert!(
-            !arm_process_call_claimed(94, 0, || NativeThreadGroupOwner::Unowned),
+            !arm_process_call_claimed(94, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::Unowned
+            }),
             "exit_group"
         );
         assert!(
-            !arm_process_call_claimed(93, 0, || NativeThreadGroupOwner::Unowned),
+            !arm_process_call_claimed(93, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::Unowned
+            }),
             "exit"
         );
         assert!(
-            !arm_process_call_claimed(95, 0, || NativeThreadGroupOwner::Unowned),
+            !arm_process_call_claimed(95, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::Unowned
+            }),
             "waitid"
         );
         assert!(
-            arm_process_call_claimed(220, 0, || NativeThreadGroupOwner::Unowned),
+            arm_process_call_claimed(220, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::Unowned
+            }),
             "first fork"
         );
         assert!(
-            arm_process_call_claimed(94, 0, || NativeThreadGroupOwner::ForkChild),
+            arm_process_call_claimed(94, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::ForkChild
+            }),
             "native child exit"
         );
         assert!(
-            arm_process_call_claimed(93, 0, || NativeThreadGroupOwner::ForkChild),
+            arm_process_call_claimed(93, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::ForkChild
+            }),
             "native thread exit"
         );
         assert!(
-            arm_process_call_claimed(95, 0, || NativeThreadGroupOwner::ForkChild),
+            arm_process_call_claimed(95, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::ForkChild
+            }),
             "native child waitid"
         );
         // Only a ring-owned fork child's execve is the owner's: a root or
         // host-loaded task execs through the host with its live authority.
         assert!(
-            arm_process_call_claimed(221, 0, || NativeThreadGroupOwner::ForkChild),
+            arm_process_call_claimed(221, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::ForkChild
+            }),
             "native child execve"
         );
         for owner in [
@@ -9866,14 +10038,16 @@ mod tests {
             NativeThreadGroupOwner::Unowned,
         ] {
             assert!(
-                !arm_process_call_claimed(221, 0, || owner),
+                !arm_process_call_claimed(221, 0, RootExecServer::HostForward, || owner),
                 "{owner:?} execve"
             );
         }
         // execveat follows execve (#1530): a fork child has no host task,
         // so its execveat is the native owner's, never a host exit.
         assert!(
-            arm_process_call_claimed(281, 0, || NativeThreadGroupOwner::ForkChild),
+            arm_process_call_claimed(281, 0, RootExecServer::HostForward, || {
+                NativeThreadGroupOwner::ForkChild
+            }),
             "native child execveat"
         );
         for owner in [
@@ -9881,13 +10055,95 @@ mod tests {
             NativeThreadGroupOwner::Unowned,
         ] {
             assert!(
-                !arm_process_call_claimed(281, 0, || owner),
+                !arm_process_call_claimed(281, 0, RootExecServer::HostForward, || owner),
                 "{owner:?} execveat"
             );
         }
-        assert!(!arm_process_call_claimed(62, 0, || panic!(
-            "ordinary lseek queried registry"
-        )));
+        assert!(!arm_process_call_claimed(
+            62,
+            0,
+            RootExecServer::HostForward,
+            || panic!("ordinary lseek queried registry")
+        ));
+    }
+
+    /// The root's exec is the native owner's exactly where its carrier
+    /// published a ring venue for it (#4225): soft A64's root leader. HVF
+    /// and every carrier without the row keep forwarding it to the host, and
+    /// a non-leader root thread on a ring venue is left unrouted.
+    #[test]
+    fn arm_root_exec_follows_the_published_root_exec_venue() {
+        use super::super::native_process_runtime::NativeThreadGroupOwner;
+        use carrick_core_abi::carrier_capabilities::{CarrierCapabilities, RootExec};
+
+        let record = |root_exec: RootExec| {
+            CarrierCapabilities::decode_from_wire(
+                (1 << 16) | (1 << 8) | 1,
+                1,
+                (root_exec as u64) << 52,
+            )
+            .expect("decodable record")
+        };
+        assert_eq!(record(RootExec::Ring).root_exec(), RootExec::Ring);
+        assert_eq!(
+            RootExecServer::for_arm_capabilities(Some(record(RootExec::Ring)), true),
+            RootExecServer::NativeService
+        );
+        assert_eq!(
+            RootExecServer::for_arm_capabilities(Some(record(RootExec::Ring)), false),
+            RootExecServer::NoCustody
+        );
+        for leader in [true, false] {
+            assert_eq!(
+                RootExecServer::for_arm_capabilities(Some(record(RootExec::HostForward)), leader),
+                RootExecServer::HostForward
+            );
+            assert_eq!(
+                RootExecServer::for_arm_capabilities(None, leader),
+                RootExecServer::HostForward
+            );
+        }
+        // An unclaimed exec on a ring venue never keeps the host route; a
+        // host-forward venue keeps the owner's.
+        for owner in [
+            NativeThreadGroupOwner::Root,
+            NativeThreadGroupOwner::Unowned,
+            NativeThreadGroupOwner::ForkChild,
+        ] {
+            for root in [RootExecServer::NativeService, RootExecServer::NoCustody] {
+                assert!(root.is_ring_venue());
+                assert_eq!(
+                    unclaimed_native_exec(root, owner),
+                    UnclaimedNativeSyscall::CountedEnosys,
+                    "{root:?} {owner:?}"
+                );
+            }
+            assert!(!RootExecServer::HostForward.is_ring_venue());
+            assert_eq!(
+                unclaimed_native_exec(RootExecServer::HostForward, owner),
+                unclaimed_native_syscall(owner)
+            );
+        }
+        for nr in [221, 281] {
+            assert!(arm_process_call_claimed(
+                nr,
+                0,
+                RootExecServer::NativeService,
+                || NativeThreadGroupOwner::Root
+            ));
+            for root in [RootExecServer::HostForward, RootExecServer::NoCustody] {
+                assert!(!arm_process_call_claimed(nr, 0, root, || {
+                    NativeThreadGroupOwner::Root
+                }));
+            }
+            // A host-loaded task never execs through the ring.
+            assert!(!arm_process_call_claimed(
+                nr,
+                0,
+                RootExecServer::NativeService,
+                || NativeThreadGroupOwner::Unowned
+            ));
+        }
     }
 
     /// `fexecve` from a native fork child (#1530): libc issues
@@ -9901,9 +10157,12 @@ mod tests {
         use super::super::native_process_runtime::NativeThreadGroupOwner;
 
         // Claimed for the fork child, as the production gate asks it.
-        assert!(arm_process_call_claimed(281, 0, || {
-            NativeThreadGroupOwner::ForkChild
-        }));
+        assert!(arm_process_call_claimed(
+            281,
+            0,
+            RootExecServer::HostForward,
+            || { NativeThreadGroupOwner::ForkChild }
+        ));
 
         // Staged with the descriptor and flags, and an empty path.
         struct Resident;
@@ -9971,7 +10230,11 @@ mod tests {
         }
         let counters = Counters::new();
         assert_eq!(
-            refuse_unclaimed_native_syscall(&mut frame, &counters),
+            refuse_unclaimed_native_syscall(
+                &mut frame,
+                &counters,
+                carrick_core_abi::service::ServiceOrigin::Descendant
+            ),
             Action::Served
         );
         assert_eq!(frame.x[0] as i64, -38);

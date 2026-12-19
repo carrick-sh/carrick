@@ -2473,6 +2473,141 @@ pub struct ZoneCounters {
     /// that does not yet route native-owned member forwards through the shared
     /// member-service owner (#4118 P0 #1 / #4125).
     pub native_member_forward_refusals: AtomicU64,
+    /// Native-handback routes, by whether the record was service-parked
+    /// when the route began and how it ended ([`NativeRouteEnd::index`],
+    /// #4225 exec-0).
+    pub native_routes: [AtomicU64; NativeRouteEnd::ROWS],
+    /// Native-handback routes whose table was not the carrier's `zone()`
+    /// table.
+    pub native_route_other_table: AtomicU64,
+    /// Records [`ZoneTables::take_host_wanted`] handed to their host
+    /// continuation, by the owner flags they carried then
+    /// ([`HostWantedFlags`], #4225 exec-0).
+    pub host_wanted_takes: [AtomicU64; HostWantedFlags::COUNT],
+    /// `SERVICE_PARK` ends, by who ended it ([`ServiceParkClear`], #4225
+    /// exec-0).
+    pub service_park_clears: [AtomicU64; ServiceParkClear::COUNT],
+    /// EL1 loads of a switched-in record, by how they ended
+    /// ([`LoadOutcome`], #4225 exec-0).
+    pub load_outcomes: [AtomicU64; LoadOutcome::COUNT],
+    /// Records [`ZoneTables::take_host_wanted`] handed over, by their
+    /// handback then ([`TakenHandback`], #4225 exec-0).
+    pub host_wanted_take_handbacks: [AtomicU64; TakenHandback::COUNT],
+    /// Steps a native service's owner resume took ([`ServiceResumeStep`],
+    /// #4225 exec-0).
+    pub service_resume_steps: [AtomicU64; ServiceResumeStep::COUNT],
+}
+
+/// A step of a native service's owner resume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceResumeStep {
+    BranchNotice = 0,
+    BranchOwnerWait = 1,
+    BranchPark = 2,
+    ResultFailed = 3,
+    ResultCancelled = 4,
+    ResultRefused = 5,
+    ResultOther = 6,
+    FinishExecCancelled = 7,
+    FinishExiting = 8,
+    FinishResult = 9,
+    ResumeReturned = 10,
+    ResumeLeft = 11,
+    ResumeOther = 12,
+    ResumeErr = 13,
+    DrainNotNow = 14,
+}
+
+impl ServiceResumeStep {
+    pub const COUNT: usize = 15;
+}
+
+/// How an EL1 load of a switched-in record ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadOutcome {
+    /// Refused before the resume: affinity excludes this CPU.
+    AffinityRefused = 0,
+    /// Refused before the resume: its address space was not installable.
+    SpaceRefused = 1,
+    NoPending = 2,
+    RetrySavedSyscall = 3,
+    RetrySyscall = 4,
+    Returned = 5,
+    Left = 6,
+}
+
+impl LoadOutcome {
+    pub const COUNT: usize = 7;
+}
+
+/// A record's handback when [`ZoneTables::take_host_wanted`] took it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TakenHandback {
+    None = 0,
+    /// `Resumed` or `Service`: the take keeps it.
+    Kept = 1,
+    Woken = 2,
+    Other = 3,
+}
+
+impl TakenHandback {
+    pub const COUNT: usize = 4;
+}
+
+/// How a native-handback route ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeRouteEnd {
+    /// The handed-back reference no longer named the table's incarnation.
+    NotLive = 0,
+    /// `needs_native_handback` was false.
+    NotNeeded = 1,
+    /// `place_native_handback` refused it.
+    Refused = 2,
+    Held = 3,
+    Placed = 4,
+}
+
+impl NativeRouteEnd {
+    const ENDS: usize = 5;
+    pub const ROWS: usize = 2 * Self::ENDS;
+
+    /// The row of [`ZoneCounters::native_routes`]: the first five for a
+    /// record that was not service-parked when the route began, the last
+    /// five for one that was.
+    pub const fn index(self, service_parked: bool) -> usize {
+        service_parked as usize * Self::ENDS + self as usize
+    }
+}
+
+/// The owner flags a record taken by [`ZoneTables::take_host_wanted`]
+/// carried when it was handed over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostWantedFlags {
+    ServicePark = 0,
+    /// An owner continuation without `SERVICE_PARK`.
+    OwnerContinuation = 1,
+    Neither = 2,
+}
+
+impl HostWantedFlags {
+    pub const COUNT: usize = 3;
+}
+
+/// Who ended a record's `SERVICE_PARK`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceParkClear {
+    /// The service's resume consumed its link.
+    Resume = 0,
+    /// A woken or held service parked again under its row.
+    Repark = 1,
+    /// A service link's enrollment unwound before it parked.
+    EnrollmentRollback = 2,
+    /// The allocator reset a recycled record still carrying it.
+    Reallocated = 3,
+}
+
+impl ServiceParkClear {
+    pub const COUNT: usize = 4;
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -2480,6 +2615,47 @@ pub struct ZoneCounters {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForeignInstalledSpace {
     pub running: u64,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
+    /// Count one `SERVICE_PARK` end (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_service_park_clear(&self, by: ServiceParkClear) {
+        self.counters.service_park_clears[by as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one record [`Self::take_host_wanted`] hands over, by the owner
+    /// flags it carries then (#4225 exec-0): passive.
+    #[cold]
+    fn count_host_wanted_take(&self, rec: &ZoneRecord<C>) {
+        let flags = if rec.service_parked() {
+            HostWantedFlags::ServicePark
+        } else if rec.has_owner_continuation() {
+            HostWantedFlags::OwnerContinuation
+        } else {
+            HostWantedFlags::Neither
+        };
+        self.counters.host_wanted_takes[flags as usize].fetch_add(1, Ordering::Relaxed);
+        let handback = match rec.handback() {
+            None => TakenHandback::None,
+            Some(Handback::Resumed | Handback::Service) => TakenHandback::Kept,
+            Some(Handback::Woken) => TakenHandback::Woken,
+            Some(_) => TakenHandback::Other,
+        };
+        self.counters.host_wanted_take_handbacks[handback as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one owner-resume step (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_service_resume_step(&self, step: ServiceResumeStep) {
+        self.counters.service_resume_steps[step as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one EL1 load (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_load_outcome(&self, outcome: LoadOutcome) {
+        self.counters.load_outcomes[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The zone: every table, as one `repr(C)` object in the shared EL1 region.
@@ -3052,6 +3228,27 @@ pub struct RunningRecord<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
 }
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
+    /// Queue the running record at the head for its host executor with its
+    /// saved context as the thread's state (#4225): its owner consumed its
+    /// continuation and completed the call into that context, so the host
+    /// resumes it as saved ([`Handback::Resumed`]) and applies no earlier
+    /// wake's value over it. A switch-in consumes the same wakes; a
+    /// service-parked record's switch-in left them for its owner, whose
+    /// resume has now run. A host-settled `Control`, `GroupStop`,
+    /// `Cancelled` or `Service` handback is kept.
+    pub fn unswitch_completed(self, passes: &OwedPasses) -> bool {
+        let rec = self.zone.record(self.record.id);
+        if !rec.service_parked()
+            && matches!(
+                rec.handback(),
+                None | Some(Handback::Woken | Handback::Timeout | Handback::Signal)
+            )
+        {
+            let _ = rec.store_owner_wake(Handback::Resumed, None);
+        }
+        self.unswitch(passes)
+    }
+
     /// Queue the already-running record at the head for the executor.
     pub fn unswitch(self, passes: &OwedPasses) -> bool {
         self.zone.unswitch_with(
@@ -4034,7 +4231,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         unsafe {
             *record.ctx.get() = C::new_zeroed();
         }
-        record.object.reset_completion_flags();
+        if record.object.reset_completion_flags() {
+            self.count_service_park_clear(ServiceParkClear::Reallocated);
+        }
         record.reset_owner_wake_for_alloc();
         record.first_entry.store(NIL, Ordering::Relaxed);
         record.entry_count.store(0, Ordering::Relaxed);
@@ -4608,6 +4807,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     self.begin_host_transfer(identity, Claim::Queued { slot, seq })
             {
                 self.remove_locked(&guard, record);
+                self.count_host_wanted_take(rec);
                 if rec.is_cancelled() {
                     let _ = rec.store_owner_wake(Handback::Cancelled, None);
                 } else if !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service)) {
@@ -9598,6 +9798,13 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 el1_cow_invalidations: _,
                 bucket_contentions: _,
                 native_member_forward_refusals: _,
+                native_routes: _,
+                native_route_other_table: _,
+                host_wanted_takes: _,
+                service_park_clears: _,
+                load_outcomes: _,
+                host_wanted_take_handbacks: _,
+                service_resume_steps: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9798,6 +10005,41 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.native_member_forward_refusals,
             base_offset + ::core::mem::offset_of!(Self, native_member_forward_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_routes,
+            base_offset + ::core::mem::offset_of!(Self, native_routes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_route_other_table,
+            base_offset + ::core::mem::offset_of!(Self, native_route_other_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_wanted_takes,
+            base_offset + ::core::mem::offset_of!(Self, host_wanted_takes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_park_clears,
+            base_offset + ::core::mem::offset_of!(Self, service_park_clears) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.load_outcomes,
+            base_offset + ::core::mem::offset_of!(Self, load_outcomes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_wanted_take_handbacks,
+            base_offset + ::core::mem::offset_of!(Self, host_wanted_take_handbacks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_resume_steps,
+            base_offset + ::core::mem::offset_of!(Self, service_resume_steps) as u64,
             sink,
         );
     }

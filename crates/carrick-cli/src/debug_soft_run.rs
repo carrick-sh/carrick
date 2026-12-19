@@ -76,6 +76,19 @@ struct SoftRunSummary {
     ipc_custody_resumes: u64,
     /// `IPC_HANDBACK_NR` traps settled through the shared `drive_ipc_route` path.
     ipc_handbacks: u64,
+    /// Exec services the carrier finished before settling their thread into
+    /// a zone wait, and the first such wait's park and resume (#4225).
+    exec_zone_parks: u64,
+    exec_zone_resume: Option<String>,
+    /// The first loaded stop after an exec service (#4225 exec-0).
+    exec_first_stop: Option<String>,
+    /// EL1's recorded `execve` frames: `(source, elr, x0)`, where source is
+    /// `SyscallFrameSource` (1 fresh trap, 4 scheduler saved return, ...).
+    exec_syscall_frames: Option<Vec<(u64, u64, u64)>>,
+    /// The zone's #4225 exec-0 handback counters.
+    zone_handback_counts: Option<ZoneHandbackCounts>,
+    /// The first native exec the carrier refused, by where.
+    exec_refusal: Option<String>,
     /// The EL1 adapter's ring pipe/eventfd/epoll wait census
     /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
@@ -288,6 +301,12 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         ipc_custody_resumes: 0,
         ipc_handbacks: 0,
+        exec_zone_parks: 0,
+        exec_zone_resume: None,
+        exec_first_stop: None,
+        exec_syscall_frames: None,
+        zone_handback_counts: None,
+        exec_refusal: None,
         ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
@@ -323,6 +342,12 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
             summary.ipc_handbacks = metrics.ipc_handbacks;
+            summary.exec_zone_parks = metrics.exec_zone_parks;
+            summary.exec_zone_resume = metrics.exec_zone_resume.map(|resume| format!("{resume:?}"));
+            summary.exec_first_stop = metrics.exec_first_stop.map(|stop| format!("{stop:?}"));
+            summary.exec_syscall_frames = el1_counters(&run.engine).map(exec_syscall_frames);
+            summary.zone_handback_counts = zone_handback_counts(&run.engine);
+            summary.exec_refusal = run.engine.vm().exec_refusal();
             summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
@@ -416,6 +441,26 @@ fn publish_census(
 
 /// The EL1 image's live counters in the engine's EL1 region, the record a
 /// carrier's terminal census is cut from. `None` when nothing is mapped there.
+/// EL1's recorded `execve` frames (#4225 exec-0): `(source, elr, x0)`.
+fn exec_syscall_frames(counters: &carrick_el1_abi::Counters) -> Vec<(u64, u64, u64)> {
+    use std::sync::atomic::Ordering;
+    let execve = carrick_syscall_abi::nr::EXECVE.raw();
+    counters
+        .syscall_frames
+        .iter()
+        .filter(|row| {
+            row[0].load(Ordering::Acquire) == 1 && row[2].load(Ordering::Relaxed) == execve
+        })
+        .map(|row| {
+            (
+                row[1].load(Ordering::Relaxed),
+                row[3].load(Ordering::Relaxed),
+                row[9].load(Ordering::Relaxed),
+            )
+        })
+        .collect()
+}
+
 fn el1_counters(
     engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
         carrick_softcpu_aarch64_host::HostBlockRunner,
@@ -434,6 +479,79 @@ fn el1_counters(
     // aligned `EL1_COUNTERS_BASE` for as long as `engine` lives, and every
     // field of `Counters` is an atomic, valid for any bit pattern.
     Some(unsafe { &*ptr.cast::<Counters>() })
+}
+
+/// The zone's #4225 exec-0 handback counters.
+#[derive(Debug, serde::Serialize)]
+struct ZoneHandbackCounts {
+    /// Native-handback route ends, `[not_live, not_needed, refused, held,
+    /// placed]`, for records not service-parked when the route began.
+    routes_unparked: Vec<u64>,
+    /// The same, for records that were service-parked then.
+    routes_service_parked: Vec<u64>,
+    /// Routes whose table was not the carrier's `zone()` table.
+    routes_other_table: u64,
+    /// `take_host_wanted` handovers, `[service_park,
+    /// owner_continuation_only, neither]`.
+    host_wanted_takes: Vec<u64>,
+    /// `SERVICE_PARK` ends, `[resume, repark, enrollment_rollback,
+    /// reallocated]`.
+    service_park_clears: Vec<u64>,
+    /// EL1 loads, `[affinity_refused, space_refused, no_pending,
+    /// retry_saved_syscall, retry_syscall, returned, left]`.
+    load_outcomes: Vec<u64>,
+    /// `take_host_wanted` handbacks, `[none, resumed_or_service, woken,
+    /// other]`.
+    host_wanted_take_handbacks: Vec<u64>,
+    /// Owner-resume steps, `[branch_notice, branch_owner_wait, branch_park,
+    /// result_failed, result_cancelled, result_refused, result_other,
+    /// finish_exec_cancelled, finish_exiting, finish_result,
+    /// resume_returned, resume_left, resume_other, resume_err,
+    /// drain_not_now]`.
+    service_resume_steps: Vec<u64>,
+}
+
+/// The zone's #4225 exec-0 handback counters, read through the engine's
+/// mapping of the zone tables.
+fn zone_handback_counts(
+    engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
+        carrick_softcpu_aarch64_host::HostBlockRunner,
+    >,
+) -> Option<ZoneHandbackCounts> {
+    use carrick_el1_abi::{EL1_ZONE_BASE, ZoneTables};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let ptr = carrick_hal::GuestVmBackend::host_ptr(
+        engine.backend(),
+        EL1_ZONE_BASE,
+        size_of::<ZoneTables>(),
+    )?;
+    if ptr.align_offset(align_of::<ZoneTables>()) != 0 {
+        return None;
+    }
+    // SAFETY: the engine's stage 2 maps the zone tables at the aligned
+    // `EL1_ZONE_BASE` for as long as `engine` lives; only their atomic
+    // counters are read.
+    let zone = unsafe { &*ptr.cast::<ZoneTables>() };
+    let counts = |row: &[AtomicU64]| -> Vec<u64> {
+        row.iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect()
+    };
+    let routes = counts(&zone.counters.native_routes);
+    let (unparked, parked) = routes.split_at(routes.len() / 2);
+    Some(ZoneHandbackCounts {
+        routes_unparked: unparked.to_vec(),
+        routes_service_parked: parked.to_vec(),
+        routes_other_table: zone
+            .counters
+            .native_route_other_table
+            .load(Ordering::Relaxed),
+        host_wanted_takes: counts(&zone.counters.host_wanted_takes),
+        service_park_clears: counts(&zone.counters.service_park_clears),
+        load_outcomes: counts(&zone.counters.load_outcomes),
+        host_wanted_take_handbacks: counts(&zone.counters.host_wanted_take_handbacks),
+        service_resume_steps: counts(&zone.counters.service_resume_steps),
+    })
 }
 
 fn summary_line(summary: &SoftRunSummary) -> String {

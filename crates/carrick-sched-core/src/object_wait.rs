@@ -1185,8 +1185,9 @@ impl ObjectRecord {
     /// A recycled record may next carry a futex park rather than an object
     /// park. Completion flags describe only the previous incarnation; the
     /// allocator owns this record before publishing its new claim.
-    pub(super) fn reset_completion_flags(&self) {
-        self.expired.store(0, Ordering::Relaxed);
+    /// True when the previous incarnation still carried `SERVICE_PARK`.
+    pub(super) fn reset_completion_flags(&self) -> bool {
+        self.expired.swap(0, Ordering::Relaxed) & SERVICE_PARK != 0
     }
 
     /// Whether the current park is a retained deferral
@@ -1236,7 +1237,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_
                         Some((old & !(OWNER_CONTINUATION | OWNER_EXCEPTION_ENTRY)) | before)
                     })
                     .ok();
-                rec.end_link_flag(SERVICE_PARK);
+                if rec.end_link_flag(SERVICE_PARK) {
+                    self.queue
+                        .zone
+                        .count_service_park_clear(crate::ServiceParkClear::EnrollmentRollback);
+                }
             } else {
                 rec.end_retained_wait();
             }
@@ -2314,6 +2319,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                 Some((old & !OWNER_EXCEPTION_ENTRY) | flags)
             })
             .ok();
+    }
+
+    /// Whether the owner's continuation is retained, without reading its
+    /// entry kind.
+    pub(crate) fn has_owner_continuation(&self) -> bool {
+        self.object.expired.load(Ordering::Acquire) & OWNER_CONTINUATION != 0
     }
 
     pub fn resume_disposition(&self) -> ResumeDisposition {

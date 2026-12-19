@@ -4873,7 +4873,8 @@ fn unhome_preserves_distinct_slot_host_record() {
 fn carrier_capabilities_are_required_and_immutable_after_publication() {
     use carrick_guest_arch::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     let zone = zone();
     assert_eq!(zone.carrier_capabilities(), None);
@@ -4892,6 +4893,7 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            root_exec: RootExec::HostForward,
         })
     };
     assert!(unsafe {
@@ -4910,7 +4912,8 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
 fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() {
     use carrick_guest_arch::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     // Carriers that populate boot memory by GPA writes (soft AArch64's bare
     // image harness) stamp this encoded image instead of publishing on a
@@ -4930,6 +4933,7 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            root_exec: RootExec::HostForward,
         })
     };
     let staging = CarrierCapabilitiesSlot::new();
@@ -4967,7 +4971,8 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
 fn stamped_carrier_topology_publishes_the_stamped_cpu_count() {
     use carrick_guest_arch::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, RootExec, SignalDelivery, ThreadExecutors, TimerDelivery,
+        VcpuBudget,
     };
     let zone = zone();
     assert_eq!(zone.publish_stamped_carrier_topology(), None);
@@ -4988,6 +4993,7 @@ fn stamped_carrier_topology_publishes_the_stamped_cpu_count() {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            root_exec: RootExec::HostForward,
         })
     };
     assert!(unsafe {

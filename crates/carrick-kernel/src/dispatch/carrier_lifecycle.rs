@@ -409,8 +409,8 @@ mod tests {
             let capabilities = {
                 use carrick_core_abi::carrier_capabilities::{
                     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                    JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, TimerDelivery,
-                    VcpuBudget,
+                    JobControl, PrivateFileVenue, ProcessFork, RootExec, SignalDelivery,
+                    TimerDelivery, VcpuBudget,
                 };
                 unsafe {
                     CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
@@ -427,6 +427,7 @@ mod tests {
                         job_control: JobControl::Served,
                         cow_supply: CowSupply::HostOnly,
                         private_file_venue: PrivateFileVenue::HostEager,
+                        root_exec: RootExec::HostForward,
                     })
                 }
             };

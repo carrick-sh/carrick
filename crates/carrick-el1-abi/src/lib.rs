@@ -2230,8 +2230,8 @@ const _: () = {
     assert!(eq_words(
         &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
         &[
-            2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1,
-            2, 1, 2, 1, 2
+            3, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
+            1, 2, 1, 2, 1, 2, 1, 2
         ],
     ));
     assert!(eq_words(
@@ -4755,7 +4755,11 @@ impl Counters {
         frame: &TrapFrame,
         binding: ExecutionBinding,
     ) {
-        if frame.x[8] != carrick_syscall_abi::nr::PPOLL.raw() {
+        // `ppoll` (#2620) and `execve`, whose refused return the soft
+        // carrier loses (#4225 exec-0).
+        if frame.x[8] != carrick_syscall_abi::nr::PPOLL.raw()
+            && frame.x[8] != carrick_syscall_abi::nr::EXECVE.raw()
+        {
             return;
         }
         self.publish_syscall_frame([
@@ -8855,8 +8859,8 @@ mod layout_manifest {
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                3, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(
@@ -8882,8 +8886,8 @@ mod layout_manifest {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                3, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(

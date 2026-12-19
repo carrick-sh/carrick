@@ -3729,8 +3729,8 @@ fn composed_native_supply_with_prepared(
             .publish_carrier_capabilities_unchecked({
                 use carrick_core_abi::carrier_capabilities::{
                     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                    JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
-                    TimerDelivery, VcpuBudget,
+                    JobControl, PrivateFileVenue, ProcessFork, RootExec, SignalDelivery,
+                    ThreadExecutors, TimerDelivery, VcpuBudget,
                 };
                 CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
                     executors: ThreadExecutors::Siblings,
@@ -3744,6 +3744,7 @@ fn composed_native_supply_with_prepared(
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
+                    root_exec: RootExec::HostForward,
                 })
             })
     };

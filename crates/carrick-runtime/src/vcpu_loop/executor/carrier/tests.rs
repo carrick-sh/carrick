@@ -608,6 +608,7 @@ impl ParkedContextCodec<ProbeSeat, ProbeBinding> for ProbeService {
         _: &mut ProbeSeat,
         _: &Arc<ProbeBinding>,
         _: &Arc<ProbeBinding>,
+        _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
     ) -> Result<(), TrapError> {
         no_guest()
     }
@@ -2425,6 +2426,7 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
             _: &mut RetrySeat,
             _: &Arc<RetryBinding>,
             _: &Arc<RetryBinding>,
+            _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
         ) -> Result<(), TrapError> {
             no_guest()
         }
@@ -2913,6 +2915,7 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
                 _: &mut ClosingSeat,
                 _: &Arc<ClosingBinding>,
                 _: &Arc<ClosingBinding>,
+                _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
             ) -> Result<(), TrapError> {
                 no_guest()
             }
@@ -3419,6 +3422,7 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                 _: &mut BlockedSeat,
                 _: &Arc<BlockedBinding>,
                 _: &Arc<BlockedBinding>,
+                _successor_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
             ) -> Result<(), TrapError> {
                 no_guest()
             }

@@ -2036,8 +2036,8 @@ fn soft_carrier_boot_stamps_one_sibling_capability_record() {
     assert_eq!(zone.carrier_cpu_count(), Some(1));
     {
         use carrick_guest_arch::carrier_capabilities::{
-            CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
-            TimerDelivery,
+            CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, RootExec,
+            SignalDelivery, TimerDelivery,
         };
         // Born threads are adopted by the carrier's executor pool and take
         // turns on its one seat (#3901).
@@ -2049,7 +2049,10 @@ fn soft_carrier_boot_stamps_one_sibling_capability_record() {
         assert_eq!(capabilities.vcpu_budget().get().get(), 1);
         assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
         assert_eq!(capabilities.process_fork(), ProcessFork::Native);
-        assert_eq!(capabilities.exec_venue(), ExecVenue::Refused);
+        // The ring serves the run root's exec and the loaded lane
+        // retargets the seat (#4225).
+        assert_eq!(capabilities.exec_venue(), ExecVenue::NativeSuccessor);
+        assert_eq!(capabilities.root_exec(), RootExec::Ring);
         assert_eq!(
             capabilities.signal_delivery(),
             SignalDelivery::DefaultActionOnly
@@ -2172,12 +2175,13 @@ fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
     );
 }
 
-/// Admission ties the stamp to the backend: a decodable record whose exec
-/// row advertises `NativeSuccessor` on the soft carrier (which keeps the
-/// trait's refusing `prepare_exec_address_space`) is refused at the
-/// production guest entry, before any guest instruction, naming the row.
+/// Admission ties the stamp to the backend: a decodable record whose root
+/// exec row advertises `HostForward` on the soft carrier, whose ring serves
+/// the root's exec (`RootExec::Ring`, #4225), is refused at the production
+/// guest entry, before any guest instruction, naming the row.
 #[test]
 fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
+    use carrick_guest_arch::carrier_capabilities::RootExec;
     use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
     use core::sync::atomic::{AtomicU64, Ordering};
     let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
@@ -2193,8 +2197,12 @@ fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
     // SAFETY: this test owns the stopped engine and its retained zone mapping.
     let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
     let stamped = zone.carrier_capabilities().expect("boot stamp");
-    // Rewrite only the policy word (slot offset 24): exec row = NativeSuccessor.
-    let policies = (stamped.encode_policies() & !(0xf << 4)) | (1 << 4);
+    assert_eq!(stamped.root_exec(), RootExec::Ring);
+    // Rewrite only the policy word (slot offset 24): root exec row (nibble
+    // 13) = HostForward.
+    const ROOT_EXEC_NIBBLE: u64 = 0xf << 52;
+    let policies =
+        (stamped.encode_policies() & !ROOT_EXEC_NIBBLE) | ((RootExec::HostForward as u64) << 52);
     let policy_ptr = engine
         .backend()
         .host_ptr(slot + 24, 8)
@@ -2202,17 +2210,14 @@ fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
     // SAFETY: aligned `AtomicU64` field `CarrierCapabilitiesSlot::policies`.
     unsafe { (&*policy_ptr.cast::<AtomicU64>()).store(policies, Ordering::Release) };
     let conflicting = zone.carrier_capabilities().expect("still decodable");
-    assert_eq!(
-        conflicting.exec_venue(),
-        carrick_guest_arch::carrier_capabilities::ExecVenue::NativeSuccessor
-    );
+    assert_eq!(conflicting.root_exec(), RootExec::HostForward);
     let err = engine
         .next_syscall()
         .expect_err("a conflicting stamp must be refused before guest entry");
     assert!(
         matches!(&err, TrapError::Hypervisor(reason)
-            if reason.contains("advertise ExecVenue beyond the backend's implementation")),
-        "expected the exec-row admission refusal, got {err:?}"
+            if reason.contains("advertise RootExec beyond the backend's implementation")),
+        "expected the root exec row's admission refusal, got {err:?}"
     );
 }
 
@@ -3797,7 +3802,7 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
         ("boot_probe.rs", 1),
         ("soft_zone.rs", 4),
         ("soft_high_va.rs", 1),
-        ("soft_dispatch_witness.rs", 25),
+        ("soft_dispatch_witness.rs", 24),
         ("../src/runner.rs", 0),
     ] {
         let src = std::fs::read_to_string(tests_dir.join(file)).unwrap();

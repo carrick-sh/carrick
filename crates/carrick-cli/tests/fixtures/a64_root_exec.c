@@ -211,13 +211,32 @@ static char *decimal(char *buf, u64 value) {
  * (`EXEC_ERRNO <n>`), then exits with the check's code: the harness keeps
  * the guest's stderr in its failure message. */
 static __attribute__((noreturn)) void die_exec(u64 code, i64 r) {
-    static const char tag[] = "EXEC_ERRNO ";
+    /* `EXEC_ERRNO <n>` for an errno; `EXEC_RETURNED <value>` for any
+     * other return (a non-negative x0 the exec should never leave). */
+    static const char errno_tag[] = "EXEC_ERRNO ";
+    static const char value_tag[] = "EXEC_RETURNED ";
     char text[22];
-    u64 errno_value = r < 0 ? (u64)(-r) : 0;
-    decimal(text, errno_value);
+    int is_errno = r < 0 && r > -4096;
+    decimal(text, is_errno ? (u64)(-r) : (u64)r);
     u64 len = str_len(text);
     text[len] = '\n';
-    sys3(NR_WRITE, 2, (u64)tag, sizeof(tag) - 1);
+    if (is_errno) {
+        sys3(NR_WRITE, 2, (u64)errno_tag, sizeof(errno_tag) - 1);
+    } else {
+        sys3(NR_WRITE, 2, (u64)value_tag, sizeof(value_tag) - 1);
+    }
+    sys3(NR_WRITE, 2, (u64)text, len + 1);
+    /* The argv[0] path pointer, for comparison with a returned value. */
+    static const char path_tag[] = "EXEC_PATH_PTR ";
+    decimal(text, (u64)"/root_exec_successor");
+    len = str_len(text);
+    text[len] = '\n';
+    sys3(NR_WRITE, 2, (u64)path_tag, sizeof(path_tag) - 1);
+    sys3(NR_WRITE, 2, (u64)text, len + 1);
+    decimal(text, (u64)"/missing");
+    len = str_len(text);
+    text[len] = '\n';
+    sys3(NR_WRITE, 2, (u64)path_tag, sizeof(path_tag) - 1);
     sys3(NR_WRITE, 2, (u64)text, len + 1);
     die(code);
 }
