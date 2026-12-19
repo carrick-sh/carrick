@@ -53,6 +53,16 @@ pub fn file_tables(binding: &CpuBinding) -> FileTables<'static> {
     })
 }
 
+/// Claim the host work a ring announces: when `task` owes it (`owes`, one
+/// of its doorbell predicates), record the served boundary the host's work
+/// port settles with the doorbell, and say so.
+pub fn claim_host_work(task: &CurrentTask, owes: bool) -> bool {
+    if owes {
+        task.linux.record_completed_with_work();
+    }
+    owes
+}
+
 // SAFETY: live diagnostic counter exported for test/telemetry inspection.
 #[unsafe(no_mangle)]
 pub static CARRICK_CPL0_ISA_UNSUPPORTED_FORWARDS: core::sync::atomic::AtomicU64 =
@@ -2400,12 +2410,11 @@ impl Personality for LinuxPersonality {
     }
 
     fn has_pending_host_work(&mut self, task: &CurrentTask) -> bool {
-        if task.linux.has_pending_host_work() {
-            task.linux.record_completed_with_work();
-            true
-        } else {
-            false
-        }
+        claim_host_work(task, task.linux.has_pending_host_work())
+    }
+
+    fn has_owed_return_work(&mut self, task: &CurrentTask) -> bool {
+        claim_host_work(task, task.linux.has_owed_return_work())
     }
 
     fn handle_page_fault(frame: &mut PageFaultStack, fpstate: &XsaveArea) -> u64 {

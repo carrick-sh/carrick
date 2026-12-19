@@ -86,6 +86,16 @@ pub trait Personality: PersonalityAbi<Kernel> + 'static + Default {
         false
     }
 
+    /// The host work `task` owes leaving the reschedule kick aside: owed
+    /// completion wakes, a native signal wake, a terminal slot. A served page
+    /// fault's return asks this, not [`Self::has_pending_host_work`]: it
+    /// still stands on the fault stack, where the host can only defer a
+    /// reschedule, so ringing a kick there buys a crossing that re-enrols it
+    /// (#4223, #2991). Without an override, every mark counts.
+    fn has_owed_return_work(&mut self, task: &CurrentTask) -> bool {
+        self.has_pending_host_work(task)
+    }
+
     /// Calls whose owner may park must settle earlier host work while the
     /// original task still owns this physical CPU.
     fn settle_work_before_dispatch(&self, _call: &Self::Call) -> bool {
