@@ -1,7 +1,7 @@
 /*
  * Static AArch64 run-root execve witnesses for soft A64 (#4225, #3948 L6b).
  *
- * One source, three binaries; the mode is the binary's own name (argv[0]):
+ * One source, four binaries; the mode is the binary's own name (argv[0]):
  *
  *   /root_exec_threaded   Two live threads. The root (thread group leader)
  *                         spawns a CLONE_THREAD worker that parks on a futex
@@ -30,6 +30,15 @@
  *                         page gone (mprotect -ENOMEM), and execs itself
  *                         again (`chain`): a second retarget from the first
  *                         successor, which exits 43.
+ *
+ *   /root_exec_worker_exec  Two live threads; the CLONE_THREAD worker, not
+ *                         the leader, execs. Its thread holds no custody of
+ *                         the root's seat, so the ring leaves the exec
+ *                         unrouted: a counted -ENOSYS, never a host forward
+ *                         that would kill the run. The worker reports it,
+ *                         the leader finds itself and the worker intact,
+ *                         releases and joins the worker, prints
+ *                         WORKER_EXEC_ENOSYS and exits 0.
  *
  * Exits 20..59 name the predecessor's failed check; the successor's are in
  * a64_root_exec_successor.c. No sleeps, no sched_yield.
@@ -77,6 +86,7 @@ typedef unsigned int u32;
 #define EINTR 4
 #define ENOEXEC 8
 #define EAGAIN 11
+#define ENOSYS 38
 
 /* The predecessor's fixed page; the release successor must not see it. */
 #define RELEASE_PAGE 0x5a000000UL
@@ -202,7 +212,8 @@ static int go_pipe[2];
 static volatile u32 worker_tid = 1;
 /* A word nobody changes: the threaded worker parks on it until exec. */
 static volatile u32 never_woken = 0;
-/* 0: park forever (threaded); 1: wait for 'G' then exit (fail). */
+/* 0: park forever (threaded); 1: wait for 'G' then exit (fail); 2: exec,
+ * report the result, then wait for 'G' and exit (worker exec). */
 static volatile u32 worker_mode = 0;
 static volatile u64 predecessor_pattern = 0;
 __attribute__((aligned(16))) static unsigned char worker_stack[32768];
@@ -212,9 +223,20 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     if (sys3(NR_WRITE, (u64)ready_pipe[1], (u64)&ready, 1) != 1) {
         sys1(NR_EXIT, 1);
     }
-    if (__atomic_load_n(&worker_mode, __ATOMIC_ACQUIRE) == 0) {
+    u32 mode = __atomic_load_n(&worker_mode, __ATOMIC_ACQUIRE);
+    if (mode == 0) {
         for (;;) {
             sys4(NR_FUTEX, (u64)&never_woken, FUTEX_WAIT, 0, 0);
+        }
+    }
+    if (mode == 2) {
+        /* The non-leader's exec: 'N' for the counted -ENOSYS, else 'X'. */
+        char *const argv[] = {"/root_exec_successor", "worker", 0};
+        char *const env[] = {0};
+        i64 r = sys3(NR_EXECVE, (u64)"/root_exec_successor", (u64)argv, (u64)env);
+        char verdict = r == -ENOSYS ? 'N' : 'X';
+        if (sys3(NR_WRITE, (u64)ready_pipe[1], (u64)&verdict, 1) != 1) {
+            sys1(NR_EXIT, 1);
         }
     }
     char go = 0;
@@ -401,6 +423,46 @@ static __attribute__((noreturn)) void run_release(void) {
     die(r == -ENOENT ? 53 : 54);
 }
 
+static __attribute__((noreturn)) void run_worker_exec(void) {
+    i64 pid = sys0(NR_GETPID);
+    if (pid <= 0 || sys0(NR_GETTID) != pid) {
+        die(55);
+    }
+    i64 worker = two_live_threads(2);
+    char verdict = 0;
+    if (read_retry(ready_pipe[0], &verdict, 1) != 1 || verdict != 'N') {
+        die(56);
+    }
+    /* The leader is untouched and its worker still lives. */
+    if (sys0(NR_GETPID) != pid || sys0(NR_GETTID) != pid
+        || sys3(NR_TGKILL, (u64)pid, (u64)worker, 0) != 0)
+    {
+        die(57);
+    }
+    char go = 'G';
+    char done = 0;
+    if (sys3(NR_WRITE, (u64)go_pipe[1], (u64)&go, 1) != 1
+        || read_retry(ready_pipe[0], &done, 1) != 1 || done != 'D')
+    {
+        die(58);
+    }
+    for (;;) {
+        u32 cur = __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE);
+        if (cur == 0) {
+            break;
+        }
+        i64 r = sys4(NR_FUTEX, (u64)&worker_tid, FUTEX_WAIT, cur, 0);
+        if (r != 0 && r != -EAGAIN && r != -EINTR) {
+            die(58);
+        }
+    }
+    static const char ok[] = "WORKER_EXEC_ENOSYS\n";
+    if (sys3(NR_WRITE, 1, (u64)ok, sizeof(ok) - 1) != (i64)(sizeof(ok) - 1)) {
+        die(59);
+    }
+    die(0);
+}
+
 __attribute__((noreturn, used)) void root_exec_main(u64 *sp) {
     u64 argc = sp[0];
     const char **argv = (const char **)&sp[1];
@@ -416,6 +478,9 @@ __attribute__((noreturn, used)) void root_exec_main(u64 *sp) {
     }
     if (str_eq(mode, "root_exec_release")) {
         run_release();
+    }
+    if (str_eq(mode, "root_exec_worker_exec")) {
+        run_worker_exec();
     }
     die(26);
 }

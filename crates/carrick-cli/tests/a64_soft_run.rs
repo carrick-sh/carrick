@@ -3058,3 +3058,31 @@ fn soft_run_root_exec_releases_the_predecessor_after_commit() {
         "must execute through the shared executor pool: {record}"
     );
 }
+
+/// #4225: a non-leader root thread's exec holds no custody of the root's
+/// seat, so the ring leaves it unrouted: the worker's `execve` returns a
+/// counted `-ENOSYS` (the run's one counted ENOSYS), the leader and the
+/// worker stay live, and the run exits 0. Red before the ring answered it:
+/// the exec was routed to the host, which has no exec for a ring venue, and
+/// the run died on the `UnservedForwardOutcome(Execve)` refusal.
+#[test]
+fn soft_run_root_exec_from_a_non_leader_thread_is_a_counted_enosys() {
+    let rootfs = root_exec_rootfs("root_exec_worker_exec");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/root_exec_worker_exec", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stdout.as_ref()),
+        (Some(0), "WORKER_EXEC_ENOSYS\n"),
+        "non-leader root exec must be a counted ENOSYS with the leader live (exits named in a64_root_exec.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert_eq!(
+        record["counted_enosys"],
+        serde_json::json!([[221, "execve", 1]]),
+        "the worker's exec is the run's one counted ENOSYS: {record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
