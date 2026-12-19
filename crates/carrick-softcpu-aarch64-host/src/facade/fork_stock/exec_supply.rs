@@ -33,9 +33,10 @@ use carrick_hal::fork_stock::{ExecutableIdentity, HostBackingRetention};
 use carrick_hal::{MemPerms, TrapError};
 use carrick_mem::memory::{
     AARCH64_LINUX_PAGE_TABLE_LAYOUT, AddressSpace, LINUX_EL1_KERNEL_BASE, LINUX_EL1_KERNEL_SIZE,
-    LINUX_MMAP_BASE, LINUX_PAGE_TABLES_BASE, LINUX_PAGE_TABLES_SIZE, apply_image_page_spans,
-    mmap_arena_size, provision_el1_stack_guards, seal_fresh_image_windows, seal_unowned_user_space,
-    stage1_hvpatch_page_tables,
+    LINUX_HEAP_BASE, LINUX_HEAP_SIZE, LINUX_MMAP_BASE, LINUX_PAGE_TABLES_BASE,
+    LINUX_PAGE_TABLES_SIZE, apply_image_page_spans, mmap_arena_size,
+    overlaps_fresh_image_sealed_window, provision_el1_stack_guards, seal_fresh_image_windows,
+    seal_unowned_user_space, stage1_hvpatch_page_tables,
 };
 use carrick_mmu_core::aarch64::{PageTableManager, UserLeafAccess};
 use carrick_softcpu_aarch64::GUEST_CPU_PROFILE;
@@ -241,6 +242,21 @@ fn is_carrier_owned_range(start: u64, end: u64) -> bool {
         )
 }
 
+/// A carrier-wide window of a fresh image (`FRESH_IMAGE_SEALED_WINDOWS`
+/// other than the per-process heap: the `MAP_SHARED` aperture, the private
+/// overlay, the alias and Rosetta IPA windows). Boot maps each once for the
+/// whole carrier, at its identity IPA; a successor's tables reach that same
+/// backing, sealed, rather than a fresh copy of it.
+fn is_carrier_wide_window(start: u64, end: u64) -> bool {
+    overlaps_fresh_image_sealed_window(start, end)
+        && !overlaps(
+            start,
+            end,
+            LINUX_HEAP_BASE,
+            LINUX_HEAP_BASE + LINUX_HEAP_SIZE,
+        )
+}
+
 /// First 2 MiB slot in `AARCH64_STAGE1_TABLE_POOL_BASE` reserved for soft
 /// native-exec successor roots (after fork-stock slots `0..SOFT_FORK_TABLE_ARENAS`
 /// and the root's relocated slot `SOFT_FORK_TABLE_ARENAS`).
@@ -309,6 +325,28 @@ pub(crate) fn prepare_soft_exec_successor(
                     "soft exec unaligned user region {:#x}..{:#x}",
                     region.start, region.end
                 )));
+            }
+            // A carrier-wide window keeps the carrier's boot backing (its
+            // identity IPA), as HVF's exec rebuild keeps the global frames:
+            // a fresh copy would split the window from every other image's
+            // view of it, and its 4 KiB-aligned backing would map the 2 GiB
+            // aperture leaf by leaf past the successor's table slot. Its
+            // leaves are sealed below (`seal_fresh_image_windows`).
+            if is_carrier_wide_window(region.start, region.end)
+                && region.bytes().is_empty()
+                && usize::try_from(len)
+                    .ok()
+                    .and_then(|bytes| stage2.host_ptr(region.start, bytes))
+                    .is_some()
+            {
+                mapped_regions.push(MappedUserRegion {
+                    va: region.start,
+                    ipa: region.start,
+                    len,
+                    writable: region.perms.write,
+                    executable: region.perms.execute,
+                });
+                continue;
             }
             let (host, ipa, owner) =
                 stage2.allocate_owned_backing_aligned(len, GUEST_PAGE_BYTES, rw)?;
