@@ -17,6 +17,8 @@ mod native_host_owned_signal_resume_tests;
 mod native_ipc_wake_tests;
 #[cfg(test)]
 mod native_retirement_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod native_root_exec_failure_tests;
 #[cfg(test)]
 mod native_signal_resume_tests;
 #[cfg(test)]
