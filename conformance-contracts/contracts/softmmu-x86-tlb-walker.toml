@@ -1,3 +1,13 @@
+# #4242: a slot the shared custody installs is placed and authenticated in
+# the shared ExtentTable and LinearPlacement when CarrierMemory::install
+# returns (SoftVm::publish_retained_slots runs sync_extents), not at the next
+# stopped refresh of some view. A COW grant in a fresh arena chunk was handed
+# to the guest while the sibling vCPU ran; its write through the copy window
+# was refused as unauthenticated and reported as a not-present #PF on a
+# present, writable leaf. Views still observe the epoch at their own refresh.
+# Witness: carrick-vmm-soft memory::tests::
+# a_slot_is_reachable_from_a_running_peer_view_when_its_install_returns
+# (red on eb1dd4a095 with HostWriteError::Owner). Bindings unchanged.
 # #2480 slice 1 (N1 seam): SoftWalker::walk_and_fill now calls the x86
 # HardwareWalker (carrick_mmu_core::stage1::Stage1Walker over
 # translate_leaf_hardware, static dispatch) and authenticates leaves through
