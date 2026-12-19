@@ -31,8 +31,64 @@ impl Drop for UnregisterRoot {
     }
 }
 
-#[test]
-fn serial_host_arm_root_exec_failure_returns_its_errno_through_production_resume() {
+/// The root's refused exec, completed and woken in the ring: everything up
+/// to the owner's resume.
+struct RefusedRootExec {
+    fixture: &'static Fixture,
+    source: BornInZoneSource<'static, Aarch64ParkedContext>,
+    crossing: &'static TestStockCrossing,
+    words: &'static (dyn carrick_mmu_core::live_descriptor_words::LiveDescriptorWords + 'static),
+    root_binding: crate::native_process_runtime::NativeRecordBinding<
+        AddressContext<RootGpa>,
+        Aarch64ParkedContext,
+    >,
+    _unregister: UnregisterRoot,
+    _restore_sched: RestoreGuestSched,
+    _restore_region: RestoreRegion,
+}
+
+impl RefusedRootExec {
+    fn service(&self) -> Aarch64NativeProcessService<'static, &'static TestStockCrossing> {
+        Aarch64NativeProcessService::with_crossing(
+            &self.fixture.task,
+            self.fixture.slot,
+            self.fixture.zone,
+            self.fixture.region.table(),
+            NonZeroU64::MIN,
+            self.crossing,
+        )
+        .with_words(self.words)
+    }
+
+    /// The owner's production resume of the selected root.
+    fn resume(&self) -> crate::sched::ResumeAction {
+        self.select();
+        self.resume_selected()
+    }
+
+    /// The ring selects the woken root (`switch_in_full`).
+    fn select(&self) {
+        let selected = activate_target(self.source, &self.fixture.task, &self.root_binding);
+        assert_eq!(selected.0, self.root_binding.record.id);
+    }
+
+    /// The owner's production resume of the already selected root.
+    fn resume_selected(&self) -> crate::sched::ResumeAction {
+        let mut service = self.service();
+        crate::aarch64_process::resume_production_with_service(
+            self.fixture.zone,
+            &self.fixture.task,
+            self.fixture.slot,
+            self.root_binding.record.id,
+            &mut service,
+        )
+    }
+}
+
+/// `host_owned`: the run root's thread resumes on its host executor, its
+/// ring record a borrowed continuation (not native-owned), as on the soft
+/// A64 carrier.
+fn refused_root_exec(host_owned: bool) -> RefusedRootExec {
     let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
     let launch_root = dispatcher.capture_one_task_context().unwrap();
     let installed = carrick_kernel::dispatch::exec_files::native_exec_capability(&launch_root);
@@ -97,6 +153,32 @@ fn serial_host_arm_root_exec_failure_returns_its_errno_through_production_resume
         id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
         serial: TaskSerial::from_raw_u64(task_serial).unwrap(),
     };
+    if host_owned {
+        // The root's thread runs on its host executor: its home record is
+        // the host's, which the ring borrows.
+        let original = runtime.task_binding(root_key).unwrap().record.id;
+        let identity = fixture.zone.record(original).identity();
+        fixture.zone.discard_unpublished(fixture.slot, original);
+        let host_record = fixture.zone.current_or_new(fixture.slot, identity).unwrap();
+        // SAFETY: the fresh host record is unpublished and this lane's.
+        unsafe {
+            *fixture.zone.record(host_record).ctx_mut() = parked;
+        }
+        fixture
+            .control
+            .bind_zone_record(fixture.zone.record_ref(host_record));
+        registry()
+            .rehome_entry(
+                source,
+                &fixture.task,
+                fixture.address,
+                fixture.page,
+                fixture.control,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!fixture.zone.record(host_record).is_native_owned());
+    }
     let root_binding = runtime.task_binding(root_key).unwrap();
 
     // The root's execve of a missing path through the ring's exec service.
@@ -171,27 +253,66 @@ fn serial_host_arm_root_exec_failure_returns_its_errno_through_production_resume
         queue.notify_object(fixture.slot, &mut effects).unwrap();
     }
 
-    let selected = activate_target(source, &fixture.task, &root_binding);
-    assert_eq!(selected.0, root_binding.record.id);
-    let mut service = Aarch64NativeProcessService::with_crossing(
-        &fixture.task,
-        fixture.slot,
-        fixture.zone,
-        fixture.region.table(),
-        NonZeroU64::MIN,
+    RefusedRootExec {
+        fixture,
+        source,
         crossing,
-    )
-    .with_words(words);
-    let resumed = crate::aarch64_process::resume_production_with_service(
-        fixture.zone,
-        &fixture.task,
-        fixture.slot,
-        root_binding.record.id,
-        &mut service,
-    );
+        words,
+        root_binding,
+        _unregister,
+        _restore_sched,
+        _restore_region,
+    }
+}
+
+#[test]
+fn serial_host_arm_root_exec_failure_returns_its_errno_through_production_resume() {
+    let exec = refused_root_exec(false);
     assert_eq!(
-        resumed,
+        exec.resume(),
         crate::sched::ResumeAction::Returned(carrick_guest_arch::NativeReturnWord(-2_i64 as u64)),
         "the root's refused exec returns ENOENT to its predecessor"
+    );
+}
+
+/// #4225 exec-0: on a host-owned root (the soft A64 run root), the owner's
+/// resume serves the refused exec in the ring and returns its completed
+/// context (`x0` = `-ENOENT`) to the host executor
+/// (`yield_current_to_host`). The stop's `hand_back_wanted` then hands the
+/// record to its host continuation, whose resume ending
+/// (`zone_wait_return`) keeps a `Resumed` record's saved context and writes
+/// a `Woken` record's wake value over `x0`. The predecessor must see
+/// `-ENOENT`, never the default `Woken`/0.
+#[test]
+fn serial_host_arm_host_owned_root_exec_failure_returns_its_errno_through_the_host_handback() {
+    let exec = refused_root_exec(true);
+    let zone = exec.fixture.zone;
+    let record = exec.root_binding.record;
+    let rec = zone.record(record.id);
+    assert!(!rec.is_native_owned());
+    assert_eq!(
+        exec.resume(),
+        crate::sched::ResumeAction::Left,
+        "a borrowed ring continuation returns its completed context to its host"
+    );
+    assert!(rec.host_wanted());
+    carrick_kernel::el1_zone::hand_back_wanted(exec.fixture.slot);
+    assert!(matches!(
+        rec.claim(),
+        carrick_sched_core::Claim::Host { .. }
+    ));
+    // SAFETY: the host owns the handed-back record; nothing else writes it.
+    let saved_x0 = unsafe { rec.ctx_mut() }.native.x[0];
+    let visible = match rec.handback() {
+        Some(carrick_sched_core::Handback::Resumed) => saved_x0,
+        Some(carrick_sched_core::Handback::Woken) => rec.result(),
+        other => panic!("the handed-back exec record ends with {other:?}"),
+    };
+    assert_eq!(
+        visible,
+        -2_i64 as u64,
+        "the predecessor sees its exec's ENOENT (handback {:?}, saved x0 {saved_x0:#x}, result {:#x})",
+        rec.handback(),
+        rec.result()
     );
 }
