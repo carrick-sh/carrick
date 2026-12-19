@@ -499,6 +499,12 @@ struct ZoneHandbackCounts {
     /// `take_host_wanted` handbacks, `[none, resumed_or_service, woken,
     /// other]`.
     host_wanted_take_handbacks: Vec<u64>,
+    /// Owner-resume steps, `[branch_notice, branch_owner_wait, branch_park,
+    /// result_failed, result_cancelled, result_refused, result_other,
+    /// finish_exec_cancelled, finish_exiting, finish_result,
+    /// resume_returned, resume_left, resume_other, resume_err,
+    /// drain_not_now]`.
+    service_resume_steps: Vec<u64>,
 }
 
 /// The zone's #4225 exec-0 handback counters, read through the engine's
@@ -540,6 +546,7 @@ fn zone_handback_counts(
         service_park_clears: counts(&zone.counters.service_park_clears),
         load_outcomes: counts(&zone.counters.load_outcomes),
         host_wanted_take_handbacks: counts(&zone.counters.host_wanted_take_handbacks),
+        service_resume_steps: counts(&zone.counters.service_resume_steps),
     })
 }
 

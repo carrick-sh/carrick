@@ -2493,6 +2493,33 @@ pub struct ZoneCounters {
     /// Records [`ZoneTables::take_host_wanted`] handed over, by their
     /// handback then ([`TakenHandback`], #4225 exec-0).
     pub host_wanted_take_handbacks: [AtomicU64; TakenHandback::COUNT],
+    /// Steps a native service's owner resume took ([`ServiceResumeStep`],
+    /// #4225 exec-0).
+    pub service_resume_steps: [AtomicU64; ServiceResumeStep::COUNT],
+}
+
+/// A step of a native service's owner resume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceResumeStep {
+    BranchNotice = 0,
+    BranchOwnerWait = 1,
+    BranchPark = 2,
+    ResultFailed = 3,
+    ResultCancelled = 4,
+    ResultRefused = 5,
+    ResultOther = 6,
+    FinishExecCancelled = 7,
+    FinishExiting = 8,
+    FinishResult = 9,
+    ResumeReturned = 10,
+    ResumeLeft = 11,
+    ResumeOther = 12,
+    ResumeErr = 13,
+    DrainNotNow = 14,
+}
+
+impl ServiceResumeStep {
+    pub const COUNT: usize = 15;
 }
 
 /// How an EL1 load of a switched-in record ended.
@@ -2616,6 +2643,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             Some(_) => TakenHandback::Other,
         };
         self.counters.host_wanted_take_handbacks[handback as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one owner-resume step (#4225 exec-0): passive.
+    #[cold]
+    pub fn count_service_resume_step(&self, step: ServiceResumeStep) {
+        self.counters.service_resume_steps[step as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one EL1 load (#4225 exec-0): passive.
@@ -9750,6 +9783,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 service_park_clears: _,
                 load_outcomes: _,
                 host_wanted_take_handbacks: _,
+                service_resume_steps: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9980,6 +10014,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.host_wanted_take_handbacks,
             base_offset + ::core::mem::offset_of!(Self, host_wanted_take_handbacks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_resume_steps,
+            base_offset + ::core::mem::offset_of!(Self, service_resume_steps) as u64,
             sink,
         );
     }

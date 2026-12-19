@@ -4019,6 +4019,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     )
                 },
             );
+        let step = |step| self.source.zone.count_service_resume_step(step);
+        step(if notice_wait.is_some() {
+            carrick_sched_core::ServiceResumeStep::BranchNotice
+        } else if wait.is_some() {
+            carrick_sched_core::ServiceResumeStep::BranchOwnerWait
+        } else {
+            carrick_sched_core::ServiceResumeStep::BranchPark
+        });
         let result = if notice_wait.is_some() {
             match self.finish_notice_wait(&request, adapter || checkpoints_owner) {
                 Ok(NoticeFinishOutcome::Resumed(result)) => Ok(result),
@@ -4062,6 +4070,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.record,
             Some(request.identity.sequence.get()),
         );
+        self.source
+            .zone
+            .count_service_resume_step(match (&result, &discharged) {
+                (Ok(NativeResume::Returned(_)), Ok(_)) => {
+                    carrick_sched_core::ServiceResumeStep::ResumeReturned
+                }
+                (Ok(NativeResume::Left(_)), Ok(_)) => {
+                    carrick_sched_core::ServiceResumeStep::ResumeLeft
+                }
+                (Ok(_), Ok(_)) => carrick_sched_core::ServiceResumeStep::ResumeOther,
+                _ => carrick_sched_core::ServiceResumeStep::ResumeErr,
+            });
         match (result, discharged) {
             (Err(error), _) => Some(Err(error)),
             (Ok(_), Err(_)) => Some(Err(NativeProcessError::Stale)),
@@ -5843,6 +5863,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         mut pending: Box<PendingService<'a>>,
     ) -> Result<NativeResume, NativeProcessError> {
         self.service_phase = NativeServicePhase::Completion;
+        self.source.zone.count_service_resume_step(match result {
+            ServiceResult::Failed(_) => carrick_sched_core::ServiceResumeStep::ResultFailed,
+            ServiceResult::Cancelled => carrick_sched_core::ServiceResumeStep::ResultCancelled,
+            ServiceResult::Refused => carrick_sched_core::ServiceResumeStep::ResultRefused,
+            _ => carrick_sched_core::ServiceResumeStep::ResultOther,
+        });
         if pending.request != *request {
             return Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::CompletionRequestMismatch,
@@ -5894,6 +5920,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .exec_fatal_signal
                     .load(core::sync::atomic::Ordering::Acquire) as i32,
             );
+            self.source.zone.count_service_resume_step(
+                carrick_sched_core::ServiceResumeStep::FinishExecCancelled,
+            );
             self.discard_rerun_answers();
             self.release_service_claim(pending.claim)?;
             if group_closing {
@@ -5910,6 +5939,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.cancel_unpublished_fault(request.operation, request.fault_sequence);
         }
         if exiting {
+            self.source
+                .zone
+                .count_service_resume_step(carrick_sched_core::ServiceResumeStep::FinishExiting);
             self.discard_rerun_answers();
             if let (ServiceOperation::Exec { .. }, ServiceResult::ExecPrepared(receipt)) =
                 (request.operation, result)
@@ -5958,6 +5990,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Err(_) => result = ServiceResult::Refused,
             }
         }
+        self.source
+            .zone
+            .count_service_resume_step(carrick_sched_core::ServiceResumeStep::FinishResult);
         self.finish_service_result(request, result, pending, retry_syscall_after_supply)
     }
 

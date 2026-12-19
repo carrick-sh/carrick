@@ -10567,7 +10567,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(result) = self.resume_service() {
             let result = match self.drain_copyout(result) {
                 Ok(result) => result,
-                Err(error) => return self.resume_not_now(error),
+                Err(error) => {
+                    self.source.zone.count_service_resume_step(
+                        carrick_sched_core::ServiceResumeStep::DrainNotNow,
+                    );
+                    return self.resume_not_now(error);
+                }
             };
             match result {
                 NativeResume::NoPending => {}
