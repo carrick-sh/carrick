@@ -46,6 +46,16 @@ pub fn settle_owed_before_switch(
 /// shootdown this CPU owed, and `drained` then reports it. `notify_drained`
 /// wakes the waiters parked on that drain. `pending` reads this CPU's
 /// host-work doorbell word and `ring` crosses to the host for it.
+///
+/// The notification can wake a fault parked on the carrier's reservation
+/// pool, and handing that homed record to the host's completion chain marks
+/// this CPU's task with host work (#4223). The return's own doorbell check
+/// already ran, and only a host boundary drains the chain: a mark left here
+/// stays behind while this CPU runs user code, and the woken thread never
+/// runs. So every notification is followed by its own doorbell check, and a
+/// ring, a host exit, by the invalidation check again. Each further pass
+/// needs a further drain, so the tail ends with the shootdowns posted to
+/// this CPU.
 pub fn settle_user_return<E>(
     mut validate: impl FnMut() -> Result<(), E>,
     mut drained: impl FnMut() -> bool,
@@ -53,13 +63,17 @@ pub fn settle_user_return<E>(
     mut pending: impl FnMut() -> bool,
     mut ring: impl FnMut(),
 ) -> Result<(), E> {
-    // The return's doorbell check already ran before this tail.
-    let _ = (&mut pending, &mut ring);
-    validate()?;
-    if drained() {
+    loop {
+        validate()?;
+        if !drained() {
+            return Ok(());
+        }
         notify_drained();
+        if !pending() {
+            return Ok(());
+        }
+        ring();
     }
-    Ok(())
 }
 
 #[cfg(test)]
