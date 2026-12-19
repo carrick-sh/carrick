@@ -2473,6 +2473,30 @@ pub struct ZoneCounters {
     /// that does not yet route native-owned member forwards through the shared
     /// member-service owner (#4118 P0 #1 / #4125).
     pub native_member_forward_refusals: AtomicU64,
+    /// Native-handback routes of a record whose table entry was
+    /// service-parked when the route began, by how they ended
+    /// ([`ServiceRouteEnd`], #4225 exec-0).
+    pub service_routes: [AtomicU64; ServiceRouteEnd::COUNT],
+}
+
+/// How a native-handback route of a service-parked record ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceRouteEnd {
+    /// The handed-back reference no longer named the table's incarnation.
+    NotLive = 0,
+    /// `needs_native_handback` was false.
+    NotNeeded = 1,
+    /// `place_native_handback` refused it.
+    Refused = 2,
+    Held = 3,
+    Placed = 4,
+    /// The route's table was not the carrier's `zone()` table (counted
+    /// beside its end).
+    OtherTable = 5,
+}
+
+impl ServiceRouteEnd {
+    pub const COUNT: usize = 6;
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -9598,6 +9622,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 el1_cow_invalidations: _,
                 bucket_contentions: _,
                 native_member_forward_refusals: _,
+                service_routes: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9798,6 +9823,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.native_member_forward_refusals,
             base_offset + ::core::mem::offset_of!(Self, native_member_forward_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_routes,
+            base_offset + ::core::mem::offset_of!(Self, service_routes) as u64,
             sink,
         );
     }

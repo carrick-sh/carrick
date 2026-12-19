@@ -85,6 +85,9 @@ struct SoftRunSummary {
     /// EL1's recorded `execve` frames: `(source, elr, x0)`, where source is
     /// `SyscallFrameSource` (1 fresh trap, 4 scheduler saved return, ...).
     exec_syscall_frames: Option<Vec<(u64, u64, u64)>>,
+    /// Native-handback routes of service-parked records, by how they ended:
+    /// `[not_live, not_needed, refused, held, placed, other_table]`.
+    service_routes: Option<Vec<u64>>,
     /// The EL1 adapter's ring pipe/eventfd/epoll wait census
     /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
@@ -301,6 +304,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         exec_zone_resume: None,
         exec_first_stop: None,
         exec_syscall_frames: None,
+        service_routes: None,
         ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
@@ -340,6 +344,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.exec_zone_resume = metrics.exec_zone_resume.map(|resume| format!("{resume:?}"));
             summary.exec_first_stop = metrics.exec_first_stop.map(|stop| format!("{stop:?}"));
             summary.exec_syscall_frames = el1_counters(&run.engine).map(exec_syscall_frames);
+            summary.service_routes = zone_service_routes(&run.engine);
             summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
@@ -471,6 +476,35 @@ fn el1_counters(
     // aligned `EL1_COUNTERS_BASE` for as long as `engine` lives, and every
     // field of `Counters` is an atomic, valid for any bit pattern.
     Some(unsafe { &*ptr.cast::<Counters>() })
+}
+
+/// The zone's native-handback route ends for service-parked records
+/// (#4225 exec-0), read through the engine's mapping of the zone tables.
+fn zone_service_routes(
+    engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
+        carrick_softcpu_aarch64_host::HostBlockRunner,
+    >,
+) -> Option<Vec<u64>> {
+    use carrick_el1_abi::{EL1_ZONE_BASE, ZoneTables};
+    let ptr = carrick_hal::GuestVmBackend::host_ptr(
+        engine.backend(),
+        EL1_ZONE_BASE,
+        size_of::<ZoneTables>(),
+    )?;
+    if ptr.align_offset(align_of::<ZoneTables>()) != 0 {
+        return None;
+    }
+    // SAFETY: the engine's stage 2 maps the zone tables at the aligned
+    // `EL1_ZONE_BASE` for as long as `engine` lives; only their atomic
+    // counters are read.
+    let zone = unsafe { &*ptr.cast::<ZoneTables>() };
+    Some(
+        zone.counters
+            .service_routes
+            .iter()
+            .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+            .collect(),
+    )
 }
 
 fn summary_line(summary: &SoftRunSummary) -> String {
