@@ -205,9 +205,11 @@ pub type SoftRootExecLoad = Box<dyn core::any::Any + Send>;
 enum SoftRootExec {
     #[default]
     Idle,
-    /// The ring adopted the root's successor: its authenticated MM and the
-    /// Kernel half wait for the settlement.
+    /// The ring adopted the root's successor under `receipt`: its
+    /// authenticated MM and the Kernel half wait for the settlement, or
+    /// for the adoption's refusal, which returns the root to `Idle`.
     Adopted {
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
         mm: carrick_hal::exec_owner::AuthenticatedExecMm,
         load: SoftRootExecLoad,
     },
@@ -379,6 +381,7 @@ impl SoftForkStock {
             // successor.
             if let (SoftRootExec::Idle, Some(load)) = (&*root, adoption.attachment) {
                 *root = SoftRootExec::Adopted {
+                    receipt,
                     mm: adoption.mm,
                     load,
                 };
@@ -454,7 +457,9 @@ impl SoftForkStock {
                 // retargeted only after the lane publishes the successor.
                 let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
                 match core::mem::take(&mut *root) {
-                    SoftRootExec::Adopted { mm, load } if mm.successor() == custody.successor() => {
+                    SoftRootExec::Adopted { mm, load, .. }
+                        if mm.successor() == custody.successor() =>
+                    {
                         *root = SoftRootExec::Settled(SoftRootExecSettlement { custody, mm, load });
                         carrick_el1_abi::mark_pending_host_kick(
                             crate::runner::SOFT_ZONE_SLOT.index(),
@@ -480,6 +485,9 @@ impl SoftForkStock {
             .abandon_settling_incarnation(successor.mm(), successor.incarnation());
     }
 
+    /// The ring refused the adoption `receipt` before its commit: the exec
+    /// owner forgets it, and a run root's adoption under it no longer
+    /// waits for a settlement, so the root's next exec adopts afresh.
     pub(super) fn abort_exec_adopted_refusal(
         &self,
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
@@ -488,6 +496,10 @@ impl SoftForkStock {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .abort_adopted_refusal(receipt);
+        let mut root = self.root_exec.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*root, SoftRootExec::Adopted { receipt: adopted, .. } if *adopted == receipt) {
+            *root = SoftRootExec::Idle;
+        }
     }
 
     /// Register the carrier's initial root `(owner, root, context_generation)`
