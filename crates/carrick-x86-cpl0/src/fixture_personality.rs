@@ -1209,12 +1209,11 @@ impl Personality for FixturePersonality {
     fn on_user_return(&mut self, _frame: &mut NativeFrame, _xsave: &mut XsaveArea) {}
 
     fn has_pending_host_work(&mut self, task: &CurrentTask) -> bool {
-        if task.linux.has_pending_host_work() {
-            task.linux.record_completed_with_work();
-            true
-        } else {
-            false
-        }
+        linux_personality::claim_host_work(task, task.linux.has_pending_host_work())
+    }
+
+    fn has_owed_return_work(&mut self, task: &CurrentTask) -> bool {
+        linux_personality::claim_host_work(task, task.linux.has_owed_return_work())
     }
 
     fn handle_unrecognized_call(
