@@ -533,6 +533,55 @@ mod tests {
         table.retained_seq = table.retained_seq.saturating_add(1);
     }
 
+    /// #4242: a slot the shared custody installs is placed and authenticated
+    /// for every soft vCPU when the install returns, as a hardware carrier's
+    /// memslot registration is. The host installs a COW arena chunk and
+    /// publishes a grant in it while it serves one vCPU's doorbell; a
+    /// sibling still running the same MM claims that grant and writes it
+    /// through the copy window before the served vCPU reenters, so no view's
+    /// later refresh may be what makes the frame reachable.
+    #[test]
+    fn a_slot_is_reachable_from_a_running_peer_view_when_its_install_returns() {
+        use carrick_x86_cpl0_host::carrier_memory::{
+            BackingIdentity, CarrierMemory, PreparedBacking,
+        };
+        let backing = |gpa: u64, len: usize, tag: u64| {
+            let tag = core::num::NonZeroU64::new(tag).expect("tag");
+            PreparedBacking {
+                extent: Arc::new(BackingExtent::private(FrameGpa::new(gpa), len).expect("backing")),
+                identity: BackingIdentity {
+                    frame_id: tag,
+                    mapping_id: tag,
+                    owner_generation: tag,
+                    inventory_revision: tag,
+                },
+            }
+        };
+        let vm = SoftVm::new();
+        let mut custody = CarrierMemory::new(vm.clone()).expect("custody");
+        custody
+            .install(&[backing(ROOT_GPA, 2 * 4096, 1)])
+            .expect("root slot");
+        // The peer entered once, publishing and placing what was installed.
+        SoftVm::publish_backings(RetainedCarrierSlots::new(&custody).expect("slots"))
+            .expect("entry publication");
+        let mut peer = SoftCarrierMemory::new(&vm, ROOT_GPA).expect("peer view");
+        // The other vCPU's doorbell service installs a fresh chunk. Neither
+        // vCPU stops or reenters before the peer writes the chunk's frame.
+        custody
+            .install(&[backing(CHILD_GPA, 4096, 2)])
+            .expect("chunk slot");
+        let probe = [0xa5_u8; 8];
+        peer.write_host_bytes(FrameGpa::new(CHILD_GPA), BOOT_GENERATION, &probe)
+            .expect("#4242: the installed chunk is unreachable until some vCPU reenters");
+        let written = custody
+            .retained_backings()
+            .find(|extent| extent.base == FrameGpa::new(CHILD_GPA))
+            .and_then(|extent| extent.read_unpublished(CHILD_GPA, probe.len()).ok())
+            .expect("chunk host bytes");
+        assert_eq!(written, probe, "the write lands in the chunk's own backing");
+    }
+
     /// #3751: the soft carrier's slot limit is not a table it invented, and
     /// the placement refresh serves every slot the shared custody installs:
     /// far more than the old 64-segment table, with slot ids high in the
