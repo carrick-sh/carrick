@@ -2942,3 +2942,30 @@ fn soft_run_non_last_thread_raw_exit_during_fork() {
         "must execute through the shared executor pool: {record}"
     );
 }
+
+/// A run root's host-routed `MAP_FIXED` anonymous mmap of a free page maps
+/// it (mmap(2)): the root writes the page and goes on. The predecessor of
+/// the #4225 root exec witnesses (`a64_root_exec.c`, mode
+/// `root_exec_release`) maps 0x5a000000 this way before its exec. Red on
+/// main at 9f8875b1d4 if soft A64's host alias for that page cannot sync
+/// its stage-1 tables (the `aarch64::alias_cleanup` fatal with
+/// `UnresolvedArena(0x5a000000)`, canary runs 50419895676 and 50419910956).
+/// The exec after it is not this witness's: only the marker after the
+/// page's first write and the absence of a carrier fatal are asserted.
+#[test]
+fn soft_run_root_fixed_anonymous_mmap_of_a_free_page_maps_it() {
+    let rootfs = fixture_rootfs("a64_root_exec.c", "root_exec_release");
+    compile_fixture_into(
+        rootfs.path(),
+        "a64_root_exec_successor.c",
+        "root_exec_successor",
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/root_exec_release", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(
+        stderr.contains("MARK release_page_touched") && !stderr.contains("carrick fatal"),
+        "the root's MAP_FIXED page at 0x5a000000 must map and take a write: \
+         status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}
