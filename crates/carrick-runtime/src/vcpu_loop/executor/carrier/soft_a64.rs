@@ -2016,7 +2016,7 @@ impl SoftA64ExitService {
                         crate::vcpu_loop::zone::IpcResumeOutcome::OwnerMemory {
                             request,
                             pending,
-                            outcome,
+                            action,
                         } => {
                             let driven = crate::vcpu_loop::zone::drive_ipc_route(
                                 &dispatcher,
@@ -2031,7 +2031,7 @@ impl SoftA64ExitService {
                                 request,
                                 crate::vcpu_loop::zone::IpcHandbackRoute::OwnerMemory {
                                     pending,
-                                    outcome,
+                                    action,
                                 },
                                 &mut self.external_signals,
                             )
