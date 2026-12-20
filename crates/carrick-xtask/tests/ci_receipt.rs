@@ -6366,3 +6366,355 @@ else:
         .unwrap();
     assert!(!pr.status.success());
 }
+
+mod retired_full_path_gate_tests {
+    use super::*;
+
+    const PR4143_RECORD_NAME: &str =
+        "carrick_vmm_kvm--trap_engine--execve_tests--execve_into_clears_gprs.toml";
+    const PR4143_RECORD_TOML: &str = include_str!(
+        "../../../.github/retired-tests/carrick_vmm_kvm--trap_engine--execve_tests--execve_into_clears_gprs.toml"
+    );
+    const PR4143_OLD: &str = "carrick_vmm_kvm::trap_engine::execve_tests::execve_into_clears_gprs";
+    const PR4143_NEW: &str =
+        "carrick_vmm_kvm::kvm_aarch64_engine::execve_tests::execve_into_clears_gprs";
+    const KVM_MANIFEST: &str = "[package]\nname = \"carrick-vmm-kvm\"\nversion = \"0.0.0\"\n\n\
+        [lib]\nname = \"carrick_vmm_kvm\"\npath = \"src/lib.rs\"\n\n\
+        [package.metadata.carrick.test-lanes]\n\"*\" = \"kvm\"\n";
+    const CPL0_INITIAL_MM_MACRO: &str = "\
+macro_rules! reservation_shape_witness {
+    ($name:ident) => {
+        #[test]
+        fn $name() {}
+    };
+}
+reservation_shape_witness!(production_mprotect_commits_inside_a_gib_noreserve_reservation);
+";
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn kvm_receipt(head: &str, started: &[&str]) -> AcceptReceipt {
+        let mut s = step("kvm-tests", true, &[]);
+        s.command = "cargo test -p carrick-vmm-kvm --lib".into();
+        s.started_tests = started.iter().map(|t| (*t).to_owned()).collect();
+        s.finished_binaries = vec!["carrick_vmm_kvm".into()];
+        let mut r = receipt(vec![s]);
+        r.head = head.to_owned();
+        r.phase = "host".into();
+        r.profile = "kvm".into();
+        r.overall = "PASS".into();
+        r
+    }
+
+    fn run_kvm_gate(cand_files: &[(&str, &str)], cand_started: &[&str]) -> std::process::Output {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        write(&repo, "crates/carrick-vmm-kvm/Cargo.toml", KVM_MANIFEST);
+        write(
+            &repo,
+            "crates/carrick-vmm-kvm/src/lib.rs",
+            "#[cfg(target_arch = \"aarch64\")]\npub mod trap_engine;\n",
+        );
+        write(
+            &repo,
+            "crates/carrick-vmm-kvm/src/trap_engine.rs",
+            "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+        );
+        write(
+            &repo,
+            "crates/carrick-vmm-kvm/tests/cpl0_initial_mm.rs",
+            CPL0_INITIAL_MM_MACRO,
+        );
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::remove_file(repo.join("crates/carrick-vmm-kvm/src/trap_engine.rs")).unwrap();
+        write(
+            &repo,
+            &format!("{RETIRED_TESTS_DIR}/{PR4143_RECORD_NAME}"),
+            PR4143_RECORD_TOML,
+        );
+        for (rel, body) in cand_files {
+            write(&repo, rel, body);
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "candidate"]);
+        let candidate_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        let base_receipt_path = temp.path().join("base-receipt.json");
+        std::fs::write(
+            &base_receipt_path,
+            serde_json::to_vec(&kvm_receipt(&base_sha, &[PR4143_OLD])).unwrap(),
+        )
+        .unwrap();
+
+        let cand_dir = temp.path().join("cand");
+        let artifact = cand_dir.join(format!("receipt-kvm-{candidate_sha}-1"));
+        std::fs::create_dir_all(&artifact).unwrap();
+        std::fs::write(
+            artifact.join("receipt.json"),
+            serde_json::to_vec(&kvm_receipt(&candidate_sha, cand_started)).unwrap(),
+        )
+        .unwrap();
+
+        let api_fixture = temp.path().join("api.json");
+        std::fs::write(
+            &api_fixture,
+            serde_json::to_vec(&[serde_json::json!({
+                "id": 4143,
+                "event": "push",
+                "head_branch": "main",
+                "head_sha": base_sha,
+                "path": ".github/workflows/kernel-runtime.yml",
+                "status": "completed",
+                "repository": {"full_name": "carrick-sh/carrick"},
+                "head_repository": {"full_name": "carrick-sh/carrick"},
+                "artifacts": [
+                    {"name": format!("receipt-kvm-{base_sha}-1"), "expired": false}
+                ]
+            })])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        carrick_test_support::executable::write_executable(
+            bin.join("gh"),
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args[:2] == ["run", "download"]:
+    dest = pathlib.Path(args[args.index("--dir") + 1])
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(os.environ["BASE_RECEIPT_FILE"], dest / "receipt.json")
+    raise SystemExit(0)
+rows = json.loads(pathlib.Path(os.environ["RECEIPT_API_FIXTURE"]).read_text())
+endpoint = args[-1]
+if "/runs?head_sha=" in endpoint:
+    sha = endpoint.split("head_sha=")[1].split("&")[0]
+    print(json.dumps({"workflow_runs": [r for r in rows if r["head_sha"] == sha]}))
+elif "/artifacts?" in endpoint:
+    rid = int(endpoint.split("/runs/")[1].split("/")[0])
+    row = next(r for r in rows if r["id"] == rid)
+    print(json.dumps({"artifacts": row["artifacts"]}))
+else:
+    raise SystemExit(f"unexpected gh invocation: {args}")
+"#,
+        );
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let dl_dir = temp.path().join("dl");
+
+        Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+            .current_dir(&repo)
+            .args(["ci-receipt", "gate", "--lane", "kvm"])
+            .args(["--base-sha", &base_sha, "--candidate-dir"])
+            .arg(&cand_dir)
+            .args(["--candidate-sha", &candidate_sha, "--run-attempt", "1"])
+            .arg("--download-dir")
+            .arg(&dl_dir)
+            .args(["--wait-minutes", "0"])
+            .env("PATH", &path_env)
+            .env("RECEIPT_API_FIXTURE", &api_fixture)
+            .env("BASE_RECEIPT_FILE", &base_receipt_path)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn pr4143_moved_test_with_only_replaced_by_present_passes_ci_receipt_gate() {
+        let out = run_kvm_gate(
+            &[
+                (
+                    "crates/carrick-vmm-kvm/src/lib.rs",
+                    "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n",
+                ),
+                (
+                    "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                    "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {\n        eprintln!(\"SKIP execve_into_clears_gprs: no /dev/kvm\");\n    }\n}\n",
+                ),
+            ],
+            &[PR4143_NEW],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "moved retired test must pass ci-receipt gate\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(stdout.contains("0 NEW"), "stdout={stdout}");
+    }
+
+    #[test]
+    fn pr4143_retired_test_still_present_at_full_path_is_caught_by_ci_receipt_gate() {
+        let moved_engine = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n";
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "direct_still_present",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n#[cfg(target_arch = \"aarch64\")]\npub mod trap_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/trap_engine.rs",
+                        "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "macro_arg_at_root_prefix",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\nmacro_rules! make_execve {\n    ($n:ident) => { mod trap_engine { mod execve_tests { #[test] fn $n() {} } } };\n}\nmake_execve!(execve_into_clears_gprs);\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                ],
+            ),
+            (
+                "macro_body_hardcoded_invoked_at_module_prefix",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\npub mod trap_engine;\nmacro_rules! make_execve {\n    () => { mod execve_tests { #[test] fn execve_into_clears_gprs() {} } };\n}\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/trap_engine.rs",
+                        "crate::make_execve!();\n",
+                    ),
+                ],
+            ),
+            (
+                "included_macro_at_module_prefix",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\npub mod trap_engine;\nmacro_rules! make_execve {\n    ($n:ident) => { mod execve_tests { #[test] fn $n() {} } };\n}\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/trap_engine.rs",
+                        "include!(\"gen_execve.rs\");\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/gen_execve.rs",
+                        "crate::make_execve!(execve_into_clears_gprs);\n",
+                    ),
+                ],
+            ),
+        ];
+        for (name, files) in cases {
+            let out = run_kvm_gate(files, &[PR4143_NEW]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{name}: retired test still present must fail\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                stderr.contains("still exists in candidate source"),
+                "{name}: expected still-exists error\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn tree_has_test_respects_target_module_and_macro_prefix_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.0.0\"\n[[test]]\nname = \"my-target\"\npath = \"tests/my_target.rs\"\n",
+        );
+        write(
+            root,
+            "crates/demo/src/lib.rs",
+            "mod a;\nmod b;\nmacro_rules! mk { ($n:ident) => { #[test] fn $n() {} }; }\n",
+        );
+        write(
+            root,
+            "crates/demo/src/a.rs",
+            "mod inner {\n    crate::mk!(target_fn);\n}\n",
+        );
+        write(root, "crates/demo/src/b.rs", "#[test]\nfn target_fn() {}\n");
+        write(root, "crates/demo/tests/foo.rs", "#[test]\nfn gone() {}\n");
+        write(
+            root,
+            "crates/demo/tests/other.rs",
+            "#[test]\nfn kept() {}\n",
+        );
+        write(
+            root,
+            "crates/demo/tests/my_target.rs",
+            "#[test]\nfn hyphenated() {}\n",
+        );
+
+        assert!(tree_has_test(root, "demo", "a::inner::target_fn").unwrap());
+        assert!(!tree_has_test(root, "demo", "c::inner::target_fn").unwrap());
+        assert!(!tree_has_test(root, "demo", "a::target_fn").unwrap());
+        assert!(!tree_has_test(root, "demo", "b::inner::target_fn").unwrap());
+        assert!(tree_has_test(root, "demo", "b::target_fn").unwrap());
+        assert!(!tree_has_test(root, "demo", "target_fn").unwrap());
+        assert!(tree_has_test(root, "foo", "gone").unwrap());
+        assert!(!tree_has_test(root, "other", "gone").unwrap());
+        assert!(tree_has_test(root, "my_target", "hyphenated").unwrap());
+
+        // An unlinked macro_rules! definition with no invocation generates no test.
+        let idle = tempfile::tempdir().unwrap();
+        write(
+            idle.path(),
+            "crates/demo/src/lib.rs",
+            "macro_rules! unused { () => { #[test] fn gone() {} }; }\n",
+        );
+        assert!(!tree_has_test(idle.path(), "demo", "gone").unwrap());
+        assert!(!tree_has_test(idle.path(), "demo", "sub::gone").unwrap());
+
+        // An unresolved `mod` declaration inside the target refuses retirement.
+        let missing_mod = tempfile::tempdir().unwrap();
+        write(
+            missing_mod.path(),
+            "crates/demo/src/lib.rs",
+            "mod missing;\n",
+        );
+        let err = tree_has_test(missing_mod.path(), "demo", "missing::gone").unwrap_err();
+        assert!(err.to_string().contains("cannot resolve"), "{err}");
+    }
+}
