@@ -544,6 +544,18 @@ impl DispatchOutcome {
         }
     }
 
+    /// Extract an immediate effect-admission cancellation (`OwnerCancelled`),
+    /// leaving every other outcome untouched in `Err(self)`.
+    #[allow(clippy::result_large_err)]
+    pub fn into_owner_cancellation(
+        self,
+    ) -> Result<crate::kernel::continuation::OwnerWaitCancellation, Self> {
+        match self {
+            Self::OwnerCancelled(cancellation) => Ok(cancellation),
+            other => Err(other),
+        }
+    }
+
     /// Classify any retryable contention outcome (`IpcLockContended`,
     /// `OwnerMemorySupply` / `OwnerMemoryWait` / `OwnerPhysicalWait`, or
     /// suspended copy-in/output) into a single [`DispatchContention`], leaving
@@ -1884,6 +1896,21 @@ mod owner_memory_action_tests {
                 .expect_err("non-owner dispatch outcome must not lower to OwnerMemoryAction");
             assert_eq!(format!("{returned:?}"), expected);
         }
+
+        for cancellation in [
+            crate::kernel::continuation::OwnerWaitCancellation::GroupExit,
+            crate::kernel::continuation::OwnerWaitCancellation::NativeFatal,
+            crate::kernel::continuation::OwnerWaitCancellation::Carrier,
+        ] {
+            assert_eq!(
+                DispatchOutcome::OwnerCancelled(cancellation).into_owner_cancellation(),
+                Ok(cancellation)
+            );
+        }
+        assert!(matches!(
+            DispatchOutcome::Returned { value: 42 }.into_owner_cancellation(),
+            Err(DispatchOutcome::Returned { value: 42 })
+        ));
     }
 
     #[test]

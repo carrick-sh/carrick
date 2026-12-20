@@ -2102,6 +2102,14 @@ pub(super) enum IpcHandbackRoute {
         pending: host_ipc::RetainedIpcOperation,
         action: carrick_kernel::dispatch::OwnerMemoryAction,
     },
+    /// Effect admission was refused because the process is cancelling; retain
+    /// the exact IPC operation so `finish_owner_cancellation` releases its pin
+    /// before native exit (`binding.rs:3436-3438`), keeping main's behaviour on
+    /// HVF while `drive_ipc_route` keeps its existing refusal.
+    Cancelled {
+        pending: host_ipc::RetainedIpcOperation,
+        cancellation: carrick_kernel::kernel::continuation::OwnerWaitCancellation,
+    },
     /// The call must keep waiting: park the thread with its owned operation.
     Park(IpcPark),
 }
@@ -2315,12 +2323,20 @@ pub(super) fn ipc_route(
         host_ipc::IpcHostOutcome::OwnerMemory { token, outcome } => {
             let pending = host_ipc::RetainedIpcOperation::new(context.kernel(), token)
                 .map_err(|error| ipc_error("retain owner copyout", error))?;
-            let action = (*outcome).into_owner_memory_action().map_err(|other| {
-                RuntimeError::Configuration(format!(
-                    "unexpected IPC owner-memory outcome: {other:?}"
-                ))
-            })?;
-            IpcHandbackRoute::OwnerMemory { pending, action }
+            match (*outcome).into_owner_memory_action() {
+                Ok(action) => IpcHandbackRoute::OwnerMemory { pending, action },
+                Err(other) => match other.into_owner_cancellation() {
+                    Ok(cancellation) => IpcHandbackRoute::Cancelled {
+                        pending,
+                        cancellation,
+                    },
+                    Err(unexpected) => {
+                        return Err(RuntimeError::Configuration(format!(
+                            "unexpected IPC owner-memory outcome: {unexpected:?}"
+                        )));
+                    }
+                },
+            }
         }
         host_ipc::IpcHostOutcome::Blocked {
             token,
@@ -2403,6 +2419,13 @@ impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
                 self.pending_ipc_owner = Some(pending);
                 Ok(action.into_dispatch_outcome())
             }
+            IpcHandbackRoute::Cancelled {
+                pending,
+                cancellation,
+            } => {
+                self.pending_ipc_owner = Some(pending);
+                Ok(DispatchOutcome::OwnerCancelled(cancellation))
+            }
             IpcHandbackRoute::Restart => Err(RuntimeError::Configuration(
                 "retained IPC copyout restarted its operation".to_owned(),
             )),
@@ -2436,6 +2459,10 @@ pub(super) enum IpcParkDriveOutcome {
     OwnerMemory {
         pending: host_ipc::RetainedIpcOperation,
         action: carrick_kernel::dispatch::OwnerMemoryAction,
+    },
+    Cancelled {
+        pending: host_ipc::RetainedIpcOperation,
+        cancellation: carrick_kernel::kernel::continuation::OwnerWaitCancellation,
     },
 }
 
@@ -2604,6 +2631,15 @@ pub(super) fn drive_ipc_park_loop<E: ThreadedEngine>(
                     IpcHandbackRoute::OwnerMemory { pending, action } => {
                         return Ok(IpcParkDriveOutcome::OwnerMemory { pending, action });
                     }
+                    IpcHandbackRoute::Cancelled {
+                        pending,
+                        cancellation,
+                    } => {
+                        return Ok(IpcParkDriveOutcome::Cancelled {
+                            pending,
+                            cancellation,
+                        });
+                    }
                     IpcHandbackRoute::Restart => {
                         return Err(RuntimeError::Configuration(
                             "IPC continuation restarted after taking effect".to_owned(),
@@ -2683,6 +2719,15 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                     }
                     IpcParkDriveOutcome::OwnerMemory { pending, action } => {
                         route = IpcHandbackRoute::OwnerMemory { pending, action };
+                    }
+                    IpcParkDriveOutcome::Cancelled {
+                        pending,
+                        cancellation,
+                    } => {
+                        route = IpcHandbackRoute::Cancelled {
+                            pending,
+                            cancellation,
+                        };
                     }
                 }
             }
@@ -2910,6 +2955,19 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                     ));
                 }
             }
+            IpcHandbackRoute::Cancelled {
+                pending,
+                cancellation,
+            } => {
+                // Keep main's existing drive_ipc_route refusal for an
+                // immediate OwnerCancelled copyout refusal while releasing its
+                // retained IPC operation.
+                drop(pending);
+                return Err(RuntimeError::Configuration(format!(
+                    "unexpected IPC owner-memory outcome: {:?}",
+                    DispatchOutcome::OwnerCancelled(cancellation)
+                )));
+            }
         }
     }
 }
@@ -2924,6 +2982,13 @@ pub(super) enum IpcResumeOutcome {
         request: SyscallRequest,
         pending: host_ipc::RetainedIpcOperation,
         action: carrick_kernel::dispatch::OwnerMemoryAction,
+    },
+    /// Effect admission refused with `OwnerCancelled`; retain the exact IPC
+    /// operation so HVF's handler releases its pin before native exit.
+    Cancelled {
+        request: SyscallRequest,
+        pending: host_ipc::RetainedIpcOperation,
+        cancellation: carrick_kernel::kernel::continuation::OwnerWaitCancellation,
     },
     /// The operation re-parked on the zone wait queue in `record`.
     Parked {
@@ -3205,6 +3270,14 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
             pending,
             action,
         }),
+        IpcHandbackRoute::Cancelled {
+            pending,
+            cancellation,
+        } => Ok(IpcResumeOutcome::Cancelled {
+            request,
+            pending,
+            cancellation,
+        }),
         // At the SVC with the original registers: the call runs
         // again after any handler (it took no effect).
         IpcHandbackRoute::Restart => Ok(IpcResumeOutcome::Ready),
@@ -3231,6 +3304,14 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
                     action,
                 })
             }
+            IpcParkDriveOutcome::Cancelled {
+                pending,
+                cancellation,
+            } => Ok(IpcResumeOutcome::Cancelled {
+                request,
+                pending,
+                cancellation,
+            }),
             IpcParkDriveOutcome::Parked {
                 state,
                 record,
@@ -3341,6 +3422,21 @@ where
                 }
                 self.state.pending_ipc_owner = Some(pending);
                 self.route_outcome(engine, control, frame, action.into_dispatch_outcome())
+            }
+            IpcParkDriveOutcome::Cancelled {
+                pending,
+                cancellation,
+            } => {
+                if matches!(exit, ZoneExit::El0) {
+                    self.state.ipc_user_return = Some(request);
+                }
+                self.state.pending_ipc_owner = Some(pending);
+                self.route_outcome(
+                    engine,
+                    control,
+                    frame,
+                    DispatchOutcome::OwnerCancelled(cancellation),
+                )
             }
         }
     }
@@ -3495,6 +3591,38 @@ where
                             .map(Some)
                     }
                 }
+            }
+            IpcResumeOutcome::Cancelled {
+                request,
+                pending,
+                cancellation,
+            } => {
+                let scheduler = self
+                    .kernel
+                    .hvpatch_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.continuation_services(context.kernel()).0);
+                drive_ipc_route(
+                    &self.kernel.dispatcher,
+                    &context,
+                    scheduler.as_ref(),
+                    self.state.this_tid,
+                    self.state.zone_mm,
+                    generation,
+                    engine,
+                    self.state.guest_execution.as_mut(),
+                    carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
+                    request,
+                    IpcHandbackRoute::Cancelled {
+                        pending,
+                        cancellation,
+                    },
+                    &mut self.state.external_signals,
+                )?;
+                Err(RuntimeError::Configuration(
+                    "cancelled IPC resume unexpectedly completed in drive_ipc_route".to_owned(),
+                )
+                .into())
             }
             IpcResumeOutcome::Parked {
                 state,
@@ -4755,6 +4883,7 @@ mod ipc_tests {
                 }
             },
             IpcHandbackRoute::Complete(_)
+            | IpcHandbackRoute::Cancelled { .. }
             | IpcHandbackRoute::Restart
             | IpcHandbackRoute::Park(_) => None,
         };
@@ -4804,10 +4933,14 @@ mod ipc_tests {
     /// as `RuntimeError::Configuration`.
     #[test]
     fn ipc_route_routes_owner_cancelled_copyout_refusal_preserving_pending_op() {
+        use carrick_hal::threaded::NativeOwnerWaitOrigin;
+        use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
+
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let (dispatcher, context, this_tid) = dispatcher_and_context();
         let mm_raw = context.shared().mm().id().raw();
-        let (_owner, _object, token) = pipe_read_operation(&context, mm_raw, 0x71_1020, None);
+        let (owner, _object, token) = pipe_read_operation(&context, mm_raw, 0x71_1020, None);
+        let raw = token.into_raw();
         let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
 
         let route = ipc_route(
@@ -4815,18 +4948,66 @@ mod ipc_tests {
             &context,
             this_tid,
             host_ipc::IpcHostOutcome::OwnerMemory {
-                token,
+                token: IpcOpToken::from_raw(raw),
                 outcome: Box::new(DispatchOutcome::OwnerCancelled(
-                    carrick_kernel::kernel::continuation::OwnerWaitCancellation::NativeFatal,
+                    OwnerWaitCancellation::NativeFatal,
                 )),
             },
             None,
             &mut producer,
+        )
+        .expect("ipc_route must not reject OwnerCancelled as Configuration error");
+
+        let IpcHandbackRoute::Cancelled {
+            pending,
+            cancellation,
+        } = route
+        else {
+            panic!("OwnerCancelled must route to IpcHandbackRoute::Cancelled");
+        };
+        assert_eq!(cancellation, OwnerWaitCancellation::NativeFatal);
+        assert!(
+            pending.object().is_ok(),
+            "Cancelled route must retain pending IPC operation until finish_owner_cancellation drops it"
+        );
+
+        // drive_ipc_route keeps main's existing refusal on OwnerCancelled and
+        // releases the retained IPC operation.
+        let mut engine = super::super::tests::CrashCaptureTestEngine::default();
+        let request = SyscallRequest::new(
+            63,
+            carrick_observability::compat::SyscallArgs([3, 0x71_1020, 6, 0, 0, 0]),
+        );
+        let err = match drive_ipc_route(
+            &dispatcher,
+            &context,
+            None,
+            this_tid,
+            Some(mm_raw),
+            11,
+            &mut engine,
+            None,
+            NativeOwnerWaitOrigin::HostTrap,
+            request,
+            IpcHandbackRoute::Cancelled {
+                pending,
+                cancellation,
+            },
+            &mut producer,
+        ) {
+            Ok(_) => panic!("drive_ipc_route must keep main's OwnerCancelled refusal"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            "configuration refused: unexpected IPC owner-memory outcome: OwnerCancelled(NativeFatal)"
         );
         assert!(
-            route.is_ok(),
-            "ipc_route must not reject OwnerCancelled as Configuration error: {:?}",
-            route.err()
+            owner
+                .region()
+                .operation(&IpcOpToken::from_raw(raw))
+                .is_err(),
+            "drive_ipc_route refusing OwnerCancelled must release the IPC arena slot and pin"
         );
     }
 
