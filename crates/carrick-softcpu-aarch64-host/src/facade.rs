@@ -7,6 +7,7 @@
 //! GPA translation, execute-permission enforcement, extent-backed code-page
 //! generation tracking, and `HVC #2` `Aarch64SyscallMailbox` transport.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
@@ -729,6 +730,315 @@ struct Stage2Window {
     access: HostAccess,
 }
 
+const FRAME_CACHE_SLOTS: usize = 256;
+
+/// `Send`-safe cached copy of [`Stage2Window`] (`host` stored as `usize`).
+#[derive(Clone, Copy)]
+struct CachedWindow {
+    start: u64,
+    end: u64,
+    host: usize,
+    default_perms: MemPerms,
+    shared: bool,
+    access: HostAccess,
+}
+
+impl CachedWindow {
+    const EMPTY: Self = Self {
+        start: 0,
+        end: 0,
+        host: 0,
+        default_perms: MemPerms {
+            read: false,
+            write: false,
+            exec: false,
+        },
+        shared: false,
+        access: HostAccess::Opaque,
+    };
+
+    fn from_window(window: Stage2Window) -> Self {
+        Self {
+            start: window.start,
+            end: window.end,
+            host: window.host.as_ptr() as usize,
+            default_perms: window.default_perms,
+            shared: window.shared,
+            access: window.access,
+        }
+    }
+
+    fn to_window(self) -> Option<Stage2Window> {
+        Some(Stage2Window {
+            start: self.start,
+            end: self.end,
+            host: NonNull::new(self.host as *mut u8)?,
+            default_perms: self.default_perms,
+            shared: self.shared,
+            access: self.access,
+        })
+    }
+
+    fn covers(self, gpa: u64, len: usize) -> bool {
+        if gpa < self.start {
+            return false;
+        }
+        if len == 0 {
+            // Strictly `<`: at `gpa == self.end` an adjacent window may start at `gpa`,
+            // so `installed_at_or_below` must decide which window answers.
+            return gpa < self.end;
+        }
+        u64::try_from(len)
+            .ok()
+            .and_then(|n| gpa.checked_add(n))
+            .is_some_and(|end| end <= self.end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedCodeState {
+    Unchecked,
+    Unauthenticated,
+    Data,
+    Code(CodeGeneration),
+}
+
+#[derive(Clone, Copy)]
+struct CachedFrame {
+    frame_gpa: u64,
+    window_epoch: u64,
+    perms_epoch: u64,
+    code_epoch: u64,
+    window: CachedWindow,
+    perms: MemPerms,
+    code_state: CachedCodeState,
+}
+
+impl CachedFrame {
+    const EMPTY: Self = Self {
+        frame_gpa: 0,
+        window_epoch: 0,
+        perms_epoch: 0,
+        code_epoch: 0,
+        window: CachedWindow::EMPTY,
+        perms: MemPerms {
+            read: false,
+            write: false,
+            exec: false,
+        },
+        code_state: CachedCodeState::Unchecked,
+    };
+}
+
+/// Generation-stamped O(1) lookup cache in front of [`SoftStage2`]'s
+/// `CarrierCore` window map, `page_perms` map, and `ExtentTable`.
+///
+/// Epoch `0` fails closed to uncached backing lookups, so saturation can
+/// never alias an earlier mapping, permission override, or code incarnation.
+struct Stage2LookupCache {
+    window_epoch: u64,
+    perms_epoch: u64,
+    last_window: Cell<Option<(u64, CachedWindow)>>,
+    frames: Box<[Cell<CachedFrame>]>,
+    #[cfg(test)]
+    window_probes: Cell<u64>,
+    #[cfg(test)]
+    perms_probes: Cell<u64>,
+}
+
+impl Stage2LookupCache {
+    fn new() -> Self {
+        Self {
+            window_epoch: 1,
+            perms_epoch: 1,
+            last_window: Cell::new(None),
+            frames: vec![Cell::new(CachedFrame::EMPTY); FRAME_CACHE_SLOTS].into_boxed_slice(),
+            #[cfg(test)]
+            window_probes: Cell::new(0),
+            #[cfg(test)]
+            perms_probes: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn slot_index(frame_gpa: u64) -> usize {
+        const { assert!(FRAME_CACHE_SLOTS == 256) };
+        // Fibonacci hash avoids collapsing power-of-two window strides (e.g. 1 MiB / 2 MiB)
+        // onto the same direct-mapped cache slot.
+        ((frame_gpa >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    }
+
+    #[inline]
+    fn invalidate_windows(&mut self) {
+        self.window_epoch = self.window_epoch.checked_add(1).unwrap_or(0);
+        self.last_window.set(None);
+    }
+
+    #[inline]
+    fn invalidate_perms(&mut self) {
+        self.perms_epoch = self.perms_epoch.checked_add(1).unwrap_or(0);
+    }
+
+    #[inline]
+    fn invalidate_frame(&mut self, frame_gpa: u64) {
+        self.frames[Self::slot_index(frame_gpa)].set(CachedFrame::EMPTY);
+    }
+
+    #[inline]
+    fn lookup_window(&self, gpa: u64, len: usize) -> Option<Stage2Window> {
+        let wep = self.window_epoch;
+        if wep == 0 {
+            return None;
+        }
+        if let Some((ep, cached)) = self.last_window.get()
+            && ep == wep
+            && cached.covers(gpa, len)
+        {
+            return cached.to_window();
+        }
+        let frame_gpa = gpa & !(GUEST_PAGE_BYTES - 1);
+        let entry = self.frames[Self::slot_index(frame_gpa)].get();
+        if entry.window_epoch == wep && entry.window.covers(gpa, len) {
+            self.last_window.set(Some((wep, entry.window)));
+            return entry.window.to_window();
+        }
+        None
+    }
+
+    #[inline]
+    fn record_last_window(&self, window: Stage2Window) {
+        let wep = self.window_epoch;
+        if wep == 0 {
+            return;
+        }
+        self.last_window
+            .set(Some((wep, CachedWindow::from_window(window))));
+    }
+
+    #[inline]
+    fn record_window(&self, frame_gpa: u64, window: Stage2Window) {
+        let wep = self.window_epoch;
+        if wep == 0 {
+            return;
+        }
+        let cw = CachedWindow::from_window(window);
+        self.last_window.set(Some((wep, cw)));
+        if frame_gpa >= cw.start && frame_gpa < cw.end {
+            let slot = &self.frames[Self::slot_index(frame_gpa)];
+            let cur = slot.get();
+            if cur.frame_gpa != frame_gpa || cur.window_epoch != wep {
+                slot.set(CachedFrame {
+                    frame_gpa,
+                    window_epoch: wep,
+                    perms_epoch: 0,
+                    code_epoch: 0,
+                    window: cw,
+                    perms: cw.default_perms,
+                    code_state: CachedCodeState::Unchecked,
+                });
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_perms(&self, frame_gpa: u64) -> Option<MemPerms> {
+        let (wep, pep) = (self.window_epoch, self.perms_epoch);
+        if wep == 0 || pep == 0 {
+            return None;
+        }
+        let entry = self.frames[Self::slot_index(frame_gpa)].get();
+        (entry.frame_gpa == frame_gpa && entry.window_epoch == wep && entry.perms_epoch == pep)
+            .then_some(entry.perms)
+    }
+
+    #[inline]
+    fn record_perms(&self, frame_gpa: u64, window: Stage2Window, perms: MemPerms) {
+        let (wep, pep) = (self.window_epoch, self.perms_epoch);
+        if wep == 0 || pep == 0 {
+            return;
+        }
+        let slot = &self.frames[Self::slot_index(frame_gpa)];
+        let cur = slot.get();
+        if cur.frame_gpa == frame_gpa && cur.window_epoch == wep && cur.perms_epoch == pep {
+            return;
+        }
+        slot.set(CachedFrame {
+            frame_gpa,
+            window_epoch: wep,
+            perms_epoch: pep,
+            code_epoch: 0,
+            window: CachedWindow::from_window(window),
+            perms,
+            code_state: CachedCodeState::Unchecked,
+        });
+    }
+
+    #[inline]
+    fn lookup_frame_with_code(
+        &self,
+        frame_gpa: u64,
+        code_epoch: u64,
+    ) -> Option<(Stage2Window, MemPerms, CachedCodeState)> {
+        let (wep, pep) = (self.window_epoch, self.perms_epoch);
+        if wep == 0 || pep == 0 || code_epoch == 0 {
+            return None;
+        }
+        let entry = self.frames[Self::slot_index(frame_gpa)].get();
+        if entry.frame_gpa == frame_gpa
+            && entry.window_epoch == wep
+            && entry.perms_epoch == pep
+            && entry.code_epoch == code_epoch
+            && entry.code_state != CachedCodeState::Unchecked
+        {
+            Some((entry.window.to_window()?, entry.perms, entry.code_state))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record_frame_with_code(
+        &self,
+        frame_gpa: u64,
+        code_epoch: u64,
+        window: Stage2Window,
+        perms: MemPerms,
+        code_state: CachedCodeState,
+    ) {
+        let (wep, pep) = (self.window_epoch, self.perms_epoch);
+        if wep == 0 || pep == 0 || code_epoch == 0 {
+            return;
+        }
+        let cw = CachedWindow::from_window(window);
+        self.last_window.set(Some((wep, cw)));
+        self.frames[Self::slot_index(frame_gpa)].set(CachedFrame {
+            frame_gpa,
+            window_epoch: wep,
+            perms_epoch: pep,
+            code_epoch,
+            window: cw,
+            perms,
+            code_state,
+        });
+    }
+
+    #[cfg(test)]
+    fn reset_probes(&self) {
+        self.window_probes.set(0);
+        self.perms_probes.set(0);
+    }
+
+    #[cfg(test)]
+    fn window_probes(&self) -> u64 {
+        self.window_probes.get()
+    }
+
+    #[cfg(test)]
+    fn perms_probes(&self) -> u64 {
+        self.perms_probes.get()
+    }
+}
+
 /// The soft carrier's one answer to a broken invariant of its records: a
 /// core dropped holding something, or a ticket the core refused at once.
 /// It ends the carrier (`carrick_fatal`).
@@ -1009,6 +1319,7 @@ pub struct SoftStage2 {
     host_shared: HostSharedAbiTable,
     /// Windows fork children map shared, by window start (#4182).
     shared_inheritors: BTreeMap<u64, SharedInheritors>,
+    lookup_cache: Stage2LookupCache,
     _ipc_pin: Option<Arc<dyn IpcWindowBacking>>,
 }
 
@@ -1017,6 +1328,7 @@ impl Drop for SoftStage2 {
     /// backing comes back and drops here, before the retained metadata and
     /// IPC backings the external windows borrow.
     fn drop(&mut self) {
+        self.lookup_cache.invalidate_windows();
         let Ok((ticket, _destroy)) = self.core.begin_destroy() else {
             return;
         };
@@ -1050,6 +1362,7 @@ impl SoftStage2 {
             granules: Arc::new(ExclusiveGranuleTable::new()),
             host_shared: HostSharedAbiTable::default(),
             shared_inheritors: BTreeMap::new(),
+            lookup_cache: Stage2LookupCache::new(),
             _ipc_pin: None,
         })
     }
@@ -1208,6 +1521,13 @@ impl SoftStage2 {
     }
 
     fn window_for_range(&self, gpa: u64, len: usize) -> Option<Stage2Window> {
+        if let Some(window) = self.lookup_cache.lookup_window(gpa, len) {
+            return Some(window);
+        }
+        #[cfg(test)]
+        self.lookup_cache
+            .window_probes
+            .set(self.lookup_cache.window_probes.get() + 1);
         let end = gpa.checked_add(u64::try_from(len).ok()?)?;
         let view = self.core.installed_at_or_below(gpa)?;
         // A retired window whose unmap a fork pin defers stays reserved in
@@ -1223,6 +1543,12 @@ impl SoftStage2 {
             shared: view.host.shared,
             access: view.host.access,
         };
+        let frame_gpa = gpa & !(GUEST_PAGE_BYTES - 1);
+        if frame_gpa >= window.start && frame_gpa < window.end {
+            self.lookup_cache.record_window(frame_gpa, window);
+        } else {
+            self.lookup_cache.record_last_window(window);
+        }
         if len == 0 {
             (gpa <= window.end).then_some(window)
         } else {
@@ -1231,10 +1557,63 @@ impl SoftStage2 {
     }
 
     fn perms_for_frame(&self, window: Stage2Window, frame_gpa: u64) -> MemPerms {
-        self.page_perms
+        if self.page_perms.is_empty() {
+            return window.default_perms;
+        }
+        if let Some(perms) = self.lookup_cache.lookup_perms(frame_gpa) {
+            return perms;
+        }
+        #[cfg(test)]
+        self.lookup_cache
+            .perms_probes
+            .set(self.lookup_cache.perms_probes.get() + 1);
+        let perms = self
+            .page_perms
             .get(&frame_gpa)
             .copied()
-            .unwrap_or(window.default_perms)
+            .unwrap_or(window.default_perms);
+        self.lookup_cache.record_perms(frame_gpa, window, perms);
+        perms
+    }
+
+    fn frame_code_entry(
+        &self,
+        frame: FrameGpa,
+    ) -> Option<(Stage2Window, MemPerms, CachedCodeState)> {
+        if self.extents.is_terminal() {
+            return None;
+        }
+        let code_epoch = self.extents.code_epoch();
+        if let Some(hit) = self
+            .lookup_cache
+            .lookup_frame_with_code(frame.raw(), code_epoch)
+        {
+            return Some(hit);
+        }
+        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+        let perms = self.perms_for_frame(win, frame.raw());
+        let code_state = match self.extents.authenticate_frame(frame, OWNER) {
+            None => CachedCodeState::Unauthenticated,
+            Some(page) => match self.extents.active_code_generation(page) {
+                Some(gen_val) => CachedCodeState::Code(CodeGeneration(gen_val)),
+                None => CachedCodeState::Data,
+            },
+        };
+        self.lookup_cache
+            .record_frame_with_code(frame.raw(), code_epoch, win, perms, code_state);
+        Some((win, perms, code_state))
+    }
+
+    fn invalidate_code_on_write(&mut self, frame: FrameGpa) -> Result<(), ()> {
+        if matches!(
+            self.frame_code_entry(frame),
+            Some((_, _, CachedCodeState::Data))
+        ) {
+            return Ok(());
+        }
+        self.extents
+            .invalidate_host_written_page(frame, OWNER)
+            .map_err(|_| ())
     }
 
     fn checked_window_extent(start: u64, end: u64) -> Result<GpaExtent, TrapError> {
@@ -1294,6 +1673,7 @@ impl SoftStage2 {
                 refused.reason
             )));
         }
+        self.lookup_cache.invalidate_windows();
         Ok(())
     }
 
@@ -1574,7 +1954,10 @@ impl SoftStage2 {
             })?;
         match self.core.retire_extent(id) {
             Ok(Retire::Released(_)) => {}
-            Ok(Retire::Deferred) => return Ok(WindowRetirement::Deferred),
+            Ok(Retire::Deferred) => {
+                self.lookup_cache.invalidate_windows();
+                return Ok(WindowRetirement::Deferred);
+            }
             Err(reason) => {
                 return Err(TrapError::Hypervisor(format!(
                     "soft window extent at {:#x} refused its retirement: {reason:?}",
@@ -1628,6 +2011,8 @@ impl SoftStage2 {
         for key in stale_keys {
             self.page_perms.remove(&key);
         }
+        self.lookup_cache.invalidate_perms();
+        self.lookup_cache.invalidate_windows();
         self.bump_tlb_generation();
         let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
             TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
@@ -1899,6 +2284,7 @@ impl SoftStage2 {
             }
             frame += GUEST_PAGE_BYTES;
         }
+        self.lookup_cache.invalidate_perms();
         self.bump_tlb_generation();
         Ok(())
     }
@@ -1935,6 +2321,8 @@ impl SoftStage2 {
         for key in stale_keys {
             self.page_perms.remove(&key);
         }
+        self.lookup_cache.invalidate_perms();
+        self.lookup_cache.invalidate_windows();
         let prev_dyn = self.host_shared.dynamic_publication_count();
         self.host_shared
             .unregister_range(window.start, window.end - window.start);
@@ -2057,6 +2445,7 @@ impl SoftStage2 {
             for key in stale_keys {
                 self.page_perms.remove(&key);
             }
+            self.lookup_cache.invalidate_perms();
             let WindowRetirement::Unmapped {
                 host_ptr: old_ptr,
                 host: old_host,
@@ -2090,6 +2479,7 @@ impl SoftStage2 {
     /// `win_start`, completing its retirement at once (the soft carrier has
     /// no translated block in flight across a stage-2 edit).
     fn retire_code_record(&mut self, win_start: u64) -> Result<(), TrapError> {
+        self.lookup_cache.invalidate_windows();
         if let Some(retirement) = self
             .extents
             .remove(FrameGpa::new(win_start), None)
@@ -2274,6 +2664,7 @@ impl SoftStage2 {
             return Err(MemoryFault { address });
         };
         // Pre-validate every touched page before classifying or touching memory.
+        let mut single_window: Option<Stage2Window> = None;
         let mut check_at = address.0;
         let mut check_rem = bytes.len();
         while check_at < end {
@@ -2290,6 +2681,9 @@ impl SoftStage2 {
                     address: VirtualAddress(check_at),
                 });
             };
+            if check_at == address.0 && end <= frame + GUEST_PAGE_BYTES {
+                single_window = Some(window);
+            }
             let perms = self.perms_for_frame(window, frame);
             let allowed = match access {
                 Stage2AbortAccess::Read => perms.read,
@@ -2327,9 +2721,12 @@ impl SoftStage2 {
                 return Err(MemoryFault { address });
             }
             HostSharedAccess::Atomic { field_gpa, width } => {
-                let window = self
-                    .window_for_range(address.0, bytes.len())
-                    .ok_or(MemoryFault { address })?;
+                let window = match single_window {
+                    Some(window) => window,
+                    None => self
+                        .window_for_range(address.0, bytes.len())
+                        .ok_or(MemoryFault { address })?,
+                };
                 let win_offset = (address.0 - window.start) as usize;
                 // SAFETY: `window_for_range` verified `bytes.len()` live bytes.
                 let src = unsafe { window.host.as_ptr().add(win_offset).cast_const() };
@@ -2361,7 +2758,9 @@ impl SoftStage2 {
             let frame = at & !(GUEST_PAGE_BYTES - 1);
             let offset_in_page = (at - frame) as usize;
             let chunk_len = bytes.len().min(PAGE_BYTES_USIZE - offset_in_page);
-            let Some(window) = self.window_for_range(at, chunk_len) else {
+            let Some(window) = (if at == address.0 { single_window } else { None })
+                .or_else(|| self.window_for_range(at, chunk_len))
+            else {
                 self.last_abort = Some(Stage2Abort {
                     gpa: at,
                     access,
@@ -2503,9 +2902,8 @@ impl SoftStage2 {
         };
         let frame_gpa = FrameGpa::new(frame);
         if invalidate_code {
-            self.extents
-                .invalidate_host_written_page(frame_gpa, OWNER)
-                .map_err(|_| MemoryFault { address })?;
+            self.invalidate_code_on_write(frame_gpa)
+                .map_err(|()| MemoryFault { address })?;
         }
         Ok((ptr, frame_gpa, shared_width))
     }
@@ -2617,8 +3015,14 @@ impl SoftStage2 {
         {
             return None;
         }
-        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-        let perms = self.perms_for_frame(win, frame.raw());
+        let (win, perms, code_state) = if writable {
+            let (win, perms, code_state) = self.frame_code_entry(frame)?;
+            (win, perms, Some(code_state))
+        } else {
+            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+            let perms = self.perms_for_frame(win, frame.raw());
+            (win, perms, None)
+        };
         let off = usize::try_from(frame.raw() - win.start).ok()?;
         // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
         // `win.host` is non-null, and the caller upholds the `'m` pinning
@@ -2632,15 +3036,11 @@ impl SoftStage2 {
             )
         };
         if writable {
-            if !perms.write {
+            if !perms.write || !matches!(code_state, Some(CachedCodeState::Data)) {
                 return None;
             }
-            let page = self.extents.authenticate_frame(frame, OWNER)?;
-            if self.extents.is_code_page(page) {
-                return None;
-            }
-            // SAFETY: verified `perms.write`, `!is_code_page`, `!is_terminal`,
-            // and 4 KiB in-bounds backing pinned for `'m`.
+            // SAFETY: verified `perms.write`, authenticated non-code page,
+            // `!is_terminal`, and 4 KiB in-bounds backing pinned for `'m`.
             Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_write(ptr) })
         } else {
             if !perms.read {
@@ -3104,6 +3504,7 @@ impl SoftGuestMemory for SoftStage2 {
         };
         let first = address.0 & !(GUEST_PAGE_BYTES - 1);
         let last = (end - 1) & !(GUEST_PAGE_BYTES - 1);
+        let mut single_window: Option<Stage2Window> = None;
         let mut frame = first;
         while frame <= last {
             let fault_at = address.0.max(frame);
@@ -3117,6 +3518,9 @@ impl SoftGuestMemory for SoftStage2 {
                     address: VirtualAddress(fault_at),
                 });
             };
+            if first == last && end <= window.end {
+                single_window = Some(window);
+            }
             if !self.perms_for_frame(window, frame).write {
                 self.last_abort = Some(Stage2Abort {
                     gpa: fault_at,
@@ -3149,9 +3553,12 @@ impl SoftGuestMemory for SoftStage2 {
             }
             HostSharedAccess::Atomic { field_gpa, width } => {
                 const { assert!(cfg!(target_endian = "little")) };
-                let window = self
-                    .window_for_range(address.0, bytes.len())
-                    .ok_or(MemoryFault { address })?;
+                let window = match single_window {
+                    Some(window) => window,
+                    None => self
+                        .window_for_range(address.0, bytes.len())
+                        .ok_or(MemoryFault { address })?,
+                };
                 let win_offset = (address.0 - window.start) as usize;
                 let dst = unsafe { window.host.as_ptr().add(win_offset) };
                 if !(dst as usize).is_multiple_of(width.bytes()) {
@@ -3166,9 +3573,8 @@ impl SoftGuestMemory for SoftStage2 {
                     });
                     return Err(MemoryFault { address });
                 }
-                self.extents
-                    .invalidate_host_written_page(FrameGpa::new(first), OWNER)
-                    .map_err(|_| MemoryFault { address })?;
+                self.invalidate_code_on_write(FrameGpa::new(first))
+                    .map_err(|()| MemoryFault { address })?;
                 let mut raw = [0u8; 8];
                 raw[..bytes.len()].copy_from_slice(bytes);
                 let val = u64::from_le_bytes(raw);
@@ -3190,9 +3596,8 @@ impl SoftGuestMemory for SoftStage2 {
 
         let mut frame = first;
         while frame <= last {
-            self.extents
-                .invalidate_host_written_page(FrameGpa::new(frame), OWNER)
-                .map_err(|_| MemoryFault {
+            self.invalidate_code_on_write(FrameGpa::new(frame))
+                .map_err(|()| MemoryFault {
                     address: VirtualAddress(address.0.max(frame)),
                 })?;
             frame += GUEST_PAGE_BYTES;
@@ -3202,7 +3607,9 @@ impl SoftGuestMemory for SoftStage2 {
             let frame_base = at & !(GUEST_PAGE_BYTES - 1);
             let offset_in_page = (at - frame_base) as usize;
             let chunk_len = bytes.len().min(PAGE_BYTES_USIZE - offset_in_page);
-            let Some(window) = self.window_for_range(at, chunk_len) else {
+            let Some(window) = (if at == address.0 { single_window } else { None })
+                .or_else(|| self.window_for_range(at, chunk_len))
+            else {
                 self.last_abort = Some(Stage2Abort {
                     gpa: at,
                     access: Stage2AbortAccess::Write,
@@ -3566,19 +3973,21 @@ impl SoftGuestMemory for SoftStage2 {
         }
         let page = self.extents.authenticate_frame(frame, OWNER)?;
         let generation = self.extents.mark_code_page(page, &mut []);
+        self.lookup_cache.invalidate_frame(frame.raw());
         (generation != 0).then_some(CodeGeneration(generation))
     }
 
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
-        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-        let perms = self.perms_for_frame(win, frame.raw());
+        let (_win, perms, code_state) = self.frame_code_entry(frame)?;
         if !(perms.read && perms.exec) {
             return None;
         }
-        let page = self.extents.authenticate_frame(frame, OWNER)?;
-        self.extents
-            .is_code_page(page)
-            .then(|| CodeGeneration(self.extents.code_generation(page)))
+        match code_state {
+            CachedCodeState::Code(generation) => Some(generation),
+            CachedCodeState::Unchecked
+            | CachedCodeState::Unauthenticated
+            | CachedCodeState::Data => None,
+        }
     }
 }
 
@@ -10846,6 +11255,383 @@ mod tests {
         assert_eq!(
             visited, 0,
             "warm SoftStage2 code_generation and inline_ram_page must not walk ExtentTable (visited {visited})"
+        );
+    }
+
+    #[test]
+    fn soft_stage2_lookup_cache_avoids_backing_probes_on_warm_alternating_accesses() {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let rwx = MemPerms {
+            read: true,
+            write: true,
+            exec: true,
+        };
+        let rw = rw_perms();
+        let ro = MemPerms {
+            read: true,
+            write: false,
+            exec: false,
+        };
+        let code_base = SOFT_ALIAS_GPA_BASE;
+        let data_a = SOFT_ALIAS_GPA_BASE + 0x10_0000;
+        let data_b = SOFT_ALIAS_GPA_BASE + 0x20_0000;
+        stage2
+            .map_owned_anonymous(code_base, GUEST_PAGE_BYTES, rwx, true)
+            .expect("map code");
+        stage2
+            .map_owned_anonymous(data_a, 2 * GUEST_PAGE_BYTES, rw, true)
+            .expect("map data_a");
+        stage2
+            .map_owned_anonymous(data_b, GUEST_PAGE_BYTES, rw, true)
+            .expect("map data_b");
+        // Populate `page_perms` so `perms_for_frame` exercises its cache path.
+        stage2
+            .protect_stage2(data_a + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES, ro)
+            .expect("protect second page of data_a RO");
+        let code_frame = FrameGpa::new(code_base);
+        let data_a0 = FrameGpa::new(data_a);
+        let data_b0 = FrameGpa::new(data_b);
+        let code_gen = stage2.mark_code_page(code_frame).expect("mark code page");
+
+        // Warm up every distinct frame once.
+        let mut buf = [0u8; 8];
+        stage2
+            .write(
+                VirtualAddress(data_a),
+                &0x1122_3344_5566_7788u64.to_le_bytes(),
+            )
+            .expect("warm write a");
+        stage2
+            .read(VirtualAddress(data_a), &mut buf)
+            .expect("warm read a");
+        stage2
+            .read(VirtualAddress(data_a + GUEST_PAGE_BYTES), &mut buf)
+            .expect("warm read ro");
+        stage2
+            .write(
+                VirtualAddress(data_b),
+                &0xaabb_ccdd_eeff_0011u64.to_le_bytes(),
+            )
+            .expect("warm write b");
+        stage2
+            .read(VirtualAddress(data_b), &mut buf)
+            .expect("warm read b");
+        assert_eq!(stage2.code_generation(code_frame), Some(code_gen));
+        assert!(stage2.inline_ram_page(data_a0, true).is_some());
+        assert!(stage2.inline_ram_page(data_b0, true).is_some());
+        assert!(stage2.inline_ram_page(code_frame, false).is_some());
+        assert!(stage2.inline_ram_page(code_frame, true).is_none());
+
+        stage2.lookup_cache.reset_probes();
+        stage2.extents.reset_extents_visited();
+
+        for i in 0..256u64 {
+            assert_eq!(stage2.code_generation(code_frame), Some(code_gen));
+            stage2
+                .write(VirtualAddress(data_a), &i.to_le_bytes())
+                .expect("write a");
+            stage2
+                .read(VirtualAddress(data_a), &mut buf)
+                .expect("read a");
+            assert_eq!(u64::from_le_bytes(buf), i);
+            stage2
+                .read(VirtualAddress(data_a + GUEST_PAGE_BYTES), &mut buf)
+                .expect("read ro");
+            stage2
+                .write(VirtualAddress(data_b), &(!i).to_le_bytes())
+                .expect("write b");
+            stage2
+                .read(VirtualAddress(data_b), &mut buf)
+                .expect("read b");
+            assert_eq!(u64::from_le_bytes(buf), !i);
+            assert!(stage2.inline_ram_page(data_a0, true).is_some());
+            assert!(stage2.inline_ram_page(data_b0, true).is_some());
+            assert!(stage2.inline_ram_page(code_frame, false).is_some());
+            assert!(stage2.inline_ram_page(code_frame, true).is_none());
+        }
+        assert_eq!(
+            stage2.lookup_cache.window_probes(),
+            0,
+            "warm alternating accesses must not walk CarrierCore"
+        );
+        assert_eq!(
+            stage2.lookup_cache.perms_probes(),
+            0,
+            "warm alternating accesses must not probe page_perms"
+        );
+        assert_eq!(
+            stage2.extents.extents_visited(),
+            0,
+            "warm alternating accesses must not walk ExtentTable"
+        );
+    }
+
+    #[test]
+    fn soft_stage2_lookup_cache_invalidates_every_mutation_edge() {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let rw = rw_perms();
+        let ro = MemPerms {
+            read: true,
+            write: false,
+            exec: false,
+        };
+        let rwx = MemPerms {
+            read: true,
+            write: true,
+            exec: true,
+        };
+        let base = SOFT_ALIAS_GPA_BASE;
+        let base_slot = Stage2LookupCache::slot_index(base);
+        let colliding = (2u64..)
+            .map(|i| base + (i << 12))
+            .find(|&gpa| Stage2LookupCache::slot_index(gpa) == base_slot)
+            .expect("find direct-mapped colliding frame");
+        assert_eq!(Stage2LookupCache::slot_index(colliding), base_slot);
+        let two_pages = 2 * GUEST_PAGE_BYTES;
+        stage2
+            .map_owned_anonymous(base, two_pages, rw, true)
+            .expect("map base");
+        stage2
+            .map_owned_anonymous(colliding, GUEST_PAGE_BYTES, rwx, true)
+            .expect("map colliding");
+
+        let frame = FrameGpa::new(base);
+        let colliding_frame = FrameGpa::new(colliding);
+        let mut buf = [0u8; 8];
+
+        // 1. Cached Data frame -> mark_code_page must invalidate stale Data/None.
+        stage2
+            .protect_stage2(base, GUEST_PAGE_BYTES, rwx)
+            .expect("promote base RWX");
+        assert_eq!(stage2.code_generation(frame), None);
+        assert!(stage2.inline_ram_page(frame, true).is_some());
+        let g1 = stage2.mark_code_page(frame).expect("mark code");
+        assert_eq!(stage2.code_generation(frame), Some(g1));
+        assert!(stage2.inline_ram_page(frame, true).is_none());
+
+        // 2. Write and invalidate_code_frame bump code_epoch -> new generation.
+        stage2
+            .write(VirtualAddress(base), &0xd503_201f_u32.to_le_bytes())
+            .expect("write code page");
+        let g2 = stage2.code_generation(frame).expect("post-write code gen");
+        assert!(g2.0 > g1.0, "write must bump cached code generation");
+        assert!(
+            stage2
+                .invalidate_code_frame(frame)
+                .expect("invalidate code")
+        );
+        let g3 = stage2
+            .code_generation(frame)
+            .expect("post-invalidate code gen");
+        assert!(
+            g3.0 > g2.0,
+            "invalidate_code_frame must bump cached code gen"
+        );
+
+        // 3. Direct-mapped slot collision must never alias window/perms/code_gen.
+        let cg = stage2
+            .mark_code_page(colliding_frame)
+            .expect("mark colliding code");
+        assert_eq!(stage2.code_generation(frame), Some(g3));
+        assert_eq!(stage2.code_generation(colliding_frame), Some(cg));
+        stage2
+            .write(
+                VirtualAddress(base),
+                &0x1111_2222_3333_4444u64.to_le_bytes(),
+            )
+            .expect("write base");
+        stage2
+            .write(
+                VirtualAddress(colliding),
+                &0x5555_6666_7777_8888u64.to_le_bytes(),
+            )
+            .expect("write colliding");
+        stage2
+            .read(VirtualAddress(base), &mut buf)
+            .expect("read base");
+        assert_eq!(u64::from_le_bytes(buf), 0x1111_2222_3333_4444);
+        stage2
+            .read(VirtualAddress(colliding), &mut buf)
+            .expect("read colliding");
+        assert_eq!(u64::from_le_bytes(buf), 0x5555_6666_7777_8888);
+
+        // 4. protect_stage2 RW -> RO on a warmed non-code data page must deny write;
+        //    RWX -> RO on a warmed code page must drop code_generation.
+        let data_page = base + GUEST_PAGE_BYTES;
+        stage2
+            .write(VirtualAddress(data_page), &0x7777u64.to_le_bytes())
+            .expect("warm data_page write");
+        stage2
+            .read(VirtualAddress(data_page), &mut buf)
+            .expect("warm data_page read");
+        stage2
+            .protect_stage2(data_page, GUEST_PAGE_BYTES, ro)
+            .expect("protect data_page RO");
+        assert!(
+            stage2
+                .write(VirtualAddress(data_page), &1u64.to_le_bytes())
+                .is_err(),
+            "stale RW perms must not allow write after protect_stage2 RO"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(data_page), true)
+                .is_none(),
+            "stale RW perms must not allow writable inline loan after protect_stage2 RO"
+        );
+        let g4 = stage2
+            .code_generation(frame)
+            .expect("code gen still active after colliding write");
+        assert!(g4.0 > g3.0);
+        stage2
+            .protect_stage2(base, GUEST_PAGE_BYTES, ro)
+            .expect("protect RO");
+        assert_eq!(stage2.code_generation(frame), None);
+        assert!(stage2.inline_ram_page(frame, true).is_none());
+        assert!(
+            stage2
+                .write(VirtualAddress(base), &1u64.to_le_bytes())
+                .is_err()
+        );
+        assert!(stage2.read(VirtualAddress(base), &mut buf).is_ok());
+
+        // 5. Boundary semantics: adjacent windows at `gpa == window.end`
+        //    must return the window starting at `gpa`, never the preceding one;
+        //    trailing `len==0` at the last window's end succeeds; spanning past end fails.
+        let adj = base + two_pages;
+        stage2
+            .map_owned_anonymous(adj, GUEST_PAGE_BYTES, rw, true)
+            .expect("map adjacent window");
+        assert!(stage2.read(VirtualAddress(base), &mut buf).is_ok());
+        assert_eq!(
+            stage2.window_for_range(adj, 0).map(|w| w.start),
+            Some(adj),
+            "len==0 at boundary must resolve the adjacent window starting at adj"
+        );
+        stage2
+            .unmap_stage2(adj, GUEST_PAGE_BYTES)
+            .expect("unmap adjacent window after reading preceding window");
+        assert!(stage2.read(VirtualAddress(base), &mut buf).is_ok());
+        assert!(stage2.window_for_range(base + two_pages, 0).is_some());
+        assert!(stage2.window_for_range(base + two_pages - 4, 8).is_none());
+
+        // 6. Partial unmap_stage2_range invalidates cut page, keeps survivor.
+        stage2
+            .protect_stage2(base + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES, rw)
+            .expect("restore page 1 RW");
+        stage2
+            .write(
+                VirtualAddress(base + GUEST_PAGE_BYTES),
+                &0x9999u64.to_le_bytes(),
+            )
+            .expect("seed page 1");
+        stage2
+            .unmap_stage2_range(base, GUEST_PAGE_BYTES)
+            .expect("unmap page 0");
+        assert!(stage2.window_for_range(base, 8).is_none());
+        assert!(stage2.read(VirtualAddress(base), &mut buf).is_err());
+        stage2
+            .read(VirtualAddress(base + GUEST_PAGE_BYTES), &mut buf)
+            .expect("read survivor");
+        assert_eq!(u64::from_le_bytes(buf), 0x9999);
+
+        // 7. Remap at same GPA with different permissions becomes visible immediately.
+        stage2
+            .map_owned_anonymous(base, GUEST_PAGE_BYTES, rw, true)
+            .expect("remap base RW");
+        stage2
+            .write(VirtualAddress(base), &0x4242u64.to_le_bytes())
+            .expect("write remapped base");
+        stage2
+            .read(VirtualAddress(base), &mut buf)
+            .expect("read remapped base");
+        assert_eq!(u64::from_le_bytes(buf), 0x4242);
+
+        // 8. Deferred retire_window (pinned extent) stops answering immediately.
+        let extent = GpaExtent::new(base, GUEST_PAGE_BYTES).expect("extent");
+        let pin = stage2.core.pin(base, GUEST_PAGE_BYTES).expect("pin base");
+        assert!(matches!(
+            stage2.retire_window(extent).expect("deferred retire"),
+            WindowRetirement::Deferred
+        ));
+        assert!(stage2.window_for_range(base, 8).is_none());
+        assert!(stage2.read(VirtualAddress(base), &mut buf).is_err());
+        assert!(stage2.inline_ram_page(frame, false).is_none());
+        let released = stage2
+            .core
+            .unpin(pin)
+            .expect("unpin")
+            .expect("deferred extent released");
+        let mapping = stage2
+            .core
+            .installed_at_or_below(released.extent.ipa())
+            .filter(|v| v.extent == released.extent)
+            .expect("installed mapping")
+            .id;
+        drop(
+            stage2
+                .unmap_mapping(mapping, released.extent)
+                .expect("unmap"),
+        );
+
+        // 9. unmap_stage2 invalidates cached colliding window and code_generation.
+        stage2
+            .unmap_stage2(colliding, GUEST_PAGE_BYTES)
+            .expect("unmap colliding");
+        assert!(stage2.window_for_range(colliding, 8).is_none());
+        assert_eq!(stage2.code_generation(colliding_frame), None);
+
+        // 10. Epoch saturation (0) fails closed to backing lookups without aliasing.
+        stage2.lookup_cache.window_epoch = u64::MAX;
+        stage2.lookup_cache.invalidate_windows();
+        assert_eq!(stage2.lookup_cache.window_epoch, 0);
+        stage2.lookup_cache.perms_epoch = u64::MAX;
+        stage2.lookup_cache.invalidate_perms();
+        assert_eq!(stage2.lookup_cache.perms_epoch, 0);
+        stage2.lookup_cache.reset_probes();
+        stage2
+            .read(VirtualAddress(base + GUEST_PAGE_BYTES), &mut buf)
+            .expect("saturated read falls back");
+        assert!(stage2.lookup_cache.window_probes() > 0);
+    }
+
+    #[test]
+    fn soft_stage2_lookup_cache_code_epoch_saturation_fails_closed() {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        stage2.extents =
+            ExtentTable::new_near_code_epoch_saturation().expect("near-saturation ExtentTable");
+        let rwx = MemPerms {
+            read: true,
+            write: true,
+            exec: true,
+        };
+        let base = SOFT_ALIAS_GPA_BASE;
+        stage2
+            .map_owned_anonymous(base, GUEST_PAGE_BYTES, rwx, true)
+            .expect("map");
+        let frame = FrameGpa::new(base);
+        let g1 = stage2.mark_code_page(frame).expect("mark");
+        assert_eq!(stage2.code_generation(frame), Some(g1));
+        stage2
+            .write(VirtualAddress(base), &0xd503_201f_u32.to_le_bytes())
+            .expect("write 1 reaches u64::MAX");
+        let g2 = stage2
+            .code_generation(frame)
+            .expect("code gen still active at u64::MAX");
+        assert!(g2.0 > g1.0);
+        // Write 2 saturates code_epoch to 0: cache must never serve stale g2.
+        stage2
+            .write(VirtualAddress(base), &0xd503_201f_u32.to_le_bytes())
+            .expect("write 2 saturates code_epoch");
+        assert_eq!(stage2.extents.code_epoch(), 0);
+        stage2.extents.reset_extents_visited();
+        let g3 = stage2
+            .code_generation(frame)
+            .expect("saturated code_epoch falls back to ExtentTable");
+        assert!(g3.0 > g2.0);
+        assert!(
+            stage2.extents.extents_visited() > 0,
+            "saturated code_epoch must bypass frame cache and walk ExtentTable"
         );
     }
 }

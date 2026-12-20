@@ -1094,6 +1094,13 @@ impl ExtentTable {
             .get(&frame_gpa.raw())
             .map_or(0, |&(_, generation)| generation)
     }
+    /// Single-lookup active code generation: `Some(generation)` iff
+    /// `frame_gpa` is currently an active code page.
+    pub fn active_code_generation(&self, frame_gpa: AuthenticatedGpa) -> Option<u64> {
+        self.code_pages
+            .get(&frame_gpa.raw())
+            .and_then(|&(active, generation)| active.then_some(generation))
+    }
     /// Single-lookup check that `frame_gpa` is an active code page at `generation`.
     pub fn code_page_matches(&self, frame_gpa: AuthenticatedGpa, generation: u64) -> bool {
         self.code_pages
@@ -1841,5 +1848,20 @@ mod tests {
             !table.is_code_page(frame),
             "an exhausted identity stays inactive"
         );
+    }
+
+    #[test]
+    fn active_code_generation_tracks_mark_write_and_clear() {
+        let mut table = ExtentTable::new().expect("fresh domain");
+        let frame = AuthenticatedGpa::from_authenticated_raw(0x6000);
+        assert_eq!(table.active_code_generation(frame), None);
+        assert_eq!(table.mark_code_page(frame, &mut []), 1);
+        assert_eq!(table.active_code_generation(frame), Some(1));
+        assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
+        assert_eq!(table.active_code_generation(frame), Some(2));
+        table.clear_code_page(frame);
+        assert_eq!(table.active_code_generation(frame), None);
+        assert_eq!(table.mark_code_page(frame, &mut []), 3);
+        assert_eq!(table.active_code_generation(frame), Some(3));
     }
 }
