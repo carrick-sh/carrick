@@ -3898,3 +3898,147 @@ mod receipt_lane_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    fn failing_receipt(sha: &str) -> AcceptReceipt {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "timestamp": "t",
+            "head": sha,
+            "clean_tree": true,
+            "phase": "host",
+            "profile": "kvm",
+            "overall": "FAIL",
+            "steps": [{
+                "name": "kvm-tests",
+                "command": "just test-kvm",
+                "exit_code": 1,
+                "log_path": "kvm.log",
+                "duration_s": 1.0,
+                "passed": false,
+                "started_tests": ["cpl0_fork_e2e::flips"],
+                "failed_tests": ["cpl0_fork_e2e::flips"],
+                "finished_binaries": ["cpl0_fork_e2e"],
+                "unitemized_failures": ["SIGSEGV"],
+                "not_run_tests": []
+            }],
+            "cleanup_counts": [{
+                "step": "kvm-tests",
+                "run_id": "r1",
+                "remaining_count": 1
+            }],
+            "failures": ["step failed"]
+        }))
+        .unwrap()
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn history(n: usize) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["config", "user.email", "t@example.invalid"]);
+        git(dir.path(), &["config", "user.name", "Test"]);
+        let mut commits = Vec::with_capacity(n);
+        for i in 0..n {
+            git(
+                dir.path(),
+                &["commit", "--allow-empty", "-q", "-m", &format!("c{i}")],
+            );
+            commits.push(git(dir.path(), &["rev-parse", "HEAD"]));
+        }
+        (dir, commits)
+    }
+
+    #[test]
+    fn carried_keys_still_present_in_candidate_never_resolve_against_their_own_base() {
+        let base_sha = "b".repeat(40);
+        let cand_sha = "c".repeat(40);
+        let base = failing_receipt(&base_sha);
+        let candidate = failing_receipt(&cand_sha);
+        let fresh = diff(&base, &candidate).unwrap();
+        assert!(fresh.new.is_empty(), "same failure keys in both receipts");
+        let keys = failure_keys(&base);
+        let prior = GateRecord {
+            lane: Lane::Kvm,
+            candidate: base_sha.clone(),
+            receipt: artifact_name(Lane::Kvm, &base_sha, 1),
+            origin: RecordOrigin::Gate,
+            unresolved: keys.iter().map(|k| (k.clone(), base_sha.clone())).collect(),
+        };
+        let verdict = carry_unresolved(&fresh, &base_sha, &candidate, &prior, &[], |_| {
+            panic!("base == base_sha reuses fresh diff")
+        });
+        assert!(
+            verdict.resolved.is_empty(),
+            "keys still failing in candidate resolved: {:?}",
+            verdict.resolved
+        );
+        assert_eq!(verdict.carried.len(), keys.len(), "{verdict:?}");
+        assert!(verdict.blocks());
+        for key in &keys {
+            assert!(
+                !positively_resolved(key, &candidate, &[]),
+                "positively_resolved accepted still-failing key {key}"
+            );
+        }
+        let mut mixed = candidate.clone();
+        mixed.steps[0].unfinished_binaries = vec!["cpl0_fork_e2e".into()];
+        assert!(
+            !positively_resolved("unfinished:cpl0_fork_e2e", &mixed, &[]),
+            "positively_resolved accepted a binary still listed as unfinished"
+        );
+    }
+
+    #[test]
+    fn selection_gap_errors_state_gap_length_and_population_caveat() {
+        let (dir, commits) = history(53);
+        let walk_err = select_baseline(
+            dir.path(),
+            Lane::Kvm,
+            &commits[51],
+            &MainCommit::trusted_push_before(&commits[51]),
+            &commits[52],
+            |_, _| Ok(Baseline::Missing),
+        )
+        .unwrap_err();
+        let walk_msg = walk_err.to_string();
+        assert!(
+            walk_msg.contains("population changes inside the gap cannot be checked")
+                && walk_msg.contains("50"),
+            "{walk_msg}"
+        );
+
+        let (short, short_commits) = history(4);
+        let no_base_err = select_baseline(
+            short.path(),
+            Lane::Kvm,
+            &short_commits[2],
+            &MainCommit::trusted_push_before(&short_commits[2]),
+            &short_commits[3],
+            |_, _| Ok(Baseline::Missing),
+        )
+        .unwrap_err();
+        let no_base_msg = no_base_err.to_string();
+        assert!(
+            no_base_msg.contains("population changes inside the gap cannot be checked")
+                && no_base_msg.contains("3"),
+            "{no_base_msg}"
+        );
+    }
+}

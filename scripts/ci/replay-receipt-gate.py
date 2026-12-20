@@ -215,7 +215,7 @@ def main():
                     help="whether the written record carries unresolved keys")
     ap.add_argument("--expect-select-exit", type=int, default=0)
     ap.add_argument("--expect-gate-exit", type=int, default=0)
-    ap.add_argument("--expect-record-origin", choices=["gate", "predates", "seed", "none"])
+    ap.add_argument("--expect-record-origin", choices=["gate", "predates", "seed", "bootstrap", "none"])
     ap.add_argument("--expect-key", action="append", default=[], metavar="KEY=BASE",
                     help="the written record carries KEY, NEW against BASE")
     ap.add_argument("--expect-no-key", action="append", default=[], metavar="KEY",
@@ -309,6 +309,7 @@ def main():
         "REPLAY_GH_LOG": str(work / "gh-calls.jsonl"),
         "GH_TOKEN": sh(real_gh, "auth", "token", capture=True).strip(),
         "GITHUB_SHA": a.tip,
+        "GITHUB_RUN_ID": str(tip_run),
         "GITHUB_RUN_ATTEMPT": a.run_attempt,
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_WORKSPACE": str(ws),
@@ -377,7 +378,8 @@ def main():
                 problems.append(f"gate output lacks {needle!r}")
         if gate_rc != a.expect_gate_exit:
             problems.append(f"gate exit {gate_rc}, expected {a.expect_gate_exit}")
-        rec_path = ws / "gate-record" / "gate-record.json"
+    rec_path = ws / "gate-record" / "gate-record.json"
+    if gate_rc is not None or rec_path.exists() or a.expect_unresolved or a.expect_key or a.expect_no_key:
         if rec_path.exists():
             record = json.loads(rec_path.read_text())
             receipts = (temp / "candidate").glob(f"receipt-{lane}-{a.tip}-*")
