@@ -1,0 +1,10 @@
+#include "scm_futex_case.h"
+int main(void) {
+    struct scm_futex_cfg cfg = {
+        .timeout_ms = SCM_SLEEP_REQ_MS,
+        .stop_ms = SCM_SLEEP_STOP_MS,
+        .sigcont_mode = 1,
+        .expect_expiry = 1,
+    };
+    return scm_run_futex_case(&cfg);
+}

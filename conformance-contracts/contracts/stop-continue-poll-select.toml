@@ -1,0 +1,49 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-poll-select"
+title = "poll, ppoll, select, pselect6, epoll_wait, epoll_pwait, and rt_sigtimedwait stop/continue behavior"
+guest_surfaces = [
+  "syscall:poll",
+  "syscall:ppoll",
+  "syscall:select",
+  "syscall:pselect6",
+  "syscall:epoll_wait",
+  "syscall:epoll_pwait",
+  "syscall:rt_sigtimedwait",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+  "signal:SIGUSR1",
+]
+semantic_authority = [
+  "man 2 poll: ppoll temporary signal mask and stop/continue behavior",
+  "man 2 select: pselect6 temporary signal mask and stop/continue behavior",
+  "man 2 epoll_wait: epoll_pwait temporary signal mask and EINTR semantics",
+  "man 2 sigtimedwait: interruption by stop signals",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+]
+fixture = "fixtures/stop-continue-matrix/src/{poll_*,ppoll_*,select_*,pselect6_*,epoll_*,sigtimedwait_*}.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 10 multiplexing and
+sigtimedwait rows (provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- poll_stop_cont: restarts (ret=1 errno=0, early_return=0)
+- ppoll_stop_cont: restarts (ret=1 errno=0, early_return=0)
+- ppoll_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, sigusr1_hits=1, mask_after_eq_orig=1)
+- select_stop_cont: restarts (ret=1 errno=0, early_return=0)
+- pselect6_stop_cont: restarts (ret=1 errno=0, early_return=0)
+- pselect6_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, sigusr1_hits=1, mask_after_eq_orig=1)
+- epoll_wait_stop_cont: EINTR after stop+cont (ret=-1 errno=4, early_return=1)
+- epoll_pwait_mask_stop_usr1: EINTR after stop+cont (ret=-1 errno=4, early_return=1, sigusr1_hits=1, mask_after_eq_orig=1)
+- epoll_wait_default_sigcont_nostop: default SIGCONT with no stop does not interrupt (ret=0 errno=0, elapsed_ge_timeout=1)
+- sigtimedwait_stop_cont: EINTR after stop+cont (ret=-1 errno=4, si_signo=0, early_return=1)
+Covers #4261 revision-3 review P0-1 and P0-4. Today a native Carrick process
+ignores SIGSTOP (#4261 §1), so these rows are expected red until ring job
+control (L7b.3b/L7b.3c) lands. No known_gaps, retries, or widened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and poll/select/epoll restart custody land in L7b.3b/L7b.3c."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

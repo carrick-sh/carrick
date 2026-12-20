@@ -1,0 +1,40 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-pipe-read"
+title = "Blocking pipe read across SIGSTOP/SIGTSTP and SIGCONT with and without handlers"
+guest_surfaces = [
+  "syscall:read",
+  "syscall:pipe2",
+  "signal:SIGSTOP",
+  "signal:SIGTSTP",
+  "signal:SIGCONT",
+  "signal:SIGUSR1",
+]
+semantic_authority = [
+  "man 2 read: blocking pipe read restart and EINTR semantics",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture = "fixtures/stop-continue-matrix/src/pipe_read_*.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 6 blocking pipe read
+rows (provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- pipe_read_nohandler: restarts (early_return=0), reads byte 90 ('Z')
+- pipe_read_sigcont_norestart: EINTR (ret=-1 errno=4, early_return=1), sigcont_hits=1
+- pipe_read_sigcont_restart: restarts (ret=1 errno=0, byte=90, early_return=0), sigcont_hits=1
+- pipe_read_stop_usr1_norestart: EINTR (ret=-1 errno=4, early_return=1), sigusr1_hits=1
+- pipe_read_stop_usr1_restart: restarts (ret=1 errno=0, byte=90, early_return=0), sigusr1_hits=1
+- pipe_read_sigtstp_nohandler: SIGTSTP (stop_sig=20) + SIGCONT restarts (ret=1 errno=0, byte=90, early_return=0)
+Covers #4261 revision-3 review P0-4 (x86 ring pipe read restart custody).
+Today a native Carrick process ignores SIGSTOP/SIGTSTP (#4261 §1), so these
+rows are expected red until ring job control lands. No known_gaps, retries,
+or widened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and cross-ISA IPC restart custody land in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

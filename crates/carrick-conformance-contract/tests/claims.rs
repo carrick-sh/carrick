@@ -168,7 +168,8 @@ fn live_registry_loads_all_claims() {
             .require(id)
             .expect("native contract must be registered");
     }
-    assert_eq!(registry.claims().len(), 17);
+    // Counted change for #4261: 17 -> 18 (added kernel.signal.job-control.stop-continue-matrix).
+    assert_eq!(registry.claims().len(), 18);
     assert!(
         registry
             .claims()

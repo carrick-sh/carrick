@@ -1,0 +1,42 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-futex"
+title = "Untimed and timed FUTEX_WAIT stop/continue restart, deadline, and SA_RESTART semantics"
+guest_surfaces = [
+  "syscall:futex",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+  "signal:SIGUSR1",
+]
+semantic_authority = [
+  "man 2 futex: FUTEX_WAIT blocking, ETIMEDOUT, and EINTR semantics",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture = "fixtures/stop-continue-matrix/src/futex_*.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 10 FUTEX_WAIT rows
+(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- futex_untimed_nohandler: restarts (early_return=0), returns 0 on wake
+- futex_untimed_sigcont_norestart: EINTR (ret=-1 errno=4, early_return=1), sigcont_hits=1
+- futex_untimed_sigcont_restart: restarts (ret=0 errno=0, early_return=0), sigcont_hits=1
+- futex_untimed_stop_usr1_norestart: EINTR (ret=-1 errno=4, early_return=1), sigusr1_hits=1
+- futex_untimed_stop_usr1_restart: restarts (ret=0 errno=0, early_return=0), sigusr1_hits=1
+- futex_timed_nohandler: restarts and keeps deadline (ret=-1 errno=110, deadline_not_reset=1)
+- futex_timed_sigcont_norestart: EINTR (ret=-1 errno=4), sigcont_hits=1
+- futex_timed_sigcont_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigcont_hits=1
+- futex_timed_stop_usr1_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigusr1_hits=1
+- futex_timed_past_expiry: stopped past timeout returns ETIMEDOUT promptly after continue (after_cont_prompt=1)
+Covers #4261 revision-3 review P0-2 (futex enrollment race) and P0-3 (timed
+FUTEX_WAIT under SA_RESTART). Today a native Carrick process ignores SIGSTOP
+(#4261 §1), so these rows are expected red until ring job control lands.
+No known_gaps, retries, or widened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and futex custody bindings land in L7b.3b/L7b.3c."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

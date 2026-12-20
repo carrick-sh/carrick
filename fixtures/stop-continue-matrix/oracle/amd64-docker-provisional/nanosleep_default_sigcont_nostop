@@ -1,0 +1,7 @@
+0f75446c09d3ba3abdb6092fcc2655d3aa838101c4d8329f9f5b16ea4830864b
+stop_sent=0 cont_sent=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=0 errno=0
+sigcont_hits=0 sigusr1_hits=0
+rem_untouched=1
+elapsed_ge_req=1

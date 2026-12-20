@@ -1,0 +1,27 @@
+[[claims]]
+id = "kernel.signal.job-control.stop-continue-matrix"
+contract = "kernel.signal.stop-continue-multithread"
+description = "Native processes stop on SIGSTOP/SIGTSTP, emit waitpid WUNTRACED/WCONTINUED and SIGCHLD (unless SA_NOCLDSTOP), preserve temporary masks, and restart or fail each wait kind matching the Docker oracle"
+linux_authority = [
+  "man 7 signal",
+  "man 2 waitpid",
+  "man 2 sigaction",
+  "man 2 nanosleep",
+  "man 2 clock_nanosleep",
+  "man 2 futex",
+  "man 2 sigsuspend",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture_requirements = ["fixtures/stop-continue-matrix"]
+related_contracts = [
+  "kernel.signal.job-control-wait-interruption",
+  "kernel.signal.stop-continue-sleep",
+  "kernel.signal.stop-continue-futex",
+  "kernel.signal.stop-continue-suspend",
+  "kernel.signal.stop-continue-pipe-read",
+  "kernel.signal.stop-continue-poll-select",
+  "kernel.signal.stop-continue-sysv-ipc",
+  "kernel.signal.stop-continue-nocldstop",
+]
+capability = { class = "requires-guest", rationale = "End-to-end SIGSTOP/SIGTSTP/SIGCONT wait-restart and waitpid(WUNTRACED|WCONTINUED) semantics require guest signal delivery, scheduling, and syscall restart execution" }
+coverage = { status = "violation-demonstrated", layer = "embed-structural", known_bad_revision = "60c8907b1" }

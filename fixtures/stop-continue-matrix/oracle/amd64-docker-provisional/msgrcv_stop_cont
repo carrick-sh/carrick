@@ -1,0 +1,5 @@
+3e24d912ec96f9574496eb02d9ed306a086de4454a9424967c37246f7671dfa4
+stop_ok=1 stop_sig=19
+cont_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=2 errno=0 first_byte=111 early_return=0

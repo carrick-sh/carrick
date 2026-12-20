@@ -1,0 +1,34 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-multithread"
+title = "Group SIGSTOP/SIGCONT across a multi-threaded process in distinct blocking waits"
+guest_surfaces = [
+  "syscall:clone",
+  "syscall:read",
+  "syscall:futex",
+  "syscall:nanosleep",
+  "syscall:wait4",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+]
+semantic_authority = [
+  "man 7 signal: SIGSTOP stops the entire thread group and SIGCONT continues it",
+  "man 2 waitpid: WUNTRACED reports one stop and WCONTINUED reports one continue per thread group transition",
+]
+fixture = "fixtures/stop-continue-matrix/src/mt_group_stop_cont.c"
+scale_points = [3]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 1 multi-threaded row
+(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- mt_group_stop_cont: 3 threads in distinct waits (pipe read, untimed FUTEX_WAIT, 2 s nanosleep); one SIGSTOP stops all 3 (all_threads_stopped=1) and waitpid(WUNTRACED) reports exactly one stop (extra_stop=0); one SIGCONT resumes all 3 and waitpid(WCONTINUED) reports exactly one continue (extra_cont=0); all 3 waits finish cleanly (early_return=0, pipe_ret=1 byte=77, futex_ret=0, sleep_ret=0 deadline kept)
+Today a native Carrick process ignores SIGSTOP (#4261 §1), so this row is
+expected red until ring job control lands. No known_gaps, retries, or widened
+timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; thread-group stop participation lands in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle output lives in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."
