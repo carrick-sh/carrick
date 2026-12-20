@@ -1936,6 +1936,7 @@ fn assert_candidate_scan_refuses(extra_path: &str, extra_source: &str, manifest:
     );
 }
 
+// Covers macro-generated tests in the candidate target (name kept to avoid a retired-tests entry).
 #[test]
 fn retirement_refuses_macro_generated_tests_anywhere_in_candidate_crate() {
     let error = candidate_scan_error(
@@ -7058,33 +7059,17 @@ else:
                 ],
             ),
             (
-                "external_macro_unreached_x86_stub_replacement",
-                &[],
-                &[
-                    (
-                        "crates/carrick-vmm-kvm/src/lib.rs",
-                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n\
-                         #[cfg(target_arch = \"x86_64\")]\nother_crate::declare_mod!(x86_stub);\n",
-                    ),
-                    (
-                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
-                        engine_body,
-                    ),
-                    ("crates/carrick-vmm-kvm/src/x86_stub.rs", engine_body),
-                ],
-            ),
-            (
                 "cfg_if_x86_stub_replacement",
                 &[],
                 &[
                     (
                         "crates/carrick-vmm-kvm/src/lib.rs",
-                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n\
-                         #[cfg(target_arch = \"x86_64\")]\ncfg_if! { if #[cfg(all())] { mod x86_stub; } }\n",
+                        "pub mod kvm_aarch64_engine;\n",
                     ),
                     (
                         "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
-                        engine_body,
+                        "#[cfg(target_arch = \"aarch64\")]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n\
+                         #[cfg(target_arch = \"x86_64\")]\ncfg_if! { if #[cfg(all())] { mod x86_stub; } }\n",
                     ),
                 ],
             ),
@@ -7212,6 +7197,49 @@ else:
         };
         let err = diff_with_retired(&el1_receipt(&[]), &el1_receipt(&[]), &[entry], &base, &cand)
             .expect_err("target_arch=aarch64 replacement must start on el1-native");
+        assert!(
+            err.to_string()
+                .contains("did not start in candidate receipt"),
+            "{err}"
+        );
+
+        // An unreached file holding the replacement's distinct function name
+        // (e.g. behind an external macro) must also block cfg exclusion.
+        let dir = tempfile::tempdir().unwrap();
+        let (base, cand) = (dir.path().join("base"), dir.path().join("cand"));
+        write(&base, "crates/carrick-vmm-kvm/Cargo.toml", KVM_MANIFEST);
+        write(&base, "crates/carrick-vmm-kvm/src/lib.rs", "mod old;\n");
+        write(
+            &base,
+            "crates/carrick-vmm-kvm/src/old.rs",
+            "#[test]\nfn old_fn() {}\n",
+        );
+        write(&cand, "crates/carrick-vmm-kvm/Cargo.toml", KVM_MANIFEST);
+        write(
+            &cand,
+            "crates/carrick-vmm-kvm/src/lib.rs",
+            "#[cfg(target_arch = \"aarch64\")]\nmod new;\n\
+             #[cfg(target_arch = \"x86_64\")]\nother_crate::declare_mod!(x86_stub);\n",
+        );
+        write(
+            &cand,
+            "crates/carrick-vmm-kvm/src/new.rs",
+            "#[test]\nfn new_fn() {}\n",
+        );
+        write(
+            &cand,
+            "crates/carrick-vmm-kvm/src/x86_stub.rs",
+            "#[test]\nfn new_fn() {}\n",
+        );
+        let entry = carrick_xtask::ci_receipt::RetiredTest {
+            test: "carrick_vmm_kvm::old::old_fn".into(),
+            reason: "renamed".into(),
+            replaced_by: Some("carrick_vmm_kvm::new::new_fn".into()),
+            pr: 4260,
+        };
+        let r = kvm_receipt(&"a".repeat(40), &[]);
+        let err = diff_with_retired(&r, &r, &[entry], &base, &cand)
+            .expect_err("unreached file holding replacement fn must block cfg exclusion");
         assert!(
             err.to_string()
                 .contains("did not start in candidate receipt"),
