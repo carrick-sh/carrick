@@ -1354,8 +1354,8 @@ mod tests {
         storage
             .admit_bootstrap_region(backing.as_mut_ptr() as u64, backing.len() * 16)
             .unwrap();
-        let big = Layout::from_size_align(4096, 16).unwrap();
-        let small = Layout::from_size_align(128, 16).unwrap();
+        let big = core::alloc::Layout::from_size_align(4096, 16).unwrap();
+        let small = core::alloc::Layout::from_size_align(128, 16).unwrap();
         // Raise high-water mark above steady-state churn.
         let p_big = storage.allocate(big).unwrap();
         let p_small = storage.allocate(small).unwrap();
