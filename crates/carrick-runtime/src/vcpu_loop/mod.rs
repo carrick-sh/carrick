@@ -1792,6 +1792,13 @@ where
                     self.pending_ipc_owner = Some(pending);
                     ipc_prepared = Some(action.into_dispatch_outcome());
                 }
+                zone::IpcHandbackRoute::Cancelled {
+                    pending,
+                    cancellation,
+                } => {
+                    self.pending_ipc_owner = Some(pending);
+                    ipc_prepared = Some(DispatchOutcome::OwnerCancelled(cancellation));
+                }
                 zone::IpcHandbackRoute::Restart => {}
                 zone::IpcHandbackRoute::Park(park) => {
                     self.pending_ipc_park = Some(park);

@@ -2038,6 +2038,31 @@ impl SoftA64ExitService {
                             .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
                             (Some(driven), None)
                         }
+                        crate::vcpu_loop::zone::IpcResumeOutcome::Cancelled {
+                            request,
+                            pending,
+                            cancellation,
+                        } => {
+                            let driven = crate::vcpu_loop::zone::drive_ipc_route(
+                                &dispatcher,
+                                &context,
+                                Some(&scheduler),
+                                this_tid,
+                                zone_mm,
+                                submission_generation,
+                                engine,
+                                Some(mm_executor),
+                                carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
+                                request,
+                                crate::vcpu_loop::zone::IpcHandbackRoute::Cancelled {
+                                    pending,
+                                    cancellation,
+                                },
+                                &mut self.external_signals,
+                            )
+                            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                            (Some(driven), None)
+                        }
                     }
                 };
                 drop(reserved);
