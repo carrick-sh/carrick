@@ -633,8 +633,8 @@ pub fn classify(w: u32) -> A64Class {
             Msr(reg)
         };
     }
-    // MSR (immediate), DAIFSet/DAIFClr only.
-    if matches!(w & 0xfffff0ff, 0xd50340df | 0xd50340ff) {
+    // MSR (immediate), DAIFSet/DAIFClr and PAN (#4189).
+    if matches!(w & 0xfffff0ff, 0xd50340df | 0xd50340ff) || matches!(w, 0xd500409f | 0xd500419f) {
         return Pstate;
     }
     // SYS: bounded EL1 maintenance operations actually used by the carrier.
