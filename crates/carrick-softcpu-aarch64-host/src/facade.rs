@@ -869,14 +869,23 @@ impl Stage2LookupCache {
     }
 
     #[inline]
+    fn sticky_bump_epoch(epoch: u64) -> u64 {
+        if epoch == 0 || epoch == u64::MAX {
+            0
+        } else {
+            epoch + 1
+        }
+    }
+
+    #[inline]
     fn invalidate_windows(&mut self) {
-        self.window_epoch = self.window_epoch.checked_add(1).unwrap_or(0);
+        self.window_epoch = Self::sticky_bump_epoch(self.window_epoch);
         self.last_window.set(None);
     }
 
     #[inline]
     fn invalidate_perms(&mut self) {
-        self.perms_epoch = self.perms_epoch.checked_add(1).unwrap_or(0);
+        self.perms_epoch = Self::sticky_bump_epoch(self.perms_epoch);
     }
 
     #[inline]
@@ -11581,16 +11590,45 @@ mod tests {
         assert!(stage2.window_for_range(colliding, 8).is_none());
         assert_eq!(stage2.code_generation(colliding_frame), None);
 
-        // 10. Epoch saturation (0) fails closed to backing lookups without aliasing.
+        // 10. Epoch saturation (0) stays sticky and fails closed without aliasing.
+        let survivor = base + GUEST_PAGE_BYTES;
+        stage2
+            .protect_stage2(survivor, GUEST_PAGE_BYTES, ro)
+            .expect("populate page_perms for survivor");
+        stage2.lookup_cache.window_epoch = 1;
+        stage2.lookup_cache.perms_epoch = 1;
+        stage2
+            .read(VirtualAddress(survivor), &mut buf)
+            .expect("seed epoch 1 entry");
+        assert!(stage2.lookup_cache.lookup_window(survivor, 8).is_some());
+        assert_eq!(stage2.lookup_cache.lookup_perms(survivor), Some(ro));
         stage2.lookup_cache.window_epoch = u64::MAX;
         stage2.lookup_cache.invalidate_windows();
         assert_eq!(stage2.lookup_cache.window_epoch, 0);
+        stage2.lookup_cache.invalidate_windows();
+        assert_eq!(
+            stage2.lookup_cache.window_epoch, 0,
+            "saturated window_epoch must stay stuck at 0, never wrap to 1"
+        );
         stage2.lookup_cache.perms_epoch = u64::MAX;
         stage2.lookup_cache.invalidate_perms();
         assert_eq!(stage2.lookup_cache.perms_epoch, 0);
+        stage2.lookup_cache.invalidate_perms();
+        assert_eq!(
+            stage2.lookup_cache.perms_epoch, 0,
+            "saturated perms_epoch must stay stuck at 0, never wrap to 1"
+        );
+        assert!(
+            stage2.lookup_cache.lookup_window(survivor, 8).is_none(),
+            "saturated window_epoch must not alias an epoch 1 slot entry"
+        );
+        assert!(
+            stage2.lookup_cache.lookup_perms(survivor).is_none(),
+            "saturated perms_epoch must not alias an epoch 1 slot entry"
+        );
         stage2.lookup_cache.reset_probes();
         stage2
-            .read(VirtualAddress(base + GUEST_PAGE_BYTES), &mut buf)
+            .read(VirtualAddress(survivor), &mut buf)
             .expect("saturated read falls back");
         assert!(stage2.lookup_cache.window_probes() > 0);
     }
@@ -11632,6 +11670,73 @@ mod tests {
         assert!(
             stage2.extents.extents_visited() > 0,
             "saturated code_epoch must bypass frame cache and walk ExtentTable"
+        );
+    }
+
+    #[test]
+    fn soft_stage2_lookup_cache_install_and_direct_unmap_invalidate_windows() {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let rw = rw_perms();
+        let first = SOFT_ALIAS_GPA_BASE;
+        let second = SOFT_ALIAS_GPA_BASE + 2 * GUEST_PAGE_BYTES;
+        stage2
+            .map_owned_anonymous(first, GUEST_PAGE_BYTES, rw, true)
+            .expect("map first");
+        let mut buf = [0u8; 8];
+        stage2
+            .read(VirtualAddress(first), &mut buf)
+            .expect("warm first in last_window");
+        assert!(stage2.lookup_cache.last_window.get().is_some());
+        let epoch_before_install = stage2.lookup_cache.window_epoch;
+
+        // install_window bumps window_epoch and clears last_window defensively.
+        stage2
+            .map_owned_anonymous(second, GUEST_PAGE_BYTES, rw, true)
+            .expect("map second");
+        assert_eq!(
+            stage2.lookup_cache.window_epoch,
+            epoch_before_install + 1,
+            "install_window must advance window_epoch"
+        );
+        assert!(
+            stage2.lookup_cache.last_window.get().is_none(),
+            "install_window must clear last_window"
+        );
+
+        // Direct unmap_mapping (without retire_code_record) must invalidate a warmed window.
+        let extent = GpaExtent::new(second, GUEST_PAGE_BYTES).expect("extent");
+        let mapping = stage2
+            .core
+            .installed_at_or_below(second)
+            .filter(|v| v.extent == extent)
+            .expect("installed mapping")
+            .id;
+        let live_id = stage2
+            .core
+            .live_extent_at(second)
+            .filter(|live| live.extent == extent)
+            .expect("live extent")
+            .id;
+        assert!(
+            stage2.window_for_range(second, 8).is_some(),
+            "warm second in lookup_cache before retiring its extent"
+        );
+        assert!(matches!(
+            stage2.core.retire_extent(live_id).expect("retire extent"),
+            Retire::Released(_)
+        ));
+        drop(
+            stage2
+                .unmap_mapping(mapping, extent)
+                .expect("direct unmap_mapping"),
+        );
+        assert!(
+            stage2.window_for_range(second, 8).is_none(),
+            "unmap_mapping must invalidate cached window immediately"
+        );
+        assert!(
+            stage2.read(VirtualAddress(second), &mut buf).is_err(),
+            "read after unmap_mapping must not hit stale cached window"
         );
     }
 }
