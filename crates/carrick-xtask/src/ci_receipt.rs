@@ -801,6 +801,7 @@ fn meta_is_enabled_test(meta: &syn::Meta, platform: TargetPlatform) -> bool {
 struct ItemMacroSite {
     inline: Vec<String>,
     mentions_test: bool,
+    selects_module: bool,
     cfg_enabled: bool,
 }
 
@@ -824,6 +825,9 @@ struct TestSourceScan {
     /// Whether any `macro_rules!` definition in this file mentions `test_name`
     /// as a whole identifier token.
     macro_rules_mentions_test: bool,
+    /// Whether any `macro_rules!` definition in this file contains a
+    /// non-inline `mod` selection token.
+    macro_rules_selects_module: bool,
     /// Attributed test paths not proven disabled by `#[cfg(...)]` on `platform`.
     cfg_enabled_test_paths: BTreeSet<String>,
     /// Directory of the file being visited, used to resolve a literal
@@ -1077,9 +1081,12 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
                     .test_name
                     .as_deref()
                     .is_some_and(|name| macro_name_mentioned(&item.mac.tokens.to_string(), name));
+                let selects_module =
+                    crate::authority_dialect::macro_tokens_select_module(item.mac.tokens.clone());
                 self.item_macro_sites.push(ItemMacroSite {
                     inline: self.module.clone(),
                     mentions_test,
+                    selects_module,
                     cfg_enabled: !self.file_cfg_disabled
                         && self.cfg_disabled_depth == 0
                         && !item_cfg_disabled,
@@ -1177,6 +1184,8 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
                     .test_name
                     .as_deref()
                     .is_some_and(|t| macro_name_mentioned(&mac.tokens.to_string(), t));
+                self.macro_rules_selects_module |=
+                    crate::authority_dialect::macro_tokens_select_module(mac.tokens.clone());
             } else if name.ident == "include" {
                 match self.resolve_include(mac) {
                     Some(file) => self.includes.push(IncludeDecl {
@@ -1363,7 +1372,7 @@ fn visit_included_scans(
     prefix: &[String],
     parent_cfg_disabled: bool,
     depth: usize,
-    visit: &mut impl FnMut(&[String], &TestSourceScan, bool),
+    visit: &mut impl FnMut(&Path, &[String], &TestSourceScan, bool),
 ) -> Result<(), &'static str> {
     if depth == MAX_INCLUDE_DEPTH && !scan.includes.is_empty() {
         return Err("include! depth limit");
@@ -1384,7 +1393,7 @@ fn visit_included_scans(
             || scan.file_cfg_disabled
             || include.cfg_disabled
             || included.file_cfg_disabled;
-        visit(&module, included, cfg_disabled);
+        visit(&include.file, &module, included, cfg_disabled);
         result = result.and(visit_included_scans(
             included,
             scans,
@@ -1395,6 +1404,20 @@ fn visit_included_scans(
         ));
     }
     result
+}
+
+fn unreached_file_has_test(
+    scans: &BTreeMap<PathBuf, TestSourceScan>,
+    reached: &BTreeSet<PathBuf>,
+    fn_name: &str,
+) -> bool {
+    scans.iter().any(|(file, scan)| {
+        !reached.contains(file)
+            && scan
+                .test_paths
+                .iter()
+                .any(|rel| rel.rsplit("::").next().unwrap_or(rel) == fn_name)
+    })
 }
 
 fn module_is_prefix(macro_mod: &[String], test_mod: &[&str]) -> bool {
@@ -1422,8 +1445,11 @@ fn test_path_matches(prefix: &[String], relative: &str, test_path: &str) -> bool
 /// An item-level macro invocation in `bin`'s reachable module tree at a module
 /// prefix of `test_path` counts as present when its tokens (or any
 /// `macro_rules!` definition in the crate) mention the final function name as a
-/// whole identifier token. This fallback cannot infer a name synthesized during
-/// macro expansion. Unresolved source paths and parse errors refuse retirement.
+/// whole identifier token, and refuses retirement when those tokens select an
+/// external module (non-inline `mod`, matching `authority_dialect`). Any
+/// scanned `.rs` file not reached by any cargo target that defines a test with
+/// the same function name also counts as present. Unresolved source paths and
+/// parse errors refuse retirement.
 pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<bool, ReceiptError> {
     let fn_name = test_path.rsplit("::").next().unwrap_or(test_path);
     let test_segments: Vec<&str> = test_path.split("::").collect();
@@ -1444,9 +1470,10 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
             .replace('-', "_");
         let scans = scan_crate_sources(tree_root, &crate_dir, &manifest, Some(fn_name))?;
         let mut macro_rules_mentions_test = false;
+        let mut macro_rules_selects_module = false;
         for (file, scan) in &scans {
             let unresolved = scan.unresolved.or_else(|| {
-                visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _| {}).err()
+                visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _, _| {}).err()
             });
             if let Some(reason) = unresolved {
                 return Err(ReceiptError::Retired(format!(
@@ -1455,14 +1482,16 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
                 )));
             }
             macro_rules_mentions_test |= scan.macro_rules_mentions_test;
+            macro_rules_selects_module |= scan.macro_rules_selects_module;
         }
         let mut macro_site_at_prefix = false;
         let mut macro_arg_hit = false;
+        let mut macro_module_select = false;
+        let mut reached_files = BTreeSet::new();
         let mut unresolved_mod = None;
         for target in crate_targets(&crate_dir, &manifest, &package_bin)? {
-            if target.name.replace('-', "_") != bin {
-                continue;
-            }
+            let is_target_bin = target.name.replace('-', "_") == bin;
+            let mut target_unresolved = None;
             visit_module_file(
                 &target.root,
                 &[],
@@ -1470,8 +1499,12 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
                 false,
                 &scans,
                 &mut Vec::new(),
-                &mut unresolved_mod,
-                &mut |prefix, scan, _| {
+                &mut target_unresolved,
+                &mut |file, prefix, scan, _| {
+                    reached_files.insert(file.to_path_buf());
+                    if !is_target_bin {
+                        return;
+                    }
                     for relative in &scan.test_paths {
                         found |= test_path_matches(prefix, relative, test_path);
                     }
@@ -1481,17 +1514,29 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
                         if module_is_prefix(&site_mod, test_mod) {
                             macro_site_at_prefix = true;
                             macro_arg_hit |= site.mentions_test;
+                            macro_module_select |= site.selects_module;
                         }
                     }
                 },
             );
+            if is_target_bin && unresolved_mod.is_none() {
+                unresolved_mod = target_unresolved;
+            }
         }
         if let Some(reason) = unresolved_mod {
             return Err(ReceiptError::Retired(format!(
                 "cannot resolve {reason}; retirement of {bin}::{test_path} refused"
             )));
         }
-        found |= macro_arg_hit || (macro_site_at_prefix && macro_rules_mentions_test);
+        if macro_module_select || (macro_site_at_prefix && macro_rules_selects_module) {
+            return Err(ReceiptError::Retired(format!(
+                "{}; retirement of {bin}::{test_path} refused",
+                crate::authority_dialect::MACRO_MODULE_SELECTION_ERROR
+            )));
+        }
+        found |= macro_arg_hit
+            || (macro_site_at_prefix && macro_rules_mentions_test)
+            || unreached_file_has_test(&scans, &reached_files, fn_name);
     }
     Ok(found)
 }
@@ -1500,8 +1545,10 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
 /// `tree_root` and every reachable definition (and any item-level macro
 /// invocation at a module prefix that could emit it) is provably disabled by
 /// `#[cfg(...)]` for `receipt`'s target OS/arch. Fails closed (`Ok(false)`)
-/// when the lane target is unknown, the source cannot be resolved, the test is
-/// absent, or any definition or predicate could still enable it.
+/// when the lane target is unknown, the source cannot be resolved, a macro at
+/// a matching module prefix selects an external module, an unreached file
+/// defines a test with the same function name, the test is absent, or any
+/// definition or predicate could still enable it.
 fn replacement_excluded_by_cfg(
     tree_root: &Path,
     bin: &str,
@@ -1537,19 +1584,21 @@ fn replacement_excluded_by_cfg(
             Some(platform),
         )?;
         let mut macro_rules_mentions_test = false;
+        let mut macro_rules_selects_module = false;
         for scan in scans.values() {
             if scan.unresolved.is_some()
-                || visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _| {}).is_err()
+                || visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _, _| {}).is_err()
             {
                 return Ok(false);
             }
             macro_rules_mentions_test |= scan.macro_rules_mentions_test;
+            macro_rules_selects_module |= scan.macro_rules_selects_module;
         }
+        let mut reached_files = BTreeSet::new();
         let mut unresolved_mod = None;
         for target in crate_targets(&crate_dir, &manifest, &package_bin)? {
-            if target.name.replace('-', "_") != bin {
-                continue;
-            }
+            let is_target_bin = target.name.replace('-', "_") == bin;
+            let mut target_unresolved = None;
             visit_module_file(
                 &target.root,
                 &[],
@@ -1557,8 +1606,12 @@ fn replacement_excluded_by_cfg(
                 false,
                 &scans,
                 &mut Vec::new(),
-                &mut unresolved_mod,
-                &mut |prefix, scan, cfg_disabled| {
+                &mut target_unresolved,
+                &mut |file, prefix, scan, cfg_disabled| {
+                    reached_files.insert(file.to_path_buf());
+                    if !is_target_bin {
+                        return;
+                    }
                     for relative in &scan.test_paths {
                         if test_path_matches(prefix, relative, test_path) {
                             saw_any = true;
@@ -1575,7 +1628,10 @@ fn replacement_excluded_by_cfg(
                             let mut site_mod = prefix.to_vec();
                             site_mod.extend(site.inline.iter().cloned());
                             if module_is_prefix(&site_mod, test_mod)
-                                && (site.mentions_test || macro_rules_mentions_test)
+                                && (site.mentions_test
+                                    || macro_rules_mentions_test
+                                    || site.selects_module
+                                    || macro_rules_selects_module)
                             {
                                 saw_enabled = true;
                             }
@@ -1583,8 +1639,11 @@ fn replacement_excluded_by_cfg(
                     }
                 },
             );
+            if is_target_bin && unresolved_mod.is_none() {
+                unresolved_mod = target_unresolved;
+            }
         }
-        if unresolved_mod.is_some() {
+        if unresolved_mod.is_some() || unreached_file_has_test(&scans, &reached_files, fn_name) {
             return Ok(false);
         }
     }
@@ -1820,7 +1879,7 @@ fn visit_module_file(
     scans: &BTreeMap<PathBuf, TestSourceScan>,
     stack: &mut Vec<PathBuf>,
     unresolved: &mut Option<String>,
-    on_scan: &mut impl FnMut(&[String], &TestSourceScan, bool),
+    on_scan: &mut impl FnMut(&Path, &[String], &TestSourceScan, bool),
 ) {
     let Ok(canonical) = file.canonicalize() else {
         return;
@@ -1846,7 +1905,7 @@ fn visit_module_file(
     }
     stack.push(canonical.clone());
     let file_cfg_disabled = parent_cfg_disabled || scan.file_cfg_disabled;
-    on_scan(prefix, scan, file_cfg_disabled);
+    on_scan(&canonical, prefix, scan, file_cfg_disabled);
     if let Err(reason) = visit_included_scans(scan, scans, prefix, file_cfg_disabled, 0, on_scan) {
         unresolved.get_or_insert_with(|| format!("{reason} in {}", file.display()));
     }
@@ -1910,7 +1969,7 @@ fn attribute_module_file(
         scans,
         stack,
         &mut inventory.unresolved,
-        &mut |module, scan, _| {
+        &mut |_, module, scan, _| {
             for relative in &scan.test_paths {
                 let mut path = module.to_vec();
                 path.push(relative.clone());

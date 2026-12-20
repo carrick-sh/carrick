@@ -540,6 +540,55 @@ struct Validator<'a> {
     module_owners: Vec<Vec<String>>,
     check_metadata_owner: bool,
 }
+/// Error message when a macro token stream selects an external module.
+pub(crate) const MACRO_MODULE_SELECTION_ERROR: &str =
+    "module selection in macro input is unsupported; declare external modules in parsed Rust";
+
+/// Returns the end index (exclusive) of a `#[...]` or `#![...]` attribute
+/// starting at `tokens[index]`, if present.
+fn attr_token_end(tokens: &[TokenTree], index: usize) -> Option<usize> {
+    if !matches!(&tokens[index], TokenTree::Punct(p) if p.as_char() == '#') {
+        return None;
+    }
+    let inner = matches!(tokens.get(index + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+    let end = index + if inner { 3 } else { 2 };
+    matches!(tokens.get(end - 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket)
+        .then_some(end)
+}
+
+/// Returns `true` when `tokens[index]` is a `mod` keyword (including `r#mod`)
+/// that is not immediately followed by an inline literal module (`name { ... }`).
+/// Macro expansion can move a declaration into another module directory, even
+/// when the input parses as literal Rust.
+fn is_macro_module_selection(tokens: &[TokenTree], index: usize) -> bool {
+    matches!(&tokens[index], TokenTree::Ident(id) if id.unraw() == "mod")
+        && !(matches!(tokens.get(index + 1), Some(TokenTree::Ident(_)))
+            && matches!(tokens.get(index + 2), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace))
+}
+
+/// Returns `true` when `stream` contains any non-inline `mod` selection token
+/// at any nesting depth (skipping `#[...]` / `#![...]` attributes).
+pub(crate) fn macro_tokens_select_module(stream: TokenStream) -> bool {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some(end) = attr_token_end(&tokens, i) {
+            i = end;
+            continue;
+        }
+        if is_macro_module_selection(&tokens, i) {
+            return true;
+        }
+        if let TokenTree::Group(group) = &tokens[i]
+            && macro_tokens_select_module(group.stream())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl Validator<'_> {
     fn reject(&mut self, span: Span, message: impl AsRef<str>) {
         let at = span.start();
@@ -869,45 +918,36 @@ impl Validator<'_> {
         let tokens: Vec<_> = stream.into_iter().collect();
         let mut i = 0;
         while i < tokens.len() {
-            if matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == '#') {
-                let inner =
-                    matches!(tokens.get(i+1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                let end = i + if inner { 3 } else { 2 };
-                if matches!(tokens.get(end-1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket)
-                {
-                    if source_literals {
-                        self.source_literals(tokens[i..end].iter().cloned().collect());
-                    }
-                    let stream = tokens[i..end].iter().cloned().collect();
-                    let stream = doc_template(stream);
-                    let attrs = if inner {
-                        syn::Attribute::parse_inner.parse2(stream)
-                    } else {
-                        syn::Attribute::parse_outer.parse2(stream)
-                    };
-                    match attrs {
-                        Ok(attrs) => {
-                            for attr in &attrs {
-                                self.visit_attribute(attr);
-                            }
-                        }
-                        Err(_) => {
-                            self.reject(tokens[i].span(), "unresolved attribute in macro input")
-                        }
-                    }
-                    i = end;
-                    continue;
+            if let Some(end) = attr_token_end(&tokens, i) {
+                if source_literals {
+                    self.source_literals(tokens[i..end].iter().cloned().collect());
                 }
+                let inner =
+                    matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                let stream = tokens[i..end].iter().cloned().collect();
+                let stream = doc_template(stream);
+                let attrs = if inner {
+                    syn::Attribute::parse_inner.parse2(stream)
+                } else {
+                    syn::Attribute::parse_outer.parse2(stream)
+                };
+                match attrs {
+                    Ok(attrs) => {
+                        for attr in &attrs {
+                            self.visit_attribute(attr);
+                        }
+                    }
+                    Err(_) => self.reject(tokens[i].span(), "unresolved attribute in macro input"),
+                }
+                i = end;
+                continue;
             }
             // Macro expansion can move a declaration into another module
             // directory, even when the input parses as literal Rust. Only
             // inline literal modules keep their complete body visible here.
             // External modules must be selected by parsed, non-macro Rust.
-            if matches!(&tokens[i], TokenTree::Ident(id) if id.unraw() == "mod")
-                && !(matches!(tokens.get(i + 1), Some(TokenTree::Ident(_)))
-                    && matches!(tokens.get(i + 2), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace))
-            {
-                self.reject(tokens[i].span(), "module selection in macro input is unsupported; declare external modules in parsed Rust");
+            if is_macro_module_selection(&tokens, i) {
+                self.reject(tokens[i].span(), MACRO_MODULE_SELECTION_ERROR);
             }
             if matches!(&tokens[i], TokenTree::Ident(id) if id.unraw() == "extern")
                 && matches!(tokens.get(i + 1), Some(TokenTree::Ident(id)) if id.unraw() == "crate")

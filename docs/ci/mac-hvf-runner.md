@@ -497,7 +497,12 @@ explicit `[[test]] path` targets outside `tests/`. Explicit test, binary and
 library source paths must be Rust files inside the crate. Item-level macro
 invocations in the target's module tree at a module prefix of the test path
 conservatively prevent retirement when their tokens (or a `macro_rules!`
-definition in the crate) mention the function name as a whole identifier token.
+definition in the crate) mention the function name as a whole identifier token,
+and refuse retirement when they select an external module (non-inline `mod`,
+matching `authority_dialect`). Any scanned `.rs` file that no cargo target
+reaches also prevents retirement if it defines a test with the same function
+name. The same macro-module and unreached-file guards fail closed when checking
+whether `replaced_by` is excluded by `#[cfg(...)]`.
 Symlink files and directories are skipped, including manifests and declarations.
 
 `just lint-domains-source` (and CI's `lint-domains` job, gated by `ci-ok` on
