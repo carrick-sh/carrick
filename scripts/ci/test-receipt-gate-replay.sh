@@ -74,19 +74,31 @@ for lane in kvm el1-native; do
       --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
       --expect-baseline "$green_before" --expect-record-origin gate --expect-unresolved empty
   fi
-  # No judged base in reach (no record anywhere, as after a red landing
-  # push): the selector walks past every unjudged receipt to its 50-commit
-  # bound and no comparison is made; the owner seeds main.
+  # No judged base in reach (no record anywhere, as after a gap past 50
+  # commits): the selector still fails with BaselineWalkLimit and writes a
+  # `bootstrap` record carrying every failure key in this push's own receipt
+  # keyed to its own SHA (#4257).
   if [[ $lane == kvm ]]; then
-    leg "$lane-unseeded" --lane "$lane" "${green[@]}" \
+    leg "$lane-bootstrap" --lane "$lane" "${green[@]}" \
       --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-      --expect-select-exit 1 --expect-select-output "refusing to search farther"
+      --expect-select-exit 1 --expect-select-output "refusing to search farther" \
+      --expect-select-output "population changes inside the gap cannot be checked" \
+      --expect-record-origin bootstrap --expect-unresolved empty
   else
-    leg "$lane-unseeded" --lane "$lane" "${nov_green[@]}" \
+    leg "$lane-bootstrap" --lane "$lane" "${nov_green[@]}" \
       --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-      --expect-select-exit 1 --expect-select-output "refusing to search farther"
+      --expect-select-exit 1 --expect-select-output "refusing to search farther" \
+      --expect-select-output "population changes inside the gap cannot be checked" \
+      --expect-record-origin bootstrap --expect-unresolved empty
   fi
 done
+# The next green KVM push (004fcf2ba6, walking past unjudged 3b268347fa)
+# selects the clean bootstrap record (reuse=false) and passes with origin `gate`.
+leg kvm-bootstrap-follow --lane kvm \
+  --tip "$green_follow" --before "$green_red" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --record-file "$green_tip=$work/kvm-bootstrap/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$green_tip" --expect-gate-exit 0 --expect-record-origin gate --expect-unresolved empty
 
 # A red push behind the old gate (3d67a87f9 on b4ca9740e, 3 NEW): no record,
 # so its receipt never becomes a judged base.
@@ -146,6 +158,34 @@ for lane in kvm el1-native; do
     --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
     --expect-record-origin seed --expect-unresolved empty
 done
+
+# Red push with no judged base in reach (258ae117eb on 04619d6a0b): still fails
+# selection, writes a `bootstrap` record carrying its failure key keyed to its own SHA.
+leg kvm-red-bootstrap --lane kvm --tip "$carry_1" --before "$carry_base" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --expect-select-exit 1 --expect-select-output "refusing to search farther" \
+  --expect-select-output "population changes inside the gap cannot be checked" \
+  --expect-record-origin bootstrap --expect-unresolved nonempty \
+  --expect-key "$resched_key=$carry_1"
+# Follow-on push (a32a1c4dc4) still fails the same key: it stays CARRIED
+# against the bootstrap SHA (origin `gate`, exit 1).
+leg kvm-red-bootstrap-carry --lane kvm \
+  --tip "$carry_2" --before "$carry_1" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --record-file "$carry_1=$work/kvm-red-bootstrap/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$carry_1" --expect-gate-exit 1 --expect-record-origin gate --expect-unresolved nonempty \
+  --expect-key "$resched_key=$carry_1" \
+  --expect-gate-output "CARRIED  $resched_key"
+# Follow-on push (459c1bc6a5, walking past unjudged 77a9435866 and a32a1c4dc4)
+# selects the red bootstrap record, resolves resched_key on positive evidence,
+# and passes with origin `gate`.
+leg kvm-red-bootstrap-follow --lane kvm \
+  --tip "$carry_4" --before "$carry_3" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --record-file "$carry_1=$work/kvm-red-bootstrap/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$carry_1" --expect-gate-exit 0 --expect-record-origin gate --expect-unresolved empty \
+  --expect-no-key "$resched_key" \
+  --expect-gate-output "RESOLVED $resched_key"
 
 leg kvm-seed-routine --lane kvm --seed-dispatch routine --tip "$green_red" --before "$green_tip" \
   --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --expect-record-origin none

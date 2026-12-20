@@ -124,12 +124,12 @@ replay() {
 }
 
 REPLAY_WORKFLOW=.github/workflows/kernel-runtime.yml \
-  REPLAY_LEGS="kvm-carry-1 kvm-carry-2 kvm-red-landing kvm-unseeded" replay
+  REPLAY_LEGS="kvm-carry-1 kvm-carry-2 kvm-red-landing kvm-bootstrap" replay
 for name in W1 W2 W3; do
   case $name in
     W1) leg=kvm-carry-2; expected="record origin none, expected gate" ;;
     W2) leg=kvm-red-landing; expected="record origin predates, expected none" ;;
-    W3) leg=kvm-unseeded; expected="selector exit 0, expected 1" ;;
+    W3) leg=kvm-bootstrap; expected="selector exit 0, expected 1" ;;
   esac
   mutate "$name"
   REPLAY_WORKFLOW="$scratch/workflow.yml" REPLAY_LEGS="$leg" check "$name" "$expected" replay
