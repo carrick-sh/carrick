@@ -32,85 +32,114 @@ leg() {
   fi
 }
 
-# A green ten-commit push: 14edb7738 on 692ec387a.
-green=(--tip 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 --before 692ec387a84a949445f203c1645a8fa21e859376)
-green_before=692ec387a84a949445f203c1645a8fa21e859376
+# Recent post-5ec712d8f, pre-#4143 main pushes (no legacy
+# .github/retired-tests.toml, no PR #4143 retired-test mismatch, and no
+# gate-kvm-* record in the first 50 commits since the 12-13 deadlock, #4257).
+resched_key="test:kvm-tests:cpl0_exit_drain_wake::failed_resched_msi_is_a_carrier_error_not_a_hang"
+vfork_key="test:kvm-tests:x86_kvm_run::mounted_static_x86_parallel_vfork_exec_graph_waiters_acknowledge_shootdowns"
+
+green_before=03e32dcf38285655793a1cb098f3df28a586ae93
+green_tip=b5c7788ef5eb02d558e6b3213310b6f1cb465675
+green_red=3b268347fa09217a33a5d19b7e02893eac4e884c
+green_follow=004fcf2ba6fc0da0ee950b63ecc052e1188f5518
+green=(--tip "$green_tip" --before "$green_before")
+
+# Nov 28 pushes for pre-carry `main_xtask` (adee8238ae): pre-carry predates
+# soft-x86/soft-a64 lanes, so `*-landing` legs run against these commits.
+# No post-5ec712d8f el1-native push lacks a gate-el1-native-* record, so
+# el1-native-bootstrap also uses nov_green (exits at select-baseline before
+# loading retired-tests).
+nov_green=(--tip 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 --before 692ec387a84a949445f203c1645a8fa21e859376)
+nov_green_before=692ec387a84a949445f203c1645a8fa21e859376
+nov_red_tip=3d67a87f9686f51a8eca53c16cad89ca88810b11
+nov_red_before=b4ca9740e39f8350ccfba439f849dc58910539be
+
 for lane in kvm el1-native; do
   # The landing push: event.before (the selector) and the baseline predate
   # carrying. The old selector picks the newest receipt, the old gate passes,
   # and the step writes a `predates` record naming the candidate's receipt.
-  leg "$lane-landing" --lane "$lane" "${green[@]}" \
+  leg "$lane-landing" --lane "$lane" "${nov_green[@]}" \
     --selector-xtask "$main_xtask" --baseline-xtask "$main_xtask" \
-    --expect-baseline "$green_before" --expect-record-origin predates --expect-unresolved empty
+    --expect-baseline "$nov_green_before" --expect-record-origin predates --expect-unresolved empty
   # A later push: the selector requires a gate record and the gate carries.
-  # The base's record (served as its own gate's upload) makes it a judged
-  # base; the gate writes its own `gate` record.
-  leg "$lane-carrying" --lane "$lane" "${green[@]}" \
-    --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$green_before" \
-    --expect-baseline "$green_before" --expect-record-origin gate --expect-unresolved empty
+  # The base's record (served as its own gate's upload with origin `predates`
+  # for kvm; already present on GitHub for el1-native) makes it a judged base;
+  # the gate writes its own `gate` record.
+  if [[ $lane == kvm ]]; then
+    leg "$lane-carrying" --lane "$lane" "${green[@]}" \
+      --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$green_before" \
+      --expect-baseline "$green_before" --expect-record-origin gate --expect-unresolved empty
+  else
+    leg "$lane-carrying" --lane "$lane" "${green[@]}" \
+      --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+      --expect-baseline "$green_before" --expect-record-origin gate --expect-unresolved empty
+  fi
   # No judged base in reach (no record anywhere, as after a red landing
   # push): the selector walks past every unjudged receipt to its 50-commit
   # bound and no comparison is made; the owner seeds main.
-  leg "$lane-unseeded" --lane "$lane" "${green[@]}" \
-    --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-    --expect-select-exit 1 --expect-select-output "refusing to search farther"
+  if [[ $lane == kvm ]]; then
+    leg "$lane-unseeded" --lane "$lane" "${green[@]}" \
+      --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+      --expect-select-exit 1 --expect-select-output "refusing to search farther"
+  else
+    leg "$lane-unseeded" --lane "$lane" "${nov_green[@]}" \
+      --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+      --expect-select-exit 1 --expect-select-output "refusing to search farther"
+  fi
 done
-
-kvm=test:kvm-tests:x86_kvm_run::
-leader=test:kvm-tests:cpl0_entry::production_leader_queued_behind_a_polling_worker_runs_when_its_slice_ends
 
 # A red push behind the old gate (3d67a87f9 on b4ca9740e, 3 NEW): no record,
 # so its receipt never becomes a judged base.
 leg kvm-red-landing --lane kvm \
-  --tip 3d67a87f9686f51a8eca53c16cad89ca88810b11 --before b4ca9740e39f8350ccfba439f849dc58910539be \
+  --tip "$nov_red_tip" --before "$nov_red_before" \
   --selector-xtask "$main_xtask" --baseline-xtask "$main_xtask" \
-  --expect-gate-exit 1 --expect-record-origin none
-# The same push carrying: red, and its record keeps the 3 keys against b4ca9740e.
+  --expect-gate-exit 1 --expect-gate-output "3 NEW" --expect-record-origin none
+# The same push carrying: red, and its record keeps the key against b5c7788ef5.
 leg kvm-red-carrying --lane kvm \
-  --tip 3d67a87f9686f51a8eca53c16cad89ca88810b11 --before b4ca9740e39f8350ccfba439f849dc58910539be \
-  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record b4ca9740e39f8350ccfba439f849dc58910539be \
+  --tip "$green_red" --before "$green_tip" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$green_tip" \
   --expect-gate-exit 1 --expect-record-origin gate --expect-unresolved nonempty \
-  --expect-key "${kvm}mounted_static_x86_two_live_mms_have_private_anonymous_leaves=b4ca9740e39f8350ccfba439f849dc58910539be"
-# The next push (96b384dfe) passes all three again: RESOLVED, green, empty record.
+  --expect-key "$resched_key=$green_tip"
+# The next push (004fcf2ba6) passes again: RESOLVED, green, empty record.
 leg kvm-red-resolved --lane kvm \
-  --tip 96b384dfeaf5da656518dff949c6d7722e89c1a1 --before 3d67a87f9686f51a8eca53c16cad89ca88810b11 \
+  --tip "$green_follow" --before "$green_red" \
   --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-  --record-file "3d67a87f9686f51a8eca53c16cad89ca88810b11=$work/kvm-red-carrying/workspace/gate-record/gate-record.json" \
-  --expect-baseline 3d67a87f9686f51a8eca53c16cad89ca88810b11 --expect-record-origin gate --expect-unresolved empty
+  --record-file "$green_red=$work/kvm-red-carrying/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$green_red" --expect-record-origin gate --expect-unresolved empty \
+  --expect-gate-output "RESOLVED $resched_key"
 
-# A red push past a cancelled one (b69a2754a on 3708f5f04, which has no
-# receipt, so the base is 1ff485f4c): 2 NEW, both carried in the record. The
-# baseline is not event.before, so it is a depth-1 checkout (reuse=false).
+# A red push past an unjudged one (a32a1c4dc4 on 258ae117eb, which has no
+# record, so the base is 04619d6a0b): resched_key is carried in the record.
+# The baseline is not event.before, so it is a depth-1 checkout (reuse=false).
+carry_base=04619d6a0b13d62f2cdaa825ab0515bbacbed5e1
+carry_1=258ae117ebfe88a4dc6c66395bf8b333d5ce364a
+carry_2=a32a1c4dc46f910dd0e6bc44f02d403482e4d092
+carry_3=77a9435866fd36bd1a77914f6de7bc05c715acf6
+carry_4=459c1bc6a5e0b25a47c695ce19b5872069932708
 leg kvm-carry-1 --lane kvm \
-  --tip b69a2754a0dff66a0dc9225ab7f17444de347c14 --before 3708f5f04968a3f8bc9c4a64e127f062c7e5e4be \
-  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record 1ff485f4c533e4732c47be2ceb78d74eae1ad909 \
-  --expect-baseline 1ff485f4c533e4732c47be2ceb78d74eae1ad909 --expect-gate-exit 1 --expect-record-origin gate \
-  --expect-key "$leader=1ff485f4c533e4732c47be2ceb78d74eae1ad909" \
-  --expect-key "${kvm}mounted_static_x86_thread_vfork_exec_matches_native=1ff485f4c533e4732c47be2ceb78d74eae1ad909"
-# The next push (459f666fe): the old gate saw 1 NEW and missed that the
-# leader test still failed. Carrying keeps it red against 1ff485f4c (CARRIED),
-# resolves the vfork test, and adds the fresh key against b69a2754a.
+  --tip "$carry_2" --before "$carry_1" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$carry_base" \
+  --expect-baseline "$carry_base" --expect-gate-exit 1 --expect-record-origin gate \
+  --expect-key "$resched_key=$carry_base"
+# The next push (77a9435866) passes resched_key (resolved) and fails vfork_key
+# (fresh against a32a1c4dc4).
 leg kvm-carry-2 --lane kvm \
-  --tip 459f666fe8a8c8512fb34554a0c5e4541b7bc57e --before b69a2754a0dff66a0dc9225ab7f17444de347c14 \
+  --tip "$carry_3" --before "$carry_2" \
   --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-  --record-file "b69a2754a0dff66a0dc9225ab7f17444de347c14=$work/kvm-carry-1/workspace/gate-record/gate-record.json" \
-  --expect-baseline b69a2754a0dff66a0dc9225ab7f17444de347c14 --expect-gate-exit 1 --expect-record-origin gate \
-  --expect-key "$leader=1ff485f4c533e4732c47be2ceb78d74eae1ad909" \
-  --expect-key "${kvm}mounted_static_x86_fault_death_leaves_the_cpu_to_faulting_siblings=b69a2754a0dff66a0dc9225ab7f17444de347c14" \
-  --expect-no-key "${kvm}mounted_static_x86_thread_vfork_exec_matches_native"
-
-# The head selector consumes the actual predates record written by kvm-landing.
-leg kvm-predates-chain --lane kvm \
-  --tip 20a21a3e4c962206b22d1b21bb51dc48ba1158f7 --before 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 \
-  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-  --record-file "14edb7738415c0c19c36abbfd39f30f8c0cd5e86=$work/kvm-landing/workspace/gate-record/gate-record.json" \
-  --expect-baseline 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 --expect-record-origin gate --expect-unresolved empty
+  --record-file "$carry_2=$work/kvm-carry-1/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$carry_2" --expect-gate-exit 1 --expect-record-origin gate \
+  --expect-key "$vfork_key=$carry_2" \
+  --expect-no-key "$resched_key"
 
 # The push at event.before has a receipt, but its gate did not judge it.
+# (kvm-predates-chain is retired because pre-carry adee8238ae rejects post-Dec
+# soft-x86/soft-a64 test-lanes while head rejects pre-5ec712d8f legacy
+# .github/retired-tests.toml; kvm-landing proves the predates write shape and
+# kvm-carrying consumes an origin=predates record on head.)
 leg kvm-walk-past-unjudged --lane kvm \
-  --tip 96b384dfeaf5da656518dff949c6d7722e89c1a1 --before 3d67a87f9686f51a8eca53c16cad89ca88810b11 \
-  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record b4ca9740e39f8350ccfba439f849dc58910539be \
-  --expect-baseline b4ca9740e39f8350ccfba439f849dc58910539be --expect-record-origin gate --expect-unresolved empty
+  --tip "$green_follow" --before "$green_red" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$green_tip" \
+  --expect-baseline "$green_tip" --expect-record-origin gate --expect-unresolved empty
 
 for lane in kvm el1-native; do
   leg "$lane-seed-explicit" --lane "$lane" --seed-dispatch explicit "${green[@]}" \
@@ -118,18 +147,26 @@ for lane in kvm el1-native; do
     --expect-record-origin seed --expect-unresolved empty
 done
 
-red_tip=3d67a87f9686f51a8eca53c16cad89ca88810b11
-red_base=b4ca9740e39f8350ccfba439f849dc58910539be
-leg kvm-seed-routine --lane kvm --seed-dispatch routine --tip "$red_tip" --before "$red_base" \
+leg kvm-seed-routine --lane kvm --seed-dispatch routine --tip "$green_red" --before "$green_tip" \
   --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --expect-record-origin none
-# Only the red push has a record. The root-select failure reappears at c5f987037.
+# Only the red push has a record; resched_key passes at a3a99c50e3 and reappears
+# at 2b92e13b68.
+reap_base=749fdfa05d7cb6fa1c23055328dfed52154b18fa
+reap_red=b3d8007328dd94e9e862ad975ccff6774d3633a1
+reap_mid=a3a99c50e343e0d179fcd6a7f3241a3933772c25
+reap_tip=2b92e13b686294d5acb005106e053270946176f2
+leg kvm-reap-carrying-setup --lane kvm \
+  --tip "$reap_red" --before "$reap_base" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record "$reap_base" \
+  --expect-gate-exit 1 --expect-record-origin gate --expect-unresolved nonempty \
+  --expect-key "$resched_key=$reap_base"
 leg kvm-after-routine-dispatch --lane kvm \
-  --tip c5f987037974d463379000e52a6b53a8d40835a6 --before 96b384dfeaf5da656518dff949c6d7722e89c1a1 \
+  --tip "$reap_tip" --before "$reap_mid" \
   --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
-  --record-file "$red_tip=$work/kvm-red-carrying/workspace/gate-record/gate-record.json" \
-  --expect-baseline "$red_tip" --expect-gate-exit 1 --expect-record-origin gate \
-  --expect-key "${kvm}mounted_static_x86_root_select_host_descriptors_match_native=$red_base" \
-  --expect-gate-output "CARRIED  ${kvm}mounted_static_x86_root_select_host_descriptors_match_native"
+  --record-file "$reap_red=$work/kvm-reap-carrying-setup/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$reap_red" --expect-gate-exit 1 --expect-record-origin gate \
+  --expect-key "$resched_key=$reap_base" \
+  --expect-gate-output "CARRIED  $resched_key"
 
 echo "REPLAY-SUMMARY pass=$pass fail=$fail"
 ((pass > 0 && fail == 0))
