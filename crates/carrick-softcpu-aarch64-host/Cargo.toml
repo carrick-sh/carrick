@@ -39,6 +39,7 @@ carrick-softcpu-aarch64-host = { path = ".", features = ["test-support"] }
 carrick-personality-linux = { path = "../carrick-personality-linux", features = ["host-test"] }
 # The zone's space-release causes and snapshots the fork crossing rows observe.
 carrick-sched-core = { path = "../carrick-sched-core" }
+carrick-softmmu = { path = "../carrick-softmmu", features = ["std", "test-support"] }
 carrick-test-support = { path = "../carrick-test-support" }
 goblin.workspace = true
 sha2.workspace = true
