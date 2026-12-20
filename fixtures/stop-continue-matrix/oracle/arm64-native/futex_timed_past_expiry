@@ -1,8 +1,0 @@
-62b056ef0f5c2291796a12fee880d7c545c3e645bfe9a85987fd3ff51f550d5b
-stop_ok=1 stop_sig=19
-cont_ok=1
-child_exited=1 child_exit_code=0 child_term_sig=0
-ret=-1 errno=110
-sigcont_hits=0 sigusr1_hits=0
-elapsed_ge_timeout=1
-after_cont_prompt=1

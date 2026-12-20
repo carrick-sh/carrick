@@ -39,24 +39,39 @@
 #include <sys/msg.h>
 #include <sys/select.h>
 #include <sys/sem.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-/* Standard timing parameters (milliseconds) with wide slack for loaded hosts. */
+/* Standard timing parameters (milliseconds) with symmetric midpoint margins. */
 #define SCM_SLEEP_REQ_MS        2000L
 #define SCM_SLEEP_STOP_MS        800L
-#define SCM_DOUBLE_STOP_MS       450L
-#define SCM_WAIT_TIMEOUT_MS     2200L
-#define SCM_STOP_HOLD_MS         500L
-#define SCM_EARLY_RET_PROBE_MS   300L
-#define SCM_FUTEX_PAST_REQ_MS    400L
-#define SCM_FUTEX_PAST_STOP_MS   950L
-#define SCM_DEFAULT_ALARM_S       12U
+#define SCM_DOUBLE_REQ_MS       2400L
+#define SCM_DOUBLE_STOP_MS       600L
+#define SCM_WAIT_TIMEOUT_MS     2400L
+#define SCM_STOP_HOLD_MS         600L
+#define SCM_EARLY_RET_PROBE_MS   900L
+#define SCM_TIMEOUT_RET_REQ_MS  2000L
+#define SCM_TIMEOUT_RET_STOP_MS 1000L
+#define SCM_TIMEOUT_RET_DATA_MS 1500L
+#define SCM_FUTEX_PAST_REQ_MS   1000L
+#define SCM_FUTEX_PAST_STOP_MS  2200L
+#define SCM_DEFAULT_ALARM_S       15U
 #define SCM_PROC_WAIT_CAP_MS    1000L
 #define SCM_POLL_SLICE_MS       5000
+#define SCM_PRE_STOP_MAX_MS      400L
+#define SCM_STOP_HOLD_SLACK_MS   350L
+
+/* Exit code reserved for unmet ordering/timing preconditions (never a semantic verdict). */
+#define SCM_EXIT_PRECONDITION     97
+
+struct scm_ready_msg {
+    uint8_t tag;
+    int64_t t_start_ns;
+};
 
 /* Kernel 64-bit signal set (both x86_64 and aarch64 use 8 bytes). */
 typedef struct {
@@ -276,6 +291,38 @@ static inline int scm_wait_byte(int fd, int timeout_ms) {
     return scm_read_all_timeout(fd, &b, 1, timeout_ms);
 }
 
+static inline void scm_send_ready(int fd, int64_t t_start_ns) {
+    struct scm_ready_msg msg = { .tag = 'R', .t_start_ns = t_start_ns };
+    scm_write_all(fd, &msg, sizeof(msg));
+}
+
+static inline int scm_wait_ready(int fd, int timeout_ms, int64_t *t_start_ns_out) {
+    struct scm_ready_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    if (!scm_read_all_timeout(fd, &msg, sizeof(msg), timeout_ms) || msg.tag != 'R') {
+        return 0;
+    }
+    if (t_start_ns_out != NULL) {
+        *t_start_ns_out = msg.t_start_ns;
+    }
+    return 1;
+}
+
+/*
+ * Keep the child alive until the parent finishes waitpid(WCONTINUED) and closes
+ * its write end, preventing fast exit from racing and consuming the continued
+ * status report on loaded hosts.
+ */
+static inline void scm_child_wait_exit_gate(int rfd) {
+    uint8_t b = 0;
+    for (;;) {
+        ssize_t n = read(rfd, &b, 1);
+        if (n >= 0 || errno != EINTR) {
+            return;
+        }
+    }
+}
+
 static inline char scm_read_proc_state(pid_t pid, pid_t tid) {
     char path[96];
     snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", (int)pid, (int)tid);
@@ -329,24 +376,20 @@ static inline int scm_read_proc_syscall_nr(pid_t pid, pid_t tid, long *nr_out) {
 
 /*
  * Wait (bounded, zero sleeps) until thread (pid, tid) enters interruptible
- * sleep ('S') in kernel space, and (when /proc/.../syscall is readable and
- * `n_allowed > 0`) matches one of the expected syscall numbers.
- * Falls back cleanly on runtimes without /proc/<pid>/task/<tid>/{stat,syscall}.
+ * sleep ('S') in kernel space AND /proc/<pid>/task/<tid>/syscall matches one
+ * of the expected syscall numbers. Fails closed (returns 0) when
+ * /proc/.../syscall is missing or unreadable, or when `allowed` is empty.
  */
 static inline int scm_wait_blocked(pid_t pid, pid_t tid, const long *allowed, size_t n_allowed) {
+    if (allowed == NULL || n_allowed == 0) {
+        return 0;
+    }
     int64_t deadline = scm_now_ns() + SCM_PROC_WAIT_CAP_MS * 1000000LL;
     while (scm_now_ns() < deadline) {
         char st = scm_read_proc_state(pid, tid);
         if (st == 'S') {
-            if (allowed == NULL || n_allowed == 0) {
-                return 1;
-            }
             long nr = -1;
             int sr = scm_read_proc_syscall_nr(pid, tid, &nr);
-            if (sr < 0) {
-                /* /proc/.../syscall unavailable; state 'S' is the best signal. */
-                return 1;
-            }
             if (sr == 1) {
                 for (size_t i = 0; i < n_allowed; i++) {
                     if (nr == allowed[i]) {
@@ -446,6 +489,37 @@ static inline void scm_reap_on_fail(pid_t pid) {
     errno = saved_errno;
 }
 
+static inline void scm_exit_precondition(pid_t pid, const char *reason) {
+    scm_reap_on_fail(pid);
+    fprintf(stderr, "precondition_failed=%s\n", reason);
+    _exit(SCM_EXIT_PRECONDITION);
+}
+
+static inline void scm_require_blocked(
+    pid_t pid, pid_t tid, const long *allowed, size_t n_allowed, const char *label) {
+    if (!scm_wait_blocked(pid, tid, allowed, n_allowed)) {
+        scm_exit_precondition(pid, label);
+    }
+    printf("%s=1\n", label);
+    fflush(stdout);
+}
+
+static inline void scm_check_pre_stop_budget(
+    pid_t pid, int64_t t_child_start_ns, int64_t t_stopped_ns, int64_t max_ms) {
+    int64_t pre_stop_ms = (t_stopped_ns - t_child_start_ns) / 1000000LL;
+    if (pre_stop_ms > max_ms) {
+        scm_exit_precondition(pid, "pre_stop_delay");
+    }
+}
+
+static inline void scm_check_stop_hold_budget(
+    pid_t pid, int64_t t_stopped_ns, int64_t t_cont_ns, int64_t target_ms) {
+    int64_t actual_ms = (t_cont_ns - t_stopped_ns) / 1000000LL;
+    if (actual_ms > target_ms + SCM_STOP_HOLD_SLACK_MS) {
+        scm_exit_precondition(pid, "stop_hold_overshoot");
+    }
+}
+
 static inline int scm_futex_wait(int *addr, int val, const struct timespec *timeout, int is_private) {
     int op = FUTEX_WAIT | (is_private ? FUTEX_PRIVATE_FLAG : 0);
     errno = 0;
@@ -457,6 +531,15 @@ static inline struct scm_res scm_futex_wait_res(
     int *addr, int val, const struct timespec *timeout, int is_private) {
     int op = FUTEX_WAIT | (is_private ? FUTEX_PRIVATE_FLAG : 0);
     return scm_raw_syscall(SYS_futex, (long)addr, op, val, (long)timeout, 0, 0);
+}
+
+static inline struct scm_res scm_futex_wait_bitset_res(
+    int *addr, int val, const struct timespec *timeout, int is_private, int is_realtime) {
+    int op = FUTEX_WAIT_BITSET |
+             (is_private ? FUTEX_PRIVATE_FLAG : 0) |
+             (is_realtime ? FUTEX_CLOCK_REALTIME : 0);
+    return scm_raw_syscall(
+        SYS_futex, (long)addr, op, val, (long)timeout, 0, (long)FUTEX_BITSET_MATCH_ANY);
 }
 
 static inline int scm_futex_wake(int *addr, int count, int is_private) {

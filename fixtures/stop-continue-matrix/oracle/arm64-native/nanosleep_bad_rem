@@ -1,9 +1,0 @@
-01464482a3f3ed36b9fe5b90cc37035690eb1523d8b51116d7e641fa9f2974c6
-stop1_ok=1 stop1_sig=19
-cont1_ok=1
-child_exited=1 child_exit_code=0 child_term_sig=0
-ret=-1 errno=14
-sigcont_hits=0 sigusr1_hits=0
-elapsed_ge_req=0
-after_cont_ge_250=0
-returned_promptly_after_cont=1

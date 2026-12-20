@@ -36,10 +36,11 @@ static void scm_pipe_on_usr1(int sig) {
 static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
     scm_setup_parent();
 
-    int ready[2], data[2], res[2];
+    int ready[2], data[2], res[2], ack[2];
     scm_make_pipe(ready);
     scm_make_pipe(data);
     scm_make_pipe(res);
+    scm_make_pipe(ack);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -52,6 +53,7 @@ static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
         close(ready[0]);
         close(data[1]);
         close(res[0]);
+        close(ack[1]);
         scm_pipe_cont_hits = 0;
         scm_pipe_usr1_hits = 0;
 
@@ -97,12 +99,14 @@ static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
         out.sigcont_hits = (int)scm_pipe_cont_hits;
         out.sigusr1_hits = (int)scm_pipe_usr1_hits;
         scm_write_all(res[1], &out, sizeof(out));
+        scm_child_wait_exit_gate(ack[0]);
         _exit(0);
     }
 
     close(ready[1]);
     close(data[0]);
     close(res[1]);
+    close(ack[0]);
 
     if (!scm_wait_byte(ready[0], 5000)) {
         scm_reap_on_fail(pid);
@@ -110,7 +114,7 @@ static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
         return 1;
     }
     long allowed[1] = { SYS_read };
-    scm_wait_blocked(pid, pid, allowed, 1);
+    scm_require_blocked(pid, pid, allowed, 1, "blocked_ok");
 
     int st = 0;
     if (kill(pid, cfg->stop_sig) != 0) {
@@ -140,6 +144,7 @@ static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
     int pr = poll(&pfd, 1, SCM_EARLY_RET_PROBE_MS);
     int early_return = (pr > 0);
     if (!early_return) {
+        scm_require_blocked(pid, pid, allowed, 1, "wake_blocked_ok");
         scm_signal_byte(data[1], 'Z');
     }
 
@@ -151,6 +156,7 @@ static inline int scm_run_pipe_case(const struct scm_pipe_cfg *cfg) {
         return 1;
     }
 
+    close(ack[1]);
     st = 0;
     w = scm_waitpid_retry(pid, &st, 0);
     scm_print_wait_exit(w, pid, st);

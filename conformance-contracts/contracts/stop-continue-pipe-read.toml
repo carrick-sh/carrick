@@ -19,17 +19,20 @@ scale_points = [1]
 structural_budgets = []
 rationale = """
 Red-first #4261 stop/continue matrix contract covering 6 blocking pipe read
-rows (provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
-- pipe_read_nohandler: restarts (early_return=0), reads byte 90 ('Z')
+rows (linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle removed pending
+director regeneration for the updated 66-row matrix). Every row proves SYS_read
+blocking via /proc/<pid>/task/<tid>/syscall (blocked_ok=1, and wake_blocked_ok=1
+before writing to a restarted read) or exits 97:
+- pipe_read_nohandler: restarts (early_return=0, wake_blocked_ok=1), reads byte 90 ('Z')
 - pipe_read_sigcont_norestart: EINTR (ret=-1 errno=4, early_return=1), sigcont_hits=1
-- pipe_read_sigcont_restart: restarts (ret=1 errno=0, byte=90, early_return=0), sigcont_hits=1
+- pipe_read_sigcont_restart: restarts (ret=1 errno=0, byte=90, early_return=0, wake_blocked_ok=1), sigcont_hits=1
 - pipe_read_stop_usr1_norestart: EINTR (ret=-1 errno=4, early_return=1), sigusr1_hits=1
-- pipe_read_stop_usr1_restart: restarts (ret=1 errno=0, byte=90, early_return=0), sigusr1_hits=1
-- pipe_read_sigtstp_nohandler: SIGTSTP (stop_sig=20) + SIGCONT restarts (ret=1 errno=0, byte=90, early_return=0)
+- pipe_read_stop_usr1_restart: restarts (ret=1 errno=0, byte=90, early_return=0, wake_blocked_ok=1), sigusr1_hits=1
+- pipe_read_sigtstp_nohandler: SIGTSTP (stop_sig=20) + SIGCONT restarts (ret=1 errno=0, byte=90, early_return=0, wake_blocked_ok=1)
 Covers #4261 revision-3 review P0-4 (x86 ring pipe read restart custody).
 Today a native Carrick process ignores SIGSTOP/SIGTSTP (#4261 §1), so these
 rows are expected red until ring job control lands. No known_gaps, retries,
-or widened timeouts are used.
+or weakened timeouts are used.
 """
 
 [bindings]
@@ -37,4 +40,4 @@ or widened timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; ring job control and cross-ISA IPC restart custody land in L7b.3b."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

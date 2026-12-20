@@ -1,0 +1,39 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-socket"
+title = "Blocking zero-progress AF_UNIX recvfrom and sendto across SIGSTOP and SIGCONT"
+guest_surfaces = [
+  "syscall:recvfrom",
+  "syscall:sendto",
+  "syscall:socketpair",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+]
+semantic_authority = [
+  "man 2 recvfrom: blocking stream socket receive restart semantics",
+  "man 2 sendto: blocking stream socket send restart semantics",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture = "fixtures/stop-continue-matrix/src/sock_*.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 2 zero-progress AF_UNIX
+SOCK_STREAM rows (linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle
+removed pending director regeneration for the updated 66-row matrix). Both rows
+prove blocking via /proc/<pid>/task/<tid>/syscall (blocked_ok=1 before stop,
+wake_blocked_ok=1 before peer send/drain) or exit 97:
+- sock_recvfrom_stop_cont: restarts (ret=1 errno=0, byte=83, early_return=0, wake_blocked_ok=1)
+- sock_sendto_stop_cont: restarts (ret=1 errno=0, byte=84, early_return=0, wake_blocked_ok=1, drained_all=1, no_dup_byte=1)
+Covers #4261 revision-3 review P0-4.1 (zero-progress socket recvfrom/sendto
+restart custody). Today a native Carrick process ignores SIGSTOP (#4261 §1), so
+these rows are expected red until ring job control lands. No known_gaps,
+retries, or weakened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and socket IPC restart custody land in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

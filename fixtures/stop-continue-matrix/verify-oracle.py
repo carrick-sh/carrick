@@ -36,7 +36,7 @@ def compute_hashes() -> dict[str, str]:
     return out
 
 
-def verify_lane(lane: str) -> int:
+def verify_lane(lane: str, check_binaries: Path | None = None) -> int:
     lane_dir = ORACLE_ROOT / lane
     if not lane_dir.is_dir():
         print(f"error: oracle lane dir missing: {lane_dir}", file=sys.stderr)
@@ -49,11 +49,20 @@ def verify_lane(lane: str) -> int:
     if prov.get("hash_scheme") != "sha256-sorted-headers-and-source-v1":
         print(f"error: unexpected hash_scheme in {prov_path}", file=sys.stderr)
         return 1
+    if prov.get("binary_hash_scheme") != "sha256-elf-v1":
+        print(f"error: missing or unexpected binary_hash_scheme in {prov_path}", file=sys.stderr)
+        return 1
+    bin_hashes = prov.get("binary_sha256")
+    if not isinstance(bin_hashes, dict):
+        print(f"error: missing binary_sha256 map in {prov_path}", file=sys.stderr)
+        return 1
 
     hashes = compute_hashes()
     missing = []
     stale = []
     extra = []
+    unproven = []
+    bin_bad = []
 
     for name, expected in sorted(hashes.items()):
         p = lane_dir / name
@@ -64,9 +73,26 @@ def verify_lane(lane: str) -> int:
         if "\n" not in raw:
             stale.append(f"{name} (no header separator)")
             continue
-        actual, _body = raw.split("\n", 1)
+        actual, body = raw.split("\n", 1)
         if actual != expected:
             stale.append(f"{name} (have {actual[:12]}, want {expected[:12]})")
+        if "blocked_ok=1" not in body.splitlines():
+            unproven.append(name)
+        bh = bin_hashes.get(name)
+        if not isinstance(bh, str) or len(bh) != 64 or any(c not in "0123456789abcdef" for c in bh):
+            bin_bad.append(f"{name} (missing/invalid binary_sha256)")
+        elif check_binaries is not None:
+            bp = check_binaries / name
+            if not bp.is_file():
+                bin_bad.append(f"{name} (binary missing in {check_binaries})")
+            else:
+                got_bh = hashlib.sha256(bp.read_bytes()).hexdigest()
+                if got_bh != bh:
+                    bin_bad.append(f"{name} (have {got_bh[:12]}, want {bh[:12]})")
+
+    for name in sorted(bin_hashes):
+        if name not in hashes:
+            bin_bad.append(f"{name} (unexpected binary_sha256 entry)")
 
     for entry in sorted(lane_dir.iterdir()):
         if not entry.is_file() or entry.name == "PROVENANCE.json":
@@ -74,13 +100,17 @@ def verify_lane(lane: str) -> int:
         if entry.name not in hashes:
             extra.append(entry.name)
 
-    if missing or stale or extra:
+    if missing or stale or extra or unproven or bin_bad:
         if missing:
             print(f"error: missing oracle outputs: {missing}", file=sys.stderr)
         if stale:
             print(f"error: stale oracle outputs: {stale}", file=sys.stderr)
         if extra:
             print(f"error: unexpected oracle outputs: {extra}", file=sys.stderr)
+        if unproven:
+            print(f"error: oracle outputs missing blocked_ok=1: {unproven}", file=sys.stderr)
+        if bin_bad:
+            print(f"error: binary provenance mismatch: {bin_bad}", file=sys.stderr)
         return 1
 
     print(
@@ -94,11 +124,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lane", default="amd64-docker-provisional")
     parser.add_argument("--print-hashes", action="store_true")
+    parser.add_argument("--check-binaries", type=Path, default=None)
     args = parser.parse_args()
     if args.print_hashes:
         print(json.dumps(compute_hashes(), sort_keys=True))
         return 0
-    return verify_lane(args.lane)
+    return verify_lane(args.lane, args.check_binaries)
 
 
 if __name__ == "__main__":

@@ -24,21 +24,41 @@ fixture = "fixtures/stop-continue-matrix/src/{poll_*,ppoll_*,select_*,pselect6_*
 scale_points = [1]
 structural_budgets = []
 rationale = """
-Red-first #4261 stop/continue matrix contract covering 10 multiplexing and
-sigtimedwait rows (provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
-- poll_stop_cont: restarts (ret=1 errno=0, early_return=0)
-- ppoll_stop_cont: restarts (ret=1 errno=0, early_return=0)
-- ppoll_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, sigusr1_hits=1, mask_after_eq_orig=1)
-- select_stop_cont: restarts (ret=1 errno=0, early_return=0)
-- pselect6_stop_cont: restarts (ret=1 errno=0, early_return=0)
-- pselect6_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, sigusr1_hits=1, mask_after_eq_orig=1)
+Red-first #4261 stop/continue matrix contract covering 14 multiplexing and
+sigtimedwait rows (linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle
+removed pending director regeneration for the updated 66-row matrix). Every row
+checks the real per-ISA syscall via /proc/<pid>/task/<tid>/syscall (blocked_ok=1,
+and wake_blocked_ok=1 before writing to a restarted wait) or exits 97:
+- On x86_64, poll_* invokes raw SYS_poll and select_* invokes raw SYS_select.
+- On arm64, SYS_poll and SYS_select do not exist; poll_* uses libc poll()
+  (checked as SYS_ppoll) and select_* uses libc select() (checked as
+  SYS_pselect6).
+- epoll_wait_* accepts SYS_epoll_wait/SYS_epoll_pwait on x86_64 and
+  SYS_epoll_pwait on arm64.
+- Linux 6.12 timeout-retention split (2000 ms timeout, 1000 ms stop, data at
+  1500 ms after continue): poll keeps an absolute monotonic end time and times
+  out before data arrives (ret=0, after_cont ~1000 ms), whereas ppoll, select,
+  and pselect6 freeze remaining time at stop time and wake when data arrives
+  at 1500 ms (ret=1; a separate 600 ms pre-stop + 1000 ms hold probe confirmed
+  poll after_cont=400 ms vs ppoll/select/pselect6 after_cont=1402 ms).
+Rows:
+- poll_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
+- poll_timeout_retention: keeps absolute end time (ret=0 errno=0, timed_out_before_data=1, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=1)
+- ppoll_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
+- ppoll_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1, sigusr1_hits=1, mask_after_eq_orig=1)
+- ppoll_timeout_retention: freezes remaining time across stop (ret=1 errno=0, timed_out_before_data=0, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=0)
+- select_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
+- select_timeout_retention: freezes remaining time across stop (ret=1 errno=0, timed_out_before_data=0, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=0)
+- pselect6_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
+- pselect6_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1, sigusr1_hits=1, mask_after_eq_orig=1)
+- pselect6_timeout_retention: freezes remaining time across stop (ret=1 errno=0, timed_out_before_data=0, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=0)
 - epoll_wait_stop_cont: EINTR after stop+cont (ret=-1 errno=4, early_return=1)
 - epoll_pwait_mask_stop_usr1: EINTR after stop+cont (ret=-1 errno=4, early_return=1, sigusr1_hits=1, mask_after_eq_orig=1)
 - epoll_wait_default_sigcont_nostop: default SIGCONT with no stop does not interrupt (ret=0 errno=0, elapsed_ge_timeout=1)
 - sigtimedwait_stop_cont: EINTR after stop+cont (ret=-1 errno=4, si_signo=0, early_return=1)
 Covers #4261 revision-3 review P0-1 and P0-4. Today a native Carrick process
 ignores SIGSTOP (#4261 §1), so these rows are expected red until ring job
-control (L7b.3b/L7b.3c) lands. No known_gaps, retries, or widened timeouts are used.
+control (L7b.3b/L7b.3c) lands. No known_gaps, retries, or weakened timeouts are used.
 """
 
 [bindings]
@@ -46,4 +66,4 @@ control (L7b.3b/L7b.3c) lands. No known_gaps, retries, or widened timeouts are u
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; ring job control and poll/select/epoll restart custody land in L7b.3b/L7b.3c."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

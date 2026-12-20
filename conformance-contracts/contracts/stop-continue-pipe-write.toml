@@ -1,0 +1,37 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-pipe-write"
+title = "Blocking zero-progress and partial-progress pipe write across SIGSTOP and SIGCONT"
+guest_surfaces = [
+  "syscall:write",
+  "syscall:pipe2",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+]
+semantic_authority = [
+  "man 2 write: blocking pipe write restart and partial-write return semantics",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture = "fixtures/stop-continue-matrix/src/pipe_{write,partial_write}_*.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 2 blocking pipe write
+rows (linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle removed pending
+director regeneration for the updated 66-row matrix). Both rows prove SYS_write
+blocking via /proc/<pid>/task/<tid>/syscall (blocked_ok=1, and wake_blocked_ok=1
+before draining a restarted zero-progress write) or exit 97:
+- pipe_write_stop_cont: zero-progress write on a full pipe restarts (ret=1 errno=0, byte=87, early_return=0, drained_all=1, no_dup_byte=1)
+- pipe_partial_write_stop_cont: write exceeding pipe capacity (partial_buffered_ok=1) returns the partial count on continue with no duplication or loss (errno=0, early_return=1, ret_is_full=0, ret_is_partial=1, bytes_read_eq_ret=1, prefix_bytes_match=1, no_dup_or_loss=1)
+Covers #4261 revision-3 review P0-4.2 (never replay partial pipe transfers).
+Today a native Carrick process ignores SIGSTOP (#4261 §1), so these rows are
+expected red until ring job control lands. No known_gaps, retries, or weakened
+timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and pipe write restart/partial-progress custody land in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

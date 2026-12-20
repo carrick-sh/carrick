@@ -5,7 +5,11 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ARCH="${1:-$(uname -m)}"
-OUT="${2:-/var/tmp/rjc/scm-build/$ARCH}"
+if [ $# -ge 2 ]; then
+  OUT="$2"
+else
+  OUT="$(mktemp -d "${TMPDIR:-/var/tmp}/scm-build-${ARCH}.XXXXXX")"
+fi
 
 case "$ARCH" in
   x86_64|amd64)

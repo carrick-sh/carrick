@@ -1,6 +1,8 @@
-cfbcb0058f13e042c308b507101d1baf77dc85ee7fef6ead0a5593c541b7a69f
+03a673cf9cf95fad800e83d1cefa45575ffb3aa0b12428efe3404a1490cc9656
+blocked_ok=1
 stop_ok=1 stop_sig=19
 cont_ok=1
+wake_blocked_ok=1
 child_exited=1 child_exit_code=0 child_term_sig=0
 ret=-1 errno=4 early_return=0
 hits=2 first_sig=10 last_sig=12 mask_after_eq_orig=1

@@ -27,6 +27,9 @@ int main(void) {
     if (pid < 0) {
         scm_die("fork");
     }
+    if (pid != 0) {
+        scm_active_child = pid;
+    }
     if (pid == 0) {
         close(ready[0]);
         close(go[1]);
@@ -45,7 +48,7 @@ int main(void) {
         return 1;
     }
     long allowed[1] = { SYS_read };
-    scm_wait_blocked(pid, pid, allowed, 1);
+    scm_require_blocked(pid, pid, allowed, 1, "blocked_ok");
 
     int st = 0;
     kill(pid, SIGSTOP);
@@ -60,6 +63,7 @@ int main(void) {
     scm_hold_stop_ms(100);
     int chld_after_cont = (int)chld_count;
 
+    scm_require_blocked(pid, pid, allowed, 1, "wake_blocked_ok");
     scm_signal_byte(go[1], 'G');
     w = scm_waitpid_retry(pid, &st, 0);
     scm_print_wait_exit(w, pid, st);

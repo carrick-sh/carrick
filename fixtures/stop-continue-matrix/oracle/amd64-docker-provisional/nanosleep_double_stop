@@ -1,6 +1,8 @@
-a7a8ab06e2ac798f12b958d2e3179de539a36b3b9301b1011959143e63dc3c73
+68d028670414a8a05d5713cd8432911ad6d99151ce32b7f66d2ca962826ded2a
+blocked_ok=1
 stop1_ok=1 stop1_sig=19
 cont1_ok=1
+stop2_blocked_ok=1
 stop2_ok=1 stop2_sig=19
 cont2_ok=1
 child_exited=1 child_exit_code=0 child_term_sig=0
@@ -10,5 +12,5 @@ rem_untouched=0
 rem_gt_zero=1 rem_le_req_plus_1ms=1
 rem_updated_second_stop=1
 elapsed_ge_req=1
-after_cont_ge_250=1
+after_cont_ge_mid=1
 deadline_not_reset=1

@@ -16,22 +16,32 @@ fixture = "fixtures/stop-continue-matrix/src/futex_*.c"
 scale_points = [1]
 structural_budgets = []
 rationale = """
-Red-first #4261 stop/continue matrix contract covering 10 FUTEX_WAIT rows
-(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
-- futex_untimed_nohandler: restarts (early_return=0), returns 0 on wake
+Red-first #4261 stop/continue matrix contract covering 14 FUTEX_WAIT and
+FUTEX_WAIT_BITSET rows (linux/amd64 Docker oracle, Linux 6.12; native arm64
+oracle removed pending director regeneration for the updated 66-row matrix).
+Every row requires /proc/<pid>/task/<tid>/syscall proof (blocked_ok=1, and
+wake_blocked_ok=1 before waking a restarted wait) or exits 97; timing bounds
+sit midway between the competing hypotheses, and past-expiry uses 1000 ms
+timeout with 2200 ms hold (500 ms midpoint):
+- futex_untimed_nohandler: restarts (early_return=0, wake_blocked_ok=1), returns 0 on wake
 - futex_untimed_sigcont_norestart: EINTR (ret=-1 errno=4, early_return=1), sigcont_hits=1
-- futex_untimed_sigcont_restart: restarts (ret=0 errno=0, early_return=0), sigcont_hits=1
+- futex_untimed_sigcont_restart: restarts (ret=0 errno=0, early_return=0, wake_blocked_ok=1), sigcont_hits=1
 - futex_untimed_stop_usr1_norestart: EINTR (ret=-1 errno=4, early_return=1), sigusr1_hits=1
-- futex_untimed_stop_usr1_restart: restarts (ret=0 errno=0, early_return=0), sigusr1_hits=1
-- futex_timed_nohandler: restarts and keeps deadline (ret=-1 errno=110, deadline_not_reset=1)
+- futex_untimed_stop_usr1_restart: restarts (ret=0 errno=0, early_return=0, wake_blocked_ok=1), sigusr1_hits=1
+- futex_timed_nohandler: restarts and keeps deadline (ret=-1 errno=110, after_cont_ge_mid=1, deadline_not_reset=1)
 - futex_timed_sigcont_norestart: EINTR (ret=-1 errno=4), sigcont_hits=1
 - futex_timed_sigcont_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigcont_hits=1
-- futex_timed_stop_usr1_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigusr1_hits=1
-- futex_timed_past_expiry: stopped past timeout returns ETIMEDOUT promptly after continue (after_cont_prompt=1)
-Covers #4261 revision-3 review P0-2 (futex enrollment race) and P0-3 (timed
-FUTEX_WAIT under SA_RESTART). Today a native Carrick process ignores SIGSTOP
-(#4261 §1), so these rows are expected red until ring job control lands.
-No known_gaps, retries, or widened timeouts are used.
+- futex_timed_stop_usr1_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigusr1_hits=1, after_cont_prompt=1
+- futex_timed_past_expiry: stopped past 1000 ms timeout for 2200 ms returns ETIMEDOUT promptly after continue (after_cont_prompt=1)
+- futex_wait_bitset_abs_nohandler: FUTEX_WAIT_BITSET (CLOCK_MONOTONIC, abs) restarts and keeps deadline (ret=-1 errno=110, after_cont_ge_mid=1, deadline_not_reset=1)
+- futex_wait_bitset_abs_stop_usr1_restart: FUTEX_WAIT_BITSET (abs) returns EINTR (ret=-1 errno=4) even with SA_RESTART, sigusr1_hits=1, after_cont_prompt=1
+- futex_wait_bitset_abs_past_expiry: FUTEX_WAIT_BITSET (abs) stopped past 1000 ms timeout for 2200 ms returns ETIMEDOUT promptly after continue (after_cont_prompt=1)
+- futex_wait_bitset_real_abs_nohandler: FUTEX_WAIT_BITSET (FUTEX_CLOCK_REALTIME, abs) restarts and keeps deadline (ret=-1 errno=110, after_cont_ge_mid=1, deadline_not_reset=1)
+Covers #4261 revision-3 review P0-2 (futex enrollment race; unit witness still
+owned by the runtime fix) and P0-3 (timed FUTEX_WAIT and FUTEX_WAIT_BITSET
+under SA_RESTART). Today a native Carrick process ignores SIGSTOP (#4261 §1),
+so these rows are expected red until ring job control lands.
+No known_gaps, retries, or weakened timeouts are used.
 """
 
 [bindings]
@@ -39,4 +49,4 @@ No known_gaps, retries, or widened timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; ring job control and futex custody bindings land in L7b.3b/L7b.3c."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."
