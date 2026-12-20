@@ -6689,9 +6689,10 @@ else:
 
     #[test]
     fn pr4143_macro_declared_module_is_refused_by_ci_receipt_gate() {
+        type MacroModuleCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
         let moved_engine = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n";
         let ignored_trap = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    #[ignore]\n    fn execve_into_clears_gprs() {}\n}\n";
-        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        let cases: &[MacroModuleCase<'_>] = &[
             (
                 "macro_rules_mod_ident_with_ignored_unreached_file",
                 "module selection in macro input is unsupported",
