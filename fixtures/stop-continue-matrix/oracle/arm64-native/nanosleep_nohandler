@@ -1,0 +1,13 @@
+7703cd855663f32f60931e84ad48c3e52b5c4d60033b2c0e2072065d4bf8882f
+blocked_ok=1
+stop1_ok=1 stop1_sig=19
+cont1_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=0 errno=0
+sigcont_hits=0 sigusr1_hits=0
+rem_untouched=0
+rem_gt_zero=1 rem_le_req_plus_1ms=1
+rem_reflects_stop_time=1
+elapsed_ge_req=1
+after_cont_ge_mid=1
+deadline_not_reset=1

@@ -1,0 +1,10 @@
+aae6b878505d192b191adb01fa9144656d129fd31b7e35db08bbbf53f1001c85
+blocked_ok=1
+stop_ok=1 stop_sig=19
+cont_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=-1 errno=110
+sigcont_hits=0 sigusr1_hits=0
+elapsed_ge_timeout=1
+after_cont_ge_mid=1
+deadline_not_reset=1

@@ -49,4 +49,4 @@ No known_gaps, retries, or weakened timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; ring job control and futex custody bindings land in L7b.3b/L7b.3c."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."
+docker = "Authoritative native linux/arm64 oracle (Linux 6.12, binary SHA-256 pinned) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the linux/amd64 Docker oracle in oracle/amd64-docker-provisional/ for these rows."

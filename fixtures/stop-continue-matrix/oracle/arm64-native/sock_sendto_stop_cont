@@ -1,0 +1,8 @@
+d1e0d5b3e14d6e5a8b6cc82769f0aceed3780e0faccfd83afe9ac21171a88268
+blocked_ok=1
+stop_ok=1 stop_sig=19
+cont_ok=1
+wake_blocked_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=1 errno=0 byte=84
+early_return=0 drained_all=1 no_dup_byte=1

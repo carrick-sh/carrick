@@ -1,0 +1,7 @@
+64d9f1da163eac8787a9ac43b7b7ef2f770c38ae36d95457524fc940c7dbe1dd
+blocked_ok=1
+stop_ok=1 stop_sig=19
+cont_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=-1 errno=4 si_signo=0
+early_return=1
