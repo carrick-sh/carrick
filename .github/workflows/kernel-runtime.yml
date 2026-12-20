@@ -1320,6 +1320,11 @@ jobs:
             printf '## Baseline selector unavailable\n\nTrusted event.before predates select-baseline. Seed current main with an owner dispatch for subsequent pushes. No comparison was made.\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Download candidate receipt data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: receipt-kvm-${{ github.sha }}-*
+          path: ${{ runner.temp }}/candidate
       - name: Select the nearest trusted receipt baseline
         id: baseline
         working-directory: selector
@@ -1331,16 +1336,24 @@ jobs:
         # (the gate record, from the receipt's run, naming that receipt), and
         # covers an unjudged receipt as a range. An older selector (only the
         # landing push) offers the newest receipt, as before.
+        # Bootstrap recovery (#4257): a selector that knows
+        # `--bootstrap-record-dir` still fails on `BaselineWalkLimit` or
+        # `NoBaseline`, while writing a `bootstrap` gate record carrying every
+        # failure key in this push's own receipt against `$GITHUB_SHA`.
         run: |
           set -euo pipefail
           judged=()
+          bootstrap=()
           selector_help="$(target/release/carrick-xtask ci-receipt select-baseline --help)"
           if grep -q -- '--require-gate-record' <<<"$selector_help"; then
             judged=(--require-gate-record)
           fi
+          if grep -q -- '--bootstrap-record-dir' <<<"$selector_help"; then
+            bootstrap=(--bootstrap-record-dir "$GITHUB_WORKSPACE/gate-record" --candidate-dir "$RUNNER_TEMP/candidate" --run-attempt "$GITHUB_RUN_ATTEMPT")
+          fi
           target/release/carrick-xtask ci-receipt select-baseline --lane kvm \
             --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA" \
-            --wait-minutes 90 --poll-seconds 60 "${judged[@]}"
+            --wait-minutes 90 --poll-seconds 60 "${judged[@]}" "${bootstrap[@]}"
       - name: Check out the selected baseline cleanly
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         uses: actions/checkout@v4
@@ -1374,11 +1387,6 @@ jobs:
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         working-directory: baseline
         run: cargo build --locked --offline --release -p carrick-xtask
-      - name: Download candidate receipt data
-        uses: actions/download-artifact@v4
-        with:
-          pattern: receipt-kvm-${{ github.sha }}-*
-          path: ${{ runner.temp }}/candidate
       - name: Compare using the selected baseline's code
         working-directory: ${{ steps.baseline.outputs.reuse == 'true' && 'selector' || 'baseline' }}
         env:
@@ -1479,6 +1487,11 @@ jobs:
             printf '## Baseline selector unavailable\n\nTrusted event.before predates select-baseline. Seed current main with an owner dispatch for subsequent pushes. No comparison was made.\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Download candidate receipt data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: receipt-el1-native-${{ github.sha }}-*
+          path: ${{ runner.temp }}/candidate
       - name: Select the nearest trusted receipt baseline
         id: baseline
         working-directory: selector
@@ -1490,16 +1503,24 @@ jobs:
         # (the gate record, from the receipt's run, naming that receipt), and
         # covers an unjudged receipt as a range. An older selector (only the
         # landing push) offers the newest receipt, as before.
+        # Bootstrap recovery (#4257): a selector that knows
+        # `--bootstrap-record-dir` still fails on `BaselineWalkLimit` or
+        # `NoBaseline`, while writing a `bootstrap` gate record carrying every
+        # failure key in this push's own receipt against `$GITHUB_SHA`.
         run: |
           set -euo pipefail
           judged=()
+          bootstrap=()
           selector_help="$(target/release/carrick-xtask ci-receipt select-baseline --help)"
           if grep -q -- '--require-gate-record' <<<"$selector_help"; then
             judged=(--require-gate-record)
           fi
+          if grep -q -- '--bootstrap-record-dir' <<<"$selector_help"; then
+            bootstrap=(--bootstrap-record-dir "$GITHUB_WORKSPACE/gate-record" --candidate-dir "$RUNNER_TEMP/candidate" --run-attempt "$GITHUB_RUN_ATTEMPT")
+          fi
           target/release/carrick-xtask ci-receipt select-baseline --lane el1-native \
             --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA" \
-            --wait-minutes 90 --poll-seconds 60 "${judged[@]}"
+            --wait-minutes 90 --poll-seconds 60 "${judged[@]}" "${bootstrap[@]}"
       - name: Check out the selected baseline cleanly
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         uses: actions/checkout@v4
@@ -1533,11 +1554,6 @@ jobs:
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         working-directory: baseline
         run: cargo build --locked --offline --release -p carrick-xtask
-      - name: Download candidate receipt data
-        uses: actions/download-artifact@v4
-        with:
-          pattern: receipt-el1-native-${{ github.sha }}-*
-          path: ${{ runner.temp }}/candidate
       - name: Compare using the selected baseline's code
         working-directory: ${{ steps.baseline.outputs.reuse == 'true' && 'selector' || 'baseline' }}
         env:

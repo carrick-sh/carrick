@@ -100,13 +100,170 @@ impl Github {
         ledger: &mut impl assignment::Refusals,
         path: &Path,
         labels: &[&str],
+        supersede_gate: Option<crate::ci_receipt::Lane>,
     ) -> Result<Vec<JobKey>, ScalerError> {
         let demand = self.queued_demand(&Admission::Standing, labels)?;
-        assignment::coalesce_demand(ledger, demand, path, |entry| {
-            Self::cancel_superseded_with(entry, |method, endpoint, body, paginate| {
-                self.request(method, endpoint, body, paginate)
+        let mut push_runs: Option<Option<Vec<Value>>> = None;
+        let mut records: Option<Option<tempfile::TempDir>> = None;
+        let mut cache = std::collections::BTreeMap::new();
+        assignment::coalesce_demand(
+            ledger,
+            demand,
+            path,
+            |job| {
+                let Some(lane) = supersede_gate else {
+                    return true;
+                };
+                self.before_is_judged(lane, job, &mut push_runs, &mut records, &mut cache)
+            },
+            |entry| {
+                Self::cancel_superseded_with(entry, |method, endpoint, body, paginate| {
+                    self.request(method, endpoint, body, paginate)
+                })
+            },
+        )
+    }
+
+    fn before_is_judged(
+        &self,
+        lane: crate::ci_receipt::Lane,
+        job: &QueuedJob,
+        push_runs: &mut Option<Option<Vec<Value>>>,
+        records: &mut Option<Option<tempfile::TempDir>>,
+        cache: &mut std::collections::BTreeMap<String, bool>,
+    ) -> bool {
+        let runs = push_runs.get_or_insert_with(|| {
+            let endpoint = format!(
+                "repos/{REPOSITORY}/actions/workflows/{}/runs?event=push&branch=main&per_page=100",
+                Admission::Standing.workflow_file()
+            );
+            match self.request("GET", &endpoint, None, false) {
+                Ok(data) => match data["workflow_runs"].as_array() {
+                    Some(runs) => Some(runs.clone()),
+                    None => {
+                        eprintln!(
+                            "main push run listing missing workflow_runs; protecting queued pushes from supersession"
+                        );
+                        None
+                    }
+                },
+                Err(error) => {
+                    eprintln!(
+                        "could not list main push runs before supersession; protecting queued pushes: {error}"
+                    );
+                    None
+                }
+            }
+        });
+        let Some(runs) = runs.as_deref() else {
+            return false;
+        };
+        let dir = records.get_or_insert_with(|| match tempfile::tempdir() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                eprintln!(
+                    "could not create tempdir for gate-record lookup; protecting queued pushes: {error}"
+                );
+                None
+            }
+        });
+        let Some(dir) = dir.as_ref() else {
+            return false;
+        };
+        Self::before_has_judged_record(
+            lane,
+            job,
+            runs,
+            |method, endpoint, body, paginate| self.request(method, endpoint, body, paginate),
+            |run, name| crate::ci_receipt::download_gate_record(run, name, &dir.path().join(name)),
+            cache,
+        )
+    }
+
+    fn before_has_judged_record(
+        lane: crate::ci_receipt::Lane,
+        job: &QueuedJob,
+        push_runs: &[Value],
+        mut request: impl FnMut(&str, &str, Option<Value>, bool) -> Result<Value, ScalerError>,
+        mut fetch: impl FnMut(
+            u64,
+            &str,
+        )
+            -> Result<crate::ci_receipt::GateRecord, crate::ci_receipt::ReceiptError>,
+        cache: &mut std::collections::BTreeMap<String, bool>,
+    ) -> bool {
+        let Some(prev) = push_runs
+            .iter()
+            .filter(|run| {
+                Admission::Standing.identifies_run(run)
+                    && run["event"] == "push"
+                    && run["head_branch"] == "main"
+                    && run["id"].as_u64().is_some_and(|id| id < job.key.run.0)
             })
-        })
+            .max_by_key(|run| run["id"].as_u64().unwrap_or(0))
+        else {
+            return false;
+        };
+        let Some(before_sha) = prev["head_sha"].as_str() else {
+            return false;
+        };
+        if before_sha == job.sha {
+            return false;
+        }
+        if let Some(judged) = cache.get(before_sha) {
+            return *judged;
+        }
+        let endpoint = format!(
+            "repos/{REPOSITORY}/actions/workflows/{}/runs?head_sha={before_sha}&per_page=100",
+            Admission::Standing.workflow_file()
+        );
+        let judged: Result<bool, ScalerError> = (|| {
+            let listing = request("GET", &endpoint, None, false)?;
+            let runs = listing["workflow_runs"]
+                .as_array()
+                .ok_or(ScalerError::External("workflow_runs"))?;
+            let mut pairs = Vec::new();
+            for run in runs
+                .iter()
+                .filter(|run| crate::ci_receipt::trusted_baseline_run(run, before_sha))
+            {
+                let Some(id) = run["id"].as_u64() else {
+                    continue;
+                };
+                let artifacts = request(
+                    "GET",
+                    &format!("repos/{REPOSITORY}/actions/runs/{id}/artifacts?per_page=100"),
+                    None,
+                    false,
+                )?;
+                pairs.push((run.clone(), artifacts));
+            }
+            match crate::ci_receipt::judged_decision(&pairs, lane, before_sha, &mut fetch) {
+                Ok(crate::ci_receipt::Judged::Found { .. }) => Ok(true),
+                Ok(crate::ci_receipt::Judged::Pending | crate::ci_receipt::Judged::Missing) => {
+                    Ok(false)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "could not verify judged gate record for before {before_sha}; not superseding run {}: {error}",
+                        job.key.run.0
+                    );
+                    Ok(false)
+                }
+            }
+        })();
+        let result = match judged {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!(
+                    "could not query judged gate record for before {before_sha}; not superseding run {}: {error}",
+                    job.key.run.0
+                );
+                false
+            }
+        };
+        cache.insert(before_sha.to_owned(), result);
+        result
     }
     fn queued_demand(
         &self,
@@ -763,33 +920,40 @@ mod tests {
             })
             .unwrap();
             let mut cancelled = Vec::new();
-            let ordered = coalesce_demand(&mut ledger, demand.clone(), &path, |entry| {
-                // Intent and its cause must reach disk before any GitHub mutation.
-                let durable: Value =
-                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                assert!(
-                    durable["superseded"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|r| r["key"]["run"] == entry.key.run.0 && r["reason"] == entry.reason)
-                );
-                assert_eq!(entry.reason, format!("superseded by {:040x}", 3));
-                Github::cancel_superseded_with(entry, |method, endpoint, _, _| {
-                    if method == "GET" && endpoint.ends_with("/jobs?per_page=100") {
-                        return Ok(
-                            json!([{"jobs":[hardware_job(entry.key.run.0,labels,"queued")]}]),
-                        );
-                    }
-                    if method == "GET" {
-                        return Ok(push_run(entry.key.run.0));
-                    }
-                    assert_eq!(method, "POST");
-                    assert!(endpoint.ends_with("/cancel"));
-                    cancelled.push(entry.key.run.0);
-                    Ok(Value::Null)
-                })
-            })
+            let ordered = coalesce_demand(
+                &mut ledger,
+                demand.clone(),
+                &path,
+                |_| true,
+                |entry| {
+                    // Intent and its cause must reach disk before any GitHub mutation.
+                    let durable: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert!(
+                        durable["superseded"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r["key"]["run"] == entry.key.run.0
+                                && r["reason"] == entry.reason)
+                    );
+                    assert_eq!(entry.reason, format!("superseded by {:040x}", 3));
+                    Github::cancel_superseded_with(entry, |method, endpoint, _, _| {
+                        if method == "GET" && endpoint.ends_with("/jobs?per_page=100") {
+                            return Ok(
+                                json!([{"jobs":[hardware_job(entry.key.run.0,labels,"queued")]}]),
+                            );
+                        }
+                        if method == "GET" {
+                            return Ok(push_run(entry.key.run.0));
+                        }
+                        assert_eq!(method, "POST");
+                        assert!(endpoint.ends_with("/cancel"));
+                        cancelled.push(entry.key.run.0);
+                        Ok(Value::Null)
+                    })
+                },
+            )
             .unwrap();
             assert_eq!(ordered.iter().map(|k| k.run.0).collect::<Vec<_>>(), vec![3]);
             assert_eq!(cancelled, vec![1, 2]);
@@ -801,12 +965,21 @@ mod tests {
                     .all(|entry| entry.outcome == Some(CancellationOutcome::Cancelled))
             );
             assert_eq!(
-                coalesce_demand(&mut ledger, demand, &path, |entry| {
-                    Github::cancel_superseded_with(entry, |method, _, _, _| {
-                        assert_eq!(method, "GET", "do not repeat an accepted cancellation POST");
-                        Ok(push_run(entry.key.run.0))
-                    })
-                })
+                coalesce_demand(
+                    &mut ledger,
+                    demand,
+                    &path,
+                    |_| true,
+                    |entry| {
+                        Github::cancel_superseded_with(entry, |method, _, _, _| {
+                            assert_eq!(
+                                method, "GET",
+                                "do not repeat an accepted cancellation POST"
+                            );
+                            Ok(push_run(entry.key.run.0))
+                        })
+                    },
+                )
                 .unwrap(),
                 ordered
             );
@@ -873,9 +1046,13 @@ mod tests {
                 sha: format!("{n:040x}"),
             })
             .collect::<Vec<_>>();
-        let ordered = coalesce_demand(&mut ledger, demand.clone(), &path, |_| {
-            Err(ScalerError::External("Actions unavailable"))
-        })
+        let ordered = coalesce_demand(
+            &mut ledger,
+            demand.clone(),
+            &path,
+            |_| true,
+            |_| Err(ScalerError::External("Actions unavailable")),
+        )
         .unwrap();
         let admitted = assignment::admit_demand(&mut ledger, &path, ordered, Ok)
             .unwrap()
@@ -896,14 +1073,20 @@ mod tests {
         );
         let mut checked = Vec::new();
         let mut ledger = Ledger::load(&path).unwrap();
-        let selected = coalesce_demand(&mut ledger, demand, &path, |entry| {
-            checked.push(entry.key.run.0);
-            Ok(if entry.key.run.0 == 1 {
-                CancellationOutcome::NotCancelled
-            } else {
-                CancellationOutcome::Cancelled
-            })
-        })
+        let selected = coalesce_demand(
+            &mut ledger,
+            demand,
+            &path,
+            |_| true,
+            |entry| {
+                checked.push(entry.key.run.0);
+                Ok(if entry.key.run.0 == 1 {
+                    CancellationOutcome::NotCancelled
+                } else {
+                    CancellationOutcome::Cancelled
+                })
+            },
+        )
         .unwrap();
         assert_eq!(checked, vec![1, 2]);
         assert_eq!(
@@ -966,7 +1149,12 @@ mod tests {
         let mut posts = 0;
         for round in 0..2 {
             let mut ledger = Ledger::load(&path).unwrap();
-            let ordered = coalesce_demand(&mut ledger, demand.to_vec(), &path, |entry| {
+            let ordered = coalesce_demand(
+                &mut ledger,
+                demand.to_vec(),
+                &path,
+                |_| true,
+                |entry| {
                 checks += 1;
                 Github::cancel_superseded_with(entry, |method, endpoint, _, _| {
                     if method == "GET" && endpoint.ends_with("/jobs?per_page=100") {
@@ -1115,16 +1303,22 @@ mod tests {
                 ..Ledger::default()
             };
             let mut queries = 0;
-            assignment::coalesce_demand(&mut ledger, vec![], &path, |entry| {
-                Github::cancel_superseded_with(entry, |method, _, _, _| {
-                    assert_eq!(method, "GET");
-                    queries += 1;
-                    let mut run = push_run(1);
-                    run["status"] = "completed".into();
-                    run["conclusion"] = conclusion.into();
-                    Ok(run)
-                })
-            })
+            assignment::coalesce_demand(
+                &mut ledger,
+                vec![],
+                &path,
+                |_| true,
+                |entry| {
+                    Github::cancel_superseded_with(entry, |method, _, _, _| {
+                        assert_eq!(method, "GET");
+                        queries += 1;
+                        let mut run = push_run(1);
+                        run["status"] = "completed".into();
+                        run["conclusion"] = conclusion.into();
+                        Ok(run)
+                    })
+                },
+            )
             .unwrap();
             assert_eq!(queries, 1);
             assert!(ledger.superseded.is_empty());
@@ -1144,5 +1338,121 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn before_has_judged_record_checks_preceding_push_and_accepts_owner_seed_or_bootstrap() {
+        use crate::ci_receipt::{GateRecord, Lane, RecordOrigin, artifact_name, gate_record_name};
+        let prev = push_run(10);
+        let prev_sha = prev["head_sha"].as_str().unwrap().to_owned();
+        let job = QueuedJob {
+            key: JobKey {
+                run: RunId(20),
+                attempt: 1,
+                job: JobId(21),
+            },
+            event: "push".into(),
+            sha: format!("{:040x}", 20),
+        };
+        let receipt = artifact_name(Lane::Kvm, &prev_sha, 1);
+        let record_name = gate_record_name(Lane::Kvm, &prev_sha, 1);
+        let mk_record = |origin| GateRecord {
+            lane: Lane::Kvm,
+            candidate: prev_sha.clone(),
+            receipt: receipt.clone(),
+            origin,
+            unresolved: Default::default(),
+        };
+
+        // No preceding push run -> false (fail safe).
+        assert!(!Github::before_has_judged_record(
+            Lane::Kvm,
+            &job,
+            &[],
+            |_, _, _, _| panic!("no API call without predecessor"),
+            |_, _| panic!("no download without predecessor"),
+            &mut Default::default(),
+        ));
+
+        // Predecessor has receipt only (no gate record) -> false.
+        assert!(!Github::before_has_judged_record(
+            Lane::Kvm,
+            &job,
+            std::slice::from_ref(&prev),
+            |_, endpoint, _, _| {
+                if endpoint.contains("head_sha=") {
+                    Ok(json!({"workflow_runs": [prev]}))
+                } else {
+                    Ok(json!({"artifacts": [{"name": receipt, "expired": false}]}))
+                }
+            },
+            |_, _| panic!("no gate record to download"),
+            &mut Default::default(),
+        ));
+
+        // Predecessor has matching gate record (bootstrap counts as judged) -> true.
+        for origin in [RecordOrigin::Gate, RecordOrigin::Bootstrap] {
+            let mut cache = Default::default();
+            assert!(Github::before_has_judged_record(
+                Lane::Kvm,
+                &job,
+                std::slice::from_ref(&prev),
+                |_, endpoint, _, _| {
+                    if endpoint.contains("head_sha=") {
+                        Ok(json!({"workflow_runs": [prev]}))
+                    } else {
+                        Ok(json!({"artifacts": [
+                            {"name": receipt, "expired": false},
+                            {"name": record_name, "expired": false}
+                        ]}))
+                    }
+                },
+                |run, name| {
+                    assert_eq!((run, name), (10, record_name.as_str()));
+                    Ok(mk_record(origin))
+                },
+                &mut cache,
+            ));
+            assert_eq!(cache.get(&prev_sha), Some(&true));
+        }
+
+        // Unjudged push run whose SHA was later seeded by an owner dispatch -> true.
+        let mut seed_run = push_run(15);
+        seed_run["event"] = "workflow_dispatch".into();
+        seed_run["head_sha"] = prev_sha.clone().into();
+        seed_run["actor"] = json!({"login": "tjfontaine"});
+        seed_run["triggering_actor"] = json!({"login": "tjfontaine"});
+        assert!(Github::before_has_judged_record(
+            Lane::Kvm,
+            &job,
+            std::slice::from_ref(&prev),
+            |_, endpoint, _, _| {
+                if endpoint.contains("head_sha=") {
+                    Ok(json!({"workflow_runs": [prev, seed_run]}))
+                } else if endpoint.contains("/runs/10/artifacts") {
+                    Ok(json!({"artifacts": [{"name": receipt, "expired": false}]}))
+                } else {
+                    Ok(json!({"artifacts": [
+                        {"name": receipt, "expired": false},
+                        {"name": record_name, "expired": false}
+                    ]}))
+                }
+            },
+            |run, _| {
+                assert_eq!(run, 15);
+                Ok(mk_record(RecordOrigin::Seed))
+            },
+            &mut Default::default(),
+        ));
+
+        // API error while checking before -> false (fail safe).
+        assert!(!Github::before_has_judged_record(
+            Lane::Kvm,
+            &job,
+            std::slice::from_ref(&prev),
+            |_, _, _, _| Err(ScalerError::External("boom")),
+            |_, _| panic!("no download on API error"),
+            &mut Default::default(),
+        ));
     }
 }

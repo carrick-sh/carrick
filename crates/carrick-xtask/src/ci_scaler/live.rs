@@ -2863,7 +2863,12 @@ pub(super) fn controller(
         let demand = if !enabled.kvm {
             Ok(Vec::new())
         } else {
-            gh.coalesced_demand(&mut ledger, &path, &LABELS)
+            gh.coalesced_demand(
+                &mut ledger,
+                &path,
+                &LABELS,
+                Some(crate::ci_receipt::Lane::Kvm),
+            )
         };
         if let Err(error) = &demand {
             eprintln!("queued push coalescing failed: {error}");

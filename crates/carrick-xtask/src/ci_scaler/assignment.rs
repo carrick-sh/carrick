@@ -510,19 +510,41 @@ pub(super) struct SupersededPush {
     pub created: u64,
 }
 
-pub(super) fn prioritize_demand(mut demand: Vec<super::github::QueuedJob>) -> Vec<JobKey> {
+#[cfg(test)]
+pub(super) fn prioritize_demand(demand: Vec<super::github::QueuedJob>) -> Vec<JobKey> {
+    prioritize_retained_demand(demand, &std::collections::BTreeSet::new())
+}
+
+/// Keep non-push jobs, the newest push, and any older push spared from
+/// supersession because its `before` commit lacked a judged gate record.
+/// Protected pushes run oldest-first ahead of the newest push so they
+/// establish a judged record before later pushes coalesce against it.
+fn prioritize_retained_demand(
+    mut demand: Vec<super::github::QueuedJob>,
+    protected: &std::collections::BTreeSet<JobKey>,
+) -> Vec<JobKey> {
     let newest = demand
         .iter()
         .filter(|job| job.event == "push")
         .map(|job| job.key.run.0)
         .max();
-    demand.retain(|job| job.event != "push" || Some(job.key.run.0) == newest);
+    demand.retain(|job| {
+        job.event != "push" || Some(job.key.run.0) == newest || protected.contains(&job.key)
+    });
     demand.sort_by_key(|job| {
-        (
-            job.event != "push",
-            std::cmp::Reverse(job.key.run.0),
-            job.key.job.0,
-        )
+        let bucket = if job.event == "push" && protected.contains(&job.key) {
+            0u8
+        } else if job.event == "push" {
+            1u8
+        } else {
+            2u8
+        };
+        let order = if bucket == 0 {
+            job.key.run.0
+        } else {
+            u64::MAX - job.key.run.0
+        };
+        (bucket, order, job.key.job.0)
     });
     demand.dedup_by_key(|job| job.key.job.0);
     demand.into_iter().map(|job| job.key).collect()
@@ -563,12 +585,33 @@ pub(super) fn supersession_capacity(entries: &[SupersededPush]) -> Result<(), Sc
 
 /// Persist local denial before API cleanup. Cleanup errors cannot poison new
 /// demand; only lost durability or an over-cap live journal stops admission.
+/// `can_supersede` runs outside the admission lock so callers may verify a
+/// push's `before` gate record over the network without blocking admission.
 pub(super) fn coalesce_demand(
     ledger: &mut impl Refusals,
     mut demand: Vec<super::github::QueuedJob>,
     path: &Path,
+    mut can_supersede: impl FnMut(&super::github::QueuedJob) -> bool,
     mut cancel: impl FnMut(&SupersededPush) -> Result<CancellationOutcome, ScalerError>,
 ) -> Result<Vec<JobKey>, ScalerError> {
+    let mut protected = std::collections::BTreeSet::new();
+    if let Some(newest) = demand
+        .iter()
+        .filter(|job| job.event == "push")
+        .max_by_key(|job| job.key.run.0)
+    {
+        for job in demand
+            .iter()
+            .filter(|job| job.event == "push" && job.key.run.0 < newest.key.run.0)
+        {
+            if !ledger.has_approved_run(job.key)
+                && !run_superseded(ledger.superseded(), job.key)
+                && !can_supersede(job)
+            {
+                protected.insert(job.key);
+            }
+        }
+    }
     let admission = ledger.admission_lock();
     let journal = {
         let _guard = admission
@@ -592,7 +635,10 @@ pub(super) fn coalesce_demand(
                 .iter()
                 .filter(|job| job.event == "push" && job.key.run.0 < newest.key.run.0)
             {
-                if ledger.has_approved_run(job.key) || run_superseded(&journal, job.key) {
+                if ledger.has_approved_run(job.key)
+                    || run_superseded(&journal, job.key)
+                    || protected.contains(&job.key)
+                {
                     continue;
                 }
                 let entry = SupersededPush {
@@ -659,7 +705,7 @@ pub(super) fn coalesce_demand(
     }
     supersession_capacity(ledger.superseded())?;
     demand.retain(|job| !run_superseded(ledger.superseded(), job.key));
-    Ok(prioritize_demand(demand))
+    Ok(prioritize_retained_demand(demand, &protected))
 }
 
 /// A controller ledger that records per-job refusals durably.
@@ -1517,9 +1563,13 @@ mod tests {
         let demand = vec![push_demand(&older, 11), push_demand(&newer, 31)];
         let mut kvm = Ledger::default();
         let path = dir.path().join("kvm.json");
-        coalesce_demand(&mut kvm, demand.clone(), &path, |_| {
-            Ok(CancellationOutcome::Cancelled)
-        })
+        coalesce_demand(
+            &mut kvm,
+            demand.clone(),
+            &path,
+            |_| true,
+            |_| Ok(CancellationOutcome::Cancelled),
+        )
         .unwrap();
         assert!(
             Ledger::load(&path)
@@ -1543,11 +1593,17 @@ mod tests {
         );
         let mut mac = super::super::mac::MacLedger::default();
         let path = dir.path().join("mac.json");
-        coalesce_demand(&mut mac, demand, &path, |_| {
-            // Observing started work prevents API cancellation, but does not
-            // reopen local admission for the already superseded run.
-            Ok(CancellationOutcome::NotCancelled)
-        })
+        coalesce_demand(
+            &mut mac,
+            demand,
+            &path,
+            |_| true,
+            |_| {
+                // Observing started work prevents API cancellation, but does not
+                // reopen local admission for the already superseded run.
+                Ok(CancellationOutcome::NotCancelled)
+            },
+        )
         .unwrap();
         assert!(
             super::super::mac::MacLedger::load(&path)
@@ -1585,6 +1641,7 @@ mod tests {
             &mut lifecycle,
             vec![push_demand(&b, 21), push_demand(&newer, 31)],
             &path,
+            |_| true,
             |_| {
                 assert!(
                     admission.try_lock().is_ok(),
@@ -1661,6 +1718,7 @@ mod tests {
             &mut stale,
             vec![push_demand(&b, 21), push_demand(&newer, 31)],
             &path,
+            |_| true,
             |_| panic!("an already approved run is never cancelled by this controller"),
         )
         .unwrap();
@@ -1677,6 +1735,7 @@ mod tests {
             &mut ledger,
             vec![push_demand(&old, 21), push_demand(&newer, 31)],
             &path,
+            |_| true,
             |_| Ok(CancellationOutcome::Deferred),
         )
         .unwrap();
@@ -1738,10 +1797,16 @@ mod tests {
                 superseded_at(3, time, "Deferred"),
             ]);
             let mut checked = Vec::new();
-            coalesce_demand(&mut ledger, vec![], path, |entry| {
-                checked.push(entry.key.run.0);
-                Ok(CancellationOutcome::Deferred)
-            })
+            coalesce_demand(
+                &mut ledger,
+                vec![],
+                path,
+                |_| true,
+                |entry| {
+                    checked.push(entry.key.run.0);
+                    Ok(CancellationOutcome::Deferred)
+                },
+            )
             .unwrap();
             assert_eq!(
                 checked,
@@ -1771,9 +1836,14 @@ mod tests {
             ledger
                 .superseded_mut()
                 .extend((1..=4097).map(|n| superseded_at(n, time, "Cancelled")));
-            let error =
-                coalesce_demand(ledger, vec![], path, |_| Ok(CancellationOutcome::Cancelled))
-                    .unwrap_err();
+            let error = coalesce_demand(
+                ledger,
+                vec![],
+                path,
+                |_| true,
+                |_| Ok(CancellationOutcome::Cancelled),
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("capacity"), "{error}");
             assert_eq!(ledger.superseded().len(), 4097);
             let disk: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -1794,13 +1864,19 @@ mod tests {
         let path = dir.path().join("kvm");
         verify(&mut kvm, &path);
         assert!(kvm.reserve(fresh, &[], 100, Concurrency::ONE).is_err());
-        coalesce_demand(&mut kvm, vec![], &path, |entry| {
-            Ok(if entry.key.run.0 == 1 {
-                CancellationOutcome::Gone
-            } else {
-                CancellationOutcome::Cancelled
-            })
-        })
+        coalesce_demand(
+            &mut kvm,
+            vec![],
+            &path,
+            |_| true,
+            |entry| {
+                Ok(if entry.key.run.0 == 1 {
+                    CancellationOutcome::Gone
+                } else {
+                    CancellationOutcome::Cancelled
+                })
+            },
+        )
         .unwrap();
         assert_eq!(kvm.superseded.len(), 4096);
         assert!(kvm.reserve(fresh, &[], 100, Concurrency::ONE).is_ok());
@@ -1823,9 +1899,13 @@ mod tests {
                 lifecycle.publication = Some(publication.clone());
                 let mut stale = publication.snapshot().unwrap();
                 stale.publication = Some(publication.worker());
-                coalesce_demand(&mut lifecycle, vec![], &path, |_| {
-                    Ok(CancellationOutcome::Gone)
-                })
+                coalesce_demand(
+                    &mut lifecycle,
+                    vec![],
+                    &path,
+                    |_| true,
+                    |_| Ok(CancellationOutcome::Gone),
+                )
                 .unwrap();
                 assert!(lifecycle.superseded.is_empty());
                 stale.persist(&path).unwrap();
@@ -1834,5 +1914,76 @@ mod tests {
             }};
         }
         verify!(Ledger::default(), "kvm");
+    }
+
+    #[test]
+    fn ci_scaler_never_supersedes_push_whose_before_lacks_a_judged_gate_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kvm.json");
+        let p0 = context(5, "push", "refs/heads/main", &"0".repeat(40));
+        let p1 = context(10, "push", "refs/heads/main", &"a".repeat(40));
+        let p2 = context(20, "push", "refs/heads/main", &"b".repeat(40));
+        let p3 = context(30, "push", "refs/heads/main", &"c".repeat(40));
+        let p4 = context(40, "push", "refs/heads/main", &"d".repeat(40));
+        let demand = vec![
+            push_demand(&p0, 6),
+            push_demand(&p1, 11),
+            push_demand(&p2, 21),
+            push_demand(&p3, 31),
+            push_demand(&p4, 41),
+        ];
+        let (mut ledger, _, _) = minted_for_a(dir.path());
+        ledger.superseded.push(SupersededPush {
+            key: JobKey {
+                run: RunId(5),
+                attempt: 1,
+                job: JobId(6),
+            },
+            sha: "0".repeat(40),
+            reason: "already superseded".into(),
+            outcome: Some(CancellationOutcome::Deferred),
+            created: 1,
+        });
+        let publication = Publication::new(ledger.clone());
+        ledger.publication = Some(publication.clone());
+        let admission = publication.admission_lock();
+        let mut checked = Vec::new();
+        let mut cancelled = Vec::new();
+        let ordered = coalesce_demand(
+            &mut ledger,
+            demand,
+            &path,
+            |job| {
+                assert!(
+                    admission.try_lock().is_ok(),
+                    "before gate-record lookup must not hold admission"
+                );
+                checked.push(job.key.run.0);
+                // Only p1's before commit is judged; p2 and p3 lack judged bases.
+                job.key.run.0 == 10
+            },
+            |entry| {
+                cancelled.push(entry.key.run.0);
+                Ok(CancellationOutcome::Cancelled)
+            },
+        )
+        .unwrap();
+        assert_eq!(checked, vec![10, 20, 30]);
+        assert_eq!(cancelled, vec![5, 10]);
+        // Protected pushes run oldest-first ahead of the newest push so they
+        // create judged records before later pushes coalesce.
+        assert_eq!(
+            ordered.iter().map(|k| k.run.0).collect::<Vec<_>>(),
+            vec![20, 30, 40]
+        );
+        let persisted = Ledger::load(&path).unwrap();
+        assert_eq!(
+            persisted
+                .superseded
+                .iter()
+                .map(|entry| entry.key.run.0)
+                .collect::<Vec<_>>(),
+            vec![5, 10]
+        );
     }
 }

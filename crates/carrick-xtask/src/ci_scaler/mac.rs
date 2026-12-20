@@ -567,7 +567,7 @@ pub(super) fn controller(
         // Coalesce queued work even while this runner is busy. Fresh GitHub
         // checks withhold cancellation of observed running hardware in either
         // lane; another controller can still race between GET and POST.
-        let demand = gh.coalesced_demand(&mut ledger, &path, &HVF_LABELS);
+        let demand = gh.coalesced_demand(&mut ledger, &path, &HVF_LABELS, None);
         // Transient GitHub/SSH failures back off; they never end the loop.
         let pass: Result<(), ScalerError> = if let Some(mut row) = active {
             if let Err(error) = &demand {

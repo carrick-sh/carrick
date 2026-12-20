@@ -167,6 +167,28 @@ fn candidate_receipt(
     Ok(dir.join(name).join("receipt.json"))
 }
 
+fn candidate_receipt_with_name(
+    dir: &Path,
+    lane: Lane,
+    sha: &str,
+    attempt: u32,
+) -> Result<(PathBuf, String), ReceiptError> {
+    let path = candidate_receipt(dir, lane, sha, attempt)?;
+    let name = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            ReceiptError::Baseline(format!(
+                "candidate receipt path '{}' has no artifact directory name",
+                path.display()
+            ))
+        })?
+        .to_owned();
+    Ok((path, name))
+}
+
 fn refusal_failure_key(failure: &str) -> Option<String> {
     let reason = failure.strip_prefix(crate::accept::ACCEPT_REFUSAL_PREFIX)?;
     let single_line = reason
@@ -2479,7 +2501,70 @@ pub fn select_baseline(
         ReceiptWait::new(Duration::from_secs(90 * 60), Duration::from_secs(60)),
     )
 }
+/// Why `select_baseline_with_gap` exhausted its search without finding a
+/// baseline (distinct from a `Pending` wait timeout, which must never write a
+/// bootstrap record over an in-progress run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionGap {
+    WalkLimit {
+        searched: usize,
+        reachable: usize,
+        between_before_and_pushed: usize,
+    },
+    NoBaseline {
+        searched: usize,
+        between_before_and_pushed: usize,
+    },
+}
+
+impl SelectionGap {
+    fn into_error(self, lane: Lane, main_commit: &MainCommit, pushed: &str) -> ReceiptError {
+        match self {
+            Self::WalkLimit {
+                searched,
+                reachable,
+                between_before_and_pushed,
+            } => {
+                let gap = searched + between_before_and_pushed;
+                ReceiptError::BaselineWalkLimit(format!(
+                    "no trusted {} receipt in the first 50 commits from {}; refusing to search farther (unjudged gap is at least {gap} commits before {pushed}: {searched} searched from {} of {reachable} reachable, plus {between_before_and_pushed} between {} and {pushed}; population changes inside the gap cannot be checked)",
+                    lane.name(),
+                    main_commit.as_str(),
+                    main_commit.as_str(),
+                    main_commit.as_str(),
+                ))
+            }
+            Self::NoBaseline {
+                searched,
+                between_before_and_pushed,
+            } => {
+                let gap = searched + between_before_and_pushed;
+                ReceiptError::NoBaseline(format!(
+                    "no trusted {} receipt from {} to the first-parent root (unjudged gap is {gap} commits before {pushed}: {searched} from {} to root, plus {between_before_and_pushed} between {} and {pushed}; population changes inside the gap cannot be checked). No regression comparison was made. Seed the current main tip with an owner dispatch (`-f seed_gate_records=true`) for subsequent pushes",
+                    lane.name(),
+                    main_commit.as_str(),
+                    main_commit.as_str(),
+                    main_commit.as_str(),
+                ))
+            }
+        }
+    }
+}
+
 fn select_baseline_waiting(
+    root: &Path,
+    lane: Lane,
+    before: &str,
+    main_commit: &MainCommit,
+    pushed: &str,
+    lookup: impl FnMut(Lane, &str) -> Result<Baseline, ReceiptError>,
+    wait: ReceiptWait,
+) -> Result<BaselineSelection, ReceiptError> {
+    select_baseline_with_gap(root, lane, before, main_commit, pushed, lookup, wait)
+        .map_err(|(error, _)| error)
+}
+
+fn select_baseline_with_gap(
     root: &Path,
     lane: Lane,
     before: &str,
@@ -2487,39 +2572,42 @@ fn select_baseline_waiting(
     pushed: &str,
     mut lookup: impl FnMut(Lane, &str) -> Result<Baseline, ReceiptError>,
     wait: ReceiptWait,
-) -> Result<BaselineSelection, ReceiptError> {
+) -> Result<BaselineSelection, (ReceiptError, Option<SelectionGap>)> {
+    let other = |e| (e, None);
     for sha in [before, pushed] {
-        validate_sha(sha).map_err(|e| ReceiptError::InvalidPushHistory(e.to_string()))?;
+        validate_sha(sha).map_err(|e| other(ReceiptError::InvalidPushHistory(e.to_string())))?;
     }
     if before.bytes().all(|b| b == b'0') || before == pushed {
-        return Err(ReceiptError::InvalidPushHistory("before must be a nonzero proper first-parent ancestor of the pushed SHA; force pushes are refused".into()));
+        return Err(other(ReceiptError::InvalidPushHistory("before must be a nonzero proper first-parent ancestor of the pushed SHA; force pushes are refused".into())));
     }
     let output = Command::new("git")
         .current_dir(root)
         .args(["rev-list", "--first-parent", pushed])
         .output()
-        .map_err(|source| ReceiptError::Io {
-            path: root.to_path_buf(),
-            source,
+        .map_err(|source| {
+            other(ReceiptError::Io {
+                path: root.to_path_buf(),
+                source,
+            })
         })?;
     if !output.status.success() {
-        return Err(ReceiptError::InvalidPushHistory(
+        return Err(other(ReceiptError::InvalidPushHistory(
             "cannot read the pushed commit's first-parent history".into(),
-        ));
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let history: Vec<&str> = text.lines().collect();
     let before_index = history.iter().position(|sha| *sha == before).filter(|n| *n > 0)
-        .ok_or_else(|| ReceiptError::InvalidPushHistory(format!("before {before} is not a first-parent ancestor of {pushed}; force pushes are refused")))?;
+        .ok_or_else(|| other(ReceiptError::InvalidPushHistory(format!("before {before} is not a first-parent ancestor of {pushed}; force pushes are refused"))))?;
     let main_index = history
         .iter()
         .position(|sha| *sha == main_commit.as_str())
         .filter(|n| *n >= before_index)
         .ok_or_else(|| {
-            ReceiptError::InvalidPushHistory(format!(
+            other(ReceiptError::InvalidPushHistory(format!(
                 "main commit {} is not at or below before {before} in the first-parent history of {pushed}",
                 main_commit.as_str()
-            ))
+            )))
         })?;
     let mut observed = BTreeMap::new();
     let mut has_receipt = |sha: &str| -> Result<bool, ReceiptError> {
@@ -2533,7 +2621,7 @@ fn select_baseline_waiting(
     let candidates = &history[main_index..];
     let mut chosen = None;
     for (offset, sha) in candidates.iter().take(50).enumerate() {
-        if has_receipt(sha)? {
+        if has_receipt(sha).map_err(other)? {
             chosen = Some(main_index + offset);
             break;
         }
@@ -2541,23 +2629,24 @@ fn select_baseline_waiting(
     let index = match chosen {
         Some(index) => index,
         None if candidates.len() > 50 => {
-            return Err(ReceiptError::BaselineWalkLimit(format!(
-                "no trusted {} receipt in the first 50 commits from {}; refusing to search farther",
-                lane.name(),
-                main_commit.as_str()
-            )));
+            let gap = SelectionGap::WalkLimit {
+                searched: 50,
+                reachable: candidates.len(),
+                between_before_and_pushed: main_index.saturating_sub(1),
+            };
+            return Err((gap.clone().into_error(lane, main_commit, pushed), Some(gap)));
         }
         None => {
-            return Err(ReceiptError::NoBaseline(format!(
-                "no trusted {} receipt from {} to the first-parent root. No regression comparison was made. Seed the current main tip with an owner dispatch (`-f seed_gate_records=true`) for subsequent pushes",
-                lane.name(),
-                main_commit.as_str()
-            )));
+            let gap = SelectionGap::NoBaseline {
+                searched: candidates.len(),
+                between_before_and_pushed: main_index.saturating_sub(1),
+            };
+            return Err((gap.clone().into_error(lane, main_commit, pushed), Some(gap)));
         }
     };
     let mut covered_as_range = Vec::new();
     for sha in history[1..index].iter().rev() {
-        if !has_receipt(sha)? {
+        if !has_receipt(sha).map_err(other)? {
             covered_as_range.push((*sha).to_owned());
         }
     }
@@ -2783,6 +2872,118 @@ pub enum RecordOrigin {
     Predates,
     /// The workflow, for an owner dispatch on main: the owner's reset point.
     Seed,
+    /// A trusted main push whose selector hit `BaselineWalkLimit` or
+    /// `NoBaseline` (#4257): the gate still failed, and every failure key in
+    /// the candidate's own receipt is carried against the candidate SHA so
+    /// nothing is forgiven.
+    Bootstrap,
+}
+
+/// Build a `bootstrap` gate record for a trusted main push whose selector hit
+/// `BaselineWalkLimit` or `NoBaseline` (#4257). Every failure key in
+/// `candidate` is recorded against `candidate_sha`, so the next push cannot
+/// forgive any failure that already existed inside the gap.
+pub fn build_bootstrap_record(
+    lane: Lane,
+    candidate_sha: &str,
+    candidate_name: &str,
+    candidate: &AcceptReceipt,
+    runs: &[(Value, Value)],
+    expected_run_id: Option<u64>,
+) -> Result<GateRecord, ReceiptError> {
+    validate_sha(candidate_sha)?;
+    if !candidate_name.starts_with(&artifact_prefix(lane, candidate_sha)) {
+        return Err(ReceiptError::Carried(format!(
+            "candidate artifact '{candidate_name}' does not match {}",
+            artifact_prefix(lane, candidate_sha)
+        )));
+    }
+    if candidate.head != candidate_sha {
+        return Err(ReceiptError::Baseline(format!(
+            "candidate receipt records head {} but was downloaded for {candidate_sha}",
+            candidate.head
+        )));
+    }
+    if !candidate.clean_tree {
+        return Err(ReceiptError::Carried(format!(
+            "refusing to write bootstrap record for {candidate_sha}: candidate checkout is dirty"
+        )));
+    }
+    let trusted_publishes = runs.iter().any(|(run, artifacts)| {
+        trusted_baseline_run(run, candidate_sha)
+            && expected_run_id.is_none_or(|id| run["id"].as_u64() == Some(id))
+            && artifacts["artifacts"].as_array().is_some_and(|listed| {
+                listed.iter().any(|artifact| {
+                    artifact["expired"] == false
+                        && artifact["name"].as_str() == Some(candidate_name)
+                })
+            })
+    });
+    if !trusted_publishes {
+        return Err(ReceiptError::Carried(format!(
+            "refusing to write bootstrap record for {candidate_sha}: no trusted run publishes unexpired artifact '{candidate_name}'"
+        )));
+    }
+    let unresolved: BTreeMap<String, String> = failure_keys(candidate)
+        .into_iter()
+        .map(|key| (key, candidate_sha.to_owned()))
+        .collect();
+    if (candidate.overall != "PASS" || !candidate.failures.is_empty()) && unresolved.is_empty() {
+        return Err(ReceiptError::Carried(format!(
+            "refusing to write bootstrap record for {candidate_sha}: receipt reports overall={} with {} failure(s) but produced no failure keys",
+            candidate.overall,
+            candidate.failures.len()
+        )));
+    }
+    Ok(GateRecord {
+        lane,
+        candidate: candidate_sha.to_owned(),
+        receipt: candidate_name.to_owned(),
+        origin: RecordOrigin::Bootstrap,
+        unresolved,
+    })
+}
+
+fn write_bootstrap_record(
+    lane: Lane,
+    candidate_sha: &str,
+    candidate_dir: &Path,
+    run_attempt: u32,
+    record_dir: &Path,
+) -> Result<GateRecord, ReceiptError> {
+    let (candidate_path, candidate_name) =
+        candidate_receipt_with_name(candidate_dir, lane, candidate_sha, run_attempt)?;
+    let candidate = load(&candidate_path)?;
+    let expected_run_id = match std::env::var("GITHUB_RUN_ID") {
+        Ok(raw) if !raw.trim().is_empty() => Some(
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|_| ReceiptError::Carried(format!("invalid GITHUB_RUN_ID '{raw}'")))?,
+        ),
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ReceiptError::Carried(
+                "GITHUB_RUN_ID is not valid UTF-8".into(),
+            ));
+        }
+    };
+    let runs = trusted_runs_with_artifacts(candidate_sha)?;
+    let record = build_bootstrap_record(
+        lane,
+        candidate_sha,
+        &candidate_name,
+        &candidate,
+        &runs,
+        expected_run_id,
+    )?;
+    std::fs::create_dir_all(record_dir).map_err(|source| source_io(record_dir, source))?;
+    let record_path = record_dir.join(GATE_RECORD_FILE);
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|source| ReceiptError::Parse {
+        path: record_path.clone(),
+        source,
+    })?;
+    std::fs::write(&record_path, bytes).map_err(|source| source_io(&record_path, source))?;
+    Ok(record)
 }
 
 /// The file a gate writes its record to, inside `--carry-record-dir`.
@@ -2944,7 +3145,11 @@ fn load_gate_record(path: &Path) -> Result<GateRecord, ReceiptError> {
     })
 }
 
-fn download_gate_record(run: u64, name: &str, dir: &Path) -> Result<GateRecord, ReceiptError> {
+pub(crate) fn download_gate_record(
+    run: u64,
+    name: &str,
+    dir: &Path,
+) -> Result<GateRecord, ReceiptError> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|source| source_io(dir, source))?;
     }
@@ -3161,10 +3366,17 @@ pub fn positively_resolved(key: &str, candidate: &AcceptReceipt, retired: &[Stri
         return passed(&mut candidate.steps.iter(), test);
     }
     if let Some(bin) = key.strip_prefix("unfinished:") {
-        return candidate
+        return !candidate
             .steps
             .iter()
-            .any(|step| step.finished_binaries.iter().any(|b| b == bin));
+            .any(|step| step.unfinished_binaries.iter().any(|b| b == bin))
+            && candidate
+                .steps
+                .iter()
+                .any(|step| step.finished_binaries.iter().any(|b| b == bin));
+    }
+    if failure_keys(candidate).contains(key) {
+        return false;
     }
     matches!(key, "dirty-checkout" | "binary-changed")
         || key.split_once(':').is_some_and(|(kind, identity)| {
@@ -3235,6 +3447,7 @@ pub fn carry_unresolved(
             deferred.join(", "),
         ));
     }
+    let candidate_failures = failure_keys(candidate);
     for (index, (base, keys)) in by_base.into_iter().enumerate() {
         if index >= MAX_CARRIED_BASES {
             for key in keys {
@@ -3262,6 +3475,11 @@ pub fn carry_unresolved(
         };
         for key in keys {
             if diff.new.iter().any(|new| new == key) {
+                verdict.carry(key, base);
+            } else if candidate_failures.contains(key) {
+                verdict.notes.push(format!(
+                    "'{key}' is absent from the comparison with {base}, but the candidate receipt still reports it; it stays unresolved"
+                ));
                 verdict.carry(key, base);
             } else if positively_resolved(key, candidate, &diff.retired) {
                 verdict.resolved.insert(key.to_owned(), base.to_owned());
@@ -3344,6 +3562,22 @@ pub enum ReceiptAction {
         /// covered as a range, like commits with no receipt.
         #[arg(long)]
         require_gate_record: bool,
+        /// Write a `bootstrap` gate record to `<dir>/gate-record.json` when a
+        /// trusted main push hits `BaselineWalkLimit` or `NoBaseline` (#4257).
+        /// The selector still exits non-zero.
+        #[arg(
+            long,
+            requires_all = ["before_sha", "candidate_dir", "run_attempt"],
+            conflicts_with = "main_ref"
+        )]
+        bootstrap_record_dir: Option<PathBuf>,
+        /// Directory with `receipt-<lane>-<sha>-<attempt>` candidate artifacts
+        /// (required with `--bootstrap-record-dir`).
+        #[arg(long, requires = "bootstrap_record_dir")]
+        candidate_dir: Option<PathBuf>,
+        /// The gate's own run attempt (required with `--bootstrap-record-dir`).
+        #[arg(long, requires = "bootstrap_record_dir")]
+        run_attempt: Option<u32>,
     },
     /// Fetch the selected BASE-SHA receipt, compare CANDIDATE and fail on NEW.
     /// The workflow runs this command from that baseline's clean checkout.
@@ -3467,6 +3701,9 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
             wait_minutes,
             poll_seconds,
             require_gate_record,
+            bootstrap_record_dir,
+            candidate_dir,
+            run_attempt,
         } => {
             let wait = ReceiptWait::new(
                 Duration::from_secs(wait_minutes * 60),
@@ -3482,7 +3719,7 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                 }
             };
             let outcome = match (before_sha, main_ref) {
-                (Some(before_sha), None) => select_baseline_waiting(
+                (Some(before_sha), None) => select_baseline_with_gap(
                     &history_dir,
                     lane,
                     &before_sha,
@@ -3493,9 +3730,10 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                 )
                 .map(|selected| (None, before_sha, selected)),
                 (None, Some(main_ref)) => {
-                    resolve_main_ancestor(&history_dir, &main_ref, &candidate_sha).and_then(
-                        |ancestor| {
-                            select_baseline_waiting(
+                    resolve_main_ancestor(&history_dir, &main_ref, &candidate_sha)
+                        .map_err(|error| (error, None))
+                        .and_then(|ancestor| {
+                            select_baseline_with_gap(
                                 &history_dir,
                                 lane,
                                 ancestor.before_sha.as_str(),
@@ -3508,11 +3746,13 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                                 let before = ancestor.before_sha.as_str().to_owned();
                                 (Some(ancestor), before, selected)
                             })
-                        },
-                    )
+                        })
                 }
-                _ => Err(ReceiptError::InvalidPushHistory(
-                    "specify exactly one of --before-sha or --main-ref".into(),
+                _ => Err((
+                    ReceiptError::InvalidPushHistory(
+                        "specify exactly one of --before-sha or --main-ref".into(),
+                    ),
+                    None,
                 )),
             };
             match outcome {
@@ -3537,8 +3777,41 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                     append_github_file("GITHUB_OUTPUT", &outputs)?;
                     Ok(())
                 }
-                Err(error) => {
+                Err((error, gap)) => {
                     report_selection_error(&error)?;
+                    if gap.is_some()
+                        && let (Some(record_dir), Some(cand_dir), Some(attempt)) =
+                            (bootstrap_record_dir, candidate_dir, run_attempt)
+                    {
+                        match write_bootstrap_record(
+                            lane,
+                            &candidate_sha,
+                            &cand_dir,
+                            attempt,
+                            &record_dir,
+                        ) {
+                            Ok(record) => {
+                                let msg = format!(
+                                    "wrote bootstrap record for {} ({}) carrying {} unresolved failure key(s) keyed to {candidate_sha}",
+                                    record.receipt,
+                                    lane.name(),
+                                    record.unresolved.len()
+                                );
+                                println!("::notice title=Bootstrap record::{msg}");
+                                append_github_file(
+                                    "GITHUB_STEP_SUMMARY",
+                                    &format!("## Bootstrap record\n\n{msg}\n"),
+                                )?;
+                            }
+                            Err(boot_err) => {
+                                println!("::error title=Bootstrap record refused::{boot_err}");
+                                append_github_file(
+                                    "GITHUB_STEP_SUMMARY",
+                                    &format!("## Bootstrap record refused\n\n{boot_err}\n"),
+                                )?;
+                            }
+                        }
+                    }
                     Err(error)
                 }
             }
@@ -3560,15 +3833,8 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
             record_wait_minutes,
         } => {
             validate_sha(&candidate_sha)?;
-            let candidate_path =
-                candidate_receipt(&candidate_dir, lane, &candidate_sha, run_attempt)?;
-            // `<dir>/<artifact>/receipt.json`: the artifact this gate judges.
-            let candidate_name = candidate_path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned();
+            let (candidate_path, candidate_name) =
+                candidate_receipt_with_name(&candidate_dir, lane, &candidate_sha, run_attempt)?;
             let candidate = load(&candidate_path)?;
             let base_sha = match (base_sha, main_ref) {
                 (Some(base_sha), None) => base_sha,
@@ -4039,6 +4305,271 @@ mod bootstrap_tests {
             no_base_msg.contains("population changes inside the gap cannot be checked")
                 && no_base_msg.contains("3"),
             "{no_base_msg}"
+        );
+    }
+
+    fn passing_receipt(sha: &str) -> AcceptReceipt {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "timestamp": "t",
+            "head": sha,
+            "clean_tree": true,
+            "phase": "host",
+            "profile": "kvm",
+            "overall": "PASS",
+            "steps": [{
+                "name": "kvm-tests",
+                "command": "just test-kvm",
+                "exit_code": 0,
+                "log_path": "kvm.log",
+                "duration_s": 1.0,
+                "passed": true,
+                "started_tests": ["cpl0_fork_e2e::flips"],
+                "failed_tests": [],
+                "finished_binaries": ["cpl0_fork_e2e"],
+                "unitemized_failures": [],
+                "not_run_tests": []
+            }],
+            "cleanup_counts": [],
+            "failures": []
+        }))
+        .unwrap()
+    }
+
+    fn trusted_run(sha: &str, id: u64, artifact: &str, expired: bool) -> (Value, Value) {
+        (
+            serde_json::json!({
+                "id": id,
+                "head_sha": sha,
+                "head_branch": "main",
+                "event": "push",
+                "status": "in_progress",
+                "path": KERNEL_RUNTIME_WORKFLOW,
+                "repository": { "full_name": REPOSITORY },
+                "head_repository": { "full_name": REPOSITORY },
+            }),
+            serde_json::json!({
+                "artifacts": [{ "name": artifact, "expired": expired }]
+            }),
+        )
+    }
+
+    #[test]
+    fn build_bootstrap_record_enforces_trust_clean_tree_head_and_keys() {
+        let sha = "a".repeat(40);
+        let receipt_name = artifact_name(Lane::Kvm, &sha, 1);
+        let fail = failing_receipt(&sha);
+        let run = trusted_run(&sha, 42, &receipt_name, false);
+
+        // Clean failing trusted push -> all failure keys mapped to its own SHA.
+        let rec = build_bootstrap_record(
+            Lane::Kvm,
+            &sha,
+            &receipt_name,
+            &fail,
+            std::slice::from_ref(&run),
+            Some(42),
+        )
+        .unwrap();
+        assert_eq!(rec.origin, RecordOrigin::Bootstrap);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"origin\":\"bootstrap\""), "{json}");
+        assert_eq!(serde_json::from_str::<GateRecord>(&json).unwrap(), rec);
+        let expected_keys = failure_keys(&fail);
+        assert!(!expected_keys.is_empty());
+        assert_eq!(
+            rec.unresolved,
+            expected_keys
+                .into_iter()
+                .map(|k| (k, sha.clone()))
+                .collect::<BTreeMap<_, _>>()
+        );
+
+        // Clean passing trusted push -> empty unresolved set.
+        let pass = passing_receipt(&sha);
+        let pass_rec = build_bootstrap_record(
+            Lane::Kvm,
+            &sha,
+            &receipt_name,
+            &pass,
+            std::slice::from_ref(&run),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pass_rec.origin, RecordOrigin::Bootstrap);
+        assert!(pass_rec.unresolved.is_empty());
+
+        // Dirty checkout refused.
+        let mut dirty = fail.clone();
+        dirty.clean_tree = false;
+        assert!(
+            build_bootstrap_record(
+                Lane::Kvm,
+                &sha,
+                &receipt_name,
+                &dirty,
+                std::slice::from_ref(&run),
+                Some(42)
+            )
+            .is_err()
+        );
+
+        // Wrong receipt head refused.
+        let wrong_head = failing_receipt(&"b".repeat(40));
+        assert!(
+            build_bootstrap_record(
+                Lane::Kvm,
+                &sha,
+                &receipt_name,
+                &wrong_head,
+                std::slice::from_ref(&run),
+                Some(42)
+            )
+            .is_err()
+        );
+
+        // Untrusted PR run refused.
+        let mut pr_run = run.clone();
+        pr_run.0["event"] = "pull_request".into();
+        assert!(
+            build_bootstrap_record(Lane::Kvm, &sha, &receipt_name, &fail, &[pr_run], None).is_err()
+        );
+
+        // Wrong expected run id refused.
+        assert!(
+            build_bootstrap_record(
+                Lane::Kvm,
+                &sha,
+                &receipt_name,
+                &fail,
+                std::slice::from_ref(&run),
+                Some(99)
+            )
+            .is_err()
+        );
+
+        // Expired artifact refused.
+        let expired = trusted_run(&sha, 42, &receipt_name, true);
+        assert!(
+            build_bootstrap_record(Lane::Kvm, &sha, &receipt_name, &fail, &[expired], Some(42))
+                .is_err()
+        );
+
+        // Unrecognized failure with no failure keys refused (fail closed).
+        let mut opaque_fail = pass;
+        opaque_fail.overall = "FAIL".into();
+        assert!(
+            build_bootstrap_record(
+                Lane::Kvm,
+                &sha,
+                &receipt_name,
+                &opaque_fail,
+                std::slice::from_ref(&run),
+                Some(42)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bootstrap_record_is_selectable_and_carries_across_hops_until_fixed() {
+        let b_sha = "b".repeat(40);
+        let c_sha = "c".repeat(40);
+        let d_sha = "d".repeat(40);
+        let e_sha = "e".repeat(40);
+        let receipt_name = artifact_name(Lane::Kvm, &b_sha, 1);
+        let rec_name = gate_record_name(Lane::Kvm, &b_sha, 1);
+        let b_rec = failing_receipt(&b_sha);
+        let run = (
+            serde_json::json!({
+                "id": 7,
+                "head_sha": b_sha,
+                "head_branch": "main",
+                "event": "push",
+                "status": "completed",
+                "path": KERNEL_RUNTIME_WORKFLOW,
+                "repository": { "full_name": REPOSITORY },
+                "head_repository": { "full_name": REPOSITORY },
+            }),
+            serde_json::json!({
+                "artifacts": [
+                    { "name": receipt_name, "expired": false },
+                    { "name": rec_name, "expired": false }
+                ]
+            }),
+        );
+        let bootstrap = build_bootstrap_record(
+            Lane::Kvm,
+            &b_sha,
+            &receipt_name,
+            &b_rec,
+            std::slice::from_ref(&run),
+            Some(7),
+        )
+        .unwrap();
+        let found =
+            judged_decision(&[run], Lane::Kvm, &b_sha, |_, _| Ok(bootstrap.clone())).unwrap();
+        assert_eq!(
+            found,
+            Judged::Found {
+                run: 7,
+                receipt: receipt_name.clone(),
+                record: bootstrap.clone(),
+            }
+        );
+
+        // Hop 1 (B -> C): C still fails identically -> everything stays carried against B.
+        let c_rec = failing_receipt(&c_sha);
+        let fresh_bc = diff(&b_rec, &c_rec).unwrap();
+        let verdict_c = carry_unresolved(&fresh_bc, &b_sha, &c_rec, &bootstrap, &[], |_| {
+            panic!("base == base_sha reuses fresh diff")
+        });
+        assert!(verdict_c.resolved.is_empty(), "{verdict_c:?}");
+        assert_eq!(verdict_c.carried, bootstrap.unresolved);
+        assert!(verdict_c.blocks());
+        let record_c = verdict_c.record(Lane::Kvm, &c_sha, &artifact_name(Lane::Kvm, &c_sha, 1));
+        assert_eq!(record_c.origin, RecordOrigin::Gate);
+
+        // Hop 2 (C -> D): D still fails identically, re-checked via rediff(B) -> still carried.
+        let d_rec = failing_receipt(&d_sha);
+        let fresh_cd = diff(&c_rec, &d_rec).unwrap();
+        let verdict_d = carry_unresolved(&fresh_cd, &c_sha, &d_rec, &record_c, &[], |base| {
+            assert_eq!(base, b_sha);
+            diff(&b_rec, &d_rec)
+        });
+        assert!(verdict_d.resolved.is_empty(), "{verdict_d:?}");
+        assert_eq!(verdict_d.carried, bootstrap.unresolved);
+        assert!(verdict_d.blocks());
+        let record_d = verdict_d.record(Lane::Kvm, &d_sha, &artifact_name(Lane::Kvm, &d_sha, 1));
+
+        // Hop 3 (D -> E): E runs and passes the test cleanly with no leak/unitemized failure.
+        let e_rec = passing_receipt(&e_sha);
+        let fresh_de = diff(&d_rec, &e_rec).unwrap();
+        let verdict_e = carry_unresolved(&fresh_de, &d_sha, &e_rec, &record_d, &[], |base| {
+            assert_eq!(base, b_sha);
+            diff(&b_rec, &e_rec)
+        });
+        assert_eq!(verdict_e.resolved, bootstrap.unresolved);
+        assert!(!verdict_e.blocks());
+    }
+
+    #[test]
+    fn pending_wait_timeout_does_not_report_a_bootstrap_gap() {
+        let (dir, commits) = history(4);
+        let err = select_baseline_with_gap(
+            dir.path(),
+            Lane::Kvm,
+            &commits[2],
+            &MainCommit::trusted_push_before(&commits[2]),
+            &commits[3],
+            |_, _| Ok(Baseline::Pending),
+            ReceiptWait::new(Duration::ZERO, Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(matches!(err.0, ReceiptError::NoBaseline(_)), "{:?}", err.0);
+        assert!(
+            err.1.is_none(),
+            "pending timeout must not trigger bootstrap"
         );
     }
 }
