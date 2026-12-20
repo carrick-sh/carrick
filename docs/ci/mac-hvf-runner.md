@@ -476,7 +476,13 @@ retired test did not fail in the applicable receipt lane, is absent from the
 candidate's test sources, still existed in the base's test sources, and (when
 `replaced_by` is given) the replacement test started without failing in the
 candidate receipt. A replacement on another lane need not start unless the
-retired test actually started in this baseline receipt. Lane declarations
+retired test actually started in this baseline receipt. Likewise, when the
+retired test did not start in the baseline receipt and every reachable
+definition of `replaced_by` (plus any item macro at a matching module prefix)
+is provably excluded by `#[cfg(...)]` for the lane's target OS/arch
+(`target_os`, `target_arch`, `all`, `any`, `not`; unknown predicates fail
+closed), the replacement need not start on that lane. A replacement that
+actually ran and failed still refuses retirement. Lane declarations
 accept strings and `{ lane = "..." }` tables, including wildcards; missing
 metadata means the `host` lane, and `manual` targets have no automated lane.
 An observed start remains authoritative even if metadata says another lane.
