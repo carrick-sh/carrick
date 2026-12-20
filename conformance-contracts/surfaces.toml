@@ -360,6 +360,7 @@ surfaces = [
   # Build-time ring image size rule shared by the EL1 and CPL0 image builders (#3336); no guest-visible behaviour.
   { path = "crates/carrick-el1-image/image_budget.rs", contracts = [] },
   { path = "crates/carrick-el1-image/src/lib.rs", contract = "kernel.el1.ipc-two-process" },
+  { path = "crates/carrick-el1-image/src/user_copy_tests.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-el1-linux/src/aarch64_process.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-el1-linux/src/aarch64_process.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-el1-linux/src/aarch64_process.rs", contract = "kernel.el1.mm-exclusive-owner" },
@@ -617,6 +618,7 @@ surfaces = [
   { path = "crates/carrick-el1/src/alloc.rs", contract = "kernel.el1.ipc-two-process" },
   { path = "crates/carrick-el1/src/alloc.rs", contract = "kernel.el1.metadata-allocation" },
   { path = "crates/carrick-el1/src/alloc.rs", contract = "process.native.short-lock" },
+  { path = "crates/carrick-el1/src/alloc_cost_tests.rs", contract = "kernel.el1.metadata-allocation" },
   { path = "crates/carrick-el1/src/cow/test_support.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-el1/src/fault.rs", contract = "kernel.el1.fault-entry" },
   { path = "crates/carrick-el1/src/fault.rs", contract = "kernel.el1.stage1-publication" },
