@@ -4795,6 +4795,41 @@ mod ipc_tests {
         );
     }
 
+    /// #4258 L7b.0 witness: `copyout::admit_effect` can return
+    /// `CopyoutRefusal(DispatchOutcome::OwnerCancelled(_))` inside
+    /// `IpcHostOutcome::OwnerMemory` (`ipc.rs:756,1048,1082`). On main, HVF's
+    /// `mod.rs:1791`, `zone.rs:2409`, and `zone.rs:3342` route it to
+    /// `binding.rs:4316` (`finish_owner_cancellation`) with `pending_ipc_owner`
+    /// still attached (`binding.rs:3436-3438`). `ipc_route` must not reject it
+    /// as `RuntimeError::Configuration`.
+    #[test]
+    fn ipc_route_routes_owner_cancelled_copyout_refusal_preserving_pending_op() {
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, this_tid) = dispatcher_and_context();
+        let mm_raw = context.shared().mm().id().raw();
+        let (_owner, _object, token) = pipe_read_operation(&context, mm_raw, 0x71_1020, None);
+        let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
+
+        let route = ipc_route(
+            &dispatcher,
+            &context,
+            this_tid,
+            host_ipc::IpcHostOutcome::OwnerMemory {
+                token,
+                outcome: Box::new(DispatchOutcome::OwnerCancelled(
+                    carrick_kernel::kernel::continuation::OwnerWaitCancellation::NativeFatal,
+                )),
+            },
+            None,
+            &mut producer,
+        );
+        assert!(
+            route.is_ok(),
+            "ipc_route must not reject OwnerCancelled as Configuration error: {:?}",
+            route.err()
+        );
+    }
+
     /// #3901 P1-4 production witness: `ZoneWaitResume::Terminal` returns the
     /// record's custody token instead of dropping it, and
     /// `retire_terminal_custody` interrupts non-replayable IPC operations
