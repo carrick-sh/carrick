@@ -6445,6 +6445,14 @@ reservation_shape_witness!(production_mprotect_commits_inside_a_gib_noreserve_re
     }
 
     fn run_kvm_gate(cand_files: &[(&str, &str)], cand_started: &[&str]) -> std::process::Output {
+        run_kvm_gate_with_base(&[PR4143_OLD], cand_files, cand_started)
+    }
+
+    fn run_kvm_gate_with_base(
+        base_started: &[&str],
+        cand_files: &[(&str, &str)],
+        cand_started: &[&str],
+    ) -> std::process::Output {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -6485,7 +6493,7 @@ reservation_shape_witness!(production_mprotect_commits_inside_a_gib_noreserve_re
         let base_receipt_path = temp.path().join("base-receipt.json");
         std::fs::write(
             &base_receipt_path,
-            serde_json::to_vec(&kvm_receipt(&base_sha, &[PR4143_OLD])).unwrap(),
+            serde_json::to_vec(&kvm_receipt(&base_sha, base_started)).unwrap(),
         )
         .unwrap();
 
@@ -6735,5 +6743,294 @@ else:
         );
         let err = tree_has_test(missing_mod.path(), "demo", "missing::gone").unwrap_err();
         assert!(err.to_string().contains("cannot resolve"), "{err}");
+    }
+
+    #[test]
+    fn pr4143_cfg_excluded_replacement_is_not_expected_on_x86_kvm_gate() {
+        let excluded_cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "module_decl_target_arch_aarch64",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#![cfg(target_os = \"linux\")]\n#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "all_with_unknown_predicate_still_false_on_x86",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(all(target_arch = \"aarch64\", feature = \"extra\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "not_target_arch_x86_64",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(not(target_arch = \"x86_64\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "target_os_macos",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(target_os = \"macos\")]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "cfg_attr_aarch64_test",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "mod execve_tests {\n    #[cfg_attr(target_arch = \"aarch64\", test)]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "cfg_aarch64_include",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "mod execve_tests {\n    #[cfg(target_arch = \"aarch64\")]\n    include!(\"execve_inc.rs\");\n}\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/execve_inc.rs",
+                        "#[test]\nfn execve_into_clears_gprs() {}\n",
+                    ),
+                ],
+            ),
+        ];
+        for (name, files) in excluded_cases {
+            let out = run_kvm_gate_with_base(&[], files, &[]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{name}: cfg-excluded replacement must not be required on x86 KVM\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(stdout.contains("0 NEW"), "{name}: stdout={stdout}");
+        }
+    }
+
+    #[test]
+    fn replacement_must_still_start_when_cfg_allows_lane_unknown_absent_or_baseline_started() {
+        let engine_body = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n";
+        let must_fail_cases: &[(&str, &[&str], &[(&str, &str)])] = &[
+            (
+                "no_cfg_guard",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "any_including_x86_64",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(any(target_arch = \"aarch64\", target_arch = \"x86_64\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "any_with_unknown_predicate",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(any(target_arch = \"aarch64\", feature = \"extra\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "unknown_predicate_only",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(feature = \"extra\")]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "second_x86_enabled_definition",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n\
+                         #[cfg(target_arch = \"x86_64\")]\n#[path = \"x86_stub.rs\"]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                    ("crates/carrick-vmm-kvm/src/x86_stub.rs", engine_body),
+                ],
+            ),
+            (
+                "replacement_absent_in_candidate",
+                &[],
+                &[(
+                    "crates/carrick-vmm-kvm/src/lib.rs",
+                    "pub fn placeholder() {}\n",
+                )],
+            ),
+            (
+                "baseline_started_cannot_be_replaced_by_cfg_out",
+                &[PR4143_OLD],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "x86_enabled_macro_site_at_prefix",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\n\
+                         macro_rules! mk { () => { mod execve_tests { #[test] fn execve_into_clears_gprs() {} } }; }\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n\
+                         #[cfg(target_arch = \"x86_64\")]\ncrate::mk!();\n",
+                    ),
+                ],
+            ),
+        ];
+        for (name, base_started, files) in must_fail_cases {
+            let out = run_kvm_gate_with_base(base_started, files, &[]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{name}: replacement must still be required\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                stderr.contains("did not start in candidate receipt"),
+                "{name}: expected did-not-start error\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+
+        // On an aarch64 lane (`el1-native`), `#[cfg(target_arch = "aarch64")]`
+        // IS enabled, so the replacement must still start.
+        let dir = tempfile::tempdir().unwrap();
+        let (base, cand) = (dir.path().join("base"), dir.path().join("cand"));
+        write(
+            &base,
+            "crates/carrick-el1-linux/Cargo.toml",
+            "[package]\nname = \"carrick-el1-linux\"\nversion = \"0.0.0\"\n",
+        );
+        write(
+            &base,
+            "crates/carrick-el1-linux/src/lib.rs",
+            "#[cfg(target_arch = \"aarch64\")]\nmod old;\n",
+        );
+        write(
+            &base,
+            "crates/carrick-el1-linux/src/old.rs",
+            "#[test]\nfn f() {}\n",
+        );
+        write(
+            &cand,
+            "crates/carrick-el1-linux/Cargo.toml",
+            "[package]\nname = \"carrick-el1-linux\"\nversion = \"0.0.0\"\n",
+        );
+        write(
+            &cand,
+            "crates/carrick-el1-linux/src/lib.rs",
+            "#[cfg(target_arch = \"aarch64\")]\nmod new;\n",
+        );
+        write(
+            &cand,
+            "crates/carrick-el1-linux/src/new.rs",
+            "#[test]\nfn f() {}\n",
+        );
+        let el1_receipt = |started: &[&str]| -> AcceptReceipt {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "timestamp": "t", "head": "a".repeat(40),
+                "clean_tree": true, "phase": "host", "profile": "el1-native",
+                "overall": "PASS", "failures": [],
+                "steps": [{
+                    "name": "el1-native-tests", "command": "cargo test -p carrick-el1-linux --lib",
+                    "exit_code": 0, "log_path": "el1.log", "duration_s": 1.0, "passed": true,
+                    "started_tests": started, "finished_binaries": ["carrick_el1_linux"]
+                }]
+            }))
+            .unwrap()
+        };
+        let entry = carrick_xtask::ci_receipt::RetiredTest {
+            test: "carrick_el1_linux::old::f".into(),
+            reason: "moved".into(),
+            replaced_by: Some("carrick_el1_linux::new::f".into()),
+            pr: 4260,
+        };
+        let err = diff_with_retired(&el1_receipt(&[]), &el1_receipt(&[]), &[entry], &base, &cand)
+            .expect_err("target_arch=aarch64 replacement must start on el1-native");
+        assert!(
+            err.to_string()
+                .contains("did not start in candidate receipt"),
+            "{err}"
+        );
     }
 }
