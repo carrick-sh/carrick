@@ -1341,21 +1341,30 @@ mod tests {
             ExtentState::PendingReturn
         );
     }
+}
+
+#[cfg(test)]
+mod host_shared_cost_tests {
+    use super::MetadataStorage;
+    use core::alloc::Layout;
+    use core::sync::atomic::Ordering::Relaxed;
 
     /// #4189 / #4171 cost witness: steady-state alloc/dealloc below the
     /// high-water mark with an idle mailbox must not touch the host-shared
     /// `KernelHeapGauge` or `MetadataGrantMailbox` pages.
     #[test]
     fn steady_state_alloc_and_dealloc_skip_host_shared_mailbox_and_gauge() {
-        use core::sync::atomic::Ordering::Relaxed;
-        let (storage, gauge) = gauged_storage_with_mailbox();
+        let gauge: &'static carrick_el1_abi::KernelHeapGauge =
+            Box::leak(Box::new(carrick_el1_abi::KernelHeapGauge::new()));
+        let mut storage = MetadataStorage::with_heap_gauge(gauge);
+        storage.mailbox = Some(carrick_el1_abi::MetadataGrantMailbox::new());
         let mailbox = storage.mailbox.as_ref().unwrap();
         let mut backing = vec![0u128; 16 * 1024];
         storage
             .admit_bootstrap_region(backing.as_mut_ptr() as u64, backing.len() * 16)
             .unwrap();
-        let big = core::alloc::Layout::from_size_align(4096, 16).unwrap();
-        let small = core::alloc::Layout::from_size_align(128, 16).unwrap();
+        let big = Layout::from_size_align(4096, 16).unwrap();
+        let small = Layout::from_size_align(128, 16).unwrap();
         // Raise high-water mark above steady-state churn.
         let p_big = storage.allocate(big).unwrap();
         let p_small = storage.allocate(small).unwrap();
