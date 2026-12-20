@@ -1455,4 +1455,81 @@ mod tests {
             &mut Default::default(),
         ));
     }
+
+    #[test]
+    fn before_has_judged_record_fails_safe_when_gate_record_download_times_out() {
+        use crate::ci_receipt::{
+            GateRecord, Lane, RecordOrigin, artifact_name, download_gate_record_command,
+            gate_record_name,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prev = push_run(10);
+        let prev_sha = prev["head_sha"].as_str().unwrap().to_owned();
+        let job = QueuedJob {
+            key: JobKey {
+                run: RunId(20),
+                attempt: 1,
+                job: JobId(21),
+            },
+            event: "push".into(),
+            sha: format!("{:040x}", 20),
+        };
+        let receipt = artifact_name(Lane::Kvm, &prev_sha, 1);
+        let record_name = gate_record_name(Lane::Kvm, &prev_sha, 1);
+        let record = GateRecord {
+            lane: Lane::Kvm,
+            candidate: prev_sha.clone(),
+            receipt: receipt.clone(),
+            origin: RecordOrigin::Gate,
+            unresolved: Default::default(),
+        };
+        let record_json = serde_json::to_string(&record).unwrap();
+        let gh = dir.path().join("gh");
+        crate::lock_file::tests::write_test_executable(
+            &gh,
+            format!(
+                "#!/bin/sh\ndir=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--dir\" ]; then dir=\"$2\"; shift 2; else shift; fi\ndone\nsleep 5\nprintf '%s\\n' '{record_json}' > \"$dir/gate-record.json\"\n"
+            ),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let record_dir = dir.path().join(&record_name);
+        let mut download_error = None;
+        let mut cache = Default::default();
+        let judged = Github::before_has_judged_record(
+            Lane::Kvm,
+            &job,
+            std::slice::from_ref(&prev),
+            |_, endpoint, _, _| {
+                if endpoint.contains("head_sha=") {
+                    Ok(json!({"workflow_runs": [prev]}))
+                } else {
+                    Ok(json!({"artifacts": [
+                        {"name": receipt, "expired": false},
+                        {"name": record_name, "expired": false}
+                    ]}))
+                }
+            },
+            |run, name| {
+                let result = download_gate_record_command(
+                    Command::new(&gh),
+                    run,
+                    name,
+                    &record_dir,
+                    Duration::from_millis(100),
+                );
+                if let Err(err) = &result {
+                    download_error = Some(err.to_string());
+                }
+                result
+            },
+            &mut cache,
+        );
+        assert!(!judged, "stalled gate-record download must not supersede");
+        assert_eq!(cache.get(&prev_sha), Some(&false));
+        let err = download_error.expect("stalled download must time out");
+        assert!(err.contains("Timeout"), "{err}");
+        assert!(!record_dir.join("gate-record.json").exists());
+    }
 }
