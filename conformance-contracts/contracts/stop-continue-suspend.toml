@@ -1,0 +1,39 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-suspend"
+title = "rt_sigsuspend and pause stop/continue behavior and signal-mask restoration"
+guest_surfaces = [
+  "syscall:rt_sigsuspend",
+  "syscall:pause",
+  "syscall:rt_sigprocmask",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+  "signal:SIGUSR1",
+  "signal:SIGUSR2",
+]
+semantic_authority = [
+  "man 2 sigsuspend: temporary mask stays active until signal delivery and original mask is restored on return",
+  "man 2 pause: waits until a signal terminates or invokes a handler and returns EINTR",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+]
+fixture = "fixtures/stop-continue-matrix/src/{sigsuspend_*,pause_*}.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 4 suspend rows
+(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- sigsuspend_stop_cont_then_sig: stays suspended across stop+cont (early_return=0), SIGUSR1 returns EINTR, mask restored to {SIGUSR2}
+- sigsuspend_blocks_usr1_across_stop: orig={} temp={SIGUSR1}, SIGUSR1 sent while stopped stays blocked (early_return=0), SIGUSR2 wakes and both run (hits=2, first_sig=10 last_sig=12), mask restored to {}
+- sigsuspend_unblocks_orig_usr1_across_stop: orig={SIGUSR1} temp={}, SIGUSR1 sent while stopped wakes immediately at continue (early_return=1, ret=-1 errno=4, hits=1), mask restored to {SIGUSR1}
+- pause_stop_cont_then_sig: stays paused across stop+cont (early_return=0), SIGUSR1 returns EINTR, mask preserved as {SIGUSR2}
+Covers #4261 revision-3 review P0-1 (preserving the temporary mask across
+JobStopPark). Today a native Carrick process ignores SIGSTOP (#4261 §1), so
+these rows are expected red until ring job control lands. No known_gaps,
+retries, or widened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and suspend-mask preservation land in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

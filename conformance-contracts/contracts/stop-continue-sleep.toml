@@ -1,0 +1,49 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-sleep"
+title = "nanosleep and clock_nanosleep stop/continue restart, remaining time, and EFAULT semantics"
+guest_surfaces = [
+  "syscall:nanosleep",
+  "syscall:clock_nanosleep",
+  "syscall:restart_syscall",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+  "signal:SIGUSR1",
+]
+semantic_authority = [
+  "man 2 nanosleep: remaining time written on interruption and stopped time counts against relative sleep",
+  "man 2 clock_nanosleep: TIMER_ABSTIME leaves rem untouched and keeps the absolute deadline",
+  "man 2 restart_syscall: relative sleep restarts via restart_syscall across stop+continue",
+  "man 7 signal: Interruption of system calls and library functions by stop signals",
+  "POSIX.1-2017 Signal Concepts",
+]
+fixture = "fixtures/stop-continue-matrix/src/{nanosleep_*,clock_nanosleep_*}.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 14 sleep rows (provisional
+linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- nanosleep_nohandler: restarts (ret=0 errno=0), rem written at stop (rem_reflects_stop_time=1), deadline kept
+- nanosleep_sigcont_norestart: EINTR (ret=-1 errno=4), sigcont_hits=1, rem written at stop
+- nanosleep_sigcont_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigcont_hits=1, rem written at stop
+- nanosleep_stop_usr1: EINTR (ret=-1 errno=4) even with SA_RESTART, sigusr1_hits=1, rem written at stop
+- nanosleep_bad_rem: EFAULT (ret=-1 errno=14), returned promptly after continue
+- nanosleep_double_stop: restarts across two stops (ret=0 errno=0), second stop updates rem, deadline kept
+- clock_nanosleep_rel_nohandler: restarts (ret=0 errno=0), rem written at stop, deadline kept
+- clock_nanosleep_rel_sigcont_norestart: EINTR (ret=-1 errno=4), sigcont_hits=1, rem written at stop
+- clock_nanosleep_rel_sigcont_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigcont_hits=1, rem written at stop
+- clock_nanosleep_abs_nohandler: restarts (ret=0 errno=0), rem untouched (sentinel 77.000000088), deadline kept
+- clock_nanosleep_abs_sigcont_norestart: EINTR (ret=-1 errno=4), sigcont_hits=1, rem untouched
+- clock_nanosleep_abs_sigcont_restart: EINTR (ret=-1 errno=4) even with SA_RESTART, sigcont_hits=1, rem untouched
+- clock_nanosleep_real_abs_nohandler: CLOCK_REALTIME TIMER_ABSTIME restarts (ret=0 errno=0), rem untouched, deadline kept
+- nanosleep_default_sigcont_nostop: default SIGCONT with no stop does not interrupt (ret=0 errno=0, rem untouched)
+Today a native Carrick process ignores SIGSTOP (#4261 §1), so these rows are
+expected red until ring job control (L7b.3b/L7b.3c) lands. No known_gaps,
+retries, or widened timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; ring job control and restart_syscall(2) bindings land in L7b.3b/L7b.3c."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

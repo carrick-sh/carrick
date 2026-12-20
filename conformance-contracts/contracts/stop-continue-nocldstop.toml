@@ -1,0 +1,33 @@
+schema_version = 1
+id = "kernel.signal.stop-continue-nocldstop"
+title = "SA_NOCLDSTOP suppresses SIGCHLD on child stop and continue while keeping waitpid events"
+guest_surfaces = [
+  "syscall:rt_sigaction",
+  "syscall:wait4",
+  "signal:SIGCHLD",
+  "signal:SIGSTOP",
+  "signal:SIGCONT",
+]
+semantic_authority = [
+  "man 2 sigaction: SA_NOCLDSTOP suppresses SIGCHLD when child processes stop or resume",
+  "man 2 waitpid: WUNTRACED and WCONTINUED still report stop/continue transitions",
+]
+fixture = "fixtures/stop-continue-matrix/src/{sa_nocldstop_stop_cont,sigchld_stop_cont_default}.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+Red-first #4261 stop/continue matrix contract covering 2 SIGCHLD / SA_NOCLDSTOP rows
+(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+- sa_nocldstop_stop_cont: waitpid(WUNTRACED)/waitpid(WCONTINUED) succeed, SIGCHLD suppressed on both stop and continue (chld_after_stop=0 chld_after_cont=0 chld_after_exit=1, first_code_is_exited=1)
+- sigchld_stop_cont_default: control without SA_NOCLDSTOP; SIGCHLD fires for stop, continue, and exit (chld_after_stop=1 chld_after_cont=2 chld_after_exit=3, codes=5,6,1)
+Today a native Carrick process ignores SIGSTOP (#4261 §1), so these rows are
+expected red until ring job control lands. No known_gaps, retries, or widened
+timeouts are used.
+"""
+
+[bindings]
+
+[bindings.unresolved]
+vm_free = "Red-first #4261 contract; stop/continue SIGCHLD and SA_NOCLDSTOP bindings land in L7b.3b."
+embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
+docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."

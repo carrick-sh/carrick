@@ -1,0 +1,15 @@
+{
+  "compiler": "gcc (Debian 14.2.0-19) 14.2.0",
+  "docker_platform": "linux/amd64",
+  "hash_scheme": "sha256-sorted-headers-and-source-v1",
+  "host_arch": "x86_64",
+  "image": "debian:bookworm-slim",
+  "image_digest": "debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+  "kernel_release": "6.12.115+deb13.1-cloud-amd64",
+  "lane": "amd64-docker-provisional",
+  "note": "Provisional x86_64 Docker oracle; native arm64 Docker oracle rerun pending (director).",
+  "provisional": true,
+  "row_count": 51,
+  "schema": "carrick.stop-continue-matrix.oracle.v1",
+  "seccomp": "unconfined"
+}
