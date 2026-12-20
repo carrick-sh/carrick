@@ -55,19 +55,24 @@ int main(void) {
     }
     __atomic_store_n(fword, 0, __ATOMIC_SEQ_CST);
 
-    int tid_pipe[2], data_pipe[2], res_pipe[2];
+    int tid_pipe[2], data_pipe[2], res_pipe[2], ack_pipe[2];
     scm_make_pipe(tid_pipe);
     scm_make_pipe(data_pipe);
     scm_make_pipe(res_pipe);
+    scm_make_pipe(ack_pipe);
 
     pid_t pid = fork();
     if (pid < 0) {
         scm_die("fork");
     }
+    if (pid != 0) {
+        scm_active_child = pid;
+    }
     if (pid == 0) {
         close(tid_pipe[0]);
         close(data_pipe[1]);
         close(res_pipe[0]);
+        close(ack_pipe[1]);
         mt_tid_fd = tid_pipe[1];
         mt_data_fd = data_pipe[0];
         mt_futex_word = fword;
@@ -96,15 +101,18 @@ int main(void) {
             .sleep_ret = mt_sleep_res.ret,
             .sleep_err = mt_sleep_res.err,
             .sleep_elapsed_ge_req = (sleep_elapsed_ms >= SCM_SLEEP_REQ_MS - 50),
-            .sleep_deadline_not_reset = (sleep_elapsed_ms < SCM_SLEEP_REQ_MS + SCM_SLEEP_STOP_MS - 250),
+            /* Midpoint between kept (~REQ=2000) and reset (~REQ+STOP=2800). */
+            .sleep_deadline_not_reset = (sleep_elapsed_ms < SCM_SLEEP_REQ_MS + SCM_SLEEP_STOP_MS / 2),
         };
         scm_write_all(res_pipe[1], &out, sizeof(out));
+        scm_child_wait_exit_gate(ack_pipe[0]);
         _exit(0);
     }
 
     close(tid_pipe[1]);
     close(data_pipe[0]);
     close(res_pipe[1]);
+    close(ack_pipe[0]);
 
     pid_t tids[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) {
@@ -120,29 +128,43 @@ int main(void) {
 
     long r_pipe[1] = { SYS_read };
     long r_futex[1] = { SYS_futex };
+    long r_futex_restart[2] = { SYS_futex, SYS_restart_syscall };
     long r_sleep[1] = { SYS_nanosleep };
-    scm_wait_blocked(pid, tids[0], r_pipe, 1);
-    scm_wait_blocked(pid, tids[1], r_futex, 1);
-    scm_wait_blocked(pid, tids[2], r_sleep, 1);
+    if (!scm_wait_blocked(pid, tids[0], r_pipe, 1) ||
+        !scm_wait_blocked(pid, tids[1], r_futex, 1) ||
+        !scm_wait_blocked(pid, tids[2], r_sleep, 1)) {
+        scm_exit_precondition(pid, "blocked_ok");
+    }
+    printf("blocked_ok=1\n");
+    fflush(stdout);
 
     int st = 0;
+    int64_t t_pre_stop_ns = scm_now_ns();
     if (kill(pid, SIGSTOP) != 0) {
         scm_reap_on_fail(pid);
         scm_die("kill SIGSTOP");
     }
     pid_t w = scm_waitpid_retry(pid, &st, WUNTRACED);
+    int64_t t_stopped_ns = scm_now_ns();
     scm_print_wait_stop("stop", w, pid, st);
 
-    int st2 = 0;
-    pid_t extra_stop = scm_waitpid_retry(pid, &st2, WUNTRACED | WNOHANG);
+    /* Read all three thread states once, immediately after waitpid returns. */
     int all_stopped_state = 1;
     for (int i = 0; i < 3; i++) {
-        if (!scm_wait_proc_state(pid, tids[i], 'T')) {
+        char tst = scm_read_proc_state(pid, tids[i]);
+        if (tst != 'T' && tst != 't') {
             all_stopped_state = 0;
         }
     }
+    scm_check_pre_stop_budget(pid, t_pre_stop_ns, t_stopped_ns, SCM_PRE_STOP_MAX_MS);
 
     scm_hold_stop_ms(SCM_SLEEP_STOP_MS);
+    int64_t t_cont_ns = scm_now_ns();
+    scm_check_stop_hold_budget(pid, t_stopped_ns, t_cont_ns, SCM_SLEEP_STOP_MS);
+
+    /* Check for delayed duplicate reports after holding stopped. */
+    int st2 = 0;
+    pid_t extra_stop = scm_waitpid_retry(pid, &st2, WUNTRACED | WCONTINUED | WNOHANG);
 
     if (kill(pid, SIGCONT) != 0) {
         scm_reap_on_fail(pid);
@@ -152,12 +174,18 @@ int main(void) {
     w = scm_waitpid_retry(pid, &st, WCONTINUED);
     scm_print_wait_cont("cont", w, pid, st);
 
-    int st3 = 0;
-    pid_t extra_cont = scm_waitpid_retry(pid, &st3, WCONTINUED | WNOHANG);
-
     struct pollfd pfd = { .fd = res_pipe[0], .events = POLLIN, .revents = 0 };
     int early_return = (poll(&pfd, 1, SCM_EARLY_RET_PROBE_MS) > 0);
+    /* Check for delayed duplicate stop/continue reports after the post-continue probe. */
+    int st3 = 0;
+    pid_t extra_cont = scm_waitpid_retry(pid, &st3, WUNTRACED | WCONTINUED | WNOHANG);
     if (!early_return) {
+        if (!scm_wait_blocked(pid, tids[0], r_pipe, 1) ||
+            !scm_wait_blocked(pid, tids[1], r_futex_restart, 2)) {
+            scm_exit_precondition(pid, "wake_blocked_ok");
+        }
+        printf("wake_blocked_ok=1\n");
+        fflush(stdout);
         scm_signal_byte(data_pipe[1], 'M');
         __atomic_store_n(fword, 1, __ATOMIC_SEQ_CST);
         scm_futex_wake(fword, 1, 0);
@@ -170,6 +198,7 @@ int main(void) {
         printf("result_ok=0\n");
         return 1;
     }
+    close(ack_pipe[1]);
     w = scm_waitpid_retry(pid, &st, 0);
     scm_print_wait_exit(w, pid, st);
     printf("extra_stop=%d extra_cont=%d all_threads_stopped=%d early_return=%d\n",

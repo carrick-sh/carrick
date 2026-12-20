@@ -1,6 +1,8 @@
-6b27b79aba6b663054a0993d309e241cab02f55d8e4004f825ee4fae75747eaf
+7e334fb2514677eaae6020473a1dee04b32a886c0a2a510e5fee5d85594e06a6
+blocked_ok=1
 stop_ok=1 stop_sig=19
 cont_ok=1
+wake_blocked_ok=1
 child_exited=1 child_exit_code=0 child_term_sig=0
 ret=1 errno=0 byte=90
 early_return=0

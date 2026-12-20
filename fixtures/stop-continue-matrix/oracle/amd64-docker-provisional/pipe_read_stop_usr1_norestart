@@ -1,4 +1,5 @@
-f957900ea5d70656cf69397b86bc6e51cd9f9116c0272d57a8bd78a01b4cada6
+52f553eb769b3769e2acef814dd9d35acd6cdaabbc8cad97ff1638a42bed6f63
+blocked_ok=1
 stop_ok=1 stop_sig=19
 cont_ok=1
 child_exited=1 child_exit_code=0 child_term_sig=0

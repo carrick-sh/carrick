@@ -1,6 +1,0 @@
-85f002e317bb3f0f9dbc9e16724c2278fd8729526fe8e066ccce7e9d8ae8bc6d
-stop_ok=1 stop_sig=19
-cont_ok=1
-child_exited=1 child_exit_code=0 child_term_sig=0
-ret=-1 errno=4 early_return=0
-hits=1 first_sig=10 last_sig=10 mask_after_eq_orig=1

@@ -13,18 +13,23 @@ int main(void) {
         scm_die("msgget");
     }
 
-    int ready[2], res[2];
+    int ready[2], res[2], ack[2];
     scm_make_pipe(ready);
     scm_make_pipe(res);
+    scm_make_pipe(ack);
 
     pid_t pid = fork();
     if (pid < 0) {
         scm_cleanup_msgq(qid);
         scm_die("fork");
     }
+    if (pid != 0) {
+        scm_active_child = pid;
+    }
     if (pid == 0) {
         close(ready[0]);
         close(res[0]);
+        close(ack[1]);
         scm_sysv_usr1_hits = 0;
         if (scm_install_handler(SIGUSR1, scm_sysv_on_usr1, SA_RESTART) != 0) {
             scm_die("sigaction SIGUSR1 SA_RESTART");
@@ -40,11 +45,13 @@ int main(void) {
             .usr1_hits = (int)scm_sysv_usr1_hits,
         };
         scm_write_all(res[1], &out, sizeof(out));
+        scm_child_wait_exit_gate(ack[0]);
         _exit(0);
     }
 
     close(ready[1]);
     close(res[1]);
+    close(ack[0]);
     if (!scm_wait_byte(ready[0], 5000)) {
         scm_reap_on_fail(pid);
         scm_cleanup_msgq(qid);
@@ -52,7 +59,12 @@ int main(void) {
         return 1;
     }
     long allowed[1] = { SYS_msgrcv };
-    scm_wait_blocked(pid, pid, allowed, 1);
+    if (!scm_wait_blocked(pid, pid, allowed, 1)) {
+        scm_cleanup_msgq(qid);
+        scm_exit_precondition(pid, "blocked_ok");
+    }
+    printf("blocked_ok=1\n");
+    fflush(stdout);
 
     int st = 0;
     kill(pid, SIGSTOP);
@@ -67,6 +79,12 @@ int main(void) {
     struct pollfd pfd = { .fd = res[0], .events = POLLIN, .revents = 0 };
     int early_return = (poll(&pfd, 1, SCM_EARLY_RET_PROBE_MS) > 0);
     if (!early_return) {
+        if (!scm_wait_blocked(pid, pid, allowed, 1)) {
+            scm_cleanup_msgq(qid);
+            scm_exit_precondition(pid, "wake_blocked_ok");
+        }
+        printf("wake_blocked_ok=1\n");
+        fflush(stdout);
         struct scm_msgbuf m = { .mtype = 1, .mtext = "ok" };
         msgsnd(qid, &m, 2, 0);
     }
@@ -80,6 +98,7 @@ int main(void) {
         printf("result_ok=0\n");
         return 1;
     }
+    close(ack[1]);
     w = scm_waitpid_retry(pid, &st, 0);
     scm_cleanup_msgq(qid);
     scm_print_wait_exit(w, pid, st);

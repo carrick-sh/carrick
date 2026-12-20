@@ -5,6 +5,7 @@ guest_surfaces = [
   "syscall:msgrcv",
   "syscall:msgsnd",
   "syscall:semop",
+  "syscall:semtimedop",
   "signal:SIGSTOP",
   "signal:SIGCONT",
   "signal:SIGUSR1",
@@ -20,15 +21,19 @@ scale_points = [1]
 structural_budgets = []
 rationale = """
 Red-first #4261 stop/continue matrix contract covering 4 SysV IPC rows
-(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
-- msgrcv_stop_cont: restarts (ret=2 errno=0, first_byte=111, early_return=0)
+(linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle removed pending
+director regeneration for the updated 66-row matrix). Every row requires
+blocked_ok=1 via /proc/<pid>/task/<tid>/syscall (and wake_blocked_ok=1 before
+waking a restarted wait) or exits 97; semop_stop_cont accepts SYS_semtimedop
+alongside SYS_semop because glibc's semop() issues semtimedop:
+- msgrcv_stop_cont: restarts (ret=2 errno=0, first_byte=111, early_return=0, wake_blocked_ok=1)
 - msgrcv_stop_usr1_restart: EINTR even with SA_RESTART (ret=-1 errno=4, usr1_hits=1, early_return=1)
-- msgsnd_stop_cont: restarts on full queue (ret=0 errno=0, early_return=0)
+- msgsnd_stop_cont: restarts on full queue (ret=0 errno=0, early_return=0, wake_blocked_ok=1)
 - semop_stop_cont: EINTR after stop+cont (ret=-1 errno=4, early_return=1)
 Covers #4261 revision-3 review P0-2 (park_ipc/resume_ipc custody and semop
 EINTR). Today a native Carrick process ignores SIGSTOP (#4261 §1), so these
 rows are expected red until ring job control lands. No known_gaps, retries,
-or widened timeouts are used.
+or weakened timeouts are used.
 """
 
 [bindings]
@@ -36,4 +41,4 @@ or widened timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; park_ipc/resume_ipc stop custody lands in L7b.3b."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

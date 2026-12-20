@@ -1,6 +1,8 @@
-d3db0dc18f15c9ee5932845d68046693969ecd2f10f6c61b338a93dcebc5c955
+36ea8f4072b84992389cb101e59d1cda2e8addc6adce8bdcc48983e9a9d40ab3
+blocked_ok=1
 stop_ok=1 stop_sig=19
 cont_ok=1
+wake_blocked_ok=1
 child_exited=1 child_exit_code=0 child_term_sig=0
 ret=1 errno=0
 early_return=0

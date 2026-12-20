@@ -9,17 +9,22 @@ struct sigtimed_out {
 int main(void) {
     scm_setup_parent();
 
-    int ready[2], res[2];
+    int ready[2], res[2], ack[2];
     scm_make_pipe(ready);
     scm_make_pipe(res);
+    scm_make_pipe(ack);
 
     pid_t pid = fork();
     if (pid < 0) {
         scm_die("fork");
     }
+    if (pid != 0) {
+        scm_active_child = pid;
+    }
     if (pid == 0) {
         close(ready[0]);
         close(res[0]);
+        close(ack[1]);
         scm_kset_t waitset = scm_kset_empty();
         scm_kset_add(&waitset, SIGUSR1);
         if (scm_set_kmask(waitset) != 0) {
@@ -37,18 +42,20 @@ int main(void) {
             .si_signo = (r.ret > 0) ? info.si_signo : 0,
         };
         scm_write_all(res[1], &out, sizeof(out));
+        scm_child_wait_exit_gate(ack[0]);
         _exit(0);
     }
 
     close(ready[1]);
     close(res[1]);
+    close(ack[0]);
     if (!scm_wait_byte(ready[0], 5000)) {
         scm_reap_on_fail(pid);
         printf("ready_ok=0\n");
         return 1;
     }
     long allowed[1] = { SYS_rt_sigtimedwait };
-    scm_wait_blocked(pid, pid, allowed, 1);
+    scm_require_blocked(pid, pid, allowed, 1, "blocked_ok");
 
     int st = 0;
     if (kill(pid, SIGSTOP) != 0) {
@@ -69,6 +76,8 @@ int main(void) {
     struct pollfd pfd = { .fd = res[0], .events = POLLIN, .revents = 0 };
     int early_return = (poll(&pfd, 1, SCM_EARLY_RET_PROBE_MS) > 0);
     if (!early_return) {
+        long allowed_restart[2] = { SYS_rt_sigtimedwait, SYS_restart_syscall };
+        scm_require_blocked(pid, pid, allowed_restart, 2, "wake_blocked_ok");
         kill(pid, SIGUSR1);
     }
 
@@ -79,6 +88,7 @@ int main(void) {
         printf("result_ok=0\n");
         return 1;
     }
+    close(ack[1]);
     st = 0;
     w = scm_waitpid_retry(pid, &st, 0);
     scm_print_wait_exit(w, pid, st);

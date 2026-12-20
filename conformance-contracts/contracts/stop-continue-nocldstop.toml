@@ -17,11 +17,14 @@ scale_points = [1]
 structural_budgets = []
 rationale = """
 Red-first #4261 stop/continue matrix contract covering 2 SIGCHLD / SA_NOCLDSTOP rows
-(provisional linux/amd64 Docker oracle, Linux 6.12; native linux/arm64 rerun pending):
+(linux/amd64 Docker oracle, Linux 6.12; native arm64 oracle removed pending
+director regeneration for the updated 66-row matrix). Both rows prove the child
+is blocked in SYS_read (blocked_ok=1 before stop, wake_blocked_ok=1 before wake)
+or exit 97:
 - sa_nocldstop_stop_cont: waitpid(WUNTRACED)/waitpid(WCONTINUED) succeed, SIGCHLD suppressed on both stop and continue (chld_after_stop=0 chld_after_cont=0 chld_after_exit=1, first_code_is_exited=1)
 - sigchld_stop_cont_default: control without SA_NOCLDSTOP; SIGCHLD fires for stop, continue, and exit (chld_after_stop=1 chld_after_cont=2 chld_after_exit=3, codes=5,6,1)
 Today a native Carrick process ignores SIGSTOP (#4261 §1), so these rows are
-expected red until ring job control lands. No known_gaps, retries, or widened
+expected red until ring job control lands. No known_gaps, retries, or weakened
 timeouts are used.
 """
 
@@ -30,4 +33,4 @@ timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; stop/continue SIGCHLD and SA_NOCLDSTOP bindings land in L7b.3b."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."
+docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."

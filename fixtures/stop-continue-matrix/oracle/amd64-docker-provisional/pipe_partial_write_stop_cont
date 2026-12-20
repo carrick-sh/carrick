@@ -1,0 +1,8 @@
+0cd9443aba2bdcf0cbabb201c87844b84a0af1935ddd8fb7972eff9f4f34eb1d
+blocked_ok=1
+partial_buffered_ok=1
+stop_ok=1 stop_sig=19
+cont_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+errno=0 early_return=1 ret_is_full=0 ret_is_partial=1
+bytes_read_eq_ret=1 prefix_bytes_match=1 no_dup_or_loss=1
