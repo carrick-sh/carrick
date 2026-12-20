@@ -1,0 +1,9 @@
+0db544532472044b52429098d7afe4db6928d0f908e1ad65a31f24e4dbfa880f
+blocked_ok=1
+stop_ok=1 stop_sig=19
+cont_ok=1
+wake_blocked_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+chld_after_stop=1 chld_after_cont=2 chld_after_exit=3
+codes=5,6,1
+stop_is_cld_stopped=1 cont_is_cld_continued=1 exit_is_cld_exited=1

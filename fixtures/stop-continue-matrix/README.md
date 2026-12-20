@@ -28,8 +28,13 @@ arriving while stopped), per the owner's 2026-12-20 decision on #4261
   `--check-binaries DIR` verifies ELF files on disk match `PROVENANCE.json`.
 - `oracle/amd64-docker-provisional/`: current `linux/amd64` Docker oracle
   outputs captured on `debian:bookworm-slim` (`linux/amd64`, Linux 6.12).
-- `oracle/arm64-native/`: removed in this fix round so the director can
-  regenerate it on native Linux 6.12 arm64 for the updated 66-row matrix.
+- `oracle/arm64-native/`: the **authoritative** linux/arm64 oracle. The director
+  ran all 66 rows natively, as root with a 20 s bound, on Linux 6.12 arm64 (a
+  Debian 13 Lima VM on carrick-m4, guest gcc), three runs per row, with every
+  run byte-identical. PROVENANCE.json pins each binary's SHA-256. It matches
+  amd64 on 65 rows. `poll_timeout_retention` differs because arm64 has no
+  `SYS_poll`: libc `poll()` issues `ppoll`, which freezes the remaining time
+  across a stop.
 
 ## Preconditions and exit 97
 

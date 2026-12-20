@@ -43,7 +43,7 @@ and wake_blocked_ok=1 before writing to a restarted wait) or exits 97:
   poll after_cont=400 ms vs ppoll/select/pselect6 after_cont=1402 ms).
 Rows:
 - poll_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
-- poll_timeout_retention: keeps absolute end time (ret=0 errno=0, timed_out_before_data=1, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=1)
+- poll_timeout_retention: per ISA. x86_64 raw SYS_poll keeps its absolute end time (ret=0 errno=0, timed_out_before_data=1, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=1). arm64 has no SYS_poll: libc poll() issues ppoll, which freezes the remaining time across the stop, like ppoll_timeout_retention (ret=1 errno=0, timed_out_before_data=0, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=0). This is stable over 3 native arm64 runs.
 - ppoll_stop_cont: restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1)
 - ppoll_mask_stop_usr1: keeps {SIGUSR1} blocked across stop and restarts (ret=1 errno=0, early_return=0, wake_blocked_ok=1, sigusr1_hits=1, mask_after_eq_orig=1)
 - ppoll_timeout_retention: freezes remaining time across stop (ret=1 errno=0, timed_out_before_data=0, elapsed_ge_timeout=1, after_cont_ge_mid=1, after_cont_lt_data=0)
@@ -66,4 +66,4 @@ control (L7b.3b/L7b.3c) lands. No known_gaps, retries, or weakened timeouts are 
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; ring job control and poll/select/epoll restart custody land in L7b.3b/L7b.3c."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Current linux/amd64 Docker oracle (Linux 6.12, binary SHA-256 pinned in PROVENANCE.json) in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; director regenerates oracle/arm64-native/."
+docker = "Authoritative native linux/arm64 oracle (Linux 6.12, binary SHA-256 pinned) in fixtures/stop-continue-matrix/oracle/arm64-native/, plus the linux/amd64 Docker oracle in oracle/amd64-docker-provisional/. They differ only in poll_timeout_retention, where libc poll() is ppoll on arm64."

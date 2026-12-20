@@ -1,0 +1,6 @@
+798138a55a0794d65d1b1806421fe3bed9ee8bb8bbfa124ad57649f9fbfb2321
+blocked_ok=1
+stop_sent=0 cont_sent=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=0 errno=0
+elapsed_ge_timeout=1

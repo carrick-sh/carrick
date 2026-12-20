@@ -1,0 +1,9 @@
+96bfb2397feba1559c8ecebdf06c21363622ab6f0136406a6d8f2b360a9712e1
+blocked_ok=1
+stop_ok=1 stop_sig=20
+cont_ok=1
+wake_blocked_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=1 errno=0 byte=90
+early_return=0
+sigcont_hits=0 sigusr1_hits=0

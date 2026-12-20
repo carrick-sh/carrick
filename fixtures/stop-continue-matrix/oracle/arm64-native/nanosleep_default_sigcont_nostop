@@ -1,0 +1,8 @@
+f15d671fb7574579aa618c394520402400c0854a7c36d5c6553cf6d7003f08b2
+blocked_ok=1
+stop_sent=0 cont_sent=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=0 errno=0
+sigcont_hits=0 sigusr1_hits=0
+rem_untouched=1
+elapsed_ge_req=1
