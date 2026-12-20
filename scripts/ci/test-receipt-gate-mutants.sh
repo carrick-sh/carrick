@@ -52,8 +52,10 @@ else:
     text = source.read_text()
     if name == "M-U1":
         text = replace(text, 'if let Some(bin) = key.strip_prefix("unfinished:") {\n'
-                       '        return candidate\n            .steps\n            .iter()\n'
-                       '            .any(|step| step.finished_binaries.iter().any(|b| b == bin));',
+                       '        return !candidate\n            .steps\n            .iter()\n'
+                       '            .any(|step| step.unfinished_binaries.iter().any(|b| b == bin))\n'
+                       '            && candidate\n                .steps\n                .iter()\n'
+                       '                .any(|step| step.finished_binaries.iter().any(|b| b == bin));',
                        'if key.starts_with("unfinished:") {\n        return true;')
     elif name == "M-U2":
         start = text.index('    matches!(key, "dirty-checkout" | "binary-changed")',
