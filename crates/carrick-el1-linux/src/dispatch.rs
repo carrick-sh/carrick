@@ -3718,6 +3718,14 @@ where
     G: GuestDispatchFrame,
     Context: DispatchContext + 'a,
 {
+    struct FlushHeapGaugeGuard;
+    impl Drop for FlushHeapGaugeGuard {
+        fn drop(&mut self) {
+            #[cfg(target_os = "none")]
+            carrick_el1::alloc::GLOBAL_ALLOCATOR.flush_heap_gauge();
+        }
+    }
+    let _flush_heap_gauge = FlushHeapGaugeGuard;
     let ordinal = frame.canonical_ordinal().raw();
     if let (Some(arm), Some(task)) = (frame.arm_frame_ref(), current_tasks.get(frame.task_index()))
     {

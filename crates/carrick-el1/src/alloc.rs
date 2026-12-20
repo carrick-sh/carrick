@@ -90,9 +90,48 @@ pub fn guest_metadata_waiters() -> Option<
     )
 }
 
+/// Allocator state guarded by [`MetadataStorage::lock`].
+struct MetadataState {
+    core: MetadataAllocatorCore,
+    /// Tracks whether `MetadataGrantMailbox` may have left `IDLE`.
+    /// `MetadataStorage::publish_request` is the single production writer
+    /// transitioning the mailbox from `IDLE` to `REQUESTED`, and
+    /// `synchronize_response` clears this flag immediately after
+    /// `finish_response` returns it to `IDLE`. Keeping this guest-private
+    /// flag avoids touching the host-shared mailbox page on steady-state
+    /// allocations and frees (#4189, #4171).
+    mailbox_in_flight: bool,
+    /// Guest-private shadow of the last values written to the host-shared
+    /// `KernelHeapGauge`, so steady-state alloc/dealloc avoids rewriting
+    /// unchanged capacity/high-water words and defers `live_bytes` to
+    /// `MetadataStorage::flush_heap_gauge` at syscall exit (#4189, #4171).
+    published_capacity: u64,
+    published_live: u64,
+    published_high_water: u64,
+    gauge_initialized: bool,
+    gauge_dirty: bool,
+}
+
+impl MetadataState {
+    const fn new() -> Self {
+        Self {
+            core: MetadataAllocatorCore::new(),
+            mailbox_in_flight: false,
+            published_capacity: 0,
+            published_live: 0,
+            published_high_water: 0,
+            gauge_initialized: false,
+            gauge_dirty: false,
+        }
+    }
+}
+
 /// Safe thread-safe wrapper around `MetadataAllocatorCore` with IRQ save/restore spinlock.
 pub struct MetadataStorage {
-    lock: SpinLock<MetadataAllocatorCore>,
+    lock: SpinLock<MetadataState>,
+    /// Guest-private dirty hint checked lock-free at syscall return before
+    /// taking `lock` to flush deferred `KernelHeapGauge::live_bytes`.
+    gauge_dirty_hint: core::sync::atomic::AtomicBool,
     #[cfg(test)]
     mailbox: Option<carrick_el1_abi::MetadataGrantMailbox>,
     /// Off the image, the gauge a test reads; the image publishes into its
@@ -136,7 +175,8 @@ fn bootstrap_metadata_base() -> u64 {
 impl MetadataStorage {
     pub const fn new() -> Self {
         Self {
-            lock: SpinLock::new(MetadataAllocatorCore::new()),
+            lock: SpinLock::new(MetadataState::new()),
+            gauge_dirty_hint: core::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             mailbox: None,
             #[cfg(not(target_os = "none"))]
@@ -165,36 +205,118 @@ impl MetadataStorage {
 
     /// Publish the core's levels, and on a miss its size, the largest
     /// block then free and the live bytes (#3231). Counters only; the walk
-    /// runs on a miss.
-    fn publish_gauge(&self, core: &MetadataAllocatorCore, missed: Option<usize>) {
+    /// runs on a miss. Capacity/high-water/miss/zero transitions flush
+    /// immediately; steady-state `live_bytes` changes are shadowed and flushed
+    /// at syscall return via [`Self::flush_heap_gauge`] (#4189, #4171).
+    fn publish_gauge(&self, state: &mut MetadataState, missed: Option<usize>) {
         let Some(gauge) = self.heap_gauge() else {
             return;
         };
-        let levels = core.diagnostics();
+        let levels = state.core.diagnostics();
+        let capacity = levels.total_capacity_bytes as u64;
+        let live = levels.allocated_bytes as u64;
+        let high_water = levels.high_water_bytes as u64;
         if let Some(size) = missed {
-            gauge.record_miss(
-                size,
-                core.largest_free_block() as u64,
-                levels.allocated_bytes as u64,
-            );
+            gauge.record_miss(size, state.core.largest_free_block() as u64, live);
         }
-        gauge.publish(
-            levels.total_capacity_bytes as u64,
-            levels.allocated_bytes as u64,
-            levels.high_water_bytes as u64,
-        );
+        let urgent = missed.is_some()
+            || !state.gauge_initialized
+            || capacity != state.published_capacity
+            || high_water != state.published_high_water
+            || live == 0;
+        if urgent {
+            if !state.gauge_initialized || capacity != state.published_capacity {
+                gauge
+                    .capacity_bytes
+                    .store(capacity, core::sync::atomic::Ordering::Relaxed);
+                state.published_capacity = capacity;
+            }
+            if !state.gauge_initialized || live != state.published_live {
+                gauge
+                    .live_bytes
+                    .store(live, core::sync::atomic::Ordering::Relaxed);
+                state.published_live = live;
+            }
+            if !state.gauge_initialized || high_water != state.published_high_water {
+                gauge
+                    .high_water_bytes
+                    .store(high_water, core::sync::atomic::Ordering::Relaxed);
+                state.published_high_water = high_water;
+            }
+            state.gauge_initialized = true;
+            if state.gauge_dirty {
+                state.gauge_dirty = false;
+                self.gauge_dirty_hint
+                    .store(false, core::sync::atomic::Ordering::Release);
+            }
+        } else if live != state.published_live && !state.gauge_dirty {
+            state.gauge_dirty = true;
+            self.gauge_dirty_hint
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Flush deferred `KernelHeapGauge::live_bytes` to the host-shared counters
+    /// page. Lock-free no-op when no steady-state change is pending.
+    #[inline]
+    pub fn flush_heap_gauge(&self) {
+        if !self
+            .gauge_dirty_hint
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        self.flush_heap_gauge_slow();
+    }
+
+    #[inline(never)]
+    fn flush_heap_gauge_slow(&self) {
+        let Some(gauge) = self.heap_gauge() else {
+            return;
+        };
+        let mut state = self.lock.lock_irqsave();
+        if !state.gauge_dirty {
+            return;
+        }
+        let levels = state.core.diagnostics();
+        let capacity = levels.total_capacity_bytes as u64;
+        let live = levels.allocated_bytes as u64;
+        let high_water = levels.high_water_bytes as u64;
+        if !state.gauge_initialized || capacity != state.published_capacity {
+            gauge
+                .capacity_bytes
+                .store(capacity, core::sync::atomic::Ordering::Relaxed);
+            state.published_capacity = capacity;
+        }
+        if !state.gauge_initialized || live != state.published_live {
+            gauge
+                .live_bytes
+                .store(live, core::sync::atomic::Ordering::Relaxed);
+            state.published_live = live;
+        }
+        if !state.gauge_initialized || high_water != state.published_high_water {
+            gauge
+                .high_water_bytes
+                .store(high_water, core::sync::atomic::Ordering::Relaxed);
+            state.published_high_water = high_water;
+        }
+        state.gauge_initialized = true;
+        state.gauge_dirty = false;
+        self.gauge_dirty_hint
+            .store(false, core::sync::atomic::Ordering::Release);
+        core::mem::drop(state);
     }
 
     pub fn ensure_bootstrap_admitted(&self) {
-        let mut core = self.lock.lock_irqsave();
-        if core.diagnostics().active_extents == 0 {
-            let _ = core.admit_extent(
+        let mut state = self.lock.lock_irqsave();
+        if state.core.diagnostics().active_extents == 0 {
+            let _ = state.core.admit_extent(
                 bootstrap_metadata_base(),
                 carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
                 ExtentKind::Bootstrap,
             );
         }
-        core::mem::drop(core);
+        core::mem::drop(state);
     }
 
     pub fn admit_bootstrap_region(
@@ -202,11 +324,12 @@ impl MetadataStorage {
         base_va: u64,
         size: usize,
     ) -> Result<(), ExtentAdmissionError> {
-        let mut core = self.lock.lock_irqsave();
-        let res = core
+        let mut state = self.lock.lock_irqsave();
+        let res = state
+            .core
             .admit_extent(base_va, size, ExtentKind::Bootstrap)
             .map(|_| ());
-        core::mem::drop(core);
+        core::mem::drop(state);
         res
     }
 
@@ -235,9 +358,13 @@ impl MetadataStorage {
     #[cfg(any(target_os = "none", test))]
     fn publish_request(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
+        state: &mut MetadataState,
         slot: usize,
         request: carrick_el1_abi::MetadataGrantRequest,
     ) -> bool {
+        if state.mailbox_in_flight {
+            return false;
+        }
         if !mailbox.try_publish_request_prepared(request, |generation| {
             #[cfg(not(target_os = "none"))]
             {
@@ -264,6 +391,7 @@ impl MetadataStorage {
         }) {
             return false;
         }
+        state.mailbox_in_flight = true;
         Self::mark_pending_host_work(slot);
         true
     }
@@ -271,16 +399,19 @@ impl MetadataStorage {
     #[cfg(any(target_os = "none", test))]
     fn synchronize_response(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &mut MetadataAllocatorCore,
+        state: &mut MetadataState,
         slot: usize,
     ) -> MailboxSync {
+        if !state.mailbox_in_flight {
+            return MailboxSync::None;
+        }
         let Some(response) = mailbox.claim_response() else {
             return MailboxSync::None;
         };
         let outcome = match response.op {
             carrick_el1_abi::METADATA_GRANT_OP_ALLOC => {
                 if response.status != carrick_el1_abi::METADATA_GRANT_SUCCESS {
-                    core.note_grant_denied();
+                    state.core.note_grant_denied();
                     MailboxSync::AllocDenied
                 } else {
                     let receipt = ExtentGrantReceipt {
@@ -291,7 +422,8 @@ impl MetadataStorage {
                     if receipt.base_va == 0
                         || receipt.size == 0
                         || receipt.token == 0
-                        || core
+                        || state
+                            .core
                             .admit_extent(
                                 receipt.base_va,
                                 receipt.size,
@@ -301,10 +433,12 @@ impl MetadataStorage {
                             )
                             .is_err()
                     {
-                        core.note_grant_denied();
+                        state.core.note_grant_denied();
                         mailbox.finish_response();
+                        state.mailbox_in_flight = false;
                         if Self::publish_request(
                             mailbox,
+                            state,
                             slot,
                             carrick_el1_abi::MetadataGrantRequest {
                                 op: carrick_el1_abi::METADATA_GRANT_OP_FREE,
@@ -331,9 +465,9 @@ impl MetadataStorage {
                         slot_idx,
                     };
                     if response.status == carrick_el1_abi::METADATA_GRANT_SUCCESS {
-                        core.complete_extent_return(receipt);
+                        state.core.complete_extent_return(receipt);
                     } else {
-                        core.cancel_extent_return(receipt);
+                        state.core.cancel_extent_return(receipt);
                     }
                 }
                 MailboxSync::ReturnFinished
@@ -341,20 +475,25 @@ impl MetadataStorage {
             _ => MailboxSync::None,
         };
         mailbox.finish_response();
+        state.mailbox_in_flight = false;
         outcome
     }
 
     #[cfg(any(target_os = "none", test))]
     fn publish_pending_return(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &mut MetadataAllocatorCore,
+        state: &mut MetadataState,
         slot: usize,
     ) -> bool {
-        let Some(to_return) = core.next_pending_return() else {
+        if state.mailbox_in_flight {
+            return false;
+        }
+        let Some(to_return) = state.core.next_pending_return() else {
             return false;
         };
         if !Self::publish_request(
             mailbox,
+            state,
             slot,
             carrick_el1_abi::MetadataGrantRequest {
                 op: carrick_el1_abi::METADATA_GRANT_OP_FREE,
@@ -366,18 +505,18 @@ impl MetadataStorage {
         ) {
             return false;
         }
-        core.mark_return_requested(to_return.slot_idx);
+        state.core.mark_return_requested(to_return.slot_idx);
         true
     }
 
     #[cfg(any(target_os = "none", test))]
     fn service_mailbox(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &mut MetadataAllocatorCore,
+        state: &mut MetadataState,
         slot: usize,
     ) -> MailboxSync {
-        let outcome = Self::synchronize_response(mailbox, core, slot);
-        Self::flush_pending_returns(mailbox, core, slot);
+        let outcome = Self::synchronize_response(mailbox, state, slot);
+        Self::flush_pending_returns(mailbox, state, slot);
         outcome
     }
 
@@ -386,37 +525,34 @@ impl MetadataStorage {
     #[cfg(any(all(feature = "allocator-test-control", target_os = "none"), test))]
     fn drain_mailbox(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &mut MetadataAllocatorCore,
+        state: &mut MetadataState,
         slot: usize,
     ) {
-        Self::synchronize_response(mailbox, core, slot);
-        core.prepare_unused_extent_returns();
-        Self::flush_pending_returns(mailbox, core, slot);
+        Self::synchronize_response(mailbox, state, slot);
+        state.core.prepare_unused_extent_returns();
+        Self::flush_pending_returns(mailbox, state, slot);
     }
 
     #[cfg(any(target_os = "none", test))]
     fn flush_pending_returns(
         mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &mut MetadataAllocatorCore,
+        state: &mut MetadataState,
         slot: usize,
     ) {
-        Self::publish_pending_return(mailbox, core, slot);
+        Self::publish_pending_return(mailbox, state, slot);
         // The mailbox is carrier-wide. A participant that lost publication
         // to another vCPU must still leave through a host boundary; otherwise
         // it can consume its entire bounded retry budget in EL1 before the
         // request owner is scheduled. Any participant may service the exact
         // single-flight request once its allocator stack has unwound.
-        if Self::host_work_pending(mailbox, core) {
+        if Self::host_work_pending(state) {
             Self::mark_pending_host_work(slot);
         }
     }
 
     #[cfg(any(target_os = "none", test))]
-    fn host_work_pending(
-        mailbox: &carrick_el1_abi::MetadataGrantMailbox,
-        core: &MetadataAllocatorCore,
-    ) -> bool {
-        core.has_pending_return() || mailbox.has_guest_work()
+    fn host_work_pending(state: &MetadataState) -> bool {
+        state.core.has_pending_return() || state.mailbox_in_flight
     }
 
     pub fn allocate(&self, layout: Layout) -> Option<*mut u8> {
@@ -449,10 +585,10 @@ impl MetadataStorage {
         let size = layout.size();
 
         // 1. Try allocating from existing extents under lock
-        let mut core = self.lock.lock_irqsave();
+        let mut state = self.lock.lock_irqsave();
         #[cfg(target_os = "none")]
-        if core.diagnostics().active_extents == 0 {
-            let _ = core.admit_extent(
+        if state.core.diagnostics().active_extents == 0 {
+            let _ = state.core.admit_extent(
                 bootstrap_metadata_base(),
                 carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
                 ExtentKind::Bootstrap,
@@ -461,18 +597,18 @@ impl MetadataStorage {
         #[cfg(any(target_os = "none", test))]
         let _mailbox_sync = self
             .mailbox_context()
-            .map(|(mailbox, slot)| Self::synchronize_response(mailbox, &mut core, slot))
+            .map(|(mailbox, slot)| Self::synchronize_response(mailbox, &mut state, slot))
             .unwrap_or(MailboxSync::None);
-        let p = core.allocate(size, align);
-        self.publish_gauge(&core, p.is_none().then_some(size));
+        let p = state.core.allocate(size, align);
+        self.publish_gauge(&mut state, p.is_none().then_some(size));
         // Return extents freed by completed allocations, while preserving
         // unused grants that another suspended allocation may still need.
         #[cfg(any(target_os = "none", test))]
         if let Some((mailbox, slot)) = self.mailbox_context() {
-            Self::flush_pending_returns(mailbox, &mut core, slot);
+            Self::flush_pending_returns(mailbox, &mut state, slot);
         }
         if let Some(p) = p {
-            core::mem::drop(core);
+            core::mem::drop(state);
             return Ok(p);
         }
 
@@ -481,16 +617,17 @@ impl MetadataStorage {
             // A refusal belongs to the capacity miss that required a grant,
             // not to an unrelated smaller allocation that happened to consume
             // the shared response while bootstrap capacity remained.
-            if core.take_grant_denied() {
-                core::mem::drop(core);
+            if state.core.take_grant_denied() {
+                core::mem::drop(state);
                 return Err(MetadataMiss::Exhausted);
             }
-            let needed_size = core.needed_grant_size(size, align);
+            let needed_size = state.core.needed_grant_size(size, align);
             if let (Some((mailbox, slot)), Some(needed_size)) =
                 (self.mailbox_context(), needed_size)
             {
                 let published = Self::publish_request(
                     mailbox,
+                    &mut state,
                     slot,
                     carrick_el1_abi::MetadataGrantRequest {
                         op: carrick_el1_abi::METADATA_GRANT_OP_ALLOC,
@@ -503,11 +640,11 @@ impl MetadataStorage {
                 // The mailbox is single-flight: a peer's request in flight
                 // is served at any participant's boundary, so this requester
                 // owes one too and reruns after it.
-                let pending = published || Self::host_work_pending(mailbox, &core);
+                let pending = published || Self::host_work_pending(&state);
                 if pending && !published {
                     Self::mark_pending_host_work(slot);
                 }
-                core::mem::drop(core);
+                core::mem::drop(state);
                 return Err(if pending {
                     MetadataMiss::GrantPending
                 } else {
@@ -515,7 +652,7 @@ impl MetadataStorage {
                 });
             }
         }
-        core::mem::drop(core);
+        core::mem::drop(state);
         Err(MetadataMiss::Exhausted)
     }
 
@@ -529,12 +666,12 @@ impl MetadataStorage {
         layout: Layout,
     ) -> Result<(*mut u8, ExtentGrantReceipt), carrick_core::mm::reservation::MetadataMiss> {
         let ptr = self.allocate_or_miss(layout)?;
-        let core = self.lock.lock_irqsave();
+        let state = self.lock.lock_irqsave();
         // SAFETY: allocate just returned this live payload to this caller; it
         // has not escaped and cannot have been deallocated. Header lookup is
         // constant work regardless of the number of extents or allocations.
-        let receipt = unsafe { core.allocation_extent(ptr) };
-        core::mem::drop(core);
+        let receipt = unsafe { state.core.allocation_extent(ptr) };
+        core::mem::drop(state);
         receipt
             .map(|receipt| (ptr, receipt))
             .ok_or(carrick_core::mm::reservation::MetadataMiss::Exhausted)
@@ -542,18 +679,18 @@ impl MetadataStorage {
 
     pub fn deallocate(&self, ptr: *mut u8, layout: Layout) {
         let align = layout.align().max(16);
-        let mut core = self.lock.lock_irqsave();
+        let mut state = self.lock.lock_irqsave();
         #[cfg(any(target_os = "none", test))]
         if let Some((mailbox, slot)) = self.mailbox_context() {
-            Self::service_mailbox(mailbox, &mut core, slot);
+            Self::service_mailbox(mailbox, &mut state, slot);
         }
-        core.prepare_deallocate_extent(ptr, align);
-        self.publish_gauge(&core, None);
+        state.core.prepare_deallocate_extent(ptr, align);
+        self.publish_gauge(&mut state, None);
         #[cfg(any(target_os = "none", test))]
         if let Some((mailbox, slot)) = self.mailbox_context() {
-            Self::publish_pending_return(mailbox, &mut core, slot);
+            Self::publish_pending_return(mailbox, &mut state, slot);
         }
-        core::mem::drop(core);
+        core::mem::drop(state);
     }
 
     #[cfg(any(all(feature = "allocator-test-control", target_os = "none"), test))]
@@ -561,10 +698,10 @@ impl MetadataStorage {
         let Some((mailbox, slot)) = self.mailbox_context() else {
             return false;
         };
-        let mut core = self.lock.lock_irqsave();
-        Self::service_mailbox(mailbox, &mut core, slot);
-        let pending = Self::host_work_pending(mailbox, &core);
-        core::mem::drop(core);
+        let mut state = self.lock.lock_irqsave();
+        Self::service_mailbox(mailbox, &mut state, slot);
+        let pending = Self::host_work_pending(&state);
+        core::mem::drop(state);
         pending
     }
 
@@ -578,10 +715,10 @@ impl MetadataStorage {
         let Some((mailbox, slot)) = self.mailbox_context() else {
             return false;
         };
-        let mut core = self.lock.lock_irqsave();
-        Self::drain_mailbox(mailbox, &mut core, slot);
-        let pending = Self::host_work_pending(mailbox, &core);
-        core::mem::drop(core);
+        let mut state = self.lock.lock_irqsave();
+        Self::drain_mailbox(mailbox, &mut state, slot);
+        let pending = Self::host_work_pending(&state);
+        core::mem::drop(state);
         pending
     }
 
@@ -591,9 +728,9 @@ impl MetadataStorage {
     }
 
     pub fn diagnostics(&self) -> AllocatorDiagnostics {
-        let core = self.lock.lock_irqsave();
-        let diag = core.diagnostics();
-        core::mem::drop(core);
+        let state = self.lock.lock_irqsave();
+        let diag = state.core.diagnostics();
+        core::mem::drop(state);
         diag
     }
 }
@@ -841,7 +978,8 @@ mod tests {
 
     fn storage_with_mailbox() -> MetadataStorage {
         MetadataStorage {
-            lock: SpinLock::new(MetadataAllocatorCore::new()),
+            lock: SpinLock::new(MetadataState::new()),
+            gauge_dirty_hint: core::sync::atomic::AtomicBool::new(false),
             mailbox: Some(carrick_el1_abi::MetadataGrantMailbox::new()),
             gauge: None,
         }
@@ -885,6 +1023,7 @@ mod tests {
         assert_eq!(gauge.capacity_bytes.load(Relaxed), 1 << 20);
         // SAFETY: `first` came from this allocator with this layout.
         unsafe { storage.dealloc(first, block) };
+        storage.flush_heap_gauge();
         assert!(gauge.live_bytes.load(Relaxed) < live);
         assert_eq!(gauge.high_water_bytes.load(Relaxed), live);
         assert_eq!(
@@ -994,6 +1133,7 @@ mod tests {
         storage
             .lock
             .lock()
+            .core
             .admit_extent(
                 occupied.as_mut_ptr() as u64,
                 16384,
@@ -1168,6 +1308,7 @@ mod tests {
         storage
             .lock
             .lock()
+            .core
             .admit_extent(
                 backing.as_mut_ptr() as u64,
                 backing.len(),
@@ -1188,10 +1329,10 @@ mod tests {
             ptr as u64 >= receipt.base_va
                 && ptr as u64 + layout.size() as u64 <= receipt.base_va + receipt.size as u64
         );
-        assert_eq!(storage.lock.lock().extent(0).unwrap().live_allocations, 1);
+        assert_eq!(storage.lock.lock().core.extent(0).unwrap().live_allocations, 1);
         storage.deallocate(ptr, layout);
         assert_eq!(
-            storage.lock.lock().extent(0).unwrap().state,
+            storage.lock.lock().core.extent(0).unwrap().state,
             ExtentState::PendingReturn
         );
     }
@@ -1228,7 +1369,9 @@ mod tests {
             .store(carrick_el1_abi::METADATA_MAILBOX_RESPONSE, Relaxed);
 
         let p = storage.allocate(small).unwrap();
+        let expected_live_after_alloc = storage.diagnostics().allocated_bytes as u64;
         storage.deallocate(p, small);
+        let expected_live_after_free = storage.diagnostics().allocated_bytes as u64;
 
         assert_eq!(
             gauge.capacity_bytes.load(Relaxed),
@@ -1250,11 +1393,29 @@ mod tests {
             carrick_el1_abi::METADATA_MAILBOX_RESPONSE,
             "steady-state alloc/dealloc must not probe or claim an idle mailbox"
         );
+        assert!(expected_live_after_alloc > expected_live_after_free);
+        storage.flush_heap_gauge();
+        assert_eq!(
+            gauge.live_bytes.load(Relaxed),
+            expected_live_after_free,
+            "flush_heap_gauge must publish the exact deferred live_bytes"
+        );
+        assert_eq!(
+            gauge.capacity_bytes.load(Relaxed),
+            0xAAAA_0001,
+            "flush_heap_gauge must not rewrite unchanged capacity_bytes"
+        );
+        assert_eq!(
+            gauge.high_water_bytes.load(Relaxed),
+            0xAAAA_0003,
+            "flush_heap_gauge must not rewrite unchanged high_water_bytes"
+        );
 
         mailbox
             .state
             .store(carrick_el1_abi::METADATA_MAILBOX_IDLE, Relaxed);
         storage.deallocate(p_small, small);
+        assert_eq!(gauge.live_bytes.load(Relaxed), 0);
     }
 }
 

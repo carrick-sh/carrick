@@ -3029,6 +3029,9 @@ impl MetadataGrantMailbox {
     }
 
     pub fn claim_response(&self) -> Option<MetadataGrantResponse> {
+        if self.state.load(Ordering::Acquire) != METADATA_MAILBOX_RESPONSE {
+            return None;
+        }
         self.state
             .compare_exchange(
                 METADATA_MAILBOX_RESPONSE,
