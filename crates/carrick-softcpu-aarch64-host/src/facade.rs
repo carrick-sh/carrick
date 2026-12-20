@@ -10801,4 +10801,51 @@ mod tests {
             gen_before_unmap
         );
     }
+
+    #[test]
+    fn soft_stage2_repeated_code_generation_and_inline_loan_avoid_extent_walks() {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let rwx = MemPerms {
+            read: true,
+            write: true,
+            exec: true,
+        };
+        let rw = rw_perms();
+        let code_base = SOFT_ALIAS_GPA_BASE;
+        let data_base = SOFT_ALIAS_GPA_BASE + 0x10_0000;
+        let mut bases = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let base = data_base + i * 0x2000;
+            stage2
+                .map_owned_anonymous(base, GUEST_PAGE_BYTES, rw, true)
+                .expect("map data window");
+            bases.push(base);
+        }
+        stage2
+            .map_owned_anonymous(code_base, GUEST_PAGE_BYTES, rwx, true)
+            .expect("map code window");
+        let code_frame = FrameGpa::new(code_base);
+        let data_frame = FrameGpa::new(bases[17]);
+        stage2
+            .protect_stage2(data_frame.raw(), GUEST_PAGE_BYTES, rw)
+            .expect("touch perms");
+        let code_gen = stage2.mark_code_page(code_frame).expect("mark code page");
+
+        // Warm up both frames once.
+        assert_eq!(stage2.code_generation(code_frame), Some(code_gen));
+        assert!(stage2.inline_ram_page(data_frame, true).is_some());
+        stage2.extents.reset_extents_visited();
+
+        for _ in 0..256 {
+            assert_eq!(stage2.code_generation(code_frame), Some(code_gen));
+            assert!(stage2.inline_ram_page(data_frame, true).is_some());
+            assert!(stage2.inline_ram_page(code_frame, false).is_some());
+            assert!(stage2.inline_ram_page(code_frame, true).is_none());
+        }
+        let visited = stage2.extents.extents_visited();
+        assert_eq!(
+            visited, 0,
+            "warm SoftStage2 code_generation and inline_ram_page must not walk ExtentTable (visited {visited})"
+        );
+    }
 }
