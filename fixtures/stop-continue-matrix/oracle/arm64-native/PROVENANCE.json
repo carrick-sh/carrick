@@ -1,0 +1,15 @@
+{
+  "compiler": "gcc (Debian 14.2.0-19) 14.2.0",
+  "docker_platform": null,
+  "hash_scheme": "sha256-sorted-headers-and-source-v1",
+  "host_arch": "aarch64",
+  "image": "native Debian 13 arm64 (Lima vz VM on carrick-m4), no container",
+  "image_digest": null,
+  "kernel_release": "6.12.111+deb13-cloud-arm64",
+  "lane": "arm64-native",
+  "note": "Native linux/arm64 oracle on real Linux 6.12 arm64 (no Docker on the arm64 host).",
+  "provisional": false,
+  "row_count": 51,
+  "schema": "carrick.stop-continue-matrix.oracle.v1",
+  "seccomp": "none (native, run as root)"
+}

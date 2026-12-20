@@ -36,4 +36,4 @@ or widened timeouts are used.
 [bindings.unresolved]
 vm_free = "Red-first #4261 contract; park_ipc/resume_ipc stop custody lands in L7b.3b."
 embed_structural = "Red-first #4261 contract; soft A64 and signed HVF embed bindings are director-owned."
-docker = "Provisional x86_64 Docker oracle outputs live in fixtures/stop-continue-matrix/oracle/amd64-docker-provisional/; native arm64 Docker oracle rerun pending (director)."
+docker = "Authoritative native linux/arm64 oracle (real Linux 6.12 arm64, no container) in fixtures/stop-continue-matrix/oracle/arm64-native/; byte-identical to the x86_64 Docker outputs in oracle/amd64-docker-provisional/."

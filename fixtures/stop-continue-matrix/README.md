@@ -23,9 +23,12 @@ arriving while stopped), per the owner's 2026-12-20 decision on #4261
   (`sha256-sorted-headers-and-source-v1`, hashing all `src/*.h` sorted plus
   `src/<row>.c`).
 - `oracle/amd64-docker-provisional/`: **provisional** x86_64 Docker oracle
-  outputs captured on `debian:bookworm-slim` (`linux/amd64`, Linux 6.12). The
-  authoritative native `linux/arm64` Docker oracle rerun is owned by the
-  director (`./run-oracle.sh --platform linux/arm64 --lane arm64-docker --authoritative`).
+  outputs captured on `debian:bookworm-slim` (`linux/amd64`, Linux 6.12).
+- `oracle/arm64-native/`: the **authoritative** linux/arm64 oracle. The director
+  ran every row natively, as root with a 20 s bound, on real Linux 6.12 arm64
+  (a Debian 13 Lima VM on carrick-m4, which has no Docker), built with the
+  guest gcc. All 51 rows are byte-identical to the amd64 Docker outputs.
+  `verify-oracle.py --lane arm64-native` validates their source hashes.
 
 ## Output convention
 

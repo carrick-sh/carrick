@@ -1,0 +1,10 @@
+145f8fd9aeb47258c6216028c4f9294800a99b998c3bd8afc9276f693e8c9dac
+stop1_ok=1 stop1_sig=19
+cont1_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=-1 errno=4
+sigcont_hits=1 sigusr1_hits=0
+rem_untouched=1
+elapsed_ge_req=0
+after_cont_ge_250=0
+deadline_not_reset=1

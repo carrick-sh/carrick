@@ -1,0 +1,7 @@
+6b27b79aba6b663054a0993d309e241cab02f55d8e4004f825ee4fae75747eaf
+stop_ok=1 stop_sig=19
+cont_ok=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=1 errno=0 byte=90
+early_return=0
+sigcont_hits=0 sigusr1_hits=1

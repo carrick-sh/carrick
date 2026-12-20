@@ -1,0 +1,5 @@
+1c9a67e3e425129939f51d8ee9f255d875149868dad1ff0a3dc60e56b3799bb8
+stop_sent=0 cont_sent=1
+child_exited=1 child_exit_code=0 child_term_sig=0
+ret=0 errno=0
+elapsed_ge_timeout=1
