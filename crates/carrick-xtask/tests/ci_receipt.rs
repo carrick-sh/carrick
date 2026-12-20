@@ -1324,6 +1324,14 @@ fn declared_rename_across_a_crate_with_an_unrelated_item_macro() {
         "crates/carrick-vmm-kvm/src/retained.rs",
         generated_test,
     );
+    let other_target = diff_trees(&baseline, &next, &base, &candidate).unwrap();
+    assert!(other_target.new.is_empty(), "{other_target:?}");
+
+    write_test_tree(
+        &candidate,
+        &format!("{replacement}\n{generated_test}"),
+        Some(PR583_RETIRED_TOML),
+    );
     let retained = diff_trees(&baseline, &next, &base, &candidate).unwrap_err();
     assert!(
         retained
@@ -1929,9 +1937,9 @@ fn assert_candidate_scan_refuses(extra_path: &str, extra_source: &str, manifest:
 }
 
 #[test]
-fn retirement_refuses_macro_generated_tests_anywhere_in_candidate_crate() {
+fn retirement_refuses_macro_generated_tests_in_candidate_target() {
     let error = candidate_scan_error(
-        "crates/example/src/lib.rs",
+        "crates/example/tests/foo.rs",
         "macro_rules! binding { ($name:ident) => { #[test] #[ignore] fn $name() {} }; } binding!(gone);",
         None,
     );
@@ -1954,17 +1962,12 @@ fn retirement_macro_fallback_matches_whole_identifier_tokens_only() {
         "#[test] fn foo() {}",
     );
 
-    // Surviving `foo_on_kvm` must not block retiring `foo` even when the crate
+    // Surviving `foo_on_kvm` must not block retiring `foo` even when the target
     // has an opaque item-macro generator (#3802).
     write_source(
         &cand,
-        "crates/example/src/lib.rs",
-        &format!("{generator} binding!(foo_on_kvm_macro);"),
-    );
-    write_source(
-        &cand,
         "crates/example/tests/suite.rs",
-        "#[test] fn foo_on_kvm() {}",
+        &format!("{generator}\nbinding!(foo_on_kvm_macro);\n#[test] fn foo_on_kvm() {{}}"),
     );
     let accepted = diff_with_retired(
         &cpl0_receipt(&["suite::foo"], &[]),
@@ -1990,10 +1993,9 @@ fn retirement_macro_fallback_matches_whole_identifier_tokens_only() {
         let non_exact_tree = dir.path().join(format!("non-exact-{non_exact}"));
         write_source(
             &non_exact_tree,
-            "crates/example/src/lib.rs",
+            "crates/example/tests/suite.rs",
             &format!("{generator} binding!({non_exact});"),
         );
-        write_source(&non_exact_tree, "crates/example/tests/suite.rs", "");
         assert!(
             !tree_has_test(&non_exact_tree, "suite", "foo").unwrap(),
             "unexpected match against {non_exact}"
@@ -2010,13 +2012,8 @@ fn retirement_macro_fallback_matches_whole_identifier_tokens_only() {
     let cand_exact = dir.path().join("cand-exact");
     write_source(
         &cand_exact,
-        "crates/example/src/lib.rs",
-        &format!("{generator} binding!(foo_on_kvm); binding!(foo);"),
-    );
-    write_source(
-        &cand_exact,
         "crates/example/tests/suite.rs",
-        "#[test] fn foo_on_kvm() {}",
+        &format!("{generator} binding!(foo_on_kvm); binding!(foo); #[test] fn foo_on_kvm() {{}}"),
     );
     let refused = diff_with_retired(
         &cpl0_receipt(&["suite::foo"], &[]),
@@ -2084,7 +2081,7 @@ fn retirement_refuses_path_modules_anywhere_in_candidate_crate() {
 #[test]
 fn retirement_still_refuses_other_item_macros_named_like_asm() {
     let error = candidate_scan_error(
-        "crates/example/src/lib.rs",
+        "crates/example/tests/foo.rs",
         "my_crate::global_asm_tests!(gone);",
         None,
     );
@@ -2097,7 +2094,7 @@ fn retirement_still_refuses_other_item_macros_named_like_asm() {
 #[test]
 fn retirement_refuses_bare_item_macro_names_that_could_be_rebound() {
     let error = candidate_scan_error(
-        "crates/example/src/lib.rs",
+        "crates/example/tests/foo.rs",
         "use generators::binding as thread_local; thread_local!(gone);",
         None,
     );
@@ -2329,7 +2326,7 @@ fn source_scan_skips_symlink_files_and_directories() {
 #[test]
 fn retirement_refuses_opaque_item_macros_and_unscanned_target_paths() {
     let error = candidate_scan_error(
-        "crates/example/src/lib.rs",
+        "crates/example/tests/foo.rs",
         "use generators::binding; binding!(gone);",
         None,
     );
@@ -4012,14 +4009,23 @@ fn module_dir_beside_an_explicit_target_is_still_scanned() {
         "crates/example/fixture/x/mod.rs",
         "#[test]\nfn kept() {}\n",
     );
-    assert!(carrick_xtask::ci_receipt::tree_has_test(root, "probe", "kept").unwrap());
+    assert!(carrick_xtask::ci_receipt::tree_has_test(root, "probe", "x::kept").unwrap());
+    assert!(!carrick_xtask::ci_receipt::tree_has_test(root, "probe", "kept").unwrap());
 }
 
 #[test]
 fn dot_prefixed_targets_never_hide_a_nested_package() {
     // A `./` bin path is refused outright; a `./` bench path (not validated by
     // `check_target_paths`) is normalized, so its directory stays scanned.
-    for (kind, name) in [("bin", "probe"), ("bench", "probe")] {
+    for (kind, name, source, expect_parse_error) in [
+        (
+            "bin",
+            "probe",
+            "fn main() {}\n#[test]\nfn kept() {}\n",
+            false,
+        ),
+        ("bench", "probe", "fn broken(,) {}\n", true),
+    ] {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         write_source(
@@ -4034,16 +4040,17 @@ fn dot_prefixed_targets_never_hide_a_nested_package() {
             "crates/example/fixture/Cargo.toml",
             "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n",
         );
-        write_source(
-            root,
-            "crates/example/fixture/main.rs",
-            "fn main() {}\n#[test]\nfn kept() {}\n",
-        );
+        write_source(root, "crates/example/fixture/main.rs", source);
         let found = carrick_xtask::ci_receipt::tree_has_test(root, "example", "kept");
-        assert!(
-            matches!(found, Ok(true) | Err(_)),
-            "{kind}: a ./ target hid its nested package: {found:?}"
-        );
+        if expect_parse_error {
+            let err = found.expect_err("bench: a ./ target hid its nested package");
+            assert!(err.to_string().contains("cannot parse"), "{err}");
+        } else {
+            assert!(
+                matches!(found, Ok(true) | Err(_)),
+                "{kind}: a ./ target hid its nested package: {found:?}"
+            );
+        }
     }
 }
 
@@ -4060,12 +4067,11 @@ fn unparseable_nested_manifest_keeps_its_directory_scanned() {
     write_source(
         root,
         "crates/carrick-vmm-kvm/fixtures/odd/main.rs",
-        "some_generator!(kept);\n",
+        "fn broken(,) {}\n",
     );
-    assert!(
-        tree_has_test(root, "cpl0_fork_e2e", "kept").unwrap(),
-        "an unparseable nested manifest must not hide its sources"
-    );
+    let err = tree_has_test(root, "cpl0_fork_e2e", "kept")
+        .expect_err("an unparseable nested manifest must not hide its sources");
+    assert!(err.to_string().contains("cannot parse"), "{err}");
 }
 
 #[test]
@@ -4821,8 +4827,12 @@ fn retirement_refuses_when_the_included_file_still_has_the_test() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let cand = dir.path().join("cand");
-    write_source(&base, "crates/example/tests/foo.rs", "#[test] fn gone() {}");
-    write_source(&cand, "crates/example/tests/foo.rs", "");
+    write_source(
+        &base,
+        "crates/example/src/lib.rs",
+        "#[cfg(test)] include!(\"tests.rs\");",
+    );
+    write_source(&base, "crates/example/src/tests.rs", "#[test] fn gone() {}");
     write_source(
         &cand,
         "crates/example/src/lib.rs",
@@ -4830,9 +4840,9 @@ fn retirement_refuses_when_the_included_file_still_has_the_test() {
     );
     write_source(&cand, "crates/example/src/tests.rs", "#[test] fn gone() {}");
     let error = diff_with_retired(
-        &cpl0_receipt(&["foo::gone"], &[]),
+        &cpl0_receipt(&["example::gone"], &[]),
         &cpl0_receipt(&[], &[]),
-        &[retirement("foo::gone", None)],
+        &[retirement("example::gone", None)],
         &base,
         &cand,
     )
@@ -5234,8 +5244,11 @@ fn retirement_refuses_when_the_path_module_target_still_has_the_test() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let cand = dir.path().join("cand");
-    write_source(&base, "crates/example/tests/foo.rs", "#[test] fn gone() {}");
-    write_source(&cand, "crates/example/tests/foo.rs", "");
+    write_source(
+        &base,
+        "crates/example/src/lib.rs",
+        "#[cfg(test)] mod mailbox_tests { pub mod tests { #[test] fn gone() {} } }",
+    );
     write_source(&cand, "crates/example/src/lib.rs", SIBLING_PATH_MOD);
     write_source(
         &cand,
@@ -5248,9 +5261,9 @@ fn retirement_refuses_when_the_path_module_target_still_has_the_test() {
         "#[cfg(test)] mod tests { #[test] fn gone() {} }",
     );
     let error = diff_with_retired(
-        &cpl0_receipt(&["foo::gone"], &[]),
+        &cpl0_receipt(&["example::mailbox_tests::tests::gone"], &[]),
         &cpl0_receipt(&[], &[]),
-        &[retirement("foo::gone", None)],
+        &[retirement("example::mailbox_tests::tests::gone", None)],
         &base,
         &cand,
     )
@@ -5296,7 +5309,8 @@ fn retirement_follows_nested_path_modules_and_refuses_unresolvable_ones() {
         "crates/shared/src/leaf.rs",
         "#[test] fn gone() {}",
     );
-    assert!(tree_has_test(dir.path(), "example", "gone").unwrap());
+    assert!(tree_has_test(dir.path(), "example", "mailbox_tests::leaf::gone").unwrap());
+    assert!(!tree_has_test(dir.path(), "example", "gone").unwrap());
 
     let dir = path_module_fixture(SIBLING_PATH_MOD, "#[path = \"missing.rs\"] mod leaf;");
     let error = tree_has_test(dir.path(), "example", "gone").unwrap_err();
@@ -6414,9 +6428,14 @@ reservation_shape_witness!(production_mprotect_commits_inside_a_gib_noreserve_re
 
     fn kvm_receipt(head: &str, started: &[&str]) -> AcceptReceipt {
         let mut s = step("kvm-tests", true, &[]);
-        s.command = "cargo test -p carrick-vmm-kvm --lib".into();
-        s.started_tests = started.iter().map(|t| (*t).to_owned()).collect();
-        s.finished_binaries = vec!["carrick_vmm_kvm".into()];
+        s.command = "cargo test -p carrick-vmm-kvm --lib --test cpl0_initial_mm".into();
+        let mut all_started: Vec<String> = started.iter().map(|t| (*t).to_owned()).collect();
+        all_started.push(
+            "cpl0_initial_mm::production_mprotect_commits_inside_a_gib_noreserve_reservation"
+                .into(),
+        );
+        s.started_tests = all_started;
+        s.finished_binaries = vec!["carrick_vmm_kvm".into(), "cpl0_initial_mm".into()];
         let mut r = receipt(vec![s]);
         r.head = head.to_owned();
         r.phase = "host".into();
