@@ -1937,7 +1937,7 @@ fn assert_candidate_scan_refuses(extra_path: &str, extra_source: &str, manifest:
 }
 
 #[test]
-fn retirement_refuses_macro_generated_tests_in_candidate_target() {
+fn retirement_refuses_macro_generated_tests_anywhere_in_candidate_crate() {
     let error = candidate_scan_error(
         "crates/example/tests/foo.rs",
         "macro_rules! binding { ($name:ident) => { #[test] #[ignore] fn $name() {} }; } binding!(gone);",
@@ -6386,9 +6386,13 @@ mod retired_full_path_gate_tests {
 
     const PR4143_RECORD_NAME: &str =
         "carrick_vmm_kvm--trap_engine--execve_tests--execve_into_clears_gprs.toml";
-    const PR4143_RECORD_TOML: &str = include_str!(
-        "../../../.github/retired-tests/carrick_vmm_kvm--trap_engine--execve_tests--execve_into_clears_gprs.toml"
-    );
+    fn pr4143_record_toml() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../")
+            .join(RETIRED_TESTS_DIR)
+            .join(PR4143_RECORD_NAME);
+        std::fs::read_to_string(&path).unwrap()
+    }
     const PR4143_OLD: &str = "carrick_vmm_kvm::trap_engine::execve_tests::execve_into_clears_gprs";
     const PR4143_NEW: &str =
         "carrick_vmm_kvm::kvm_aarch64_engine::execve_tests::execve_into_clears_gprs";
@@ -6481,7 +6485,7 @@ reservation_shape_witness!(production_mprotect_commits_inside_a_gib_noreserve_re
         write(
             &repo,
             &format!("{RETIRED_TESTS_DIR}/{PR4143_RECORD_NAME}"),
-            PR4143_RECORD_TOML,
+            &pr4143_record_toml(),
         );
         for (rel, body) in cand_files {
             write(&repo, rel, body);
@@ -6858,8 +6862,9 @@ else:
 
     #[test]
     fn replacement_must_still_start_when_cfg_allows_lane_unknown_absent_or_baseline_started() {
+        type MustFailCase<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
         let engine_body = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n";
-        let must_fail_cases: &[(&str, &[&str], &[(&str, &str)])] = &[
+        let must_fail_cases: &[MustFailCase<'_>] = &[
             (
                 "no_cfg_guard",
                 &[],
