@@ -674,16 +674,149 @@ fn check_target_paths(crate_dir: &Path, manifest: &toml::Value) -> Result<(), Re
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetPlatform {
+    os: &'static str,
+    arch: &'static str,
+}
+
+fn receipt_target_platform(receipt: &AcceptReceipt) -> Option<TargetPlatform> {
+    match (receipt.phase.as_str(), receipt.profile.as_str()) {
+        ("host", "kvm") => Some(TargetPlatform {
+            os: "linux",
+            arch: "x86_64",
+        }),
+        ("host", "el1-native") => Some(TargetPlatform {
+            os: "linux",
+            arch: "aarch64",
+        }),
+        ("signed", _) => Some(TargetPlatform {
+            os: "macos",
+            arch: "aarch64",
+        }),
+        _ => None,
+    }
+}
+
+/// Evaluate a `#[cfg(...)]` predicate against `platform` using Kleene
+/// three-valued logic. Returns `None` for any predicate outside
+/// `target_os`, `target_arch`, `all`, `any`, and `not` (failing closed).
+fn eval_cfg_meta(meta: &syn::Meta, platform: TargetPlatform) -> Option<bool> {
+    let ident = meta.path().get_ident()?;
+    match meta {
+        syn::Meta::NameValue(nv) => {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit),
+                ..
+            }) = &nv.value
+            else {
+                return None;
+            };
+            if ident == "target_os" {
+                Some(lit.value() == platform.os)
+            } else if ident == "target_arch" {
+                Some(lit.value() == platform.arch)
+            } else {
+                None
+            }
+        }
+        syn::Meta::List(list) => {
+            use syn::parse::Parser;
+            let nested = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+                .parse2(list.tokens.clone())
+                .ok()?;
+            if ident == "not" {
+                if nested.len() != 1 {
+                    return None;
+                }
+                eval_cfg_meta(&nested[0], platform).map(|b| !b)
+            } else if ident == "all" {
+                let mut all_true = true;
+                for item in &nested {
+                    match eval_cfg_meta(item, platform) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            } else if ident == "any" {
+                let mut all_false = true;
+                for item in &nested {
+                    match eval_cfg_meta(item, platform) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_false = false,
+                    }
+                }
+                all_false.then_some(false)
+            } else {
+                None
+            }
+        }
+        syn::Meta::Path(_) => None,
+    }
+}
+
+fn attrs_cfg_disabled(attrs: &[syn::Attribute], platform: TargetPlatform) -> bool {
+    attrs.iter().any(|attr| {
+        attr.meta.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .ok()
+                .and_then(|meta| eval_cfg_meta(&meta, platform))
+                == Some(false)
+    })
+}
+
+fn meta_is_enabled_test(meta: &syn::Meta, platform: TargetPlatform) -> bool {
+    if meta
+        .path()
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "test")
+    {
+        return true;
+    }
+    if let syn::Meta::List(list) = meta
+        && list.path.is_ident("cfg_attr")
+    {
+        use syn::parse::Parser;
+        return syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+            .parse2(list.tokens.clone())
+            .is_ok_and(|nested| {
+                let Some(cond) = nested.first() else {
+                    return false;
+                };
+                eval_cfg_meta(cond, platform) != Some(false)
+                    && nested
+                        .iter()
+                        .skip(1)
+                        .any(|item| meta_is_enabled_test(item, platform))
+            });
+    }
+    false
+}
+
 struct ItemMacroSite {
     inline: Vec<String>,
     mentions_test: bool,
+    cfg_enabled: bool,
 }
 
 #[derive(Default)]
 struct TestSourceScan {
     unresolved: Option<&'static str>,
     item_generator: Option<&'static str>,
-    /// Test function identifier queried by `tree_has_test` for macro checks.
+    /// Optional lane target used to evaluate `#[cfg(...)]` attributes.
+    platform: Option<TargetPlatform>,
+    /// Whether the file's own `#![cfg(...)]` attributes disable it on `platform`.
+    file_cfg_disabled: bool,
+    /// Depth of enclosing inline `mod` blocks disabled on `platform`.
+    cfg_disabled_depth: usize,
+    /// Whether the current `syn::ItemMacro` carries a disabling `#[cfg(...)]`.
+    item_cfg_disabled: bool,
+    /// Test function identifier queried by `tree_has_test` / `replacement_excluded_by_cfg`.
     test_name: Option<String>,
     /// Item-level macro invocations in this file (excluding `macro_rules!`
     /// definitions, resolved `include!`, `global_asm!`, and `thread_local!`).
@@ -691,6 +824,8 @@ struct TestSourceScan {
     /// Whether any `macro_rules!` definition in this file mentions `test_name`
     /// as a whole identifier token.
     macro_rules_mentions_test: bool,
+    /// Attributed test paths not proven disabled by `#[cfg(...)]` on `platform`.
+    cfg_enabled_test_paths: BTreeSet<String>,
     /// Directory of the file being visited, used to resolve a literal
     /// `#[path = "…"]` module against the scanned files.
     file_dir: std::path::PathBuf,
@@ -724,6 +859,7 @@ struct TestSourceScan {
 struct IncludeDecl {
     inline: Vec<String>,
     file: PathBuf,
+    cfg_disabled: bool,
 }
 
 /// A `mod name;` declaration, with the inline modules it sits in.
@@ -731,6 +867,7 @@ struct ModDecl {
     inline: Vec<String>,
     name: String,
     path: Option<String>,
+    cfg_disabled: bool,
 }
 
 impl ModDecl {
@@ -925,6 +1062,9 @@ fn is_non_generating_item_macro(path: &syn::Path) -> bool {
 impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         let is_macro_rules = item.ident.is_some() && item.mac.path.is_ident("macro_rules");
+        let item_cfg_disabled = self
+            .platform
+            .is_some_and(|p| attrs_cfg_disabled(&item.attrs, p));
         // An imported generator can emit tests without a local macro_rules!.
         // `global_asm!` and `thread_local!` provably can't: they emit
         // assembly or thread-local statics, never Rust test functions.
@@ -940,17 +1080,36 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
                 self.item_macro_sites.push(ItemMacroSite {
                     inline: self.module.clone(),
                     mentions_test,
+                    cfg_enabled: !self.file_cfg_disabled
+                        && self.cfg_disabled_depth == 0
+                        && !item_cfg_disabled,
                 });
             }
         }
+        let prev = self.item_cfg_disabled;
+        self.item_cfg_disabled = item_cfg_disabled;
         syn::visit::visit_item_macro(self, item);
+        self.item_cfg_disabled = prev;
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if item.attrs.iter().any(|a| meta_is_test(&a.meta)) {
             let mut path = self.module.clone();
             path.push(item.sig.ident.to_string());
-            self.test_paths.insert(path.join("::"));
+            let rel = path.join("::");
+            let cfg_enabled = match self.platform {
+                Some(p) => {
+                    !self.file_cfg_disabled
+                        && self.cfg_disabled_depth == 0
+                        && !attrs_cfg_disabled(&item.attrs, p)
+                        && item.attrs.iter().any(|a| meta_is_enabled_test(&a.meta, p))
+                }
+                None => true,
+            };
+            if cfg_enabled {
+                self.cfg_enabled_test_paths.insert(rel.clone());
+            }
+            self.test_paths.insert(rel);
         }
         syn::visit::visit_item_fn(self, item);
     }
@@ -961,13 +1120,22 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
         for attr in &item.attrs {
             self.visit_attribute(attr);
         }
+        let mod_cfg_disabled = self
+            .platform
+            .is_some_and(|p| attrs_cfg_disabled(&item.attrs, p));
         if let Some((_, items)) = &item.content {
             self.inline_depth += 1;
+            if mod_cfg_disabled {
+                self.cfg_disabled_depth += 1;
+            }
             self.module.push(item.ident.to_string());
             for nested in items {
                 self.visit_item(nested);
             }
             self.module.pop();
+            if mod_cfg_disabled {
+                self.cfg_disabled_depth -= 1;
+            }
             self.inline_depth -= 1;
         } else {
             self.mod_decls.push(ModDecl {
@@ -983,6 +1151,9 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
                     },
                     _ => None,
                 }),
+                cfg_disabled: self.file_cfg_disabled
+                    || self.cfg_disabled_depth > 0
+                    || mod_cfg_disabled,
             });
         }
     }
@@ -1011,6 +1182,9 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
                     Some(file) => self.includes.push(IncludeDecl {
                         inline: self.module.clone(),
                         file,
+                        cfg_disabled: self.file_cfg_disabled
+                            || self.cfg_disabled_depth > 0
+                            || self.item_cfg_disabled,
                     }),
                     None => self.unresolved = Some("include! source"),
                 }
@@ -1027,6 +1201,16 @@ fn scan_crate_sources(
     crate_dir: &Path,
     manifest: &toml::Value,
     test_name: Option<&str>,
+) -> Result<BTreeMap<PathBuf, TestSourceScan>, ReceiptError> {
+    scan_crate_sources_for_platform(tree_root, crate_dir, manifest, test_name, None)
+}
+
+fn scan_crate_sources_for_platform(
+    tree_root: &Path,
+    crate_dir: &Path,
+    manifest: &toml::Value,
+    test_name: Option<&str>,
+    platform: Option<TargetPlatform>,
 ) -> Result<BTreeMap<PathBuf, TestSourceScan>, ReceiptError> {
     let tree_root = tree_root
         .canonicalize()
@@ -1046,6 +1230,7 @@ fn scan_crate_sources(
         crate_dir,
         tree_root,
         test_name,
+        platform,
         scans: BTreeMap::new(),
         explored: BTreeMap::new(),
         stack: Vec::new(),
@@ -1065,6 +1250,7 @@ struct SourceChains<'a> {
     crate_dir: PathBuf,
     tree_root: PathBuf,
     test_name: Option<&'a str>,
+    platform: Option<TargetPlatform>,
     scans: BTreeMap<PathBuf, TestSourceScan>,
     /// The deepest chain depth at which a file's whole sub-chain was walked.
     /// A walk at that depth or shallower reaches nothing deeper.
@@ -1155,6 +1341,10 @@ impl SourceChains<'_> {
             crate_dir: self.crate_dir.clone(),
             tree_root: self.tree_root.clone(),
             file_dir: file.parent().map(Path::to_path_buf).unwrap_or_default(),
+            platform: self.platform,
+            file_cfg_disabled: self
+                .platform
+                .is_some_and(|p| attrs_cfg_disabled(&syntax.attrs, p)),
             test_name: self.test_name.map(str::to_owned),
             followed: !self.scanned.contains(file),
             ..Default::default()
@@ -1171,8 +1361,9 @@ fn visit_included_scans(
     scan: &TestSourceScan,
     scans: &BTreeMap<PathBuf, TestSourceScan>,
     prefix: &[String],
+    parent_cfg_disabled: bool,
     depth: usize,
-    visit: &mut impl FnMut(&[String], &TestSourceScan),
+    visit: &mut impl FnMut(&[String], &TestSourceScan, bool),
 ) -> Result<(), &'static str> {
     if depth == MAX_INCLUDE_DEPTH && !scan.includes.is_empty() {
         return Err("include! depth limit");
@@ -1189,11 +1380,16 @@ fn visit_included_scans(
         }
         let mut module = prefix.to_vec();
         module.extend(include.inline.iter().cloned());
-        visit(&module, included);
+        let cfg_disabled = parent_cfg_disabled
+            || scan.file_cfg_disabled
+            || include.cfg_disabled
+            || included.file_cfg_disabled;
+        visit(&module, included, cfg_disabled);
         result = result.and(visit_included_scans(
             included,
             scans,
             &module,
+            cfg_disabled,
             depth + 1,
             visit,
         ));
@@ -1249,9 +1445,9 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
         let scans = scan_crate_sources(tree_root, &crate_dir, &manifest, Some(fn_name))?;
         let mut macro_rules_mentions_test = false;
         for (file, scan) in &scans {
-            let unresolved = scan
-                .unresolved
-                .or_else(|| visit_included_scans(scan, &scans, &[], 0, &mut |_, _| {}).err());
+            let unresolved = scan.unresolved.or_else(|| {
+                visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _| {}).err()
+            });
             if let Some(reason) = unresolved {
                 return Err(ReceiptError::Retired(format!(
                     "cannot resolve {reason} in '{}'; retirement of {bin}::{test_path} refused",
@@ -1271,10 +1467,11 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
                 &target.root,
                 &[],
                 true,
+                false,
                 &scans,
                 &mut Vec::new(),
                 &mut unresolved_mod,
-                &mut |prefix, scan| {
+                &mut |prefix, scan, _| {
                     for relative in &scan.test_paths {
                         found |= test_path_matches(prefix, relative, test_path);
                     }
@@ -1297,6 +1494,101 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
         found |= macro_arg_hit || (macro_site_at_prefix && macro_rules_mentions_test);
     }
     Ok(found)
+}
+
+/// Return `true` only when `replaced_by` (`bin::test_path`) exists in
+/// `tree_root` and every reachable definition (and any item-level macro
+/// invocation at a module prefix that could emit it) is provably disabled by
+/// `#[cfg(...)]` for `receipt`'s target OS/arch. Fails closed (`Ok(false)`)
+/// when the lane target is unknown, the source cannot be resolved, the test is
+/// absent, or any definition or predicate could still enable it.
+fn replacement_excluded_by_cfg(
+    tree_root: &Path,
+    bin: &str,
+    test_path: &str,
+    receipt: &AcceptReceipt,
+) -> Result<bool, ReceiptError> {
+    let Some(platform) = receipt_target_platform(receipt) else {
+        return Ok(false);
+    };
+    let fn_name = test_path.rsplit("::").next().unwrap_or(test_path);
+    let test_segments: Vec<&str> = test_path.split("::").collect();
+    let test_mod = &test_segments[..test_segments.len().saturating_sub(1)];
+    let mut saw_any = false;
+    let mut saw_enabled = false;
+    for crate_dir in candidate_crate_dirs(tree_root)? {
+        let manifest = crate_manifest(&crate_dir)?;
+        if !crate_matches_bin(&crate_dir, &manifest, bin)? {
+            continue;
+        }
+        check_target_paths(&crate_dir, &manifest)?;
+        let crate_name = crate_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let package_bin = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(crate_name)
+            .replace('-', "_");
+        let scans = scan_crate_sources_for_platform(
+            tree_root,
+            &crate_dir,
+            &manifest,
+            Some(fn_name),
+            Some(platform),
+        )?;
+        let mut macro_rules_mentions_test = false;
+        for scan in scans.values() {
+            if scan.unresolved.is_some()
+                || visit_included_scans(scan, &scans, &[], false, 0, &mut |_, _, _| {}).is_err()
+            {
+                return Ok(false);
+            }
+            macro_rules_mentions_test |= scan.macro_rules_mentions_test;
+        }
+        let mut unresolved_mod = None;
+        for target in crate_targets(&crate_dir, &manifest, &package_bin)? {
+            if target.name.replace('-', "_") != bin {
+                continue;
+            }
+            visit_module_file(
+                &target.root,
+                &[],
+                true,
+                false,
+                &scans,
+                &mut Vec::new(),
+                &mut unresolved_mod,
+                &mut |prefix, scan, cfg_disabled| {
+                    for relative in &scan.test_paths {
+                        if test_path_matches(prefix, relative, test_path) {
+                            saw_any = true;
+                            if !cfg_disabled && scan.cfg_enabled_test_paths.contains(relative) {
+                                saw_enabled = true;
+                            }
+                        }
+                    }
+                    if !cfg_disabled {
+                        for site in &scan.item_macro_sites {
+                            if !site.cfg_enabled {
+                                continue;
+                            }
+                            let mut site_mod = prefix.to_vec();
+                            site_mod.extend(site.inline.iter().cloned());
+                            if module_is_prefix(&site_mod, test_mod)
+                                && (site.mentions_test || macro_rules_mentions_test)
+                            {
+                                saw_enabled = true;
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        if unresolved_mod.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(saw_any && !saw_enabled)
 }
 
 /// Fallback literal-mention check shared by `tree_has_test` and
@@ -1519,14 +1811,16 @@ fn module_child_dir(file: &Path, mod_rs: bool) -> PathBuf {
 /// `on_scan` with each scan and its module prefix. `mod_rs` is whether `file`
 /// locates child module files beside itself (a crate root, `mod.rs`, a `#[path]`
 /// target) rather than under a directory named for it.
+#[allow(clippy::too_many_arguments)]
 fn visit_module_file(
     file: &Path,
     prefix: &[String],
     mod_rs: bool,
+    parent_cfg_disabled: bool,
     scans: &BTreeMap<PathBuf, TestSourceScan>,
     stack: &mut Vec<PathBuf>,
     unresolved: &mut Option<String>,
-    on_scan: &mut impl FnMut(&[String], &TestSourceScan),
+    on_scan: &mut impl FnMut(&[String], &TestSourceScan, bool),
 ) {
     let Ok(canonical) = file.canonicalize() else {
         return;
@@ -1551,8 +1845,9 @@ fn visit_module_file(
         return;
     }
     stack.push(canonical.clone());
-    on_scan(prefix, scan);
-    if let Err(reason) = visit_included_scans(scan, scans, prefix, 0, on_scan) {
+    let file_cfg_disabled = parent_cfg_disabled || scan.file_cfg_disabled;
+    on_scan(prefix, scan, file_cfg_disabled);
+    if let Err(reason) = visit_included_scans(scan, scans, prefix, file_cfg_disabled, 0, on_scan) {
         unresolved.get_or_insert_with(|| format!("{reason} in {}", file.display()));
     }
     let parent = canonical.parent().unwrap_or(Path::new(""));
@@ -1574,6 +1869,7 @@ fn visit_module_file(
                 &path,
                 &module,
                 child_mod_rs,
+                file_cfg_disabled || decl.cfg_disabled,
                 scans,
                 stack,
                 unresolved,
@@ -1610,10 +1906,11 @@ fn attribute_module_file(
         file,
         prefix,
         mod_rs,
+        false,
         scans,
         stack,
         &mut inventory.unresolved,
-        &mut |module, scan| {
+        &mut |module, scan, _| {
             for relative in &scan.test_paths {
                 let mut path = module.to_vec();
                 path.push(relative.clone());
@@ -2051,10 +2348,15 @@ pub fn diff_with_retired(
                     entry.test, entry.pr
                 )));
             }
-            if (has_started(baseline, bin, test_path)
-                || binary_runs_in_receipt_lane(candidate_tree, repl_bin, candidate)?)
-                && !has_started(candidate, repl_bin, repl_test)
-            {
+            let must_start = has_started(baseline, bin, test_path)
+                || (binary_runs_in_receipt_lane(candidate_tree, repl_bin, candidate)?
+                    && !replacement_excluded_by_cfg(
+                        candidate_tree,
+                        repl_bin,
+                        repl_test,
+                        candidate,
+                    )?);
+            if must_start && !has_started(candidate, repl_bin, repl_test) {
                 return Err(ReceiptError::Retired(format!(
                     "replacement test '{replaced_by}' for retired test '{}' did not start in candidate receipt (PR #{})",
                     entry.test, entry.pr

@@ -6775,6 +6775,19 @@ else:
                 ],
             ),
             (
+                "any_only_other_archs",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(any(target_arch = \"aarch64\", target_arch = \"riscv64\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n",
+                    ),
+                ],
+            ),
+            (
                 "not_target_arch_x86_64",
                 &[
                     (
