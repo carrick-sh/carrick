@@ -674,12 +674,23 @@ fn check_target_paths(crate_dir: &Path, manifest: &toml::Value) -> Result<(), Re
     Ok(())
 }
 
+struct ItemMacroSite {
+    inline: Vec<String>,
+    mentions_test: bool,
+}
+
 #[derive(Default)]
 struct TestSourceScan {
-    tests: BTreeSet<String>,
-    name_mentioned: bool,
     unresolved: Option<&'static str>,
     item_generator: Option<&'static str>,
+    /// Test function identifier queried by `tree_has_test` for macro checks.
+    test_name: Option<String>,
+    /// Item-level macro invocations in this file (excluding `macro_rules!`
+    /// definitions, resolved `include!`, `global_asm!`, and `thread_local!`).
+    item_macro_sites: Vec<ItemMacroSite>,
+    /// Whether any `macro_rules!` definition in this file mentions `test_name`
+    /// as a whole identifier token.
+    macro_rules_mentions_test: bool,
     /// Directory of the file being visited, used to resolve a literal
     /// `#[path = "…"]` module against the scanned files.
     file_dir: std::path::PathBuf,
@@ -913,6 +924,7 @@ fn is_non_generating_item_macro(path: &syn::Path) -> bool {
 
 impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        let is_macro_rules = item.ident.is_some() && item.mac.path.is_ident("macro_rules");
         // An imported generator can emit tests without a local macro_rules!.
         // `global_asm!` and `thread_local!` provably can't: they emit
         // assembly or thread-local statics, never Rust test functions.
@@ -920,13 +932,22 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
             && self.resolve_include(&item.mac).is_none()
         {
             self.item_generator = Some("item macro generator");
+            if !is_macro_rules {
+                let mentions_test = self
+                    .test_name
+                    .as_deref()
+                    .is_some_and(|name| macro_name_mentioned(&item.mac.tokens.to_string(), name));
+                self.item_macro_sites.push(ItemMacroSite {
+                    inline: self.module.clone(),
+                    mentions_test,
+                });
+            }
         }
         syn::visit::visit_item_macro(self, item);
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if item.attrs.iter().any(|a| meta_is_test(&a.meta)) {
-            self.tests.insert(item.sig.ident.to_string());
             let mut path = self.module.clone();
             path.push(item.sig.ident.to_string());
             self.test_paths.insert(path.join("::"));
@@ -981,6 +1002,10 @@ impl<'ast> syn::visit::Visit<'ast> for TestSourceScan {
         if let Some(name) = mac.path.segments.last() {
             if name.ident == "macro_rules" {
                 self.item_generator = Some("macro_rules! generator");
+                self.macro_rules_mentions_test |= self
+                    .test_name
+                    .as_deref()
+                    .is_some_and(|t| macro_name_mentioned(&mac.tokens.to_string(), t));
             } else if name.ident == "include" {
                 match self.resolve_include(mac) {
                     Some(file) => self.includes.push(IncludeDecl {
@@ -1130,9 +1155,7 @@ impl SourceChains<'_> {
             crate_dir: self.crate_dir.clone(),
             tree_root: self.tree_root.clone(),
             file_dir: file.parent().map(Path::to_path_buf).unwrap_or_default(),
-            name_mentioned: self
-                .test_name
-                .is_some_and(|name| macro_name_mentioned(&source, name)),
+            test_name: self.test_name.map(str::to_owned),
             followed: !self.scanned.contains(file),
             ..Default::default()
         };
@@ -1141,14 +1164,15 @@ impl SourceChains<'_> {
     }
 }
 
-/// Visit tests spliced into the includer's module. Inline modules contribute
-/// their names, but out-of-line modules in an include remain unresolved.
-fn visit_included_tests(
+/// Visit each file spliced into the includer's module by `include!`. Inline
+/// modules contribute their names, but out-of-line modules in an include remain
+/// unresolved.
+fn visit_included_scans(
     scan: &TestSourceScan,
     scans: &BTreeMap<PathBuf, TestSourceScan>,
     prefix: &[String],
     depth: usize,
-    visit: &mut impl FnMut(&[String], &str),
+    visit: &mut impl FnMut(&[String], &TestSourceScan),
 ) -> Result<(), &'static str> {
     if depth == MAX_INCLUDE_DEPTH && !scan.includes.is_empty() {
         return Err("include! depth limit");
@@ -1165,10 +1189,8 @@ fn visit_included_tests(
         }
         let mut module = prefix.to_vec();
         module.extend(include.inline.iter().cloned());
-        for relative in &included.test_paths {
-            visit(&module, relative);
-        }
-        result = result.and(visit_included_tests(
+        visit(&module, included);
+        result = result.and(visit_included_scans(
             included,
             scans,
             &module,
@@ -1179,15 +1201,37 @@ fn visit_included_tests(
     result
 }
 
-/// Look for an attributed test function by its final path segment in the
-/// owning crate. If the scan encounters an opaque item macro, fall back to
-/// checking for the literal name anywhere in the crate's scanned Rust source,
-/// including macro arguments and definitions. Any mention, even in a
-/// comment or string, counts as present.
-/// This fallback cannot infer a name synthesized during macro expansion.
-/// Unresolved source paths and parse errors still refuse retirement.
+fn module_is_prefix(macro_mod: &[String], test_mod: &[&str]) -> bool {
+    macro_mod.len() <= test_mod.len()
+        && macro_mod
+            .iter()
+            .zip(test_mod.iter())
+            .all(|(m, t)| m.as_str() == *t)
+}
+
+fn test_path_matches(prefix: &[String], relative: &str, test_path: &str) -> bool {
+    if prefix.is_empty() {
+        relative == test_path
+    } else {
+        test_path
+            .strip_prefix(&prefix.join("::"))
+            .and_then(|rest| rest.strip_prefix("::"))
+            == Some(relative)
+    }
+}
+
+/// Check whether `(bin, test_path)` exists in `tree_root`, matching the cargo
+/// target and full module path (`module::fn`) exactly.
+///
+/// An item-level macro invocation in `bin`'s reachable module tree at a module
+/// prefix of `test_path` counts as present when its tokens (or any
+/// `macro_rules!` definition in the crate) mention the final function name as a
+/// whole identifier token. This fallback cannot infer a name synthesized during
+/// macro expansion. Unresolved source paths and parse errors refuse retirement.
 pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<bool, ReceiptError> {
     let fn_name = test_path.rsplit("::").next().unwrap_or(test_path);
+    let test_segments: Vec<&str> = test_path.split("::").collect();
+    let test_mod = &test_segments[..test_segments.len().saturating_sub(1)];
     let mut found = false;
     for crate_dir in candidate_crate_dirs(tree_root)? {
         let manifest = crate_manifest(&crate_dir)?;
@@ -1195,24 +1239,62 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
             continue;
         }
         check_target_paths(&crate_dir, &manifest)?;
+        let crate_name = crate_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let package_bin = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(crate_name)
+            .replace('-', "_");
         let scans = scan_crate_sources(tree_root, &crate_dir, &manifest, Some(fn_name))?;
-        let mut name_mentioned = false;
-        let mut item_generator = false;
+        let mut macro_rules_mentions_test = false;
         for (file, scan) in &scans {
             let unresolved = scan
                 .unresolved
-                .or_else(|| visit_included_tests(scan, &scans, &[], 0, &mut |_, _| {}).err());
+                .or_else(|| visit_included_scans(scan, &scans, &[], 0, &mut |_, _| {}).err());
             if let Some(reason) = unresolved {
                 return Err(ReceiptError::Retired(format!(
                     "cannot resolve {reason} in '{}'; retirement of {bin}::{test_path} refused",
                     file.display()
                 )));
             }
-            found |= scan.tests.contains(fn_name);
-            name_mentioned |= scan.name_mentioned;
-            item_generator |= scan.item_generator.is_some();
+            macro_rules_mentions_test |= scan.macro_rules_mentions_test;
         }
-        found |= item_generator && name_mentioned;
+        let mut macro_site_at_prefix = false;
+        let mut macro_arg_hit = false;
+        let mut unresolved_mod = None;
+        for target in crate_targets(&crate_dir, &manifest, &package_bin)? {
+            if target.name.replace('-', "_") != bin {
+                continue;
+            }
+            visit_module_file(
+                &target.root,
+                &[],
+                true,
+                &scans,
+                &mut Vec::new(),
+                &mut unresolved_mod,
+                &mut |prefix, scan| {
+                    for relative in &scan.test_paths {
+                        found |= test_path_matches(prefix, relative, test_path);
+                    }
+                    for site in &scan.item_macro_sites {
+                        let mut site_mod = prefix.to_vec();
+                        site_mod.extend(site.inline.iter().cloned());
+                        if module_is_prefix(&site_mod, test_mod) {
+                            macro_site_at_prefix = true;
+                            macro_arg_hit |= site.mentions_test;
+                        }
+                    }
+                },
+            );
+        }
+        if let Some(reason) = unresolved_mod {
+            return Err(ReceiptError::Retired(format!(
+                "cannot resolve {reason}; retirement of {bin}::{test_path} refused"
+            )));
+        }
+        found |= macro_arg_hit || (macro_site_at_prefix && macro_rules_mentions_test);
     }
     Ok(found)
 }
@@ -1433,28 +1515,24 @@ fn module_child_dir(file: &Path, mod_rs: bool) -> PathBuf {
     }
 }
 
-/// Attribute the tests of `file` and of every file it reaches by `mod` to
-/// `bin`, with their module paths. `mod_rs` is whether `file` locates child
-/// module files beside itself (a crate root, `mod.rs`, a `#[path]` target)
-/// rather than under a directory named for it.
-#[allow(clippy::too_many_arguments)]
-fn attribute_module_file(
+/// Walk `file` and every file it reaches by `mod` or `include!`, calling
+/// `on_scan` with each scan and its module prefix. `mod_rs` is whether `file`
+/// locates child module files beside itself (a crate root, `mod.rs`, a `#[path]`
+/// target) rather than under a directory named for it.
+fn visit_module_file(
     file: &Path,
     prefix: &[String],
     mod_rs: bool,
     scans: &BTreeMap<PathBuf, TestSourceScan>,
-    bin: &str,
-    lane: &str,
-    inventory: &mut CrateTestInventory,
     stack: &mut Vec<PathBuf>,
+    unresolved: &mut Option<String>,
+    on_scan: &mut impl FnMut(&[String], &TestSourceScan),
 ) {
     let Ok(canonical) = file.canonicalize() else {
         return;
     };
     let Some(scan) = scans.get(&canonical) else {
-        inventory
-            .unresolved
-            .get_or_insert_with(|| format!("module file {} was not scanned", file.display()));
+        unresolved.get_or_insert_with(|| format!("module file {} was not scanned", file.display()));
         return;
     };
     if stack.contains(&canonical) {
@@ -1468,29 +1546,14 @@ fn attribute_module_file(
         .filter(|file| scans.get(*file).is_some_and(|scan| scan.followed))
         .count();
     if followed > MAX_INCLUDE_DEPTH {
-        inventory
-            .unresolved
+        unresolved
             .get_or_insert_with(|| format!("#[path] module depth limit at {}", file.display()));
         return;
     }
     stack.push(canonical.clone());
-    for relative in &scan.test_paths {
-        let mut path = prefix.to_vec();
-        path.push(relative.clone());
-        inventory
-            .tests
-            .insert((bin.to_string(), path.join("::")), lane.to_string());
-    }
-    if let Err(reason) = visit_included_tests(scan, scans, prefix, 0, &mut |module, relative| {
-        let mut path = module.to_vec();
-        path.push(relative.to_owned());
-        inventory
-            .tests
-            .insert((bin.to_string(), path.join("::")), lane.to_string());
-    }) {
-        inventory
-            .unresolved
-            .get_or_insert_with(|| format!("{reason} in {}", file.display()));
+    on_scan(prefix, scan);
+    if let Err(reason) = visit_included_scans(scan, scans, prefix, 0, on_scan) {
+        unresolved.get_or_insert_with(|| format!("{reason} in {}", file.display()));
     }
     let parent = canonical.parent().unwrap_or(Path::new(""));
     let child_dir = module_child_dir(&canonical, mod_rs);
@@ -1507,18 +1570,17 @@ fn attribute_module_file(
             std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
         });
         match found {
-            Some((path, child_mod_rs)) => attribute_module_file(
+            Some((path, child_mod_rs)) => visit_module_file(
                 &path,
                 &module,
                 child_mod_rs,
                 scans,
-                bin,
-                lane,
-                inventory,
                 stack,
+                unresolved,
+                on_scan,
             ),
             None => {
-                inventory.unresolved.get_or_insert_with(|| {
+                unresolved.get_or_insert_with(|| {
                     format!(
                         "module `{}` in {} has no file",
                         module.join("::"),
@@ -1529,6 +1591,38 @@ fn attribute_module_file(
         }
     }
     stack.pop();
+}
+
+/// Attribute the tests of `file` and of every file it reaches by `mod` to
+/// `bin`, with their module paths.
+#[allow(clippy::too_many_arguments)]
+fn attribute_module_file(
+    file: &Path,
+    prefix: &[String],
+    mod_rs: bool,
+    scans: &BTreeMap<PathBuf, TestSourceScan>,
+    bin: &str,
+    lane: &str,
+    inventory: &mut CrateTestInventory,
+    stack: &mut Vec<PathBuf>,
+) {
+    visit_module_file(
+        file,
+        prefix,
+        mod_rs,
+        scans,
+        stack,
+        &mut inventory.unresolved,
+        &mut |module, scan| {
+            for relative in &scan.test_paths {
+                let mut path = module.to_vec();
+                path.push(relative.clone());
+                inventory
+                    .tests
+                    .insert((bin.to_string(), path.join("::")), lane.to_string());
+            }
+        },
+    );
 }
 
 /// Every attributed test of every owning crate in `tree_root`, found with the

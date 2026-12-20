@@ -484,12 +484,14 @@ An observed start remains authoritative even if metadata says another lane.
 The source check parses every Rust source file in each owning crate, including
 integration targets, `src/bin/` and explicit binary targets such as `carrick`.
 Only functions with test attributes (`#[test]`, `#[tokio::test]`, etc.) establish
-test presence; an ignored test still exists. Retirement is refused if a file
-cannot parse or the crate contains unresolved item macros (including
-`macro_rules!` generators), `#[path]` modules, `include!`, or explicit
-`[[test]] path` targets outside `tests/`. Explicit test, binary and library
-source paths must be Rust files inside the crate. Same-named tests in other
-modules conservatively prevent retirement.
+test presence; an ignored test still exists. Presence matches the cargo target
+and full module path (`module::fn`) exactly. Retirement is refused if a file
+cannot parse or the crate contains unresolved `#[path]` modules, `include!`, or
+explicit `[[test]] path` targets outside `tests/`. Explicit test, binary and
+library source paths must be Rust files inside the crate. Item-level macro
+invocations in the target's module tree at a module prefix of the test path
+conservatively prevent retirement when their tokens (or a `macro_rules!`
+definition in the crate) mention the function name as a whole identifier token.
 Symlink files and directories are skipped, including manifests and declarations.
 
 `just lint-domains-source` (and CI's `lint-domains` job, gated by `ci-ok` on
