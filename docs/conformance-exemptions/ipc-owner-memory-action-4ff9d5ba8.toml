@@ -1,0 +1,26 @@
+schema = "carrick.conformance-exemption.v1"
+base = "60c8907b1438a0e159283defd3f93e73a0899e1c"
+head = "4ff9d5ba8c07734458c9f48ab97d174bb0f0a071"
+paths = [
+  "crates/carrick-kernel/src/dispatch/copyout.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs",
+  "crates/carrick-runtime/src/vcpu_loop/mod.rs",
+  "crates/carrick-runtime/src/vcpu_loop/zone.rs",
+]
+contracts = [
+  "kernel.copyout.owner-refusal",
+  "kernel.el1.futex-handoff",
+  "kernel.el1.guest-run-queue",
+  "kernel.el1.guest-scheduler",
+  "kernel.el1.ipc-two-process",
+  "kernel.el1.signal-delivery-owner",
+  "kernel.el1.task-load-entry",
+  "kernel.fs.directory-copyout",
+  "kernel.futex.contention",
+  "kernel.memory.owner-wait",
+  "kernel.mm.image-page-permissions",
+  "kernel.scheduler.host-wait-handoff",
+  "kernel.scheduler.runnable-progress",
+  "kernel.signal.temporary-wait-mask",
+]
+rationale = "#4258 L7b.0 (#3948): behaviour-preserving typing refactor retiring executor-census dispatch_outcome_match sites 3 and 4 (zone.rs drive_ipc_route and owner_outcome_committed, 4/0/4/0 -> 2/0/4/0). IpcHandbackRoute::OwnerMemory, IpcParkDriveOutcome::OwnerMemory, and IpcResumeOutcome::OwnerMemory now carry carrick_kernel::dispatch::OwnerMemoryAction instead of DispatchOutcome; owner_outcome_committed is deleted in favor of action.committed(); drive_ipc_route matches the typed OwnerMemoryAction exhaustively without other => Err; and ipc_route lowers once through DispatchOutcome::into_owner_memory_action after retaining RetainedIpcOperation so rejection releases the IPC arena slot and pin. OwnerCancelled finding: copyout::admit_effect (copyout.rs:55) can return CopyoutRefusal(DispatchOutcome::OwnerCancelled(_)) inside IpcHostOutcome::OwnerMemory (ipc.rs:756, 1048, 1082). To keep behaviour identical, DispatchOutcome::into_owner_cancellation is added beside into_owner_memory_action in carrick-kernel's shared lowering and IpcHandbackRoute/IpcParkDriveOutcome/IpcResumeOutcome gain Cancelled { pending, cancellation }, preserving HVF's mod.rs:1791, zone.rs:2409, and zone.rs:3342 routing into binding.rs:4316 (finish_owner_cancellation with pending_ipc_owner still attached per binding.rs:3436-3438) while keeping drive_ipc_route's existing OwnerCancelled refusal message and dropping pending cleanly. No guest-visible semantics, wait ordering, or operational work invariants change. Verified by vcpu_loop::zone::ipc_tests (21 passed, including red-first witnesses for non-owner rejection and OwnerCancelled routing), carrick-kernel owner_memory_action_round_trips_with_dispatch_outcome_and_refuses_non_owner_outcomes (1 passed), and mutant checks."
