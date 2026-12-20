@@ -3150,11 +3150,21 @@ pub(crate) fn download_gate_record(
     name: &str,
     dir: &Path,
 ) -> Result<GateRecord, ReceiptError> {
+    download_gate_record_command(Command::new("gh"), run, name, dir, Duration::from_secs(60))
+}
+
+pub(crate) fn download_gate_record_command(
+    mut cmd: Command,
+    run: u64,
+    name: &str,
+    dir: &Path,
+    _timeout: Duration,
+) -> Result<GateRecord, ReceiptError> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|source| source_io(dir, source))?;
     }
     std::fs::create_dir_all(dir).map_err(|source| source_io(dir, source))?;
-    let status = Command::new("gh")
+    let status = cmd
         .args([
             "run",
             "download",
