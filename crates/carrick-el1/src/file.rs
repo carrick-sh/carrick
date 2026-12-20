@@ -27,30 +27,21 @@ std::thread_local! {
         const { core::sync::atomic::AtomicBool::new(false) };
 }
 
-/// Copy `len` bytes from `src` to `dest` (user virtual address), guarded by EL1 exception fixup.
-/// Returns `true` if copy succeeded, `false` if a fault occurred and was intercepted by fixup.
-///
-/// # Safety
-///
-/// `dest` and `src` must be valid for pointer arithmetic. Faults on accessing user memory
-/// are safely caught by the EL1 fixup mechanism.
-#[inline(never)]
-pub unsafe fn copy_to_user_guarded(
+/// ARM64 unprivileged copy for small chunks (`chunk <= 16`) that avoid
+/// `AT`/`ISB`/`DAIF`/`PAN` system-register round-trips.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn copy_user_small_arm64<const TO_USER: bool>(
     cur_task: &CurrentTask,
     dest: *mut u8,
     src: *const u8,
     len: usize,
 ) -> bool {
-    // access_ok: a user range into the EL1 kernel window is EFAULT before
-    // any fixup is armed, so the vector can fail a guard fault loud (#369).
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    if carrick_el1_abi::user_range_overlaps_el1_kernel(dest as u64, len) {
-        return false;
-    }
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    {
-        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
-        let mut success: u64 = 1;
+    let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
+    let mut success: u64 = 1;
+    if TO_USER {
+        // SAFETY: `fixup_ptr` is this task's fixup slot; user faults jump to
+        // label `2:` which clears `fixup_pc` and returns failure.
         unsafe {
             core::arch::asm!(
                 "adr {tmp}, 2f",
@@ -88,61 +79,8 @@ pub unsafe fn copy_to_user_guarded(
                 options(nostack)
             );
         }
-        success != 0
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = cur_task;
-        #[cfg(any(test, feature = "host-test"))]
-        if !TEST_USER_ACCESS.with(|hook| {
-            hook.borrow().as_ref().is_none_or(|check| {
-                check(
-                    carrick_guest_arch::UserVa::new(dest as u64),
-                    carrick_guest_arch::GuestLen::new(len as u64),
-                    carrick_guest_arch::Access::Write,
-                )
-            })
-        }) || SIMULATE_COPY_FAULT.with(|f| f.load(Ordering::Relaxed))
-            || SIMULATE_COPYOUT_FAULT.with(|f| f.load(Ordering::Relaxed))
-        {
-            return false;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, dest, len);
-        }
-        true
-    }
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    {
-        // SAFETY: `dest` is the guarded user operand and `src` is retained
-        // kernel memory for the duration of the copy.
-        unsafe { crate::isa::x86::user_access::copy(cur_task, dest, src, len, dest as u64, true) }
-    }
-}
-
-/// Copy `len` bytes from `src` (user virtual address) to `dest`, guarded by EL1 exception fixup.
-/// Returns `true` if copy succeeded, `false` if a fault occurred and was intercepted by fixup.
-///
-/// # Safety
-///
-/// `dest` and `src` must be valid for pointer arithmetic. Faults on accessing user memory
-/// are safely caught by the EL1 fixup mechanism.
-#[inline(never)]
-pub unsafe fn copy_from_user_guarded(
-    cur_task: &CurrentTask,
-    dest: *mut u8,
-    src: *const u8,
-    len: usize,
-) -> bool {
-    // access_ok: see `copy_to_user_guarded`.
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    if carrick_el1_abi::user_range_overlaps_el1_kernel(src as u64, len) {
-        return false;
-    }
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    {
-        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
-        let mut success: u64 = 1;
+    } else {
+        // SAFETY: see `TO_USER` branch above.
         unsafe {
             core::arch::asm!(
                 "adr {tmp}, 2f",
@@ -180,7 +118,241 @@ pub unsafe fn copy_from_user_guarded(
                 options(nostack)
             );
         }
-        success != 0
+    }
+    success != 0
+}
+
+/// ARM64 bulk copy over one single 4 KiB user page chunk. Validates EL0
+/// read/write permission once via `AT S1E0{R,W}` with IRQ masked around
+/// `PAR_EL1`, then lowers `PAN` only for the fixup-guarded `LDP`/`STP` loop
+/// (no call, handoff, or wait occurs with `PAN` lowered) and restores `PAN`
+/// on both completion and fault fixup.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn copy_user_page_bulk_arm64<const TO_USER: bool>(
+    cur_task: &CurrentTask,
+    dest: *mut u8,
+    src: *const u8,
+    len: usize,
+) -> bool {
+    let user_va = if TO_USER { dest as u64 } else { src as u64 };
+    let par: u64;
+    // SAFETY: IRQs are masked across `AT`/`ISB`/`MRS PAR_EL1` so preemption
+    // cannot clobber `PAR_EL1`; caller's exact `DAIF` mask is restored.
+    unsafe {
+        if TO_USER {
+            core::arch::asm!(
+                "mrs {daif}, daif",
+                "msr daifset, #2",
+                "at s1e0w, {va}",
+                "isb",
+                "mrs {par}, par_el1",
+                "msr daif, {daif}",
+                daif = out(reg) _,
+                va = in(reg) user_va,
+                par = out(reg) par,
+                options(nostack)
+            );
+        } else {
+            core::arch::asm!(
+                "mrs {daif}, daif",
+                "msr daifset, #2",
+                "at s1e0r, {va}",
+                "isb",
+                "mrs {par}, par_el1",
+                "msr daif, {daif}",
+                daif = out(reg) _,
+                va = in(reg) user_va,
+                par = out(reg) par,
+                options(nostack)
+            );
+        }
+    }
+    if par & 1 != 0 {
+        return false;
+    }
+
+    let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
+    let mut success: u64 = 1;
+    // SAFETY: `user_va..user_va+len` lies within one validated lower-half EL0
+    // page (and outside the EL1 kernel window). Any concurrent unmap or RO
+    // downgrade faults into label `2:`, which restores `PAN` and clears
+    // `fixup_pc` before returning failure.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension pan",
+            "mrs {pan}, pan",
+            "adr {tmp}, 2f",
+            "str {tmp}, [{fixup}]",
+            "msr pan, #0",
+            "cmp {len}, #16",
+            "b.lo 6f",
+            "7:",
+            "ldp {tmp}, {tmp2}, [{src}], #16",
+            "stp {tmp}, {tmp2}, [{dst}], #16",
+            "sub {len}, {len}, #16",
+            "cmp {len}, #16",
+            "b.hs 7b",
+            "6:",
+            "cmp {len}, #8",
+            "b.lo 4f",
+            "ldr {tmp}, [{src}], #8",
+            "str {tmp}, [{dst}], #8",
+            "sub {len}, {len}, #8",
+            "4:",
+            "cbz {len}, 1f",
+            "0:",
+            "ldrb {tmp:w}, [{src}], #1",
+            "strb {tmp:w}, [{dst}], #1",
+            "sub {len}, {len}, #1",
+            "cbnz {len}, 0b",
+            "1:",
+            "msr pan, {pan}",
+            "str xzr, [{fixup}]",
+            "b 3f",
+            "2:",
+            "msr pan, {pan}",
+            "str xzr, [{fixup}]",
+            "mov {succ}, #0",
+            "3:",
+            pan = out(reg) _,
+            tmp = out(reg) _,
+            tmp2 = out(reg) _,
+            fixup = in(reg) fixup_ptr,
+            dst = inout(reg) dest => _,
+            src = inout(reg) src => _,
+            len = inout(reg) len => _,
+            succ = inout(reg) success,
+            options(nostack)
+        );
+    }
+    success != 0
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn copy_user_guarded_arm64<const TO_USER: bool>(
+    cur_task: &CurrentTask,
+    dest: *mut u8,
+    src: *const u8,
+    len: usize,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let user_base = if TO_USER { dest as u64 } else { src as u64 };
+    // access_ok: reject the EL1 kernel window, upper-half addresses, and
+    // overflowing lengths before arming any fixup (#369).
+    if carrick_el1_abi::user_range_overlaps_el1_kernel(user_base, len)
+        || !valid_lower_half_range(user_base, len)
+    {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset < len {
+        let cur_user = user_base + offset as u64;
+        let page_rem = 4096 - (cur_user as usize & 4095);
+        let chunk = core::cmp::min(len - offset, page_rem);
+        // SAFETY: `offset + chunk <= len`, validated lower-half range.
+        let ok = if chunk <= 16 {
+            unsafe {
+                copy_user_small_arm64::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk)
+            }
+        } else {
+            unsafe {
+                copy_user_page_bulk_arm64::<TO_USER>(
+                    cur_task,
+                    dest.add(offset),
+                    src.add(offset),
+                    chunk,
+                )
+            }
+        };
+        if !ok {
+            return false;
+        }
+        offset += chunk;
+    }
+    true
+}
+
+/// Copy `len` bytes from `src` to `dest` (user virtual address), guarded by EL1 exception fixup.
+/// Returns `true` if copy succeeded, `false` if a fault occurred and was intercepted by fixup.
+///
+/// On AArch64, page chunks longer than 16 bytes validate EL0 write access once
+/// per page via `AT S1E0W` and copy bulk 16-byte `LDP`/`STP` pairs with `PAN`
+/// lowered under `fixup_pc`. On a multi-page range where a later page faults,
+/// earlier valid pages may already be written and `false` (`EFAULT`) is
+/// returned, matching Linux `copy_to_user` semantics.
+///
+/// # Safety
+///
+/// `dest` and `src` must be valid for pointer arithmetic. Faults on accessing user memory
+/// are safely caught by the EL1 fixup mechanism.
+#[inline(never)]
+pub unsafe fn copy_to_user_guarded(
+    cur_task: &CurrentTask,
+    dest: *mut u8,
+    src: *const u8,
+    len: usize,
+) -> bool {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        // SAFETY: forwarded from the caller.
+        unsafe { copy_user_guarded_arm64::<true>(cur_task, dest, src, len) }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = cur_task;
+        #[cfg(any(test, feature = "host-test"))]
+        if !TEST_USER_ACCESS.with(|hook| {
+            hook.borrow().as_ref().is_none_or(|check| {
+                check(
+                    carrick_guest_arch::UserVa::new(dest as u64),
+                    carrick_guest_arch::GuestLen::new(len as u64),
+                    carrick_guest_arch::Access::Write,
+                )
+            })
+        }) || SIMULATE_COPY_FAULT.with(|f| f.load(Ordering::Relaxed))
+            || SIMULATE_COPYOUT_FAULT.with(|f| f.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dest, len);
+        }
+        true
+    }
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        // SAFETY: `dest` is the guarded user operand and `src` is retained
+        // kernel memory for the duration of the copy.
+        unsafe { crate::isa::x86::user_access::copy(cur_task, dest, src, len, dest as u64, true) }
+    }
+}
+
+/// Copy `len` bytes from `src` (user virtual address) to `dest`, guarded by EL1 exception fixup.
+/// Returns `true` if copy succeeded, `false` if a fault occurred and was intercepted by fixup.
+///
+/// On AArch64, page chunks longer than 16 bytes validate EL0 read access once
+/// per page via `AT S1E0R` and copy bulk 16-byte `LDP`/`STP` pairs with `PAN`
+/// lowered under `fixup_pc`.
+///
+/// # Safety
+///
+/// `dest` and `src` must be valid for pointer arithmetic. Faults on accessing user memory
+/// are safely caught by the EL1 fixup mechanism.
+#[inline(never)]
+pub unsafe fn copy_from_user_guarded(
+    cur_task: &CurrentTask,
+    dest: *mut u8,
+    src: *const u8,
+    len: usize,
+) -> bool {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        // SAFETY: forwarded from the caller.
+        unsafe { copy_user_guarded_arm64::<false>(cur_task, dest, src, len) }
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -255,6 +427,45 @@ mod range_tests {
             validator.writable_bytes(carrick_guest_arch::USER_CEILING, 1),
             0
         );
+    }
+
+    #[test]
+    fn guarded_user_copy_round_trips_sigframe_and_refuses_partial_frame() {
+        use super::{TEST_USER_ACCESS, copy_from_user_guarded, copy_to_user_guarded};
+        let task = carrick_el1_abi::CurrentTask::new();
+        let src: Vec<u8> = (0..4720usize).map(|i| (i * 37 + 13) as u8).collect();
+        let mut user = vec![0u8; 4720];
+        let mut restored = vec![0u8; 4720];
+        for &len in &[0usize, 1, 7, 8, 15, 16, 17, 63, 4095, 4096, 4720] {
+            user[..len].fill(0);
+            restored[..len].fill(0);
+            // SAFETY: disjoint host buffers valid for `len` bytes.
+            assert!(unsafe { copy_to_user_guarded(&task, user.as_mut_ptr(), src.as_ptr(), len) });
+            assert_eq!(&user[..len], &src[..len], "copy_to_user len={len}");
+            assert!(unsafe {
+                copy_from_user_guarded(&task, restored.as_mut_ptr(), user.as_ptr(), len)
+            });
+            assert_eq!(&restored[..len], &src[..len], "copy_from_user len={len}");
+        }
+
+        // Partial frame: only first 4096 bytes accessible.
+        let allowed_end = user.as_ptr() as u64 + 4096;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_USER_ACCESS.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        TEST_USER_ACCESS.with(|hook| {
+            *hook.borrow_mut() = Some(std::boxed::Box::new(move |va, len, _| {
+                va.raw().saturating_add(len.raw()) <= allowed_end
+            }));
+        });
+        assert!(!unsafe { copy_to_user_guarded(&task, user.as_mut_ptr(), src.as_ptr(), 4720) });
+        assert!(!unsafe {
+            copy_from_user_guarded(&task, restored.as_mut_ptr(), user.as_ptr(), 4720)
+        });
     }
 }
 
