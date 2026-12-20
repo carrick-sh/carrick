@@ -1862,3 +1862,42 @@ fn soft_exec_successor_isolates_sealed_windows_on_fresh_block_backing() {
         );
     }
 }
+
+#[test]
+fn is_carrier_wide_window_requires_containment_outside_heap() {
+    use carrick_mem::memory::{
+        LINUX_HEAP_BASE, LINUX_HEAP_SIZE, LINUX_PRIVATE_OVERLAY_BASE, LINUX_PRIVATE_OVERLAY_SIZE,
+        LINUX_SHARED_FILE_BASE, LINUX_SHARED_FILE_SIZE,
+    };
+
+    for (base, len) in [
+        (LINUX_SHARED_FILE_BASE, LINUX_SHARED_FILE_SIZE),
+        (LINUX_PRIVATE_OVERLAY_BASE, LINUX_PRIVATE_OVERLAY_SIZE),
+    ] {
+        let end = base + len;
+        assert!(super::is_carrier_wide_window(base, end));
+        assert!(super::is_carrier_wide_window(base + 0x1000, end - 0x1000));
+        assert!(
+            !super::is_carrier_wide_window(base - 0x1000, base + 0x1000),
+            "straddling left edge of {base:#x}..{end:#x} must not match"
+        );
+        assert!(
+            !super::is_carrier_wide_window(end - 0x1000, end + 0x1000),
+            "straddling right edge of {base:#x}..{end:#x} must not match"
+        );
+        assert!(
+            !super::is_carrier_wide_window(base - 0x1000, end + 0x1000),
+            "superset of {base:#x}..{end:#x} must not match"
+        );
+        assert!(!super::is_carrier_wide_window(base, base));
+    }
+
+    assert!(!super::is_carrier_wide_window(
+        LINUX_HEAP_BASE,
+        LINUX_HEAP_BASE + LINUX_HEAP_SIZE
+    ));
+    assert!(!super::is_carrier_wide_window(
+        EXEC_ENTRY_VA,
+        EXEC_ENTRY_VA + 0x1000
+    ));
+}
