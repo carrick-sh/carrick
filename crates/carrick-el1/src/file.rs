@@ -37,12 +37,11 @@ unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
 ) -> bool {
     #[inline(always)]
     unsafe fn copy_small<const TO_USER: bool>(
-        cur_task: &CurrentTask,
+        fixup_ptr: *const u64,
         dest: *mut u8,
         src: *const u8,
         len: usize,
     ) -> bool {
-        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
         let mut success: u64 = 1;
         if TO_USER {
             // SAFETY: `fixup_ptr` is this task's fixup slot; user faults jump to
@@ -129,7 +128,7 @@ unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
 
     #[inline(always)]
     unsafe fn copy_page_bulk<const TO_USER: bool>(
-        cur_task: &CurrentTask,
+        fixup_ptr: *const u64,
         dest: *mut u8,
         src: *const u8,
         len: usize,
@@ -171,7 +170,6 @@ unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
             return false;
         }
 
-        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
         let mut success: u64 = 1;
         // SAFETY: `user_va..user_va+len` lies within one validated lower-half EL0
         // page (and outside the EL1 kernel window). Any concurrent unmap or RO
@@ -239,6 +237,7 @@ unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
     {
         return false;
     }
+    let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
     let mut offset = 0usize;
     while offset < len {
         let cur_user = user_base + offset as u64;
@@ -246,9 +245,11 @@ unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
         let chunk = core::cmp::min(len - offset, page_rem);
         // SAFETY: `offset + chunk <= len`, validated lower-half range.
         let ok = if chunk <= 16 {
-            unsafe { copy_small::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk) }
+            unsafe { copy_small::<TO_USER>(fixup_ptr, dest.add(offset), src.add(offset), chunk) }
         } else {
-            unsafe { copy_page_bulk::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk) }
+            unsafe {
+                copy_page_bulk::<TO_USER>(fixup_ptr, dest.add(offset), src.add(offset), chunk)
+            }
         };
         if !ok {
             return false;
