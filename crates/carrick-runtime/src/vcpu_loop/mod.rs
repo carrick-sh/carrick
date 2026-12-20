@@ -1788,9 +1788,9 @@ where
                 &mut self.external_signals,
             )? {
                 zone::IpcHandbackRoute::Complete(outcome) => ipc_prepared = Some(outcome.into()),
-                zone::IpcHandbackRoute::OwnerMemory { pending, outcome } => {
+                zone::IpcHandbackRoute::OwnerMemory { pending, action } => {
                     self.pending_ipc_owner = Some(pending);
-                    ipc_prepared = Some(outcome);
+                    ipc_prepared = Some(action.into_dispatch_outcome());
                 }
                 zone::IpcHandbackRoute::Restart => {}
                 zone::IpcHandbackRoute::Park(park) => {
@@ -5930,7 +5930,7 @@ pub(crate) mod tests {
                                 .unread_bytes(),
                             6
                         );
-                        let zone::IpcHandbackRoute::OwnerMemory { pending, outcome } =
+                        let zone::IpcHandbackRoute::OwnerMemory { pending, action } =
                             zone::ipc_route(
                                 &kernel.dispatcher,
                                 &root,
@@ -5943,7 +5943,10 @@ pub(crate) mod tests {
                         else {
                             panic!("read must retain its exact operation on refusal");
                         };
-                        (outcome, Some(binding::OwnedSyscallResume::Ipc(pending)))
+                        (
+                            action.into_dispatch_outcome(),
+                            Some(binding::OwnedSyscallResume::Ipc(pending)),
+                        )
                     } else if completion_copyout {
                         use carrick_kernel::kernel::continuation::{
                             ContinuationCompletion, GuestOutputRange, fold_continuation_completion,

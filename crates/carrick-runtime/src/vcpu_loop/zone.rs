@@ -328,18 +328,6 @@ pub(super) fn owner_wait_interruption(
     }
 }
 
-/// Bytes an owner-memory dispatch outcome reports as already committed in its
-/// attempt (`OwnerMemoryWait`, `OwnerMemorySupply`, `OwnerPhysicalWait`), or
-/// zero for any other outcome.
-fn owner_outcome_committed(outcome: &DispatchOutcome) -> u64 {
-    match outcome {
-        DispatchOutcome::OwnerMemoryWait { committed, .. }
-        | DispatchOutcome::OwnerMemorySupply { committed, .. }
-        | DispatchOutcome::OwnerPhysicalWait { committed, .. } => *committed,
-        _ => 0,
-    }
-}
-
 /// Derive killable owner-wait cancellation from a resumed continuation result
 /// and the thread's current fatal/process-exit obligation. Shared by HVF
 /// (`resume_owner_zone`) and Soft A64 (`resume_blocked` owner-zone resume).
@@ -2112,7 +2100,7 @@ pub(super) enum IpcHandbackRoute {
     /// Destination ownership is unavailable; retain the exact operation.
     OwnerMemory {
         pending: host_ipc::RetainedIpcOperation,
-        outcome: DispatchOutcome,
+        action: carrick_kernel::dispatch::OwnerMemoryAction,
     },
     /// The call must keep waiting: park the thread with its owned operation.
     Park(IpcPark),
@@ -2324,11 +2312,16 @@ pub(super) fn ipc_route(
             ipc_complete_for_owner(dispatcher, context, tid, result, sigpipe, producer)?,
         ),
         host_ipc::IpcHostOutcome::Restart(_) => IpcHandbackRoute::Restart,
-        host_ipc::IpcHostOutcome::OwnerMemory { token, outcome } => IpcHandbackRoute::OwnerMemory {
-            pending: host_ipc::RetainedIpcOperation::new(context.kernel(), token)
-                .map_err(|error| ipc_error("retain owner copyout", error))?,
-            outcome: *outcome,
-        },
+        host_ipc::IpcHostOutcome::OwnerMemory { token, outcome } => {
+            let pending = host_ipc::RetainedIpcOperation::new(context.kernel(), token)
+                .map_err(|error| ipc_error("retain owner copyout", error))?;
+            let action = (*outcome).into_owner_memory_action().map_err(|other| {
+                RuntimeError::Configuration(format!(
+                    "unexpected IPC owner-memory outcome: {other:?}"
+                ))
+            })?;
+            IpcHandbackRoute::OwnerMemory { pending, action }
+        }
         host_ipc::IpcHostOutcome::Blocked {
             token,
             object,
@@ -2406,9 +2399,9 @@ impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
                 self.pending_ipc_park = Some(park);
                 Ok(DispatchOutcome::Returned { value: 0 })
             }
-            IpcHandbackRoute::OwnerMemory { pending, outcome } => {
+            IpcHandbackRoute::OwnerMemory { pending, action } => {
                 self.pending_ipc_owner = Some(pending);
-                Ok(outcome)
+                Ok(action.into_dispatch_outcome())
             }
             IpcHandbackRoute::Restart => Err(RuntimeError::Configuration(
                 "retained IPC copyout restarted its operation".to_owned(),
@@ -2442,7 +2435,7 @@ pub(super) enum IpcParkDriveOutcome {
     Complete(IpcCompletion),
     OwnerMemory {
         pending: host_ipc::RetainedIpcOperation,
-        outcome: DispatchOutcome,
+        action: carrick_kernel::dispatch::OwnerMemoryAction,
     },
 }
 
@@ -2608,8 +2601,8 @@ pub(super) fn drive_ipc_park_loop<E: ThreadedEngine>(
                     IpcHandbackRoute::Complete(outcome) => {
                         return Ok(IpcParkDriveOutcome::Complete(outcome));
                     }
-                    IpcHandbackRoute::OwnerMemory { pending, outcome } => {
-                        return Ok(IpcParkDriveOutcome::OwnerMemory { pending, outcome });
+                    IpcHandbackRoute::OwnerMemory { pending, action } => {
+                        return Ok(IpcParkDriveOutcome::OwnerMemory { pending, action });
                     }
                     IpcHandbackRoute::Restart => {
                         return Err(RuntimeError::Configuration(
@@ -2688,28 +2681,28 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                     IpcParkDriveOutcome::Complete(outcome) => {
                         return Ok(IpcDriveOutcome::Complete { outcome, origin });
                     }
-                    IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
-                        route = IpcHandbackRoute::OwnerMemory { pending, outcome };
+                    IpcParkDriveOutcome::OwnerMemory { pending, action } => {
+                        route = IpcHandbackRoute::OwnerMemory { pending, action };
                     }
                 }
             }
             IpcHandbackRoute::OwnerMemory {
                 pending,
-                mut outcome,
+                mut action,
             } => {
                 let mut pending = Some(pending);
                 route = loop {
                     // An IPC operation records its own progress in its arena
-                    // record; no owner-memory outcome it drives commits a
+                    // record; no owner-memory action it drives commits a
                     // prefix, so no `owner_read_progress` is owed on any
                     // backend (#3918).
                     debug_assert_eq!(
-                        owner_outcome_committed(&outcome),
+                        action.committed(),
                         0,
                         "an IPC owner-memory route must not carry a committed prefix"
                     );
-                    match outcome {
-                        DispatchOutcome::OwnerMemorySupply {
+                    match action {
+                        carrick_kernel::dispatch::OwnerMemoryAction::Supply {
                             request: supply_req,
                             ..
                         } => {
@@ -2721,12 +2714,18 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                             if let Some(wait) = supply_owner_memory_for_executor(
                                 dispatcher, context, executor, engine, supply_req,
                             )? {
-                                outcome = match wait {
+                                action = match wait {
                                     super::binding::OwnerSupplyWait::Owner(wait) => {
-                                        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+                                        carrick_kernel::dispatch::OwnerMemoryAction::Wait {
+                                            wait,
+                                            committed: 0,
+                                        }
                                     }
                                     super::binding::OwnerSupplyWait::Physical(wait) => {
-                                        DispatchOutcome::OwnerPhysicalWait { wait, committed: 0 }
+                                        carrick_kernel::dispatch::OwnerMemoryAction::PhysicalWait {
+                                            wait,
+                                            committed: 0,
+                                        }
                                     }
                                 };
                                 continue;
@@ -2768,7 +2767,7 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                                 }
                             }
                         }
-                        DispatchOutcome::OwnerMemoryWait { wait, .. } => {
+                        carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, .. } => {
                             let exit = match origin {
                                 NativeOwnerWaitOrigin::HostTrap => {
                                     ZoneExit::Syscall { completed: true }
@@ -2850,7 +2849,9 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                                 }
                             }
                         }
-                        DispatchOutcome::OwnerPhysicalWait { wait, .. } => {
+                        carrick_kernel::dispatch::OwnerMemoryAction::PhysicalWait {
+                            wait, ..
+                        } => {
                             let scheduler = scheduler.ok_or_else(|| {
                                 RuntimeError::Configuration(
                                     "IPC physical owner wait lost scheduler".to_owned(),
@@ -2901,11 +2902,6 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                                 }
                             }
                         }
-                        other => {
-                            return Err(RuntimeError::Configuration(format!(
-                                "unexpected IPC owner-memory outcome: {other:?}"
-                            )));
-                        }
                     }
                 };
                 if matches!(route, IpcHandbackRoute::Restart) {
@@ -2927,7 +2923,7 @@ pub(super) enum IpcResumeOutcome {
     OwnerMemory {
         request: SyscallRequest,
         pending: host_ipc::RetainedIpcOperation,
-        outcome: DispatchOutcome,
+        action: carrick_kernel::dispatch::OwnerMemoryAction,
     },
     /// The operation re-parked on the zone wait queue in `record`.
     Parked {
@@ -3204,10 +3200,10 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
             complete_ipc_el0(engine, outcome)?;
             Ok(IpcResumeOutcome::Ready)
         }
-        IpcHandbackRoute::OwnerMemory { pending, outcome } => Ok(IpcResumeOutcome::OwnerMemory {
+        IpcHandbackRoute::OwnerMemory { pending, action } => Ok(IpcResumeOutcome::OwnerMemory {
             request,
             pending,
-            outcome,
+            action,
         }),
         // At the SVC with the original registers: the call runs
         // again after any handler (it took no effect).
@@ -3228,11 +3224,11 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
                 complete_ipc_el0(engine, outcome)?;
                 Ok(IpcResumeOutcome::Ready)
             }
-            IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
+            IpcParkDriveOutcome::OwnerMemory { pending, action } => {
                 Ok(IpcResumeOutcome::OwnerMemory {
                     request,
                     pending,
-                    outcome,
+                    action,
                 })
             }
             IpcParkDriveOutcome::Parked {
@@ -3339,12 +3335,12 @@ where
                 }
                 self.route_outcome(engine, control, frame, outcome.into())
             }
-            IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
+            IpcParkDriveOutcome::OwnerMemory { pending, action } => {
                 if matches!(exit, ZoneExit::El0) {
                     self.state.ipc_user_return = Some(request);
                 }
                 self.state.pending_ipc_owner = Some(pending);
-                self.route_outcome(engine, control, frame, outcome)
+                self.route_outcome(engine, control, frame, action.into_dispatch_outcome())
             }
         }
     }
@@ -3390,7 +3386,7 @@ where
             IpcResumeOutcome::OwnerMemory {
                 request,
                 pending,
-                outcome,
+                action,
             } => {
                 let scheduler = self
                     .kernel
@@ -3415,7 +3411,7 @@ where
                     self.state.guest_execution.as_mut(),
                     carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
                     request,
-                    IpcHandbackRoute::OwnerMemory { pending, outcome },
+                    IpcHandbackRoute::OwnerMemory { pending, action },
                     &mut self.state.external_signals,
                 )?;
                 match driven {
@@ -4306,7 +4302,7 @@ mod ipc_tests {
         let pending_b = host_ipc::RetainedIpcOperation::new(context.kernel(), token_b).unwrap();
         let initial_route_b = IpcHandbackRoute::OwnerMemory {
             pending: pending_b,
-            outcome: DispatchOutcome::OwnerMemorySupply {
+            action: carrick_kernel::dispatch::OwnerMemoryAction::Supply {
                 request: dummy_supply_request(mm),
                 committed: 0,
             },
@@ -4473,7 +4469,10 @@ mod ipc_tests {
                 request,
                 IpcHandbackRoute::OwnerMemory {
                     pending: pending_a,
-                    outcome: DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+                    action: carrick_kernel::dispatch::OwnerMemoryAction::Wait {
+                        wait,
+                        committed: 0,
+                    },
                 },
                 &mut producer,
             )
@@ -4590,7 +4589,7 @@ mod ipc_tests {
                 request,
                 IpcHandbackRoute::OwnerMemory {
                     pending: pending_b,
-                    outcome: DispatchOutcome::OwnerMemoryWait {
+                    action: carrick_kernel::dispatch::OwnerMemoryAction::Wait {
                         wait: stale_wait,
                         committed: 0,
                     },
@@ -4643,7 +4642,7 @@ mod ipc_tests {
                 request,
                 IpcHandbackRoute::OwnerMemory {
                     pending: pending_c,
-                    outcome: DispatchOutcome::OwnerMemorySupply {
+                    action: carrick_kernel::dispatch::OwnerMemoryAction::Supply {
                         request: dummy_supply_request(mm_raw),
                         committed: 0,
                     },
@@ -4734,13 +4733,33 @@ mod ipc_tests {
         });
     }
 
-    /// #4258 L7b.0 witness: `ipc_route` lowers `IpcHostOutcome::OwnerMemory`
-    /// through `DispatchOutcome::into_owner_memory_action` at the route
-    /// boundary, rejects any non-owner-memory outcome before constructing
-    /// `IpcHandbackRoute::OwnerMemory`, and drops the retained operation so
-    /// its IPC arena slot and pin are released.
+    /// #4258 L7b.0 witness: `IpcHandbackRoute` is `pub(super)`, so a rustdoc
+    /// `compile_fail` doctest would fail on privacy rather than on the field
+    /// type (#4258 errata 5). This `cfg(test)` type assertion proves directly
+    /// that `IpcHandbackRoute::OwnerMemory` accepts and yields only
+    /// `carrick_kernel::dispatch::OwnerMemoryAction`, never a `DispatchOutcome`,
+    /// and that `ipc_route` rejects any non-owner-memory outcome at the route
+    /// boundary while releasing the IPC arena slot and pin.
     #[test]
     fn ipc_route_rejects_non_owner_memory_outcome_and_releases_slot() {
+        let _construct_typed: fn(
+            host_ipc::RetainedIpcOperation,
+            carrick_kernel::dispatch::OwnerMemoryAction,
+        ) -> IpcHandbackRoute = |pending, action| IpcHandbackRoute::OwnerMemory { pending, action };
+        let _extract_exhaustive = |route: IpcHandbackRoute| match route {
+            IpcHandbackRoute::OwnerMemory { pending: _, action } => match action {
+                carrick_kernel::dispatch::OwnerMemoryAction::Supply { .. }
+                | carrick_kernel::dispatch::OwnerMemoryAction::Wait { .. }
+                | carrick_kernel::dispatch::OwnerMemoryAction::PhysicalWait { .. } => {
+                    Some(action.committed())
+                }
+            },
+            IpcHandbackRoute::Complete(_)
+            | IpcHandbackRoute::Restart
+            | IpcHandbackRoute::Park(_) => None,
+        };
+        let _ = (_construct_typed, _extract_exhaustive);
+
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let (dispatcher, context, this_tid) = dispatcher_and_context();
         let mm_raw = context.shared().mm().id().raw();
