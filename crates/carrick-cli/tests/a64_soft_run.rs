@@ -3282,3 +3282,20 @@ fn soft_run_user_copy_fault_paths_match_native() {
         "the soft root did not run in the shared executor pool: {record}"
     );
 }
+
+/// #4269: `/proc/<pid>/task/<tid>/syscall` reports the blocked syscall
+/// number, six argument words, SP, and PC in proc(5) format for two live
+/// AArch64 threads (one parked in `futex`, one parked in `read` on a pipe).
+#[test]
+fn soft_a64_proc_syscall_reports_futex_and_pipe_read_threads() {
+    let rootfs = fixture_rootfs("a64_proc_syscall_two_threads.c", "proc_syscall_two_threads");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/proc_syscall_two_threads", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stdout.as_ref()),
+        (Some(7), "proc_syscall=ok\n"),
+        "soft_a64_proc_syscall_reports_futex_and_pipe_read_threads failed: \
+         status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}

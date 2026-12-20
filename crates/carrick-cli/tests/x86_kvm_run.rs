@@ -11199,3 +11199,45 @@ fn mounted_static_x86_l3b_parked_read_keeps_switched_peer_until_wake() {
     // CLI control establishes a live host read and a physical switched peer
     // before the wake, then checks the Linux protocol end to end.
 }
+
+/// #4269: `/proc/<pid>/task/<tid>/syscall` reports the blocked syscall
+/// number, six argument words, SP, and PC in proc(5) format for two live
+/// threads (one parked in `futex`, one parked in `read` on a pipe).
+#[test]
+fn mounted_static_x86_proc_syscall_reports_futex_and_pipe_read_threads() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("proc-syscall-two-threads");
+    compile_assembly_with_flags(
+        "x86_proc_syscall_two_threads.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native proc-syscall-two-threads oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(7), b"proc_syscall=ok\n".as_slice()),
+        "native oracle failed: status={:?} stdout={} stderr={}",
+        native.status,
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let guest = run_mounted_binary(&elf, "proc-syscall-two-threads", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "guest /proc/<pid>/task/<tid>/syscall mismatch: stdout={} stderr={}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
