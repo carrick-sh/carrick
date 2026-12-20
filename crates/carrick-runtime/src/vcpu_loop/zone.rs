@@ -4734,6 +4734,48 @@ mod ipc_tests {
         });
     }
 
+    /// #4258 L7b.0 witness: `ipc_route` lowers `IpcHostOutcome::OwnerMemory`
+    /// through `DispatchOutcome::into_owner_memory_action` at the route
+    /// boundary, rejects any non-owner-memory outcome before constructing
+    /// `IpcHandbackRoute::OwnerMemory`, and drops the retained operation so
+    /// its IPC arena slot and pin are released.
+    #[test]
+    fn ipc_route_rejects_non_owner_memory_outcome_and_releases_slot() {
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, this_tid) = dispatcher_and_context();
+        let mm_raw = context.shared().mm().id().raw();
+        let (owner, _object, token) = pipe_read_operation(&context, mm_raw, 0x71_1020, None);
+        let raw = token.into_raw();
+        let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
+
+        let err = match ipc_route(
+            &dispatcher,
+            &context,
+            this_tid,
+            host_ipc::IpcHostOutcome::OwnerMemory {
+                token: IpcOpToken::from_raw(raw),
+                outcome: Box::new(DispatchOutcome::Returned { value: 0 }),
+            },
+            None,
+            &mut producer,
+        ) {
+            Ok(_) => panic!("ipc_route must reject a non-owner-memory DispatchOutcome"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("unexpected IPC owner-memory outcome"),
+            "unexpected error from ipc_route: {err}"
+        );
+        assert!(
+            owner
+                .region()
+                .operation(&IpcOpToken::from_raw(raw))
+                .is_err(),
+            "rejecting a non-owner-memory outcome must release the IPC arena slot and pin"
+        );
+    }
+
     /// #3901 P1-4 production witness: `ZoneWaitResume::Terminal` returns the
     /// record's custody token instead of dropping it, and
     /// `retire_terminal_custody` interrupts non-replayable IPC operations
