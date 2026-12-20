@@ -40,3 +40,6 @@ mod frame_budget;
 #[cfg(test)]
 #[path = "../image_budget.rs"]
 mod image_budget;
+
+#[cfg(test)]
+mod user_copy_tests;

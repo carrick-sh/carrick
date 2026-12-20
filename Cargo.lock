@@ -568,6 +568,7 @@ name = "carrick-el1-image"
 version = "0.1.0"
 dependencies = [
  "carrick-el1-abi",
+ "carrick-softcpu-aarch64",
 ]
 
 [[package]]

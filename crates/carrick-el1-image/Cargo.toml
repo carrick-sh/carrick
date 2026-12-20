@@ -14,6 +14,9 @@ carrick-el1-abi = { path = "../carrick-el1-abi" }
 [build-dependencies]
 carrick-el1-abi = { path = "../carrick-el1-abi" }
 
+[dev-dependencies]
+carrick-softcpu-aarch64 = { path = "../carrick-softcpu-aarch64" }
+
 [features]
 default = []
 # Only signed embed verification builds expose the private allocator control.
