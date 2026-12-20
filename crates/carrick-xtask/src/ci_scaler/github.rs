@@ -43,7 +43,7 @@ impl Github {
         // 422s stay ordinary failures. Transport failures are classified
         // underneath as `Transient` and only idempotent GETs retry them.
         let mut invoke = || {
-            execute_with_failure(&mut cmd, &input, Duration::from_secs(60), |bytes| {
+            execute_with_failure(&mut cmd, &input, GH_CALL_TIMEOUT, |bytes| {
                 let body: Value = serde_json::from_slice(bytes).ok()?;
                 if body["status"] == "404" || body["status"] == 404 {
                     return Some(ScalerError::GithubGone);
@@ -1528,6 +1528,7 @@ mod tests {
         );
         assert!(!judged, "stalled gate-record download must not supersede");
         assert_eq!(cache.get(&prev_sha), Some(&false));
+        assert_eq!(GH_CALL_TIMEOUT, Duration::from_secs(60));
         let err = download_error.expect("stalled download must time out");
         assert!(err.contains("Timeout"), "{err}");
         assert!(!record_dir.join("gate-record.json").exists());

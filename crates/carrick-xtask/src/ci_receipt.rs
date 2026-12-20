@@ -3150,7 +3150,13 @@ pub(crate) fn download_gate_record(
     name: &str,
     dir: &Path,
 ) -> Result<GateRecord, ReceiptError> {
-    download_gate_record_command(Command::new("gh"), run, name, dir, Duration::from_secs(60))
+    download_gate_record_command(
+        Command::new("gh"),
+        run,
+        name,
+        dir,
+        crate::ci_scaler::GH_CALL_TIMEOUT,
+    )
 }
 
 pub(crate) fn download_gate_record_command(
@@ -3158,34 +3164,28 @@ pub(crate) fn download_gate_record_command(
     run: u64,
     name: &str,
     dir: &Path,
-    _timeout: Duration,
+    timeout: Duration,
 ) -> Result<GateRecord, ReceiptError> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|source| source_io(dir, source))?;
     }
     std::fs::create_dir_all(dir).map_err(|source| source_io(dir, source))?;
-    let status = cmd
-        .args([
-            "run",
-            "download",
-            &run.to_string(),
-            "--repo",
-            REPOSITORY,
-            "--name",
-            name,
-            "--dir",
-        ])
-        .arg(dir)
-        .status()
-        .map_err(|source| ReceiptError::Io {
-            path: PathBuf::from("gh"),
-            source,
-        })?;
-    if !status.success() {
-        return Err(ReceiptError::Carried(format!(
-            "gh run download {run} --name {name} failed ({status})"
-        )));
-    }
+    cmd.args([
+        "run",
+        "download",
+        &run.to_string(),
+        "--repo",
+        REPOSITORY,
+        "--name",
+        name,
+        "--dir",
+    ])
+    .arg(dir);
+    crate::ci_scaler::execute(&mut cmd, &[], timeout).map_err(|error| {
+        ReceiptError::Carried(format!(
+            "gh run download {run} --name {name} failed: {error}"
+        ))
+    })?;
     load_gate_record(&dir.join(GATE_RECORD_FILE))
 }
 

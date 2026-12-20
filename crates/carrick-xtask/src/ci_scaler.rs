@@ -1573,6 +1573,10 @@ fn transport_failure(
     None
 }
 
+/// Timeout applied to `gh` CLI calls from the controller loop (`gh api` and
+/// `gh run download`).
+pub(crate) const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(crate) fn execute(
     command: &mut Command,
     input: &[u8],
