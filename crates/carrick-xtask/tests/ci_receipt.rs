@@ -6208,3 +6208,161 @@ else:
         );
     }
 }
+
+#[test]
+fn select_baseline_bootstrap_writes_record_exits_nonzero_and_refuses_dirty_or_main_ref() {
+    use carrick_xtask::ci_receipt::{GATE_RECORD_FILE, GateRecord, RecordOrigin, artifact_name};
+    let dir = tempfile::tempdir().unwrap();
+    let git_cmd = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git_cmd(&["init", "-q", "-b", "main"]);
+    git_cmd(&["config", "user.email", "t@example.invalid"]);
+    git_cmd(&["config", "user.name", "Test"]);
+    let mut commits = Vec::with_capacity(53);
+    for i in 0..53 {
+        git_cmd(&["commit", "--allow-empty", "-q", "-m", &format!("c{i}")]);
+        commits.push(git_cmd(&["rev-parse", "HEAD"]));
+    }
+    let before = &commits[51];
+    let candidate = commits.last().unwrap();
+    let receipt_name = artifact_name(Lane::Kvm, candidate, 1);
+    let mut trusted = run("push", "main", ".github/workflows/kernel-runtime.yml");
+    trusted["id"] = 77.into();
+    trusted["head_sha"] = candidate.as_str().into();
+    trusted["status"] = "in_progress".into();
+    trusted["artifacts"] = serde_json::json!([{ "name": receipt_name, "expired": false }]);
+    let fixture = dir.path().join("api.json");
+    std::fs::write(&fixture, serde_json::to_vec(&[trusted]).unwrap()).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    carrick_test_support::executable::write_executable(
+        bin.join("gh"),
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+rows = json.loads(pathlib.Path(os.environ['RECEIPT_API_FIXTURE']).read_text())
+endpoint = sys.argv[-1]
+if '/runs?head_sha=' in endpoint:
+    sha = endpoint.split('head_sha=')[1].split('&')[0]
+    print(json.dumps({'workflow_runs': [r for r in rows if r['head_sha'] == sha]}))
+elif '/artifacts?' in endpoint:
+    rid = int(endpoint.split('/runs/')[1].split('/')[0])
+    row = next(r for r in rows if r['id'] == rid)
+    print(json.dumps({'artifacts': row['artifacts']}))
+else:
+    raise SystemExit(f'unexpected gh request: {endpoint}')
+"#,
+    );
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let run_cli = |clean_tree: bool, run_id: &str| {
+        let work = tempfile::tempdir().unwrap();
+        let cand_dir = work.path().join("candidate");
+        let rec_dir = work.path().join("gate-record");
+        let artifact = cand_dir.join(&receipt_name);
+        std::fs::create_dir_all(&artifact).unwrap();
+        let mut r = cpl0_receipt(&["cpl0_fork_e2e::fails"], &["cpl0_fork_e2e::fails"]);
+        r.head = candidate.clone();
+        r.clean_tree = clean_tree;
+        std::fs::write(
+            artifact.join("receipt.json"),
+            serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        let summary = work.path().join("summary.md");
+        let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+            .args(["ci-receipt", "select-baseline", "--lane", "kvm"])
+            .args(["--before-sha", before, "--candidate-sha", candidate])
+            .args(["--wait-minutes", "0", "--poll-seconds", "0"])
+            .args(["--require-gate-record", "--run-attempt", "1"])
+            .arg("--history-dir")
+            .arg(dir.path())
+            .arg("--candidate-dir")
+            .arg(&cand_dir)
+            .arg("--bootstrap-record-dir")
+            .arg(&rec_dir)
+            .env("PATH", &path_env)
+            .env("RECEIPT_API_FIXTURE", &fixture)
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .env("GITHUB_RUN_ID", run_id)
+            .output()
+            .unwrap();
+        let rec_path = rec_dir.join(GATE_RECORD_FILE);
+        let record = rec_path.exists().then(|| {
+            serde_json::from_slice::<GateRecord>(&std::fs::read(&rec_path).unwrap()).unwrap()
+        });
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            std::fs::read_to_string(&summary).unwrap_or_default(),
+            record,
+        )
+    };
+
+    // Clean trusted push on a 50+ commit gap: exits nonzero, writes summary + bootstrap record.
+    let (ok, stdout, summary, record) = run_cli(true, "77");
+    assert!(!ok);
+    assert!(
+        stdout.contains("::error title=Baseline walk limit::"),
+        "{stdout}"
+    );
+    assert!(
+        summary.contains("population changes inside the gap cannot be checked")
+            && summary.contains("50"),
+        "{summary}"
+    );
+    let record = record.expect("bootstrap record written");
+    assert_eq!(record.origin, RecordOrigin::Bootstrap);
+    assert_eq!(record.candidate, *candidate);
+    assert_eq!(record.receipt, receipt_name);
+    assert_eq!(
+        record
+            .unresolved
+            .get("test:kvm-tests:cpl0_fork_e2e::fails")
+            .map(String::as_str),
+        Some(candidate.as_str())
+    );
+
+    // Dirty checkout refuses to write a bootstrap record and still exits nonzero.
+    let (ok, stdout, _, record) = run_cli(false, "77");
+    assert!(!ok);
+    assert!(stdout.contains("candidate checkout is dirty"), "{stdout}");
+    assert!(record.is_none());
+
+    // Wrong GITHUB_RUN_ID refuses to write a bootstrap record.
+    let (ok, stdout, _, record) = run_cli(true, "88");
+    assert!(!ok);
+    assert!(stdout.contains("Bootstrap record refused"), "{stdout}");
+    assert!(record.is_none());
+
+    // PR / merge-group mode (--main-ref) cannot pass --bootstrap-record-dir.
+    let pr = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .args(["ci-receipt", "select-baseline", "--lane", "el1-native"])
+        .args([
+            "--main-ref",
+            "refs/heads/main",
+            "--candidate-sha",
+            candidate,
+        ])
+        .args([
+            "--bootstrap-record-dir",
+            "/tmp/unused",
+            "--candidate-dir",
+            "/tmp/unused",
+            "--run-attempt",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!pr.status.success());
+}
