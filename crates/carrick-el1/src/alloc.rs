@@ -100,6 +100,7 @@ struct MetadataState {
     /// `finish_response` returns it to `IDLE`. Keeping this guest-private
     /// flag avoids touching the host-shared mailbox page on steady-state
     /// allocations and frees (#4189, #4171).
+    #[cfg(any(target_os = "none", test))]
     mailbox_in_flight: bool,
     /// Guest-private shadow of the last values written to the host-shared
     /// `KernelHeapGauge`, so steady-state alloc/dealloc avoids rewriting
@@ -116,6 +117,7 @@ impl MetadataState {
     const fn new() -> Self {
         Self {
             core: MetadataAllocatorCore::new(),
+            #[cfg(any(target_os = "none", test))]
             mailbox_in_flight: false,
             published_capacity: 0,
             published_live: 0,
@@ -1329,7 +1331,10 @@ mod tests {
             ptr as u64 >= receipt.base_va
                 && ptr as u64 + layout.size() as u64 <= receipt.base_va + receipt.size as u64
         );
-        assert_eq!(storage.lock.lock().core.extent(0).unwrap().live_allocations, 1);
+        assert_eq!(
+            storage.lock.lock().core.extent(0).unwrap().live_allocations,
+            1
+        );
         storage.deallocate(ptr, layout);
         assert_eq!(
             storage.lock.lock().core.extent(0).unwrap().state,
@@ -1364,9 +1369,8 @@ mod tests {
         gauge.high_water_bytes.store(0xAAAA_0003, Relaxed);
         // With no request published by MetadataStorage, mailbox.state must not
         // be probed or claimed on steady-state alloc/dealloc.
-        mailbox
-            .state
-            .store(carrick_el1_abi::METADATA_MAILBOX_RESPONSE, Relaxed);
+        let response_state = carrick_el1_abi::METADATA_MAILBOX_RESPONSE;
+        mailbox.state.store(response_state, Relaxed);
 
         let p = storage.allocate(small).unwrap();
         let expected_live_after_alloc = storage.diagnostics().allocated_bytes as u64;
@@ -1390,7 +1394,7 @@ mod tests {
         );
         assert_eq!(
             mailbox.state.load(Relaxed),
-            carrick_el1_abi::METADATA_MAILBOX_RESPONSE,
+            response_state,
             "steady-state alloc/dealloc must not probe or claim an idle mailbox"
         );
         assert!(expected_live_after_alloc > expected_live_after_free);
@@ -1411,9 +1415,8 @@ mod tests {
             "flush_heap_gauge must not rewrite unchanged high_water_bytes"
         );
 
-        mailbox
-            .state
-            .store(carrick_el1_abi::METADATA_MAILBOX_IDLE, Relaxed);
+        assert!(mailbox.claim_response().is_some());
+        mailbox.finish_response();
         storage.deallocate(p_small, small);
         assert_eq!(gauge.live_bytes.load(Relaxed), 0);
     }

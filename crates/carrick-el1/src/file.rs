@@ -27,89 +27,196 @@ std::thread_local! {
         const { core::sync::atomic::AtomicBool::new(false) };
 }
 
-/// ARM64 unprivileged copy for small chunks (`chunk <= 16`) that avoid
-/// `AT`/`ISB`/`DAIF`/`PAN` system-register round-trips.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn copy_user_small_arm64<const TO_USER: bool>(
+unsafe fn copy_user_guarded_pages<const TO_USER: bool>(
     cur_task: &CurrentTask,
     dest: *mut u8,
     src: *const u8,
     len: usize,
 ) -> bool {
-    let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
-    let mut success: u64 = 1;
-    if TO_USER {
-        // SAFETY: `fixup_ptr` is this task's fixup slot; user faults jump to
-        // label `2:` which clears `fixup_pc` and returns failure.
+    #[inline(always)]
+    unsafe fn copy_small<const TO_USER: bool>(
+        cur_task: &CurrentTask,
+        dest: *mut u8,
+        src: *const u8,
+        len: usize,
+    ) -> bool {
+        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
+        let mut success: u64 = 1;
+        if TO_USER {
+            // SAFETY: `fixup_ptr` is this task's fixup slot; user faults jump to
+            // label `2:` which clears `fixup_pc` and returns failure.
+            unsafe {
+                core::arch::asm!(
+                    "adr {tmp}, 2f",
+                    "str {tmp}, [{fixup}]",
+                    "cmp {len}, #8",
+                    "b.lo 4f",
+                    "5:",
+                    "ldr {tmp}, [{src}], #8",
+                    "sttr {tmp}, [{dst}]",
+                    "add {dst}, {dst}, #8",
+                    "sub {len}, {len}, #8",
+                    "cmp {len}, #8",
+                    "b.hs 5b",
+                    "4:",
+                    "cbz {len}, 1f",
+                    "0:",
+                    "ldrb {tmp:w}, [{src}], #1",
+                    "sttrb {tmp:w}, [{dst}]",
+                    "add {dst}, {dst}, #1",
+                    "sub {len}, {len}, #1",
+                    "cbnz {len}, 0b",
+                    "1:",
+                    "str xzr, [{fixup}]",
+                    "b 3f",
+                    "2:",
+                    "str xzr, [{fixup}]",
+                    "mov {succ}, #0",
+                    "3:",
+                    tmp = out(reg) _,
+                    fixup = in(reg) fixup_ptr,
+                    dst = inout(reg) dest => _,
+                    src = inout(reg) src => _,
+                    len = inout(reg) len => _,
+                    succ = inout(reg) success,
+                    options(nostack)
+                );
+            }
+        } else {
+            // SAFETY: see `TO_USER` branch above.
+            unsafe {
+                core::arch::asm!(
+                    "adr {tmp}, 2f",
+                    "str {tmp}, [{fixup}]",
+                    "cmp {len}, #8",
+                    "b.lo 4f",
+                    "5:",
+                    "ldtr {tmp}, [{src}]",
+                    "add {src}, {src}, #8",
+                    "str {tmp}, [{dst}], #8",
+                    "sub {len}, {len}, #8",
+                    "cmp {len}, #8",
+                    "b.hs 5b",
+                    "4:",
+                    "cbz {len}, 1f",
+                    "0:",
+                    "ldtrb {tmp:w}, [{src}]",
+                    "add {src}, {src}, #1",
+                    "strb {tmp:w}, [{dst}], #1",
+                    "sub {len}, {len}, #1",
+                    "cbnz {len}, 0b",
+                    "1:",
+                    "str xzr, [{fixup}]",
+                    "b 3f",
+                    "2:",
+                    "str xzr, [{fixup}]",
+                    "mov {succ}, #0",
+                    "3:",
+                    tmp = out(reg) _,
+                    fixup = in(reg) fixup_ptr,
+                    dst = inout(reg) dest => _,
+                    src = inout(reg) src => _,
+                    len = inout(reg) len => _,
+                    succ = inout(reg) success,
+                    options(nostack)
+                );
+            }
+        }
+        success != 0
+    }
+
+    #[inline(always)]
+    unsafe fn copy_page_bulk<const TO_USER: bool>(
+        cur_task: &CurrentTask,
+        dest: *mut u8,
+        src: *const u8,
+        len: usize,
+    ) -> bool {
+        let user_va = if TO_USER { dest as u64 } else { src as u64 };
+        let par: u64;
+        // SAFETY: IRQs are masked across `AT`/`ISB`/`MRS PAR_EL1` so preemption
+        // cannot clobber `PAR_EL1`; caller's exact `DAIF` mask is restored.
+        unsafe {
+            if TO_USER {
+                core::arch::asm!(
+                    "mrs {daif}, daif",
+                    "msr daifset, #2",
+                    "at s1e0w, {va}",
+                    "isb",
+                    "mrs {par}, par_el1",
+                    "msr daif, {daif}",
+                    daif = out(reg) _,
+                    va = in(reg) user_va,
+                    par = out(reg) par,
+                    options(nostack)
+                );
+            } else {
+                core::arch::asm!(
+                    "mrs {daif}, daif",
+                    "msr daifset, #2",
+                    "at s1e0r, {va}",
+                    "isb",
+                    "mrs {par}, par_el1",
+                    "msr daif, {daif}",
+                    daif = out(reg) _,
+                    va = in(reg) user_va,
+                    par = out(reg) par,
+                    options(nostack)
+                );
+            }
+        }
+        if par & 1 != 0 {
+            return false;
+        }
+
+        let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
+        let mut success: u64 = 1;
+        // SAFETY: `user_va..user_va+len` lies within one validated lower-half EL0
+        // page (and outside the EL1 kernel window). Any concurrent unmap or RO
+        // downgrade faults into label `2:`, which restores `PAN` and clears
+        // `fixup_pc` before returning failure.
         unsafe {
             core::arch::asm!(
+                ".arch_extension pan",
+                "mrs {pan}, pan",
                 "adr {tmp}, 2f",
                 "str {tmp}, [{fixup}]",
+                "msr pan, #0",
+                "cmp {len}, #16",
+                "b.lo 6f",
+                "7:",
+                "ldp {tmp}, {tmp2}, [{src}], #16",
+                "stp {tmp}, {tmp2}, [{dst}], #16",
+                "sub {len}, {len}, #16",
+                "cmp {len}, #16",
+                "b.hs 7b",
+                "6:",
                 "cmp {len}, #8",
                 "b.lo 4f",
-                "5:",
                 "ldr {tmp}, [{src}], #8",
-                "sttr {tmp}, [{dst}]",
-                "add {dst}, {dst}, #8",
+                "str {tmp}, [{dst}], #8",
                 "sub {len}, {len}, #8",
-                "cmp {len}, #8",
-                "b.hs 5b",
                 "4:",
                 "cbz {len}, 1f",
                 "0:",
                 "ldrb {tmp:w}, [{src}], #1",
-                "sttrb {tmp:w}, [{dst}]",
-                "add {dst}, {dst}, #1",
-                "sub {len}, {len}, #1",
-                "cbnz {len}, 0b",
-                "1:",
-                "str xzr, [{fixup}]",
-                "b 3f",
-                "2:",
-                "str xzr, [{fixup}]",
-                "mov {succ}, #0",
-                "3:",
-                tmp = out(reg) _,
-                fixup = in(reg) fixup_ptr,
-                dst = inout(reg) dest => _,
-                src = inout(reg) src => _,
-                len = inout(reg) len => _,
-                succ = inout(reg) success,
-                options(nostack)
-            );
-        }
-    } else {
-        // SAFETY: see `TO_USER` branch above.
-        unsafe {
-            core::arch::asm!(
-                "adr {tmp}, 2f",
-                "str {tmp}, [{fixup}]",
-                "cmp {len}, #8",
-                "b.lo 4f",
-                "5:",
-                "ldtr {tmp}, [{src}]",
-                "add {src}, {src}, #8",
-                "str {tmp}, [{dst}], #8",
-                "sub {len}, {len}, #8",
-                "cmp {len}, #8",
-                "b.hs 5b",
-                "4:",
-                "cbz {len}, 1f",
-                "0:",
-                "ldtrb {tmp:w}, [{src}]",
-                "add {src}, {src}, #1",
                 "strb {tmp:w}, [{dst}], #1",
                 "sub {len}, {len}, #1",
                 "cbnz {len}, 0b",
                 "1:",
+                "msr pan, {pan}",
                 "str xzr, [{fixup}]",
                 "b 3f",
                 "2:",
+                "msr pan, {pan}",
                 "str xzr, [{fixup}]",
                 "mov {succ}, #0",
                 "3:",
+                pan = out(reg) _,
                 tmp = out(reg) _,
+                tmp2 = out(reg) _,
                 fixup = in(reg) fixup_ptr,
                 dst = inout(reg) dest => _,
                 src = inout(reg) src => _,
@@ -118,125 +225,9 @@ unsafe fn copy_user_small_arm64<const TO_USER: bool>(
                 options(nostack)
             );
         }
-    }
-    success != 0
-}
-
-/// ARM64 bulk copy over one single 4 KiB user page chunk. Validates EL0
-/// read/write permission once via `AT S1E0{R,W}` with IRQ masked around
-/// `PAR_EL1`, then lowers `PAN` only for the fixup-guarded `LDP`/`STP` loop
-/// (no call, handoff, or wait occurs with `PAN` lowered) and restores `PAN`
-/// on both completion and fault fixup.
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
-#[inline(always)]
-unsafe fn copy_user_page_bulk_arm64<const TO_USER: bool>(
-    cur_task: &CurrentTask,
-    dest: *mut u8,
-    src: *const u8,
-    len: usize,
-) -> bool {
-    let user_va = if TO_USER { dest as u64 } else { src as u64 };
-    let par: u64;
-    // SAFETY: IRQs are masked across `AT`/`ISB`/`MRS PAR_EL1` so preemption
-    // cannot clobber `PAR_EL1`; caller's exact `DAIF` mask is restored.
-    unsafe {
-        if TO_USER {
-            core::arch::asm!(
-                "mrs {daif}, daif",
-                "msr daifset, #2",
-                "at s1e0w, {va}",
-                "isb",
-                "mrs {par}, par_el1",
-                "msr daif, {daif}",
-                daif = out(reg) _,
-                va = in(reg) user_va,
-                par = out(reg) par,
-                options(nostack)
-            );
-        } else {
-            core::arch::asm!(
-                "mrs {daif}, daif",
-                "msr daifset, #2",
-                "at s1e0r, {va}",
-                "isb",
-                "mrs {par}, par_el1",
-                "msr daif, {daif}",
-                daif = out(reg) _,
-                va = in(reg) user_va,
-                par = out(reg) par,
-                options(nostack)
-            );
-        }
-    }
-    if par & 1 != 0 {
-        return false;
+        success != 0
     }
 
-    let fixup_ptr = &cur_task.linux.fixup_pc as *const _ as *const u64;
-    let mut success: u64 = 1;
-    // SAFETY: `user_va..user_va+len` lies within one validated lower-half EL0
-    // page (and outside the EL1 kernel window). Any concurrent unmap or RO
-    // downgrade faults into label `2:`, which restores `PAN` and clears
-    // `fixup_pc` before returning failure.
-    unsafe {
-        core::arch::asm!(
-            ".arch_extension pan",
-            "mrs {pan}, pan",
-            "adr {tmp}, 2f",
-            "str {tmp}, [{fixup}]",
-            "msr pan, #0",
-            "cmp {len}, #16",
-            "b.lo 6f",
-            "7:",
-            "ldp {tmp}, {tmp2}, [{src}], #16",
-            "stp {tmp}, {tmp2}, [{dst}], #16",
-            "sub {len}, {len}, #16",
-            "cmp {len}, #16",
-            "b.hs 7b",
-            "6:",
-            "cmp {len}, #8",
-            "b.lo 4f",
-            "ldr {tmp}, [{src}], #8",
-            "str {tmp}, [{dst}], #8",
-            "sub {len}, {len}, #8",
-            "4:",
-            "cbz {len}, 1f",
-            "0:",
-            "ldrb {tmp:w}, [{src}], #1",
-            "strb {tmp:w}, [{dst}], #1",
-            "sub {len}, {len}, #1",
-            "cbnz {len}, 0b",
-            "1:",
-            "msr pan, {pan}",
-            "str xzr, [{fixup}]",
-            "b 3f",
-            "2:",
-            "msr pan, {pan}",
-            "str xzr, [{fixup}]",
-            "mov {succ}, #0",
-            "3:",
-            pan = out(reg) _,
-            tmp = out(reg) _,
-            tmp2 = out(reg) _,
-            fixup = in(reg) fixup_ptr,
-            dst = inout(reg) dest => _,
-            src = inout(reg) src => _,
-            len = inout(reg) len => _,
-            succ = inout(reg) success,
-            options(nostack)
-        );
-    }
-    success != 0
-}
-
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
-#[inline(always)]
-unsafe fn copy_user_guarded_arm64<const TO_USER: bool>(
-    cur_task: &CurrentTask,
-    dest: *mut u8,
-    src: *const u8,
-    len: usize,
-) -> bool {
     if len == 0 {
         return true;
     }
@@ -255,18 +246,9 @@ unsafe fn copy_user_guarded_arm64<const TO_USER: bool>(
         let chunk = core::cmp::min(len - offset, page_rem);
         // SAFETY: `offset + chunk <= len`, validated lower-half range.
         let ok = if chunk <= 16 {
-            unsafe {
-                copy_user_small_arm64::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk)
-            }
+            unsafe { copy_small::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk) }
         } else {
-            unsafe {
-                copy_user_page_bulk_arm64::<TO_USER>(
-                    cur_task,
-                    dest.add(offset),
-                    src.add(offset),
-                    chunk,
-                )
-            }
+            unsafe { copy_page_bulk::<TO_USER>(cur_task, dest.add(offset), src.add(offset), chunk) }
         };
         if !ok {
             return false;
@@ -299,7 +281,7 @@ pub unsafe fn copy_to_user_guarded(
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         // SAFETY: forwarded from the caller.
-        unsafe { copy_user_guarded_arm64::<true>(cur_task, dest, src, len) }
+        unsafe { copy_user_guarded_pages::<true>(cur_task, dest, src, len) }
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -352,7 +334,7 @@ pub unsafe fn copy_from_user_guarded(
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         // SAFETY: forwarded from the caller.
-        unsafe { copy_user_guarded_arm64::<false>(cur_task, dest, src, len) }
+        unsafe { copy_user_guarded_pages::<false>(cur_task, dest, src, len) }
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -431,8 +413,8 @@ mod range_tests {
 
     #[test]
     fn guarded_user_copy_round_trips_sigframe_and_refuses_partial_frame() {
-        use super::{TEST_USER_ACCESS, copy_from_user_guarded, copy_to_user_guarded};
-        let task = carrick_el1_abi::CurrentTask::new();
+        use super::{CurrentTask, TEST_USER_ACCESS, copy_from_user_guarded, copy_to_user_guarded};
+        let task = CurrentTask::new();
         let src: Vec<u8> = (0..4720usize).map(|i| (i * 37 + 13) as u8).collect();
         let mut user = vec![0u8; 4720];
         let mut restored = vec![0u8; 4720];
