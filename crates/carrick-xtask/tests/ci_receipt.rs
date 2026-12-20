@@ -6687,6 +6687,114 @@ else:
     }
 
     #[test]
+    fn pr4143_macro_declared_module_is_refused_by_ci_receipt_gate() {
+        let moved_engine = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    fn execve_into_clears_gprs() {}\n}\n";
+        let ignored_trap = "#[cfg(test)]\nmod execve_tests {\n    #[test]\n    #[ignore]\n    fn execve_into_clears_gprs() {}\n}\n";
+        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+            (
+                "macro_rules_mod_ident_with_ignored_unreached_file",
+                "module selection in macro input is unsupported",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\nmacro_rules! m { ($n:ident) => { mod $n; }; }\nm!(trap_engine);\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    ("crates/carrick-vmm-kvm/src/trap_engine.rs", ignored_trap),
+                ],
+            ),
+            (
+                "cfg_if_mod_with_ignored_unreached_file",
+                "module selection in macro input is unsupported",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\ncfg_if! { if #[cfg(all())] { mod trap_engine; } }\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    ("crates/carrick-vmm-kvm/src/trap_engine.rs", ignored_trap),
+                ],
+            ),
+            (
+                "cfg_if_mod_without_unreached_file",
+                "module selection in macro input is unsupported",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\ncfg_if! { if #[cfg(all())] { mod other; } }\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                ],
+            ),
+            (
+                "macro_rules_mod_ident_without_unreached_file",
+                "module selection in macro input is unsupported",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\nmacro_rules! m { ($n:ident) => { mod $n; }; }\nm!(other);\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                ],
+            ),
+            (
+                "wrap_mod_item_at_prefix_without_unreached_file",
+                "module selection in macro input is unsupported",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\nmacro_rules! wrap { ($item:item) => { mod trap_engine { $item } }; }\nwrap! { mod execve_tests; }\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                ],
+            ),
+            (
+                "external_macro_with_ignored_unreached_file",
+                "still exists in candidate source",
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "pub mod kvm_aarch64_engine;\nuse other_crate::m;\nm!(trap_engine);\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        moved_engine,
+                    ),
+                    ("crates/carrick-vmm-kvm/src/trap_engine.rs", ignored_trap),
+                ],
+            ),
+        ];
+        for (name, expected, files) in cases {
+            let out = run_kvm_gate_with_base(&[PR4143_OLD], files, &[PR4143_NEW]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{name}: macro-declared module must refuse retirement\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                stderr.contains(expected),
+                "{name}: expected {expected:?}\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn tree_has_test_respects_target_module_and_macro_prefix_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -6914,6 +7022,65 @@ else:
                     (
                         "crates/carrick-vmm-kvm/src/lib.rs",
                         "#[cfg(feature = \"extra\")]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "not_unknown_predicate",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(not(feature = \"extra\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "all_x86_64_with_unknown_predicate",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(all(target_arch = \"x86_64\", feature = \"extra\"))]\npub mod kvm_aarch64_engine;\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                ],
+            ),
+            (
+                "external_macro_unreached_x86_stub_replacement",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n\
+                         #[cfg(target_arch = \"x86_64\")]\nother_crate::declare_mod!(x86_stub);\n",
+                    ),
+                    (
+                        "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+                        engine_body,
+                    ),
+                    ("crates/carrick-vmm-kvm/src/x86_stub.rs", engine_body),
+                ],
+            ),
+            (
+                "cfg_if_x86_stub_replacement",
+                &[],
+                &[
+                    (
+                        "crates/carrick-vmm-kvm/src/lib.rs",
+                        "#[cfg(target_arch = \"aarch64\")]\npub mod kvm_aarch64_engine;\n\
+                         #[cfg(target_arch = \"x86_64\")]\ncfg_if! { if #[cfg(all())] { mod x86_stub; } }\n",
                     ),
                     (
                         "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
