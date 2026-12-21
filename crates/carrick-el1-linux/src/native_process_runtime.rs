@@ -1924,9 +1924,15 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     fn root_exit_ends_run(&self) -> bool {
         false
     }
-    /// Who retires a closing process's member that has no pool entry.
-    fn entryless_retirement(&self) -> EntrylessRetirement {
-        EntrylessRetirement::HostThread
+    /// Who retires a member of the process on `page` that has no pool entry:
+    /// its leader, or a host birth. A leader the ring schedules has no host
+    /// thread to route its exit to (#3972, #4258 edge 5).
+    fn entryless_retirement(&self, page: &ThreadLifecyclePage) -> EntrylessRetirement {
+        if page.leader_is_ring_owned() {
+            EntrylessRetirement::Ring
+        } else {
+            EntrylessRetirement::HostThread
+        }
     }
     fn signal_deadline(
         &mut self,
@@ -6402,10 +6408,12 @@ impl<'a, M, C: ProcessContext> NativeResources<'a, M, C> {
             && thread.lifecycle_page == self.page as *const _ as u64
             && thread.control_slot == control as *const _ as u64
             && (record != member.record
+                // A host load of a resident root renews the record's
+                // generation before the root's next entry renews this one.
                 || member
                     .thread
                     .issued()
-                    .is_none_or(|issued| thread.generation == issued.generation.raw())))
+                    .is_none_or(|issued| thread.generation >= issued.generation.raw())))
         .then_some((member.record, Some(record), control))
     }
     fn live_signal_member(
@@ -11741,7 +11749,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_core::terminal::Live,
         >::admitted(identity)
         .begin();
-        if entry.is_none() && self.service.entryless_retirement() != EntrylessRetirement::Ring {
+        if entry.is_none() && self.service.entryless_retirement(page) != EntrylessRetirement::Ring {
             if !ProcessNative::route_host_thread_exit(self, custody.route_to_host()) {
                 return Err(NativeFailure::Stale);
             }
@@ -12491,7 +12499,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 for (birth, control, _, retirement) in &adopted {
                     let control = retain_member_control(control)?;
-                    if self.service.entryless_retirement() == EntrylessRetirement::Ring
+                    if self.service.entryless_retirement(page) == EntrylessRetirement::Ring
                         && control.entry().is_none()
                     {
                         outstanding.push(OutstandingExitReceipt::RingEntryless {
@@ -15368,7 +15376,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         self.retire_thread_verdict(verdict);
     }
     fn leader_exit_venue(&self) -> carrick_personality_linux::lifecycle::LeaderExitVenue {
-        match self.service.entryless_retirement() {
+        match self.entryless_retirement() {
             EntrylessRetirement::Ring => {
                 carrick_personality_linux::lifecycle::LeaderExitVenue::Ring
             }
@@ -15387,9 +15395,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         };
         // A ring-owned process has no host thread to retire its leader: the
         // ring serves that exit itself (#3958), so this route never returns.
-        if identity.entry().is_none()
-            && self.service.entryless_retirement() == EntrylessRetirement::Ring
-        {
+        if identity.entry().is_none() && self.entryless_retirement() == EntrylessRetirement::Ring {
             self.run_failure =
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
             return false;
@@ -15631,6 +15637,18 @@ pub(super) fn publish_terminal_notification<C: carrick_el1_abi::EntryContext>(
 impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     NativeProcessEntry<'_, 'a, M, C, S>
 {
+    /// [`NativeProcessService::entryless_retirement`] of this entry's process.
+    fn entryless_retirement(&self) -> EntrylessRetirement {
+        let graph = self.runtime.graph.lock();
+        graph
+            .owner
+            .task(self.key)
+            .map_or(EntrylessRetirement::HostThread, |row| {
+                self.service
+                    .entryless_retirement(row.native().resources().page)
+            })
+    }
+
     #[inline(never)]
     pub fn retire_thread_verdict(&mut self, verdict: carrick_core::terminal::RetirementVerdict) {
         #[cfg(test)]
@@ -15651,7 +15669,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             || identity.entry() != self.control.entry()
             || requires_slot_absence != identity.entry().is_some()
             || (identity.entry().is_none()
-                && self.service.entryless_retirement() != EntrylessRetirement::Ring)
+                && self.entryless_retirement() != EntrylessRetirement::Ring)
         {
             self.run_failure =
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());

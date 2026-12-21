@@ -20,8 +20,10 @@
  *                             process exits 7.
  *
  *   /root_resident_read_exit  The root blocks in read(0) on a stdin nobody
- *                             writes, a real host wait; the worker then
- *                             calls exit_group(9). The process exits 9.
+ *                             writes, a real host wait. The worker reads
+ *                             /proc/self/task/<root>/syscall until it names
+ *                             that read, then calls exit_group(9). The
+ *                             process exits 9.
  *
  *   /root_resident_read       The root blocks in read(0) beside a parked
  *                             worker until the harness writes one byte. Its
@@ -107,6 +109,8 @@ static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
                      : "memory");
     return x0;
 }
+
+#include "a64_observe_root_read.h"
 
 static __attribute__((noreturn)) void die(u64 code) {
     sys1(NR_EXIT_GROUP, code);
@@ -207,8 +211,10 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         run_a_little();
         sys1(NR_EXIT_GROUP, 7);
     } else if (m == MODE_READ_EXIT) {
-        wait_while(&released, 0);
-        run_a_little();
+        int unseen = observe_root_in_stdin_read();
+        if (unseen != 0) {
+            die(24 + (u64)unseen);
+        }
         sys1(NR_EXIT_GROUP, 9);
     } else if (m == MODE_LEADER_EXIT) {
         wait_while(&released, 0);
@@ -254,7 +260,7 @@ static void join_worker(void) {
         }
         i64 r = sys4(NR_FUTEX, (u64)&worker_tid, FUTEX_WAIT, tid, 0);
         if (r != 0 && r != -EAGAIN && r != -EINTR) {
-            die(24);
+            die(28);
         }
     }
 }
@@ -320,7 +326,6 @@ static int run(const char *name) {
     }
     char c = 0;
     if (m == MODE_READ_EXIT) {
-        store_and_wake(&released, 1);
         (void)sys3(NR_READ, 0, (u64)&c, 1);
         die(46);
     }
