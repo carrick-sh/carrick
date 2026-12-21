@@ -5458,13 +5458,11 @@ mod overlay_dispatch_tests {
         }
         impl CurrentMmMemory for SharedFileWord {}
 
-        // SAFETY: all-zero is the empty zone state; leaked for `with_test_zone`.
-        let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
-            let ptr =
-                std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>());
-            assert!(!ptr.is_null());
-            &*ptr.cast()
-        };
+        // `with_test_zone` takes a zone that lives as long as the process.
+        // SAFETY: all-zero is the empty zone state.
+        let zone = carrick_test_support::ZeroedBox::leak(unsafe {
+            carrick_test_support::ZeroedBox::<carrick_el1_abi::ZoneTables>::new_zeroed()
+        });
 
         let identity = carrick_guest_mem::SharedFutexFileIdentity {
             device: 17,
