@@ -511,7 +511,7 @@ impl SyscallDispatcher {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> carrick_hal::UntouchedPageAccess {
+    ) -> Result<bool, ReservationBusy> {
         let page = page_floor(page, self.linux_page_size());
         let mem_authority = self.mem();
         let mem = mem_authority.lock();
@@ -522,7 +522,7 @@ impl SyscallDispatcher {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> carrick_hal::ArmedFirstTouchAccess {
+    ) -> Result<carrick_hal::ArmedFirstTouchAccess, ReservationBusy> {
         let page_size = self.linux_page_size();
         let page = page_floor(page, page_size);
         let mem_authority = self.mem();
@@ -548,33 +548,25 @@ fn mem_untouched_page_permits(
     mem: &super::MemState,
     page: u64,
     access: carrick_mmu_core::aarch64::LeafAccess,
-) -> carrick_hal::UntouchedPageAccess {
-    use carrick_hal::UntouchedPageAccess;
+) -> Result<bool, ReservationBusy> {
     match mem.try_first_touch_owner(page) {
-        Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
-            if mem
-                .root_armed_prot(&mapping, incarnation, page)
-                .is_some_and(|prot| {
-                    prot.contains(match access {
-                        carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
-                        carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
-                        carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
-                    })
+        Ok(FirstTouchOwner::Root(mapping, incarnation)) => Ok(mem
+            .root_armed_prot(&mapping, incarnation, page)
+            .is_some_and(|prot| {
+                prot.contains(match access {
+                    carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
+                    carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
+                    carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
                 })
-            {
-                UntouchedPageAccess::Permitted
-            } else {
-                UntouchedPageAccess::Denied
-            }
-        }
+            })),
         Ok(FirstTouchOwner::Host)
             if access == carrick_mmu_core::aarch64::LeafAccess::Read
                 && mem.venue_move_source_covers(page) =>
         {
-            UntouchedPageAccess::Permitted
+            Ok(true)
         }
-        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) => UntouchedPageAccess::Denied,
-        Err(RootAccessRefusal::Busy(busy)) => UntouchedPageAccess::Busy(busy.wait),
+        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) => Ok(false),
+        Err(RootAccessRefusal::Busy(busy)) => Err(busy),
         Err(refusal) => super::anonymous::broken_root("a first-touch observation", refusal),
     }
 }
@@ -584,7 +576,7 @@ fn mem_armed_first_touch_access(
     page: u64,
     page_size: u64,
     access: carrick_mmu_core::aarch64::LeafAccess,
-) -> carrick_hal::ArmedFirstTouchAccess {
+) -> Result<carrick_hal::ArmedFirstTouchAccess, ReservationBusy> {
     use carrick_core_abi::mm::ReservationNodeFlags;
     use carrick_hal::ArmedFirstTouchAccess;
     let needed = match access {
@@ -593,18 +585,18 @@ fn mem_armed_first_touch_access(
         carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
     };
     if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
-        return ArmedFirstTouchAccess::Denied;
+        return Ok(ArmedFirstTouchAccess::Denied);
     }
     let (prot, root_is_private_anon) = match mem.try_first_touch_owner(page) {
         Ok(FirstTouchOwner::Host) => {
             let Some(prot) = mem.resident_fault_ranges.prot_for_page(page) else {
-                return ArmedFirstTouchAccess::Denied;
+                return Ok(ArmedFirstTouchAccess::Denied);
             };
             (prot, true)
         }
         Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
             let Some(prot) = mem.root_armed_prot(&mapping, incarnation, page) else {
-                return ArmedFirstTouchAccess::Denied;
+                return Ok(ArmedFirstTouchAccess::Denied);
             };
             let private_anon = mapping.anonymous
                 && mapping.flags.contains(ReservationNodeFlags::PRIVATE)
@@ -612,12 +604,12 @@ fn mem_armed_first_touch_access(
                 && mapping.host_backing.is_none();
             (prot, private_anon)
         }
-        Ok(FirstTouchOwner::Unmapped) => return ArmedFirstTouchAccess::Denied,
-        Err(RootAccessRefusal::Busy(busy)) => return ArmedFirstTouchAccess::Busy(busy.wait),
+        Ok(FirstTouchOwner::Unmapped) => return Ok(ArmedFirstTouchAccess::Denied),
+        Err(RootAccessRefusal::Busy(busy)) => return Err(busy),
         Err(refusal) => super::anonymous::broken_root("an armed first-touch observation", refusal),
     };
     if !prot.contains(needed) {
-        return ArmedFirstTouchAccess::Denied;
+        return Ok(ArmedFirstTouchAccess::Denied);
     }
     if access == carrick_mmu_core::aarch64::LeafAccess::Read {
         let end = page.saturating_add(page_size);
@@ -652,10 +644,10 @@ fn mem_armed_first_touch_access(
                 .iter()
                 .any(|range| range.start().raw() < end && range.end().raw() > page);
         if root_is_private_anon && !is_shared && !is_file_or_special {
-            return ArmedFirstTouchAccess::PrivateZero;
+            return Ok(ArmedFirstTouchAccess::PrivateZero);
         }
     }
-    ArmedFirstTouchAccess::LiveBacking
+    Ok(ArmedFirstTouchAccess::LiveBacking)
 }
 
 struct SingleCarrierFirstTouchAuthority {
@@ -724,25 +716,29 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<carrick_hal::UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<
+        Result<bool, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let page = page_floor(page, self.page_size);
         let mem = self.mm.lock();
-        Ok(mem_untouched_page_permits(&mem, page, access))
+        Ok(mem_untouched_page_permits(&mem, page, access).map_err(|busy| busy.wait))
     }
 
     fn host_armed_first_touch_access(
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<carrick_hal::ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<
+        Result<carrick_hal::ArmedFirstTouchAccess, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let page = page_floor(page, self.page_size);
         let mem = self.mm.lock();
-        Ok(mem_armed_first_touch_access(
-            &mem,
-            page,
-            self.page_size,
-            access,
-        ))
+        Ok(
+            mem_armed_first_touch_access(&mem, page, self.page_size, access)
+                .map_err(|busy| busy.wait),
+        )
     }
 
     fn commit_host_first_touch(

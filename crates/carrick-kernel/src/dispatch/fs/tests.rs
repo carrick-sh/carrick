@@ -17852,7 +17852,9 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
     };
     let req = SyscallRequest::new(63, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
     let reporter = CompatReporter::default();
-    let first = dispatcher.dispatch(&root, req, &mut mem, &reporter).unwrap();
+    let first = dispatcher
+        .dispatch(&root, req, &mut mem, &reporter)
+        .unwrap();
     assert_eq!(
         first,
         DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
@@ -17863,8 +17865,14 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         1,
         "SYS_READ Busy must not fall through to deliver_writable_prefix"
     );
-    assert_eq!(host_offset(raw_fd), 0, "SYS_READ Busy must rewind host fd offset");
-    let second = dispatcher.dispatch(&root, req, &mut mem, &reporter).unwrap();
+    assert_eq!(
+        host_offset(raw_fd),
+        0,
+        "SYS_READ Busy must rewind host fd offset"
+    );
+    let second = dispatcher
+        .dispatch(&root, req, &mut mem, &reporter)
+        .unwrap();
     assert_eq!(second, DispatchOutcome::Returned { value: 64 });
     let got: Vec<u8> = (0..64).map(|i| mem.data[&(buf + i)]).collect();
     assert_eq!(got, payload);
@@ -17901,7 +17909,8 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         data: std::collections::BTreeMap::new(),
     };
     let authority = super::WaitFdAuthority::internal(super::InternalWaitKind::HostReadiness);
-    let first = super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority.clone());
+    let first =
+        super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority.clone());
     assert_eq!(
         first,
         DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
