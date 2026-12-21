@@ -1821,4 +1821,137 @@ mod zero_tests {
             Err(MemoryError::HostMap(_))
         ));
     }
+
+    #[test]
+    fn read_bytes_prefix_paged_whole_range_first_and_never_returns_partial_continuation() {
+        use std::cell::RefCell;
+
+        #[derive(Debug)]
+        struct RangeReceipt {
+            address: u64,
+            length: usize,
+        }
+
+        struct OwnerLikeMem {
+            buf: Vec<u8>,
+            calls: RefCell<Vec<(u64, usize)>>,
+            whole_range_result: RefCell<Option<Result<Vec<u8>, MemoryError>>>,
+            suspend_page: RefCell<Option<u64>>,
+            unmapped_page: Option<u64>,
+        }
+
+        fn make_suspension(address: u64, length: usize) -> MemoryError {
+            let handle = unsafe {
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    core::num::NonZeroU64::new(1).unwrap(),
+                    carrick_el1_abi::ReservationMm::new(2).unwrap(),
+                    core::num::NonZeroU64::new(3).unwrap(),
+                )
+            };
+            let wait = unsafe {
+                carrick_el1_abi::PortalOwnerWait::from_owner(
+                    handle,
+                    carrick_el1_abi::PortalWaitCause::Editor,
+                    7,
+                )
+            };
+            MemoryError::ReadSuspended(Box::new(MemoryReadSuspension {
+                wait: MemoryReadWait::Owner(wait),
+                continuation: OwnedReadContinuation::new(RangeReceipt { address, length }),
+            }))
+        }
+
+        impl GuestMemory for OwnerLikeMem {
+            fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                self.calls.borrow_mut().push((address, length));
+                if length > 4096
+                    && let Some(res) = self.whole_range_result.borrow_mut().take()
+                {
+                    return res;
+                }
+                if self.suspend_page.borrow().as_ref() == Some(&address) {
+                    return Err(make_suspension(address, length));
+                }
+                if let Some(bad) = self.unmapped_page
+                    && address <= bad
+                    && address.saturating_add(length as u64) > bad
+                {
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+                let start = address as usize;
+                self.buf
+                    .get(start..start + length)
+                    .map(|s| s.to_vec())
+                    .ok_or(MemoryError::OutOfBounds { address, length })
+            }
+            fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+                unreachable!()
+            }
+        }
+
+        let mut buf = vec![b'A'; 4096];
+        buf.extend(vec![b'B'; 4096]);
+
+        // 1. Whole-range suspension propagates directly with full-range continuation.
+        let mem = OwnerLikeMem {
+            buf: buf.clone(),
+            calls: RefCell::new(Vec::new()),
+            whole_range_result: RefCell::new(Some(Err(make_suspension(3, 4093 + 64)))),
+            suspend_page: RefCell::new(Some(4096)),
+            unmapped_page: None,
+        };
+        let err = read_bytes_prefix_paged(&mem, 3, 4093 + 64).unwrap_err();
+        let MemoryError::ReadSuspended(suspension) = err else {
+            panic!("expected ReadSuspended, got {err:?}");
+        };
+        let receipt = suspension.continuation.take::<RangeReceipt>().unwrap();
+        assert_eq!((receipt.address, receipt.length), (3, 4093 + 64));
+        assert_eq!(mem.calls.borrow().as_slice(), &[(3, 4093 + 64)]);
+
+        // 2. Whole-range OutOfBounds falls back to paging; if page 1 races into
+        //    ReadSuspended, return the readable page-0 prefix instead of a
+        //    page-1-only continuation or dropping page 0.
+        let mem = OwnerLikeMem {
+            buf: buf.clone(),
+            calls: RefCell::new(Vec::new()),
+            whole_range_result: RefCell::new(Some(Err(MemoryError::OutOfBounds {
+                address: 3,
+                length: 4093 + 64,
+            }))),
+            suspend_page: RefCell::new(Some(4096)),
+            unmapped_page: Some(4096),
+        };
+        let got = read_bytes_prefix_paged(&mem, 3, 4093 + 64).unwrap();
+        assert_eq!(got, vec![b'A'; 4093]);
+
+        // 3. Whole-range OutOfBounds falls back to paging; if page 0 races into
+        //    ReadSuspended on a multi-page read, retry whole-range rather than
+        //    returning a page-0-only continuation.
+        let mem = OwnerLikeMem {
+            buf,
+            calls: RefCell::new(Vec::new()),
+            whole_range_result: RefCell::new(Some(Err(MemoryError::OutOfBounds {
+                address: 3,
+                length: 4093 + 64,
+            }))),
+            suspend_page: RefCell::new(Some(3)),
+            unmapped_page: None,
+        };
+        // Re-running whole-range after page-0 suspend sees no scripted OOB and
+        // succeeds with the full 4157-byte buffer rather than truncating to 4093.
+        let err_or_ok = read_bytes_prefix_paged(&mem, 3, 4093 + 64);
+        match err_or_ok {
+            Ok(bytes) => assert_eq!(bytes.len(), 4093 + 64),
+            Err(MemoryError::ReadSuspended(s)) => {
+                let r = s.continuation.take::<RangeReceipt>().unwrap();
+                assert_eq!((r.address, r.length), (3, 4093 + 64));
+            }
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+        assert!(
+            mem.calls.borrow().iter().filter(|&&(a, l)| a == 3 && l == 4093 + 64).count() >= 2,
+            "page-0 suspension must retry the whole range: {:?}",
+            mem.calls.borrow()
+        );
+    }
 }
