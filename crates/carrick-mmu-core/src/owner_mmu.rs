@@ -16,6 +16,15 @@ pub enum OwnerMmuRefusal {
     ExecutableCow,
 }
 
+/// The Linux permission a shared mapping gives a page a fork child
+/// publishes for it ([`OwnerForkMmu::share_absent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedLeafAccess {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
 /// ISA hooks contain no reservation, permit, frame inventory or fault policy.
 /// The caller holds the exact owner editor and supplies its admitted root.
 pub trait OwnerMmu {
@@ -80,6 +89,14 @@ pub trait OwnerForkMmu: OwnerMmu {
     /// address spaces have none answer `false`.
     fn is_reservation_placeholder(_word: u64) -> bool {
         false
+    }
+    /// The leaf a fork child shares for an absent, unowned terminal inside
+    /// a shared mapping whose pages are its parent's own outputs (#3415):
+    /// the same output, published valid with the mapping's `access`. `None`
+    /// keeps the word as it is: this ISA builds no such word, it records no
+    /// output, or `access` grants nothing to publish.
+    fn share_absent(_word: u64, _access: SharedLeafAccess) -> Option<u64> {
+        None
     }
     fn is_owned_resident(word: u64) -> bool;
     fn is_writable_user(word: u64) -> bool;
