@@ -3,10 +3,15 @@
 #
 # Runs `soft_run_user_copy_fault_paths_match_native` (via `just test-soft-a64-runtime`,
 # `CARRICK_SOFT_A64_TESTS=a64_soft_run`) against:
-#   - `par_inverted`: invert `PAR_EL1.F` check (`par & 1 != 0` -> `par & 1 == 0`); must FAIL.
-#   - `drop_page_reprobe`: drop the 4 KiB page-boundary split/re-probe
-#     (`let page_rem = 4096 - (cur_user as usize & 4095);` -> `let page_rem = len - offset;`);
-#     must FAIL on S4 (`rt_sigreturn` upper page PROT_NONE read via AP_PRIV_RO, exit 83).
+#   - `par_inverted`: invert `PAR_EL1.F` check (`par & 1 != 0` -> `par & 1 == 0`); must FAIL
+#     at W0 (`FAIL W0_write got=-14 want=4157`).
+#   - `drop_page_reprobe_and_validator`: drop the 4 KiB page-boundary step in both
+#     `copy_user_guarded_pages` (`file.rs`) and `HardwareValidator::checked_bytes`
+#     (`file.rs`); must FAIL on S4 (`rt_sigreturn` upper page PROT_NONE read via
+#     AP_PRIV_RO, exit 83). Note: dropping `copy_user_guarded_pages`'s split alone
+#     survived in run 50719529410 because `ValidatedCopy::copy_in_diagnosed`
+#     already probes every 4 KiB page via `HardwareValidator::checked_bytes`
+#     before calling `copy_from_user_guarded` (defense in depth against TOCTOU).
 #   - `ldtr_sttr_control`: route every chunk through `copy_small` (the LDTR/STTR path
 #     from main); must PASS, confirming unchanged behavior vs main.
 #
@@ -93,17 +98,44 @@ run_control() {
     echo "PASS control $name"
 }
 
+run_mutant_multi() {
+    local name="$1" expected_re="$2"
+    shift 2
+    local log="$LOG_DIR/$name.log"
+    echo "=== Mutant: $name ==="
+    while [ "$#" -ge 2 ]; do
+        mutate "$1" "$2"
+        shift 2
+    done
+    local rc=0
+    run_case "$name" || rc=$?
+    restore
+    if [ "$rc" -eq 0 ]; then
+        echo "SURVIVED $name ($TEST_NAME passed; log: $log)" >&2
+        exit 1
+    fi
+    local matched
+    if ! matched=$(grep -E -m 1 -- "$expected_re" "$log"); then
+        echo "WRONG-REASON $name (exited $rc without /$expected_re/; log: $log)" >&2
+        tail -n 60 "$log" >&2 || true
+        exit 1
+    fi
+    echo "KILLED $name (rc=$rc, matched: $matched)"
+}
+
 run_mutant \
     par_inverted \
     $'if par & 1 != 0 {\n            return false;\n        }' \
     $'if par & 1 == 0 {\n            return false;\n        }' \
     "FAIL W0_write got=-14 want=4157"
 
-run_mutant \
-    drop_page_reprobe \
+run_mutant_multi \
+    drop_page_reprobe_and_validator \
+    "FAIL S4_status got=21248 want=11" \
     "let page_rem = 4096 - (cur_user as usize & 4095);" \
     "let page_rem = len - offset;" \
-    "FAIL S4_status got=21248 want=11"
+    "checked += core::cmp::min(len - checked, 4096 - (cur_va as usize & 4095));" \
+    "checked = len;"
 
 run_control \
     ldtr_sttr_control \
