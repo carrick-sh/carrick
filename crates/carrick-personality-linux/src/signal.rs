@@ -116,6 +116,43 @@ impl<T> PendingSignals<T> {
         Some(PendingEntry { signal, info })
     }
 
+    /// Move every pending entry into `destination`, keeping standard-signal
+    /// coalescing (`destination` retains its first instance when already
+    /// pending) and placing realtime instances ahead of newer entries already
+    /// queued in `destination` while preserving FIFO order.
+    pub fn prepend_into(&mut self, destination: &mut Self) {
+        for (signal, mut slot) in core::mem::take(&mut self.standard) {
+            if let Some(info) = slot.take() {
+                let _ = destination.enqueue(signal, info);
+            }
+        }
+        for (signal, mut queue) in core::mem::take(&mut self.realtime) {
+            if queue.is_empty() {
+                continue;
+            }
+            match destination
+                .realtime
+                .binary_search_by_key(&signal, |(s, _)| *s)
+            {
+                Ok(index) => {
+                    let count = queue.len();
+                    let dest_queue = &mut destination.realtime[index].1;
+                    while let Some(info) = queue.pop_back() {
+                        dest_queue.push_front(info);
+                    }
+                    destination.count += count;
+                }
+                Err(index) => {
+                    destination.count += queue.len();
+                    destination.realtime.insert(index, (signal, queue));
+                }
+            }
+            destination.present = destination.present.with(signal);
+        }
+        self.present = SignalSet::EMPTY;
+        self.count = 0;
+    }
+
     /// Discard all selected instances (ignore installation/job control).
     /// Work depends on at most 64 signal keys, never queued payload population
     /// except destruction of the discarded payloads themselves.

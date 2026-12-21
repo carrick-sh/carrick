@@ -39,10 +39,70 @@ impl<S: BlockedMaskSource + ?Sized> BlockedMaskSource for Arc<S> {
 use alloc::vec::Vec;
 use carrick_personality_linux::signal::PendingSignals;
 
+/// Per-member pending signal queues separated by ownership origin (#3981).
+///
+/// Signals in `private` are thread-directed (`tkill`, `tgkill`, thread-scope
+/// external ingress, forced faults) and are discarded when the member retires.
+/// Signals in `reserved_process` originated from process-scope external events
+/// temporarily claimed by this member for wait-interruption priority; they
+/// move back into the shared process inbox on retirement or exec survivor
+/// cleanup rather than being discarded.
+struct MemberPendingSignals<T> {
+    private: PendingSignals<T>,
+    reserved_process: PendingSignals<T>,
+}
+
+impl<T> Default for MemberPendingSignals<T> {
+    fn default() -> Self {
+        Self {
+            private: PendingSignals::default(),
+            reserved_process: PendingSignals::default(),
+        }
+    }
+}
+
+impl<T> MemberPendingSignals<T> {
+    fn present(&self) -> SignalSet {
+        self.private
+            .present()
+            .union(self.reserved_process.present())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.private.is_empty() && self.reserved_process.is_empty()
+    }
+
+    /// Pick the lowest pending signal across `private`, `reserved_process`,
+    /// and `inbox`, breaking same-number ties `private <= reserved_process <=
+    /// inbox`.
+    fn take_with_inbox(
+        &mut self,
+        inbox: &mut PendingSignals<T>,
+        selected: SignalSet,
+    ) -> Option<carrick_personality_linux::signal::PendingDelivery<T>> {
+        let reserved_lowest = self.reserved_process.present().intersect(selected).lowest();
+        let inbox_lowest = inbox.present().intersect(selected).lowest();
+        let prefer_reserved = match (reserved_lowest, inbox_lowest) {
+            (Some(_), None) => true,
+            (Some(r), Some(p)) if r <= p => true,
+            _ => false,
+        };
+        if prefer_reserved {
+            carrick_personality_linux::signal::take_pending(
+                &mut self.private,
+                &mut self.reserved_process,
+                selected,
+            )
+        } else {
+            carrick_personality_linux::signal::take_pending(&mut self.private, inbox, selected)
+        }
+    }
+}
+
 struct SignalResources<'a, T> {
     actions: ActionTable,
     inbox: SignalInbox<TaskKey, T>,
-    thread_pending: Vec<(carrick_sched_core::RecordRef, PendingSignals<T>)>,
+    member_pending: Vec<(carrick_sched_core::RecordRef, MemberPendingSignals<T>)>,
     forced_faults: Vec<(carrick_sched_core::RecordRef, Signal)>,
     projections: Vec<(
         carrick_sched_core::RecordRef,
@@ -51,43 +111,46 @@ struct SignalResources<'a, T> {
 }
 
 impl<T> SignalResources<'_, T> {
-    fn thread_pending_set(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
-        self.thread_pending
+    fn member_pending_set(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
+        self.member_pending
             .binary_search_by_key(&record, |(record, _)| *record)
             .map_or(SignalSet::EMPTY, |index| {
-                self.thread_pending[index].1.present()
+                self.member_pending[index].1.present()
             })
     }
-    fn thread_pending_mut(
+    fn member_pending_mut(
         &mut self,
         record: carrick_sched_core::RecordRef,
-    ) -> &mut PendingSignals<T> {
+    ) -> &mut MemberPendingSignals<T> {
         let index = match self
-            .thread_pending
+            .member_pending
             .binary_search_by_key(&record, |(record, _)| *record)
         {
             Ok(index) => index,
             Err(index) => {
-                self.thread_pending
-                    .insert(index, (record, PendingSignals::default()));
+                self.member_pending
+                    .insert(index, (record, MemberPendingSignals::default()));
                 index
             }
         };
-        &mut self.thread_pending[index].1
+        &mut self.member_pending[index].1
     }
-    fn take_thread_pending(&mut self, record: carrick_sched_core::RecordRef) -> PendingSignals<T> {
-        self.thread_pending
-            .binary_search_by_key(&record, |(record, _)| *record)
-            .map(|index| self.thread_pending.remove(index).1)
-            .unwrap_or_default()
-    }
-    fn restore_thread_pending(
+    fn take_member_pending(
         &mut self,
         record: carrick_sched_core::RecordRef,
-        pending: PendingSignals<T>,
+    ) -> MemberPendingSignals<T> {
+        self.member_pending
+            .binary_search_by_key(&record, |(record, _)| *record)
+            .map(|index| self.member_pending.remove(index).1)
+            .unwrap_or_default()
+    }
+    fn restore_member_pending(
+        &mut self,
+        record: carrick_sched_core::RecordRef,
+        pending: MemberPendingSignals<T>,
     ) {
         if !pending.is_empty() {
-            *self.thread_pending_mut(record) = pending;
+            *self.member_pending_mut(record) = pending;
         }
     }
 }
@@ -177,7 +240,7 @@ impl<'a, T> SignalShared<'a, T> {
     fn refresh_summary(&self, resources: &SignalResources<'a, T>, update: ProjectionUpdate) {
         let process = resources.inbox.pending().present().bits();
         let mut present = process;
-        for (_, pending) in &resources.thread_pending {
+        for (_, pending) in &resources.member_pending {
             present |= pending.present().bits();
         }
         for (_, signal) in &resources.forced_faults {
@@ -228,7 +291,7 @@ impl<'a, T> SignalShared<'a, T> {
         let Some(projection) = projection.upgrade() else {
             return;
         };
-        let pending = process | resources.thread_pending_set(record).bits();
+        let pending = process | resources.member_pending_set(record).bits();
         projection
             .control
             .replace_from_locked_queue(carrick_el1_abi::PendingSignals(pending));
@@ -316,8 +379,8 @@ impl<T> NativeSignalProjection<'_, T> {
             .projections
             .partition_point(|(current, _)| *current < record);
         state.projections.insert(index, (record, projection));
-        let pending = state.take_thread_pending(previous);
-        state.restore_thread_pending(record, pending);
+        let pending = state.take_member_pending(previous);
+        state.restore_member_pending(record, pending);
         for (current, _) in &mut state.forced_faults {
             if *current == previous {
                 *current = record;
@@ -360,7 +423,7 @@ impl<T> NativeForkSignals<T> {
                 SignalResources {
                     actions: self.actions,
                     inbox: self.inbox,
-                    thread_pending: Vec::new(),
+                    member_pending: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
                 },
@@ -380,7 +443,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 SignalResources {
                     actions: ActionTable::default(),
                     inbox: SignalInbox::new(key),
-                    thread_pending: Vec::new(),
+                    member_pending: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
                 },
@@ -429,16 +492,17 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let selected = SignalSet::EMPTY.with(signal);
             resources.inbox.pending_mut().discard(selected);
             let SignalResources {
-                thread_pending,
+                member_pending,
                 forced_faults,
                 ..
             } = &mut *resources;
-            for (record, pending) in thread_pending.iter_mut() {
+            for (record, pending) in member_pending.iter_mut() {
                 if !forced_faults.contains(&(*record, signal)) {
-                    pending.discard(selected);
+                    pending.private.discard(selected);
                 }
+                pending.reserved_process.discard(selected);
             }
-            thread_pending.retain(|(_, pending)| !pending.is_empty());
+            member_pending.retain(|(_, pending)| !pending.is_empty());
             self.resources
                 .refresh_summary(&resources, ProjectionUpdate::All);
         }
@@ -482,7 +546,10 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         {
             let _ = resources.actions.install(signal, Action::default());
         }
-        resources.thread_pending_mut(tid).enqueue(signal, info);
+        resources
+            .member_pending_mut(tid)
+            .private
+            .enqueue(signal, info);
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::Member(tid));
     }
@@ -521,7 +588,26 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> EnqueueOutcome {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
-        let outcome = res.thread_pending_mut(tid).enqueue(signal, info);
+        let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
+        self.resources
+            .refresh_summary(&res, ProjectionUpdate::Member(tid));
+        outcome
+    }
+    /// Reserve a process-directed external signal on `tid` so the observing
+    /// member retains wait-interruption priority without losing the signal if
+    /// `tid` retires before delivering it (#3981).
+    pub fn enqueue_reserved_process(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        signal: Signal,
+        info: Option<T>,
+    ) -> EnqueueOutcome {
+        self.publish_fatal(signal);
+        let mut res = self.resources.lock();
+        let outcome = res
+            .member_pending_mut(tid)
+            .reserved_process
+            .enqueue(signal, info);
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
         outcome
@@ -546,7 +632,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         if res.actions.action(signal).disposition == Disposition::Ignore {
             return None;
         }
-        let outcome = res.thread_pending_mut(tid).enqueue(signal, info);
+        let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
         Some(outcome)
@@ -554,8 +640,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     pub fn pending_set(&self, tid: carrick_sched_core::RecordRef) -> SignalSet {
         let resources = self.resources.lock();
         let proc = resources.inbox.pending().present();
-        let thread = resources.thread_pending_set(tid);
-        proc.union(thread)
+        let member = resources.member_pending_set(tid);
+        proc.union(member)
     }
     /// Process-directed signals currently queued in the shared inbox.
     pub fn process_pending_set(&self) -> SignalSet {
@@ -649,7 +735,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .inbox
             .pending()
             .present()
-            .union(resources.thread_pending_set(tid));
+            .union(resources.member_pending_set(tid));
         Self::default_terminating_in_present(
             &resources,
             Some(tid),
@@ -699,8 +785,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         is_namespace_init: bool,
     ) -> bool {
         let resources = self.resources.lock();
-        let thread = resources.thread_pending_set(tid);
-        let present = resources.inbox.pending().present().union(thread);
+        let member = resources.member_pending_set(tid);
+        let present = resources.inbox.pending().present().union(member);
         Self::deliverable_in_present(&resources, present, blocked, is_namespace_init)
             || resources.forced_faults.iter().any(|(id, _)| *id == tid)
     }
@@ -747,7 +833,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .inbox
             .pending()
             .present()
-            .union(resources.thread_pending_set(tid));
+            .union(resources.member_pending_set(tid));
         let forced = resources
             .forced_faults
             .iter()
@@ -772,7 +858,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> Option<(Signal, Option<T>, Action, bool)> {
         loop {
             let mut resources = self.resources.lock();
-            let mut thread_pending = resources.take_thread_pending(tid);
+            let mut member_pending = resources.take_member_pending(tid);
             let forced = resources
                 .forced_faults
                 .iter()
@@ -781,17 +867,13 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .inbox
                 .pending()
                 .present()
-                .union(thread_pending.present());
+                .union(member_pending.present());
             // This lane has no process stop/wait-event custody yet; the
             // selection preserves default stops for that owner instead of
             // consuming a silent no-op.
             let unblocked = checkpoint_selection(&resources.actions, present, forced, blocked);
-            let delivery = carrick_personality_linux::signal::take_pending(
-                &mut thread_pending,
-                resources.inbox.pending_mut(),
-                unblocked,
-            );
-            resources.restore_thread_pending(tid, thread_pending);
+            let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), unblocked);
+            resources.restore_member_pending(tid, member_pending);
             self.resources
                 .refresh_summary(&resources, ProjectionUpdate::Member(tid));
             let delivery = delivery?;
@@ -830,25 +912,28 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         set: SignalSet,
     ) -> Option<(Signal, Option<T>)> {
         let mut resources = self.resources.lock();
-        let mut thread_pending = resources.take_thread_pending(tid);
-        let delivery = {
-            let proc_pending = resources.inbox.pending_mut();
-            carrick_personality_linux::signal::take_pending(&mut thread_pending, proc_pending, set)
-        };
-        resources.restore_thread_pending(tid, thread_pending);
+        let mut member_pending = resources.take_member_pending(tid);
+        let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), set);
+        resources.restore_member_pending(tid, member_pending);
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::Member(tid));
         let delivery = delivery?;
         Some((delivery.entry.signal, delivery.entry.info))
     }
     /// Discard a retiring member's thread-directed pending signals and forced
-    /// faults through the existing projection custody while keeping
-    /// process-directed signals with the group (#3981), returning the
-    /// remaining process-directed pending set so the caller can re-offer it
-    /// to live siblings.
+    /// faults through the existing projection custody, while moving any
+    /// process-directed external signals reserved on that member back into
+    /// the shared process inbox (#3981). Returns the remaining process-directed
+    /// pending set so the caller can re-offer it to live siblings.
     pub fn discard_thread_pending(&self, tid: carrick_sched_core::RecordRef) -> SignalSet {
         let mut resources = self.resources.lock();
-        let _ = resources.take_thread_pending(tid);
+        let mut removed = resources.take_member_pending(tid);
+        drop(removed.private);
+        if !removed.reserved_process.is_empty() {
+            removed
+                .reserved_process
+                .prepend_into(resources.inbox.pending_mut());
+        }
         resources.forced_faults.retain(|(record, _)| *record != tid);
         resources
             .projections
@@ -864,10 +949,21 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     pub fn reset_for_exec_survivor(&self, survivor: carrick_sched_core::RecordRef) {
         let mut res = self.resources.lock();
         res.actions = res.actions.clone_for_exec();
-        res.thread_pending.retain(|(record, _)| *record == survivor);
+        let previous = core::mem::take(&mut res.member_pending);
+        for (record, mut pending) in previous {
+            if record == survivor {
+                res.member_pending.push((record, pending));
+            } else if !pending.reserved_process.is_empty() {
+                pending
+                    .reserved_process
+                    .prepend_into(res.inbox.pending_mut());
+            }
+        }
         res.forced_faults.retain(|(record, _)| *record == survivor);
         res.projections
             .retain(|(record, projection)| *record == survivor && projection.strong_count() != 0);
+        self.resources
+            .refresh_summary(&res, ProjectionUpdate::Member(survivor));
     }
     pub fn pending_count(&self) -> usize {
         self.resources.lock().inbox.pending().len()
@@ -1346,6 +1442,152 @@ mod tests {
                 .iter()
                 .any(|(record, _)| *record == leaver)
         );
+    }
+
+    #[test]
+    fn discard_thread_pending_moves_reserved_process_to_inbox_and_drops_private() {
+        let leaver_control = carrick_el1_abi::ThreadControlSlot::new();
+        let survivor_control = carrick_el1_abi::ThreadControlSlot::new();
+        let task = key(41, 11);
+        let signals = fresh::<u32>(task);
+        let leaver = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(1).unwrap(),
+            incarnation: 1,
+        };
+        let survivor = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(2).unwrap(),
+            incarnation: 1,
+        };
+        let leaver_rehomed = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(3).unwrap(),
+            incarnation: 1,
+        };
+        let leaver_proj = signals.project_member(
+            leaver,
+            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
+                carrick_core::lifecycle::MemberControlCustody::retain(&leaver_control).unwrap(),
+            ))
+            .unwrap(),
+        );
+        let _survivor_proj = signals.project_member(
+            survivor,
+            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
+                carrick_core::lifecycle::MemberControlCustody::retain(&survivor_control).unwrap(),
+            ))
+            .unwrap(),
+        );
+        let usr1 = Signal::from_number(10).unwrap();
+        let usr2 = Signal::from_number(12).unwrap();
+        let sigint = Signal::from_number(2).unwrap();
+        let rt = Signal::from_number(34).unwrap();
+
+        // Same-number SIGALRM in both private and reserved_process; private must
+        // be discarded while reserved_process survives with its info.
+        signals.enqueue_thread(leaver, Signal::ALRM, Some(1));
+        signals.enqueue_reserved_process(leaver, Signal::ALRM, Some(2));
+        // Distinct private signal (SIGUSR1) is discarded; reserved SIGINT moves.
+        signals.enqueue_thread(leaver, usr1, Some(3));
+        signals.enqueue_reserved_process(leaver, sigint, Some(4));
+        // Standard signal already in inbox (SIGUSR2) coalesces with reserved.
+        signals.enqueue(task, usr2, Some(5)).unwrap();
+        signals.enqueue_reserved_process(leaver, usr2, Some(6));
+        // RT FIFO: reserved entries (7, 8) precede newer inbox entry (9);
+        // private RT entry (10) is discarded.
+        signals.enqueue_reserved_process(leaver, rt, Some(7));
+        signals.enqueue_reserved_process(leaver, rt, Some(8));
+        signals.enqueue(task, rt, Some(9)).unwrap();
+        signals.enqueue_thread(leaver, rt, Some(10));
+        // Ignored signal discards reserved_process too.
+        let hup = Signal::from_number(1).unwrap();
+        signals.enqueue_reserved_process(leaver, hup, Some(11));
+        signals
+            .install_action(
+                task,
+                hup,
+                Action {
+                    disposition: Disposition::Ignore,
+                    ..Action::default()
+                },
+            )
+            .unwrap();
+        assert!(!signals.pending_set(leaver).contains(hup));
+        // Rehome carries reserved_process with the member.
+        leaver_proj.rehome(leaver_rehomed);
+        assert_eq!(
+            signals.process_pending_set(),
+            SignalSet::EMPTY.with(usr2).with(rt)
+        );
+        assert!(signals.pending_set(leaver_rehomed).contains(sigint));
+
+        let remaining = signals.discard_thread_pending(leaver_rehomed);
+        let expected = SignalSet::EMPTY
+            .with(sigint)
+            .with(usr2)
+            .with(Signal::ALRM)
+            .with(rt);
+        assert_eq!(remaining, expected);
+        assert_eq!(signals.process_pending_set(), expected);
+        assert_eq!(
+            survivor_control.pending().load().0,
+            expected.bits(),
+            "moving reserved process signals back to inbox must publish to surviving siblings"
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((sigint, Some(4)))
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((usr2, Some(5)))
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((Signal::ALRM, Some(2)))
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((rt, Some(7)))
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((rt, Some(8)))
+        );
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((rt, Some(9)))
+        );
+        assert!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .is_none()
+        );
+
+        // Exec survivor cleanup moves a non-survivor's reserved_process back
+        // into the shared inbox and drops its private queue.
+        signals.enqueue_thread(leaver_rehomed, usr1, Some(12));
+        signals.enqueue_reserved_process(leaver_rehomed, sigint, Some(13));
+        signals.reset_for_exec_survivor(survivor);
+        assert_eq!(signals.process_pending_set(), SignalSet::EMPTY.with(sigint));
+        assert_eq!(survivor_control.pending().load().0, sigint.bit());
+        assert_eq!(
+            signals
+                .take_deliverable(survivor, SigBlockMask::NONE)
+                .map(|(s, i, _)| (s, i)),
+            Some((sigint, Some(13)))
+        );
+        drop(leaver_proj);
     }
 
     #[test]
