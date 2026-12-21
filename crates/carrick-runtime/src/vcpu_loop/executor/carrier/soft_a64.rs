@@ -545,7 +545,8 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                     }
                 },
                 other => {
-                    let switched_current = zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
+                    let switched_current =
+                        zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
                     (other, switched_current)
                 }
             };
@@ -6571,9 +6572,7 @@ mod idle_boundary_tests {
         use carrick_kernel::kernel::objects::{
             ExecutionGeneration, ExecutorId, MigratableTaskState,
         };
-        use carrick_softcpu_aarch64_host::{
-            SoftSingleProcessConfig, SoftZoneExit, boot_soft_root,
-        };
+        use carrick_softcpu_aarch64_host::{SoftSingleProcessConfig, SoftZoneExit, boot_soft_root};
 
         use super::super::LoadedSeat;
         use super::{SoftA64Stop, SoftA64TaskBinding};
@@ -6634,27 +6633,26 @@ mod idle_boundary_tests {
             loaded_thread: Some(Arc::clone(root_ctx.thread())),
             idle_parked: false,
         };
-        let mut lane =
-            Lane::<SoftA64Seat<FatalWitnessExecutor>, SoftA64TaskBinding> {
-                seat,
-                idle_kick: SoftA64Cpu::<FatalWitnessExecutor>::for_current_thread_kick(),
-                idle_armed: None,
-                completed,
-                loaded_exits: Arc::default(),
-                idle_exits: Arc::default(),
-                total_exits: Arc::default(),
-                max_loaded_exits: 1,
-                max_idle_exits: 1,
-                scheduler: Arc::clone(&scheduler),
-                binding: Some(Arc::clone(&binding)),
-                task: Some(task),
-                loaded_generation: Some(generation),
-                completion_sent: false,
-                #[cfg(feature = "carrier-pool-test-control")]
-                loaded_pre_entry_hook: None,
-                #[cfg(feature = "carrier-pool-test-control")]
-                injected_death: None,
-            };
+        let mut lane = Lane::<SoftA64Seat<FatalWitnessExecutor>, SoftA64TaskBinding> {
+            seat,
+            idle_kick: SoftA64Cpu::<FatalWitnessExecutor>::for_current_thread_kick(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 1,
+            max_idle_exits: 1,
+            scheduler: Arc::clone(&scheduler),
+            binding: Some(Arc::clone(&binding)),
+            task: Some(task),
+            loaded_generation: Some(generation),
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
         let capabilities =
             carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
         let mut service = <SoftA64ExitService as ParkedContextCodec<
@@ -6666,10 +6664,9 @@ mod idle_boundary_tests {
             Arc::default(),
             None,
         ));
-        let reject =
-            |_: Arc<carrick_kernel::kernel::Thread>, _: ExecutionGeneration| -> Result<(), TrapError> {
-                unreachable!("no descendant")
-            };
+        let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                      _: ExecutionGeneration|
+         -> Result<(), TrapError> { unreachable!("no descendant") };
         let mut authority = ExecutionLeaseAuthoritySlot::from(Some(exec_lease));
         let own = carrick_el1_abi::RecordId::from_raw(1).expect("record id 1");
         let switched = carrick_el1_abi::RecordId::from_raw(2).expect("record id 2");
@@ -6752,6 +6749,36 @@ mod idle_boundary_tests {
             failures.is_empty(),
             "EL1 fatal must propagate verbatim on every soft A64 stop shape:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn soft_a64_record_el1_fatal_populates_last_fatal_from_trap_error() {
+        use carrick_hal::TrapError;
+        use carrick_softcpu_aarch64_host::SOFT_A64_EL1_FATAL_PREFIX;
+
+        const DETAIL: &str =
+            "el1::sched switch-in on a stale root: slot=0 mm=1 live=0x30000 expected=0x10000";
+        let plain = TrapError::Hypervisor(format!("{SOFT_A64_EL1_FATAL_PREFIX}{DETAIL}"));
+        super::record_soft_el1_fatal(&plain.to_string());
+        assert_eq!(
+            carrick_fatal::CARRICK_LAST_FATAL.magic,
+            carrick_fatal::CARRICK_FATAL_MAGIC
+        );
+        assert_eq!(carrick_fatal::CARRICK_LAST_FATAL.domain_str(), "el1");
+        assert_eq!(carrick_fatal::CARRICK_LAST_FATAL.message_str(), DETAIL);
+
+        // A non-EL1-fatal error leaves the last recorded fatal untouched.
+        super::record_soft_el1_fatal("hypervisor operation failed: unrelated error");
+        assert_eq!(carrick_fatal::CARRICK_LAST_FATAL.message_str(), DETAIL);
+
+        // A settle_exit failure suffix still preserves the EL1 fatal detail.
+        let with_settle =
+            TrapError::Hypervisor(format!("{plain}; settle_exit=slot 0 unexpected space"));
+        super::record_soft_el1_fatal(&with_settle.to_string());
+        assert_eq!(
+            carrick_fatal::CARRICK_LAST_FATAL.message_str(),
+            format!("{DETAIL}; settle_exit=slot 0 unexpected space")
         );
     }
 }

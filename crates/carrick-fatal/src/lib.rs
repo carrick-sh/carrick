@@ -583,7 +583,8 @@ mod serial_host {
 
     #[test]
     fn record_last_fatal_populates_static_record_without_aborting() {
-        let message = "el1::sched switch-in on a stale root: slot=0 mm=1 live=0x30000 expected=0x10000";
+        let message =
+            "el1::sched switch-in on a stale root: slot=0 mm=1 live=0x30000 expected=0x10000";
         super::record_last_fatal("el1", format_args!("{message}"));
         assert_eq!(super::CARRICK_LAST_FATAL.magic, super::CARRICK_FATAL_MAGIC);
         assert_eq!(super::CARRICK_LAST_FATAL.domain_str(), "el1");
