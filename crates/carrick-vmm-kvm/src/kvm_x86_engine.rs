@@ -811,6 +811,56 @@ fn vmx_segments(s: &kvm_bindings::kvm_sregs, rflags: u64) -> carrick_x86::LongMo
 #[cfg(test)]
 mod vmx_segment_tests {
     use super::*;
+
+    /// A stopped vCPU's image is one `KVM_GET_REGS` plus one `KVM_GET_SREGS`
+    /// for the whole frame, not one ioctl per register (#3113). The fs and gs
+    /// bases are still read on their own, one `KVM_GET_SREGS` each.
+    /// `CarrierCpuIo::read_image` is this call, once per host crossing.
+    #[test]
+    fn snapshot_reads_the_register_file_once() {
+        carrick_test_support::require_kvm!();
+        let mut vm = crate::KvmVm::create_empty().expect("create kvm vm");
+        let mut vcpu = carrick_hal::HvVm::add_vcpu(&mut vm).expect("add vcpu");
+        let layout = crate::cpl0_boot::LAYOUT;
+        carrick_x86::program_longmode_entry(&mut vcpu, layout, 0x1000, 0x2000).expect("long mode");
+        // Every general register differs, so a misplaced one shows; written in
+        // this stop, so a stale mirror of the last exit would show too.
+        let mut regs = vcpu.fd().get_regs().expect("get_regs");
+        let r = &mut regs;
+        for (value, slot) in (0x100..).zip([
+            &mut r.rax, &mut r.rbx, &mut r.rcx, &mut r.rdx, &mut r.rsi, &mut r.rdi, &mut r.rbp,
+            &mut r.rsp, &mut r.r8, &mut r.r9, &mut r.r10, &mut r.r11, &mut r.r12, &mut r.r13,
+            &mut r.r14, &mut r.r15,
+        ]) {
+            *slot = value;
+        }
+        vcpu.fd().set_regs(&regs).expect("set_regs");
+        let sregs = vcpu.fd().get_sregs().expect("get_sregs");
+
+        let before = crate::kvm::test_register_reads();
+        let snapshot = carrick_x86::snapshot(&vcpu).expect("snapshot");
+        let after = crate::kvm::test_register_reads();
+
+        assert_eq!(snapshot.gprs, std::array::from_fn(|i| 0x100 + i as u64));
+        assert_eq!(
+            (snapshot.rip, snapshot.rsp, snapshot.rflags),
+            (regs.rip, regs.rsp, regs.rflags)
+        );
+        assert_eq!(
+            (snapshot.cr0, snapshot.cr3, snapshot.cr4, snapshot.efer),
+            (sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer)
+        );
+        assert_eq!(
+            (snapshot.fs_base, snapshot.gs_base),
+            (sregs.fs.base, sregs.gs.base)
+        );
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            (1, 3),
+            "(KVM_GET_REGS, KVM_GET_SREGS) for one snapshot"
+        );
+    }
+
     #[test]
     fn vmx_restore_user_and_cpl0_segments_are_valid() {
         let layout = BringupLayout {
