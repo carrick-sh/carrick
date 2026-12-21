@@ -590,6 +590,54 @@ fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
     );
 }
 
+/// #3981 / PR #4273 review P0 (soft A64 guest witness): soft A64 advertises
+/// `SignalDelivery::DefaultActionOnly` and `TimerDelivery::Refused`, so a
+/// non-init child sleeps an unblocked sibling in `futex_wait`, a leaver sends
+/// default-action `SIGALRM` via `kill` and raw-exits, and the parent observes
+/// `WTERMSIG == 14` (stdout `S\n`, exit 142).
+#[test]
+fn soft_run_member_raw_exit_with_default_sigalrm_ends_group() {
+    let rootfs = fixture_rootfs(
+        "a64_member_raw_exit_default_sigalrm.S",
+        "member_raw_exit_default_sigalrm",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
+    cmd.args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .env(
+            "CARRICK_RUN_ID",
+            format!("3981-alrm-{}", std::process::id()),
+        )
+        .args(["--", "/member_raw_exit_default_sigalrm"])
+        .stdin(std::process::Stdio::null());
+    let out = Command::from_std(cmd)
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run carrick debug soft-run");
+    let status = out.status.code();
+    let stdout = out.stdout;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let record: serde_json::Value = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        (status, stdout.as_slice()),
+        (Some(142), b"S\n".as_slice()),
+        "default-action SIGALRM on ring thread raw exit diverged: record={record}; stderr={stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft threads did not run in the shared executor pool: {record}"
+    );
+}
+
 /// #4258 L7b.3a witness (c): a forked child leaves by raw `exit(5)` and the
 /// parent's `wait4` reads status 5.
 #[test]

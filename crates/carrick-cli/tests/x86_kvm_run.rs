@@ -1528,6 +1528,54 @@ fn mounted_static_x86_member_raw_exit_with_pending_signals_matches_native() {
     compare_mounted_binary_with_native(&elf, b"P\n", 140, fixture);
 }
 
+/// #3981 acceptance (x86 KVM): a non-last thread-group leader raw-exits with a
+/// process-directed SIGUSR1 pending; the surviving worker's SIGUSR1 handler
+/// runs and finishes the group (native oracle: `H\n`, exit 7).
+#[test]
+fn mounted_static_x86_leader_raw_exit_runs_workers_sigusr1_handler_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_leader_raw_exit_sigusr1_handler.c";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("leader-raw-exit-sigusr1-handler");
+    compile_assembly_with_flags(
+        fixture,
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    compare_mounted_binary_with_native(&elf, b"H\n", 7, fixture);
+}
+
+/// #3981 / PR #4273 review P0 (x86 KVM): a leaver thread unblocks SIGALRM,
+/// arms `setitimer(ITIMER_REAL)`, and raw-exits while a sibling sleeps
+/// interruptibly in `futex_wait` with SIGALRM unblocked. The sibling wakes
+/// with `-EINTR`, runs its handler, and carries the group on (native oracle:
+/// `A\n`, exit 0).
+#[test]
+fn mounted_static_x86_itimer_leaver_raw_exit_wakes_sibling_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_itimer_leaver_raw_exit.c";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("itimer-leaver-raw-exit");
+    compile_assembly_with_flags(
+        fixture,
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    compare_mounted_binary_with_native(&elf, b"A\n", 0, fixture);
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.

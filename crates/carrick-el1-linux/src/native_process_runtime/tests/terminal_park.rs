@@ -4507,3 +4507,564 @@ fn exit_quiesce_fails_closed_when_notifications_missing_with_held_editor_aarch64
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
     >(arm_syscall_words);
 }
+
+#[cfg(test)]
+fn spawn_born_sibling_at<C: super::ProcessContext + 'static>(
+    fixture: &super::NativeSignalFixture<C>,
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    slot_num: u8,
+    pool_index: usize,
+    tid: u32,
+    serial: u64,
+) -> (
+    &'static carrick_el1_abi::CurrentTask,
+    &'static carrick_el1_abi::ThreadControlSlot,
+    carrick_sched_core::SlotId,
+    carrick_sched_core::RecordRef,
+) {
+    use carrick_el1_abi::{BornRecord, EntryIdentity, Lifecycle, ThreadIdentity};
+    use core::sync::atomic::Ordering;
+
+    let slot = carrick_sched_core::SlotId::new(slot_num);
+    let affinity = 1_u64 << slot_num;
+    let zone = fixture.zone;
+    zone.drive(slot, 2, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(
+        slot,
+        1,
+        Some(1),
+        affinity,
+        &carrick_sched_core::OwedPasses::new(),
+    );
+    zone.enter_guest(slot);
+    zone.install_space(slot, 1).unwrap();
+
+    let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+    let birth =
+        carrick_core_abi::BirthSerial::of_task(super::TaskSerial::from_raw_u64(serial).unwrap());
+    let entry = fixture
+        .page
+        .stock(
+            pool_index,
+            EntryIdentity {
+                tid,
+                visible_tid: tid,
+                thread_serial: serial,
+                birth,
+                uid_credit: 0,
+            },
+        )
+        .unwrap();
+    fixture
+        .page
+        .bind_control_address(entry, control as *const _ as u64)
+        .unwrap();
+    control
+        .reset_for_birth(carrick_el1_abi::BlockedMask(0), 0, entry)
+        .unwrap();
+    assert!(control.publish_visible_tid(tid));
+    control.publish_host_birth_identity(
+        carrick_core::terminal::ThreadBirthIdentity::from_parts(
+            carrick_core_abi::EntryTaskKey::from_raw(u64::from(tid)),
+            birth,
+            carrick_core_abi::EntryThreadGeneration::from_raw(serial),
+        )
+        .unwrap(),
+    );
+    let claim = fixture.page.claim(entry).unwrap();
+    fixture
+        .page
+        .record_born(
+            claim,
+            BornRecord {
+                caller_task: 41,
+                caller_serial: 101,
+                clone_flags: 0x0001_0000,
+                clear_child_tid: 0,
+                blocked: carrick_el1_abi::BlockedMask(0),
+            },
+        )
+        .unwrap();
+    fixture.page.thread_born().unwrap();
+    fixture.page.publish(entry).unwrap();
+
+    let task = Box::leak(Box::new(carrick_el1_abi::CurrentTask::new()));
+    task.set(
+        carrick_el1_abi::El1TaskId::from_linux_tid(tid as i32),
+        carrick_core_abi::SnapshotGeneration::from_raw(serial),
+        5,
+    );
+    task.mm.key.store(1, Ordering::Release);
+    task.mm.thread_generation.store(serial, Ordering::Release);
+    task.publish_visible_pid(41);
+    task.publish_root_generation(fixture.address.generation);
+    task.publish_lifecycle(fixture.page as *const _ as u64, control as *const _ as u64);
+    zone.namespace()
+        .with_view(&carrick_sched_core::ShortLockSpin, |ns| {
+            ns.reserve_exact(tid as i32, super::ClaimKind::Thread)
+                .unwrap();
+        });
+
+    let record_id = zone
+        .alloc_record(ThreadIdentity {
+            tid: u64::from(tid),
+            serial,
+            mm: 1,
+            file_table: 5,
+            generation: serial,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity,
+            lifecycle_page: fixture.page as *const _ as u64,
+            control_slot: control as *const _ as u64,
+        })
+        .unwrap();
+    assert!(zone.mark_native_owned(record_id));
+    // SAFETY: newly allocated unpublished fixture record.
+    unsafe {
+        *zone.record(record_id).ctx_mut() = make_words(fixture.address);
+    }
+    assert!(
+        zone.requeue_preempted(slot, record_id, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(
+        zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
+        record_id
+    );
+    let record = zone.record_ref(record_id);
+    control.bind_zone_record(record);
+    fixture
+        .registry
+        .register_thread(
+            BornInZoneSource { zone, slot },
+            task,
+            fixture.address,
+            fixture.page,
+            control,
+        )
+        .unwrap();
+    assert!(zone.mark_native_owned(record_id));
+    (task, control, slot, record)
+}
+
+#[cfg(test)]
+fn park_member_in_futex<C: super::ProcessContext + 'static>(
+    fixture: &super::NativeSignalFixture<C>,
+    task: &'static carrick_el1_abi::CurrentTask,
+    slot: carrick_sched_core::SlotId,
+    record: carrick_sched_core::RecordRef,
+    word: &core::sync::atomic::AtomicU32,
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) -> u32 {
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot,
+    };
+    let binding = crate::common_entry::execution_binding(task);
+    let start = carrick_core::entry::prepare_handoff(binding, source, record.id).unwrap();
+    let address = word.as_ptr() as u64;
+    let guard = fixture
+        .zone
+        .lock(
+            super::ZoneTables::<C>::bucket_of_with_context(1, address),
+            &carrick_sched_core::BoundedSpin(1000),
+        )
+        .unwrap();
+    let seq = fixture.zone.next_seq(record.id);
+    // SAFETY: the record is owned on `slot` until the guarded park CAS below.
+    unsafe {
+        *fixture.zone.record(record.id).ctx_mut() = make_words(fixture.address);
+    }
+    fixture
+        .zone
+        .enqueue(&guard, record.id, seq, 1, address, u32::MAX, 0)
+        .unwrap();
+    let _receipt = carrick_core::entry::publish_handoff_park(
+        start,
+        &guard,
+        carrick_core_abi::EntryRecordGeneration(seq),
+        &carrick_sched_core::OwedPasses::new(),
+    )
+    .unwrap();
+    drop(guard);
+    assert_eq!(fixture.zone.record(record.id).entry_count(), 1);
+    assert_eq!(
+        fixture.zone.record(record.id).claim(),
+        carrick_sched_core::Claim::Parked { seq }
+    );
+    seq
+}
+
+/// #3981 / PR #4273 review P0: when `serve_process_alarms` (`ITIMER_REAL`)
+/// enqueues a process-directed `SIGALRM` and interrupts only its chosen target
+/// (the exiting member), the leaver's raw exit must re-offer remaining
+/// process-directed pending signals to eligible live siblings so a sibling
+/// sleeping interruptibly in `futex_wait` wakes with `-EINTR` instead of
+/// hanging. A sibling blocking `SIGALRM` must stay parked.
+#[cfg(test)]
+fn ring_raw_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+    block_on_sleeper: bool,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_el1_abi::BlockedMask;
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use carrick_signal_core::policy::{Action, Disposition, HandlerAddress, Signal};
+
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (leaver_task, leaver_control, leaver_slot, leaver_record) =
+        spawn_born_sibling_at(fixture, make_words, 1, 0, 42, 102);
+    let (sleeper_task, sleeper_control, sleeper_slot, sleeper_record) =
+        spawn_born_sibling_at(fixture, make_words, 2, 1, 43, 103);
+    // Leader blocks SIGALRM so `serve_process_alarms` chooses `leaver` (first unblocked member).
+    fixture
+        .control
+        .init_blocked(BlockedMask(Signal::ALRM.bit()));
+    leaver_control.init_blocked(BlockedMask(0));
+    sleeper_control.init_blocked(BlockedMask(if block_on_sleeper {
+        Signal::ALRM.bit()
+    } else {
+        0
+    }));
+    let _ = leaver_record;
+
+    // Install a SIGALRM handler and arm an already-due one-shot ITIMER_REAL.
+    let signals = {
+        let mut graph = fixture.runtime.graph.lock();
+        let root_key = graph.root_key;
+        let row = graph.owner.task_mut(root_key).unwrap();
+        let resources = row.native_mut().resources_mut();
+        resources
+            .signals
+            .install_action(
+                root_key,
+                Signal::ALRM,
+                Action {
+                    disposition: Disposition::Handler(HandlerAddress(0x74_0000)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        resources.real_timer = Some(super::RealTimer {
+            due: 500,
+            interval_ticks: 0,
+            interval_ns: 0,
+        });
+        resources.signals.clone()
+    };
+    fixture.zone.publish_process_alarm(500);
+    let _ = fixture.zone.expire_timer(
+        fixture.slot,
+        500,
+        0,
+        &|_| {},
+        &carrick_sched_core::OwedPasses::new(),
+        &mut carrick_sched_core::WakeEffects::default(),
+    );
+
+    let futex_word = core::sync::atomic::AtomicU32::new(0);
+    let seq = park_member_in_futex(
+        fixture,
+        sleeper_task,
+        sleeper_slot,
+        sleeper_record,
+        &futex_word,
+        make_words,
+    );
+
+    let mut alarm_service = fixture.service();
+    assert_eq!(
+        fixture
+            .registry
+            .serve_process_alarms(fixture.zone, fixture.slot, &mut alarm_service)
+            .unwrap(),
+        1,
+        "ITIMER_REAL must fire and choose the unblocked leaver"
+    );
+    assert!(
+        signals.pending_set(sleeper_record).contains(Signal::ALRM),
+        "SIGALRM must be queued process-wide"
+    );
+    assert_eq!(
+        fixture.zone.record(sleeper_record.id).claim(),
+        carrick_sched_core::Claim::Parked { seq },
+        "serve_process_alarms interrupts only its chosen target (the leaver), leaving sleeper parked"
+    );
+
+    let mut leaver_service = fixture.service();
+    let mut leaver_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: leaver_slot,
+            },
+            leaver_task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut leaver_service,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_raw_exit(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: leaver_slot,
+            },
+            leaver_task,
+            fixture.page,
+            leaver_control,
+            leaver_entry.as_mut(),
+            isa,
+            0,
+        ),
+        CompletionRoute::Suspended
+    );
+    assert!(leaver_entry.take_run_failure().is_none());
+    drop(leaver_entry);
+
+    assert!(
+        signals.pending_set(sleeper_record).contains(Signal::ALRM),
+        "process-directed SIGALRM must stay pending for the surviving sibling"
+    );
+    if block_on_sleeper {
+        assert_eq!(
+            fixture.zone.record(sleeper_record.id).claim(),
+            carrick_sched_core::Claim::Parked { seq },
+            "a sibling blocking SIGALRM must not be spuriously woken"
+        );
+    } else {
+        assert_ne!(
+            fixture.zone.record(sleeper_record.id).claim(),
+            carrick_sched_core::Claim::Parked { seq },
+            "leaver's ring raw exit must re-offer remaining process-directed SIGALRM to the unblocked sleeping sibling"
+        );
+        // SAFETY: the record is no longer parked in the futex bucket after interruption.
+        let ret = unsafe { (*fixture.zone.record(sleeper_record.id).ctx_mut()).syscall_return() };
+        assert_eq!(
+            ret,
+            carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+            "interrupted futex waiter must receive -EINTR"
+        );
+    }
+}
+
+/// #3981 / PR #4273 review P0 (sibling-fold path): when a host-retired member
+/// was the producer's chosen target for a process-directed `SIGALRM`, folding
+/// its host receipt in `enter_registered` must re-offer the remaining
+/// process-directed signal to an unblocked sibling sleeping in `futex_wait`.
+#[cfg(test)]
+fn folded_host_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_el1_abi::BlockedMask;
+    use carrick_signal_core::policy::{Action, Disposition, HandlerAddress, Signal};
+
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (leaver_task, leaver_control, leaver_slot, leaver_record) =
+        spawn_born_sibling_at(fixture, make_words, 1, 0, 42, 102);
+    let (sleeper_task, sleeper_control, sleeper_slot, sleeper_record) =
+        spawn_born_sibling_at(fixture, make_words, 2, 1, 43, 103);
+    // Folder blocks SIGALRM so serve_process_alarms picks `leaver` (first unblocked member).
+    fixture
+        .control
+        .init_blocked(BlockedMask(Signal::ALRM.bit()));
+    leaver_control.init_blocked(BlockedMask(0));
+    sleeper_control.init_blocked(BlockedMask(0));
+
+    let signals = {
+        let mut graph = fixture.runtime.graph.lock();
+        let root_key = graph.root_key;
+        let row = graph.owner.task_mut(root_key).unwrap();
+        let resources = row.native_mut().resources_mut();
+        resources
+            .signals
+            .install_action(
+                root_key,
+                Signal::ALRM,
+                Action {
+                    disposition: Disposition::Handler(HandlerAddress(0x74_0000)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        resources.real_timer = Some(super::RealTimer {
+            due: 500,
+            interval_ticks: 0,
+            interval_ns: 0,
+        });
+        resources.signals.clone()
+    };
+    fixture.zone.publish_process_alarm(500);
+    let _ = fixture.zone.expire_timer(
+        fixture.slot,
+        500,
+        0,
+        &|_| {},
+        &carrick_sched_core::OwedPasses::new(),
+        &mut carrick_sched_core::WakeEffects::default(),
+    );
+
+    let futex_word = core::sync::atomic::AtomicU32::new(0);
+    let seq = park_member_in_futex(
+        fixture,
+        sleeper_task,
+        sleeper_slot,
+        sleeper_record,
+        &futex_word,
+        make_words,
+    );
+
+    let mut alarm_service = fixture.service();
+    assert_eq!(
+        fixture
+            .registry
+            .serve_process_alarms(fixture.zone, fixture.slot, &mut alarm_service)
+            .unwrap(),
+        1
+    );
+    assert!(signals.pending_set(sleeper_record).contains(Signal::ALRM));
+    assert_eq!(
+        fixture.zone.record(sleeper_record.id).claim(),
+        carrick_sched_core::Claim::Parked { seq },
+        "serve_process_alarms must leave sleeper parked when leaver is chosen"
+    );
+
+    let leaver_entry = leaver_control.entry().unwrap();
+    let membership = fixture.page.reserve_nonfinal_exit().unwrap();
+    fixture
+        .page
+        .retire_published_host_member(
+            leaver_entry,
+            leaver_control,
+            membership,
+            &carrick_core::lifecycle::RegistryWriteHeld::for_test(),
+        )
+        .unwrap();
+    let receipt = carrick_core::terminal::ThreadBirthIdentity::from_parts(
+        carrick_core_abi::EntryTaskKey::from_raw(42),
+        carrick_core_abi::entry::BirthSerial::of_task(
+            super::TaskSerial::from_raw_u64(102).unwrap(),
+        ),
+        carrick_core_abi::EntryThreadGeneration::from_raw(102),
+    )
+    .unwrap();
+    fixture
+        .page
+        .publish_exact_host_retirement(leaver_control, receipt.retirement());
+    let _ = (leaver_task, leaver_slot);
+    fixture.zone.free_record(leaver_record.id);
+
+    let mut folder_service = fixture.service();
+    let _folder_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut folder_service,
+        )
+        .unwrap();
+
+    assert!(
+        signals.pending_set(sleeper_record).contains(Signal::ALRM),
+        "process-directed SIGALRM must remain pending across sibling fold"
+    );
+    assert_ne!(
+        fixture.zone.record(sleeper_record.id).claim(),
+        carrick_sched_core::Claim::Parked { seq },
+        "folding the chosen target's host receipt must re-offer remaining process-directed SIGALRM to the unblocked sleeping sibling"
+    );
+    // SAFETY: the record is no longer parked in the futex bucket after interruption.
+    let ret = unsafe { (*fixture.zone.record(sleeper_record.id).ctx_mut()).syscall_return() };
+    assert_eq!(
+        ret,
+        carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+        "interrupted futex waiter must receive -EINTR"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86() {
+    ring_raw_exit_reoffers_chosen_targets_process_sigalrm::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64() {
+    ring_raw_exit_reoffers_chosen_targets_process_sigalrm::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_raw_exit_does_not_wake_sibling_blocking_process_sigalrm_x86() {
+    ring_raw_exit_reoffers_chosen_targets_process_sigalrm::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_raw_exit_does_not_wake_sibling_blocking_process_sigalrm_aarch64() {
+    ring_raw_exit_reoffers_chosen_targets_process_sigalrm::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86() {
+    folded_host_exit_reoffers_chosen_targets_process_sigalrm::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64() {
+    folded_host_exit_reoffers_chosen_targets_process_sigalrm::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
+}
