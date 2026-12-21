@@ -6335,6 +6335,80 @@ fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
     );
 }
 
+#[test]
+fn delegated_root_mincore_exact_page_authorizes_zero_read_and_copyout_write() {
+    use carrick_hal::ArmedFirstTouchAccess;
+    use carrick_mmu_core::aarch64::LeafAccess;
+    let dispatcher = SyscallDispatcher::new();
+    let root = Root::admit(&dispatcher);
+    let base = LINUX_MMAP_BASE + STOCK_WINDOW;
+    let ro_page = base + 2 * PAGE;
+    let bus_page = base + 4 * PAGE;
+    let rw = ReservationProtection::from_bits(3).unwrap();
+    root.guest_mmap(Placement::Fixed(base), PAGE, rw).unwrap();
+    root.guest_mmap(Placement::Fixed(ro_page), PAGE, READ)
+        .unwrap();
+    root.guest_mmap(Placement::Fixed(bus_page), PAGE, rw)
+        .unwrap();
+    dispatcher.mem().lock().bus_fault_ranges.push((bus_page, PAGE));
+
+    // Untouched delegated-root private anonymous page (soft-a64 CARRICK_MINCORE_EXACT):
+    // reads return PrivateZero (never touching leftover PA) and RW writes return LiveBacking.
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
+        ArmedFirstTouchAccess::PrivateZero
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Write),
+        ArmedFirstTouchAccess::LiveBacking
+    );
+    // PROT_READ allows PrivateZero reads, denies copyout writes.
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::PrivateZero
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Write),
+        ArmedFirstTouchAccess::Denied
+    );
+    // bus_fault denies both read and write even on a delegated-root RW mapping.
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(bus_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::Denied
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(bus_page, LeafAccess::Write),
+        ArmedFirstTouchAccess::Denied
+    );
+    let authority = dispatcher.single_carrier_first_touch_authority();
+    assert!(
+        !authority
+            .commit_host_first_touch(bus_page, &mut |_, _| panic!("must not commit bus_fault"))
+            .unwrap()
+    );
+    // Committing host first touch on RW publishes residency and disarms subsequent reads.
+    let mut protected = None;
+    assert!(
+        authority
+            .commit_host_first_touch(base, &mut |page, prot| {
+                protected = Some((page, prot));
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert_eq!(
+        protected,
+        Some((
+            base,
+            (LinuxProtFlags::READ | LinuxProtFlags::WRITE).bits()
+        ))
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
+        ArmedFirstTouchAccess::Denied
+    );
+}
+
 /// Budget: a copyout run of `n` pages at any offset costs at most two
 /// grants per power-of-two size class (its aligned pieces) and backs
 /// exactly the run. Adversarial rows: unaligned starts, odd lengths, a run
