@@ -1105,7 +1105,9 @@ pub(super) fn final_user_return(
     checkpoint: impl FnOnce(&mut TrapFrame) -> Action,
 ) -> Action {
     if matches!(action, Action::Served | Action::ServedWithWork)
-        && (frame.esr == 0 || matches!((frame.esr >> 26) & 0x3f, 0x15 | 0x20 | 0x24))
+        && (frame.esr == 0
+            || frame.esr == 0xfffe
+            || matches!((frame.esr >> 26) & 0x3f, 0x15 | 0x20 | 0x24))
     {
         return match checkpoint(frame) {
             // Signal publication must not erase an already committed entry's
