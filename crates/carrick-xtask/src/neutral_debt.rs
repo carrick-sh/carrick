@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 mod graph;
+mod names;
+
+use names::{Resolver, Target, Targets};
 
 pub const POLICY_PATH: &str = "scripts/migrate/neutral-debt-policy.json";
 
@@ -564,6 +567,8 @@ fn contained(root: &Path, path: &Path, what: &str) -> Result<PathBuf, String> {
 struct Manifest {
     package: String,
     directory: PathBuf,
+    /// The library's root file.
+    library: PathBuf,
     /// The library's Rust name when `[lib] name` renames it.
     lib_name: Option<String>,
     /// (dependency key as written, real package name, kind).
@@ -696,8 +701,14 @@ fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<
         .and_then(|lib| lib.get("name"))
         .and_then(toml::Value::as_str)
         .map(rust_name);
+    let library = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("path"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("src/lib.rs");
     Ok(Some(Manifest {
         package: package.to_owned(),
+        library: directory.join(library),
         roots: target_roots(&directory, &manifest)?,
         directory,
         lib_name,
@@ -877,24 +888,13 @@ fn path_literals(tokens: &[TokenTree], out: &mut Vec<String>) {
     }
 }
 
-/// Leaves of a `use` group: `{A, b::{C, D}, e::*}` imports four items.
-fn use_leaves(group: TokenStream) -> u64 {
-    let mut leaves = 0;
-    let mut pending = false;
-    for token in group {
-        match token {
-            TokenTree::Punct(punct) if punct.as_char() == ',' => {
-                leaves += u64::from(pending);
-                pending = false;
-            }
-            TokenTree::Group(inner) if inner.delimiter() == Delimiter::Brace => {
-                leaves += use_leaves(inner.stream());
-                pending = false;
-            }
-            _ => pending = true,
-        }
-    }
-    leaves + u64::from(pending)
+/// What a `use` leaf binds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Binds {
+    Name(String),
+    /// `as _`.
+    Nothing,
+    Glob,
 }
 
 /// One binding a `use` or `extern crate` item makes.
@@ -902,8 +902,7 @@ fn use_leaves(group: TokenStream) -> u64 {
 struct UseLeaf {
     /// Every segment of the imported path, the leaf included.
     path: Vec<String>,
-    /// The name it binds; `None` for a glob.
-    binding: Option<String>,
+    binds: Binds,
     /// `pub` (not `pub(crate)` and narrower): visible to dependents.
     public: bool,
 }
@@ -924,20 +923,23 @@ fn parse_use(tokens: &[TokenTree], prefix: &[String], public: bool, out: &mut Ve
                 if path.last().is_some_and(|last| last == "self") {
                     path.pop();
                 }
-                if binding != "_" {
-                    out.push(UseLeaf {
-                        path,
-                        binding: Some(binding),
-                        public,
-                    });
-                }
+                let binds = if binding == "_" {
+                    Binds::Nothing
+                } else {
+                    Binds::Name(binding)
+                };
+                out.push(UseLeaf {
+                    path,
+                    binds,
+                    public,
+                });
                 return;
             }
             TokenTree::Ident(ident) => path.push(unraw(ident)),
             TokenTree::Punct(punct) if punct.as_char() == '*' => {
                 out.push(UseLeaf {
                     path,
-                    binding: None,
+                    binds: Binds::Glob,
                     public,
                 });
                 return;
@@ -959,7 +961,7 @@ fn parse_use(tokens: &[TokenTree], prefix: &[String], public: bool, out: &mut Ve
     if let Some(binding) = path.last().cloned() {
         out.push(UseLeaf {
             path,
-            binding: Some(binding),
+            binds: Binds::Name(binding),
             public,
         });
     }
@@ -992,23 +994,144 @@ struct FileShape {
     uses: Vec<UseLeaf>,
 }
 
+/// Names, and what each is bound to.
+type Bindings = BTreeMap<String, Targets>;
+
 /// How a crate's sources name the personality.
-#[derive(Default)]
 struct Names<'a> {
+    policy: &'a Policy,
+    resolver: &'a Resolver<'a>,
     /// Personality and binder crate names, as this crate may write them.
-    roots: BTreeSet<String>,
-    /// Names bound in this file from a personality path, wherever they are
-    /// written in it.
-    file: BTreeSet<String>,
+    roots: Bindings,
+    /// Names bound in the file being counted from a personality path,
+    /// wherever they are written in it.
+    file: Bindings,
     /// Names bound anywhere in this crate: they count where they are
     /// reached by path (`crate::p`, `super::p`).
-    crate_wide: BTreeSet<String>,
-    /// A dependency's key, and the personality names it exports.
-    exports: BTreeMap<String, &'a BTreeSet<String>>,
+    crate_wide: Bindings,
+    /// A dependency's key, its package, and the personality names it exports.
+    exports: BTreeMap<String, (&'a str, &'a BTreeSet<String>)>,
+}
+
+impl Names<'_> {
+    /// A reference that leads here is debt: its definition is on the
+    /// personality's side, or was not found.
+    fn is_debt(&self, target: &Target) -> bool {
+        match target {
+            Target::Module(package, _) | Target::Item(package) => {
+                self.policy.named_as_personality(package)
+            }
+            Target::Unknown => true,
+        }
+    }
+
+    fn follow(&self, starts: &Targets, path: &[String]) -> Targets {
+        starts
+            .iter()
+            .flat_map(|start| self.resolver.follow(start, path))
+            .collect()
+    }
+
+    /// Where a `use` path leads if it goes through the personality: it
+    /// starts at a personality name or one this crate binds from it, reaches
+    /// a bound name through `crate::`/`super::`/`self::`, or goes through a
+    /// dependency's personality re-export. A neutral item is left out, so
+    /// its name is never bound as the personality's; a neutral module is
+    /// kept, because it may itself re-export the personality.
+    fn through_personality(&self, path: &[String]) -> Targets {
+        let mut found = Targets::new();
+        let Some((first, rest)) = path.split_first() else {
+            return found;
+        };
+        let searched = if LOCAL_ROOTS.contains(&first.as_str()) {
+            path.len()
+        } else {
+            1
+        };
+        for (index, segment) in path.iter().enumerate().take(searched) {
+            for bound in [&self.roots, &self.crate_wide] {
+                if let Some(starts) = bound.get(segment) {
+                    found.extend(self.follow(starts, &path[index + 1..]));
+                }
+            }
+        }
+        if let Some((package, exported)) = self.exports.get(first)
+            && rest.iter().any(|segment| exported.contains(segment))
+        {
+            found.extend(self.follow(&crate_root(package), rest));
+        }
+        found.retain(|target| self.is_debt(target) || matches!(target, Target::Module(..)));
+        found
+    }
+
+    /// Bind crate-wide, to a fixed point across all the crate's files (a
+    /// `use` is order-independent and crate-visible), every name a `use ...
+    /// as`, braced `self as`, plain module or item import, or `extern crate
+    /// ... as` takes from a personality path. Returns the exported names.
+    fn bind(&mut self, sources: &CrateSources) -> BTreeSet<String> {
+        let mut exported = BTreeSet::new();
+        loop {
+            let mut grew = false;
+            for leaf in sources.files.values().flat_map(|(_, shape)| &shape.uses) {
+                let Binds::Name(name) = &leaf.binds else {
+                    continue;
+                };
+                let targets = self.through_personality(&leaf.path);
+                if targets.is_empty() {
+                    continue;
+                }
+                if leaf.public {
+                    exported.insert(name.clone());
+                }
+                let bound = self.crate_wide.entry(name.clone()).or_default();
+                let before = bound.len();
+                bound.extend(targets);
+                grew |= bound.len() != before;
+            }
+            if !grew {
+                return exported;
+            }
+        }
+    }
+
+    /// Bind the names `shape`'s file sees: those it binds, and every
+    /// crate-wide one a local glob (`use super::*`) brings in.
+    fn enter_file(&mut self, shape: &FileShape) {
+        let mut file = Bindings::new();
+        for leaf in &shape.uses {
+            match &leaf.binds {
+                Binds::Name(name) => {
+                    let targets = self.through_personality(&leaf.path);
+                    if !targets.is_empty() {
+                        file.entry(name.clone()).or_default().extend(targets);
+                    }
+                }
+                Binds::Glob
+                    if leaf
+                        .path
+                        .first()
+                        .is_some_and(|first| LOCAL_ROOTS.contains(&first.as_str())) =>
+                {
+                    for (name, targets) in &self.crate_wide {
+                        file.entry(name.clone())
+                            .or_default()
+                            .extend(targets.iter().cloned());
+                    }
+                }
+                Binds::Glob | Binds::Nothing => {}
+            }
+        }
+        self.file = file;
+    }
+}
+
+fn crate_root(package: &str) -> Targets {
+    Targets::from([Target::Module(package.to_owned(), Vec::new())])
 }
 
 struct SourceScan<'a> {
-    names: &'a Names<'a>,
+    /// `None` reads a file's shape only; nothing is a reference yet.
+    names: Option<&'a Names<'a>>,
     file: &'a Path,
     inline: Vec<String>,
     shape: FileShape,
@@ -1019,8 +1142,25 @@ const ITEM_KEYWORDS: [&str; 9] = [
     "mod", "fn", "struct", "enum", "trait", "type", "const", "static", "union",
 ];
 
+/// Where a `mod name;` in `file`, inside its inline modules `inline`, may
+/// load from, read conservatively: both the mod-rs and the non-mod-rs lookup
+/// directory, each `path` attribute (a `cfg_attr`'s too) under each, and
+/// beside the file.
+fn module_candidates(file: &Path, inline: &[String], name: &str, paths: &[String]) -> Vec<PathBuf> {
+    let directory = file.parent().unwrap_or(Path::new("."));
+    let mut candidates = Vec::new();
+    for base in [directory.to_path_buf(), file.with_extension("")] {
+        let base = inline.iter().fold(base, |base, part| base.join(part));
+        candidates.push(base.join(format!("{name}.rs")));
+        candidates.push(base.join(name).join("mod.rs"));
+        candidates.extend(paths.iter().map(|path| base.join(path)));
+    }
+    candidates.extend(paths.iter().map(|path| directory.join(path)));
+    candidates
+}
+
 impl<'a> SourceScan<'a> {
-    fn new(names: &'a Names<'a>, file: &'a Path) -> Self {
+    fn new(names: Option<&'a Names<'a>>, file: &'a Path) -> Self {
         Self {
             names,
             file,
@@ -1028,22 +1168,6 @@ impl<'a> SourceScan<'a> {
             shape: FileShape::default(),
             counts: SourceCounts::default(),
         }
-    }
-
-    /// Where `mod name;` may load from, read conservatively: both the
-    /// mod-rs and the non-mod-rs lookup directory, each `path` attribute
-    /// (a `cfg_attr`'s too) under each, and beside the file.
-    fn module_candidates(&self, name: &str, paths: &[String]) -> Vec<PathBuf> {
-        let directory = self.file.parent().unwrap_or(Path::new("."));
-        let mut candidates = Vec::new();
-        for base in [directory.to_path_buf(), self.file.with_extension("")] {
-            let base = self.inline.iter().fold(base, |base, part| base.join(part));
-            candidates.push(base.join(format!("{name}.rs")));
-            candidates.push(base.join(name).join("mod.rs"));
-            candidates.extend(paths.iter().map(|path| base.join(path)));
-        }
-        candidates.extend(paths.iter().map(|path| directory.join(path)));
-        candidates
     }
 
     /// `production` is false inside test-only code: references still count,
@@ -1138,7 +1262,7 @@ impl<'a> SourceScan<'a> {
                         };
                         self.shape.uses.push(UseLeaf {
                             path: vec![unraw(krate)],
-                            binding: Some(binding),
+                            binds: Binds::Name(binding),
                             public: is_public(&tokens, index),
                         });
                     }
@@ -1151,7 +1275,8 @@ impl<'a> SourceScan<'a> {
                         }
                         match tokens.get(index + 2) {
                             Some(TokenTree::Punct(punct)) if punct.as_char() == ';' => {
-                                let candidates = self.module_candidates(&module, &paths);
+                                let candidates =
+                                    module_candidates(self.file, &self.inline, &module, &paths);
                                 self.shape.loads.push((candidates, live));
                             }
                             Some(TokenTree::Group(group))
@@ -1195,33 +1320,9 @@ impl<'a> SourceScan<'a> {
                             self.counts.backend_items += 1;
                         }
                     }
-                    let qualified = crate_local_path(&tokens, index);
-                    if self.names.roots.contains(&name)
-                        || self.names.file.contains(&name)
-                        || (qualified && self.names.crate_wide.contains(&name))
-                    {
-                        index = self.reference(&tokens, index + 1);
+                    if let Some(next) = self.names_personality(&tokens, index, &name) {
+                        index = next;
                         continue;
-                    }
-                    // A dependency's re-export of the personality, reached by
-                    // path: `dep::reexported::Item`.
-                    if let Some(exported) = self.names.exports.get(&name) {
-                        let mut at = index + 1;
-                        while is_punct(tokens.get(at), ':') && is_punct(tokens.get(at + 1), ':') {
-                            match tokens.get(at + 2) {
-                                Some(TokenTree::Ident(segment))
-                                    if exported.contains(&unraw(segment)) =>
-                                {
-                                    index = self.reference(&tokens, at + 3);
-                                    break;
-                                }
-                                Some(TokenTree::Ident(_)) => at += 3,
-                                _ => break,
-                            }
-                        }
-                        if index > at {
-                            continue;
-                        }
                     }
                 }
                 _ => {}
@@ -1230,32 +1331,102 @@ impl<'a> SourceScan<'a> {
         }
     }
 
-    /// Count one mention of a personality crate; `index` is just past its
-    /// name. Returns the index to resume at.
-    fn reference(&mut self, tokens: &[TokenTree], mut index: usize) -> usize {
-        loop {
+    /// Count the path the name at `index` starts, if it goes through the
+    /// personality. Returns the index to resume at.
+    fn names_personality(
+        &mut self,
+        tokens: &[TokenTree],
+        index: usize,
+        name: &str,
+    ) -> Option<usize> {
+        let names = self.names?;
+        if let Some(root) = names.roots.get(name) {
+            return Some(self.reference(names, tokens, index + 1, root, Vec::new()).0);
+        }
+        let mut starts = names.file.get(name).cloned().unwrap_or_default();
+        if crate_local_path(tokens, index)
+            && let Some(targets) = names.crate_wide.get(name)
+        {
+            starts.extend(targets.iter().cloned());
+        }
+        if !starts.is_empty() {
+            let (next, counted) = self.reference(names, tokens, index + 1, &starts, Vec::new());
+            // Binding is by name, not by module, so what leads to neutral
+            // code may be another item's path: read the rest of it too.
+            return Some(if counted { next } else { index + 1 });
+        }
+        // A dependency's re-export of the personality, reached by path:
+        // `dep::reexported::Item`.
+        let (package, exported) = names.exports.get(name)?;
+        let mut path = Vec::new();
+        let mut at = index + 1;
+        while is_punct(tokens.get(at), ':')
+            && is_punct(tokens.get(at + 1), ':')
+            && let Some(TokenTree::Ident(segment)) = tokens.get(at + 2)
+        {
+            path.push(unraw(segment));
+            at += 3;
+            if path.last().is_some_and(|last| exported.contains(last)) {
+                return Some(
+                    self.reference(names, tokens, at, &crate_root(package), path)
+                        .0,
+                );
+            }
+        }
+        None
+    }
+
+    /// Count one mention of the personality: a path that starts at `starts`,
+    /// `path` of it already read, `index` just past that. Each path or `use`
+    /// leaf counts unless it leads to a definition outside the personality.
+    /// Returns the index to resume at, and whether anything counted.
+    fn reference(
+        &mut self,
+        names: &Names<'_>,
+        tokens: &[TokenTree],
+        mut index: usize,
+        starts: &Targets,
+        mut path: Vec<String>,
+    ) -> (usize, bool) {
+        let mut leaves = Vec::new();
+        let next = loop {
             if !(is_punct(tokens.get(index), ':') && is_punct(tokens.get(index + 1), ':')) {
-                self.counts.personality_refs += 1;
                 // The name an `as` binds is the binding, not another mention.
-                if matches!(tokens.get(index), Some(TokenTree::Ident(word)) if word == "as")
+                break if matches!(tokens.get(index), Some(TokenTree::Ident(word)) if word == "as")
                     && matches!(tokens.get(index + 1), Some(TokenTree::Ident(_)))
                 {
-                    return index + 2;
-                }
-                return index;
+                    index + 2
+                } else {
+                    index
+                };
             }
             match tokens.get(index + 2) {
                 Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
-                    self.counts.personality_refs += use_leaves(group.stream()).max(1);
-                    return index + 3;
+                    parse_use(&tokens[index + 2..index + 3], &path, false, &mut leaves);
+                    break index + 3;
                 }
-                Some(TokenTree::Ident(_)) => index += 3,
-                _ => {
-                    self.counts.personality_refs += 1;
-                    return index + 2;
+                Some(TokenTree::Ident(segment)) => {
+                    path.push(unraw(segment));
+                    index += 3;
                 }
+                _ => break index + 2,
             }
+        };
+        let mut paths: Vec<Vec<String>> = leaves.into_iter().map(|leaf| leaf.path).collect();
+        if paths.is_empty() {
+            paths.push(path);
         }
+        let counted = paths
+            .iter()
+            .filter(|path| {
+                names
+                    .follow(starts, path)
+                    .iter()
+                    .any(|target| names.is_debt(target))
+            })
+            .count() as u64;
+        self.counts.personality_refs += counted;
+        (next, counted != 0)
     }
 }
 
@@ -1324,7 +1495,6 @@ struct CrateSources {
 /// sits in a test, example or bench target directory: no file name exempts
 /// code.
 fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, String> {
-    let empty = Names::default();
     let mut shapes: BTreeMap<PathBuf, FileShape> = BTreeMap::new();
     let mut production: BTreeMap<PathBuf, bool> = BTreeMap::new();
     let mut pending: Vec<(PathBuf, bool)> = manifest.roots.clone();
@@ -1337,7 +1507,7 @@ fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, Strin
         }
         production.insert(file.clone(), live);
         if !shapes.contains_key(&file) {
-            let mut scan = SourceScan::new(&empty, &file);
+            let mut scan = SourceScan::new(None, &file);
             scan.walk(tokens_of(&file)?, true);
             shapes.insert(file.clone(), scan.shape);
         }
@@ -1377,7 +1547,7 @@ fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, Strin
                 Some("tests" | "examples" | "benches")
             )
         });
-        let mut scan = SourceScan::new(&empty, &file);
+        let mut scan = SourceScan::new(None, &file);
         scan.walk(tokens_of(&file)?, true);
         shapes.insert(file.clone(), scan.shape);
         production.insert(file, !test_target);
@@ -1394,57 +1564,32 @@ fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, Strin
     })
 }
 
-/// A `use` leaf imports from the personality: its path starts at a
-/// personality name or one this crate binds from it, reaches a bound name
-/// through `crate::`/`super::`/`self::`, or goes through a dependency's
-/// personality re-export.
-fn personality_path(
-    leaf: &UseLeaf,
-    roots: &BTreeSet<String>,
-    bound: &BTreeSet<String>,
-    exports: &BTreeMap<String, &BTreeSet<String>>,
-) -> bool {
-    let named = |segment: &String| roots.contains(segment) || bound.contains(segment);
-    let Some(first) = leaf.path.first() else {
-        return false;
-    };
-    named(first)
-        || (LOCAL_ROOTS.contains(&first.as_str()) && leaf.path.iter().skip(1).any(named))
-        || exports.get(first).is_some_and(|names| {
-            leaf.path
-                .iter()
-                .skip(1)
-                .any(|segment| names.contains(segment))
-        })
-}
-
-/// Names a crate binds from a personality path, to a fixed point across
-/// all its files (a `use` is order-independent and crate-visible): every
-/// `use ... as`, braced `self as`, plain module or item import, and
-/// `extern crate ... as`. Returns (crate-wide names, exported names).
-fn bound_names(
-    sources: &CrateSources,
-    roots: &BTreeSet<String>,
-    exports: &BTreeMap<String, &BTreeSet<String>>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut bound: BTreeSet<String> = BTreeSet::new();
-    let mut exported: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let before = bound.len();
-        for (_, shape) in sources.files.values() {
-            for leaf in &shape.uses {
-                let derived = personality_path(leaf, roots, &bound, exports);
-                if derived && let Some(binding) = &leaf.binding {
-                    bound.insert(binding.clone());
-                    if leaf.public {
-                        exported.insert(binding.clone());
-                    }
-                }
-            }
+/// What `manifest`'s sources may call the personality before any `use` of
+/// their own is read.
+fn names_of<'a>(
+    policy: &'a Policy,
+    resolver: &'a Resolver<'a>,
+    manifest: &Manifest,
+    personality_names: &Bindings,
+    exports: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Names<'a> {
+    let mut roots = personality_names.clone();
+    let mut exporting = BTreeMap::new();
+    for (key, real, _) in &manifest.edges {
+        if policy.named_as_personality(real) {
+            roots.insert(rust_name(key), crate_root(real));
         }
-        if bound.len() == before {
-            return (bound, exported);
+        if let Some((package, exported)) = exports.get_key_value(real) {
+            exporting.insert(rust_name(key), (package.as_str(), exported));
         }
+    }
+    Names {
+        policy,
+        resolver,
+        roots,
+        file: Bindings::new(),
+        crate_wide: Bindings::new(),
+        exports: exporting,
     }
 }
 
@@ -1472,42 +1617,28 @@ fn census_of(root: &Path, graph: &graph::Graph, policy: &Policy) -> Result<Tally
     }
     // Personality and binder names as source writes them: package and
     // library name, plus each crate's own keys for its edges onto them.
-    let mut personality_names: BTreeSet<String> = BTreeSet::new();
+    let resolver = Resolver::new(root, &manifests);
+    let mut personality_names = Bindings::new();
     for manifest in &manifests {
         if policy.named_as_personality(&manifest.package) {
-            personality_names.insert(rust_name(&manifest.package));
-            personality_names.extend(manifest.lib_name.clone());
+            for name in [
+                Some(rust_name(&manifest.package)),
+                manifest.lib_name.clone(),
+            ] {
+                personality_names.extend(name.map(|name| (name, crate_root(&manifest.package))));
+            }
         }
     }
-    let roots_of = |manifest: &Manifest| -> BTreeSet<String> {
-        let mut names = personality_names.clone();
-        names.extend(
-            manifest
-                .edges
-                .iter()
-                .filter(|(_, real, _)| policy.named_as_personality(real))
-                .map(|(key, _, _)| rust_name(key)),
-        );
-        names
-    };
     // A crate's exported personality names, to a fixed point across the
     // dependency graph (re-exports of re-exports).
     let mut exports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut bound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut bound: BTreeMap<String, Bindings> = BTreeMap::new();
     loop {
         let mut changed = false;
         for manifest in &manifests {
-            let dependency_exports: BTreeMap<String, &BTreeSet<String>> = manifest
-                .edges
-                .iter()
-                .filter_map(|(key, real, _)| exports.get(real).map(|names| (rust_name(key), names)))
-                .collect();
-            let (names, exported) = bound_names(
-                &sources[&manifest.package],
-                &roots_of(manifest),
-                &dependency_exports,
-            );
-            bound.insert(manifest.package.clone(), names);
+            let mut names = names_of(policy, &resolver, manifest, &personality_names, &exports);
+            let exported = names.bind(&sources[&manifest.package]);
+            bound.insert(manifest.package.clone(), names.crate_wide);
             if !exported.is_empty() && exports.get(&manifest.package) != Some(&exported) {
                 exports.insert(manifest.package.clone(), exported);
                 changed = true;
@@ -1523,45 +1654,18 @@ fn census_of(root: &Path, graph: &graph::Graph, policy: &Policy) -> Result<Tally
         if !personality && !backend {
             continue;
         }
-        let crate_wide = &bound[&manifest.package];
-        let dependency_exports: BTreeMap<String, &BTreeSet<String>> = manifest
-            .edges
-            .iter()
-            .filter_map(|(key, real, _)| exports.get(real).map(|names| (rust_name(key), names)))
-            .collect();
+        let mut names = names_of(policy, &resolver, manifest, &personality_names, &exports);
+        names.crate_wide = bound.remove(&manifest.package).unwrap_or_default();
         let mut total = SourceCounts::default();
         for (file, (live, shape)) in &sources[&manifest.package].files {
-            let mut names = Names::default();
             if personality {
-                names.roots = roots_of(manifest);
-                names.crate_wide = crate_wide.clone();
-                names.exports = dependency_exports.clone();
-                // Names bound in this file, and every crate-wide one a local
-                // glob (`use super::*`) brings in.
-                for leaf in &shape.uses {
-                    if let Some(binding) = &leaf.binding
-                        && personality_path(leaf, &names.roots, crate_wide, &dependency_exports)
-                    {
-                        names.file.insert(binding.clone());
-                    }
-                    if leaf.binding.is_none()
-                        && leaf
-                            .path
-                            .first()
-                            .is_some_and(|first| LOCAL_ROOTS.contains(&first.as_str()))
-                    {
-                        names.file.extend(crate_wide.iter().cloned());
-                    }
-                }
+                names.enter_file(shape);
             }
-            let mut scan = SourceScan::new(&names, file);
+            let mut scan = SourceScan::new(personality.then_some(&names), file);
             scan.walk(tokens_of(file)?, backend && *live);
             total.personality_refs += scan.counts.personality_refs;
             total.backend_cfgs += scan.counts.backend_cfgs;
             total.backend_items += scan.counts.backend_items;
-        }
-        if !personality {
-            total.personality_refs = 0;
         }
         for (family, count) in [
             (Family::PersonalityRef, total.personality_refs),

@@ -2296,7 +2296,8 @@ fn reexporting_fixture() -> Fixture {
     fixture.write(
         "crates/carrick-el1-abi/src/thread_lifecycle.rs",
         "pub struct ThreadControlSlot;\nimpl ThreadControlSlot { pub const fn new() -> Self { Self } }\n\
-         pub struct BlockedMask;\npub enum Stage { Born }\npub struct Shadowed;\n",
+         pub struct BlockedMask;\npub enum Stage { Born }\npub struct Shadowed;\n\
+         macro_rules! check { () => {}; }\ncheck!();\n",
     );
     let personality = "crates/carrick-personality-linux";
     fixture.append(
