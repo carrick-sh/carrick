@@ -13,7 +13,8 @@ use std::sync::Arc;
 use carrick_aarch64::fork_crossing::{
     AARCH64_ROOT_ADDRESS_MASK, ArmChildBackingStage, ArmExcludedOutcome, AuthenticatedRootCow,
     ExcludedEditor, WakeEffects, answer_arm_absent_file_source, arm_cow_fault_split,
-    stage_arm_child_backing_reply, supply_arm_child_cow_grants, with_arm_mm_excluded_contending,
+    stage_arm_child_backing_reply, stage_arm_child_backing_reply_with_len,
+    supply_arm_child_cow_grants, with_arm_mm_excluded_contending,
 };
 use carrick_aarch64::persistent::{
     Aarch64NativeService as _, RetainedNativeService, release_taken_fault_selection,
@@ -206,7 +207,7 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
         Ready {
             root: RootGpa,
             inventory: Arc<dyn PhysicalFrameInventory>,
-            source: Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>,
+            source: Option<(Arc<dyn carrick_hal::fork_stock::HostBackingRetention>, bool)>,
         },
         AbsentFileSource,
         Refuse,
@@ -226,7 +227,10 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
                     Some(identity) => match state
                         .owner
                         .with_live_child_sources(handle, root, |sources| {
-                            sources.retain(identity, || None)
+                            let is_window = sources.is_window(identity);
+                            sources
+                                .retain(identity, || None)
+                                .map(|source| (source, is_window))
                         })
                         .flatten()
                     {
@@ -253,18 +257,50 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
         BackingIntake::Refuse => return service.refuse(),
     };
     // File I/O runs outside the fork-stock mutex.
-    let bytes = if let Some(source) = source {
-        let identity = window.host_backing.ok_or_else(stale)?;
-        let read = HostBackingRead::new(identity, window.range.len() as usize).ok_or_else(stale)?;
-        match source.read(read) {
-            Ok(bytes) => Some(bytes),
-            Err(HostBackingReadError::Inaccessible | HostBackingReadError::Unavailable) => {
+    enum BackingPayload {
+        Anonymous,
+        Copied(Vec<u8>),
+        Window {
+            fd: std::os::fd::OwnedFd,
+            offset: u64,
+            publication_len: u64,
+        },
+    }
+    let payload = match source {
+        Some((source, true)) => {
+            let identity = window.host_backing.ok_or_else(stale)?;
+            let Some(metadata) = source.host_file_metadata() else {
+                return service.refuse();
+            };
+            let Some(fd) = source.host_file() else {
+                return service.refuse();
+            };
+            let publication_len = metadata
+                .len
+                .saturating_sub(identity.offset())
+                .min(window.range.len());
+            if window.fault_page >= window.range.start().saturating_add(publication_len) {
                 return service.complete_backing_fault();
             }
-            Err(_) => return service.refuse(),
+            BackingPayload::Window {
+                fd,
+                offset: identity.offset(),
+                publication_len,
+            }
         }
-    } else {
-        None
+        Some((source, false)) => {
+            let identity = window.host_backing.ok_or_else(stale)?;
+            let read =
+                HostBackingRead::new(identity, window.range.len() as usize).ok_or_else(stale)?;
+            match source.read(read) {
+                Ok(bytes) => BackingPayload::Copied(bytes),
+                Err(HostBackingReadError::Inaccessible | HostBackingReadError::Unavailable) => {
+                    return service.complete_backing_fault();
+                }
+                Err(_) => return service.refuse(),
+            }
+        }
+        None => BackingPayload::Anonymous,
     };
     let staged = {
         let Some(reply) = service.fault_reply_slot() else {
@@ -272,30 +308,103 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
         };
         let crossing = SoftCrossingStage2::new(stage2);
         let mut state = stock.lock();
-        stage_arm_child_backing_reply(
-            &mut state.owner,
-            &mut NoTableLedger,
-            handle,
-            root,
-            reply,
-            window,
-            bytes.as_deref(),
-            |frame_owner, rollback, data_len, leaf_perms, payload| {
-                let mut s2 = crossing.stage2();
-                allocate_soft_grant_backing(
-                    &mut s2,
-                    Arc::clone(&inventory),
-                    frame_owner,
-                    rollback,
-                    data_len,
-                    payload,
-                    leaf_perms,
-                    leaf_perms.exec,
-                )
-                .map(|(_, unpublished)| unpublished)
-            },
-            |backing| backing.release_unused_in(&mut crossing.stage2()),
-        )?
+        match payload {
+            BackingPayload::Window {
+                fd,
+                offset,
+                publication_len,
+            } => {
+                use std::os::fd::AsRawFd;
+                stage_arm_child_backing_reply_with_len(
+                    &mut state.owner,
+                    &mut NoTableLedger,
+                    handle,
+                    root,
+                    reply,
+                    window,
+                    publication_len,
+                    None,
+                    |frame_owner, rollback, data_len, leaf_perms, _| {
+                        let mut s2 = crossing.stage2();
+                        let (ipa, owner_token) = s2.allocate_shared_file_window_backing(
+                            fd.as_raw_fd(),
+                            offset,
+                            data_len,
+                            leaf_perms,
+                        )?;
+                        let staged = match StagedPhysicalGrants::stage_with_permissions(
+                            Arc::clone(&rollback),
+                            Arc::clone(&inventory),
+                            [FrameGpa::new(ipa)],
+                            0,
+                            data_len,
+                            frame_owner,
+                            leaf_perms,
+                        ) {
+                            Ok(staged) => staged,
+                            Err(error) => {
+                                if rollback.failed() {
+                                    rollback.retain_allocation(owner_token);
+                                } else {
+                                    let _ = owner_token.release_unused_in(&mut s2);
+                                }
+                                return Err(error);
+                            }
+                        };
+                        Ok(staged.with_backing(owner_token))
+                    },
+                    |backing| backing.release_unused_in(&mut crossing.stage2()),
+                )?
+            }
+            BackingPayload::Copied(bytes) => stage_arm_child_backing_reply(
+                &mut state.owner,
+                &mut NoTableLedger,
+                handle,
+                root,
+                reply,
+                window,
+                Some(&bytes),
+                |frame_owner, rollback, data_len, leaf_perms, payload| {
+                    let mut s2 = crossing.stage2();
+                    allocate_soft_grant_backing(
+                        &mut s2,
+                        Arc::clone(&inventory),
+                        frame_owner,
+                        rollback,
+                        data_len,
+                        payload,
+                        leaf_perms,
+                        leaf_perms.exec,
+                    )
+                    .map(|(_, unpublished)| unpublished)
+                },
+                |backing| backing.release_unused_in(&mut crossing.stage2()),
+            )?,
+            BackingPayload::Anonymous => stage_arm_child_backing_reply(
+                &mut state.owner,
+                &mut NoTableLedger,
+                handle,
+                root,
+                reply,
+                window,
+                None,
+                |frame_owner, rollback, data_len, leaf_perms, payload| {
+                    let mut s2 = crossing.stage2();
+                    allocate_soft_grant_backing(
+                        &mut s2,
+                        Arc::clone(&inventory),
+                        frame_owner,
+                        rollback,
+                        data_len,
+                        payload,
+                        leaf_perms,
+                        leaf_perms.exec,
+                    )
+                    .map(|(_, unpublished)| unpublished)
+                },
+                |backing| backing.release_unused_in(&mut crossing.stage2()),
+            )?,
+        }
     };
     let txn = match staged {
         ArmChildBackingStage::Refused | ArmChildBackingStage::Staged(None) => {

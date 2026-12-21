@@ -230,6 +230,12 @@ pub type RobustSlotReader<'r> =
 pub struct MapSourceTake {
     /// The source for exactly this call, when its key matches.
     pub matched: Option<carrick_core_abi::HostBackingIdentity>,
+    /// The host object identity (`st_dev`, `st_ino`) reported alongside
+    /// `matched`, when backed by a host file (#4275).
+    pub matched_object: Option<carrick_core_abi::HostFileObjectIdentity>,
+    /// Whether `matched` was retained via `HostFileOp::MapShared` (window
+    /// mapping) rather than `HostFileOp::MapPrivate` (copied bytes).
+    pub matched_window: bool,
     /// Sources this thread holds but no call will map: the reservation
     /// owner retires them so the carrier releases them.
     pub orphans: alloc::vec::Vec<carrick_core_abi::HostBackingIdentity>,
@@ -332,17 +338,19 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
     ) -> Option<LifecycleOutcome> {
         None
     }
-    /// Authenticate a shared futex word as private anonymous storage of this
-    /// process's MM, the one rule both ISAs key shared-private waits by
-    /// (#2124). `Ok(false)` leaves the shared operation unrouted. `Err` is
-    /// the memory owner's retry or failure; it retains `retained` first, so
-    /// a relative timeout keeps its first-attempt expiry.
-    fn futex_shared_private(
+    /// Authenticate a shared futex word against this process's MM (#2124, #4275).
+    /// Returns `Ok(Some(SharedFutexClass::SharedPrivate))` for private anonymous
+    /// storage, `Ok(Some(SharedFutexClass::SharedObject { .. }))` for a `MAP_SHARED`
+    /// mapping backed by a host object identity `(st_dev, st_ino, offset)`, and
+    /// `Ok(None)` to leave the shared operation unrouted. `Err` is the memory
+    /// owner's retry or failure; it retains `retained` first, so a relative
+    /// timeout keeps its first-attempt expiry.
+    fn futex_shared_mapping(
         &mut self,
         _address: UserVa,
         _retained: Option<crate::sched::RelativeFutexWait>,
-    ) -> Result<bool, LifecycleOutcome> {
-        Ok(false)
+    ) -> Result<Option<crate::sched::SharedFutexClass>, LifecycleOutcome> {
+        Ok(None)
     }
     fn enqueue_thread(&mut self, _record: RecordRef) -> BornEnqueue {
         BornEnqueue::Refused

@@ -10,6 +10,7 @@ pub use carrick_personality_linux::sched::{
 };
 use carrick_personality_linux::sched::{
     FutexCall, FutexFrequency, FutexVenue, FutexWait, MmFutexKey, RelativeFutexWait,
+    SharedFutexClass,
 };
 use core::sync::atomic::Ordering;
 
@@ -110,12 +111,11 @@ fn args(frame: &TrapFrame) -> [u64; 6] {
         frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
     ]
 }
-/// The admitted process's shared-private authority: whether a shared futex
-/// word is private anonymous storage of its MM
-/// ([`carrick_personality_linux::lifecycle::ProcessNative::futex_shared_private`]).
+/// The admitted process's shared-futex mapping authority
+/// ([`carrick_personality_linux::lifecycle::ProcessNative::futex_shared_mapping`]).
 /// `Err` is the memory owner's retry or failure outcome.
-pub type SharedFutexMapping<'m> =
-    dyn FnMut(UserVa, Option<RelativeFutexWait>) -> Result<bool, LifecycleOutcome> + 'm;
+pub type SharedFutexMapping<'m> = dyn FnMut(UserVa, Option<RelativeFutexWait>) -> Result<Option<SharedFutexClass>, LifecycleOutcome>
+    + 'm;
 
 /// Why an admitted futex left the scheduler without a completion.
 pub enum FutexRefusal {
@@ -130,34 +130,50 @@ struct Adapter<'a, 's, 'm, C: ThreadCpu, U: UserWord> {
     frame: &'a mut TrapFrame,
     refusal: Option<FutexRefusal>,
     operation: &'a mut Option<carrick_personality_linux::sched::RelativeFutexWait>,
-    /// A shared candidate keys shared-private.
+    /// A shared candidate keys through `resolved_class`.
     shared: bool,
+    resolved_class: Option<SharedFutexClass>,
     /// A shared wait's mapping authority, run once policy decoded its
     /// relative expiry. A shared wake was authenticated before policy.
     authenticate: Option<&'a mut SharedFutexMapping<'m>>,
 }
 impl<C: ThreadCpu, U: UserWord> Adapter<'_, '_, '_, C, U> {
-    /// The scheduler key of `address`: the shared-private key for an
-    /// authenticated shared word, the private key otherwise. `None` leaves
-    /// the call unserved (a mapping the authority refuses, or its retry).
-    fn key(&mut self, address: UserVa) -> Option<u64> {
+    /// The scheduler queue key of `address`: object-keyed or shared-private
+    /// for an authenticated shared word, private otherwise. `None` leaves the
+    /// call unserved (a mapping the authority refuses, or its retry).
+    fn key(
+        &mut self,
+        mm: ReservationMm,
+        address: UserVa,
+    ) -> Option<carrick_sched_core::FutexQueueKey> {
         if !self.shared {
-            return MmFutexKey::private(address).map(MmFutexKey::scheduler_address);
-        }
-        if let Some(authenticate) = self.authenticate.as_deref_mut() {
-            let retained = self.operation.as_ref().map(|wait| RelativeFutexWait {
-                deadline: wait.deadline,
+            let key = MmFutexKey::private(address)?;
+            return Some(carrick_sched_core::FutexQueueKey::Mm {
+                mm: mm.raw(),
+                uaddr: key.scheduler_address(),
             });
-            match authenticate(address, retained) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(outcome) => {
-                    self.refusal = Some(FutexRefusal::Mapping(outcome));
-                    return None;
+        }
+        let class = match self.resolved_class {
+            Some(class) => class,
+            None => {
+                let authenticate = self.authenticate.as_deref_mut()?;
+                let retained = self.operation.as_ref().map(|wait| RelativeFutexWait {
+                    deadline: wait.deadline,
+                });
+                match authenticate(address, retained) {
+                    Ok(Some(class)) => {
+                        self.resolved_class = Some(class);
+                        class
+                    }
+                    Ok(None) => return None,
+                    Err(outcome) => {
+                        self.refusal = Some(FutexRefusal::Mapping(outcome));
+                        return None;
+                    }
                 }
             }
-        }
-        MmFutexKey::shared_private(address).map(MmFutexKey::scheduler_address)
+        };
+        class.queue_key(mm, address)
     }
 }
 impl<C: ThreadCpu, U: UserWord> FutexVenue for Adapter<'_, '_, '_, C, U> {
@@ -226,17 +242,11 @@ impl<C: ThreadCpu, U: UserWord> FutexVenue for Adapter<'_, '_, '_, C, U> {
         Some(Served::Returned { switched: false })
     }
     fn wake(&mut self, mm: ReservationMm, address: UserVa, bitset: u32, limit: u32) -> Served {
-        let Some(key) = (if self.shared {
-            MmFutexKey::shared_private(address)
-        } else {
-            MmFutexKey::private(address)
-        }) else {
+        let Some(key) = self.key(mm, address) else {
             self.frame.x[0] = carrick_syscall_abi::LINUX_EINVAL.guest_retval() as u64;
             return Served::Returned { switched: false };
         };
-        let key = key.scheduler_address();
-        self.sched
-            .wake_word(self.frame, mm.raw(), key, bitset, limit)
+        self.sched.wake_word_for(self.frame, key, bitset, limit)
     }
     fn wait(&mut self, wait: FutexWait) -> Option<Served> {
         if self.operation.is_none()
@@ -246,14 +256,15 @@ impl<C: ThreadCpu, U: UserWord> FutexVenue for Adapter<'_, '_, '_, C, U> {
                 Some(carrick_personality_linux::sched::RelativeFutexWait { deadline });
         }
         // Policy decoded the relative expiry first: a mapping retry retains it.
-        let key = self.key(wait.address)?;
+        let key = self.key(wait.mm, wait.address)?;
 
         let zone = self.sched.zone;
         let binding = carrick_core::entry::binding(&self.sched.task.execution, &self.sched.task.mm);
-        let result = self.sched.wait_word_with(
+        let result = self.sched.wait_word_with_key(
             self.frame,
             wait.mm.raw(),
             key,
+            wait.address,
             wait.bitset,
             wait.expected,
             wait.deadline.map(CounterTick::raw),
@@ -266,9 +277,9 @@ impl<C: ThreadCpu, U: UserWord> FutexVenue for Adapter<'_, '_, '_, C, U> {
                         carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
                     ))
             },
-            // The key may carry the shared-private tag; the word is read at
-            // the guest's own address.
-            |user, task, _key| {
+            // The queue key may be tagged or object-scoped; the word is read
+            // at the guest's own address.
+            |user, task, _address| {
                 use carrick_core::user_copy::{CopyOutcome, UserCopy};
                 let mut copy = FutexCopy { task, user };
                 let mut word = 0;
@@ -421,10 +432,11 @@ impl<C: ThreadCpu, U: UserWord> LinuxSchedEntry for Sched<'_, C, U> {
         // A wake has no expiry to retain and finishes once policy runs, so
         // its mapping is authenticated first (as #1941 does on x86).
         let wake = call.is_wake();
+        let mut resolved_class = None;
         if wake && let Some(authenticate) = authenticate.take() {
             match authenticate(UserVa::new(call.args[0]), None) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
+                Ok(Some(class)) => resolved_class = Some(class),
+                Ok(None) => return Ok(None),
                 Err(outcome) => return Err(FutexRefusal::Mapping(outcome)),
             }
         }
@@ -434,6 +446,7 @@ impl<C: ThreadCpu, U: UserWord> LinuxSchedEntry for Sched<'_, C, U> {
             refusal: None,
             operation,
             shared,
+            resolved_class,
             authenticate,
         };
         let served = ::carrick_personality_linux::sched::serve_futex(call, &mut adapter);

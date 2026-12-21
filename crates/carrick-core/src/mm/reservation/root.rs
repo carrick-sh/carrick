@@ -1482,6 +1482,40 @@ impl<
         self.set_source_tree(tree);
         Ok(id)
     }
+    /// Backing host object identity (`st_dev`, `st_ino`) retained with
+    /// `backing` in the source index, when recorded (#4275).
+    pub fn source_object(
+        &mut self,
+        backing: HostBackingIdentity,
+    ) -> Option<carrick_core_abi::HostFileObjectIdentity> {
+        let id = self.source_find(backing.handle().get(), backing.generation().get());
+        if id == 0 {
+            return None;
+        }
+        let node = self.read(id);
+        carrick_core_abi::HostFileObjectIdentity::from_raw(node.last, node.bytes)
+    }
+    /// Record the backing host object identity (`st_dev`, `st_ino`) for an
+    /// already-reserved source index entry (#4275). Rejects conflicting
+    /// identities for the same `(handle, generation)`.
+    pub fn record_source_object(
+        &mut self,
+        backing: HostBackingIdentity,
+        object: carrick_core_abi::HostFileObjectIdentity,
+    ) -> Result<(), Refusal> {
+        let id = self.source_find(backing.handle().get(), backing.generation().get());
+        if id == 0 {
+            return Err(Refusal::Stale);
+        }
+        let mut node = self.read(id);
+        if node.bytes != 0 && (node.last != object.device() || node.bytes != object.inode().get()) {
+            return Err(Refusal::Invalid);
+        }
+        node.last = object.device();
+        node.bytes = object.inode().get();
+        self.write(id, node);
+        Ok(())
+    }
     fn source_add(&mut self, backing: HostBackingIdentity, bytes: u64) -> Result<(), Refusal> {
         let id = self.source_find(backing.handle().get(), backing.generation().get());
         if id == 0 {
@@ -3940,7 +3974,11 @@ impl<
                         return Err(reason);
                     }
                     if let Some(source) = n.host_backing {
+                        let object = self.source_object(source);
                         child.source_reserve(source)?;
+                        if let Some(object) = object {
+                            child.record_source_object(source, object)?;
+                        }
                         child.source_add(source, n.end - n.start)?;
                     }
                 } else {

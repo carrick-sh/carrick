@@ -1954,6 +1954,7 @@ impl carrick_personality_linux::pending_anonymous::PendingAnonymousVenue
             self.editor,
             carrick_el1::memory::NativeMapping {
                 file: None,
+                file_object: None,
                 origin: self.origin,
             },
         ) {

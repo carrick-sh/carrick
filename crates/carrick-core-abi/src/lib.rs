@@ -57,6 +57,7 @@ pub const CPL0_IMAGE_CPU_CAPACITY: usize = 8;
 pub const CPL0_DEFAULT_EXPOSED_CPUS: usize = 2;
 pub mod clock;
 pub mod host_file;
+pub use host_file::HostFileObjectIdentity;
 pub mod service;
 
 /// Integrity digest shared by fixed ABI records. This detects torn or
