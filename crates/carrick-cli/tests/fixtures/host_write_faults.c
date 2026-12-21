@@ -299,9 +299,8 @@ static void write_exact_byte(int fd, unsigned char val, int code, const char *ta
     }
 }
 
-static unsigned char verify_buf[4200];
-
 static void run_main(void) {
+    unsigned char verify_buf[4200];
     i64 r = sys_mkdir_tmp();
     if (r != 0 && r != -EEXIST) {
         fail(20, "mkdir_tmp", r, 0);
