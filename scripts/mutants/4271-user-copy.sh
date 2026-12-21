@@ -103,7 +103,7 @@ run_mutant \
     drop_page_reprobe \
     "let page_rem = 4096 - (cur_user as usize & 4095);" \
     "let page_rem = len - offset;" \
-    "FAIL (F2_pnone_4093 got=4157 want=4093|S4_status got=21248 want=11)"
+    "FAIL S4_status got=21248 want=11"
 
 run_control \
     ldtr_sttr_control \

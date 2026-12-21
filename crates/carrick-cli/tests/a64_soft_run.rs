@@ -3139,19 +3139,19 @@ fn soft_run_root_fixed_anonymous_mmap_of_a_free_page_maps_it() {
 /// small `LDTR`/`STTR` path (chunks <= 16 bytes), modeled on
 /// `x86_kvm_run.rs::mounted_static_x86_bad_write_returns_efault_and_continues`.
 ///
-/// Covers `write()` to pipes and regular files across unmapped / `PROT_NONE`
-/// page boundaries (and 1st-page faults), `read()` from a pipe into `PROT_READ`
-/// / unmapped / `PROT_NONE` pages (and `[RW][RO]`), aligned and unaligned
-/// starts, bulk (> 16) and small (<= 16) lengths, and 4,720-byte ARM64 signal
-/// frame setup/return on an 8 KiB `sigaltstack` (valid control, lower page
-/// unmapped -> SIGSEGV, upper page `PROT_NONE` -> SIGSEGV, and `rt_sigreturn`
-/// with upper page `PROT_NONE` -> SIGSEGV, which kills dropping the
-/// page-boundary `AT S1E0R` re-probe because `PROT_NONE` leaves stay
-/// `AP_PRIV_RO`).
+/// Covers `write()` to pipes across unmapped / `PROT_NONE` page boundaries
+/// (and 1st-page faults, plus a valid unaligned crossing), `read()` from a pipe
+/// into `PROT_READ` / unmapped / `PROT_NONE` pages (and `[RW][RO]`), aligned
+/// and unaligned starts, bulk (> 16) and small (<= 16) lengths, and 4,720-byte
+/// ARM64 signal frame setup/return on an 8 KiB `sigaltstack` (valid control,
+/// lower page unmapped -> SIGSEGV, upper page `PROT_NONE` -> SIGSEGV, and
+/// `rt_sigreturn` with upper page `PROT_NONE` -> SIGSEGV, which kills dropping
+/// the page-boundary `AT S1E0R` re-probe because `PROT_NONE` leaves stay
+/// `AP_PRIV_RO`). Host-forwarded regular-file write across an unmapped
+/// delegated-arena page bypasses EL1 user copy and is tracked in #4281.
 #[test]
 fn soft_run_user_copy_fault_paths_match_native() {
     let rootfs = fixture_rootfs("a64_user_copy_faults.c", "user_copy_faults");
-    std::fs::create_dir_all(rootfs.path().join("tmp")).expect("create /tmp in rootfs");
     let (status, out, stderr, record, stall) =
         soft_run_bounded(rootfs.path(), "/user_copy_faults", THREAD_RUN_BOUND);
     assert_eq!(
