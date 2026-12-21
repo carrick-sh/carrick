@@ -4431,7 +4431,10 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub struct RootLaunch<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> {
     stall_report: Option<&'a std::path::Path>,
     executor: Result<X, String>,
-    census_on_error: Option<Arc<AtomicBool>>,
+    census_on_error: Option<(
+        Arc<AtomicBool>,
+        Option<carrick_kernel::kernel::CarrierScopeId>,
+    )>,
     #[cfg(feature = "carrier-pool-test-control")]
     setup: Option<Setup<'a, X>>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -4456,8 +4459,12 @@ impl<'a> From<Option<&'a std::path::Path>> for RootLaunch<'a, HostBlockRunner> {
 impl<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> RootLaunch<'a, X> {
     /// Record `true` into `published` if the run returns `Err` and the EL1
     /// terminal census was written before retiring the carrier (#4258 M7).
-    pub fn with_error_census(mut self, published: Arc<AtomicBool>) -> Self {
-        self.census_on_error = Some(published);
+    pub fn with_error_census(
+        mut self,
+        published: Arc<AtomicBool>,
+        scope: Option<carrick_kernel::kernel::CarrierScopeId>,
+    ) -> Self {
+        self.census_on_error = Some((published, scope));
         self
     }
 }
@@ -4866,15 +4873,12 @@ fn execute_root<X: PoolExecutor>(
     // The one release: no `?` stands between the take-back and it, and an
     // unwind drops the carrier through the same order.
     let error_census_result = if summary.is_err()
-        && let Some(published) = census_on_error.as_ref()
+        && let Some((published, scope)) = census_on_error.as_ref()
         && crate::el1_census::enabled()
         && let Some(counters) = carrier
             .root_view()
             .and_then(|view| soft_el1_counters(view.engine))
     {
-        let scope = std::env::var("CARRICK_RUN_ID")
-            .ok()
-            .and_then(|id| carrick_kernel::kernel::CarrierScopeId::new(id).ok());
         crate::el1_census::publish_counters_terminal(
             scope.as_ref(),
             counters,

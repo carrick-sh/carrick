@@ -293,8 +293,16 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         soft_cpu: None,
     };
     carrick_runtime::el1_census::init_from_env();
+    let census_scope = std::env::var("CARRICK_RUN_ID")
+        .ok()
+        .and_then(|id| carrick_kernel::kernel::CarrierScopeId::new(id).ok());
     let error_census = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let status = match run_root(&config, options.stall_report, error_census.clone()) {
+    let status = match run_root(
+        &config,
+        options.stall_report,
+        error_census.clone(),
+        census_scope.clone(),
+    ) {
         Ok((run, metrics)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
@@ -321,7 +329,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                     .collect()
             });
             summary.ipc_ring_waits = el1_counters(&run.engine).map(IpcRingWaits::from_counters);
-            summary.census_published = publish_census(&run.engine)?;
+            summary.census_published = publish_census(&run.engine, census_scope.as_ref())?;
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
             summary.ipc_handbacks = metrics.ipc_handbacks;
@@ -364,6 +372,7 @@ fn run_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stall_report: Option<&Path>,
     error_census: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    census_scope: Option<carrick_kernel::kernel::CarrierScopeId>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
@@ -374,7 +383,7 @@ fn run_root(
     use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{RootLaunch, run_soft_a64_root};
     run_soft_a64_root(
         config,
-        RootLaunch::from(stall_report).with_error_census(error_census),
+        RootLaunch::from(stall_report).with_error_census(error_census, census_scope),
     )
 }
 
@@ -384,6 +393,7 @@ fn run_root(
     _config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     _stall_report: Option<&Path>,
     _error_census: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _census_scope: Option<carrick_kernel::kernel::CarrierScopeId>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
@@ -402,6 +412,7 @@ fn publish_census(
     engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
         carrick_softcpu_aarch64_host::HostBlockRunner,
     >,
+    scope: Option<&carrick_kernel::kernel::CarrierScopeId>,
 ) -> Result<bool> {
     carrick_runtime::el1_census::init_from_env();
     if !carrick_runtime::el1_census::enabled() {
@@ -409,11 +420,8 @@ fn publish_census(
     }
     let counters =
         el1_counters(engine).context("the soft engine has no EL1 counters to publish")?;
-    let scope = std::env::var("CARRICK_RUN_ID")
-        .ok()
-        .and_then(|id| carrick_kernel::kernel::CarrierScopeId::new(id).ok());
     carrick_runtime::el1_census::publish_counters_terminal(
-        scope.as_ref(),
+        scope,
         counters,
         carrick_spec::syscall_census::CensusIsa::Aarch64,
         // The soft carrier lends no host fork stock (#3012).

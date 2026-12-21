@@ -2556,11 +2556,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn serial_host_group_stop_claims_zone_wait_before_continue() {
+    fn with_group_stop_pair(
+        tid: i32,
+        sibling_tid: i32,
+        body: impl FnOnce(
+            &crate::kernel::Kernel,
+            &crate::kernel::KernelContext,
+            crate::kernel::ThreadKey,
+            crate::kernel::ThreadKey,
+            &carrick_el1_abi::ZoneTables,
+        ),
+    ) {
         use crate::kernel::continuation::test_support::bootstrap;
-        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
-        let (kernel, context) = bootstrap(153_900);
+        let (kernel, context) = bootstrap(tid);
         let plan = crate::kernel::ClonePlan::from_flags(
             crate::linux_abi::LinuxCloneFlags::THREAD
                 | crate::linux_abi::LinuxCloneFlags::SIGHAND
@@ -2571,7 +2579,7 @@ mod tests {
             .clone_thread(
                 &context,
                 plan,
-                crate::thread::ThreadId::synthetic_for_tests(153_901),
+                crate::thread::ThreadId::synthetic_for_tests(sibling_tid),
                 None,
             )
             .unwrap();
@@ -2584,78 +2592,100 @@ mod tests {
         carrick_el1_abi::record_el1_region_host_ptr(region as usize);
         let zone = carrick_el1_abi::zone_tables().unwrap();
         let key = context.thread().key();
-        let record = zone
-            .alloc_record(ThreadIdentity {
-                tid: key.tid.raw() as u64,
-                serial: key.serial.raw(),
-                mm: 7,
-                file_table: 1,
-                generation: 1,
-                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                affinity: 0,
-                lifecycle_page: 0,
-                control_slot: 0,
-            })
-            .unwrap();
-        let lane = ObjectWaitKey::new(1, 1).unwrap();
-        zone.bind_object_wait(lane, &HostLockWait, &|owned| {
-            crate::el1_zone::complete_object_wake(owned.zone(), owned)
-        })
-        .unwrap();
-        let queue = zone
-            .object_wait(lane, &HostLockWait, &|owned| {
-                crate::el1_zone::complete_object_wake(owned.zone(), owned)
-            })
-            .unwrap();
-        queue
-            .park(queue.snapshot(), record, OperationToken::new(1, 1).unwrap())
-            .unwrap();
-        drop(queue);
         let sibling_key = sibling.thread().key();
-        let sibling_record = zone
-            .alloc_record(ThreadIdentity {
-                tid: sibling_key.tid.raw() as u64,
-                serial: sibling_key.serial.raw(),
-                mm: 7,
-                file_table: 1,
-                generation: 1,
-                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                affinity: 0,
-                lifecycle_page: 0,
-                control_slot: 0,
-            })
-            .unwrap();
-        let foreign_record = zone.alloc_record(identity(153_902)).unwrap();
-        for (parked, token) in [(sibling_record, 2), (foreign_record, 3)] {
-            let queue = zone
-                .object_wait(lane, &HostLockWait, &|owned| {
-                    crate::el1_zone::complete_object_wake(owned.zone(), owned)
-                })
-                .unwrap();
-            queue
-                .park(
-                    queue.snapshot(),
-                    parked,
-                    OperationToken::new(token, 1).unwrap(),
-                )
-                .unwrap();
-        }
-        let stop =
-            crate::kernel::LinuxSignal::for_signal_number(carrick_abi::LINUX_SIGSTOP).unwrap();
-        let cont =
-            crate::kernel::LinuxSignal::for_signal_number(carrick_abi::LINUX_SIGCONT).unwrap();
-        assert!(kernel.stop_task_for_job_control(context.task().key().id, stop, None));
-        assert!(kernel.post_signal_to_task(context.task().key().id, cont, None));
-        let claimed = matches!(zone.record(record).claim(), Claim::Host { .. });
-        let reason = zone.record(record).handback();
-        let sibling_claimed = matches!(zone.record(sibling_record).claim(), Claim::Host { .. });
-        let foreign_parked = matches!(zone.record(foreign_record).claim(), Claim::Parked { .. });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            body(&kernel, &context, key, sibling_key, zone);
+        }));
         // Clear the process-global mapping before any assertion may unwind.
         carrick_el1_abi::record_el1_region_host_ptr(0);
         // SAFETY: the original aligned allocation is no longer published.
         unsafe {
             std::alloc::dealloc(region, layout);
         }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn serial_host_group_stop_claims_zone_wait_before_continue() {
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        let (mut claimed, mut reason, mut sibling_claimed, mut foreign_parked) =
+            (false, None, false, false);
+        with_group_stop_pair(
+            153_900,
+            153_901,
+            |kernel, context, key, sibling_key, zone| {
+                let record = zone
+                    .alloc_record(ThreadIdentity {
+                        tid: key.tid.raw() as u64,
+                        serial: key.serial.raw(),
+                        mm: 7,
+                        file_table: 1,
+                        generation: 1,
+                        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                        affinity: 0,
+                        lifecycle_page: 0,
+                        control_slot: 0,
+                    })
+                    .unwrap();
+                let lane = ObjectWaitKey::new(1, 1).unwrap();
+                zone.bind_object_wait(lane, &HostLockWait, &|owned| {
+                    crate::el1_zone::complete_object_wake(owned.zone(), owned)
+                })
+                .unwrap();
+                let queue = zone
+                    .object_wait(lane, &HostLockWait, &|owned| {
+                        crate::el1_zone::complete_object_wake(owned.zone(), owned)
+                    })
+                    .unwrap();
+                queue
+                    .park(queue.snapshot(), record, OperationToken::new(1, 1).unwrap())
+                    .unwrap();
+                drop(queue);
+                let sibling_record = zone
+                    .alloc_record(ThreadIdentity {
+                        tid: sibling_key.tid.raw() as u64,
+                        serial: sibling_key.serial.raw(),
+                        mm: 7,
+                        file_table: 1,
+                        generation: 1,
+                        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                        affinity: 0,
+                        lifecycle_page: 0,
+                        control_slot: 0,
+                    })
+                    .unwrap();
+                let foreign_record = zone.alloc_record(identity(153_902)).unwrap();
+                for (parked, token) in [(sibling_record, 2), (foreign_record, 3)] {
+                    let queue = zone
+                        .object_wait(lane, &HostLockWait, &|owned| {
+                            crate::el1_zone::complete_object_wake(owned.zone(), owned)
+                        })
+                        .unwrap();
+                    queue
+                        .park(
+                            queue.snapshot(),
+                            parked,
+                            OperationToken::new(token, 1).unwrap(),
+                        )
+                        .unwrap();
+                }
+                let stop =
+                    crate::kernel::LinuxSignal::for_signal_number(carrick_abi::LINUX_SIGSTOP)
+                        .unwrap();
+                let cont =
+                    crate::kernel::LinuxSignal::for_signal_number(carrick_abi::LINUX_SIGCONT)
+                        .unwrap();
+                assert!(kernel.stop_task_for_job_control(context.task().key().id, stop, None));
+                assert!(kernel.post_signal_to_task(context.task().key().id, cont, None));
+                claimed = matches!(zone.record(record).claim(), Claim::Host { .. });
+                reason = zone.record(record).handback();
+                sibling_claimed = matches!(zone.record(sibling_record).claim(), Claim::Host { .. });
+                foreign_parked =
+                    matches!(zone.record(foreign_record).claim(), Claim::Parked { .. });
+            },
+        );
         assert!(
             claimed,
             "group stop must take the parked zone operation before SIGCONT"
@@ -2689,93 +2719,74 @@ mod tests {
 
     #[test]
     fn serial_claim_group_stop_refuses_native_owned_without_host_continuation() {
-        use crate::kernel::continuation::test_support::bootstrap;
         use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
-        let (kernel, context) = bootstrap(153_910);
-        let plan = crate::kernel::ClonePlan::from_flags(
-            crate::linux_abi::LinuxCloneFlags::THREAD
-                | crate::linux_abi::LinuxCloneFlags::SIGHAND
-                | crate::linux_abi::LinuxCloneFlags::VM,
-        )
-        .unwrap();
-        let sibling = kernel
-            .clone_thread(
-                &context,
-                plan,
-                crate::thread::ThreadId::synthetic_for_tests(153_911),
-                None,
-            )
-            .unwrap();
-        let layout =
-            std::alloc::Layout::from_size_align(carrick_el1_abi::EL1_REGION_SIZE as usize, 64)
-                .unwrap();
-        // SAFETY: an aligned zeroed carrier region is a valid empty ABI image.
-        let region = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!region.is_null());
-        carrick_el1_abi::record_el1_region_host_ptr(region as usize);
-        let zone = carrick_el1_abi::zone_tables().unwrap();
-        let key = context.thread().key();
-        let sibling_key = sibling.thread().key();
-        let alloc_native = |k: crate::kernel::ThreadKey| {
-            let id = zone
-                .alloc_record(ThreadIdentity {
-                    tid: k.tid.raw() as u64,
-                    serial: k.serial.raw(),
-                    mm: 7,
-                    file_table: 1,
-                    generation: 1,
-                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                    affinity: 0,
-                    lifecycle_page: 0,
-                    control_slot: 0,
-                })
-                .unwrap();
-            assert!(zone.mark_native_owned(id));
-            id
-        };
-        let ring_only = alloc_native(key);
-        let host_parked = alloc_native(sibling_key);
-        let lane = ObjectWaitKey::new(1, 2).unwrap();
-        zone.bind_object_wait(lane, &HostLockWait, &|owned| {
-            crate::el1_zone::complete_object_wake(owned.zone(), owned)
-        })
-        .unwrap();
-        for (parked, token) in [(ring_only, 1), (host_parked, 2)] {
-            let queue = zone
-                .object_wait(lane, &HostLockWait, &|owned| {
+        with_group_stop_pair(
+            153_910,
+            153_911,
+            |_kernel, _context, key, sibling_key, zone| {
+                let alloc_native = |k: crate::kernel::ThreadKey| {
+                    let id = zone
+                        .alloc_record(ThreadIdentity {
+                            tid: k.tid.raw() as u64,
+                            serial: k.serial.raw(),
+                            mm: 7,
+                            file_table: 1,
+                            generation: 1,
+                            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                            affinity: 0,
+                            lifecycle_page: 0,
+                            control_slot: 0,
+                        })
+                        .unwrap();
+                    assert!(zone.mark_native_owned(id));
+                    id
+                };
+                let ring_only = alloc_native(key);
+                let host_parked = alloc_native(sibling_key);
+                let lane = ObjectWaitKey::new(1, 2).unwrap();
+                zone.bind_object_wait(lane, &HostLockWait, &|owned| {
                     crate::el1_zone::complete_object_wake(owned.zone(), owned)
                 })
                 .unwrap();
-            queue
-                .park(
-                    queue.snapshot(),
-                    parked,
-                    OperationToken::new(token, 1).unwrap(),
-                )
-                .unwrap();
-        }
-        let _proof = zone
-            .mint_host_zone_park(zone.record_ref(host_parked))
-            .unwrap();
-        claim_group_stop(&[key, sibling_key]);
-        let ring_still_parked = matches!(zone.record(ring_only).claim(), Claim::Parked { .. });
-        let ring_wanted = zone.record(ring_only).host_wanted();
-        let host_claimed = matches!(zone.record(host_parked).claim(), Claim::Host { .. });
-        let host_reason = zone.record(host_parked).handback();
-        let refusals = zone
-            .counters
-            .native_host_claim_refusals
-            .load(std::sync::atomic::Ordering::Relaxed);
-        carrick_el1_abi::record_el1_region_host_ptr(0);
-        // SAFETY: the original aligned allocation is no longer published.
-        unsafe {
-            std::alloc::dealloc(region, layout);
-        }
-        assert!(ring_still_parked);
-        assert!(!ring_wanted);
-        assert_eq!(refusals, 1);
-        assert!(host_claimed);
-        assert_eq!(host_reason, Some(Handback::GroupStop));
+                for (parked, token) in [(ring_only, 1), (host_parked, 2)] {
+                    let queue = zone
+                        .object_wait(lane, &HostLockWait, &|owned| {
+                            crate::el1_zone::complete_object_wake(owned.zone(), owned)
+                        })
+                        .unwrap();
+                    queue
+                        .park(
+                            queue.snapshot(),
+                            parked,
+                            OperationToken::new(token, 1).unwrap(),
+                        )
+                        .unwrap();
+                }
+                let _proof = zone
+                    .mint_host_zone_park(zone.record_ref(host_parked))
+                    .unwrap();
+                claim_group_stop(&[key, sibling_key]);
+                assert!(matches!(
+                    zone.record(ring_only).claim(),
+                    Claim::Parked { .. }
+                ));
+                assert!(!zone.record(ring_only).host_wanted());
+                assert_eq!(
+                    zone.counters
+                        .native_host_claim_refusals
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    1
+                );
+                assert!(matches!(
+                    zone.record(host_parked).claim(),
+                    Claim::Host { .. }
+                ));
+                assert_eq!(
+                    zone.record(host_parked).handback(),
+                    Some(Handback::GroupStop)
+                );
+            },
+        );
     }
 
     /// Contract kernel.el1.deferred-handback-identity. The slot evacuation
