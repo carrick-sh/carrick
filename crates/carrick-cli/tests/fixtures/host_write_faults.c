@@ -232,6 +232,22 @@ static void put_i64(int fd, i64 v) {
     (void)sys_write(fd, buf, (u64)i);
 }
 
+static void put_hex(int fd, u64 v) {
+    const char *hex = "0123456789abcdef";
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        buf[2 + i] = hex[(v >> (60 - i * 4)) & 0xf];
+    }
+    (void)sys_write(fd, buf, 18);
+}
+
+static void put_kv(const char *k, i64 v) {
+    puts_fd(2, k);
+    put_i64(2, v);
+}
+
 __attribute__((noreturn)) static void fail(int code, const char *tag, i64 got, i64 want) {
     puts_fd(2, "FAIL ");
     puts_fd(2, tag);
@@ -348,6 +364,40 @@ static void run_main(void) {
     reset_file(fd, 1);
     r = sys_write(fd, u + 3, 4093 + 64);
     if (r != 4093) {
+        puts_fd(2, "DBG u=");
+        put_hex(2, (u64)u);
+        puts_fd(2, " p=");
+        put_hex(2, (u64)p);
+        puts_fd(2, " z=");
+        put_hex(2, (u64)z);
+        verify_buf[0] = 0x55;
+        verify_buf[4092] = 0x55;
+        verify_buf[4093] = 0x55;
+        verify_buf[4156] = 0x55;
+        i64 fgot = sys_pread(fd, verify_buf, 4200, 0);
+        put_kv(" fgot=", fgot);
+        put_kv(" b0=", verify_buf[0]);
+        put_kv(" b4092=", verify_buf[4092]);
+        put_kv(" b4093=", verify_buf[4093]);
+        put_kv(" b4156=", verify_buf[4156]);
+        puts_fd(2, "\n");
+        reset_file(fd, 1);
+        put_kv("DBG w1b=", sys_write(fd, u + 4092, 4 + 64));
+        reset_file(fd, 1);
+        put_kv(" w2=", sys_write(fd, p + 3, 4093 + 64));
+        put_kv(" w3=", sys_write(fd, u + PAGE, 64));
+        put_kv(" w4=", sys_write(fd, p + PAGE, 64));
+        reset_file(fd, 1);
+        struct iovec d_iov1 = { u + 3, 4093 + 64 };
+        put_kv(" w5=", sys_writev(fd, &d_iov1, 1));
+        reset_file(fd, 1);
+        struct iovec d_iov2[2] = { { u + 3, 4093 }, { u + PAGE, 64 } };
+        put_kv(" w7=", sys_writev(fd, d_iov2, 2));
+        reset_file(fd, 1);
+        put_kv(" w8=", sys_pwrite(fd, u + 3, 4093 + 64, 0));
+        (void)sys_lseek(fd, 0, SEEK_SET);
+        put_kv(" w9=", sys_read(fd, u + 3, 4093 + 64));
+        puts_fd(2, "\n");
         fail(1, "W1_unmap_4093", r, 4093);
     }
     verify_file(fd, verify_buf, 4093, 'A', 0, 1, "W1_unmap_4093_bytes");
