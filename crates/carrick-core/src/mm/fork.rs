@@ -1169,7 +1169,8 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
         let span = 1u64 << SHIFTS[level];
         return match absent_inheritance::<B, P>(policy_provider, &scratch.mappings, va, span)? {
             AbsentInheritance::Kept => Ok((descriptor, descriptor)),
-            AbsentInheritance::OwnFirstTouch => Ok((descriptor, 0)),
+            // MUTANT M1: copy the word into the child as it is again.
+            AbsentInheritance::OwnFirstTouch => Ok((descriptor, descriptor)),
             // A page lies wholly inside one mapping or none.
             AbsentInheritance::Mixed if level == 3 => Err(ForkError::Core),
             AbsentInheritance::Mixed => {
