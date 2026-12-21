@@ -459,7 +459,7 @@ pub fn plan_elf_load_bytes(bytes: &[u8]) -> Result<LoadPlan, ElfInspectError> {
 /// The default aarch64 callers use [`plan_elf_load_bytes`] which delegates
 /// here with `EM_AARCH64`, preserving byte-identical behaviour.
 pub fn plan_elf_load_bytes_for(bytes: &[u8], machine: u16) -> Result<LoadPlan, ElfInspectError> {
-    let (elf, interpreter) = parse_elf_bytes(bytes)?;
+    let (elf, interpreter) = parse_elf_program_headers(bytes)?;
     if elf.header.e_machine != machine {
         return Err(ElfInspectError::UnsupportedMachine(elf.header.e_machine));
     }
@@ -481,8 +481,46 @@ fn parse_elf_bytes(bytes: &[u8]) -> Result<(Elf<'_>, Option<&[u8]>), ElfInspectE
     }
 
     let elf = Elf::parse(bytes)?;
+    let interpreter = validate_program_headers(bytes, &elf.program_headers)?;
+    Ok((elf, interpreter))
+}
+
+/// Load planning only needs the ELF header and program headers (elf(5));
+/// parsing section headers, symbol tables and string tables wastes boot CPU
+/// (and rejects executables with stripped or corrupt non-loaded sections).
+fn parse_elf_program_headers(bytes: &[u8]) -> Result<(Elf<'_>, Option<&[u8]>), ElfInspectError> {
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err(ElfInspectError::NotElf);
+    }
+
+    let header = Elf::parse_header(bytes)?;
+    let mut elf = Elf::lazy_parse(header)?;
+    let ctx = goblin::container::Ctx::new(
+        if elf.is_64 {
+            goblin::container::Container::Big
+        } else {
+            goblin::container::Container::Little
+        },
+        if elf.little_endian {
+            goblin::container::Endian::Little
+        } else {
+            goblin::container::Endian::Big
+        },
+    );
+    let phoff = usize::try_from(header.e_phoff)
+        .map_err(|_| goblin::error::Error::Malformed("program header offset overflows".into()))?;
+    elf.program_headers =
+        goblin::elf::ProgramHeader::parse(bytes, phoff, usize::from(header.e_phnum), ctx)?;
+    let interpreter = validate_program_headers(bytes, &elf.program_headers)?;
+    Ok((elf, interpreter))
+}
+
+fn validate_program_headers<'a>(
+    bytes: &'a [u8],
+    program_headers: &[goblin::elf::ProgramHeader],
+) -> Result<Option<&'a [u8]>, ElfInspectError> {
     let mut interpreter = None;
-    for header in &elf.program_headers {
+    for header in program_headers {
         // elf(5) / System V ABI: file bytes must fit in the loaded segment.
         if header.p_type == PT_LOAD && header.p_filesz > header.p_memsz {
             return Err(goblin::error::Error::Malformed(
@@ -511,7 +549,7 @@ fn parse_elf_bytes(bytes: &[u8]) -> Result<(Elf<'_>, Option<&[u8]>), ElfInspectE
             interpreter = Some(path.split(|byte| *byte == 0).next().unwrap_or_default());
         }
     }
-    Ok((elf, interpreter))
+    Ok(interpreter)
 }
 
 fn metadata_from_elf(elf: &Elf<'_>, interpreter: Option<&[u8]>) -> ElfMetadata {
@@ -846,5 +884,20 @@ mod tests {
             err.to_string().contains("unsupported ELF machine"),
             "unexpected error: {err}",
         );
+    }
+
+    #[test]
+    fn plan_elf_load_bytes_for_skips_section_headers_and_strtabs() {
+        let mut bytes = synthetic_elf_with_machine(EM_X86_64);
+        // Point e_shoff past EOF with e_shnum = 1; full Elf::parse fails, while
+        // program-header-only load planning succeeds with the same LoadPlan.
+        bytes[40..48].copy_from_slice(&0xffff_u64.to_le_bytes());
+        bytes[58..60].copy_from_slice(&64_u16.to_le_bytes());
+        bytes[60..62].copy_from_slice(&1_u16.to_le_bytes());
+        assert!(inspect_elf_bytes(&bytes).is_err());
+        let plan = plan_elf_load_bytes_for(&bytes, EM_X86_64).unwrap();
+        assert_eq!(plan.e_type, ElfType::Exec);
+        assert_eq!(plan.entry, 0x400000);
+        assert_eq!(plan.segments.len(), 1);
     }
 }
