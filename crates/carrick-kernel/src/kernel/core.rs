@@ -980,14 +980,7 @@ impl PreparedContainerRoot {
         let leader_creds = resources.credentials();
         leader
             .control_slot()
-            .publish_credentials(carrick_sched_core::ZoneCredentials {
-                ruid: leader_creds.ruid().raw(),
-                euid: leader_creds.euid().raw(),
-                suid: leader_creds.suid().raw(),
-                rgid: leader_creds.rgid().raw(),
-                egid: leader_creds.egid().raw(),
-                sgid: leader_creds.sgid().raw(),
-            });
+            .publish_credentials(task.zone_credentials_for(&leader_creds));
         kernel.observe_task_publication(&task, &leader, &shared, &resources, TaskRevision::INITIAL);
         state.publish_epoch();
         drop(containers);
@@ -2045,14 +2038,7 @@ impl Kernel {
         let leader_creds = leader.resources().credentials();
         leader
             .control_slot()
-            .publish_credentials(carrick_sched_core::ZoneCredentials {
-                ruid: leader_creds.ruid().raw(),
-                euid: leader_creds.euid().raw(),
-                suid: leader_creds.suid().raw(),
-                rgid: leader_creds.rgid().raw(),
-                egid: leader_creds.egid().raw(),
-                sgid: leader_creds.sgid().raw(),
-            });
+            .publish_credentials(task.zone_credentials_for(&leader_creds));
 
         let task_record = TaskRecord {
             task: Arc::clone(&task),

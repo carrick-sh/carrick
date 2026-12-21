@@ -1681,11 +1681,47 @@ impl<'a> FsView<'a> {
                     {
                         return VfsOpenAttempt::Errno(carrick_abi::LINUX_EACCES);
                     }
-                    let (ruid, euid, suid, rgid, egid, sgid) = resolved.caller_creds.map_or(
+                    let (
+                        ruid,
+                        euid,
+                        suid,
+                        fsuid,
+                        rgid,
+                        egid,
+                        sgid,
+                        fsgid,
+                        caller_cap_sys_ptrace,
+                        caller_cap_dac_override,
+                        caller_cap_dac_read_search,
+                    ) = resolved.caller_creds.map_or(
                         (
-                            creds.ruid, creds.euid, creds.suid, creds.rgid, creds.egid, creds.sgid,
+                            creds.ruid,
+                            creds.euid,
+                            creds.suid,
+                            creds.fsuid,
+                            creds.rgid,
+                            creds.egid,
+                            creds.sgid,
+                            creds.fsgid,
+                            false,
+                            false,
+                            false,
                         ),
-                        |cc| (cc.ruid, cc.euid, cc.suid, cc.rgid, cc.egid, cc.sgid),
+                        |cc| {
+                            (
+                                cc.ptrace.ruid,
+                                cc.euid,
+                                cc.suid,
+                                cc.ptrace.fsuid,
+                                cc.ptrace.rgid,
+                                cc.egid,
+                                cc.sgid,
+                                cc.ptrace.fsgid,
+                                cc.ptrace.has_cap_sys_ptrace,
+                                cc.has_cap_dac_override,
+                                cc.has_cap_dac_read_search,
+                            )
+                        },
                     );
                     let exec_path_provider =
                         || Some(std::borrow::Cow::Borrowed(exec_path.as_str()));
@@ -1697,9 +1733,14 @@ impl<'a> FsView<'a> {
                         ruid,
                         euid,
                         suid,
+                        fsuid,
                         rgid,
                         egid,
                         sgid,
+                        fsgid,
+                        caller_cap_sys_ptrace,
+                        caller_cap_dac_override,
+                        caller_cap_dac_read_search,
                         process_graph: resolved.process_graph,
                         executable_path: carrick_vfs::LazyField::new(&exec_path_provider),
                         task_comm: carrick_vfs::LazyField::new(&task_comm_provider),
@@ -1725,9 +1766,11 @@ impl<'a> FsView<'a> {
                     ruid: creds.ruid,
                     euid: creds.euid,
                     suid: creds.suid,
+                    fsuid: creds.fsuid,
                     rgid: creds.rgid,
                     egid: creds.egid,
                     sgid: creds.sgid,
+                    fsgid: creds.fsgid,
                     ..Default::default()
                 };
                 return self.open_vfs_handle(
@@ -1978,6 +2021,7 @@ impl<'a> FsView<'a> {
                 heap_base: mem.layout.heap_base,
             }
         };
+        let caller_caps = context.task().caps();
         let ctx = carrick_vfs::OpenContext {
             guest_cpus: Some(context.kernel().guest_cpus()),
             timerslack_ns,
@@ -1986,9 +2030,17 @@ impl<'a> FsView<'a> {
             ruid: creds.ruid,
             euid: creds.euid,
             suid: creds.suid,
+            fsuid: creds.fsuid,
             rgid: creds.rgid,
             egid: creds.egid,
             sgid: creds.sgid,
+            fsgid: creds.fsgid,
+            caller_cap_sys_ptrace: caller_caps
+                .has_effective(crate::namespace::process::CAP_SYS_PTRACE),
+            caller_cap_dac_override: caller_caps
+                .has_effective(crate::namespace::process::CAP_DAC_OVERRIDE),
+            caller_cap_dac_read_search: caller_caps
+                .has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH),
             runtime_endpoint_container,
             identity,
             process_graph,
@@ -2980,25 +3032,64 @@ fn task_id_from_u32(raw: u32) -> Option<crate::kernel::TaskId> {
     Some(crate::kernel::TaskId::from_registry_allocation(nonzero))
 }
 
-fn proc_creds_of_kernel(creds: &crate::kernel::Credentials) -> carrick_vfs::ProcCredentials {
-    carrick_vfs::ProcCredentials {
-        ruid: creds.ruid(),
+#[derive(Clone, Copy, Debug)]
+struct ResolvedCallerCreds {
+    ptrace: carrick_abi::PtraceCallerCreds,
+    euid: carrick_abi::NsUid,
+    suid: carrick_abi::NsUid,
+    egid: carrick_abi::NsGid,
+    sgid: carrick_abi::NsGid,
+    has_cap_dac_override: bool,
+    has_cap_dac_read_search: bool,
+}
+
+fn resolved_caller_of_kernel(
+    task: &crate::kernel::Task,
+    creds: &crate::kernel::Credentials,
+) -> ResolvedCallerCreds {
+    let caps = task.caps();
+    ResolvedCallerCreds {
+        ptrace: task.ptrace_caller_creds(creds),
         euid: creds.euid(),
         suid: creds.suid(),
-        rgid: creds.rgid(),
         egid: creds.egid(),
         sgid: creds.sgid(),
+        has_cap_dac_override: caps.has_effective(crate::namespace::process::CAP_DAC_OVERRIDE),
+        has_cap_dac_read_search: caps.has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH),
     }
 }
 
-fn proc_creds_of_zone(creds: carrick_sched_core::ZoneCredentials) -> carrick_vfs::ProcCredentials {
-    carrick_vfs::ProcCredentials {
+fn resolved_caller_of_zone(creds: carrick_sched_core::ZoneCredentials) -> ResolvedCallerCreds {
+    ResolvedCallerCreds {
+        ptrace: carrick_abi::PtraceCallerCreds {
+            ruid: carrick_abi::NsUid::new(creds.ruid),
+            rgid: carrick_abi::NsGid::new(creds.rgid),
+            fsuid: carrick_abi::NsUid::new(creds.fsuid),
+            fsgid: carrick_abi::NsGid::new(creds.fsgid),
+            has_cap_sys_ptrace: creds.cap_flags & carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE != 0,
+        },
+        euid: carrick_abi::NsUid::new(creds.euid),
+        suid: carrick_abi::NsUid::new(creds.suid),
+        egid: carrick_abi::NsGid::new(creds.egid),
+        sgid: carrick_abi::NsGid::new(creds.sgid),
+        has_cap_dac_override: creds.cap_flags & carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE != 0,
+        has_cap_dac_read_search: creds.cap_flags
+            & carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH
+            != 0,
+    }
+}
+
+fn ptrace_target_of_zone(
+    creds: carrick_sched_core::ZoneCredentials,
+) -> carrick_abi::PtraceTargetCreds {
+    carrick_abi::PtraceTargetCreds {
         ruid: carrick_abi::NsUid::new(creds.ruid),
         euid: carrick_abi::NsUid::new(creds.euid),
         suid: carrick_abi::NsUid::new(creds.suid),
         rgid: carrick_abi::NsGid::new(creds.rgid),
         egid: carrick_abi::NsGid::new(creds.egid),
         sgid: carrick_abi::NsGid::new(creds.sgid),
+        dumpable: carrick_abi::PtraceDumpable::from_raw(creds.dumpable),
     }
 }
 
@@ -3056,7 +3147,9 @@ pub(in crate::dispatch) fn resolve_native_proc_syscall_stat(
         crate::vfs::proc::NativeProcThreadRequest::Syscall(target),
     )
     .target_syscall?;
-    entry.credentials.map(|c| (c.euid, c.egid))
+    entry
+        .credentials
+        .map(carrick_abi::PtraceTargetCreds::proc_inode_owner)
 }
 
 pub(super) fn resolve_task_proc_syscall_stat(
@@ -3101,7 +3194,9 @@ pub(super) fn resolve_task_proc_syscall_stat(
             .target_syscall
         }
     }?;
-    entry.credentials.map(|c| (c.euid, c.egid))
+    entry
+        .credentials
+        .map(carrick_abi::PtraceTargetCreds::proc_inode_owner)
 }
 
 fn resolve_task_proc_syscall(
@@ -3183,7 +3278,7 @@ fn resolve_task_proc_syscall(
         }
     };
     let syscall = thread.proc_syscall(kernel, &task)?;
-    let credentials = proc_creds_of_kernel(&thread.scheduling_credentials());
+    let credentials = task.ptrace_target_creds(&thread.scheduling_credentials());
     Some(carrick_vfs::TargetProcSyscall {
         syscall,
         credentials: Some(credentials),
@@ -3199,7 +3294,7 @@ struct CallerScope {
     pid_ns: Option<Arc<crate::namespace::pid::NsSharedRegion>>,
     caller_group: Option<std::num::NonZeroU32>,
     caller_mm: Option<u64>,
-    caller_creds: Option<carrick_vfs::ProcCredentials>,
+    caller_creds: Option<ResolvedCallerCreds>,
 }
 
 fn resolve_caller_scope(
@@ -3216,7 +3311,7 @@ fn resolve_caller_scope(
             .and_then(|record| {
                 crate::el1_zone::record_visible_match(kernel, owner, record, Some(caller.namespace))
             })
-            .and_then(|me| me.credentials.map(proc_creds_of_zone));
+            .and_then(|me| me.credentials.map(resolved_caller_of_zone));
         return Some(CallerScope {
             namespace: caller.namespace,
             container: Some(caller.container),
@@ -3231,10 +3326,11 @@ fn resolve_caller_scope(
         let container_obj = kernel.container_for_visible_namespace(me.namespace);
         let container = container_obj.as_ref().map(|c| c.id());
         let pid_ns = container_obj.and_then(|c| c.pid_region());
-        let caller_creds = me.credentials.map(proc_creds_of_zone).or_else(|| {
+        let caller_creds = me.credentials.map(resolved_caller_of_zone).or_else(|| {
             let tid = u32::try_from(me.tid).ok()?;
-            find_registry_thread_in_container(kernel, container, tid, Some(me.serial))
-                .map(|(_, thread)| proc_creds_of_kernel(&thread.scheduling_credentials()))
+            find_registry_thread_in_container(kernel, container, tid, Some(me.serial)).map(
+                |(task, thread)| resolved_caller_of_kernel(&task, &thread.scheduling_credentials()),
+            )
         });
         return Some(CallerScope {
             namespace: me.namespace,
@@ -3260,7 +3356,10 @@ fn resolve_caller_scope(
         pid_ns,
         caller_group,
         caller_mm: Some(task.shared().mm().id().raw()),
-        caller_creds: Some(proc_creds_of_kernel(&thread.scheduling_credentials())),
+        caller_creds: Some(resolved_caller_of_kernel(
+            &task,
+            &thread.scheduling_credentials(),
+        )),
     })
 }
 
@@ -3268,11 +3367,11 @@ struct NativeProcThreadResolution {
     process_graph: bool,
     target_syscall: Option<carrick_vfs::TargetProcSyscall>,
     target_process: Option<carrick_vfs::SyntheticProcRecord>,
-    caller_creds: Option<carrick_vfs::ProcCredentials>,
+    caller_creds: Option<ResolvedCallerCreds>,
 }
 
 impl NativeProcThreadResolution {
-    fn absent(caller_creds: Option<carrick_vfs::ProcCredentials>) -> Self {
+    fn absent(caller_creds: Option<ResolvedCallerCreds>) -> Self {
         Self {
             process_graph: true,
             target_syscall: None,
@@ -3343,14 +3442,16 @@ fn resolve_native_proc_thread_request(
          same_thread_group: bool| {
             match observed {
                 ZoneSyscallObservation::Parked(regs) => {
-                    let credentials = zone_creds.map(proc_creds_of_zone).or_else(|| {
+                    let credentials = zone_creds.map(ptrace_target_of_zone).or_else(|| {
                         find_registry_thread_in_container(
                             kernel,
                             scope.container,
                             internal_tid,
                             serial,
                         )
-                        .map(|(_, thread)| proc_creds_of_kernel(&thread.scheduling_credentials()))
+                        .map(|(task, thread)| {
+                            task.ptrace_target_creds(&thread.scheduling_credentials())
+                        })
                     });
                     Some(TargetProcSyscall {
                         syscall: SyntheticProcSyscall::Blocked {
@@ -3364,14 +3465,16 @@ fn resolve_native_proc_thread_request(
                     })
                 }
                 ZoneSyscallObservation::Running => {
-                    let credentials = zone_creds.map(proc_creds_of_zone).or_else(|| {
+                    let credentials = zone_creds.map(ptrace_target_of_zone).or_else(|| {
                         find_registry_thread_in_container(
                             kernel,
                             scope.container,
                             internal_tid,
                             serial,
                         )
-                        .map(|(_, thread)| proc_creds_of_kernel(&thread.scheduling_credentials()))
+                        .map(|(task, thread)| {
+                            task.ptrace_target_creds(&thread.scheduling_credentials())
+                        })
                     });
                     Some(TargetProcSyscall {
                         syscall: SyntheticProcSyscall::Running,
@@ -3388,19 +3491,23 @@ fn resolve_native_proc_thread_request(
                 .and_then(|(task, thread)| {
                     Some(TargetProcSyscall {
                         syscall: thread.proc_syscall(kernel, &task)?,
-                        credentials: Some(proc_creds_of_kernel(&thread.scheduling_credentials())),
+                        credentials: Some(
+                            task.ptrace_target_creds(&thread.scheduling_credentials()),
+                        ),
                         same_thread_group,
                     })
                 }),
                 ZoneSyscallObservation::ParkedUnavailable => {
-                    let credentials = zone_creds.map(proc_creds_of_zone).or_else(|| {
+                    let credentials = zone_creds.map(ptrace_target_of_zone).or_else(|| {
                         find_registry_thread_in_container(
                             kernel,
                             scope.container,
                             internal_tid,
                             serial,
                         )
-                        .map(|(_, thread)| proc_creds_of_kernel(&thread.scheduling_credentials()))
+                        .map(|(task, thread)| {
+                            task.ptrace_target_creds(&thread.scheduling_credentials())
+                        })
                     });
                     Some(TargetProcSyscall {
                         syscall: SyntheticProcSyscall::NotInSyscall {
@@ -3416,9 +3523,9 @@ fn resolve_native_proc_thread_request(
                         .and_then(|(task, thread)| {
                             Some(TargetProcSyscall {
                                 syscall: thread.proc_syscall(kernel, &task)?,
-                                credentials: Some(proc_creds_of_kernel(
-                                    &thread.scheduling_credentials(),
-                                )),
+                                credentials: Some(
+                                    task.ptrace_target_creds(&thread.scheduling_credentials()),
+                                ),
                                 same_thread_group,
                             })
                         })

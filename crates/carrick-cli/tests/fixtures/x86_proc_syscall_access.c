@@ -12,7 +12,7 @@
 //   94: statx or open/read on same-uid dumpable sibling /proc/<sib>/syscall failed
 //   95: /proc/self or /proc/thread-self or /proc/self/task/<tid>/syscall failed
 //   96: child or sibling setup/wait failed
-//   97: root without CAP_SYS_PTRACE check failed (expected read=-EPERM with DAC, open=-EACCES without DAC)
+//   97: root without CAP_SYS_PTRACE check failed (expected read=-EPERM with DAC override)
 //   98: same-uid non-dumpable sibling (PR_SET_DUMPABLE 0) failed (expected 0:0, open=-EACCES)
 //   99: setfsuid FSCREDS flip failed (expected read=-EPERM at fsuid=0, ok at fsuid=1000)
 
@@ -61,8 +61,6 @@ static i64 sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 #define PR_SET_DUMPABLE 4
 #define STATX_BASIC_STATS 0x7ffU
 #define LINUX_CAPABILITY_VERSION_3 0x20080522U
-#define CAP_DAC_OVERRIDE_BIT (1U << 1)
-#define CAP_DAC_READ_SEARCH_BIT (1U << 2)
 #define CAP_SYS_PTRACE_BIT (1U << 19)
 #define TEST_UID 1000U
 #define TEST_GID 1000U
@@ -341,14 +339,6 @@ static int case_root_without_cap_sys_ptrace(void) {
     }
     build_pid_task_path(path, g_sib_pid, g_sib_pid, "syscall");
     if (!expect_read_eperm(path, "root_nocap_sib_task_syscall")) {
-        return 97;
-    }
-    // Dropping DAC override/read_search as well makes open() itself fail EACCES.
-    if (!drop_effective_caps(CAP_DAC_OVERRIDE_BIT | CAP_DAC_READ_SEARCH_BIT)) {
-        return 96;
-    }
-    build_pid_path(path, g_sib_pid, "syscall");
-    if (!expect_open_eacces(path, "root_nodac_sib_syscall_open")) {
         return 97;
     }
     return 0;

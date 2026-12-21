@@ -6645,8 +6645,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         if !page.publish_visible_namespace(visible_namespace) {
             return Err(NativeProcessError::Stale);
         }
-        let root_zone_creds =
-            zone_credentials(&carrick_personality_linux::identity::TaskCredentials::ROOT);
+        let root_zone_creds = zone_credentials(
+            &carrick_personality_linux::identity::TaskCredentials::ROOT,
+            1,
+        );
         control.publish_credentials(root_zone_creds);
         for (member, _, _) in &imported {
             member
@@ -12808,7 +12810,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 })?;
                 return Err(NativeProcessError::Invalid);
             }
-            control.publish_credentials(zone_credentials(&parent_creds));
+            control.publish_credentials(zone_credentials(&parent_creds, parent_dumpable));
             let born = page
                 .record_born(
                     claim,
@@ -13986,7 +13988,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
                 .map_err(|_| NativeFailure::Stale.errno())?;
             let creds = task
                 .credentials_for(self.calling_tid)
-                .map(zone_credentials)
+                .map(|c| zone_credentials(c, task.dumpable))
                 .map_err(|_| NativeFailure::Stale.errno())?;
             (task.native().resources().mm.clone(), creds)
         };
@@ -14518,31 +14520,58 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             &mut carrick_personality_linux::identity::TaskCredentials,
         ) -> Result<(), i64>,
     ) -> Result<(), i64> {
-        let published = {
-            let mut graph = self.runtime.graph.lock();
-            let task = graph
-                .owner
-                .task_mut(self.key)
-                .map_err(|_| carrick_personality_linux::identity::ESRCH)?;
-            let creds = task.credentials_for_mut(self.calling_tid)?;
-            f(creds)?;
-            zone_credentials(creds)
-        };
-        self.control.publish_credentials(published);
+        let mut graph = self.runtime.graph.lock();
+        let task = graph
+            .owner
+            .task_mut(self.key)
+            .map_err(|_| carrick_personality_linux::identity::ESRCH)?;
+        let dumpable = task.dumpable;
+        let creds = task.credentials_for_mut(self.calling_tid)?;
+        f(creds)?;
+        // Publish inside `graph.lock()` so concurrent updates cannot overwrite
+        // a newer snapshot with an older one.
+        self.control
+            .publish_credentials(zone_credentials(creds, dumpable));
         Ok(())
     }
 }
 
+#[inline(never)]
 fn zone_credentials(
     creds: &carrick_personality_linux::identity::TaskCredentials,
+    dumpable: u32,
 ) -> carrick_sched_core::ZoneCredentials {
+    use carrick_personality_linux::identity::LinuxCapabilitySet;
+    let mut cap_flags = 0u32;
+    if creds
+        .cap_effective
+        .contains(LinuxCapabilitySet::CAP_SYS_PTRACE)
+    {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE;
+    }
+    if creds
+        .cap_effective
+        .contains(LinuxCapabilitySet::CAP_DAC_OVERRIDE)
+    {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE;
+    }
+    if creds
+        .cap_effective
+        .contains(LinuxCapabilitySet::CAP_DAC_READ_SEARCH)
+    {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
+    }
     carrick_sched_core::ZoneCredentials {
         ruid: creds.ruid.raw(),
         euid: creds.euid.raw(),
         suid: creds.suid.raw(),
+        fsuid: creds.fsuid.raw(),
         rgid: creds.rgid.raw(),
         egid: creds.egid.raw(),
         sgid: creds.sgid.raw(),
+        fsgid: creds.fsgid.raw(),
+        dumpable,
+        cap_flags,
     }
 }
 
@@ -14777,10 +14806,13 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
                 return Err(carrick_personality_linux::identity::EPERM);
             }
         }
+        let dumpable = task.dumpable;
         let target_creds = task.credentials_for_mut(caller_tid)?;
         target_creds.cap_effective = caps.effective;
         target_creds.cap_permitted = caps.permitted;
         target_creds.cap_inheritable = caps.inheritable;
+        self.control
+            .publish_credentials(zone_credentials(target_creds, dumpable));
         Ok(())
     }
 
@@ -15028,6 +15060,47 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
             return Err(carrick_personality_linux::identity::EINVAL);
         }
         task.dumpable = dumpable;
+        // `dumpable` is process-wide: republish every live member slot while
+        // `graph.lock()` protects slot lifetime and orders concurrent updates.
+        if let Ok(creds) = task.credentials_for(self.calling_tid) {
+            self.control
+                .publish_credentials(zone_credentials(creds, dumpable));
+        }
+        let resources = task.native().resources();
+        for member in &resources.members {
+            if let Some(visible_tid) = member.control.visible_tid()
+                && let Ok(creds) = task.credentials_for(visible_tid)
+            {
+                member
+                    .control
+                    .control()
+                    .publish_credentials(zone_credentials(creds, dumpable));
+            }
+        }
+        for index in 0..resources.page.entry_count() {
+            let Some((generation, state)) = resources.page.state(index) else {
+                continue;
+            };
+            if !matches!(
+                state,
+                carrick_el1_abi::EntryState::Born | carrick_el1_abi::EntryState::Published
+            ) {
+                continue;
+            }
+            let entry = EntryRef::new(index as u32, generation);
+            let Some(identity) = resources.page.identity(entry) else {
+                continue;
+            };
+            let Some(address) = resources.page.control_address(entry) else {
+                continue;
+            };
+            let Some(control) = owned_control(resources.page, resources.control, address) else {
+                continue;
+            };
+            if let Ok(creds) = task.credentials_for(identity.visible_tid) {
+                control.publish_credentials(zone_credentials(creds, dumpable));
+            }
+        }
         Ok(())
     }
 
@@ -22201,6 +22274,39 @@ mod tests {
         // capset on own tid 42 and pid 0 must succeed
         assert_eq!(entry.capset(42, caps), Ok(()));
         assert_eq!(entry.capset(0, caps), Ok(()));
+        // capset and prctl_set_dumpable must republish the control slot projection.
+        let mut dropped = caps;
+        dropped
+            .effective
+            .remove(carrick_personality_linux::identity::LinuxCapabilitySet::CAP_SYS_PTRACE);
+        assert_eq!(entry.capset(0, dropped), Ok(()));
+        let published = control.credentials().unwrap().expect("published creds");
+        assert_eq!(
+            published.cap_flags & carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE,
+            0
+        );
+        assert_ne!(
+            published.cap_flags & carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE,
+            0
+        );
+        assert_eq!(entry.prctl_set_dumpable(0), Ok(()));
+        assert_eq!(
+            control
+                .credentials()
+                .unwrap()
+                .expect("published creds")
+                .dumpable,
+            0
+        );
+        assert_eq!(entry.prctl_set_dumpable(1), Ok(()));
+        assert_eq!(
+            control
+                .credentials()
+                .unwrap()
+                .expect("published creds")
+                .dumpable,
+            1
+        );
     }
 
     #[test]

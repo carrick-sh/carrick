@@ -2495,6 +2495,173 @@ impl From<NsUid> for u32 {
     }
 }
 
+/// Whether a `ptrace(2)` access check inspects or attaches to the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtraceAccessLevel {
+    /// `PTRACE_MODE_READ`: inspection operations (`kcmp(2)`).
+    Read,
+    /// `PTRACE_MODE_ATTACH`: attach, register, or memory operations
+    /// (`ptrace(2)`, `pidfd_getfd(2)`, `process_vm_readv/writev(2)`,
+    /// `/proc/<pid>/syscall`).
+    Attach,
+}
+
+/// Which caller credential pair a `ptrace(2)` access check compares against the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtraceCredMode {
+    /// `PTRACE_MODE_REALCREDS`: caller's `(ruid, rgid)`.
+    Realcreds,
+    /// `PTRACE_MODE_FSCREDS`: caller's `(fsuid, fsgid)`.
+    Fscreds,
+}
+
+/// Combined `ptrace(2)` access mode (level and credential modifier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtraceAccessMode {
+    pub level: PtraceAccessLevel,
+    pub creds: PtraceCredMode,
+}
+
+impl PtraceAccessMode {
+    pub const READ_REALCREDS: Self = Self {
+        level: PtraceAccessLevel::Read,
+        creds: PtraceCredMode::Realcreds,
+    };
+    pub const READ_FSCREDS: Self = Self {
+        level: PtraceAccessLevel::Read,
+        creds: PtraceCredMode::Fscreds,
+    };
+    pub const ATTACH_REALCREDS: Self = Self {
+        level: PtraceAccessLevel::Attach,
+        creds: PtraceCredMode::Realcreds,
+    };
+    pub const ATTACH_FSCREDS: Self = Self {
+        level: PtraceAccessLevel::Attach,
+        creds: PtraceCredMode::Fscreds,
+    };
+}
+
+/// Process dumpable attribute (`prctl(PR_SET_DUMPABLE)`) consulted by `ptrace(2)` step 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtraceDumpable {
+    /// `SUID_DUMP_DISABLE` (`0`).
+    Disable,
+    /// `SUID_DUMP_USER` (`1`): the only value allowing access without `CAP_SYS_PTRACE`.
+    User,
+    /// `SUID_DUMP_ROOT` (`2`) or any other non-`1` value.
+    Root,
+}
+
+impl PtraceDumpable {
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Disable,
+            1 => Self::User,
+            _ => Self::Root,
+        }
+    }
+
+    #[inline]
+    pub const fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+}
+
+/// Caller credentials supplied to [`ptrace_may_access`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtraceCallerCreds {
+    pub ruid: NsUid,
+    pub rgid: NsGid,
+    pub fsuid: NsUid,
+    pub fsgid: NsGid,
+    pub has_cap_sys_ptrace: bool,
+}
+
+/// Target credentials and dumpable attribute supplied to [`ptrace_may_access`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtraceTargetCreds {
+    pub ruid: NsUid,
+    pub euid: NsUid,
+    pub suid: NsUid,
+    pub rgid: NsGid,
+    pub egid: NsGid,
+    pub sgid: NsGid,
+    pub dumpable: PtraceDumpable,
+}
+
+impl PtraceTargetCreds {
+    /// Owner `(uid, gid)` of a `/proc/<pid>/*` file such as `syscall`:
+    /// `(euid, egid)` while dumpable (`SUID_DUMP_USER`), `(0, 0)` otherwise.
+    #[inline]
+    pub const fn proc_inode_owner(self) -> (NsUid, NsGid) {
+        if self.dumpable.is_user() {
+            (self.euid, self.egid)
+        } else {
+            (NsUid::ROOT, NsGid::ROOT)
+        }
+    }
+}
+
+/// Verdict returned by [`ptrace_may_access`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtraceAccessVerdict {
+    Allow,
+    Deny,
+}
+
+impl PtraceAccessVerdict {
+    #[inline]
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Single `ptrace(2)` "Ptrace access mode checking" decision (steps 1–4).
+///
+/// 1. Same thread group is always allowed.
+/// 2. Unpublished target credentials (`None`) fail closed (`Deny`).
+/// 3. Select caller `(uid, gid)` from `mode.creds`: `(ruid, rgid)` for
+///    [`PtraceCredMode::Realcreds`], `(fsuid, fsgid)` for
+///    [`PtraceCredMode::Fscreds`].
+/// 4. Allow when the caller holds effective `CAP_SYS_PTRACE` (never inferred
+///    from `euid == 0`), OR when target `(ruid, euid, suid)` all equal caller
+///    `uid`, target `(rgid, egid, sgid)` all equal caller `gid`, and target
+///    `dumpable` is [`PtraceDumpable::User`] (`1`).
+#[inline]
+pub fn ptrace_may_access(
+    mode: PtraceAccessMode,
+    caller: PtraceCallerCreds,
+    target: Option<PtraceTargetCreds>,
+    same_thread_group: bool,
+) -> PtraceAccessVerdict {
+    let _ = mode.level; // Reserved for future LSM / Yama hooks.
+    if same_thread_group {
+        return PtraceAccessVerdict::Allow;
+    }
+    let Some(target) = target else {
+        return PtraceAccessVerdict::Deny;
+    };
+    if caller.has_cap_sys_ptrace {
+        return PtraceAccessVerdict::Allow;
+    }
+    let (caller_uid, caller_gid) = match mode.creds {
+        PtraceCredMode::Realcreds => (caller.ruid, caller.rgid),
+        PtraceCredMode::Fscreds => (caller.fsuid, caller.fsgid),
+    };
+    let ids_match = target.ruid == caller_uid
+        && target.euid == caller_uid
+        && target.suid == caller_uid
+        && target.rgid == caller_gid
+        && target.egid == caller_gid
+        && target.sgid == caller_gid;
+    if ids_match && target.dumpable.is_user() {
+        PtraceAccessVerdict::Allow
+    } else {
+        PtraceAccessVerdict::Deny
+    }
+}
+
 /// A host-level Group ID.
 #[repr(transparent)]
 #[derive(
@@ -6081,5 +6248,137 @@ mod unmaskable_signal_tests {
             super::WaitSigMask::Additive(all).block_mask().raw(),
             unmaskable
         );
+    }
+}
+
+#[cfg(test)]
+mod ptrace_access_tests {
+    use super::{
+        NsGid, NsUid, PtraceAccessMode, PtraceAccessVerdict, PtraceCallerCreds, PtraceDumpable,
+        PtraceTargetCreds, ptrace_may_access,
+    };
+
+    #[test]
+    fn ptrace_may_access_enforces_mode_cap_dumpable_and_fail_closed() {
+        let target = PtraceTargetCreds {
+            ruid: NsUid::new(1000),
+            euid: NsUid::new(1000),
+            suid: NsUid::new(1000),
+            rgid: NsGid::new(500),
+            egid: NsGid::new(500),
+            sgid: NsGid::new(500),
+            dumpable: PtraceDumpable::User,
+        };
+        let root_nocap = PtraceCallerCreds {
+            ruid: NsUid::ROOT,
+            rgid: NsGid::ROOT,
+            fsuid: NsUid::ROOT,
+            fsgid: NsGid::ROOT,
+            has_cap_sys_ptrace: false,
+        };
+        let root_with_cap = PtraceCallerCreds {
+            has_cap_sys_ptrace: true,
+            ..root_nocap
+        };
+        let fsuid_match = PtraceCallerCreds {
+            ruid: NsUid::ROOT,
+            rgid: NsGid::ROOT,
+            fsuid: NsUid::new(1000),
+            fsgid: NsGid::new(500),
+            has_cap_sys_ptrace: false,
+        };
+        let ruid_match = PtraceCallerCreds {
+            ruid: NsUid::new(1000),
+            rgid: NsGid::new(500),
+            fsuid: NsUid::ROOT,
+            fsgid: NsGid::ROOT,
+            has_cap_sys_ptrace: false,
+        };
+
+        for mode in [
+            PtraceAccessMode::READ_REALCREDS,
+            PtraceAccessMode::READ_FSCREDS,
+            PtraceAccessMode::ATTACH_REALCREDS,
+            PtraceAccessMode::ATTACH_FSCREDS,
+        ] {
+            assert_eq!(
+                ptrace_may_access(mode, root_nocap, None, true),
+                PtraceAccessVerdict::Allow
+            );
+            assert_eq!(
+                ptrace_may_access(mode, root_with_cap, None, false),
+                PtraceAccessVerdict::Deny
+            );
+            assert_eq!(
+                ptrace_may_access(mode, root_nocap, Some(target), false),
+                PtraceAccessVerdict::Deny
+            );
+            assert_eq!(
+                ptrace_may_access(mode, root_with_cap, Some(target), false),
+                PtraceAccessVerdict::Allow
+            );
+        }
+        assert_eq!(
+            ptrace_may_access(
+                PtraceAccessMode::ATTACH_FSCREDS,
+                fsuid_match,
+                Some(target),
+                false,
+            ),
+            PtraceAccessVerdict::Allow
+        );
+        assert_eq!(
+            ptrace_may_access(
+                PtraceAccessMode::ATTACH_REALCREDS,
+                fsuid_match,
+                Some(target),
+                false,
+            ),
+            PtraceAccessVerdict::Deny
+        );
+        assert_eq!(
+            ptrace_may_access(
+                PtraceAccessMode::ATTACH_REALCREDS,
+                ruid_match,
+                Some(target),
+                false,
+            ),
+            PtraceAccessVerdict::Allow
+        );
+        assert_eq!(
+            ptrace_may_access(
+                PtraceAccessMode::ATTACH_FSCREDS,
+                ruid_match,
+                Some(target),
+                false,
+            ),
+            PtraceAccessVerdict::Deny
+        );
+        assert_eq!(
+            target.proc_inode_owner(),
+            (NsUid::new(1000), NsGid::new(500))
+        );
+        for dumpable in [PtraceDumpable::Disable, PtraceDumpable::Root] {
+            let nondump = PtraceTargetCreds { dumpable, ..target };
+            assert_eq!(nondump.proc_inode_owner(), (NsUid::ROOT, NsGid::ROOT));
+            assert_eq!(
+                ptrace_may_access(
+                    PtraceAccessMode::ATTACH_FSCREDS,
+                    fsuid_match,
+                    Some(nondump),
+                    false,
+                ),
+                PtraceAccessVerdict::Deny
+            );
+            assert_eq!(
+                ptrace_may_access(
+                    PtraceAccessMode::ATTACH_FSCREDS,
+                    root_with_cap,
+                    Some(nondump),
+                    false,
+                ),
+                PtraceAccessVerdict::Allow
+            );
+        }
     }
 }

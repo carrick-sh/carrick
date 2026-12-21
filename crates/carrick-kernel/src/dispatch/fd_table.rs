@@ -4152,8 +4152,9 @@ impl OpenDescription {
                 let mut record = match origin {
                     carrick_vfs::SyntheticOrigin::ProcSyscall {
                         owner: Some((uid, gid)),
+                        ..
                     } => StatRecord::synthetic_owned(path, 0, LINUX_S_IFREG | 0o400, *uid, *gid),
-                    carrick_vfs::SyntheticOrigin::ProcSyscall { owner: None } => {
+                    carrick_vfs::SyntheticOrigin::ProcSyscall { owner: None, .. } => {
                         StatRecord::synthetic(path, 0, LINUX_S_IFREG | 0o400)
                     }
                     _ => StatRecord::synthetic(path, contents.len(), LINUX_S_IFREG | 0o444),

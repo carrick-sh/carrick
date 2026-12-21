@@ -77,9 +77,8 @@ use crate::memory::{
 use carrick_vfs::{
     DirEnt, EntryKind, FsCaller, FsNetworkInterface, FsNetworkView, GuestMemoryRange,
     GuestReportedArch, LazyField, Metadata, OpenContext, OpenContextMemorySnapshot, OpenFlags,
-    ProcAccess, ProcCredentials, ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess,
-    SyntheticProcRecord, SyntheticProcSyscall, SyntheticProcThread, SyntheticProcZombie, Vfs,
-    VfsError, VfsHandle,
+    ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess, SyntheticProcRecord,
+    SyntheticProcSyscall, SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
 };
 
 /// Minimal live state needed by synthetic `/proc` renderers.
@@ -190,9 +189,23 @@ impl<'a> From<&'a SyntheticProcContext> for OpenContext<'a> {
             ruid: ctx.ruid,
             euid: ctx.euid,
             suid: ctx.suid,
+            fsuid: ctx.euid,
             rgid: ctx.rgid,
             egid: ctx.egid,
             sgid: ctx.sgid,
+            fsgid: ctx.egid,
+            caller_cap_sys_ptrace: ctx
+                .creds_ns
+                .caps
+                .has_effective(crate::namespace::process::CAP_SYS_PTRACE),
+            caller_cap_dac_override: ctx
+                .creds_ns
+                .caps
+                .has_effective(crate::namespace::process::CAP_DAC_OVERRIDE),
+            caller_cap_dac_read_search: ctx
+                .creds_ns
+                .caps
+                .has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH),
             runtime_endpoint_container: ctx.runtime_endpoint_container,
             identity: ctx.identity,
             process_graph: ctx.processes.is_some(),
@@ -997,20 +1010,21 @@ pub(crate) fn is_proc_self_pagemap_path(path: &str, self_pid: u32) -> bool {
 /// `/proc/<pid>/{mem,pagemap}` is a live view of its address space, every
 /// other synthetic file a blob. The description carries this origin, so a
 /// reader decides by type, never by re-reading the path.
-fn caller_proc_credentials(ctx: &OpenContext<'_>) -> ProcCredentials {
-    ProcCredentials {
+fn caller_ptrace_credentials(ctx: &OpenContext<'_>) -> carrick_abi::PtraceCallerCreds {
+    carrick_abi::PtraceCallerCreds {
         ruid: ctx.ruid,
-        euid: ctx.euid,
-        suid: ctx.suid,
         rgid: ctx.rgid,
-        egid: ctx.egid,
-        sgid: ctx.sgid,
+        fsuid: ctx.fsuid,
+        fsgid: ctx.fsgid,
+        has_cap_sys_ptrace: ctx.caller_cap_sys_ptrace,
     }
 }
 
 fn proc_syscall_origin(path: &str, ctx: &OpenContext<'_>) -> carrick_vfs::SyntheticOrigin {
     let owner = match ctx.target_syscall_lookup() {
-        Some(Some(target)) => target.credentials.map(|c| (c.euid, c.egid)),
+        Some(Some(target)) => target
+            .credentials
+            .map(carrick_abi::PtraceTargetCreds::proc_inode_owner),
         _ if matches!(
             parse_proc_syscall_target(path),
             Some(ProcSyscallTarget::SelfLeader | ProcSyscallTarget::ThreadSelf)
@@ -1020,7 +1034,10 @@ fn proc_syscall_origin(path: &str, ctx: &OpenContext<'_>) -> carrick_vfs::Synthe
         }
         _ => None,
     };
-    carrick_vfs::SyntheticOrigin::ProcSyscall { owner }
+    carrick_vfs::SyntheticOrigin::ProcSyscall {
+        owner,
+        read_errno: None,
+    }
 }
 
 fn synthetic_origin_for_open(path: &str, ctx: &OpenContext<'_>) -> carrick_vfs::SyntheticOrigin {
@@ -2709,19 +2726,45 @@ impl Vfs for ProcVfs {
         if let Some(errno) = proc_foreign_live_memory_open_errno(path, ctx) {
             return Err(errno);
         }
-        // `/proc/.../syscall` is mode 0400 and requires ptrace-attach realcreds
-        // access (proc(5), ptrace(2)). Return ENOENT for an absent target and
-        // EACCES when the caller lacks access.
+        // `/proc/.../syscall` matches Linux 6.12 (proc(5), ptrace(2)):
+        // inode mode 0400 owned by `(euid, egid)` when dumpable or `(0, 0)`
+        // otherwise; `open()` enforces DAC (`EACCES`), and
+        // `ptrace_may_access(ATTACH_FSCREDS)` denies `read()` with `EPERM`.
         if let Some(target_kind) = parse_proc_syscall_target(path) {
             match ctx.target_syscall_lookup() {
                 Some(Some(entry)) => {
-                    if ProcAccess::check_realcreds(
-                        caller_proc_credentials(ctx),
-                        entry.credentials,
-                        entry.same_thread_group,
-                    ) == ProcAccess::Deny
-                    {
-                        return Err(LINUX_EACCES);
+                    if !entry.same_thread_group {
+                        let Some(target) = entry.credentials else {
+                            return Err(LINUX_EACCES);
+                        };
+                        let owner = target.proc_inode_owner();
+                        let dac_ok = ctx.fsuid == owner.0
+                            || ctx.caller_cap_dac_override
+                            || ctx.caller_cap_dac_read_search;
+                        if !dac_ok {
+                            return Err(LINUX_EACCES);
+                        }
+                        if !carrick_abi::ptrace_may_access(
+                            carrick_abi::PtraceAccessMode::ATTACH_FSCREDS,
+                            caller_ptrace_credentials(ctx),
+                            Some(target),
+                            false,
+                        )
+                        .is_allowed()
+                        {
+                            if flags.write {
+                                return Err(LINUX_EACCES);
+                            }
+                            return Ok(VfsHandle::Bytes {
+                                path: path.to_string(),
+                                contents: Vec::new(),
+                                status_flags: 0,
+                                origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                                    owner: Some(owner),
+                                    read_errno: Some(crate::linux_abi::LINUX_EPERM),
+                                },
+                            });
+                        }
                     }
                 }
                 Some(None) => return Err(LINUX_ENOENT),
@@ -6857,91 +6900,190 @@ mod tests {
             0o400
         );
 
-        // P0-1: ProcAccess::check_realcreds enforces root / exact real-effective-saved match.
-        let mk_creds = |r: u32, e: u32, s: u32, rg: u32, eg: u32, sg: u32| ProcCredentials {
-            ruid: carrick_abi::NsUid::new(r),
-            euid: carrick_abi::NsUid::new(e),
-            suid: carrick_abi::NsUid::new(s),
-            rgid: carrick_abi::NsGid::new(rg),
-            egid: carrick_abi::NsGid::new(eg),
-            sgid: carrick_abi::NsGid::new(sg),
+        // P0-1: `/proc/<pid>/syscall` enforces DAC `0o400` at open (EACCES) and
+        // `carrick_abi::ptrace_may_access(ATTACH_FSCREDS)` for read (EPERM).
+        let mk_target = |r: u32, e: u32, s: u32, rg: u32, eg: u32, sg: u32, dumpable: u32| {
+            carrick_abi::PtraceTargetCreds {
+                ruid: carrick_abi::NsUid::new(r),
+                euid: carrick_abi::NsUid::new(e),
+                suid: carrick_abi::NsUid::new(s),
+                rgid: carrick_abi::NsGid::new(rg),
+                egid: carrick_abi::NsGid::new(eg),
+                sgid: carrick_abi::NsGid::new(sg),
+                dumpable: carrick_abi::PtraceDumpable::from_raw(dumpable),
+            }
         };
-        let open_syscall =
-            |caller: ProcCredentials, target: Option<ProcCredentials>, same_tg: bool| {
-                let ctx = OpenContext {
-                    process_graph: true,
-                    ruid: caller.ruid,
-                    euid: caller.euid,
-                    suid: caller.suid,
-                    rgid: caller.rgid,
-                    egid: caller.egid,
-                    sgid: caller.sgid,
-                    target_syscall: LazyField::from_value(Some(carrick_vfs::TargetProcSyscall {
-                        syscall: blocked,
-                        credentials: target,
-                        same_thread_group: same_tg,
-                    })),
-                    ..OpenContext::default()
-                };
-                proc_vfs.open(
-                    "/proc/7/syscall",
-                    OpenFlags {
-                        read: true,
-                        ..OpenFlags::default()
-                    },
-                    &ctx,
-                )
+        let mk_caller =
+            |r: u32, fsuid: u32, rg: u32, fsgid: u32, cap_ptrace: bool, cap_dac: bool| {
+                (r, fsuid, rg, fsgid, cap_ptrace, cap_dac)
             };
-        // Caller euid 0 allowed even against another uid/gid or unpublished creds.
+        let open_syscall = |caller: (u32, u32, u32, u32, bool, bool),
+                            target: Option<carrick_abi::PtraceTargetCreds>,
+                            same_tg: bool| {
+            let ctx = OpenContext {
+                process_graph: true,
+                ruid: carrick_abi::NsUid::new(caller.0),
+                euid: carrick_abi::NsUid::new(caller.0),
+                suid: carrick_abi::NsUid::new(caller.0),
+                fsuid: carrick_abi::NsUid::new(caller.1),
+                rgid: carrick_abi::NsGid::new(caller.2),
+                egid: carrick_abi::NsGid::new(caller.2),
+                sgid: carrick_abi::NsGid::new(caller.2),
+                fsgid: carrick_abi::NsGid::new(caller.3),
+                caller_cap_sys_ptrace: caller.4,
+                caller_cap_dac_override: caller.5,
+                target_syscall: LazyField::from_value(Some(carrick_vfs::TargetProcSyscall {
+                    syscall: blocked,
+                    credentials: target,
+                    same_thread_group: same_tg,
+                })),
+                ..OpenContext::default()
+            };
+            proc_vfs.open(
+                "/proc/7/syscall",
+                OpenFlags {
+                    read: true,
+                    ..OpenFlags::default()
+                },
+                &ctx,
+            )
+        };
+        let other = mk_target(2000, 2000, 2000, 2000, 2000, 2000, 1);
+        // CAP_SYS_PTRACE (with DAC override) allows cross-uid access even when non-dumpable.
         assert!(matches!(
-            open_syscall(
-                mk_creds(1000, 0, 1000, 1000, 1000, 1000),
-                Some(mk_creds(2000, 2000, 2000, 2000, 2000, 2000)),
-                false,
-            ),
+            open_syscall(mk_caller(1000, 1000, 1000, 1000, true, true), Some(other), false),
             Ok(VfsHandle::Bytes {
-                origin: carrick_vfs::SyntheticOrigin::ProcSyscall { owner: Some((u, g)) },
+                origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    owner: Some((u, g)),
+                    read_errno: None,
+                },
                 ..
             }) if u == carrick_abi::NsUid::new(2000) && g == carrick_abi::NsGid::new(2000)
         ));
-        assert!(
-            open_syscall(mk_creds(0, 0, 0, 0, 0, 0), None, false).is_ok(),
-            "euid 0 passes even when target credentials are unpublished"
+        // euid 0 / fsuid 0 WITHOUT CAP_SYS_PTRACE (with DAC override): open ok, read EPERM.
+        assert!(matches!(
+            open_syscall(mk_caller(0, 0, 0, 0, false, true), Some(other), false),
+            Ok(VfsHandle::Bytes {
+                contents,
+                origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    owner: Some((u, g)),
+                    read_errno: Some(errno),
+                },
+                ..
+            }) if contents.is_empty()
+                && u == carrick_abi::NsUid::new(2000)
+                && g == carrick_abi::NsGid::new(2000)
+                && errno == crate::linux_abi::LINUX_EPERM
+        ));
+        // euid 0 / fsuid 0 WITHOUT CAP_SYS_PTRACE or CAP_DAC_OVERRIDE: open EACCES.
+        assert_eq!(
+            open_syscall(mk_caller(0, 0, 0, 0, false, false), Some(other), false).err(),
+            Some(LINUX_EACCES)
         );
-        // Same real uid/gid matching all of target's real/effective/saved ids allowed.
-        assert!(
+        // Unpublished target credentials fail closed (EACCES) even with CAP_SYS_PTRACE.
+        assert_eq!(
+            open_syscall(mk_caller(0, 0, 0, 0, true, true), None, false).err(),
+            Some(LINUX_EACCES)
+        );
+        // Same fsuid/fsgid matching target's real/effective/saved ids (dumpable=1) allowed,
+        // even when ruid/rgid differ (FSCREDS, not REALCREDS).
+        assert!(matches!(
             open_syscall(
-                mk_creds(1000, 1000, 1000, 500, 500, 500),
-                Some(mk_creds(1000, 1000, 1000, 500, 500, 500)),
+                mk_caller(0, 1000, 0, 500, false, false),
+                Some(mk_target(1000, 1000, 1000, 500, 500, 500, 1)),
                 false,
-            )
-            .is_ok()
-        );
-        // Mismatch on any single uid or gid field fails with EACCES.
-        for mismatched in [
-            None,
-            Some(mk_creds(0, 1000, 1000, 500, 500, 500)),
-            Some(mk_creds(1000, 0, 1000, 500, 500, 500)),
-            Some(mk_creds(1000, 1000, 0, 500, 500, 500)),
-            Some(mk_creds(1000, 1000, 1000, 0, 500, 500)),
-            Some(mk_creds(1000, 1000, 1000, 500, 0, 500)),
-            Some(mk_creds(1000, 1000, 1000, 500, 500, 0)),
-        ] {
+            ),
+            Ok(VfsHandle::Bytes {
+                origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    read_errno: None,
+                    ..
+                },
+                ..
+            })
+        ));
+        // Non-dumpable (0 or 2) target owns inode as 0:0: same-uid open gets EACCES;
+        // root with DAC override and no CAP_SYS_PTRACE gets open ok, read EPERM.
+        for nondump in [0u32, 2u32] {
+            let target = mk_target(1000, 1000, 1000, 500, 500, 500, nondump);
             assert_eq!(
-                open_syscall(mk_creds(1000, 1000, 1000, 500, 500, 500), mismatched, false,).err(),
+                open_syscall(
+                    mk_caller(1000, 1000, 500, 500, false, false),
+                    Some(target),
+                    false
+                )
+                .err(),
                 Some(LINUX_EACCES),
-                "expected EACCES for target={mismatched:?}"
+                "dumpable={nondump} must deny same-uid open"
             );
+            assert!(matches!(
+                open_syscall(mk_caller(0, 0, 0, 0, false, true), Some(target), false),
+                Ok(VfsHandle::Bytes {
+                    contents,
+                    origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                        owner: Some((u, g)),
+                        read_errno: Some(errno),
+                    },
+                    ..
+                }) if contents.is_empty()
+                    && u == carrick_abi::NsUid::new(0)
+                    && g == carrick_abi::NsGid::new(0)
+                    && errno == crate::linux_abi::LINUX_EPERM
+            ));
         }
-        // Same thread group allowed even when caller's ruid disagrees with target's suid.
-        assert!(
+        // Mismatch on any single uid or gid field fails open with EACCES (without DAC override)
+        // or read with EPERM (with DAC override).
+        for mismatched in [
+            mk_target(0, 1000, 1000, 500, 500, 500, 1),
+            mk_target(1000, 0, 1000, 500, 500, 500, 1),
+            mk_target(1000, 1000, 0, 500, 500, 500, 1),
+            mk_target(1000, 1000, 1000, 0, 500, 500, 1),
+            mk_target(1000, 1000, 1000, 500, 0, 500, 1),
+            mk_target(1000, 1000, 1000, 500, 500, 0, 1),
+        ] {
+            let expected_dac = if mismatched.euid == carrick_abi::NsUid::new(1000) {
+                open_syscall(
+                    mk_caller(1000, 1000, 500, 500, false, false),
+                    Some(mismatched),
+                    false,
+                )
+                .is_ok_and(|h| {
+                    matches!(
+                        h,
+                        VfsHandle::Bytes {
+                            origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                                read_errno: Some(errno),
+                                ..
+                            },
+                            ..
+                        } if errno == crate::linux_abi::LINUX_EPERM
+                    )
+                })
+            } else {
+                open_syscall(
+                    mk_caller(1000, 1000, 500, 500, false, false),
+                    Some(mismatched),
+                    false,
+                )
+                .err()
+                    == Some(LINUX_EACCES)
+            };
+            assert!(expected_dac, "unexpected verdict for target={mismatched:?}");
+        }
+        // Same thread group allowed even when non-dumpable and ids disagree.
+        assert!(matches!(
             open_syscall(
-                mk_creds(1000, 1000, 0, 500, 500, 500),
-                Some(mk_creds(1000, 1000, 0, 500, 500, 500)),
+                mk_caller(1000, 1000, 500, 500, false, false),
+                Some(mk_target(1000, 1000, 0, 500, 500, 500, 0)),
                 true,
-            )
-            .is_ok()
-        );
+            ),
+            Ok(VfsHandle::Bytes {
+                origin: carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    read_errno: None,
+                    ..
+                },
+                ..
+            })
+        ));
 
         for allowed in [
             "/proc/self/syscall",

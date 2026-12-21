@@ -308,14 +308,7 @@ impl Kernel {
             let published_creds = resources.credentials();
             thread
                 .control_slot()
-                .publish_credentials(carrick_sched_core::ZoneCredentials {
-                    ruid: published_creds.ruid().raw(),
-                    euid: published_creds.euid().raw(),
-                    suid: published_creds.suid().raw(),
-                    rgid: published_creds.rgid().raw(),
-                    egid: published_creds.egid().raw(),
-                    sgid: published_creds.sgid().raw(),
-                });
+                .publish_credentials(task.zone_credentials_for(&published_creds));
             if thread.key().tid == LinuxTid::for_task_leader(task_id) {
                 task.replace_process_credentials(published_creds);
             }

@@ -416,7 +416,15 @@ pub enum SyntheticOrigin {
     ProcAddressSpace,
     /// A `/proc/.../syscall` snapshot with mode `0o400` and the target's
     /// effective `(uid, gid)` ownership (when published).
-    ProcSyscall { owner: Option<(NsUid, NsGid)> },
+    /// `/proc/.../syscall`: mode `0o400` owned by `owner` (`(euid, egid)` when
+    /// dumpable, `(0, 0)` when non-dumpable, `None` when unpublished). When
+    /// `read_errno` is `Some(errno)`, `open()` passed DAC (`0o400`) but
+    /// `ptrace_may_access(ATTACH_FSCREDS)` denied access, so reads fail with
+    /// `errno` (`EPERM`), matching Linux 6.12.
+    ProcSyscall {
+        owner: Option<(NsUid, NsGid)>,
+        read_errno: Option<carrick_abi::LinuxErrno>,
+    },
 }
 
 /// What a successful [`Vfs::open`] returns. Each variant carries just
@@ -828,64 +836,13 @@ pub struct SyntheticProcThread {
     pub cpus_allowed: carrick_hal::CpuAffinity,
 }
 
-/// Real, effective, and saved uid/gid triple checked by [`ProcAccess`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcCredentials {
-    pub ruid: NsUid,
-    pub euid: NsUid,
-    pub suid: NsUid,
-    pub rgid: NsGid,
-    pub egid: NsGid,
-    pub sgid: NsGid,
-}
-
-/// Typed ptrace-level access decision for protected `/proc/<pid>/*` files
-/// (reusable by `/proc/<pid>/syscall` and foreign `mem`/`pagemap` refusal).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcAccess {
-    Allow,
-    Deny,
-}
-
-impl ProcAccess {
-    /// Enforce the `PTRACE_MODE_REALCREDS` rule for `/proc`: allow within the
-    /// same thread group, when the caller's effective uid is 0, or when the
-    /// caller's real uid matches all of the target's real/effective/saved uids
-    /// and the caller's real gid matches all of the target's
-    /// real/effective/saved gids. Unpublished target credentials fail closed
-    /// (`Deny`) for non-root callers outside the thread group.
-    pub fn check_realcreds(
-        caller: ProcCredentials,
-        target: Option<ProcCredentials>,
-        same_thread_group: bool,
-    ) -> Self {
-        if same_thread_group || caller.euid.is_root() {
-            return Self::Allow;
-        }
-        let Some(target) = target else {
-            return Self::Deny;
-        };
-        if caller.ruid == target.ruid
-            && caller.ruid == target.euid
-            && caller.ruid == target.suid
-            && caller.rgid == target.rgid
-            && caller.rgid == target.egid
-            && caller.rgid == target.sgid
-        {
-            Self::Allow
-        } else {
-            Self::Deny
-        }
-    }
-}
-
-/// `/proc/.../syscall` snapshot paired with target ownership and thread-group
-/// membership so `ProcVfs::open` enforces [`ProcAccess`] and reports `0o400`
-/// owned by the target's effective `(uid, gid)`.
+/// `/proc/.../syscall` snapshot paired with target credentials, dumpable state,
+/// and thread-group membership so `ProcVfs::open` enforces `0o400` DAC and
+/// [`carrick_abi::ptrace_may_access`] (`ATTACH_FSCREDS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetProcSyscall {
     pub syscall: SyntheticProcSyscall,
-    pub credentials: Option<ProcCredentials>,
+    pub credentials: Option<carrick_abi::PtraceTargetCreds>,
     pub same_thread_group: bool,
 }
 
@@ -982,9 +939,14 @@ pub struct OpenContext<'a> {
     pub ruid: NsUid,
     pub euid: NsUid,
     pub suid: NsUid,
+    pub fsuid: NsUid,
     pub rgid: NsGid,
     pub egid: NsGid,
     pub sgid: NsGid,
+    pub fsgid: NsGid,
+    pub caller_cap_sys_ptrace: bool,
+    pub caller_cap_dac_override: bool,
+    pub caller_cap_dac_read_search: bool,
     pub runtime_endpoint_container: Option<carrick_hal::ContainerId>,
     pub identity: Option<SyntheticProcIdentity>,
     /// Whether the in-process kernel graph is authoritative for guest PIDs.

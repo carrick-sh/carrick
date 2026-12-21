@@ -1207,34 +1207,22 @@ impl<'a> ProcView<'a> {
         Ok(task)
     }
 
-    fn ptrace_realcreds_may_access(
+    fn ptrace_may_access_task(
         context: &crate::kernel::KernelContext,
         target: &crate::kernel::Task,
+        mode: carrick_abi::PtraceAccessMode,
     ) -> bool {
-        if context
+        let caller = context
             .task()
-            .caps()
-            .has_effective(crate::namespace::process::CAP_SYS_PTRACE)
-        {
-            return true;
-        }
-        let caller = context.resources().credentials();
-        let target_credentials = target.process_credentials();
-        let ids_match = [
-            target_credentials.ruid(),
-            target_credentials.euid(),
-            target_credentials.suid(),
-        ]
-        .into_iter()
-        .all(|uid| uid == caller.ruid())
-            && [
-                target_credentials.rgid(),
-                target_credentials.egid(),
-                target_credentials.sgid(),
-            ]
-            .into_iter()
-            .all(|gid| gid == caller.rgid());
-        ids_match && target.dumpable() != crate::kernel::DumpableMode::Disable
+            .ptrace_caller_creds(&context.resources().credentials());
+        let target_creds = target.ptrace_target_creds(&target.process_credentials());
+        carrick_abi::ptrace_may_access(
+            mode,
+            caller,
+            Some(target_creds),
+            context.task().key() == target.key(),
+        )
+        .is_allowed()
     }
 
     #[inline]
@@ -3691,7 +3679,11 @@ impl<'a> ProcView<'a> {
                 Ok(target) => target,
                 Err(errno) => return Ok(DispatchOutcome::errno(errno)),
             };
-            if !Self::ptrace_realcreds_may_access(cx.kernel, &target) {
+            if !Self::ptrace_may_access_task(
+                cx.kernel,
+                &target,
+                carrick_abi::PtraceAccessMode::ATTACH_REALCREDS,
+            ) {
                 return Ok(DispatchOutcome::errno(LINUX_EPERM));
             }
             let Ok(targetfd) = i32::try_from(targetfd) else {
@@ -3729,9 +3721,15 @@ impl<'a> ProcView<'a> {
             let Some(second_task) = resolve(pid2) else {
                 return Ok(DispatchOutcome::errno(LINUX_ESRCH));
             };
-            if !Self::ptrace_realcreds_may_access(cx.kernel, &first_task)
-                || !Self::ptrace_realcreds_may_access(cx.kernel, &second_task)
-            {
+            if !Self::ptrace_may_access_task(
+                cx.kernel,
+                &first_task,
+                carrick_abi::PtraceAccessMode::READ_REALCREDS,
+            ) || !Self::ptrace_may_access_task(
+                cx.kernel,
+                &second_task,
+                carrick_abi::PtraceAccessMode::READ_REALCREDS,
+            ) {
                 return Ok(DispatchOutcome::errno(LINUX_EPERM));
             }
             let (Ok(idx1), Ok(idx2)) = (i32::try_from(idx1), i32::try_from(idx2)) else {
@@ -4126,15 +4124,12 @@ impl<'a> ProcView<'a> {
             return Ok(DispatchOutcome::errno(LINUX_ESRCH));
         }
 
-        // ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS): a non-root
-        // caller that does not own the target is denied (process_vm01
-        // test_invalid_perm drops to `nobody` then reads root's pid).
-        // carrick models CAP_SYS_PTRACE as euid 0. The target's euid
-        // comes from its own kernel-graph credentials, the same
-        // authority `cred_snapshot()` answers the caller from.
-        let caller_euid = self.cred_snapshot().euid;
-        let target_euid = target_task.process_credentials().euid();
-        if !caller_euid.is_root() && caller_euid != target_euid {
+        // ptrace(2) `PTRACE_MODE_ATTACH_REALCREDS` (`process_vm_readv(2)`).
+        if !Self::ptrace_may_access_task(
+            cx.kernel,
+            &target_task,
+            carrick_abi::PtraceAccessMode::ATTACH_REALCREDS,
+        ) {
             return Ok(DispatchOutcome::errno(LINUX_EPERM));
         }
 
