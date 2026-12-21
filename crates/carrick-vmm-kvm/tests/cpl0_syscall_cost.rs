@@ -238,47 +238,82 @@ fn serial_host_owner_signal_admitted_after_dispatch_enters_at_that_return() {
     assert_window_delivered(&run, "owner admission after dispatch");
 }
 
-/// #3229: a default-action stop signal pending on the thread is not return
-/// work. The lane has no stop owner yet (#831), so the checkpoint leaves it
-/// pending and entering for it would consume nothing: with SIGTSTP pending,
-/// the rounds' returns take no process entry (the scale points'
-/// syscall-return entries are equal; the `tgkill` that queued it cancels
-/// between them). That the stop is really pending in the owner is shown by
-/// the mutant, not by `rt_sigpending`: with the `a2a976b72` predicate (every
-/// unblocked pending signal owes the return) every round's return enters
-/// (513 vs 4097). Linux would stop the group here instead, so the pending
-/// set is not a Linux observable, and this lane's `rt_sigpending` does not
-/// report the retained stop.
+/// #3229 / #4261: a pending default-ignore signal (`SIGWINCH`) or a blocked
+/// `SIGTSTP` needs no return-path work and owes no syscall-return process
+/// entry. (Replaces `serial_host_pending_default_stop_owes_no_return_entry`,
+/// whose premise that the lane had no stop owner ended with L7b.3b.)
 #[test]
-fn serial_host_pending_default_stop_owes_no_return_entry() {
-    const TEST: &str = "serial_host_pending_default_stop_owes_no_return_entry";
+fn serial_host_pending_ignored_or_blocked_stop_owes_no_return_entry() {
+    const TEST: &str = "serial_host_pending_ignored_or_blocked_stop_owes_no_return_entry";
     if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(120))
     {
         return;
     }
-    let base = run_point_with(256, &["-DPENDING_STOP=1"]);
-    let point = run_point_with(2048, &["-DPENDING_STOP=1"]);
+    for (label, flag) in [
+        ("default-ignore SIGWINCH", "-DPENDING_IGNORE=1"),
+        ("blocked SIGTSTP", "-DPENDING_BLOCKED_STOP=1"),
+    ] {
+        let base = run_point_with(256, &[flag]);
+        let point = run_point_with(2048, &[flag]);
+        eprintln!(
+            "pending {label}: rounds {} vs {}: syscall_return_entries {} vs {}, dispatch {} vs {}",
+            base.rounds,
+            point.rounds,
+            base.syscall_return,
+            point.syscall_return,
+            base.dispatch,
+            point.dispatch
+        );
+        assert!(
+            point.dispatch - base.dispatch
+                >= u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND,
+            "IncompleteMeasurement ({label}): the census did not observe the served calls"
+        );
+        assert_eq!(
+            point.syscall_return,
+            base.syscall_return,
+            "WorkBudgetExceeded ({label}): pending signal made {} more syscall returns enter the \
+             process over {} more ring syscalls; the checkpoint cannot consume it",
+            point.syscall_return.saturating_sub(base.syscall_return),
+            u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND
+        );
+    }
+}
+
+/// #4261 L7b.3b positive counterpart to
+/// `serial_host_pending_ignored_or_blocked_stop_owes_no_return_entry`: with
+/// `JobReach::Ring` active, an unmasked default `SIGTSTP` enters the process,
+/// parks the child on `JobStop`, and `SIGCONT` resumes it to exit 0.
+#[test]
+fn serial_host_default_sigtstp_parks_and_sigcont_resumes() {
+    const TEST: &str = "serial_host_default_sigtstp_parks_and_sigcont_resumes";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(30))
+    {
+        return;
+    }
+    let elf = kvm_pool_fixture::assemble_fixture("native_default_stop_continue.S", &[]);
+    let outcome = kvm_pool_fixture::run_pool_fixture(&elf, 128);
+    assert_eq!(
+        outcome.run.exit_code, 0,
+        "child SIGTSTP park + parent wait4(WUNTRACED) + SIGCONT + wait4(WCONTINUED) + exit failed"
+    );
+    let counters = outcome
+        .physical
+        .syscall_counters()
+        .expect("guest kernel counters");
+    let dispatch =
+        counters.process_entries[ProcessEntrySite::Dispatch as usize].load(Ordering::Relaxed);
+    let syscall_return =
+        counters.process_entries[ProcessEntrySite::SyscallReturn as usize].load(Ordering::Relaxed);
+    let irq_return =
+        counters.process_entries[ProcessEntrySite::IrqReturn as usize].load(Ordering::Relaxed);
     eprintln!(
-        "pending stop: rounds {} vs {}: syscall_return_entries {} vs {}, dispatch {} vs {}",
-        base.rounds,
-        point.rounds,
-        base.syscall_return,
-        point.syscall_return,
-        base.dispatch,
-        point.dispatch
+        "default SIGTSTP stop/cont: exit={} dispatch={dispatch} syscall_return={syscall_return} irq_return={irq_return}",
+        outcome.run.exit_code
     );
     assert!(
-        point.dispatch - base.dispatch
-            >= u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND,
-        "IncompleteMeasurement: the census did not observe the served calls"
-    );
-    assert_eq!(
-        point.syscall_return,
-        base.syscall_return,
-        "WorkBudgetExceeded: a pending default stop made {} more syscall returns enter the \
-         process over {} more ring syscalls; the checkpoint cannot consume it",
-        point.syscall_return.saturating_sub(base.syscall_return),
-        u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND
+        dispatch >= 1,
+        "default SIGTSTP must enter the process to park on JobStop"
     );
 }
 

@@ -1,0 +1,4 @@
+test = "cpl0_syscall_cost::serial_host_pending_default_stop_owes_no_return_entry"
+reason = "#4261 L7b.3b: the x86 CPL0 ring now has a stop owner (JobReach::Ring), so an unmasked default SIGTSTP parks the group on JobStop instead of staying pending; the no-return-entry cost property is preserved for default-ignored SIGWINCH and blocked SIGTSTP, and a paired positive row verifies default SIGTSTP parks and SIGCONT resumes."
+replaced_by = "cpl0_syscall_cost::serial_host_pending_ignored_or_blocked_stop_owes_no_return_entry"
+pr = 4315
