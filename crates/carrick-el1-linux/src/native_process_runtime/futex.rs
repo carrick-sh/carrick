@@ -12,12 +12,13 @@ use core::cell::{Cell, RefCell};
 ///
 /// - `MAP_PRIVATE` (excluding every `MAP_SHARED` flag) returns
 ///   [`SharedFutexClass::SharedPrivate`].
-/// - `MAP_SHARED` backed by a host object identity (`(st_dev, st_ino)` recorded
-///   in the reservation root's source tree) returns
+/// - `MAP_SHARED` live window mappings backed by a host object identity
+///   (`(st_dev, st_ino)` recorded in the reservation root's source tree) return
 ///   [`SharedFutexClass::SharedObject`] with the word's byte offset in that
 ///   backing object.
-/// - Any other mapping (unmapped, straddling the mapping end, or shared
-///   without a host object identity) returns `Ok(None)`.
+/// - Any other mapping (unmapped, straddling the mapping end,
+///   `SHARED_READ_ONLY` private copied snapshot custody, or shared without a
+///   host object identity) returns `Ok(None)`.
 ///
 /// The mapping root is acquired through the existing authenticated portal
 /// protocol: the caller supplies the MM handle it already authenticated, and
@@ -66,10 +67,16 @@ where
     {
         return Ok(Some(SharedFutexClass::SharedPrivate));
     }
-    let shared_backed = mapping.flags.intersects(
-        ReservationNodeFlags::SHARED_WINDOW.union(ReservationNodeFlags::SHARED_READ_ONLY),
-    ) || (mapping.flags.contains(ReservationNodeFlags::FILE)
-        && !mapping.flags.contains(ReservationNodeFlags::PRIVATE));
+    // `SHARED_READ_ONLY` nodes hold private copied snapshot custody (`PRIVATE|FILE`),
+    // not live shared pages: leave them unrouted (never `SharedObject` and never
+    // `SharedPrivate` via `shared_flags` above) until read-only shared maps are
+    // live windows (#4275 review P0).
+    let shared_backed = !mapping
+        .flags
+        .contains(ReservationNodeFlags::SHARED_READ_ONLY)
+        && (mapping.flags.contains(ReservationNodeFlags::SHARED_WINDOW)
+            || (mapping.flags.contains(ReservationNodeFlags::FILE)
+                && !mapping.flags.contains(ReservationNodeFlags::PRIVATE)));
     if !shared_backed {
         return Ok(None);
     }

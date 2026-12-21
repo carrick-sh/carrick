@@ -2218,10 +2218,10 @@ impl SyscallDispatcher {
             Some(Some(None)) => return Served::errno(carrick_abi::LINUX_ENODEV),
             _ => return Served::Refused,
         };
-        // Read the host file's `(st_dev, st_ino)` for both shared windows
-        // (shrink fence + futex object keying) and private-copied host-file
-        // mappings (so read-only `MAP_SHARED` file mappings also key shared
-        // futexes by backing object, #4275).
+        // Read the host file's `(st_dev, st_ino)` for shared windows (shrink
+        // fence + futex object keying) and private-copied host-file metadata;
+        // `SHARED_READ_ONLY` snapshots remain unrouted for shared futexes in
+        // `shared_futex_mapping` until read-only shared maps are live windows.
         let object = host_file_object_identity(description);
         if route == NativeMapRoute::Window && object.is_none() {
             return Served::Refused;
