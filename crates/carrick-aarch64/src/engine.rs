@@ -4028,6 +4028,33 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             None,
         )
     }
+    fn read_owner_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let handle = self.protections.owner().ok_or(MemoryError::Unsupported)?;
+        if handle.mm().raw() != self.mm_generation {
+            return Err(MemoryError::HostMap(
+                "owner memory incarnation mismatch".into(),
+            ));
+        }
+        let ttbr0 = self
+            .transfer_service_loan()
+            .and_then(|loan| loan.target_ttbr0())
+            .map_err(|error| MemoryError::HostMap(error.to_string()))?;
+        let target = crate::user_transfer::TransferTarget::from_handle(handle, ttbr0);
+        let transfer = crate::user_transfer::OwnedUserTransfer::new(
+            target,
+            crate::user_transfer::UserTransfer::CopyIn {
+                address,
+                len: length,
+                intent: carrick_el1_abi::PortalTransferIntent::UserRead,
+            },
+        )
+        .ok_or(MemoryError::OutOfBounds { address, length })?
+        .with_short_prefix();
+        self.continue_owner_read(transfer, None)
+    }
     fn read_owner_bytes_with_intent(
         &self,
         address: u64,
@@ -4181,6 +4208,10 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     )));
                 }
                 TransferProgress::Refused(_) => {
+                    if transfer.allows_short_prefix() && transfer.offset() > 0 {
+                        transfer.truncate_to_offset();
+                        return Ok(transfer.into_bytes());
+                    }
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
                 TransferProgress::Suspended => {
@@ -4651,6 +4682,9 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     }
 
     fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+        if self.protections.owner().is_some() {
+            return self.read_owner_bytes_prefix(address, length);
+        }
         carrick_guest_mem::read_bytes_prefix_paged(self, address, length)
     }
 

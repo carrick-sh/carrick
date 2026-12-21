@@ -4097,20 +4097,23 @@ impl<'a> FsView<'a> {
                             *suspension,
                         ));
                     }
-                    Err(_) => match (*cx.memory).read_bytes_prefix(address, length) {
-                        Ok(prefix) if !prefix.is_empty() => {
-                            heap_buf = prefix;
-                            &heap_buf
+                    Err(MemoryError::OutOfBounds { .. }) => {
+                        match (*cx.memory).read_bytes_prefix(address, length) {
+                            Ok(prefix) if !prefix.is_empty() => {
+                                heap_buf = prefix;
+                                &heap_buf
+                            }
+                            Err(MemoryError::ReadSuspended(suspension)) => {
+                                return Ok(this.suspend_write_copy_in(
+                                    target,
+                                    OwnedCopyInOperation::Write { length },
+                                    *suspension,
+                                ));
+                            }
+                            _ => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
                         }
-                        Err(MemoryError::ReadSuspended(suspension)) => {
-                            return Ok(this.suspend_write_copy_in(
-                                target,
-                                OwnedCopyInOperation::Write { length },
-                                *suspension,
-                            ));
-                        }
-                        _ => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
-                    },
+                    }
+                    Err(_) => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
                 }
             } else {
                 match (*cx.memory).read_bytes_prefix(address, length) {
@@ -5058,9 +5061,7 @@ impl<'a> FsView<'a> {
                 }
             }
             WritevCopyInPhase::PerIovec { iovec_index, total } => {
-                let expected_len = usize::try_from(iovecs[iovec_index].iov_len)
-                    .map_err(|_| DispatchError::LengthTooLarge(iovecs[iovec_index].iov_len))?;
-                if bytes.len() < expected_len {
+                if bytes.is_empty() {
                     if total > 0 {
                         return Ok(DispatchOutcome::returned_len_or_errno(total));
                     }
@@ -5548,20 +5549,39 @@ impl<'a> FsView<'a> {
                             *suspension,
                         ));
                     }
-                    Err(_) => match (*cx.memory).read_bytes_prefix(iov_base, iov_len) {
-                        Ok(prefix) if !prefix.is_empty() => prefix,
-                        _ => {
-                            // Bytes already written are already visible in the
-                            // file, so reporting EFAULT here would both lose the
-                            // count Linux returns AND leave the guest believing
-                            // nothing was written. Report the short count instead;
-                            // EFAULT is correct only when nothing moved.
-                            if total > 0 {
-                                return Ok(DispatchOutcome::returned_len_or_errno(total));
+                    Err(MemoryError::OutOfBounds { .. }) => {
+                        match (*cx.memory).read_bytes_prefix(iov_base, iov_len) {
+                            Ok(prefix) if !prefix.is_empty() => prefix,
+                            Err(MemoryError::ReadSuspended(suspension)) => {
+                                return Ok(self.suspend_write_copy_in(
+                                    target,
+                                    OwnedCopyInOperation::Writev(WritevCopyInState {
+                                        iovecs,
+                                        nonblocking,
+                                        phase: WritevCopyInPhase::PerIovec { iovec_index, total },
+                                    }),
+                                    *suspension,
+                                ));
                             }
-                            return Ok(DispatchOutcome::errno(LINUX_EFAULT));
+                            _ => {
+                                // Bytes already written are already visible in the
+                                // file, so reporting EFAULT here would both lose the
+                                // count Linux returns AND leave the guest believing
+                                // nothing was written. Report the short count instead;
+                                // EFAULT is correct only when nothing moved.
+                                if total > 0 {
+                                    return Ok(DispatchOutcome::returned_len_or_errno(total));
+                                }
+                                return Ok(DispatchOutcome::errno(LINUX_EFAULT));
+                            }
                         }
-                    },
+                    }
+                    Err(_) => {
+                        if total > 0 {
+                            return Ok(DispatchOutcome::returned_len_or_errno(total));
+                        }
+                        return Ok(DispatchOutcome::errno(LINUX_EFAULT));
+                    }
                 }
             };
             // Preserve this before any destination arm takes ownership of
