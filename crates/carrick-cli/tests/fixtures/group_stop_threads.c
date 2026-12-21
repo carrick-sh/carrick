@@ -128,11 +128,13 @@ static inline i64 fork_child(void) {
 #define ECHILD (-10L)
 #define EINTR (-4L)
 
-static int p_wready[2];
-static int p_ready[2];
-static int p_hold_main[2];
-static int p_hold_worker[2];
-static int p_done[2];
+/* Initialize to -1 so the RW PT_LOAD has in-file bytes (avoids GNU ld's
+ * zero-filesz .bss segment with p_offset > file_size hitting carrick-mem). */
+static int p_wready[2] = {-1, -1};
+static int p_ready[2] = {-1, -1};
+static int p_hold_main[2] = {-1, -1};
+static int p_hold_worker[2] = {-1, -1};
+static int p_done[2] = {-1, -1};
 
 static void die(i32 code) {
     sc(NR_EXIT_GROUP, code, 0, 0, 0, 0, 0);
@@ -283,7 +285,13 @@ void _start(void) {
     st = 0;
     if (wait4_retry(child, &st, WUNTRACED) != child || st != 0x137f) die(47);
     if (sc(NR_KILL, child, SIGKILL, 0, 0, 0, 0) != 0) die(48);
-    if (wait4_retry(child, &st, WCONTINUED | WNOHANG) != 0) die(49);
+    /* waitid without WEXITED returns 0 (zeroed siginfo) if the child is still
+     * dying, or -ECHILD if it already became a zombie; never CLD_CONTINUED.
+     * wait4(WCONTINUED|WNOHANG) would implicitly reap a zombie on Linux. */
+    zero_si(si);
+    i64 wr = waitid_retry(child, si, WCONTINUED | WNOHANG);
+    if (wr != 0 && wr != ECHILD) die(49);
+    if (wr == 0 && (si[0] != 0 || si[2] != 0 || si[4] != 0)) die(53);
     st = 0;
     if (wait4_retry(child, &st, 0) != child || st != SIGKILL) die(50);
     if (wait4_retry(child, &st, WCONTINUED | WNOHANG) != ECHILD) die(51);
