@@ -83,7 +83,8 @@ pub mod vcpu_run;
 pub use threaded::{
     Aarch64CoreRegisters, CowArmGeneration, CowFaultResolution, El1FrameGrantReady,
     El1FrameGrantRequest, ExecPredecessorIdentity, ForkLeafDisposition, ForkProjectionError,
-    ForkProjectionPlan, ForkProjectionRange, FrameBackingAuthentication, FrameCowAuthority,
+    ArmedFirstTouchAccess, ForkProjectionPlan, ForkProjectionRange, FrameBackingAuthentication,
+    FrameCowAuthority,
     FrameCowIdentity, FrameCowOwnerInventory, FrameCowOwnerLease, FrameCowQuiesce, FutexOutcome,
     GenericVcpuRegistry, GuestEntryRegs, GuestFrameOwner, GuestLeaveWake, GuestLeaveWatch,
     GuestWaitRegisters, HostVa, HvpatchChildKernelToken, HvpatchChildTokenIssuer,
