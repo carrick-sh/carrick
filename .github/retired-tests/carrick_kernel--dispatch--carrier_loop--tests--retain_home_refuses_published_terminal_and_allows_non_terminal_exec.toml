@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::retain_home_refuses_published_terminal_and_allows_non_terminal_exec"
+reason = "#4258 L7b.4 (PR #4332): a published terminal is now an outcome of the load that retires the lane, not an error (#4258 edge 1)."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_published_terminal_retires_the_loaded_thread"
+pr = 4332

@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::stopped_slot_publication_retains_the_registered_ring_home"
+reason = "#4258 L7b.4 (PR #4332): a load no longer leaves the registered home resting; it switches it in."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_registered_load_switches_its_record_in"
+pr = 4332

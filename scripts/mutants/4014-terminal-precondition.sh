@@ -64,13 +64,11 @@ if name == 'M-no-worker-wait':
 elif name == 'M-no-idle-observation':
     p, before, after = Path(runtime), 'observations.lock().0 = Some(IdleRootCrossing {', 'observations.lock().0 = None; /* mutant */ let _ = Some(IdleRootCrossing {'
 elif name == 'M-no-take-observation':
-    p, before, after = Path(runtime), 'observations.lock().1 = Some((owner, task.shared().mm().id().entry_key()));', 'observations.lock().1 = None;'
+    p, before, after = Path(runtime), 'observations.lock().1 = Some((status, terminal));', 'observations.lock().1 = None;'
 elif name == 'M-cli-early-release':
     p, before, after = Path(cli), 'match watch.wait_for(\n            bound,\n            carrick_test_support::report_watch::soft_root_has_host_wait,\n        )', 'match Ok::<String, String>(String::new())'
 elif name == 'M-cli-state-only-release':
     p, before, after = Path(watcher), 'line == "root read wait evidence: ZoneParkedObjectWait"', 'line.starts_with("root thread")'
-elif name == 'M-runtime-early-release':
-    p, before, after = Path(runtime), 'match watch.wait_for(\n                std::time::Duration::from_secs(30),\n                carrick_test_support::report_watch::soft_root_has_host_wait,\n            )', 'match Ok::<String, String>(String::new())'
 else:
     raise SystemExit(f'unknown mutant {name}')
 s = p.read_text()
@@ -80,21 +78,21 @@ p.write_text(s.replace(before, after, 1))
 PY
 }
 if (( $# == 0 )); then
-    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-cli-state-only-release M-runtime-early-release
+    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-cli-state-only-release
 fi
 for mutant in "$@"; do
     restore
     mutate "$mutant"
     selection=lib; filter=$runtime_row
-    [[ "$mutant" == M-cli-early-release ]] && { selection=a64_soft_run; filter=$cli_row; }
+    [[ "$mutant" == M-cli-early-release || "$mutant" == M-no-worker-wait ]] && { selection=a64_soft_run; filter=$cli_row; }
     [[ "$mutant" == M-cli-state-only-release ]] && { selection=a64_soft_run; filter=$negative_row; }
     rc=0
     run_row "$selection" "$mutant" "$filter" || rc=$?
     case "$mutant" in
         M-no-worker-wait) expected='never established the root host wait' ;;
         M-no-idle-observation) expected='must settle an idle root exit' ;;
-        M-no-take-observation) expected='must take the delivered root exit' ;;
-        M-cli-early-release|M-runtime-early-release) expected="release requires a report of the root's settled host wait" ;;
+        M-no-take-observation) expected='the idle lane must apply the ring' ;;
+        M-cli-early-release) expected="release requires a report of the root's settled host wait" ;;
         M-cli-state-only-release) expected='a root futex park must not release the SIGKILL worker' ;;
     esac
     log="$log_dir/$mutant/runtime-lib.log"
