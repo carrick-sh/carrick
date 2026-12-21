@@ -2282,3 +2282,212 @@ fn an_unbuilt_entry_without_a_reason_is_refused() {
         &["`gate_host_unbuilt` entry for carrick-neutral needs a reason and a retiring issue"],
     );
 }
+
+/// A fixture whose personality re-exports `carrick-el1-abi`'s thread module
+/// by glob and by name beside a type of its own, as the real one does, and
+/// whose debtor also depends on `carrick-el1-abi` and on the binder.
+fn reexporting_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.add_crate(
+        "carrick-el1-abi",
+        "",
+        "pub mod thread_lifecycle;\npub use thread_lifecycle::ThreadControlSlot;\n",
+    );
+    fixture.write(
+        "crates/carrick-el1-abi/src/thread_lifecycle.rs",
+        "pub struct ThreadControlSlot;\nimpl ThreadControlSlot { pub const fn new() -> Self { Self } }\n\
+         pub struct BlockedMask;\npub enum Stage { Born }\npub struct Shadowed;\n",
+    );
+    let personality = "crates/carrick-personality-linux";
+    fixture.append(
+        &format!("{personality}/Cargo.toml"),
+        "[dependencies]\ncarrick-el1-abi = { path = \"../carrick-el1-abi\" }\n",
+    );
+    fixture.append(
+        &format!("{personality}/src/lib.rs"),
+        "pub mod abi;\npub use abi::thread as lifecycle;\n",
+    );
+    fixture.write(
+        &format!("{personality}/src/abi/mod.rs"),
+        "pub mod thread;\npub use carrick_el1_abi::thread_lifecycle::BlockedMask as Mask;\n",
+    );
+    fixture.write(
+        &format!("{personality}/src/abi/thread.rs"),
+        "pub use carrick_el1_abi::thread_lifecycle::*;\n\
+         pub struct LinuxOwned;\npub struct Shadowed;\npub type Alias = ThreadControlSlot;\n",
+    );
+    fixture.append(
+        "crates/carrick-debtor/Cargo.toml",
+        "carrick-el1-abi = { path = \"../carrick-el1-abi\" }\n\
+         carrick-binder = { path = \"../carrick-binder\" }\n",
+    );
+    fixture
+}
+
+/// `personality_ref` for the debtor when its library holds only `source`
+/// and `src/sub.rs` holds `sub`.
+fn debtor_refs(fixture: &Fixture, source: &str, sub: &str) -> u64 {
+    fixture.write(
+        "crates/carrick-debtor/src/lib.rs",
+        &format!("pub mod sub;\n{source}"),
+    );
+    fixture.write("crates/carrick-debtor/src/sub.rs", sub);
+    fixture
+        .list()
+        .iter()
+        .find_map(|line| line.strip_prefix("personality_ref carrick-debtor "))
+        .map_or(0, |count| count.parse().unwrap())
+}
+
+/// #4319: a type `carrick-el1-abi` defines is not personality debt, whatever
+/// path names it.
+#[test]
+fn a_neutral_type_reexported_by_the_personality_is_not_debt() {
+    let fixture = reexporting_fixture();
+    let mut wrong = Vec::new();
+    for (case, source, sub, expected) in [
+        (
+            "path through a glob re-export",
+            "pub fn f(_: &carrick_personality_linux::abi::thread::ThreadControlSlot) {}\n",
+            "",
+            0,
+        ),
+        (
+            "associated item and enum variant",
+            "pub fn f() { let _ = carrick_personality_linux::abi::thread::ThreadControlSlot::new();\n\
+             let _ = carrick_personality_linux::abi::thread::Stage::Born; }\n",
+            "",
+            0,
+        ),
+        (
+            "renamed re-export, and a re-exported module",
+            "pub type T = (carrick_personality_linux::abi::Mask, carrick_personality_linux::lifecycle::BlockedMask);\n",
+            "",
+            0,
+        ),
+        (
+            "import, and each use of the name",
+            "use carrick_personality_linux::abi::thread::{BlockedMask as M, ThreadControlSlot};\n\
+             pub type T = (M, ThreadControlSlot);\n",
+            "",
+            0,
+        ),
+        (
+            // The #4274 report: this file names el1-abi only.
+            "the defining path in a file that globs an importer",
+            "use carrick_personality_linux::abi::thread::ThreadControlSlot;\n",
+            "use super::*;\nuse carrick_el1_abi::ThreadControlSlot;\n\
+             pub fn f(_: &ThreadControlSlot) -> ThreadControlSlot { ThreadControlSlot::new() }\n",
+            0,
+        ),
+        (
+            // The alias names the personality's own module, once.
+            "through an alias of a personality module",
+            "use carrick_personality_linux::abi::thread as t;\npub type T = (t::ThreadControlSlot, t::BlockedMask);\n",
+            "pub type T = crate::t::Stage;\n",
+            1,
+        ),
+    ] {
+        let counted = debtor_refs(&fixture, source, sub);
+        if counted != expected {
+            wrong.push(format!("{case}: counted {counted}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The other half of #4319: a type the personality defines still counts, by
+/// the same paths, and so does every name whose definition the census cannot
+/// find.
+#[test]
+fn a_type_the_personality_defines_is_still_debt() {
+    let fixture = reexporting_fixture();
+    fixture.append(
+        "crates/carrick-personality-linux/src/abi/mod.rs",
+        "pub mod generated;\n",
+    );
+    // A macro may define any name, so it hides what the glob beside it brings.
+    fixture.write(
+        "crates/carrick-personality-linux/src/abi/generated.rs",
+        "pub use carrick_el1_abi::thread_lifecycle::*;\n\
+         macro_rules! define { ($n:ident) => { pub struct $n; }; }\ndefine!(BlockedMask);\n",
+    );
+    // A neutral crate between two exempt ones hands the personality back.
+    fixture.add_crate(
+        "carrick-mid",
+        "[dependencies]\ncarrick-personality-linux = { path = \"../carrick-personality-linux\" }\n",
+        "pub use carrick_personality_linux::A as Hidden;\npub struct Plain;\n",
+    );
+    fixture.append(
+        "crates/carrick-binder/Cargo.toml",
+        "carrick-mid = { path = \"../carrick-mid\" }\n",
+    );
+    fixture.append(
+        "crates/carrick-binder/src/lib.rs",
+        "pub use carrick_mid::{self as mid, Hidden, Plain};\n",
+    );
+    let mut wrong = Vec::new();
+    for (case, source, sub, expected) in [
+        (
+            "the personality's own type beside the glob",
+            "pub type T = carrick_personality_linux::abi::thread::LinuxOwned;\n",
+            "",
+            1,
+        ),
+        (
+            "import, and each use of the name",
+            "use carrick_personality_linux::abi::thread::{LinuxOwned, ThreadControlSlot};\n\
+             pub type T = (LinuxOwned, ThreadControlSlot);\n",
+            "use super::*;\npub type U = (LinuxOwned, ThreadControlSlot);\n",
+            3,
+        ),
+        (
+            "an own type that shadows the glob's",
+            "pub type T = carrick_personality_linux::abi::thread::Shadowed;\n",
+            "",
+            1,
+        ),
+        (
+            "a type alias the personality defines",
+            "pub type T = carrick_personality_linux::abi::thread::Alias;\n",
+            "",
+            1,
+        ),
+        (
+            "through an alias of a personality module",
+            "use carrick_personality_linux::abi::thread as t;\npub type T = t::LinuxOwned;\n",
+            "",
+            2,
+        ),
+        (
+            "a glob of a personality module",
+            "pub use carrick_personality_linux::abi::thread::*;\n",
+            "",
+            1,
+        ),
+        (
+            "a name a macro may define",
+            "pub type T = carrick_personality_linux::abi::generated::BlockedMask;\n",
+            "",
+            1,
+        ),
+        (
+            "a name nothing defines",
+            "pub type T = carrick_personality_linux::abi::thread::Missing;\n",
+            "",
+            1,
+        ),
+        (
+            "a neutral crate's re-export of the personality, and its own type",
+            "pub type T = (carrick_binder::Hidden, carrick_binder::mid::Hidden, carrick_binder::Plain);\n",
+            "",
+            2,
+        ),
+    ] {
+        let counted = debtor_refs(&fixture, source, sub);
+        if counted != expected {
+            wrong.push(format!("{case}: counted {counted}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
