@@ -3274,6 +3274,132 @@ mod tests {
         carrier.retire().expect("retire carrier");
     }
 
+    /// #4280 (Defect B): `enter_idle_entry` overwrites `TTBR0`/`TTBR1` with the
+    /// carrier maintenance root. On `SoftZoneExit::Requeued`, `installed_space`
+    /// still names the root's `mm`. If `SoftZone::serve_idle_exit` does not
+    /// release `installed_space` after moving to the maintenance root (mirroring
+    /// `carrick-el1::sched::leave_space`), the next `sched::idle` switch-in
+    /// feeds `(installed=mm, live=idle)` to `switch_in_root` and triggers
+    /// `SwitchInStaleRoot`. `SoftZone::run_idle` must likewise refuse to enter
+    /// idle while a space is still installed on slot 0.
+    #[test]
+    fn soft_zone_serve_idle_exit_vacates_installed_space_and_run_idle_refuses_it() {
+        use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
+        use carrick_hal::SysReg;
+        use carrick_sched_core::{KeptAuthority, KeptGrant, SwitchInRoot, switch_in_root};
+
+        const TTBR_BADDR: u64 = 0x0000_ffff_ffff_fffe;
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-zone-idle-leave-space");
+        carrier.start_zone().expect("start the root's zone");
+        let zone = carrick_el1_abi::zone_tables().expect("soft zone tables published");
+        let soft_zone = carrier.zone.as_ref().expect("soft zone");
+        let mm = soft_zone.mm.raw();
+        assert_eq!(
+            zone.installed_space(SOFT_ZONE_SLOT),
+            mm,
+            "start_zone installs the root's space on slot 0"
+        );
+        let engine = carrier.engine.as_mut().expect("booted engine");
+        let idle = engine
+            .vm()
+            .carrier_maintenance_root()
+            .expect("maintenance root")
+            .raw();
+        let before_ttbr0 = engine
+            .vcpu()
+            .get_sys_reg(SysReg::Ttbr0)
+            .expect("read live TTBR0");
+        assert_ne!(
+            before_ttbr0 & TTBR_BADDR,
+            idle & TTBR_BADDR,
+            "root starts on its own page-table root, not the maintenance root"
+        );
+        let dispatcher = carrier
+            .dispatcher
+            .as_ref()
+            .expect("dispatcher")
+            .lock()
+            .expect("lock dispatcher");
+        soft_zone
+            .serve_idle_exit(engine, &dispatcher)
+            .expect("serve_idle_exit with installed space");
+        drop(dispatcher);
+
+        let after_ttbr0 = engine
+            .vcpu()
+            .get_sys_reg(SysReg::Ttbr0)
+            .expect("read TTBR0 after serve_idle_exit");
+        let after_ttbr1 = engine
+            .vcpu()
+            .get_sys_reg(SysReg::Ttbr1)
+            .expect("read TTBR1 after serve_idle_exit");
+        let after_pc = engine
+            .vcpu()
+            .get_reg(carrick_hal::Reg::Pc)
+            .expect("read PC after serve_idle_exit");
+        let after_installed = zone.installed_space(SOFT_ZONE_SLOT);
+        let authority = match zone.spaces.kept_authority(mm) {
+            KeptAuthority::Open(grant) => KeptAuthority::Open(KeptGrant {
+                root: grant.root & TTBR_BADDR,
+                ..grant
+            }),
+            other => other,
+        };
+        let decision = switch_in_root(
+            after_installed,
+            mm,
+            Some(after_ttbr0 & TTBR_BADDR),
+            authority,
+            idle & TTBR_BADDR,
+        );
+
+        let mut failures = Vec::new();
+        if after_ttbr0 != idle || after_ttbr1 != idle {
+            failures.push(format!(
+                "expected idle roots {idle:#x}, got ttbr0={after_ttbr0:#x} ttbr1={after_ttbr1:#x}"
+            ));
+        }
+        if after_pc != carrick_mem::memory::el1_idle_entry_va() {
+            failures.push(format!(
+                "expected el1_idle_entry_va, got pc={after_pc:#x}"
+            ));
+        }
+        if after_installed != 0 {
+            failures.push(format!(
+                "serve_idle_exit left installed_space={after_installed:#x} under maintenance root"
+            ));
+        }
+        if decision == SwitchInRoot::StaleWord {
+            failures.push("next switch_in_root hit SwitchInRoot::StaleWord".to_owned());
+        }
+
+        // `run_idle` must refuse to enter the idle loop with a space installed.
+        let installed_again = zone
+            .install_space(SOFT_ZONE_SLOT, mm)
+            .expect("reinstall root space for run_idle guard check");
+        assert_eq!(zone.installed_space(SOFT_ZONE_SLOT), mm);
+        engine
+            .vcpu_mut()
+            .set_sys_reg(SysReg::Ttbr0, installed_again.ttbr0)
+            .expect("restore root ttbr0");
+        engine
+            .vcpu_mut()
+            .set_sys_reg(SysReg::Ttbr1, installed_again.ttbr1)
+            .expect("restore root ttbr1");
+        let run_idle_result = soft_zone.run_idle(engine, |_| ());
+        if run_idle_result.is_ok() {
+            failures.push("run_idle entered idle with installed_space != 0".to_owned());
+        }
+        let _ = zone.release_space(SOFT_ZONE_SLOT);
+        carrier.retire().expect("retire carrier");
+        assert!(
+            failures.is_empty(),
+            "SoftZone idle entry violated #1100:\n{}",
+            failures.join("\n")
+        );
+    }
+
     /// The install hook on the booted carrier: an identical install is a
     /// no-op, and an install of other arenas is refused with the stock and
     /// the stage 2 unchanged.
