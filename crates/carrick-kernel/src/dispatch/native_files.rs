@@ -2871,6 +2871,87 @@ mod tests {
         assert!(super::super::creds::has_effective_capability(&root, 13));
     }
 
+    /// #4250 / #3642: consecutive native network calls reuse one clean
+    /// scratch `FileTable` instead of allocating and retiring a fresh table
+    /// (plus its `ObjectIdRegistry` id and sub-allocations) on every crossing.
+    #[test]
+    fn native_net_calls_reuse_clean_scratch_file_table() {
+        let fixture = fixture();
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let stamped = |fd: i32, call: Vec<u8>| {
+            let mut input = host_file::NetCaller {
+                task: root.task().key(),
+                ns_pid: std::num::NonZeroU32::new(7).unwrap(),
+                ids: host_file::AccessIds {
+                    ruid: 1000,
+                    euid: 1000,
+                    suid: 1000,
+                    fsuid: 1000,
+                    rgid: 1000,
+                    egid: 1000,
+                    sgid: 1000,
+                    fsgid: 1000,
+                },
+                cap_effective: 0,
+            }
+            .encode()
+            .to_vec();
+            input.extend_from_slice(&call);
+            let segments = host_file::NetCall::decode(&call).unwrap();
+            let output = host_file::NetCall::output_capacity(segments.segments());
+            record(
+                fixture.table,
+                HostFileOp::NetSyscall,
+                fd,
+                [0; 4],
+                &input,
+                output,
+            )
+        };
+        let socket = host_file::NetCall::encode(
+            carrick_abi::syscall::nr::SOCKET.raw(),
+            [2, 2, 0, 0, 0, 0],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (fd, _) = fixture.result(None, stamped(-1, socket));
+        assert!(fd >= 0);
+        let fd = fd as i32;
+        let mut address = [0u8; 16];
+        address[..2].copy_from_slice(&2u16.to_le_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let connect = host_file::NetCall::encode(
+            carrick_abi::syscall::nr::CONNECT.raw(),
+            [fd as u64, 0x20_0000, 16, 0, 0, 0],
+            &[host_file::NetSegment {
+                address: 0x20_0000,
+                len: 16,
+                input: true,
+                output: false,
+            }],
+            &[&address],
+        )
+        .unwrap();
+        assert_eq!(fixture.result(None, stamped(fd, connect)).0, 0);
+        let _ = super::super::net::native::observed_caller::take();
+        let _ = super::super::net::native::observed_caller::take_scratch_ids();
+
+        for _ in 0..4 {
+            let write = record(fixture.table, HostFileOp::Write, fd, [0; 4], b"ping", 0);
+            assert_eq!(fixture.result(None, write).0, 4);
+        }
+        let ids = super::super::net::native::observed_caller::take_scratch_ids();
+        assert_eq!(ids.len(), 4, "four native writes recorded: {ids:?}");
+        assert!(
+            ids.windows(2).all(|pair| pair[0] == pair[1]),
+            "consecutive native network calls must reuse one scratch FileTableId: {ids:?}"
+        );
+    }
+
     /// #2418: a native child's resolver message calls, end to end through
     /// the shared ring staging, the carrier's socket handlers and the ring's
     /// completion: glibc's `sendmmsg` of an A and an AAAA query on a

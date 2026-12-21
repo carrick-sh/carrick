@@ -218,12 +218,15 @@ pub(in crate::dispatch) mod observed_caller {
 
     thread_local! {
         static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static SCRATCH_IDS: RefCell<Vec<crate::kernel::FileTableId>> = const { RefCell::new(Vec::new()) };
     }
 
     pub(super) fn record(
         dispatcher: &crate::dispatch::SyscallDispatcher,
         context: &crate::kernel::KernelContext,
+        scratch: &crate::kernel::FileTable,
     ) {
+        SCRATCH_IDS.with(|ids| ids.borrow_mut().push(scratch.id()));
         let credentials = dispatcher.cred_snapshot();
         let capabilities = (0..64)
             .filter(|&cap| crate::dispatch::creds::has_effective_capability(context, cap))
@@ -243,6 +246,12 @@ pub(in crate::dispatch) mod observed_caller {
     /// The scopes this thread's handlers answered since the last take.
     pub(in crate::dispatch) fn take() -> Vec<Seen> {
         SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    }
+
+    /// The scratch `FileTableId`s used by consecutive native network calls on
+    /// this thread since the last take.
+    pub(in crate::dispatch) fn take_scratch_ids() -> Vec<crate::kernel::FileTableId> {
+        SCRATCH_IDS.with(|ids| std::mem::take(&mut *ids.borrow_mut()))
     }
 }
 
@@ -1009,7 +1018,7 @@ impl SyscallDispatcher {
             Arc::clone(caller),
             || {
                 #[cfg(test)]
-                observed_caller::record(self, context);
+                observed_caller::record(self, context, scratch);
                 handler(self, &mut cx)
             },
         ) {
