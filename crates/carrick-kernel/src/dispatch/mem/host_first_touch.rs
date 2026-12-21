@@ -586,13 +586,30 @@ fn mem_armed_first_touch_access(
     };
     match mem.try_first_touch_owner(page) {
         Ok(FirstTouchOwner::Host) => {
-            if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
+            let bus_fault = super::fault::bus_fault_contains(&mem.bus_fault_ranges, page);
+            if bus_fault {
+                tracing::warn!(
+                    page = format_args!("{page:#x}"),
+                    ?access,
+                    "diag: mem_armed_first_touch_access bus_fault"
+                );
                 return ArmedFirstTouchAccess::Denied;
             }
             let Some(prot) = mem.resident_fault_ranges.prot_for_page(page) else {
+                tracing::warn!(
+                    page = format_args!("{page:#x}"),
+                    ?access,
+                    "diag: mem_armed_first_touch_access not armed"
+                );
                 return ArmedFirstTouchAccess::Denied;
             };
             if !prot.contains(needed) {
+                tracing::warn!(
+                    page = format_args!("{page:#x}"),
+                    ?access,
+                    ?prot,
+                    "diag: mem_armed_first_touch_access missing prot"
+                );
                 return ArmedFirstTouchAccess::Denied;
             }
             if access == carrick_mmu_core::aarch64::LeafAccess::Read {
