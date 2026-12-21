@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::none_publication_changes_no_marker_or_slot_state"
+reason = "#4258 L7b.4 (PR #4332): same assertions on the renamed load type."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_load_without_residency_retains_nothing"
+pr = 4332

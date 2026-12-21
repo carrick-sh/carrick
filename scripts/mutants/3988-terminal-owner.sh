@@ -38,7 +38,7 @@ run_witness() {
 }
 
 witness=soft_a64_terminal_owner_idle_receipt_carries_sigkill
-cli_witness=soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9
+cli_witness=soft_run_root_resident_host_read_beside_a_workers_exit_group
 run_witness lib baseline "$witness"
 run_witness a64_soft_run baseline-cli "$cli_witness"
 grep -Eq "^test ${cli_witness} \.\.\. ok$" "$log_dir/baseline-cli/lane-1.log"
@@ -150,7 +150,7 @@ for mutant in "$@"; do
             cli_log="$log_dir/$mutant/lane-1.log"
             if [[ "$cli_rc" == 1 ]] &&
                 grep -Eq "^test ${cli_witness} \.\.\. FAILED$" "$cli_log" &&
-                grep -Fq 'SIGKILL idle root exit must publish its settlement receipt' "$cli_log"; then
+                grep -Fq 'idle root exit must publish its settlement receipt' "$cli_log"; then
                 echo "$mutant: KILLED (CLI exit $cli_rc; receipt assertion)"
             else
                 echo "$mutant: missing the CLI receipt assertion (exit $cli_rc, log $cli_log)"
@@ -175,14 +175,14 @@ for mutant in "$@"; do
         grep -Eq "^test .*::${witness} \.\.\. FAILED$" "$log" &&
         grep -Ei "$detail" "$log"; then
         if [[ "$mutant" == M-bypass-idle-settle ]]; then
-            # The SIGKILL CLI row is green on the unmodified head and drives
+            # The CLI row is green on the unmodified head and drives
             # this same idle settlement site through the production CLI.
             cli_rc=0
             run_witness a64_soft_run "$mutant-cli" "$cli_witness" || cli_rc=$?
             cli_log="$log_dir/$mutant-cli/lane-1.log"
             if [[ "$cli_rc" == 1 ]] &&
                 grep -Eq "^test ${cli_witness} \.\.\. FAILED$" "$cli_log" &&
-                grep -Fq 'SIGKILL idle root exit must publish its settlement receipt' "$cli_log"; then
+                grep -Fq 'idle root exit must publish its settlement receipt' "$cli_log"; then
                 echo "$mutant: KILLED (runtime exit $rc; CLI exit $cli_rc)"
             else
                 echo "$mutant: CLI settlement witness did not fail as expected (exit $cli_rc, log $cli_log)"
