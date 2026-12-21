@@ -350,6 +350,19 @@ impl carrick_hal::FrameCowAuthority for KernelFrameCowAuthority {
         Ok(runtime.dispatcher.host_untouched_page_permits(page, access))
     }
 
+    fn host_armed_first_touch_access(
+        &self,
+        page: u64,
+        access: carrick_mmu_core::aarch64::LeafAccess,
+    ) -> Result<carrick_hal::ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            std::io::Error::other("host armed first-touch prevalidation lost its exact runtime")
+        })?;
+        Ok(runtime
+            .dispatcher
+            .host_armed_first_touch_access(page, access))
+    }
+
     fn deferred_anonymous_state(&self) -> Option<Arc<carrick_guest_mem::DeferredAnonymousState>> {
         self.deferred_anonymous.clone()
     }

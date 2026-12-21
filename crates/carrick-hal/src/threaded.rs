@@ -2693,6 +2693,23 @@ pub struct PhysicalMappingRow {
     pub permissions: crate::MemPerms,
 }
 
+/// Classification of host access to a host-owned first-touch-armed page
+/// (e.g. `CARRICK_MINCORE_EXACT` where the stage-1 leaf is `Unowned`, invalid,
+/// non-retired, and retains its backing PA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmedFirstTouchAccess {
+    /// No host-owned first-touch arming authorizes the requested access.
+    Denied,
+    /// Pure untouched private anonymous page: reads return fresh zero without
+    /// reading the leftover descriptor PA (preventing reads of any frame
+    /// shared after fork).
+    PrivateZero,
+    /// Shared/file-backed armed read or writable armed copyout: reads may use
+    /// the retained backing PA (when non-retired and not `AP_PRIV_RO`), and
+    /// writes must commit host first touch before copying out.
+    LiveBacking,
+}
+
 pub trait FrameCowAuthority: Send + Sync {
     /// Bounded byte service for an owner-selected retained host source. No
     /// guest VA or permission decision crosses this physical boundary.
@@ -2759,6 +2776,20 @@ pub trait FrameCowAuthority: Send + Sync {
         _access: carrick_mmu_core::aarch64::LeafAccess,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         Ok(false)
+    }
+
+    /// Whether this exact MM holds a host-owned first-touch arming
+    /// (`CARRICK_MINCORE_EXACT`, `MADV_DONTNEED`, or shared anonymous) that
+    /// authorizes `access` on `page` (never a `bus_fault` or `PROT_NONE`
+    /// range). Kept separate from [`Self::host_untouched_page_permits`] so
+    /// absent-leaf `fresh_zero_chunk` reads never widen to file-backed or
+    /// shared mappings.
+    fn host_armed_first_touch_access(
+        &self,
+        _page: u64,
+        _access: carrick_mmu_core::aarch64::LeafAccess,
+    ) -> Result<ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(ArmedFirstTouchAccess::Denied)
     }
 
     /// Commit an armed page before the host writes guest memory without an
