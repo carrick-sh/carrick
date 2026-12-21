@@ -968,14 +968,15 @@ impl PreparedContainerRoot {
             return Err(error);
         }
         container.bind_kernel(&kernel);
-        let container_namespace = container
+        if let Some(container_namespace) = container
             .pid_region()
             .and_then(|region| region.visible_domain())
-            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
-        let _ = leader
-            .control_lease()
-            .lifecycle()
-            .publish_visible_namespace(container_namespace);
+        {
+            let _ = leader
+                .control_lease()
+                .lifecycle()
+                .publish_visible_namespace(container_namespace);
+        }
         let leader_creds = resources.credentials();
         leader
             .control_slot()
@@ -2031,14 +2032,13 @@ impl Kernel {
         {
             fatal_bootstrap_identity("root identity already stamped");
         }
-        let root_namespace = container
+        if let Some(root_namespace) = container
             .pid_region()
             .and_then(|region| region.visible_domain())
-            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
-        if !leader
-            .control_lease()
-            .lifecycle()
-            .publish_visible_namespace(root_namespace)
+            && !leader
+                .control_lease()
+                .lifecycle()
+                .publish_visible_namespace(root_namespace)
         {
             fatal_bootstrap_identity("root visible namespace already stamped");
         }
