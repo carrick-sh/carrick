@@ -31,7 +31,7 @@ use carrick_hal::ThreadedEngine;
 use carrick_hal::threaded::GuestCpuState;
 use carrick_hal::{ArmedKick, RawSyscall, SyscallTrap, TrapError};
 use carrick_kernel::dispatch::SyscallRequest;
-use carrick_kernel::dispatch::carrier_loop::SingleCarrierHandbackWait;
+use carrick_kernel::dispatch::carrier_loop::{SingleCarrierHandbackWait, ZoneStopCause};
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
 };
@@ -442,11 +442,17 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
             match (zone, loaded.as_ref().or(root)) {
                 (Some(zone), Some(thread)) => {
                     let next = zone.run_guest(thread, || engine.next_syscall_armed(armed));
-                    let allow_vacated = matches!(next, Err(TrapError::NativeRootExit { .. }))
-                        || thread
-                            .control_slot()
-                            .terminal_requested(&thread.control_lease().lifecycle());
-                    let exit = match zone.settle_exit_for_stop(allow_vacated) {
+                    let cause = if matches!(next, Err(TrapError::NativeRootExit { .. })) {
+                        ZoneStopCause::RootExit
+                    } else if thread
+                        .control_slot()
+                        .terminal_requested(&thread.control_lease().lifecycle())
+                    {
+                        ZoneStopCause::Terminal
+                    } else {
+                        ZoneStopCause::Running
+                    };
+                    let exit = match zone.settle_exit_for_stop(cause) {
                         Ok(exit) => exit,
                         Err(error) => {
                             return Err(match next {
@@ -5989,7 +5995,7 @@ mod switched_native_el0_tests {
     };
     use super::{
         SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop, SoftA64Seat,
-        SoftA64SeatFactory, SoftA64Stop, SoftA64TaskBinding,
+        SoftA64SeatFactory, SoftA64Stop, SoftA64TaskBinding, ZoneStopCause,
     };
     use crate::vcpu_loop::executor::{ExecutionLeaseAuthoritySlot, ExecutorSubmissionContext};
 
@@ -6341,7 +6347,7 @@ mod switched_native_el0_tests {
                     .expect("seat view")
                     .zone
                     .expect("seat zone")
-                    .settle_exit_for_stop(false)
+                    .settle_exit_for_stop(ZoneStopCause::Running)
             } else {
                 Ok(SoftZoneExit::Switched {
                     current: target_record,

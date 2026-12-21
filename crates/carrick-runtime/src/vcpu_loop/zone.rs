@@ -27,7 +27,7 @@ use carrick_el1_abi::{
     ZoneTables,
 };
 use carrick_hal::threaded::GuestCpuState;
-use carrick_kernel::dispatch::carrier_loop::ZoneExitSettlement;
+use carrick_kernel::dispatch::carrier_loop::{ZoneExitSettlement, ZoneStopCause, check_exit_space};
 use carrick_kernel::el1_zone::HostLockWait;
 
 fn load_zone_futex_word(
@@ -1134,27 +1134,6 @@ fn until_deadline(deadline: u64) -> std::time::Duration {
     std::time::Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
-fn owns_installed_space(
-    zone_mm: Option<u64>,
-    installed: u64,
-    terminal: bool,
-    exit_requested: bool,
-) -> bool {
-    zone_mm.is_none_or(|mm| mm == installed || ((terminal || exit_requested) && installed == 0))
-}
-
-#[cfg(test)]
-mod terminal_space_tests {
-    use super::owns_installed_space;
-
-    #[test]
-    fn sibling_owned_terminal_accepts_its_vacated_zone_slot() {
-        assert!(owns_installed_space(Some(1), 0, false, true));
-        assert!(!owns_installed_space(Some(1), 2, false, true));
-        assert!(!owns_installed_space(Some(1), 0, false, false));
-    }
-}
-
 impl<E: ThreadedEngine + 'static> ProductionHvpatchLoopJob<E>
 where
     E::SiblingSpec: 'static,
@@ -1186,24 +1165,31 @@ where
         let Some((zone, slot)) = zone_slot(engine) else {
             return Ok(None);
         };
-        let (current, own, requeued) =
-            match carrick_kernel::dispatch::carrier_loop::settle_zone_exit(zone, slot) {
-                ZoneExitSettlement::Released => {
-                    return self.own_space_installed(zone, slot).map(|()| None);
-                }
-                ZoneExitSettlement::Requeued { own } => {
-                    crate::probes::el1_zone_requeue_operation(
-                        u32::from(slot.raw()),
-                        u32::from(matches!(exit, ZoneExit::Syscall { .. })),
-                        own.raw().into(),
-                    );
-                    (None, Some(own), true)
-                }
-                ZoneExitSettlement::Held { current, own } => (current, own, false),
-            };
+        let settlement = carrick_kernel::dispatch::carrier_loop::settle_zone_exit(zone, slot);
+        let (current, own, requeued) = match settlement {
+            ZoneExitSettlement::Released => {
+                return self
+                    .exit_space_installed(zone, slot, settlement)
+                    .map(|()| None);
+            }
+            ZoneExitSettlement::Requeued { own } => {
+                crate::probes::el1_zone_requeue_operation(
+                    u32::from(slot.raw()),
+                    u32::from(matches!(exit, ZoneExit::Syscall { .. })),
+                    own.raw().into(),
+                );
+                (None, Some(own), true)
+            }
+            ZoneExitSettlement::Held { current, own } => (current, own, false),
+        };
         let state = match (current, own) {
-            (None, None) => return self.own_space_installed(zone, slot).map(|()| None),
+            (None, None) => {
+                return self
+                    .exit_space_installed(zone, slot, settlement)
+                    .map(|()| None);
+            }
             (Some(current), _) => {
+                self.exit_space_installed(zone, slot, settlement)?;
                 // One shared switched-current decision across HVF and Soft A64
                 // (#4118 / #4142): ring-owned non-fault EL0 stops requeue onto
                 // the slot's ring queue, ring-owned EL0 faults and HVF syscall
@@ -1324,21 +1310,23 @@ where
         Ok(GuestCpuState::from_aarch64_v1(cpu))
     }
 
-    /// This job's own thread is on the vCPU again: EL1 installed its address
-    /// space before it ran it (EL1 increment 2), so the exit is this
-    /// thread's to handle. Anything else would let the host resolve a fault
-    /// or run a syscall against the wrong address space: fail loud. A terminal
-    /// continuation is host-only and its materialized save deliberately
-    /// vacates this same slot to maintenance space zero. A resident sibling
-    /// can observe that vacated slot after the terminal owner requests this
-    /// exact thread's exit. Both states still belong to the exiting group,
-    /// but no foreign process space does.
-    fn own_space_installed(
+    /// The thread that exited is on the vCPU, in its own address space: EL1
+    /// installed it before it ran the thread (EL1 increment 2). Fail loud on
+    /// anything else ([`check_exit_space`]). A terminal continuation is
+    /// host-only and its materialized save deliberately vacates this same
+    /// slot to maintenance space zero. A resident sibling can observe that
+    /// vacated slot after the terminal owner requests this exact thread's
+    /// exit. Both states still belong to the exiting group, but no foreign
+    /// process space does.
+    fn exit_space_installed(
         &self,
         zone: &ZoneTables,
         slot: SlotId,
+        settlement: ZoneExitSettlement,
     ) -> Result<(), ProductionHvpatchPollError> {
-        let installed = zone.installed_space(slot);
+        let Some(loaded) = self.state.zone_mm else {
+            return Ok(());
+        };
         let exit_requested = self
             .state
             .kernel_thread
@@ -1350,23 +1338,13 @@ where
                     .map(|context| context.thread())
             })
             .is_some_and(|thread| thread.control_slot().host_exit_requested());
-        match self.state.zone_mm {
-            Some(mm)
-                if !owns_installed_space(
-                    self.state.zone_mm,
-                    installed,
-                    self.phase.is_terminal_transition(),
-                    exit_requested,
-                ) =>
-            {
-                Err(RuntimeError::Configuration(format!(
-                    "EL1 zone slot {slot:?} returned the loaded thread of address space {mm} \
-                 with address space {installed} installed"
-                ))
-                .into())
-            }
-            _ => Ok(()),
-        }
+        let cause = if exit_requested || self.phase.is_terminal_transition() {
+            ZoneStopCause::Terminal
+        } else {
+            ZoneStopCause::Running
+        };
+        check_exit_space(zone, slot, settlement, loaded, cause)
+            .map_err(|foreign| RuntimeError::Configuration(foreign.to_string()).into())
     }
 
     /// Whether the address space installed on this job's vCPU is its own:
@@ -1378,7 +1356,9 @@ where
         engine: &E,
     ) -> Result<(), ProductionHvpatchPollError> {
         match zone_slot(engine) {
-            Some((zone, slot)) => self.own_space_installed(zone, slot),
+            Some((zone, slot)) => {
+                self.exit_space_installed(zone, slot, ZoneExitSettlement::Released)
+            }
             None => Ok(()),
         }
     }
