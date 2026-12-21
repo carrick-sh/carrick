@@ -16,8 +16,12 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use wait_timeout::ChildExt;
 
+#[path = "fixtures/overhead_budget.rs"]
+mod overhead_budget;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
+
+use overhead_budget::{OverheadBudget, PaceProbe, PhaseBudget, ProcessCpuClock, RunTiming};
 
 /// Mark every descriptor >= 3 `FD_CLOEXEC` in the forked child so `execve`
 /// leaves only standard descriptors (0, 1, 2) open.
@@ -7741,6 +7745,64 @@ fn run_mounted_binary_within_on_cpus(
     }
 }
 
+/// Run a mounted binary as [`run_mounted_binary_in_archive_with_census`] does,
+/// timing it for an [`OverheadBudget`]. A run still alive at `hang_timeout` is
+/// captured and killed, and has no timing.
+fn run_mounted_binary_timed(
+    elf: &std::path::Path,
+    run_id: &str,
+    census_dir: &std::path::Path,
+    hang_timeout: Duration,
+) -> (std::process::Output, Option<RunTiming>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut command, scoped_run_id) = mounted_run_command(
+        elf,
+        run_id,
+        false,
+        &empty_image_archive(),
+        Some(census_dir),
+        &[],
+        dir.path(),
+    );
+    let probe = PaceProbe::start();
+    let mut child = command
+        .spawn()
+        .expect("run mounted x86 Linux binary through carrick");
+    let clock = ProcessCpuClock::of(&child);
+    let lines = probe.time_lines(
+        clock,
+        child.stdout.take().expect("piped mounted run stdout"),
+    );
+    let mut stderr = child.stderr.take().expect("piped mounted run stderr");
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    if !overhead_budget::exits_within(&child, hang_timeout) {
+        probe.finish();
+        let out = lines.bytes;
+        return match capture_at_deadline(MountedRun { child, out, err }, &scoped_run_id) {
+            DeadlineEvidence::Captured { output, .. } => (output, None),
+            DeadlineEvidence::EndedAfterDeadline { output } => panic!(
+                "the run overran its {hang_timeout:?} hang timeout and then ended: {output:?}"
+            ),
+        };
+    }
+    let end = probe.moment(clock);
+    let pace = probe.finish();
+    // Drained before the child is reaped, so every line was timed on a live
+    // CPU clock.
+    let stdout = lines.bytes.join().unwrap().unwrap();
+    let stderr = err.join().unwrap().unwrap();
+    let output = std::process::Output {
+        status: child.wait().expect("reap mounted run"),
+        stdout,
+        stderr,
+    };
+    let markers = std::mem::take(&mut *lines.markers.lock().unwrap());
+    (output, Some(RunTiming { end, markers, pace }))
+}
+
 /// A spawned mounted run whose stdout and stderr drain concurrently, so a
 /// run whose JSON receipt exceeds the 64 KiB Linux pipe buffer cannot
 /// deadlock on write(1) until the deadline fires after the carrier has
@@ -9281,9 +9343,57 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// `SA_RESTART`, never a restart (#2920). Each wait is bounded by a
 /// receive timeout, a poll timeout or the other process's later write, so
 /// a lost wake prints a wrong line against the oracle instead of hanging.
+///
+/// The run is also held to an overhead budget (#3642): its wall time minus the
+/// 3.5 s the fixture sleeps by design. The contract
+/// `kernel.x86.socket-wake-overhead` records the bounds and what they were
+/// measured against.
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
-    compare_socket_fixture_with_native("x86_child_socket_wake.c");
+    const BUDGET: OverheadBudget = OverheadBudget {
+        hang_timeout: Duration::from_secs(15),
+        phases: &[
+            PhaseBudget {
+                name: "boot_and_connect",
+                ends_at: Some("child.connect"),
+                designed_sleep_ms: 200.0,
+                quiet_wall_ms: 250.0,
+                quiet_cpu_ms: 120.0,
+            },
+            PhaseBudget {
+                name: "rows_b_a_c_d",
+                ends_at: Some("child.d.write"),
+                // 200 (a), 200 (c), 200 + 800 (d).
+                designed_sleep_ms: 1400.0,
+                quiet_wall_ms: 100.0,
+                quiet_cpu_ms: 50.0,
+            },
+            PhaseBudget {
+                name: "fill_row_f",
+                ends_at: Some("child.f.filled"),
+                designed_sleep_ms: 0.0,
+                quiet_wall_ms: 550.0,
+                quiet_cpu_ms: 450.0,
+            },
+            PhaseBudget {
+                name: "rows_f_e_g_h",
+                ends_at: Some("child.h.send"),
+                // 300 (f), 300 + 200 + 300 (e), 400 (g), 400 (h).
+                designed_sleep_ms: 1900.0,
+                quiet_wall_ms: 100.0,
+                quiet_cpu_ms: 50.0,
+            },
+            PhaseBudget {
+                name: "exit_and_census",
+                ends_at: None,
+                designed_sleep_ms: 0.0,
+                quiet_wall_ms: 250.0,
+                quiet_cpu_ms: 60.0,
+            },
+        ],
+        quiet_total_ms: 750.0,
+    };
+    compare_socket_fixture_with_native_within("x86_child_socket_wake.c", Some(&BUDGET));
 }
 
 /// A mixed readiness wait (#1051), the shape of apt's `http` method: a fork
@@ -9369,6 +9479,12 @@ fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
 /// two outputs match, and the census holds no refusal of the socket family
 /// by any caller.
 fn compare_socket_fixture_with_native(fixture: &str) {
+    compare_socket_fixture_with_native_within(fixture, None);
+}
+
+/// [`compare_socket_fixture_with_native`], holding a hardware run to `budget`.
+/// The soft CPU keeps its own deadline: its cost is the interpreter's.
+fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&OverheadBudget>) {
     if skip_without_kvm() {
         return;
     }
@@ -9390,13 +9506,22 @@ fn compare_socket_fixture_with_native(fixture: &str) {
     );
 
     let census_dir = dir.path().join("census");
-    let (guest, _) = run_mounted_binary_in_archive_with_census(
-        &elf,
-        "root-network",
-        false,
-        &empty_image_archive(),
-        Some(&census_dir),
-    );
+    let budget = budget.filter(|_| !using_soft_vcpu());
+    let (guest, timing) = match budget {
+        Some(budget) => {
+            run_mounted_binary_timed(&elf, "root-network", &census_dir, budget.hang_timeout)
+        }
+        None => {
+            let (guest, _) = run_mounted_binary_in_archive_with_census(
+                &elf,
+                "root-network",
+                false,
+                &empty_image_archive(),
+                Some(&census_dir),
+            );
+            (guest, None)
+        }
+    };
     // A run that hangs past its deadline writes no census: say what it
     // printed, against the oracle, rather than only that the census is
     // missing.
@@ -9452,6 +9577,17 @@ fn compare_socket_fixture_with_native(fixture: &str) {
         "guest stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
+    if let (Some(budget), Some(timing)) = (budget, timing) {
+        let checks = timing.check(budget);
+        let report: String = checks.iter().map(|check| format!("  {check}\n")).collect();
+        // Straight to stderr, past libtest's capture: a passing run's margins
+        // belong in the lane log too.
+        write!(std::io::stderr(), "{fixture} overhead (#3642):\n{report}").unwrap();
+        assert!(
+            !checks.iter().any(|check| check.exceeded()),
+            "{fixture} exceeds its non-sleep overhead budget (#3642):\n{report}"
+        );
+    }
 }
 
 #[test]

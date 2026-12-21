@@ -1,0 +1,67 @@
+schema_version = 1
+id = "kernel.x86.socket-wake-overhead"
+title = "A sleeping socket fixture costs Carrick a bounded time beyond its sleeps"
+guest_surfaces = ["cli:run", "vmm:kvm", "syscall:accept4", "syscall:connect", "syscall:sendto", "syscall:recvfrom", "syscall:poll", "syscall:nanosleep"]
+semantic_authority = [
+  "man 7 socket: SO_RCVTIMEO and SO_SNDTIMEO bound a blocking call; the wait itself is the fixture's, not a cost",
+  "Native x86_64 Linux execution of the same static ELF supplies every output line, and finishes 3.5 s of sleeps with under 50 ms of other wall time",
+  "AGENTS.md: guest-visible correctness includes non-pathological cost, and holds under load",
+]
+fixture = "crates/carrick-cli/tests/fixtures/x86_child_socket_wake.c"
+scale_points = [1]
+structural_budgets = []
+rationale = """
+x86_child_socket_wake.c sleeps 3.5 s by design. The cap this contract replaces
+was 5 s of total wall time (#3642): it left 1.5 s for Carrick on a quiet host,
+three times what a run costs, and still failed 9 of 10 runs under 16 CPU hogs
+on an 8-CPU host with no regression at all.
+
+The budget splits the run into phases, so nothing falls between them, and
+holds each to two bounds. The CPU bound is the carrier's own CPU time in the
+phase, which load on the host barely moves, so it can be tight: it catches added
+work. The wall bound is the phase's wall time minus its designed sleep: it
+catches added waiting, moves with load, and is looser for that reason.
+
+  phase             ends at          sleep      wall         CPU
+  boot_and_connect  child.connect     200 ms    d * 250 ms   c * 120 ms
+  rows_b_a_c_d      child.d.write    1400 ms    d * 100 ms   c *  50 ms
+  fill_row_f        child.f.filled      0 ms    d * 550 ms   c * 450 ms
+  rows_f_e_g_h      child.h.send     1900 ms    d * 100 ms   c *  50 ms
+  exit_and_census   process exit        0 ms    d * 250 ms   c *  60 ms
+  total             sum of each phase's wall cost / d: 750 ms
+
+d and c are measured, not assumed: a thread repeats a fixed unit of pure-CPU
+work for as long as the guest runs. d is how much more wall time a unit took in
+that phase than on the quiet calibration host, and c how much more CPU time. d
+covers a slower CPU, a busy one, and load that comes and goes during the run; c
+covers a slower CPU only.
+
+The boot CPU bound sits between two measured populations on a debug carrier:
+54 to 67 ms, quiet, under 16 CPU hogs and in the parallel test lane, against 195
+to 238 ms before the image-reference grammar stopped compiling Unicode classes
+at every start. fill_row_f's budgets are ceilings on a cost already known to be
+pathological, about 200x native (#4325); they are not an accepted ratio.
+
+Limits: a wall bound misses a wait shorter than its slack, about 170 ms in the
+boot phase on a quiet host and more under load, since a fixed wait does not grow
+with d. The soft CPU keeps its own deadline, since its cost is the
+interpreter's. The fixture's correctness checks never depend on d.
+"""
+
+[bindings]
+vm_free = [
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::a_quiet_host_is_held_to_the_quiet_budget",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::load_loosens_the_wall_bound_of_its_own_window_only",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::load_does_not_loosen_a_cpu_bound",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::a_slower_cpu_scales_every_bound",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::a_window_inside_one_unit_still_has_a_pace",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::a_live_run_separates_cpu_time_from_sleep",
+]
+embed = [
+  "KVM CLI: carrick-cli::x86_kvm_run::mounted_static_x86_child_socket_wake_matches_native (`carrick run` of the fixture: output equals the native run's, no socket call refused, and every bound above holds)",
+]
+
+[bindings.unresolved]
+observation = "WorkMetric has no wall-time or CPU-time unit, so the bounds live in the witness, not in structural_budgets."
+signed = "The signed HVF lane runs arm64 guests; this fixture is x86-64."
+docker = "Native x86-64 execution of the same ELF is the oracle, inside the witness itself."
