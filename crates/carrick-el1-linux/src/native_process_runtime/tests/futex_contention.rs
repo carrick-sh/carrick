@@ -3163,12 +3163,18 @@ fn shared_futex_object_classification_and_cross_mm_wake<
     );
 
     // Cross-MM wake via distinct VAs meets in ZoneTables.
-    let key_a = class_a
-        .queue_key(handle_a.mm(), UserVa::new(va_a + 0x40))
-        .unwrap();
-    let key_b = class_b
-        .queue_key(handle_b.mm(), UserVa::new(va_b + 0x40))
-        .unwrap();
+    let key_a = carrick_personality_linux::sched::shared_futex_queue_key(
+        class_a,
+        handle_a.mm(),
+        UserVa::new(va_a + 0x40),
+    )
+    .unwrap();
+    let key_b = carrick_personality_linux::sched::shared_futex_queue_key(
+        class_b,
+        handle_b.mm(),
+        UserVa::new(va_b + 0x40),
+    )
+    .unwrap();
     assert_eq!(key_a, key_b);
     let rec_a = zone
         .alloc_record(carrick_sched_core::ThreadIdentity {
