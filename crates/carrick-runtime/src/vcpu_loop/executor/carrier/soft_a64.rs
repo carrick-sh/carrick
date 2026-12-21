@@ -6438,4 +6438,262 @@ mod idle_boundary_tests {
             "service_stop (idle)(Ok(None)) must clear slot 0's pending_host_work doorbell"
         );
     }
+
+    struct FatalWitnessExecutor;
+
+    impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for FatalWitnessExecutor {
+        type Error = String;
+        type Code = ();
+
+        fn prepare(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+            _code: &(),
+            _cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        ) -> Result<usize, Self::Error> {
+            Err("FatalWitnessExecutor does not execute guest blocks".to_owned())
+        }
+    }
+
+    impl carrick_softcpu_aarch64_host::SpawnExecutor for FatalWitnessExecutor {
+        type Spawner = ();
+
+        fn spawner(&self) -> Self::Spawner {}
+
+        fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    fn minimal_aarch64_elf() -> Vec<u8> {
+        const ENTRY_VA: u64 = 0x0040_0000;
+        const A64_NOP: u32 = 0xd503_201f;
+        let mut elf = vec![0u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = 64usize;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[0x1000..0x1004].copy_from_slice(&A64_NOP.to_le_bytes());
+        elf
+    }
+
+    /// #4280 (Defect A): an EL1 fatal (`TrapError::Hypervisor("soft A64 EL1 fatal: ...")`)
+    /// must end the run verbatim on every soft A64 stop shape (`Root`, `Parked`,
+    /// `Requeued`, `Switched`, `Idle` with or without a switched record).
+    /// Previously `service_parked` ignored `Err` when `requeued == true` and
+    /// re-entered `el1_idle_entry_va()`, looping forever, and `decode` /
+    /// `service_switched` / `Idle` mislabelled the fatal as `unserved`.
+    #[test]
+    fn soft_a64_el1_fatal_propagates_across_every_stop_shape() {
+        use carrick_hal::TrapError;
+        use carrick_kernel::kernel::objects::{
+            ExecutionGeneration, ExecutorId, MigratableTaskState,
+        };
+        use carrick_softcpu_aarch64_host::{
+            SoftSingleProcessConfig, SoftZoneExit, boot_soft_root,
+        };
+
+        use super::super::LoadedSeat;
+        use super::{SoftA64Stop, SoftA64TaskBinding};
+        use crate::vcpu_loop::executor::{ExecutionLeaseAuthoritySlot, ExecutorSubmissionContext};
+
+        const FATAL_TEXT: &str = "soft A64 EL1 fatal: el1::sched switch-in on a stale root: slot=0 mm=1 live=0x30000 expected=0x10000";
+
+        let _lease = carrick_test_support::HostGlobalsLease::acquire();
+        let elf = minimal_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, "/soft-a64-el1-fatal");
+        let mut carrier = boot_soft_root(&config, FatalWitnessExecutor)
+            .expect("boot soft root")
+            .into_carrier();
+        carrier.start_zone().expect("start soft zone");
+
+        let root_ctx = carrier.root_context().expect("root context").retain_exact();
+        let dispatcher = Arc::clone(carrier.root_view().expect("root view").dispatcher);
+        let mm_raw = root_ctx.shared().mm().id().raw();
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(root_ctx.kernel())));
+        let state = MigratableTaskState {
+            cpu: carrier
+                .root_view()
+                .expect("root view")
+                .engine
+                .snapshot_initial_task_state()
+                .expect("snapshot initial"),
+            mm: root_ctx.shared().mm().id(),
+            asid_generation: mm_raw,
+        };
+        let _ = root_ctx.thread().publish_initial_task_state(state.clone());
+        let exec_lease = root_ctx
+            .thread()
+            .claim_runnable(
+                ExecutorId::for_transitional_thread(carrick_hal::ThreadId::synthetic_for_tests(
+                    74_280,
+                ))
+                .expect("executor id"),
+            )
+            .expect("claim runnable");
+        let generation = exec_lease.generation();
+        let binding = Arc::new(
+            SoftA64TaskBinding::new(
+                &root_ctx,
+                &state,
+                Arc::new(carrick_thread::thread::FutexTable::new()),
+            )
+            .expect("bind task"),
+        );
+        let task = binding.task();
+        let (completed, _completions) = std::sync::mpsc::channel();
+        let seat = SoftA64Seat {
+            carrier: Some(carrier),
+            returned: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "carrier-pool-test-control")]
+            signal: None,
+            wake_slot: Arc::new(SingleCarrierHandbackWait::for_current_thread()),
+            loaded: Some(task),
+            loaded_thread: Some(Arc::clone(root_ctx.thread())),
+            idle_parked: false,
+        };
+        let mut lane =
+            Lane::<SoftA64Seat<FatalWitnessExecutor>, SoftA64TaskBinding> {
+                seat,
+                idle_kick: SoftA64Cpu::<FatalWitnessExecutor>::for_current_thread_kick(),
+                idle_armed: None,
+                completed,
+                loaded_exits: Arc::default(),
+                idle_exits: Arc::default(),
+                total_exits: Arc::default(),
+                max_loaded_exits: 1,
+                max_idle_exits: 1,
+                scheduler: Arc::clone(&scheduler),
+                binding: Some(Arc::clone(&binding)),
+                task: Some(task),
+                loaded_generation: Some(generation),
+                completion_sent: false,
+                #[cfg(feature = "carrier-pool-test-control")]
+                loaded_pre_entry_hook: None,
+                #[cfg(feature = "carrier-pool-test-control")]
+                injected_death: None,
+            };
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <SoftA64ExitService as ParkedContextCodec<
+            SoftA64Seat<FatalWitnessExecutor>,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(dispatcher),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+        let reject =
+            |_: Arc<carrick_kernel::kernel::Thread>, _: ExecutionGeneration| -> Result<(), TrapError> {
+                unreachable!("no descendant")
+            };
+        let mut authority = ExecutionLeaseAuthoritySlot::from(Some(exec_lease));
+        let own = carrick_el1_abi::RecordId::from_raw(1).expect("record id 1");
+        let switched = carrick_el1_abi::RecordId::from_raw(2).expect("record id 2");
+
+        let mut failures = Vec::new();
+        for (label, exit) in [
+            ("requeued", SoftZoneExit::Requeued { own }),
+            ("parked", SoftZoneExit::Parked { own }),
+            ("root", SoftZoneExit::Root),
+            (
+                "switched",
+                SoftZoneExit::Switched {
+                    current: switched,
+                    own: Some(own),
+                },
+            ),
+        ] {
+            let ingress = service
+                .publish_ingress(&mut lane, &binding, task, generation)
+                .expect("publish ingress");
+            let mut submission = ExecutorSubmissionContext {
+                scheduler: &scheduler,
+                registration: None,
+                publish_test_descendant: &reject,
+                current: None,
+                authority: ExecutionLeaseAuthoritySlot::from(authority.take_lease()),
+                exec_replacement: None,
+            };
+            let result = crate::vcpu_loop::executor::service::dispatch(
+                &mut service,
+                &mut lane,
+                StopSeat::Loaded(
+                    LoadedSeat {
+                        binding: &binding,
+                        task,
+                        generation,
+                        ingress,
+                        exited: 0,
+                        submission: &mut submission,
+                    },
+                    SoftA64Stop {
+                        next: Err(TrapError::Hypervisor(FATAL_TEXT.to_owned())),
+                        exit,
+                        service: None,
+                    },
+                ),
+            );
+            authority = ExecutionLeaseAuthoritySlot::from(submission.authority.take_lease());
+            let expected = TrapError::Hypervisor(FATAL_TEXT.to_owned()).to_string();
+            match result {
+                Err(err) if err.to_string() == expected => {}
+                Err(err) => failures.push(format!("{label}: got Err({err}), want {expected}")),
+                Ok(_) => failures.push(format!("{label}: got Ok(_), want {expected}")),
+            }
+        }
+
+        for (label, switched_current) in [("idle", None), ("idle_switched", Some(switched))] {
+            let result = crate::vcpu_loop::executor::service::dispatch(
+                &mut service,
+                &mut lane,
+                StopSeat::Idle(SoftA64IdleStop {
+                    next: Err(TrapError::Hypervisor(FATAL_TEXT.to_owned())),
+                    service: None,
+                    switched_current,
+                }),
+            );
+            let expected = TrapError::Hypervisor(FATAL_TEXT.to_owned()).to_string();
+            match result {
+                Err(err) if err.to_string() == expected => {}
+                Err(err) => failures.push(format!("{label}: got Err({err}), want {expected}")),
+                Ok(_) => failures.push(format!("{label}: got Ok(_), want {expected}")),
+            }
+        }
+
+        // Drop task references before the carrier unmaps the EL1 region.
+        let carrier = lane.seat.carrier.take();
+        drop((lane, service, binding, authority, root_ctx, scheduler));
+        drop(carrier);
+        assert!(
+            failures.is_empty(),
+            "EL1 fatal must propagate verbatim on every soft A64 stop shape:\n{}",
+            failures.join("\n")
+        );
+    }
 }
