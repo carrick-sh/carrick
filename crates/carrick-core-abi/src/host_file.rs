@@ -802,6 +802,20 @@ impl HostFileObjectIdentity {
     }
 }
 
+/// Authenticated queue identity of a non-private futex word (#2124, #4275).
+///
+/// Private-backed mappings key by `(mm, va)` in a domain distinct from
+/// `FUTEX_*_PRIVATE`; `MAP_SHARED` mappings backed by a host object key by
+/// `(st_dev, st_ino)` and byte offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedFutexClass {
+    SharedPrivate,
+    SharedObject {
+        object: HostFileObjectIdentity,
+        offset: u64,
+    },
+}
+
 /// The byte-source identity a [`HostFileOp::MapPrivate`] request carries in
 /// its release list: the carrier-minted handle and generation of the retained
 /// source.

@@ -2015,6 +2015,7 @@ pub struct ZoneEntry {
     /// Backing object `st_ino` for [`FutexQueueKey::SharedObject`] (0 for MM keys).
     object_ino: AtomicU64,
 }
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::size_of::<ZoneEntry>() == 64);
 
 /// A futex hash bucket: a lock and a doubly linked FIFO of entries.

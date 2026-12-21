@@ -5987,6 +5987,56 @@ mod tests {
         assert_eq!(table.el1_slot_holding(5), None, "released with the guard");
     }
 
+    /// #4275: `record_source_object` stores `(st_dev, st_ino)` in the source
+    /// tree node's unused fields, rejects conflicting identities, survives
+    /// `split_at`, and propagates to the child across `copy_walk` (fork).
+    #[test]
+    fn source_object_survives_split_and_fork_and_rejects_conflict() {
+        let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+        let table = table();
+        let parent_mm = ReservationMm::new(91).unwrap();
+        let child_mm = ReservationMm::new(92).unwrap();
+        table.publish(0, parent_mm, layout()).unwrap();
+        table.publish(1, child_mm, layout()).unwrap();
+        let backing = HostBackingIdentity::new(nz(55), nz(1), 0x1000);
+        let obj = carrick_core_abi::HostFileObjectIdentity::new(12, nz(3456));
+        let conflict = carrick_core_abi::HostFileObjectIdentity::new(12, nz(9999));
+        let base = 0x50_0000u64;
+        let two_pages = ReservationRange::new(base, base + 0x2000).unwrap();
+        let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+        let mut parent = table.lock(0, parent_mm).unwrap();
+        parent.finish_import().unwrap();
+        parent
+            .insert_opaque_backed(
+                two_pages,
+                ReservationProtection::READ_WRITE,
+                win_flags,
+                Some(backing),
+            )
+            .unwrap();
+        parent.record_source_object(backing, obj).unwrap();
+        assert_eq!(parent.source_object(backing), Some(obj));
+        assert_eq!(parent.record_source_object(backing, obj), Ok(()));
+        assert!(parent.record_source_object(backing, conflict).is_err());
+
+        // Split the mapping by retiring the second page; the first half keeps
+        // the exact source object identity.
+        parent
+            .retire_opaque(ReservationRange::new(base + 0x1000, base + 0x2000).unwrap())
+            .unwrap();
+        let half = parent.mapping(base).unwrap();
+        assert_eq!(parent.source_object(half.host_backing.unwrap()), Some(obj));
+
+        let mut child = table.lock(1, child_mm).unwrap();
+        parent.clone_into(&mut child).unwrap();
+        let child_map = child.mapping(base).unwrap();
+        assert_eq!(
+            child.source_object(child_map.host_backing.unwrap()),
+            Some(obj),
+            "fork copy_walk must propagate source_object into child source tree"
+        );
+    }
+
     #[test]
     fn reservation_metadata_required_does_not_become_linux_enomem() {
         let table = table();

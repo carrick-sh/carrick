@@ -23,6 +23,23 @@ use super::{DispatchOutcome, SyscallDispatcher};
 use crate::el1_ipc::{HostIpc, HostResource, InstallHostDescriptionError, PinnedHostResourceError};
 use crate::kernel::objects::ImplicitHostStdio;
 
+/// Extract the backing `(st_dev, st_ino)` identity of a host-file description
+/// for `MAP_SHARED` futex object keying (#4275).
+pub(crate) fn host_file_object_identity(
+    description: &crate::kernel::FileDescription,
+) -> Option<carrick_core_abi::HostFileObjectIdentity> {
+    description
+        .inspect_kind(|open| match open {
+            crate::dispatch::OpenDescription::HostFile { host_fd, .. } => {
+                carrick_vfs::host_size::identity(std::os::fd::AsFd::as_fd(host_fd)).and_then(|id| {
+                    carrick_core_abi::HostFileObjectIdentity::from_raw(id.dev, id.ino)
+                })
+            }
+            _ => None,
+        })
+        .flatten()
+}
+
 const _: () = assert!(
     core::mem::size_of::<carrick_abi::LinuxStat>()
         == carrick_personality_linux::native_host_file::LINUX_STAT_BYTES
@@ -2205,16 +2222,7 @@ impl SyscallDispatcher {
         // (shrink fence + futex object keying) and private-copied host-file
         // mappings (so read-only `MAP_SHARED` file mappings also key shared
         // futexes by backing object, #4275).
-        let object = description
-            .inspect_kind(|open| match open {
-                crate::dispatch::OpenDescription::HostFile { host_fd, .. } => {
-                    carrick_vfs::host_size::identity(std::os::fd::AsFd::as_fd(host_fd)).and_then(
-                        |id| carrick_core_abi::HostFileObjectIdentity::from_raw(id.dev, id.ino),
-                    )
-                }
-                _ => None,
-            })
-            .flatten();
+        let object = host_file_object_identity(&description);
         if route == NativeMapRoute::Window && object.is_none() {
             return Served::Refused;
         }
