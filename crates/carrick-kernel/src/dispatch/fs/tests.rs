@@ -12084,6 +12084,18 @@ struct ReadOnlyWindow {
 }
 
 impl GuestMemory for ReadOnlyWindow {
+    fn guest_range_is_writable(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+        let end = address.saturating_add(length as u64);
+        if length > 0 && address < self.denied.end && end > self.denied.start {
+            return Ok(false);
+        }
+        self.inner.guest_range_is_writable(address, length)
+    }
+
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         self.inner.read_bytes_raw(address, length)
     }
