@@ -13993,4 +13993,476 @@ mod transfer_service_tests {
             vec![b'Z'; 64]
         );
     }
+
+    /// #4282 round 4 P0-2 witness: signal delivery onto a fresh untouched
+    /// `sigaltstack` (both armed and untouched/SW_RETIRED root pages) while the
+    /// root answers `Busy(wait)` once must return a wait instead of
+    /// `TrapError::SignalDeliveryFault` (SIGSEGV), and succeed on retry.
+    #[test]
+    fn sigaltstack_busy_once_waits_instead_of_sigsegv() {
+        use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+        use carrick_guest_arch::carrier_capabilities::{CowSupply, ImplementedPolicies};
+        use carrick_hal::ArmedFirstTouchAccess;
+        use carrick_mmu_core::aarch64::LeafAccess;
+        use std::num::NonZeroU64;
+        use std::sync::Mutex;
+
+        const DESC_TABLE_OR_PAGE: u64 = 0b11;
+        const DESC_AF: u64 = 1 << 10;
+        const DESC_AP_EL0: u64 = 1 << 6;
+        const SW_RETIRED: u64 = 1 << 55;
+
+        fn access_key(access: LeafAccess) -> u8 {
+            match access {
+                LeafAccess::Read => 1,
+                LeafAccess::Write => 2,
+                LeafAccess::Execute => 3,
+            }
+        }
+
+        struct SigAltVm {
+            root_pa: u64,
+            root_bytes: Vec<u8>,
+            backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
+            protections: Arc<MemoryProtections>,
+            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), ArmedFirstTouchAccess>>>,
+            untouched: Arc<Mutex<std::collections::BTreeSet<(u64, u8)>>>,
+            busy_armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            busy_untouched: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            wait: PortalOwnerWait,
+        }
+        struct SigAltAuthority {
+            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), ArmedFirstTouchAccess>>>,
+            untouched: Arc<Mutex<std::collections::BTreeSet<(u64, u8)>>>,
+            busy_armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            busy_untouched: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            wait: PortalOwnerWait,
+        }
+        impl carrick_hal::FrameCowAuthority for SigAltAuthority {
+            fn quiesce(
+                &self,
+            ) -> Result<
+                Box<dyn carrick_hal::FrameCowQuiesce>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn reserve(
+                &self,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<
+                carrick_hal::FrameInventoryReservation,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn apply(
+                &self,
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn mapping_is_live(
+                &self,
+                _: carrick_core_abi::MappingId,
+                _: carrick_hal::FrameId,
+                _: Gpa,
+                _: carrick_hal::FrameLength,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn frame_mapping_count(
+                &self,
+                _: carrick_hal::FrameId,
+            ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn host_untouched_page_permits(
+                &self,
+                page: u64,
+                access: LeafAccess,
+            ) -> Result<Result<bool, PortalOwnerWait>, Box<dyn std::error::Error + Send + Sync>>
+            {
+                let key = (page, access_key(access));
+                let mut busy = self.busy_untouched.lock().unwrap();
+                if let Some(left) = busy.get_mut(&key)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Ok(Err(self.wait));
+                }
+                drop(busy);
+                Ok(Ok(self.untouched.lock().unwrap().contains(&key)))
+            }
+            fn host_armed_first_touch_access(
+                &self,
+                page: u64,
+                access: LeafAccess,
+            ) -> Result<
+                Result<ArmedFirstTouchAccess, PortalOwnerWait>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                let key = (page, access_key(access));
+                let mut busy = self.busy_armed.lock().unwrap();
+                if let Some(left) = busy.get_mut(&key)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Ok(Err(self.wait));
+                }
+                drop(busy);
+                Ok(Ok(self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(ArmedFirstTouchAccess::Denied)))
+            }
+            fn commit_host_first_touch(
+                &self,
+                address: u64,
+                protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                let page = address & !0xfff;
+                let armed_ok = self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&(page, access_key(LeafAccess::Write)))
+                    .copied()
+                    == Some(ArmedFirstTouchAccess::LiveBacking);
+                let untouched_ok = self
+                    .untouched
+                    .lock()
+                    .unwrap()
+                    .contains(&(page, access_key(LeafAccess::Write)));
+                if !armed_ok && !untouched_ok {
+                    return Ok(false);
+                }
+                protect(page, 3).map_err(std::io::Error::other)?;
+                let mut armed = self.armed.lock().unwrap();
+                armed.remove(&(page, access_key(LeafAccess::Read)));
+                armed.remove(&(page, access_key(LeafAccess::Write)));
+                let mut untouched = self.untouched.lock().unwrap();
+                untouched.remove(&(page, access_key(LeafAccess::Read)));
+                untouched.remove(&(page, access_key(LeafAccess::Write)));
+                Ok(true)
+            }
+        }
+        impl GuestVmBackend for SigAltVm {
+            fn host_ptr(&self, base: u64, len: usize) -> Option<*mut u8> {
+                (base == self.root_pa && len <= self.root_bytes.len())
+                    .then_some(self.root_bytes.as_ptr().cast_mut())
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("unexpected write_gpa")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for SigAltVm {
+            const PROFILE: carrick_hal::carrier::CarrierProfile =
+                carrick_hal::carrier::CarrierProfile {
+                    policies: ImplementedPolicies {
+                        cow_supply: CowSupply::GuestGrant,
+                        ..AARCH64_DEFAULT_PROFILE.policies
+                    },
+                    ..AARCH64_DEFAULT_PROFILE
+                };
+            type Vcpu = Cpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn backs_external_first_touch(&self) -> bool {
+                true
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                Some(LegacyProtectionRead::borrowed(&self.protections))
+            }
+            fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+                Some(Arc::new(SigAltAuthority {
+                    armed: Arc::clone(&self.armed),
+                    untouched: Arc::clone(&self.untouched),
+                    busy_armed: Arc::clone(&self.busy_armed),
+                    busy_untouched: Arc::clone(&self.busy_untouched),
+                    wait: self.wait,
+                }))
+            }
+            fn translated_read(
+                &self,
+                va: u64,
+                ipa: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let backing = self.backing.lock().unwrap();
+                let bytes = backing.get(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: len,
+                })?;
+                bytes
+                    .get(off..off + len)
+                    .map(|s| s.to_vec())
+                    .ok_or(MemoryError::OutOfBounds {
+                        address: va,
+                        length: len,
+                    })
+            }
+            fn translated_write(
+                &mut self,
+                va: u64,
+                ipa: u64,
+                bytes: &[u8],
+            ) -> Result<(), MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let mut backing = self.backing.lock().unwrap();
+                let dst = backing.get_mut(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: bytes.len(),
+                })?;
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
+                self.protections.set_no_access(address, len, no_access);
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                ReservationMm::new(2).unwrap(),
+                NonZeroU64::new(3).unwrap(),
+            )
+        };
+        let wait =
+            unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 13) };
+
+        let root_pa = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let pt_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize;
+        let mut root_bytes = vec![0u8; pt_size];
+        let base_va = carrick_mem::memory::LINUX_MMAP_BASE;
+        let armed_alt_page = base_va + 0x10000;
+        let retired_alt_page = base_va + 0x11000;
+
+        let l0_idx = ((base_va >> 39) & 0x1ff) as usize;
+        let l1_idx = ((base_va >> 30) & 0x1ff) as usize;
+        let l2_idx = ((base_va >> 21) & 0x1ff) as usize;
+        let write_desc = |buf: &mut [u8], table_off: usize, idx: usize, val: u64| {
+            let off = table_off + idx * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_desc(
+            &mut root_bytes,
+            0,
+            l0_idx,
+            (root_pa + 0x1000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x1000,
+            l1_idx,
+            (root_pa + 0x2000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x2000,
+            l2_idx,
+            (root_pa + 0x3000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((armed_alt_page >> 12) & 0x1ff) as usize,
+            armed_alt_page | 0b10 | DESC_AF | DESC_AP_EL0,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((retired_alt_page >> 12) & 0x1ff) as usize,
+            retired_alt_page | 0b10 | SW_RETIRED,
+        );
+
+        let mut backing = std::collections::BTreeMap::new();
+        backing.insert(armed_alt_page, vec![0u8; 4096]);
+        backing.insert(retired_alt_page, vec![0u8; 4096]);
+        let mut armed = std::collections::BTreeMap::new();
+        armed.insert(
+            (armed_alt_page, access_key(LeafAccess::Write)),
+            ArmedFirstTouchAccess::LiveBacking,
+        );
+        let mut untouched = std::collections::BTreeSet::new();
+        untouched.insert((retired_alt_page, access_key(LeafAccess::Write)));
+        let busy_armed = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let busy_untouched = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let protections = Arc::new(MemoryProtections::default());
+
+        let mut engine = Aarch64EngineCore::from_injected_task_only_backend(
+            SigAltVm {
+                root_pa,
+                root_bytes,
+                backing: Mutex::new(backing),
+                protections: Arc::clone(&protections),
+                armed: Arc::new(Mutex::new(armed)),
+                untouched: Arc::new(Mutex::new(untouched)),
+                busy_armed: Arc::clone(&busy_armed),
+                busy_untouched: Arc::clone(&busy_untouched),
+                wait,
+            },
+            Cpu {
+                regs: vec![(Reg::Sp, 0x1_0000), (Reg::Pc, 0x40_0000)],
+                runs: 0,
+                ttbr0: root_pa,
+                fail_restore: false,
+                owner_wait: None,
+                owner_fork_wait: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_legacy(protections),
+            None,
+            0,
+            0,
+        );
+
+        let params = |alt_page: u64| carrick_hal::sigframe::InjectParams {
+            signum: 10,
+            handler: 0x40_1234,
+            sa_restorer: 0x40_5678,
+            pending_syscall_retval: None,
+            interrupted_pc: Some(0x40_0000),
+            altstack: Some((alt_page, 4096)),
+            saved_sigmask: 0,
+            fault_siginfo: None,
+            queued_siginfo: None,
+            restart_syscall: false,
+            pstate_source: 0,
+            orig_x0: 0,
+            fault_esr: 0,
+            fpsimd_enabled: false,
+            sigreturn_trampoline_base: 0x40_9000,
+        };
+
+        // 1. Fresh untouched armed sigaltstack while root is Busy once.
+        busy_armed
+            .lock()
+            .unwrap()
+            .insert((armed_alt_page, access_key(LeafAccess::Write)), 1);
+        match carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page)) {
+            Err(TrapError::SignalDeliveryFault) => {
+                panic!("armed sigaltstack Busy turned into SignalDeliveryFault (SIGSEGV)")
+            }
+            Ok(_) => panic!("expected wait on Busy armed sigaltstack"),
+            Err(_) => {}
+        }
+        let info = carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page))
+            .expect("retry on armed sigaltstack must succeed");
+        assert!(info.new_sp >= armed_alt_page && info.new_sp < armed_alt_page + 4096);
+        assert_eq!(engine.get_reg(Reg::Pc).unwrap(), 0x40_1234);
+
+        // 2. Fresh untouched SW_RETIRED sigaltstack while root is Busy once.
+        busy_untouched
+            .lock()
+            .unwrap()
+            .insert((retired_alt_page, access_key(LeafAccess::Write)), 1);
+        match carrick_hal::sigframe::build_sigframe(&mut engine, params(retired_alt_page)) {
+            Err(TrapError::SignalDeliveryFault) => {
+                panic!("untouched sigaltstack Busy turned into SignalDeliveryFault (SIGSEGV)")
+            }
+            Ok(_) => panic!("expected wait on Busy untouched sigaltstack"),
+            Err(_) => {}
+        }
+        let info = carrick_hal::sigframe::build_sigframe(&mut engine, params(retired_alt_page))
+            .expect("retry on untouched sigaltstack must succeed");
+        assert!(info.new_sp >= retired_alt_page && info.new_sp < retired_alt_page + 4096);
+        assert_eq!(engine.get_reg(Reg::Pc).unwrap(), 0x40_1234);
+    }
 }
