@@ -6350,7 +6350,11 @@ fn delegated_root_mincore_exact_page_authorizes_zero_read_and_copyout_write() {
         .unwrap();
     root.guest_mmap(Placement::Fixed(bus_page), PAGE, rw)
         .unwrap();
-    dispatcher.mem().lock().bus_fault_ranges.push((bus_page, PAGE));
+    dispatcher
+        .mem()
+        .lock()
+        .bus_fault_ranges
+        .push((bus_page, PAGE));
 
     // Untouched delegated-root private anonymous page (soft-a64 CARRICK_MINCORE_EXACT):
     // reads return PrivateZero (never touching leftover PA) and RW writes return LiveBacking.
@@ -6398,10 +6402,7 @@ fn delegated_root_mincore_exact_page_authorizes_zero_read_and_copyout_write() {
     );
     assert_eq!(
         protected,
-        Some((
-            base,
-            (LinuxProtFlags::READ | LinuxProtFlags::WRITE).bits()
-        ))
+        Some((base, (LinuxProtFlags::READ | LinuxProtFlags::WRITE).bits()))
     );
     assert_eq!(
         dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
