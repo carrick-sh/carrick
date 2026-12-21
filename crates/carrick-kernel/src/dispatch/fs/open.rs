@@ -3085,11 +3085,18 @@ fn native_pid_ns_region(
 /// Lets the shared zone resolver authenticate ring-born `CLONE_THREAD`
 /// workers sharing `mm` and thread-group `visible_pid` without widening
 /// cross-MM or cross-process access.
-#[derive(Clone, Copy)]
 struct HostCallerZone {
     visible_pid: u32,
     internal_pid: u32,
     mm: u64,
+}
+
+impl Copy for HostCallerZone {}
+
+impl Clone for HostCallerZone {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 fn resolve_native_proc_thread_request(
