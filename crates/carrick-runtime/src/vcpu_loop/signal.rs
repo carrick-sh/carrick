@@ -30,7 +30,6 @@ pub(crate) enum FaultSignalDisposition {
     Stopped,
     Injected,
     Terminate(i32),
-    OwnerWait(carrick_el1_abi::PortalOwnerWait),
 }
 
 #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
@@ -126,13 +125,15 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap + carrick_guest_mem::CurrentMmM
         fault.si_addr,
         fault.interrupted_pc,
     ) {
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Injected) => {
+        Ok(Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Injected)) => {
             Ok(FaultSignalDisposition::Injected)
         }
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Terminate(signum)) => {
-            Ok(FaultSignalDisposition::Terminate(signum))
-        }
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::DeliveryFault) => {
+        Ok(Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Terminate(
+            signum,
+        ))) => Ok(FaultSignalDisposition::Terminate(signum)),
+        Ok(Ok(
+            carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::DeliveryFault,
+        )) => {
             crate::probes::hvpatch_fault_signal_frame_failure(
                 fault.si_addr,
                 fault.signum,
@@ -140,9 +141,7 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap + carrick_guest_mem::CurrentMmM
             );
             Ok(FaultSignalDisposition::Terminate(11))
         }
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::OwnerWait(wait)) => {
-            Ok(FaultSignalDisposition::OwnerWait(wait))
-        }
+        Ok(Err(wait)) => Err(RuntimeError::Trap(TrapError::OwnerSignalWait(wait))),
         Err(
             carrick_kernel::dispatch::carrier_loop::SynchronousFaultDeliveryError::InvalidNativeSignal(
                 _,
@@ -204,9 +203,6 @@ pub(super) fn deliver_fault_signal<E: ThreadedEngine>(
         FaultSignalDisposition::Stopped => Ok(None),
         FaultSignalDisposition::Injected => Ok(None),
         FaultSignalDisposition::Terminate(signum) => terminate(signum),
-        FaultSignalDisposition::OwnerWait(wait) => {
-            Err(RuntimeError::Trap(TrapError::OwnerSignalWait(wait)))
-        }
     }
 }
 

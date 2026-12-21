@@ -2730,8 +2730,8 @@ where
             )
             .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
             {
-                SynchronousFaultDelivery::Injected => return Ok(SoftEl0FaultVerdict::Resumed),
-                SynchronousFaultDelivery::Terminate(term_signum) => {
+                Ok(SynchronousFaultDelivery::Injected) => return Ok(SoftEl0FaultVerdict::Resumed),
+                Ok(SynchronousFaultDelivery::Terminate(term_signum)) => {
                     return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
                         signum: term_signum,
                         si_code,
@@ -2740,7 +2740,7 @@ where
                         syndrome,
                     }));
                 }
-                SynchronousFaultDelivery::DeliveryFault => {
+                Ok(SynchronousFaultDelivery::DeliveryFault) => {
                     return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
                         signum: carrick_abi::LINUX_SIGSEGV,
                         si_code,
@@ -2749,7 +2749,7 @@ where
                         syndrome,
                     }));
                 }
-                SynchronousFaultDelivery::OwnerWait(wait) => {
+                Err(wait) => {
                     let venue =
                         carrick_kernel::dispatch::carrier_loop::OwnerWaitVenue::published()?;
                     carrick_kernel::dispatch::carrier_loop::wait_for_owner_memory_release(

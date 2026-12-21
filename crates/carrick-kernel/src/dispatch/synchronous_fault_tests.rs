@@ -173,7 +173,7 @@ fn carrier_owned_handler_receives_the_classified_siginfo_and_interrupted_pc() {
         Some(INTERRUPTED_PC),
     )
     .expect("deliver");
-    assert_eq!(delivery, SynchronousFaultDelivery::Injected);
+    assert_eq!(delivery, Ok(SynchronousFaultDelivery::Injected));
     let injected = trap.injected.expect("handler frame injected");
     assert_eq!(injected.signum, SIGSEGV);
     assert_eq!(injected.handler, HANDLER_VA);
@@ -201,7 +201,7 @@ fn carrier_owned_default_disposition_terminates_without_a_frame() {
         Some(INTERRUPTED_PC),
     )
     .expect("deliver");
-    assert_eq!(delivery, SynchronousFaultDelivery::Terminate(SIGSEGV));
+    assert_eq!(delivery, Ok(SynchronousFaultDelivery::Terminate(SIGSEGV)));
     assert!(trap.injected.is_none());
 }
 
@@ -224,7 +224,7 @@ fn native_owner_receives_the_published_fault_and_never_a_carrier_frame() {
         Some(INTERRUPTED_PC),
     )
     .expect("deliver");
-    assert_eq!(delivery, SynchronousFaultDelivery::Injected);
+    assert_eq!(delivery, Ok(SynchronousFaultDelivery::Injected));
     assert_eq!(trap.native_fault_entries, 1);
     assert!(trap.injected.is_none());
     let control = context.thread().control_slot();
@@ -267,7 +267,7 @@ fn native_owner_without_a_fault_venue_terminates_and_clears_the_slot() {
         None,
     )
     .expect("deliver");
-    assert_eq!(delivery, SynchronousFaultDelivery::Terminate(SIGSEGV));
+    assert_eq!(delivery, Ok(SynchronousFaultDelivery::Terminate(SIGSEGV)));
     assert!(
         context
             .thread()
@@ -318,7 +318,7 @@ fn synchronous_fault_owner_wait_leaves_signal_state_untouched_then_injects() {
         None,
     )
     .expect("first deliver");
-    assert_eq!(first, SynchronousFaultDelivery::OwnerWait(wait));
+    assert_eq!(first, Err(wait));
     assert!(trap.injected.is_none());
     assert!(
         !dispatcher.signal_blocked(&context, tid, SIGSEGV),
@@ -342,7 +342,7 @@ fn synchronous_fault_owner_wait_leaves_signal_state_untouched_then_injects() {
         None,
     )
     .expect("retry deliver");
-    assert_eq!(second, SynchronousFaultDelivery::Injected);
+    assert_eq!(second, Ok(SynchronousFaultDelivery::Injected));
     assert!(trap.injected.is_some());
     assert!(dispatcher.signal_blocked(&context, tid, SIGSEGV));
     assert!(
