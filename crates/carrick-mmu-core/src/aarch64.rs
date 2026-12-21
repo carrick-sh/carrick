@@ -354,6 +354,41 @@ fn arm_resident_fork_cow(resident: u64) -> u64 {
     }
 }
 
+/// The valid leaf a native fork child shares for an absent, untagged
+/// terminal of a shared mapping (#3415): the parent's host invalidated the
+/// word (first-touch arming, or a sealed window) by clearing only VALID, so
+/// its output and memory attributes still name the frame the parent's own
+/// first touch republishes. The child gets that output valid, with nG and
+/// the access flag, EL0 permission from the mapping (AArch64 has no
+/// write-only EL0 access, so write implies read) and UXN unless the mapping
+/// executes. `None`: no output, or nothing to grant.
+pub(crate) fn publish_absent_shared_terminal(
+    descriptor: u64,
+    read: bool,
+    write: bool,
+    execute: bool,
+) -> Option<u64> {
+    if descriptor & VALID != 0
+        || descriptor
+            & (SW_EL1_PRIVATE | SW_RETIRED | SW_RELINK_STAGED | SW_RESERVATION_PLACEHOLDER)
+            != 0
+        || descriptor & PA_MASK_4KIB == 0
+        || !(read || write || execute)
+    {
+        return None;
+    }
+    let ap = if write { AP_RW } else { AP_RO };
+    let uxn = if execute { 0 } else { UXN };
+    Some(
+        (descriptor & !(AP_MASK | UXN | SW_FORK_COW_DEFERRED))
+            | VALID
+            | ACCESS_FLAG
+            | NON_GLOBAL
+            | ap
+            | uxn,
+    )
+}
+
 /// Settle the deferred fork-COW marker of `before` in its edited successor
 /// `after`. Every descriptor edit goes through this one rule: a leaf that
 /// stays prepared keeps the marker (protect, invalidate, split, fork again);
