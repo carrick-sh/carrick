@@ -4863,6 +4863,7 @@ fn drive_root_pool<X: PoolExecutor>(
         .ok_or_else(no_root)?;
     let mm = root.shared().mm().id();
     let virtual_clock = engine.vcpu().virtual_clock();
+    let live_cpu = engine.vcpu().live_cpu_observer();
     let state = MigratableTaskState {
         cpu: engine
             .snapshot_initial_task_state()
@@ -4983,7 +4984,7 @@ fn drive_root_pool<X: PoolExecutor>(
                     Ok(settled) => {
                         if let Err(ref error) = settled {
                             let elapsed_s = started.elapsed().as_secs();
-                            let current = stalled(&scheduler, &root_thread, &directory);
+                            let current = stalled(&scheduler, &root_thread, &directory, &live_cpu);
                             let mut report = String::with_capacity(current.len() * 2 + 256);
                             use std::fmt::Write as _;
                             let _ = writeln!(
@@ -5008,7 +5009,7 @@ fn drive_root_pool<X: PoolExecutor>(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let elapsed_s = started.elapsed().as_secs();
-                        let current = stalled(&scheduler, &root_thread, &directory);
+                        let current = stalled(&scheduler, &root_thread, &directory, &live_cpu);
                         let mut report = String::with_capacity(current.len() * 2 + 128);
                         use std::fmt::Write as _;
                         let _ = writeln!(report, "=== stall snapshot (latest @ +{elapsed_s}s) ===");
@@ -5137,6 +5138,7 @@ fn stalled(
     scheduler: &Scheduler,
     root: &carrick_kernel::kernel::Thread,
     directory: &TaskBindingDirectory<SoftA64TaskBinding>,
+    live_cpu: &carrick_softcpu_aarch64_host::SoftLiveCpuObserver,
 ) -> String {
     use carrick_el1_abi::Lifecycle as _;
     let bindings: Vec<_> = directory
@@ -5178,8 +5180,11 @@ fn stalled(
     let pool: Vec<_> = (0..lifecycle.entry_count())
         .map(|index| lifecycle.state(index))
         .collect();
+    let live_cpu = live_cpu
+        .snapshot()
+        .map_or_else(|| "none".to_owned(), |snap| snap.to_string());
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot ring stocked: {}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active, image): {bindings:?}\nkernel: {:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot ring stocked: {}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nsoft_live_cpu: {live_cpu}\nbindings (thread, generation, active, image): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
