@@ -5798,6 +5798,88 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
     }
 }
 
+/// M4 (#4258 L7b.4): a run root that a host load put back on its seat faults
+/// on an untouched page as the ring's own thread. The load switched its
+/// registered record in, so the existing selection, which reads only the
+/// slot's current record, asks the owner's supply once and never the host's
+/// grant mailbox. With the home at rest the fault took the mailbox path of a
+/// thread the ring owned, and the run ended on `FaultSupplyUnselected`.
+#[test]
+fn registered_root_first_touch_is_owner_supplied() {
+    use super::resident_root_tests::{load_leader, resident_root};
+    use carrick_el1::substrate::sched::NativeEntryVenue;
+    use carrick_sched_core::{HomeRest, HomeRetention};
+
+    let fixture = super::root_thread_stock_tests::slot_root();
+    // `VA + 4096` is reserved in the root's VMA tree and never touched.
+    fixture.tables.words[1536 + 1].store(0, Ordering::Relaxed);
+    let portal = fixture.region.portal_slots();
+    assert!(portal.bind_carrier(NonZeroU64::MIN));
+    let home = resident_root(fixture);
+    assert_eq!(fixture.zone.rest_home(fixture.slot), HomeRest::Rested(home));
+    load_leader(
+        fixture,
+        HomeRetention::Registered(home),
+        fixture.leader.generation + 4,
+    );
+
+    let venue = crate::cow_resolver::fault_venue(fixture.zone, fixture.slot, &fixture.task);
+    let native = matches!(venue, Ok(NativeEntryVenue::NativeProcess(_)));
+    let handle = crate::cow_resolver::admitted_fault_mm_handle(
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        fixture.slot,
+        &fixture.task,
+    )
+    .unwrap();
+    let words = fixture.tables.live(&fixture.maintenance);
+    let residency = carrick_el1::cow::test_support::residency_table();
+    let mailbox = carrick_el1_abi::FrameGrantMailbox::new();
+    let counters = carrick_el1_abi::Counters::new();
+    let supply = OwnerFaultSupply::new(portal).with_handle(handle);
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x9200_0047, // EL0 write, level-3 translation fault.
+        far: VA + 4096,
+        ..Default::default()
+    };
+    let action = carrick_el1::fault::dispatch_fault_with_prepared(
+        &mut frame,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot),
+        crate::cow_resolver::native_fault_supply(
+            native,
+            carrick_el1::fault::GrantMailboxes::own(&mailbox),
+            &supply,
+        ),
+        Some(carrick_el1::fault::PreparedFaultPath {
+            residency: &residency,
+            resolver: &mut SelectionWords(&words),
+            roots: Some(fixture.region.table()),
+            file_slots: Some(portal),
+        }),
+        &mut carrick_el1::fault::NoopCowResolver,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::Forward);
+    assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Selected);
+    assert_eq!(
+        (0..carrick_sched_core::ZONE_SLOTS)
+            .filter(|index| portal.grant(*index).is_some_and(|slot| {
+                slot.pending_fault_selection(fixture.leader.mm, VA + 4096)
+                    .is_some()
+            }))
+            .count(),
+        1,
+        "the owner is asked once"
+    );
+    assert!(
+        mailbox.claim_request().is_none(),
+        "the host's grant mailbox is never asked"
+    );
+    assert_eq!(venue, Ok(NativeEntryVenue::NativeProcess(home.id)));
+}
+
 #[test]
 fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
     use crate::mm_portal::{GuestVa, MmError, SelectionVenues, TransferIntent, TransferStep};

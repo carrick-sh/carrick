@@ -597,32 +597,15 @@ pub(super) fn process_record_for_call(
     task: &CurrentTask,
     entry: carrick_sched_core::Aarch64EntryContext<'_>,
     ttbr0: u64,
-    page: &ThreadLifecyclePage,
     control: &ThreadControlSlot,
 ) -> Result<RecordId, NativeProcessError> {
     let lane = source.zone.slot(source.slot);
     let current = lane.current();
     let existing = current.or_else(|| lane.host_record());
-    if current.is_none()
-        && let carrick_sched_core::RetainedHome::Record(retained) = lane.retained_home()
-    {
-        // A resting retained home (#4225, #4258 edge 6) renews its execution
-        // identity from the loaded task only after validating incarnation,
-        // resting state, tid/serial/mm, monotonic generation, and terminal.
-        let terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
-            carrick_el1_abi::Lifecycle::process_exit_custody(page)
-                .cancellation()
-                .is_some_and(carrick_core::terminal::ProcessCancellation::is_terminal),
-        );
-        source
-            .zone
-            .refresh_retained_home(
-                source.slot,
-                retained,
-                crate::sched::identity_of(task, lane.affinity()),
-                terminal,
-            )
-            .map_err(|_| NativeProcessError::Stale)?;
+    // A load switches a registered home in (#4258, M4): an entry that finds
+    // one at rest would run its thread behind the ring's back.
+    if source.zone.unswitched_home(source.slot).is_some() {
+        return Err(NativeProcessError::Stale);
     }
     if let Some(record) = existing
         && unsafe { source.zone.record(record).ctx_mut() }
@@ -770,9 +753,18 @@ fn admit_entry_runtime(
     } else {
         None
     };
+    if stock_claim.is_none() {
+        // The host stocks this root's births, so it schedules the root too.
+        source.zone.withdraw_first_registration(source.slot);
+    }
     REGISTRY.register_root(runtime.clone(), source, task, address)?;
     if let Some(claim) = stock_claim {
         runtime.commit_thread_stock(claim)?;
+    }
+    if source.zone.slot(source.slot).retained_home()
+        == carrick_sched_core::RetainedHome::AwaitingRegistration
+    {
+        page.publish_ring_leader();
     }
     Ok((runtime, address))
 }
@@ -795,7 +787,7 @@ impl Drop for AdmissionHome {
         let retained = self
             .source
             .zone
-            .keeps_retained_home(self.source.slot, self.record);
+            .keeps_entry_home(self.source.slot, self.record);
         // A genuine park/switch owns its publication; a retired/reused record
         // is somebody else's custody. Neither may be undone by this entry.
         if !retained
@@ -911,7 +903,7 @@ fn with_process_entry<X: ForkStockCrossing>(
     site: carrick_el1_abi::ProcessEntrySite,
     dispatch: &mut dyn FnMut(&mut AdmittedProcessEntry<'_, X>),
 ) -> Result<(), NativeProcessError> {
-    let record = process_record_for_call(source, task, entry, ttbr0, page, control)?;
+    let record = process_record_for_call(source, task, entry, ttbr0, control)?;
     let _home = AdmissionHome {
         source,
         record: source.zone.record_ref(record),

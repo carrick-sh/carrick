@@ -1958,6 +1958,9 @@ const SERVING_HOST_STOCK: u32 = 128;
 /// when [`RingStockClaim`] drops). Host replenishment refuses while set, and a
 /// rolled-back claim clears this bit leaving `serving` byte-identical.
 const SERVING_RING_STOCK_CLAIMING: u32 = 256;
+/// The ring schedules this process's leader, which has no host thread
+/// (#4258). Nothing clears it: the ring that owns the leader also retires it.
+const SERVING_RING_LEADER: u32 = 512;
 const SERVING_STOCK_OWNER_MASK: u32 =
     SERVING_RING_STOCK | SERVING_HOST_STOCK | SERVING_RING_STOCK_CLAIMING;
 
@@ -2823,6 +2826,19 @@ impl ThreadLifecyclePage {
     /// page's entries.
     pub fn ring_stocked(&self) -> bool {
         self.serving.load(Ordering::Acquire) & SERVING_RING_STOCK != 0
+    }
+
+    /// The ring took this process's leader for good: its admission switched
+    /// the leader's record in on a resident seat (#4258).
+    pub fn publish_ring_leader(&self) {
+        self.serving
+            .fetch_or(SERVING_RING_LEADER, Ordering::Release);
+    }
+
+    /// Whether the ring schedules this process's leader, so that no host
+    /// thread retires it and no host ledger stocks its births.
+    pub fn leader_is_ring_owned(&self) -> bool {
+        self.serving.load(Ordering::Acquire) & SERVING_RING_LEADER != 0
     }
 
     /// Whether the host ledger has claimed stock ownership of this page.

@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
 use carrick_el1_abi::{
-    Counters, CurrentTask, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, El1TaskId, IpcWindow,
-    MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration, clear_current_task_record,
-    get_el1_region_host_ptr, ipc_table_map_host, record_el1_region_host_ptr,
-    record_ipc_window_host,
+    Counters, CurrentTask, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, El1TaskId, HomeRest,
+    HomeRetention, IpcWindow, MmPortalSlots, RetainedHome, SignalFrameCustody, SlotId,
+    SnapshotGeneration, clear_current_task_record, get_el1_region_host_ptr, ipc_table_map_host,
+    record_el1_region_host_ptr, record_ipc_window_host,
 };
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
@@ -28,10 +28,10 @@ use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
     PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad,
-    StoppedSlotRefusal, SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver,
-    ZoneStopCause, check_exit_space, classify_synchronous_fault,
-    deliver_synchronous_fault_to_owner, enter_mm_executor_then_register,
-    publish_leased_first_address_space, publish_stopped_zone_slot,
+    StoppedSlotLoaded, StoppedSlotRefusal, StoppedSlotResidency, SynchronousFaultDelivery,
+    ZoneExitSettlement, ZoneSlotDriver, ZoneStopCause, check_exit_space,
+    classify_synchronous_fault, deliver_synchronous_fault_to_owner,
+    enter_mm_executor_then_register, publish_leased_first_address_space, publish_stopped_zone_slot,
     resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
     settle_zone_exit, take_settled_native_fault_verdict,
 };
@@ -332,6 +332,48 @@ pub struct SoftZone {
     cow_settlement: Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
     _kicker: SlotKickerRegistration,
     _scheduler: GuestSchedulerScope,
+    /// The run root's thread, and who schedules it.
+    root: carrick_kernel::kernel::ThreadKey,
+    root_home: SoftRootHome,
+    /// The root is the thread loaded on the slot.
+    root_loaded: bool,
+}
+
+/// Who schedules the run root (#4258): what its next load on the seat passes
+/// the slot publication, read off the slot at each of the root's exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftRootHome {
+    /// No process entry has registered the root yet.
+    Unregistered,
+    /// The ring, on this record: every load switches it in.
+    Registered(carrick_el1_abi::RecordRef),
+    /// The host: the root's admission committed no ring thread stock.
+    HostScheduled,
+    /// Nobody: the root thread exited in ring, and its process lives on.
+    Retired,
+}
+
+impl SoftRootHome {
+    /// What the root's next load publishes. `None`: the host schedules it.
+    const fn retention(self) -> Option<HomeRetention> {
+        match self {
+            Self::Unregistered => Some(HomeRetention::FirstRegistration),
+            Self::Registered(record) => Some(HomeRetention::Registered(record)),
+            Self::HostScheduled | Self::Retired => None,
+        }
+    }
+
+    /// The root's home after an exit that left `retained` on the slot it was
+    /// loaded on.
+    const fn after_exit(self, retained: RetainedHome) -> Self {
+        match (retained, self) {
+            (RetainedHome::Record(record), _) => Self::Registered(record),
+            (RetainedHome::AwaitingRegistration, _) => Self::Unregistered,
+            (RetainedHome::None, Self::Unregistered) => Self::HostScheduled,
+            (RetainedHome::None, Self::Registered(_)) => Self::Retired,
+            (RetainedHome::None, settled) => settled,
+        }
+    }
 }
 
 /// Whose exit a settled soft vCPU exit is.
@@ -342,6 +384,9 @@ pub enum SoftZoneExit {
     /// EL1's idle exit, with the loaded thread parked in the zone on its
     /// record `own`: the exit carries no call of the thread's.
     Parked { own: carrick_el1_abi::RecordId },
+    /// EL1's idle exit after the loaded root left its living process by a raw
+    /// `exit` served in ring: no thread is loaded any more.
+    Retired,
     /// EL1 requeued the loaded thread on `own` (e.g. a host-work doorbell or
     /// preemption interrupted it before or during a call).
     Requeued { own: carrick_el1_abi::RecordId },
@@ -351,6 +396,18 @@ pub enum SoftZoneExit {
         current: carrick_el1_abi::RecordId,
         own: Option<carrick_el1_abi::RecordId>,
     },
+}
+
+fn stopped_slot_refused(at: &str, refusal: StoppedSlotRefusal<String>) -> String {
+    match refusal {
+        StoppedSlotRefusal::Backend(error) => error,
+        StoppedSlotRefusal::Held(held) => {
+            format!("soft zone slot 0 still held threads at {at}: {held}")
+        }
+        StoppedSlotRefusal::RetainedHome(retention, refusal) => {
+            format!("soft zone slot 0 refused home retention {retention:?} at {at}: {refusal:?}")
+        }
+    }
 }
 
 /// The soft mechanics of the stopped-slot publication: its vCPU's own SGI
@@ -473,6 +530,9 @@ impl SoftZone {
             cow_settlement: None,
             _kicker: kicker,
             _scheduler: scheduler,
+            root: root.thread().key(),
+            root_home: SoftRootHome::Unregistered,
+            root_loaded: false,
         };
         if let Ok(retained) = engine.vm().retained_metadata()
             && let Some(settlement) =
@@ -498,7 +558,7 @@ impl SoftZone {
         participation
             .occupy_slot(slot)
             .map_err(|e| format!("occupy the soft root's slot: {e}"))?;
-        publish_stopped_zone_slot(
+        let loaded = publish_stopped_zone_slot(
             StoppedSlotLoad {
                 slot: SOFT_ZONE_SLOT,
                 driver: SOFT_ZONE_DRIVER,
@@ -506,21 +566,15 @@ impl SoftZone {
                 serial: root.thread().key().serial,
                 bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
-                // Inert until L7b.4 opts in (#4258).
-                retain_home: None,
-                lifecycle_page: None,
+                // The seat's own load of the root opts in.
+                residency: None,
             },
             &mut SoftStoppedSlot,
         )
-        .map_err(|refusal| match refusal {
-            StoppedSlotRefusal::Backend(error) => error,
-            StoppedSlotRefusal::Held(held) => {
-                format!("soft zone slot 0 still held threads at the root's load: {held}")
-            }
-            StoppedSlotRefusal::RetainedHome(retention, refusal) => {
-                format!("soft zone slot 0 refused home retention {retention:?}: {refusal:?}")
-            }
-        })?;
+        .map_err(|refusal| stopped_slot_refused("the zone's start", refusal))?;
+        if loaded != StoppedSlotLoaded::Runs {
+            return Err("the soft root was over before its zone started".to_owned());
+        }
         zone.publication =
             publish_leased_first_address_space(dispatcher, &mut participation, engine, lease_ttbr0)
                 .map_err(|e| format!("BIND the soft root's address space: {e}"))?;
@@ -547,22 +601,34 @@ impl SoftZone {
 
     /// Settle slot 0 at a vCPU exit, as an HVF executor does
     /// ([`settle_zone_exit`]).
-    pub fn settle_exit(&self) -> Result<SoftZoneExit, String> {
+    pub fn settle_exit(&mut self) -> Result<SoftZoneExit, String> {
         self.settle_exit_for_stop(ZoneStopCause::Running)
     }
 
     /// Settle slot 0 at a vCPU exit that stopped for `cause`, and check that
     /// the slot holds the exiting thread's address space
     /// ([`check_exit_space`]).
-    pub fn settle_exit_for_stop(&self, cause: ZoneStopCause) -> Result<SoftZoneExit, String> {
+    pub fn settle_exit_for_stop(&mut self, cause: ZoneStopCause) -> Result<SoftZoneExit, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
         let settlement = settle_zone_exit(zone, SOFT_ZONE_SLOT);
         check_exit_space(zone, SOFT_ZONE_SLOT, settlement, self.mm.raw(), cause)
             .map_err(|foreign| foreign.to_string())?;
+        if self.root_loaded {
+            self.root_home = self
+                .root_home
+                .after_exit(zone.slot(SOFT_ZONE_SLOT).retained_home());
+        }
         Ok(match settlement {
+            // The root exited in ring under its own load and nothing else is on
+            // the vCPU: EL1 is idle, as it is with the root parked.
+            ZoneExitSettlement::Held {
+                current: None,
+                own: None,
+            } if self.loaded_root_retired() => SoftZoneExit::Retired,
             ZoneExitSettlement::Released
+            | ZoneExitSettlement::Resident
             | ZoneExitSettlement::Held {
                 current: None,
                 own: None,
@@ -577,6 +643,12 @@ impl SoftZone {
                 own,
             } => SoftZoneExit::Switched { current, own },
         })
+    }
+
+    /// The loaded thread is the run root, and it left its living process by a
+    /// raw `exit` served in ring: the slot runs only the members it left.
+    pub fn loaded_root_retired(&self) -> bool {
+        self.root_loaded && self.root_home == SoftRootHome::Retired
     }
 
     /// Serve an idle exit EL1 took with the root parked in the zone: settle
@@ -621,6 +693,9 @@ impl SoftZone {
                 .vcpu_mut()
                 .set_sys_reg(carrick_hal::SysReg::Ttbr1, idle)
                 .map_err(|e| format!("switch soft TTBR1 to maintenance root: {e}"))?;
+            // Whichever space left, open or retiring, nothing on ARM waits
+            // for this absence: a retired space drains at the next exec, fork
+            // or exit (`RETIRED_SPACES`).
             let _ = zone.release_space(SOFT_ZONE_SLOT);
         }
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
@@ -713,12 +788,12 @@ impl SoftZone {
         thread: &carrick_kernel::kernel::Thread,
         own: carrick_el1_abi::RecordId,
         until: impl FnOnce(u64) -> Option<std::time::Duration>,
-    ) -> Result<(carrick_el1_abi::RecordRef, u32, Option<std::time::Duration>), String> {
+    ) -> Result<(u32, Option<std::time::Duration>), String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under a parked thread".to_owned());
         };
         let affinity = thread.affinity().words()[0];
-        let (seq, timeout) = match zone.unhome(SOFT_ZONE_SLOT, own, affinity) {
+        Ok(match zone.unhome(SOFT_ZONE_SLOT, own, affinity) {
             Some((seq, deadline)) => (
                 seq,
                 Some(until(deadline).ok_or_else(|| {
@@ -728,8 +803,7 @@ impl SoftZone {
                 })?),
             ),
             None => (0, None),
-        };
-        Ok((zone.record_ref(own), seq, timeout))
+        })
     }
 
     /// Close the zone in order: the root's address space retires, its
@@ -759,23 +833,31 @@ impl SoftZone {
     }
 
     /// The shared carrier unloaded the stopped task from this seat. Keep its
-    /// MM admission, release slot 0's occupancy, and publish `mm = 0` so
-    /// queued host-owned siblings are adopted before the idle peer enters.
-    pub fn vacate_task_slot(&mut self) {
+    /// MM admission, release slot 0's occupancy, bring a resident root to
+    /// rest (the answer), and publish `mm = 0` so queued host-owned siblings
+    /// are adopted before the idle peer enters.
+    pub fn vacate_task_slot(&mut self) -> HomeRest {
         if let Some(participation) = self.participation.as_mut() {
             participation.vacate_slot();
         }
-        if let Some(zone) = carrick_kernel::el1_zone::zone() {
-            self.publish_idle_slot(zone);
-        }
+        self.root_loaded = false;
+        let Some(zone) = carrick_kernel::el1_zone::zone() else {
+            return HomeRest::None;
+        };
+        let rest = zone.rest_home(SOFT_ZONE_SLOT);
+        self.publish_idle_slot(zone);
+        rest
     }
 
-    /// The shared carrier is loading the task after the idle peer vacated its
-    /// slot. Re-occupy and republish the stopped root before guest entry.
+    /// The shared carrier is loading `thread` after the idle peer vacated the
+    /// slot. Re-occupy and republish it before guest entry: the run root as
+    /// the ring's own thread ([`SoftRootHome`]), any other as the host's.
     pub fn occupy_task_slot(
         &mut self,
-        root: &carrick_kernel::kernel::Thread,
-    ) -> Result<(), String> {
+        thread: &carrick_kernel::kernel::Thread,
+        generation: carrick_kernel::kernel::objects::ExecutionGeneration,
+        file_table: u64,
+    ) -> Result<StoppedSlotLoaded, String> {
         let slot = execution_slot_for_current_thread(Some(SOFT_ZONE_SLOT.index()))
             .map_err(|error| format!("soft root reload slot: {error}"))?;
         let participation = self
@@ -785,29 +867,32 @@ impl SoftZone {
         participation
             .occupy_slot(slot)
             .map_err(|error| format!("reoccupy the soft root's slot: {error}"))?;
+        self.root_loaded = thread.key() == self.root;
+        let lifecycle = thread.control_lease().lifecycle();
+        let residency = self
+            .root_loaded
+            .then(|| self.root_home.retention())
+            .flatten()
+            .map(|retention| StoppedSlotResidency {
+                retention,
+                tid: El1TaskId::from_linux_tid(thread.key().tid.raw()),
+                generation,
+                file_table,
+                lifecycle_page: &lifecycle,
+            });
         publish_stopped_zone_slot(
             StoppedSlotLoad {
                 slot: SOFT_ZONE_SLOT,
                 driver: SOFT_ZONE_DRIVER,
                 mm: self.mm,
-                serial: root.key().serial,
+                serial: thread.key().serial,
                 bound_cpu: self.bound_cpu,
-                affinity: root.control_slot().affinity_source(),
-                // Inert until L7b.4 opts in (#4258).
-                retain_home: None,
-                lifecycle_page: None,
+                affinity: thread.control_slot().affinity_source(),
+                residency,
             },
             &mut SoftStoppedSlot,
         )
-        .map_err(|refusal| match refusal {
-            StoppedSlotRefusal::Backend(error) => error,
-            StoppedSlotRefusal::Held(held) => {
-                format!("soft zone slot 0 still held threads at task reload: {held}")
-            }
-            StoppedSlotRefusal::RetainedHome(retention, refusal) => {
-                format!("soft zone slot 0 refused home retention {retention:?} at task reload: {refusal:?}")
-            }
-        })
+        .map_err(|refusal| stopped_slot_refused("a task load", refusal))
     }
 
     pub fn close(&mut self) -> Result<(), String> {
@@ -1691,7 +1776,7 @@ where
         file_table_id: u64,
         visible_pid: u32,
         ptrace_traced: bool,
-    ) -> Result<(), String> {
+    ) -> Result<StoppedSlotLoaded, String> {
         let engine = self
             .engine
             .as_mut()
@@ -1743,10 +1828,10 @@ where
                     .map_err(|error| format!("soft lifecycle publication failed: {error:?}"))?;
             }
         }
-        if let Some(zone) = self.zone.as_mut() {
-            zone.occupy_task_slot(thread)?;
+        match self.zone.as_mut() {
+            Some(zone) => zone.occupy_task_slot(thread, generation, file_table_id),
+            None => Ok(StoppedSlotLoaded::Runs),
         }
-        Ok(())
     }
 
     /// Re-publish `thread`'s lifecycle mappings on slot 0 (mapping any newly
@@ -1897,21 +1982,26 @@ pub struct SoftRunTally {
     pub refused_by_runner: std::collections::BTreeMap<u64, u64>,
     /// The synchronous fault whose default action ended the run.
     pub terminating_fault: Option<SoftFaultTermination>,
-    /// Set only after the idle root-exit crossing has settled successfully.
+    /// The lane that settled the run's root exit, set only once it has.
     pub terminal_owner: Option<SoftTerminalOwner>,
 }
 
 /// The authenticated terminal source observed by the soft AArch64 carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftTerminalOwner {
-    /// A root exit crossed on the idle lane and settled through `IdleRootExit`.
+    /// A root exit crossed on the idle lane, whose root was off the seat (it
+    /// was blocked on the host), and settled through `IdleRootExit`.
     IdleRootExit,
+    /// A root exit crossed on the lane the run's root is loaded on, whichever
+    /// of the process's threads EL1 had switched in there.
+    LoadedRootExit,
 }
 
 impl SoftTerminalOwner {
     pub const fn name(self) -> &'static str {
         match self {
             Self::IdleRootExit => "idle_root_exit",
+            Self::LoadedRootExit => "loaded_root_exit",
         }
     }
 }
@@ -3261,7 +3351,8 @@ mod tests {
         );
         assert_eq!(zone.queued_on_cpu(1), 0);
 
-        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
+        let generation = carrick_kernel::kernel::objects::ExecutionGeneration::from_raw(1);
+        let _ = carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(
             zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
             Some(0),
@@ -3274,7 +3365,8 @@ mod tests {
             .zone
             .as_mut()
             .expect("soft zone")
-            .occupy_task_slot(&root)
+            .occupy_task_slot(&root, generation, 0)
+            .map(|loaded| assert_eq!(loaded, StoppedSlotLoaded::Runs))
             .expect("reoccupy slot 0");
         assert_eq!(
             zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
@@ -3286,7 +3378,7 @@ mod tests {
         // Updating `bound_cpu` (as `SoftA64Seat::note_bound_cpu` does) moves
         // the published CPU on the next idle/load boundary; `None` unbinds it.
         carrier.set_bound_cpu(Some(carrick_hal::GuestCpuId::new(2)));
-        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
+        let _ = carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
         assert_eq!(zone.queued_on_cpu(2), 1);
         assert_eq!(zone.queued_on_cpu(0), 0);
@@ -3294,13 +3386,14 @@ mod tests {
             .zone
             .as_mut()
             .expect("soft zone")
-            .occupy_task_slot(&root)
+            .occupy_task_slot(&root, generation, 0)
+            .map(|loaded| assert_eq!(loaded, StoppedSlotLoaded::Runs))
             .expect("reoccupy slot 0 on CPU 2");
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
         assert_eq!(zone.queued_on_cpu(2), 1);
 
         carrier.set_bound_cpu(None);
-        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
+        let _ = carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), None);
         assert_eq!(zone.queued_on_cpu(0), 0);
         assert_eq!(zone.queued_on_cpu(2), 0);

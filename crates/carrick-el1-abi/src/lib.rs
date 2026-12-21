@@ -5006,7 +5006,7 @@ pub const EL1_NAME_CACHE_SIZE: u64 = 0x1_0000;
 pub use carrick_sched_core::process::identity_allocator::VisibleNamespace;
 pub use carrick_sched_core::{
     Aarch64ParkedContext, AddressSpaces, BoundedSpin, Claim, CurrentHandback, CurrentRelease,
-    ExcludedEditor, Exhausted, FirstEntryActivation, Handback, HomeRetention, HostClaim,
+    ExcludedEditor, Exhausted, FirstEntryActivation, Handback, HomeRest, HomeRetention, HostClaim,
     HostPlacement, HostTransfer, LockWait, OwedPasses, ParkedContextRead, ParkedSnapshotBusy,
     RecordId, RecordRef, Requeue, RetainedHome, RetainedHomeRefusal, RetainedHomeTerminal,
     ServiceHead, SlotDrain, SlotId, SlotState, SwitchedIn, ThreadCtx, ThreadIdentity, WakeEffects,

@@ -2188,11 +2188,7 @@ fn probe_zone_runnable(
             .lost_adoptions
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    // Kick the idle CPUs this probe's lock releases owe a scan (#3083).
-    let passes = carrick_sched_core::OwedPasses::new();
-    zone.sweep_cancelled(slot, &passes);
-    passes.deliver(carrick_kernel::el1_zone::resched_slot);
-    carrick_kernel::el1_zone::hand_back_wanted(slot);
+    carrick_kernel::el1_zone::drain_departed(zone, slot);
     if registration.is_spare() {
         // No guest CPU runs this vCPU: nothing queued on it is this
         // executor's to claim now. It parks on the run queue until it
