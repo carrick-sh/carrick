@@ -13489,11 +13489,11 @@ pub fn run_production_member<C: ProductionMemberCpu>(
     // races this pre-run scan, which queues its durable MSI before KVM_RUN.
     member.running.store(1, Ordering::Release);
     let running_admission = RunningAdmission(&member.running);
-    let stop = cpu.stopped()?;
     let has_debt = table.requests.iter().any(|request| {
         request.generation.load(Ordering::Acquire) > request.served[slot].load(Ordering::Acquire)
     });
     if has_debt {
+        let stop = cpu.stopped()?;
         match stop {
             // The ring takes the KICK at its next interruptible point, and
             // settles debt itself before it touches user memory.
@@ -13522,13 +13522,16 @@ pub fn run_production_member<C: ProductionMemberCpu>(
     let result = cpu.run_guest()?;
     drop(actual_guard);
     drop(running_admission);
-    if cpu.stopped()? == StoppedCpu::UserInterruptible {
+    let has_unacked = table.requests.iter().any(|request| {
+        request.generation.load(Ordering::Acquire) > request.ack[slot].load(Ordering::Acquire)
+    });
+    if has_unacked && cpu.stopped()? == StoppedCpu::UserInterruptible {
         // The host may release a sender after this vCPU has stopped, but
         // leaves `served` behind until native KICK settles debt on reentry.
         for request in &table.requests {
             let generation = request.generation.load(Ordering::Acquire);
             if generation != 0 {
-                request.ack[slot].store(generation, Ordering::Release);
+                request.ack[slot].fetch_max(generation, Ordering::Release);
             }
         }
     }
