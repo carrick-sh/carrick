@@ -1,0 +1,4 @@
+test = "x86_kvm_run::mounted_static_x86_root_raw_exit_with_pending_signal_is_a_counted_visible_decline"
+reason = "#3981 / #4258 L7b.3a: ring-owned raw exits with pending signals now discard thread-directed pending signals and keep process-directed pending signals with the group instead of declining with ExitPending, so the witness now asserts exact native Linux parity."
+replaced_by = "x86_kvm_run::mounted_static_x86_root_raw_exit_with_pending_signal_matches_native"
+pr = 4273
