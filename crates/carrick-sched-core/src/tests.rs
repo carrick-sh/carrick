@@ -5943,7 +5943,6 @@ fn a_resident_seat_drains_a_head_once_and_refuses_what_it_cannot_run() {
         "the drain settles it"
     );
     assert_eq!(zone.resident_head(SLOT, Some(wanted)), Ok(None));
-    assert_eq!(count(&zone.counters.resident_head_drains), 1);
     assert_eq!(count(&zone.counters.resident_head_refusals), 1);
 
     let service = service_record(&zone, 5);
@@ -5953,6 +5952,209 @@ fn a_resident_seat_drains_a_head_once_and_refuses_what_it_cannot_run() {
         Err(ResidentHeadRefusal::HostHead(zone.record_ref(service)))
     );
     assert_eq!(count(&zone.counters.resident_head_refusals), 2);
+
+    // The same threads, stopped on the slot instead of queued there.
+    assert_eq!(zone.resident_switched(wanted), Ok(()));
+    let host = zone.record_ref(service);
+    assert_eq!(
+        zone.resident_switched(host),
+        Err(ResidentHeadRefusal::HostSwitched(host))
+    );
+    assert_eq!(count(&zone.counters.resident_head_refusals), 3);
+}
+
+/// A ring-owned record at rest and the load that brings its thread back.
+fn registered_root(zone: &ZoneTables) -> (RecordRef, RetainedLoad) {
+    let id = zone.alloc_record(identity(1)).unwrap();
+    assert!(zone.mark_native_owned(id));
+    let identity = zone.record(id).identity();
+    let load = RetainedLoad {
+        tid: identity.tid,
+        serial: identity.serial,
+        mm: identity.mm,
+        generation: identity.generation + 1,
+        file_table: identity.file_table,
+    };
+    (zone.record_ref(id), load)
+}
+
+fn load_registered(zone: &ZoneTables, record: RecordRef, load: RetainedLoad) {
+    assert_eq!(
+        zone.retain_home(
+            SLOT,
+            HomeRetention::Registered(record),
+            load,
+            RetainedHomeTerminal::Clear,
+        ),
+        Ok(())
+    );
+}
+
+/// #4258 M1: a load switches its registered home in, and the unload takes it
+/// out at rest, so the next load switches the same record in again.
+#[test]
+fn a_registered_home_is_switched_in_by_each_load_and_rests_between_them() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, None, 0);
+    let (record, mut load) = registered_root(&zone);
+    for _ in 0..2 {
+        load_registered(&zone, record, load);
+        assert_eq!(zone.slot(SLOT).current(), Some(record.id));
+        assert!(matches!(
+            zone.record(record.id).claim(),
+            Claim::OnCpu { slot, .. } if slot == SLOT
+        ));
+        assert_eq!(
+            zone.record(record.id).identity().generation,
+            load.generation
+        );
+        assert!(zone.is_resident_home(SLOT, record.id));
+        assert!(zone.keeps_entry_home(SLOT, record));
+        assert_eq!(zone.unswitched_home(SLOT), None);
+        assert_eq!(zone.rest_home(SLOT), HomeRest::Rested(record));
+        assert_eq!(zone.slot(SLOT).current(), None);
+        assert_eq!(zone.record(record.id).claim(), Claim::Free);
+        assert_eq!(zone.record(record.id).home(), None);
+        assert_eq!(zone.rest_home(SLOT), HomeRest::None, "it left already");
+        load.generation += 1;
+    }
+    assert_eq!(
+        zone.counters.retained_home_refusals.load(Ordering::Relaxed),
+        0
+    );
+}
+
+/// #4258 §2.1 rule 1: a resident thread's wait keeps the seat. The ring has
+/// it parked, so no host zone wait may take it too, and an unload that still
+/// finds the wait reports it instead of resting the record under the ring.
+#[test]
+fn a_resident_homes_wait_never_becomes_a_host_zone_wait() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, None, 0);
+    let (record, load) = registered_root(&zone);
+    load_registered(&zone, record, load);
+    assert!(
+        zone.requeue_preempted(SLOT, record.id, &OwedPasses::new())
+            .is_queued()
+    );
+    assert!(zone.mint_host_zone_park(record).is_none());
+    assert_eq!(zone.counters.resident_host_parks.load(Ordering::Relaxed), 1);
+    let claim = zone.record(record.id).claim();
+    assert_eq!(zone.rest_home(SLOT), HomeRest::Detached(record));
+    assert_eq!(
+        zone.record(record.id).claim(),
+        claim,
+        "the ring's claim stays"
+    );
+    assert_eq!(zone.record(record.id).home(), None);
+    assert!(
+        zone.mint_host_zone_park(record).is_some(),
+        "a record no seat retains may wait for its host"
+    );
+}
+
+/// #4258 M2: the first registration is retained only when the ring can also
+/// hold the root's births. Without its thread stock the marker is withdrawn,
+/// counted once, and the entry's home stays the host's.
+#[test]
+fn a_first_registration_without_ring_stock_is_withdrawn_and_counted() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, None, 0);
+    let (record, load) = registered_root(&zone);
+    let refusals = || zone.counters.retained_home_refusals.load(Ordering::Relaxed);
+    zone.withdraw_first_registration(SLOT);
+    assert_eq!(refusals(), 0, "a slot awaiting nothing refuses nothing");
+    assert_eq!(
+        zone.retain_home(
+            SLOT,
+            HomeRetention::FirstRegistration,
+            load,
+            RetainedHomeTerminal::Clear,
+        ),
+        Ok(())
+    );
+    zone.withdraw_first_registration(SLOT);
+    zone.withdraw_first_registration(SLOT);
+    assert_eq!(refusals(), 1);
+    assert_eq!(zone.slot(SLOT).retained_home(), RetainedHome::None);
+    assert!(!zone.keeps_entry_home(SLOT, record));
+    assert_eq!(zone.rest_home(SLOT), HomeRest::None);
+}
+
+/// #4258 M4, ruling C: a load switches the retained home in, so a slot whose
+/// registered home is not its current thread is a broken invariant. It is
+/// refused and counted, never entered or supplied.
+#[test]
+fn an_unswitched_registered_home_is_refused_and_counted() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, None, 0);
+    let (record, load) = registered_root(&zone);
+    assert_eq!(zone.unswitched_home(SLOT), None, "no home is retained");
+    load_registered(&zone, record, load);
+    assert!(
+        zone.requeue_preempted(SLOT, record.id, &OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(
+        zone.unswitched_home(SLOT),
+        Some(RetainedHomeRefusal::Unswitched)
+    );
+    assert_eq!(
+        zone.counters.retained_home_refusals.load(Ordering::Relaxed),
+        1
+    );
+}
+
+/// A resident seat's own drain is counted; a slot that retains no home runs
+/// the same drain at every exit and costs no root its seat.
+#[test]
+fn only_a_resident_seats_drain_is_counted() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, Some(0), 0);
+    zone.enter_guest(SLOT);
+    let drains = || zone.counters.resident_head_drains.load(Ordering::Relaxed);
+    let wanted = native_birth(&zone, 8);
+    assert!(
+        zone.requeue_preempted(SLOT, wanted, &OwedPasses::new())
+            .is_queued()
+    );
+    let wanted = zone.record_ref(wanted);
+    zone.record(wanted.id)
+        .host_wanted
+        .publish(wanted.incarnation, Handback::Signal);
+    zone.note_resident_drain(SLOT);
+    assert_eq!(drains(), 0, "no resident home");
+    let (record, load) = registered_root(&zone);
+    load_registered(&zone, record, load);
+    zone.note_resident_drain(SLOT);
+    assert_eq!(drains(), 1);
+    assert_eq!(
+        zone.take_host_wanted(SLOT, &mut |_| {}, &OwedPasses::new()),
+        1
+    );
+    zone.note_resident_drain(SLOT);
+    assert_eq!(drains(), 1, "nothing is left to drain");
+}
+
+/// The host's fairness driver kicks a vCPU for the threads queued behind its
+/// host thread. Behind a resident thread the ring's slice clock shares the
+/// vCPU, so that queue is not the host's to count (#4258).
+#[test]
+fn a_resident_seats_queue_is_not_the_hosts_to_share() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, Some(0), 0);
+    zone.enter_guest(SLOT);
+    let queued = native_birth(&zone, 8);
+    assert!(
+        zone.requeue_preempted(SLOT, queued, &OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(zone.queued_on_cpu(0), 1);
+    let (record, load) = registered_root(&zone);
+    load_registered(&zone, record, load);
+    assert_eq!(zone.queued_on_cpu(0), 0);
+    assert_eq!(zone.rest_home(SLOT), HomeRest::Rested(record));
+    assert_eq!(zone.queued_on_cpu(0), 1);
 }
 
 /// #4258 §2.1 (a): only a host thread's fresh scheduler row carries

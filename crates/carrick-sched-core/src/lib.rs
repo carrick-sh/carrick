@@ -2157,6 +2157,8 @@ pub enum ResidentHeadRefusal {
     Undrained(RecordRef),
     /// A host thread's record reached the head of a resident root's slot.
     HostHead(RecordRef),
+    /// A host thread EL1 ran on a resident root's slot stopped there.
+    HostSwitched(RecordRef),
 }
 
 /// The first thing a walk of a slot's run queue finds, runnable work first.
@@ -2205,8 +2207,35 @@ impl RetainedHomeTerminal {
     }
 }
 
-/// Why [`ZoneTables::retain_home`] or [`ZoneTables::refresh_retained_home`]
-/// refused a home (#4225, #4258).
+/// The thread a host load puts on its slot, as [`ZoneTables::retain_home`]
+/// checks a registered home against it (#4258 edge 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedLoad {
+    pub tid: u64,
+    pub serial: u64,
+    pub mm: u64,
+    /// The execution generation this load runs under. A host load renews it;
+    /// nothing else of the thread's identity changes.
+    pub generation: u64,
+    pub file_table: u64,
+}
+
+/// What a stopped executor's unload did with its slot's retained home
+/// ([`ZoneTables::rest_home`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum HomeRest {
+    /// The slot retains no registered home.
+    None,
+    /// The record is at rest, claimed by nobody and homed nowhere: the
+    /// thread's next load switches it in again.
+    Rested(RecordRef),
+    /// The ring still schedules the record (parked, queued or handed back):
+    /// only the slot let go of it. A terminal unload, never a host wait's.
+    Detached(RecordRef),
+}
+
+/// Why [`ZoneTables::retain_home`] refused a home (#4225, #4258).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedHomeRefusal {
     /// The record was freed or reused since the caller named it.
@@ -2217,9 +2246,6 @@ pub enum RetainedHomeRefusal {
     Claimed,
     /// Another slot, or a record already on this one, holds the home.
     Homed,
-    /// The slot's retained-home marker does not name this exact record, or the
-    /// record is not homed at rest on this slot.
-    NotRestingRetainedHome,
     /// The incoming identity names a different tid, serial or mm than the
     /// retained home.
     IdentityMismatch,
@@ -2228,9 +2254,13 @@ pub enum RetainedHomeRefusal {
     GenerationRegressed,
     /// The process exit cancellation word holds a published terminal.
     Terminal,
-    /// A retaining publication supplied no lifecycle page to inspect for
-    /// published terminal state.
-    MissingLifecyclePage,
+    /// The first registration committed no ring thread stock, so the host
+    /// goes on scheduling the root ([`ZoneTables::withdraw_first_registration`]).
+    NoRingStock,
+    /// An entry found its slot's registered home not switched in: a load
+    /// switches it in, so this is a broken invariant
+    /// ([`ZoneTables::unswitched_home`]).
+    Unswitched,
 }
 
 /// The bit of [`ZoneSlot`]'s drive word set while its driver waits on the
@@ -6618,8 +6648,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// Whether a resident seat keeps `slot` after its drain: the head runs
     /// in ring or waits for a gate. `drained` is the head the drain was run
     /// for, if any: finding it again means the drain could not settle it.
-    /// `Ok(Some(record))` asks for a drain of a new head. Every refusal is
-    /// counted ([`ResidentHeadRefusal`]).
+    /// `Ok(Some(record))` asks for a drain of a new head
+    /// ([`Self::note_resident_drain`] counts it). Every refusal is counted
+    /// ([`ResidentHeadRefusal`]).
     pub fn resident_head(
         &self,
         slot: SlotId,
@@ -6627,19 +6658,41 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     ) -> Result<Option<RecordRef>, ResidentHeadRefusal> {
         let refusal = match self.head_demand(slot) {
             HeadDemand::Ring | HeadDemand::Gate => return Ok(None),
-            HeadDemand::Drain(record) if drained != Some(record) => {
-                self.counters
-                    .resident_head_drains
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(record));
-            }
+            HeadDemand::Drain(record) if drained != Some(record) => return Ok(Some(record)),
             HeadDemand::Drain(record) => ResidentHeadRefusal::Undrained(record),
             HeadDemand::Load(record) => ResidentHeadRefusal::HostHead(record),
         };
+        Err(self.count_resident_refusal(refusal))
+    }
+
+    /// `current`, which EL1 switched onto a resident seat's slot, stopped at
+    /// the host. The seat never returns to the executor pool, so nothing
+    /// there could adopt a host thread: only the ring's own may stop.
+    pub fn resident_switched(&self, current: RecordRef) -> Result<(), ResidentHeadRefusal> {
+        if self.record(current.id).is_native_owned() {
+            return Ok(());
+        }
+        Err(self.count_resident_refusal(ResidentHeadRefusal::HostSwitched(current)))
+    }
+
+    fn count_resident_refusal(&self, refusal: ResidentHeadRefusal) -> ResidentHeadRefusal {
         self.counters
             .resident_head_refusals
             .fetch_add(1, Ordering::Relaxed);
-        Err(refusal)
+        refusal
+    }
+
+    /// The stopped executor of `slot` is about to drain its run queue: count
+    /// a resident seat's [`HeadDemand::Drain`] head, which leaves in place
+    /// instead of costing the root its seat.
+    pub fn note_resident_drain(&self, slot: SlotId) {
+        if matches!(self.slot(slot).retained_home(), RetainedHome::Record(_))
+            && matches!(self.head_demand(slot), HeadDemand::Drain(_))
+        {
+            self.counters
+                .resident_head_drains
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// What a guest `sched_yield` on `slot` owes its caller ([`YieldTurn`]).
@@ -6828,8 +6881,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Mint a [`HostZonePark`] proof and publish the record's
     /// incarnation-tagged `host_continuation` word (§2.1 rule 1).
+    ///
+    /// Refused, and counted in [`ZoneCounters::resident_host_parks`], for a
+    /// slot's registered home: the ring keeps the seat of a resident thread's
+    /// wait, and a host continuation would give the thread a second owner.
     pub fn mint_host_zone_park(&self, record: RecordRef) -> Option<HostZonePark> {
         let rec = self.live(record)?;
+        if let Some(slot) = rec.home()
+            && self.is_resident_home(slot, record.id)
+        {
+            self.counters
+                .resident_host_parks
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         rec.host_continuation.publish(record.incarnation);
         if rec.incarnation() != record.incarnation {
             rec.host_continuation.clear_if(record.incarnation);
@@ -8249,44 +8314,52 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         timer
     }
 
-    /// Reinstall `retention` as `slot`'s host home right after
-    /// [`Self::reset_slot`], for a host load of the thread that owns it
-    /// (#4225, #4258). Refused (and counted in
-    /// [`ZoneCounters::retained_home_refusals`]) when a terminal is published,
-    /// or unless `Registered(record)` names that exact incarnation,
-    /// native-owned, unclaimed, and homed on no other slot.
+    /// Apply `retention` to `slot` right after [`Self::reset_slot`], for a host
+    /// load of the thread `load` (#4225, #4258). A registered record is
+    /// switched in: from here the ring owns the thread on this slot, exactly
+    /// as it owns one EL1 switched in, and `load`'s execution generation is
+    /// the record's. Refused (and counted in
+    /// [`ZoneCounters::retained_home_refusals`]), changing nothing, when a
+    /// terminal is published, or unless `Registered(record)` names that exact
+    /// incarnation of `load`'s own thread, native-owned, at rest, and not
+    /// ahead of `load`'s generation.
     pub fn retain_home(
         &self,
         slot: SlotId,
         retention: HomeRetention,
+        load: RetainedLoad,
         terminal: RetainedHomeTerminal,
     ) -> Result<(), RetainedHomeRefusal> {
-        let result = self.try_retain_home(slot, retention, terminal);
+        let result = self.try_retain_home(slot, retention, load, terminal);
         if result.is_err() {
-            self.counters
-                .retained_home_refusals
-                .fetch_add(1, Ordering::Relaxed);
+            self.count_home_refusal();
         }
         result
+    }
+
+    fn count_home_refusal(&self) {
+        self.counters
+            .retained_home_refusals
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn try_retain_home(
         &self,
         slot: SlotId,
         retention: HomeRetention,
+        load: RetainedLoad,
         terminal: RetainedHomeTerminal,
     ) -> Result<(), RetainedHomeRefusal> {
         if terminal == RetainedHomeTerminal::Published {
             return Err(RetainedHomeRefusal::Terminal);
         }
         let s = self.slot(slot);
+        if s.current.load(Ordering::Acquire) != NIL || s.host_record.load(Ordering::Acquire) != NIL
+        {
+            return Err(RetainedHomeRefusal::Homed);
+        }
         let record = match retention {
             HomeRetention::FirstRegistration => {
-                if s.current.load(Ordering::Acquire) != NIL
-                    || s.host_record.load(Ordering::Acquire) != NIL
-                {
-                    return Err(RetainedHomeRefusal::Homed);
-                }
                 s.set_retained_home(RetainedHome::AwaitingRegistration);
                 return Ok(());
             }
@@ -8302,122 +8375,128 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if rec.claim() != Claim::Free {
             return Err(RetainedHomeRefusal::Claimed);
         }
-        if rec.home().is_some_and(|home| home != slot)
-            || s.current.load(Ordering::Acquire) != NIL
-            || s.host_record.load(Ordering::Acquire) != NIL
-        {
+        if rec.home().is_some() {
             return Err(RetainedHomeRefusal::Homed);
         }
-        rec.home.store(slot.plus_one(), Ordering::Release);
-        s.host_record.store(record.id.raw(), Ordering::Release);
-        s.set_retained_home(RetainedHome::Record(record));
-        Ok(())
-    }
-
-    /// Whether `record` is `slot`'s retained home at rest (#4225, #4258): the
-    /// exact retained `RecordRef`, live incarnation, homed on `slot`,
-    /// unclaimed (not parked, queued, switched in or handed back), and not
-    /// `slot`'s current record. An exit then belongs to the loaded thread.
-    pub fn is_resting_retained_home(&self, slot: SlotId, record: RecordRef) -> bool {
-        let s = self.slot(slot);
-        let rec = self.record(record.id);
-        s.retained_home() == RetainedHome::Record(record)
-            && rec.incarnation() == record.incarnation
-            && s.host_record.load(Ordering::Acquire) == record.id.raw()
-            && rec.home() == Some(slot)
-            && rec.claim() == Claim::Free
-            && s.current.load(Ordering::Acquire) & !SWITCHED_WAKE != record.id.raw()
-    }
-
-    /// EL1, entering on `slot` with its resting retained home `record`
-    /// (#4225, #4258 edge 6): renew the record's execution identity from the
-    /// loaded task after validating terminal state, incarnation, native
-    /// ownership, resting state, matching `(tid, serial, mm)`, and monotonic
-    /// `generation`. Every refusal is counted in
-    /// [`ZoneCounters::retained_home_refusals`].
-    pub fn refresh_retained_home(
-        &self,
-        slot: SlotId,
-        record: RecordRef,
-        identity: ThreadIdentity,
-        terminal: RetainedHomeTerminal,
-    ) -> Result<(), RetainedHomeRefusal> {
-        let result = self.try_refresh_retained_home(slot, record, identity, terminal);
-        if result.is_err() {
-            self.counters
-                .retained_home_refusals
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        result
-    }
-
-    fn try_refresh_retained_home(
-        &self,
-        slot: SlotId,
-        record: RecordRef,
-        identity: ThreadIdentity,
-        terminal: RetainedHomeTerminal,
-    ) -> Result<(), RetainedHomeRefusal> {
-        if terminal == RetainedHomeTerminal::Published {
-            return Err(RetainedHomeRefusal::Terminal);
-        }
-        let s = self.slot(slot);
-        let rec = self.record(record.id);
-        if rec.incarnation() != record.incarnation {
-            return Err(RetainedHomeRefusal::Stale);
-        }
-        if !rec.is_native_owned() {
-            return Err(RetainedHomeRefusal::NotNativeOwned);
-        }
-        if rec.claim() != Claim::Free {
-            return Err(RetainedHomeRefusal::Claimed);
-        }
-        if s.retained_home() != RetainedHome::Record(record)
-            || s.host_record.load(Ordering::Acquire) != record.id.raw()
-            || rec.home() != Some(slot)
-            || s.current.load(Ordering::Acquire) & !SWITCHED_WAKE == record.id.raw()
-        {
-            return Err(RetainedHomeRefusal::NotRestingRetainedHome);
-        }
-        let current = rec.identity();
-        if identity.tid != current.tid
-            || identity.serial != current.serial
-            || identity.mm != current.mm
-        {
+        let registered = rec.identity();
+        if (load.tid, load.serial, load.mm) != (registered.tid, registered.serial, registered.mm) {
             return Err(RetainedHomeRefusal::IdentityMismatch);
         }
-        if identity.generation < current.generation {
+        if load.generation < registered.generation {
             return Err(RetainedHomeRefusal::GenerationRegressed);
         }
-        rec.set_identity(identity);
+        if !self.seat_home(slot, record) {
+            return Err(RetainedHomeRefusal::Claimed);
+        }
+        rec.generation.store(load.generation, Ordering::Relaxed);
+        rec.file_table.store(load.file_table, Ordering::Relaxed);
         Ok(())
     }
 
-    /// EL1, at the end of an entry that did not park: whether `slot` keeps
-    /// its home `record` (#4225, #4258). A retained record stays; while the
-    /// slot awaits its first registration, a home the entry registered
-    /// native-owned becomes the retained record.
-    pub fn keeps_retained_home(&self, slot: SlotId, record: RecordRef) -> bool {
-        let s = self.slot(slot);
+    /// Switch the unclaimed registered `record` in on `slot` as its retained
+    /// home. The caller owns the slot, and the record's thread is what its
+    /// vCPU runs. False: the record is claimed, and nothing changed.
+    fn seat_home(&self, slot: SlotId, record: RecordRef) -> bool {
         let rec = self.record(record.id);
-        let seq = s.lock_retained_home();
-        let kept = match s.read_retained_home_unlocked() {
+        let seq = self.next_seq(record.id);
+        if !rec.cas(Claim::Free, Claim::OnCpu { slot, seq }) {
+            return false;
+        }
+        rec.last_seq.store(seq, Ordering::Relaxed);
+        rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
+        rec.home.store(slot.plus_one(), Ordering::Release);
+        let s = self.slot(slot);
+        s.host_record.store(record.id.raw(), Ordering::Release);
+        s.set_retained_home(RetainedHome::Record(record));
+        s.current.store(record.id.raw(), Ordering::Release);
+        true
+    }
+
+    /// EL1, at the end of an entry on `slot` that used its host home `record`:
+    /// whether the slot keeps it (#4225, #4258). A registered home always
+    /// stays. While the slot awaits its first registration, a home the entry
+    /// registered native-owned becomes the registered one, and is switched in
+    /// unless the entry already parked it.
+    pub fn keeps_entry_home(&self, slot: SlotId, record: RecordRef) -> bool {
+        let s = self.slot(slot);
+        match s.retained_home() {
             RetainedHome::None => false,
-            RetainedHome::AwaitingRegistration => {
-                if rec.incarnation() == record.incarnation
-                    && rec.is_native_owned()
-                    && s.host_record.load(Ordering::Acquire) == record.id.raw()
-                {
-                    s.write_retained_home_unlocked(RetainedHome::Record(record));
-                    true
-                } else {
-                    false
-                }
-            }
             RetainedHome::Record(retained) => retained == record,
+            RetainedHome::AwaitingRegistration => {
+                let rec = self.record(record.id);
+                if rec.incarnation() != record.incarnation
+                    || !rec.is_native_owned()
+                    || s.host_record.load(Ordering::Acquire) != record.id.raw()
+                {
+                    return false;
+                }
+                if !self.seat_home(slot, record) {
+                    s.set_retained_home(RetainedHome::Record(record));
+                }
+                true
+            }
+        }
+    }
+
+    /// EL1, admitting the first registration on `slot` without a ring thread
+    /// stock (#4258, `NoRingStock`): the root's births stay the host's, so the
+    /// host goes on scheduling the root and nothing is retained. Counted.
+    pub fn withdraw_first_registration(&self, slot: SlotId) {
+        if self.slot(slot).retained_home() == RetainedHome::AwaitingRegistration {
+            self.slot(slot).set_retained_home(RetainedHome::None);
+            self.count_home_refusal();
+        }
+    }
+
+    /// The registered home of `slot` when an entry or a fault found it not
+    /// switched in, which a load never leaves (#4258, M4). Counted: the
+    /// caller refuses to serve it.
+    pub fn unswitched_home(&self, slot: SlotId) -> Option<RetainedHomeRefusal> {
+        let s = self.slot(slot);
+        (s.current().is_none() && matches!(s.retained_home(), RetainedHome::Record(_))).then(|| {
+            self.count_home_refusal();
+            RetainedHomeRefusal::Unswitched
+        })
+    }
+
+    /// Whether `record` is `slot`'s registered home, whose thread the ring
+    /// owns: a resident record never enters a host zone wait (#4258 §2.1).
+    pub fn is_resident_home(&self, slot: SlotId, record: RecordId) -> bool {
+        self.slot(slot).retained_home() == RetainedHome::Record(self.record_ref(record))
+    }
+
+    /// The stopped executor unloads its thread from `slot`: what the slot
+    /// retains leaves with it (#4258). A switched-in home comes to rest, so a
+    /// host wait holds no ring claim. A home the ring still schedules keeps
+    /// its claim and only loses the slot.
+    pub fn rest_home(&self, slot: SlotId) -> HomeRest {
+        let s = self.slot(slot);
+        let RetainedHome::Record(record) = s.retained_home() else {
+            s.set_retained_home(RetainedHome::None);
+            return HomeRest::None;
         };
-        s.unlock_retained_home(seq);
-        kept
+        let rec = self.record(record.id);
+        let seated = s.current() == Some(record.id);
+        s.set_retained_home(RetainedHome::None);
+        let _ = s.host_record.compare_exchange(
+            record.id.raw(),
+            NIL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if rec.incarnation() != record.incarnation {
+            return HomeRest::None;
+        }
+        rec.home.store(0, Ordering::Release);
+        if !seated {
+            return HomeRest::Detached(record);
+        }
+        s.current.store(NIL, Ordering::Release);
+        // A host request for the running thread is answered by its unload:
+        // the thread is the host's at this boundary.
+        rec.host_wanted.clear();
+        rec.claim.store(Claim::Free.encode(), Ordering::Release);
+        HomeRest::Rested(record)
     }
 
     /// Reset `slot` when the host loads a thread on it (nothing switched in);
@@ -8554,6 +8633,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// thread the guest schedules, so the host's fairness decision for the
     /// thread a host executor runs on `cpu` reads that contention here;
     /// nothing mirrors it host side. Scans only the non-empty queues.
+    ///
+    /// A slot whose loaded thread is ring-resident counts none: that thread
+    /// and its queue are both the ring's, whose slice clock shares the vCPU
+    /// between them (#4258).
     pub fn queued_on_cpu(&self, cpu: u32) -> usize {
         let mut queued = 0;
         for (word_index, word) in self.queued_map.iter().enumerate() {
@@ -8565,7 +8648,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     continue;
                 };
                 let slot = self.slot(slot);
-                if slot.bound_cpu() == Some(cpu) {
+                if slot.bound_cpu() == Some(cpu)
+                    && !matches!(slot.retained_home(), RetainedHome::Record(_))
+                {
                     queued += slot.queued();
                 }
             }
