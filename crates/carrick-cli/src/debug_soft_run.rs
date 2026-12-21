@@ -68,6 +68,10 @@ struct SoftRunSummary {
     /// Nonzero `(aarch64 nr, count)` forwarded by EL1 to the host (`None` when
     /// EL1 counters are unavailable, `Some` array whenever counters were read).
     forwarded_syscalls: Option<Vec<(u64, u64)>>,
+    /// Nonzero `(AnonymousLeave::name(), count)` exits from delegated anonymous
+    /// memory handling (`None` when EL1 counters are unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anonymous_leaves: Option<Vec<(String, u64)>>,
     census_published: bool,
     /// Guest entries the shared executor pool's lanes made: nonzero when
     /// the root ran in the pool.
@@ -284,6 +288,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         runner_refused: 0,
         counted_enosys: Vec::new(),
         forwarded_syscalls: None,
+        anonymous_leaves: None,
         census_published: false,
         executor_entries: 0,
         ipc_custody_resumes: 0,
@@ -325,6 +330,16 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                     .filter_map(|(nr, slot)| {
                         let count = slot.load(std::sync::atomic::Ordering::Relaxed);
                         (count > 0).then_some((nr as u64, count))
+                    })
+                    .collect()
+            });
+            summary.anonymous_leaves = el1_counters(&run.engine).map(|counters| {
+                carrick_el1_abi::AnonymousLeave::ALL
+                    .into_iter()
+                    .filter_map(|why| {
+                        let count = counters.anonymous_leaves[why as usize]
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        (count > 0).then(|| (why.name().to_owned(), count))
                     })
                     .collect()
             });
