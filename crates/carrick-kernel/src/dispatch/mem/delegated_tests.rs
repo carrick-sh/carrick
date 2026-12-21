@@ -6410,6 +6410,61 @@ fn delegated_root_mincore_exact_page_authorizes_zero_read_and_copyout_write() {
     );
 }
 
+#[test]
+fn delegated_armed_and_untouched_busy_once_then_success() {
+    use carrick_hal::ArmedFirstTouchAccess;
+    use carrick_mmu_core::aarch64::LeafAccess;
+    let dispatcher = SyscallDispatcher::new();
+    let root = Root::admit(&dispatcher);
+    let base = LINUX_MMAP_BASE + STOCK_WINDOW;
+    let rw = ReservationProtection::from_bits(3).unwrap();
+    root.guest_mmap(Placement::Fixed(base), PAGE, rw).unwrap();
+
+    // Busy once on armed read: must never collapse Busy to Denied.
+    let read_busy =
+        root.with_held_root_refusal(|| dispatcher.host_armed_first_touch_access(base, LeafAccess::Read));
+    assert_ne!(
+        read_busy,
+        ArmedFirstTouchAccess::Denied,
+        "Busy on armed read must not collapse to Denied"
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
+        ArmedFirstTouchAccess::PrivateZero
+    );
+
+    // Busy once on armed write: must never collapse Busy to Denied.
+    let write_busy =
+        root.with_held_root_refusal(|| dispatcher.host_armed_first_touch_access(base, LeafAccess::Write));
+    assert_ne!(
+        write_busy,
+        ArmedFirstTouchAccess::Denied,
+        "Busy on armed write must not collapse to Denied"
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Write),
+        ArmedFirstTouchAccess::LiveBacking
+    );
+
+    // Busy once on SingleCarrierFirstTouchAuthority::commit_host_first_touch:
+    // must return MemoryError::OwnerWait (not WouldBlock).
+    let authority = dispatcher.single_carrier_first_touch_authority();
+    let commit_err = root
+        .with_held_root_refusal(|| {
+            authority.commit_host_first_touch(base, &mut |_, _| {
+                panic!("must not protect while root is Busy")
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            commit_err.downcast_ref::<carrick_guest_mem::MemoryError>(),
+            Some(carrick_guest_mem::MemoryError::OwnerWait(_))
+        ),
+        "commit_host_first_touch Busy must return MemoryError::OwnerWait, got {commit_err:?}"
+    );
+}
+
 /// Budget: a copyout run of `n` pages at any offset costs at most two
 /// grants per power-of-two size class (its aligned pieces) and backs
 /// exactly the run. Adversarial rows: unaligned starts, odd lengths, a run
