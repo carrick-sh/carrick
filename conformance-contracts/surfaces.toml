@@ -732,6 +732,7 @@ surfaces = [
   { path = "crates/carrick-guest-mem/src/deferred_anonymous.rs", contract = "kernel.mm.private-file-fixed-replacement" },
   { path = "crates/carrick-guest-mem/src/lib.rs", contract = "kernel.mm.private-file-fixed-replacement" },
   { path = "crates/carrick-guest-mem/src/lib.rs", contract = "kernel.mm.syscall-code-write" },
+  { path = "crates/carrick-guest-mem/src/untouched.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-hal/src/aarch64_arch.rs", contract = "kernel.el1.guest-scheduler" },
   { path = "crates/carrick-hal/src/aarch64_arch.rs", contract = "kernel.mm.user-va-ceiling" },
   { path = "crates/carrick-hal/src/asid.rs", contract = "kernel.mm.address-space-occupancy" },
