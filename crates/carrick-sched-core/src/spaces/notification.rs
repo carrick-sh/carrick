@@ -1272,6 +1272,57 @@ mod tests {
         }
     }
 
+    /// #4258 §2.1 rule 2, `Gate`: a native record queued on an idle slot
+    /// while a pause of its space is raised is no work of that slot's
+    /// executor, a record behind it still runs, and lowering the gate owes
+    /// the slot the reschedule that makes its idle vCPU look again.
+    #[test]
+    fn a_released_gate_reschedules_the_slot_that_queues_its_space() {
+        let zone = zone();
+        let entry = admitted(&zone);
+        access(&zone).open(entry.index());
+        let slot = crate::SlotId::new(1);
+        let passes = crate::OwedPasses::new();
+        let record = zone
+            .alloc_record(crate::ThreadIdentity {
+                tid: 81,
+                serial: 1,
+                mm: 77,
+                file_table: 1,
+                generation: 1,
+                affinity_source: crate::AffinitySource::UNBOUND,
+                affinity: 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .unwrap();
+        assert!(zone.mark_native_owned(record));
+        assert!(zone.requeue_preempted(slot, record, &passes).is_queued());
+        assert!(!zone.head_needs_host(slot), "an open space runs in ring");
+
+        access(&zone).raise(entry.index());
+        assert!(
+            !zone.head_needs_host(slot),
+            "a gate-blocked native head is not its executor's to load"
+        );
+        assert_eq!(zone.runnable_head(slot), None);
+
+        let owed = core::cell::RefCell::new(std::vec::Vec::new());
+        let delivery = |_: &ZoneTables, _: Waker, effects: OwnedObjectWakeEffects<'_>| {
+            let (_, work) = effects.deliver_handbacks(&mut |_| {});
+            owed.borrow_mut().extend(work.sgi_slots());
+        };
+        SpaceAccess::notified(SpaceReleaseVenue {
+            zone: &zone,
+            waker: Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&delivery),
+        })
+        .lower(entry.index());
+        assert_eq!(*owed.borrow(), [slot], "the release wakes the queuing slot");
+        assert_eq!(zone.runnable_head(slot), Some(record));
+        assert!(passes.is_empty());
+    }
+
     #[test]
     fn nested_gate_release_keeps_count_and_publishes_final_edge() {
         let zone = zone();
