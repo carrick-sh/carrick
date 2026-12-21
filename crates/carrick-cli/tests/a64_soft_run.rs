@@ -3378,6 +3378,7 @@ fn soft_run_host_write_faults_short_count_and_fork_reuse() {
 #[test]
 fn soft_run_shared_futex_two_proc_matches_native() {
     let rootfs = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_futex_two_proc.c");
     let elf = rootfs.path().join("shared_futex_two_proc");
