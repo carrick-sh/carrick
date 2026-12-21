@@ -401,8 +401,8 @@ pub fn initialize_bootstrap_descriptors(
 /// The HAL stamp reads this profile, so this constant is the only list.
 pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
-        CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
-        SignalDelivery, TimerDelivery,
+        CowSupply, ExecVenue, HostThreadBirth, ImplementedPolicies, JobControl, PrivateFileVenue,
+        ProcessFork, SignalDelivery, TimerDelivery,
     };
     carrick_hal::carrier::CarrierProfile {
         executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
@@ -414,6 +414,7 @@ pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: HostThreadBirth::Refused,
         },
     }
 };

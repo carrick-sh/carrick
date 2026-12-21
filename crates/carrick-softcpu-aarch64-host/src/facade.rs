@@ -7558,7 +7558,9 @@ where
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
         policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
             process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,
+            job_control: carrick_guest_arch::carrier_capabilities::JobControl::Served,
             cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
             ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
         },
     };

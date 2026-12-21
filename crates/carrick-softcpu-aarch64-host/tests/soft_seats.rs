@@ -2055,7 +2055,7 @@ fn soft_carrier_boot_stamps_one_sibling_capability_record() {
             SignalDelivery::DefaultActionOnly
         );
         assert_eq!(capabilities.timer_delivery(), TimerDelivery::Refused);
-        assert_eq!(capabilities.job_control(), JobControl::Refused);
+        assert_eq!(capabilities.job_control(), JobControl::Served);
         assert_eq!(capabilities.cow_supply(), CowSupply::GuestGrant);
         assert_eq!(
             capabilities.private_file_venue(),
