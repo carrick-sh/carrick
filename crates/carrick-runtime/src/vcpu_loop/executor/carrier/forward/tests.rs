@@ -223,7 +223,7 @@ fn member_crossing_splits_finished_from_waiting() {
     ));
     assert!(matches!(
         member(DispatchOutcome::Exit { code: 0 }, 231),
-        Err(ForwardAuthorityRefusal::HostTaskContext { native: 231 })
+        Err(ForwardAuthorityRefusal::MemberTerminal { native: 231 })
     ));
 }
 
@@ -307,7 +307,7 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
             231,
             syscall_request()
         ),
-        Err(ForwardAuthorityRefusal::HostTaskContext { native: 231 })
+        Err(ForwardAuthorityRefusal::MemberTerminal { native: 231 })
     ));
 }
 
@@ -726,7 +726,7 @@ fn neutral_signal_death_ends_the_owner_with_its_signal() {
             0x3b,
             syscall_request()
         ),
-        Err(ForwardAuthorityRefusal::HostTaskContext { native: 0x3b })
+        Err(ForwardAuthorityRefusal::MemberTerminal { native: 0x3b })
     ));
     for signum in [0, 65, -9, 0x1_0009] {
         assert!(

@@ -4338,6 +4338,7 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub struct RootLaunch<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> {
     stall_report: Option<&'a std::path::Path>,
     executor: Result<X, String>,
+    census_on_error: Option<Arc<AtomicBool>>,
     #[cfg(feature = "carrier-pool-test-control")]
     setup: Option<Setup<'a, X>>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -4350,11 +4351,21 @@ impl<'a> From<Option<&'a std::path::Path>> for RootLaunch<'a, HostBlockRunner> {
             stall_report,
             executor: HostBlockRunner::new()
                 .map_err(|e| format!("HostBlockRunner::new failed: {e:?}")),
+            census_on_error: None,
             #[cfg(feature = "carrier-pool-test-control")]
             setup: None,
             #[cfg(feature = "carrier-pool-test-control")]
             signal: None,
         }
+    }
+}
+
+impl<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> RootLaunch<'a, X> {
+    /// Record `true` into `published` if the run returns `Err` and the EL1
+    /// terminal census was written before retiring the carrier (#4258 M7).
+    pub fn with_error_census(mut self, published: Arc<AtomicBool>) -> Self {
+        self.census_on_error = Some(published);
+        self
     }
 }
 
@@ -4388,6 +4399,7 @@ impl<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> RootLaunch<'
         Self {
             stall_report: None,
             executor: Ok(executor),
+            census_on_error: None,
             setup: Some(Box::new(setup)),
             signal: None,
         }
@@ -4688,6 +4700,7 @@ fn execute_root<X: PoolExecutor>(
         ..factory
     };
     let seats = Arc::new(factory);
+    let census_on_error = launch.census_on_error;
     let executor = launch.executor?;
     let boot = boot_soft_root(config, executor)?;
     let root_namespaces = boot.root_namespaces();
@@ -4759,10 +4772,37 @@ fn execute_root<X: PoolExecutor>(
     let RootDriverStop {} = stop;
     // The one release: no `?` stands between the take-back and it, and an
     // unwind drops the carrier through the same order.
+    let error_census_result = if summary.is_err()
+        && let Some(published) = census_on_error.as_ref()
+        && crate::el1_census::enabled()
+        && let Some(counters) = carrier
+            .root_view()
+            .and_then(|view| soft_el1_counters(view.engine))
+    {
+        let scope = std::env::var("CARRICK_RUN_ID")
+            .ok()
+            .and_then(|id| carrick_kernel::kernel::CarrierScopeId::new(id).ok());
+        crate::el1_census::publish_counters_terminal(
+            scope.as_ref(),
+            counters,
+            carrick_spec::syscall_census::CensusIsa::Aarch64,
+            // The soft carrier lends no host fork stock (#3012).
+            None,
+        )
+        .map(|()| published.store(true, Ordering::Release))
+    } else {
+        Ok(())
+    };
     let retired = carrier.retire();
     #[cfg(feature = "carrier-pool-test-control")]
     stopped?;
-    let (summary, terminal, metrics, terminal_owner) = summary?;
+    let (summary, terminal, metrics, terminal_owner) = match (summary, error_census_result) {
+        (Ok(ok), _) => ok,
+        (Err(error), Ok(())) => return Err(error),
+        (Err(error), Err(census_error)) => {
+            return Err(format!("{error} (publish terminal census: {census_error})"));
+        }
+    };
     let engine = retired?;
     Ok((
         SoftProcessRun {
