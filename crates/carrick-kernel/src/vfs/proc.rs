@@ -78,7 +78,7 @@ use carrick_vfs::{
     DirEnt, EntryKind, FsCaller, FsNetworkInterface, FsNetworkView, GuestMemoryRange,
     GuestReportedArch, LazyField, Metadata, OpenContext, OpenContextMemorySnapshot, OpenFlags,
     ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess, SyntheticProcRecord,
-    SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
+    SyntheticProcSyscall, SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
 };
 
 /// Minimal live state needed by synthetic `/proc` renderers.
@@ -215,6 +215,7 @@ impl<'a> From<&'a SyntheticProcContext> for OpenContext<'a> {
             )),
             processes: LazyField::from_value(ctx.processes.as_deref().map(Cow::Borrowed)),
             target_process: LazyField::default(),
+            target_syscall: LazyField::default(),
             threads: LazyField::from_value(ctx.threads.as_deref().map(Cow::Borrowed)),
             zombies: LazyField::from_value(ctx.zombies.as_deref().map(Cow::Borrowed)),
             sysvipc_shm: LazyField::from_value(Some(Cow::Borrowed(&ctx.sysvipc_shm))),
@@ -911,6 +912,9 @@ fn context_self_pid(ctx: &OpenContext<'_>) -> u32 {
 /// must fall through to `synthetic_proc_pid_file`; see [`context_self_pid`] for
 /// why "self" cannot be recognised from a host-process identity here.
 fn normalize_self_pid_path<'a>(path: &'a str, ctx: &OpenContext<'_>) -> Cow<'a, str> {
+    if ctx.process_graph && ctx.identity.is_none() {
+        return Cow::Borrowed(path);
+    }
     if let Some(rest) = path.strip_prefix("/proc/")
         && let Some((pid, sub)) = rest.split_once('/')
         && !pid.is_empty()
@@ -1110,7 +1114,10 @@ pub(crate) fn synthetic_file_for_open(path: &str, ctx: &OpenContext<'_>) -> Opti
         "/proc/self/statm" => Some(synthetic_proc_self_statm()),
         "/proc/self/status" => Some(synthetic_proc_self_status(ctx).into_bytes()),
         // A running/on-CPU task: syscall reports "running", wchan 0 (no newline).
-        "/proc/self/syscall" => Some(b"running\n".to_vec()),
+        "/proc/self/syscall" => match ctx.target_syscall_lookup() {
+            Some(lookup) => lookup.map(|syscall| proc_syscall_line(*syscall).into_bytes()),
+            None => Some(b"running\n".to_vec()),
+        },
         "/proc/self/timerslack_ns" => {
             Some(format!("{}\n", context_timerslack_ns(ctx)).into_bytes())
         }
@@ -2045,6 +2052,7 @@ const PROC_PID_FILES: &[&str] = &[
     "oom_score_adj",
     "stat",
     "status",
+    "syscall",
 ];
 
 /// The richer file set under the SELF process dir — every `/proc/self/<f>`
@@ -2614,6 +2622,10 @@ impl Vfs for ProcVfs {
         false
     }
 
+    fn open_with_native_zone(&self, path: &str) -> bool {
+        parse_native_proc_thread_request(path).is_some()
+    }
+
     fn open(
         &self,
         path: &str,
@@ -2664,7 +2676,13 @@ impl Vfs for ProcVfs {
             return Err(errno);
         }
         let Some(contents) = synthetic_file_for_open(path, ctx) else {
-            return Err(crate::linux_abi::LINUX_ENOSYS);
+            return Err(
+                if ctx.process_graph && parse_native_proc_thread_request(path).is_some() {
+                    LINUX_ENOENT
+                } else {
+                    crate::linux_abi::LINUX_ENOSYS
+                },
+            );
         };
         // The user-namespace map files and the rw tunables (oom_score_adj/…)
         // are writable; the dispatcher routes write(2) on their SyntheticFile to
@@ -3703,6 +3721,12 @@ fn synthetic_proc_pid_file(
         return None;
     }
 
+    if rest == "syscall" {
+        return ctx
+            .target_syscall_lookup()
+            .and_then(|lookup| lookup.map(|syscall| proc_syscall_line(*syscall).into_bytes()));
+    }
+
     // The OOM knobs are process-wide and answerable for ANY live pid, so they
     // are served before the per-branch renderers below (each of which only
     // knows how to describe one flavour of process). A pid with no live task
@@ -4106,6 +4130,108 @@ fn proc_state_long(state: char) -> &'static str {
         'Z' => "zombie",
         _ => "running",
     }
+}
+
+/// Render a [`SyntheticProcSyscall`] in Linux `proc(5)` format (verified
+/// against Debian 13 Linux 6.12.115):
+/// - running: `"running\n"`
+/// - blocked in syscall: `"<decimal_nr> 0x<a0> .. 0x<a5> 0x<sp> 0x<pc>\n"`
+/// - not in syscall and not running: `"-1 0x<sp> 0x<pc>\n"`
+pub(crate) fn proc_syscall_line(syscall: SyntheticProcSyscall) -> String {
+    match syscall {
+        SyntheticProcSyscall::Running => "running\n".to_owned(),
+        SyntheticProcSyscall::Blocked {
+            number,
+            args: [a0, a1, a2, a3, a4, a5],
+            sp,
+            pc,
+        } => format!(
+            "{} {a0:#x} {a1:#x} {a2:#x} {a3:#x} {a4:#x} {a5:#x} {:#x} {:#x}\n",
+            number.0,
+            sp.raw(),
+            pc.raw(),
+        ),
+        SyntheticProcSyscall::NotInSyscall { sp, pc } => {
+            format!("-1 {:#x} {:#x}\n", sp.raw(), pc.raw())
+        }
+    }
+}
+
+/// Parsed target of a `/proc/.../syscall` path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProcSyscallTarget {
+    SelfLeader,
+    ThreadSelf,
+    SelfTask(u32),
+    Process(u32),
+    ProcessTask { pid: u32, tid: u32 },
+}
+
+/// Narrow set of `/proc` per-thread files that `OpenSink::Native` serves
+/// directly from zone tables and the kernel graph (keeping `/proc/self/status`
+/// and other task-private files refused under #3834).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeProcThreadRequest {
+    Syscall(ProcSyscallTarget),
+    Stat { pid: u32, tid: Option<u32> },
+}
+
+pub(crate) fn parse_proc_syscall_target(path: &str) -> Option<ProcSyscallTarget> {
+    let tail = path.strip_prefix("/proc/")?;
+    let (pid_str, rest) = tail.split_once('/')?;
+    if rest == "syscall" {
+        return match pid_str {
+            "self" => Some(ProcSyscallTarget::SelfLeader),
+            "thread-self" => Some(ProcSyscallTarget::ThreadSelf),
+            _ if !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit()) => {
+                pid_str.parse::<u32>().ok().map(ProcSyscallTarget::Process)
+            }
+            _ => None,
+        };
+    }
+    let task_rest = rest.strip_prefix("task/")?;
+    let tid_str = task_rest.strip_suffix("/syscall")?;
+    if tid_str.is_empty() || !tid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let tid = tid_str.parse::<u32>().ok()?;
+    match pid_str {
+        "self" | "thread-self" => Some(ProcSyscallTarget::SelfTask(tid)),
+        _ if !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit()) => {
+            let pid = pid_str.parse::<u32>().ok()?;
+            Some(ProcSyscallTarget::ProcessTask { pid, tid })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_native_proc_thread_request(path: &str) -> Option<NativeProcThreadRequest> {
+    if let Some(target) = parse_proc_syscall_target(path) {
+        return Some(NativeProcThreadRequest::Syscall(target));
+    }
+    let tail = path.strip_prefix("/proc/")?;
+    let (pid_str, rest) = tail.split_once('/')?;
+    if rest == "stat" {
+        if !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(NativeProcThreadRequest::Stat {
+                pid: pid_str.parse::<u32>().ok()?,
+                tid: None,
+            });
+        }
+        return None;
+    }
+    let task_rest = rest.strip_prefix("task/")?;
+    let tid_str = task_rest.strip_suffix("/stat")?;
+    if tid_str.is_empty() || !tid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(NativeProcThreadRequest::Stat {
+        pid: pid_str.parse::<u32>().ok()?,
+        tid: Some(tid_str.parse::<u32>().ok()?),
+    })
 }
 
 fn parse_proc_pid_path(path: &str) -> Option<(u32, &str)> {
@@ -6568,6 +6694,123 @@ mod tests {
             assert!(
                 !proc_vfs.open_needs_caller_task(kernel_wide),
                 "{kernel_wide} must not require caller task"
+            );
+        }
+    }
+
+    #[test]
+    fn proc_syscall_line_matches_linux_6_12_oracle_bytes() {
+        use carrick_abi::NativeNr;
+        use carrick_guest_mem::GuestVa;
+
+        // Exact bytes captured from Debian 13 Linux 6.12.115 probe.
+        assert_eq!(
+            proc_syscall_line(SyntheticProcSyscall::Blocked {
+                number: NativeNr(202),
+                args: [0x4c4b70, 0x80, 0, 0, 0, 0],
+                sp: GuestVa::new(0x7f64_4438_7228),
+                pc: GuestVa::new(0x42_1229),
+            }),
+            "202 0x4c4b70 0x80 0x0 0x0 0x0 0x0 0x7f6444387228 0x421229\n"
+        );
+        assert_eq!(
+            proc_syscall_line(SyntheticProcSyscall::Blocked {
+                number: NativeNr(0),
+                args: [3, 0x7f64_43b8_624f, 1, 0, 0, 0],
+                sp: GuestVa::new(0x7f64_43b8_61d8),
+                pc: GuestVa::new(0x44_327e),
+            }),
+            "0 0x3 0x7f6443b8624f 0x1 0x0 0x0 0x0 0x7f6443b861d8 0x44327e\n"
+        );
+        assert_eq!(
+            proc_syscall_line(SyntheticProcSyscall::Running),
+            "running\n"
+        );
+        assert_eq!(
+            proc_syscall_line(SyntheticProcSyscall::NotInSyscall {
+                sp: GuestVa::new(0x7fff_1aca_a7d0),
+                pc: GuestVa::new(0x40_1754),
+            }),
+            "-1 0x7fff1acaa7d0 0x401754\n"
+        );
+    }
+
+    #[test]
+    fn proc_syscall_paths_resolve_enumerate_and_scope_native_zone() {
+        use carrick_abi::NativeNr;
+        use carrick_guest_mem::GuestVa;
+
+        assert!(PROC_PID_FILES.contains(&"syscall"));
+
+        let blocked = SyntheticProcSyscall::Blocked {
+            number: NativeNr(202),
+            args: [0x1000, 0x80, 0, 0, 0, 0],
+            sp: GuestVa::new(0x7fff_2000),
+            pc: GuestVa::new(0x40_2000),
+        };
+        let expected = b"202 0x1000 0x80 0x0 0x0 0x0 0x0 0x7fff2000 0x402000\n".to_vec();
+        for path in [
+            "/proc/self/syscall",
+            "/proc/thread-self/syscall",
+            "/proc/7/syscall",
+            "/proc/7/task/9/syscall",
+        ] {
+            let ctx = OpenContext {
+                process_graph: true,
+                target_syscall: LazyField::from_value(Some(blocked)),
+                ..OpenContext::default()
+            };
+            assert_eq!(
+                synthetic_file_for_open(path, &ctx).as_deref(),
+                Some(expected.as_slice()),
+                "{path} must render provided target_syscall"
+            );
+        }
+
+        // Absent target under an authoritative process graph yields ENOENT, never ENOSYS.
+        let proc_vfs = ProcVfs::new();
+        let absent = OpenContext {
+            process_graph: true,
+            target_syscall: LazyField::from_value(None),
+            ..OpenContext::default()
+        };
+        assert!(matches!(
+            proc_vfs.open(
+                "/proc/999/task/999/syscall",
+                OpenFlags {
+                    read: true,
+                    ..OpenFlags::default()
+                },
+                &absent,
+            ),
+            Err(LINUX_ENOENT)
+        ));
+
+        for allowed in [
+            "/proc/self/syscall",
+            "/proc/thread-self/syscall",
+            "/proc/1/syscall",
+            "/proc/1/task/2/syscall",
+            "/proc/1/stat",
+            "/proc/1/task/2/stat",
+        ] {
+            assert!(
+                proc_vfs.open_with_native_zone(allowed),
+                "{allowed} must be allowed on native zone path"
+            );
+        }
+        for refused in [
+            "/proc/self/status",
+            "/proc/1/status",
+            "/proc/42/cmdline",
+            "/proc/self/stat",
+            "/proc/net/tcp",
+            "/proc/sysvipc/shm",
+            "/proc/1/task/notanumber/syscall",
+        ] {
+            assert!(
+                !proc_vfs.open_with_native_zone(refused),
+                "{refused} must stay refused on native zone path"
             );
         }
     }

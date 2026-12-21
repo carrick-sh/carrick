@@ -3429,6 +3429,52 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         Ok(true)
     }
 
+    /// Read a parked object-wait record's saved syscall registers under its
+    /// queue lock, copying only [`SavedSyscallRegisters`] while the lock is
+    /// held and draining any pending wake/admission on unlock through
+    /// `completion`. Returns [`ParkedSnapshotBusy`] when the queue
+    /// lock is contended.
+    pub fn parked_object_snapshot_with_wait(
+        &self,
+        reference: RecordRef,
+        wait: &impl LockWait<C>,
+        completion: &dyn Fn(OwnedObjectWakeEffects<'_, C>),
+    ) -> Result<Option<SavedSyscallRegisters>, ParkedSnapshotBusy>
+    where
+        C: CensusContext,
+    {
+        let Some(rec) = self.records.get(reference.id.raw() as usize) else {
+            return Ok(None);
+        };
+        let index = rec.object.queue.load(Ordering::Acquire);
+        if index == 0 || index as usize >= OBJECT_WAIT_QUEUES {
+            return Ok(None);
+        }
+        let generation = rec.object.generation.load(Ordering::Relaxed);
+        let Some(key) = ObjectWaitKey::from_retained_registration(index, generation) else {
+            return Ok(None);
+        };
+        let guard = self
+            .lock_completion_index(key, wait, completion)
+            .map_err(|_| ParkedSnapshotBusy)?;
+        if guard.key.generation != generation
+            || !matches!(rec.claim(), Claim::Parked { .. })
+            || rec.incarnation() != reference.incarnation
+            || rec.object.queue.load(Ordering::Acquire) != index
+            || rec.object.generation.load(Ordering::Relaxed) != generation
+        {
+            return Ok(None);
+        }
+        // SAFETY: the matching object registration remains linked under its
+        // queue lock. Both wake and host `unlink_object` need this lock before
+        // publishing `Host` or retiring/reusing the record, so no writer can
+        // touch `ctx` until `guard` drops. Copy only the normalized syscall
+        // words, never an ISA save area on the EL1/CPL0 stack.
+        let registers = unsafe { (&*rec.ctx.get()).syscall_registers() };
+        drop(guard);
+        Ok(Some(registers))
+    }
+
     /// The claim owner removes at most one object registration, by direct
     /// index and intrusive links, before consuming the operation token.
     pub(super) fn unlink_object(

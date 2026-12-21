@@ -1730,19 +1730,21 @@ impl Kernel {
     /// first; this is the same read on the CPL0 carrier's zone, lock-free
     /// so `need_resched` takes no extra lock under `preemption` (#4142
     /// review P0-2).
+    /// The carrier-scoped zone (x86 CPL0) bound to this kernel's IPC owner,
+    /// if any. ARM's process-global zone lives in [`crate::el1_zone::zone`].
+    pub(crate) fn carrier_zone(&self) -> Option<&crate::el1_zone::CarrierZone> {
+        self.ipc_once.get().and_then(|owner| owner.carrier_zone())
+    }
+
     pub(crate) fn carrier_zone_queued_on_cpu(&self, cpu: u32) -> usize {
-        self.ipc_once
-            .get()
-            .and_then(|owner| owner.carrier_zone())
+        self.carrier_zone()
             .map_or(0, |carrier| carrier.zone().queued_on_cpu(cpu))
     }
 
     /// Whether any slot of this kernel's carrier-scoped zone (x86 CPL0)
     /// holds a queued thread.
     pub(crate) fn carrier_zone_has_queued(&self) -> bool {
-        self.ipc_once
-            .get()
-            .and_then(|owner| owner.carrier_zone())
+        self.carrier_zone()
             .is_some_and(|carrier| carrier.zone().has_queued())
     }
 

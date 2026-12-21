@@ -240,6 +240,7 @@ impl crate::CensusContext for ParkedContextWords {
                 gpr(X86ParkedGpr::R8),
                 gpr(X86ParkedGpr::R9),
             ],
+            sp: self.user_rsp(),
             pc: self.frame[15], // RIP
             lr: None,
         }
@@ -430,12 +431,14 @@ mod saved_syscall_tests {
             r15, r14, r13, r12, rbp, rbx, r11, r10, r9, r8, rax, rcx, rdx, rsi, rdi,
         ]);
         words.frame[15] = 0x40_1000;
+        words.frame[18] = 0x7fff_0000;
         assert_eq!(
             words.syscall_registers(),
             SavedSyscallRegisters {
                 isa: GuestIsa::X86_64,
                 number: rax,
                 args: [rdi, rsi, rdx, r10, r8, r9],
+                sp: 0x7fff_0000,
                 pc: 0x40_1000,
                 lr: None,
             }

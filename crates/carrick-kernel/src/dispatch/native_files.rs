@@ -164,9 +164,10 @@ impl Drop for NativeOpenFile {
 /// of the caller's own ring table, and nowhere else. The open itself is the
 /// dispatcher's one implementation ([`super::fs::OpenSink::Native`]).
 pub(in crate::dispatch) struct NativeOpenSink {
-    owner: Arc<HostIpc>,
+    pub(in crate::dispatch) owner: Arc<HostIpc>,
     table: fd::TableId,
     flags: u64,
+    pub(in crate::dispatch) waiter: Option<carrick_el1_abi::RecordRef>,
     refused: bool,
 }
 
@@ -583,7 +584,7 @@ impl SyscallDispatcher {
                     self.serve_native_empty_path(owner, table, header, capacity)
                 } else {
                     super::resources::with_native_fs_scope(&authority, || {
-                        self.serve_native_path_request(owner, table, header, path, capacity)
+                        self.serve_native_path_request(owner, table, header, path, capacity, waiter)
                     })
                     .ok_or(NativeHostFileRefusal)?
                 }
@@ -1747,6 +1748,7 @@ impl SyscallDispatcher {
         mut header: HostFileHeader,
         path: &str,
         capacity: usize,
+        waiter: Option<carrick_el1_abi::RecordRef>,
     ) -> Served {
         let (first_path, second_path) = match header.op {
             HostFileOp::Renameat | HostFileOp::Linkat | HostFileOp::Symlinkat => {
@@ -1779,7 +1781,7 @@ impl SyscallDispatcher {
         let run = |first_base, second_base| {
             let mut fs = self.fs_view();
             fs.native_path_bases = [first_base, second_base];
-            self.serve_native_path(owner, table, header, (path, capacity), fs, second)
+            self.serve_native_path(owner, table, (header, waiter), (path, capacity), fs, second)
         };
         let with_second = |first_base| match second.filter(|second| Some(*second) != first) {
             Some(number) => self.with_native_description(
@@ -1809,7 +1811,7 @@ impl SyscallDispatcher {
         &self,
         owner: &Arc<HostIpc>,
         table: fd::TableId,
-        header: HostFileHeader,
+        (header, waiter): (HostFileHeader, Option<carrick_el1_abi::RecordRef>),
         (path, capacity): (&str, usize),
         fs: super::FsView<'_>,
         second: Option<fd::Fd>,
@@ -2016,6 +2018,7 @@ impl SyscallDispatcher {
                     owner: Arc::clone(owner),
                     table,
                     flags,
+                    waiter,
                     refused: false,
                 };
                 let reporter = crate::compat::CompatReporter::default();
@@ -10050,5 +10053,347 @@ mod tests {
         assert!(eof.host_ready_wait.is_none());
         let eof_reply = host_file::reply(&eof_rec).unwrap();
         assert_eq!((eof_reply.result, eof_reply.output), (0, b"".as_slice()));
+    }
+
+    #[test]
+    fn native_open_proc_stat_matches_task_path_for_same_thread() {
+        let mut fixture = writable_fixture(Upper::Memory);
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let pid = crate::namespace::pid::ns_visible_task_pid(root.task()).unwrap_or(1);
+        let tid = crate::namespace::pid::ns_visible_thread_tid(root.thread()).unwrap_or(pid);
+        let authority = authority_of(&fixture.dispatcher);
+        let files = root.resources().files();
+
+        let read_native = |fixture: &Fixture, path: &[u8]| -> Vec<u8> {
+            let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+            let name = String::from_utf8_lossy(path);
+            assert!(fd >= 0, "native open {name} failed: {fd}");
+            let (read, bytes) = fixture.result(
+                None,
+                record(
+                    fixture.table,
+                    HostFileOp::Read,
+                    fd as i32,
+                    [0; 4],
+                    &[],
+                    4096,
+                ),
+            );
+            assert_eq!(read as usize, bytes.len(), "{name}: read length");
+            bytes
+        };
+        let read_task = |dispatcher: &mut SyscallDispatcher, path_nul: &[u8]| -> Vec<u8> {
+            let fd = root_openat(dispatcher, path_nul, carrick_abi::LINUX_O_RDONLY);
+            let name = String::from_utf8_lossy(&path_nul[..path_nul.len() - 1]);
+            assert!(fd >= 0, "task open {name} failed: {fd}");
+            let description = files
+                .slot(FileSlotNumber::for_open_fd(fd as i32).unwrap())
+                .unwrap()
+                .description();
+            let mut contents = Vec::new();
+            assert_eq!(
+                description.inspect_kind(|open| {
+                    if let super::super::fd_table::OpenDescription::SyntheticFile {
+                        contents: bytes,
+                        ..
+                    } = open
+                    {
+                        contents = bytes.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                Some(true),
+                "{name}: expected SyntheticFile"
+            );
+            contents
+        };
+
+        for path in [
+            format!("/proc/{pid}/stat"),
+            format!("/proc/{pid}/task/{tid}/stat"),
+        ] {
+            let mut path_nul = path.as_bytes().to_vec();
+            path_nul.push(0);
+            let native_bytes = read_native(&fixture, path.as_bytes());
+            let task_bytes = read_task(&mut fixture.dispatcher, &path_nul);
+            assert_eq!(
+                String::from_utf8_lossy(&native_bytes),
+                String::from_utf8_lossy(&task_bytes),
+                "{path} must match identically between OpenSink::Native and OpenSink::Task"
+            );
+        }
+    }
+
+    #[test]
+    fn native_open_proc_syscall_distinguishes_two_live_mms_and_retires_gone_pid() {
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        use carrick_sched_core::{
+            AffinitySource, CarrierZoneWake, ParkedContextWords, ShortLockSpin, ThreadIdentity,
+            ZoneNamespaceIds, ZoneTables,
+        };
+        use std::collections::HashMap;
+        use std::num::NonZeroU32;
+
+        struct MappedCarrierZone {
+            zone: carrick_test_support::ZeroedBox<ZoneTables<ParkedContextWords>>,
+            visible: HashMap<(u64, u64), ZoneNamespaceIds>,
+        }
+        impl CarrierZoneWake<ParkedContextWords> for MappedCarrierZone {
+            fn zone(&self) -> &ZoneTables<ParkedContextWords> {
+                &self.zone
+            }
+            fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
+            fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                None
+            }
+            fn record_namespace_ids(
+                &self,
+                control_slot: u64,
+                lifecycle_page: u64,
+            ) -> Option<ZoneNamespaceIds> {
+                self.visible.get(&(control_slot, lifecycle_page)).copied()
+            }
+        }
+
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let fixture = fixture_with_owner(
+            SyscallDispatcher::with_rootfs(rootfs),
+            Some(lower),
+            |context| context.kernel().ipc().unwrap(),
+        );
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let resources = super::super::resources::HostRootResources::capture(&root);
+
+        // SAFETY: zero is the valid empty state of ZoneTables.
+        let zone = unsafe {
+            carrick_test_support::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
+        };
+        let mut visible = HashMap::new();
+        let make_id = |mm: u64, tid: u64, serial: u64, ctl: u64, page: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm,
+            file_table: 0,
+            generation: 1,
+            affinity_source: AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: page,
+            control_slot: ctl,
+        };
+        let vis = |id: u32| ZoneNamespaceIds {
+            member: NonZeroU32::new(id).unwrap(),
+            group: NonZeroU32::new(id),
+        };
+
+        // Process A (MM 101, visible pid/tid 10): parked in futex.
+        let a_uaddr = 0x4c_4b70u64;
+        let a_id = zone
+            .alloc_record(make_id(101, 1001, 11, 0x1010, 0x2010))
+            .expect("record A");
+        visible.insert((0x1010, 0x2010), vis(10));
+        let a_bucket = ZoneTables::bucket_of(101, a_uaddr);
+        let a_guard = zone.lock(a_bucket, &ShortLockSpin).expect("bucket A");
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(a_id).ctx_mut();
+            let mut words = ParkedContextWords::ZERO;
+            words.frame[..15]
+                .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 202, 0, 0, 0x80, a_uaddr]);
+            words.frame[15] = 0x42_1229;
+            words.frame[18] = 0x7f64_4438_7228;
+            *ctx = words;
+        }
+        let a_seq = zone.next_seq(a_id);
+        zone.enqueue(&a_guard, a_id, a_seq, 101, a_uaddr, u32::MAX, 0)
+            .expect("enqueue A");
+        zone.publish_park(a_id, a_seq);
+        drop(a_guard);
+
+        // Process B (MM 202, visible pid/tid 20): parked in object wait (read).
+        let b_key = ObjectWaitKey::new(9, 1).expect("object key");
+        zone.bind_object_wait(b_key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .expect("bind B");
+        let b_guard = zone
+            .object_wait(b_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("object wait B");
+        let b_id = zone
+            .alloc_record(make_id(202, 2002, 22, 0x1020, 0x2020))
+            .expect("record B");
+        visible.insert((0x1020, 0x2020), vis(20));
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(b_id).ctx_mut();
+            let mut words = ParkedContextWords::ZERO;
+            words.frame[..15].copy_from_slice(&[
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0x7f64_43b8_624f,
+                3,
+            ]);
+            words.frame[15] = 0x44_327e;
+            words.frame[18] = 0x7f64_43b8_61d8;
+            *ctx = words;
+        }
+        let b_token = OperationToken::new(1, 2).expect("token");
+        b_guard
+            .park(b_guard.snapshot(), b_id, b_token)
+            .expect("park B");
+        drop(b_guard);
+
+        // Process C (MM 303, visible pid/tid 30): running (queued) reader.
+        let c_key = ObjectWaitKey::new(10, 1).expect("object key C");
+        zone.bind_object_wait(c_key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .expect("bind C");
+        let c_guard = zone
+            .object_wait(c_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("object wait C");
+        let c_id = zone
+            .alloc_record(make_id(303, 3003, 33, 0x1030, 0x2030))
+            .expect("record C");
+        visible.insert((0x1030, 0x2030), vis(30));
+        let c_token = OperationToken::new(2, 2).expect("token C");
+        c_guard
+            .park(c_guard.snapshot(), c_id, c_token)
+            .expect("park C");
+        let mut c_effects = carrick_sched_core::WakeEffects::default();
+        c_guard
+            .notify_object(carrick_el1_abi::SlotId::new(0), &mut c_effects)
+            .expect("notify C to Queued/Running");
+        drop(c_guard);
+        let c_ref = zone.record_ref(c_id);
+
+        let carrier = Arc::new(MappedCarrierZone { zone, visible });
+        let carrier_handle = Arc::clone(&carrier);
+        assert!(fixture.owner.bind_carrier_zone(carrier).is_ok());
+
+        let open_as_c = |path: &[u8]| -> Result<Vec<u8>, i64> {
+            let mut open_rec = record(
+                fixture.table,
+                HostFileOp::Openat,
+                FDCWD,
+                [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+                path,
+                0,
+            );
+            fixture
+                .dispatcher
+                .serve_host_root_file(&resources, &mut open_rec, Some(c_ref))
+                .expect("serve openat");
+            let fd = host_file::reply(&open_rec).expect("open reply").result;
+            if fd < 0 {
+                return Err(fd);
+            }
+            let mut read_rec = record(fixture.table, HostFileOp::Read, fd as i32, [0; 4], &[], 256);
+            fixture
+                .dispatcher
+                .serve_host_root_file(&resources, &mut read_rec, Some(c_ref))
+                .expect("serve read");
+            let reply = host_file::reply(&read_rec).expect("read reply");
+            assert_eq!(reply.result as usize, reply.output.len());
+            Ok(reply.output.to_vec())
+        };
+
+        assert_eq!(
+            open_as_c(b"/proc/10/task/10/syscall"),
+            Ok(b"202 0x4c4b70 0x80 0x0 0x0 0x0 0x0 0x7f6444387228 0x421229\n".to_vec())
+        );
+        assert_eq!(
+            open_as_c(b"/proc/20/task/20/syscall"),
+            Ok(b"0 0x3 0x7f6443b8624f 0x1 0x0 0x0 0x0 0x7f6443b861d8 0x44327e\n".to_vec())
+        );
+        assert_eq!(open_as_c(b"/proc/30/syscall"), Ok(b"running\n".to_vec()));
+        assert_eq!(open_as_c(b"/proc/self/syscall"), Ok(b"running\n".to_vec()));
+        assert_eq!(
+            open_as_c(b"/proc/thread-self/syscall"),
+            Ok(b"running\n".to_vec())
+        );
+        assert_eq!(
+            open_as_c(b"/proc/10/task/20/syscall"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval()),
+            "cross-MM /proc/<pidA>/task/<tidB>/syscall must be ENOENT"
+        );
+        assert_eq!(
+            open_as_c(b"/proc/999/syscall"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval())
+        );
+        let a_stat = String::from_utf8(open_as_c(b"/proc/10/task/10/stat").unwrap()).unwrap();
+        assert!(
+            a_stat.contains(") S "),
+            "expected sleeping state, got {a_stat:?}"
+        );
+
+        // Retire Process B: consume its object-wait token via switch_in_full,
+        // free the record, and verify a gone PID returns ENOENT, never stale bytes.
+        let b_slot = carrick_el1_abi::SlotId::new(1);
+        let b_exec_slot = carrick_sched_core::ExecutionSlot::zone(b_slot);
+        carrier_handle
+            .zone
+            .drive(b_slot, 2, &carrick_sched_core::OwedPasses::new());
+        carrier_handle.zone.publish_slot(
+            b_slot,
+            202,
+            None,
+            0,
+            &carrick_sched_core::OwedPasses::new(),
+        );
+        carrier_handle.zone.occupancy.vacate_any(b_exec_slot);
+        assert!(carrier_handle.zone.occupancy.replace(b_exec_slot, 0, 202));
+        let b_guard = carrier_handle
+            .zone
+            .object_wait(b_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("object wait B for retire");
+        let mut effects = carrick_sched_core::WakeEffects::default();
+        b_guard
+            .notify_object(b_slot, &mut effects)
+            .expect("notify B");
+        drop(b_guard);
+        carrier_handle.zone.enter_guest(b_slot);
+        let switched = carrier_handle
+            .zone
+            .switch_in_full(b_slot, &carrick_sched_core::OwedPasses::new())
+            .expect("switch in B to consume token");
+        assert_eq!(switched.record(), b_id);
+        // SAFETY: `switch_in_full` gave `b_slot` exclusive ownership of `b_id`
+        // after `notify_object` unlinked its registration.
+        let _consumed = unsafe { carrier_handle.zone.record(b_id).take_object_operation() };
+        carrier_handle.zone.free_record(b_id);
+        assert_eq!(
+            carrier_handle.zone.record(b_id).claim(),
+            carrick_el1_abi::Claim::Free,
+            "record B must actually be freed"
+        );
+        assert_eq!(
+            open_as_c(b"/proc/20/task/20/syscall"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval()),
+            "retired process B must return ENOENT"
+        );
+        assert_eq!(
+            open_as_c(b"/proc/20/task/20/stat"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval())
+        );
     }
 }
