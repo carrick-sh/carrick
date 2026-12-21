@@ -16,9 +16,13 @@ cli_tests=(cargo --locked test -p carrick-cli --no-default-features
     --features syscall-shim,platform-linux --test x86_kvm_run --)
 live=mounted_static_x86_child_socket_wake_matches_native
 active=
+# proptest saves the case that killed M4 here, for the next run to replay.
+saved=crates/carrick-spec/proptest-regressions
+[[ ! -e $saved ]] || { echo "$saved exists; not a clean checkout"; exit 2; }
 restore() {
     [[ -z $active ]] || git restore --source=HEAD -- "$active"
     active=
+    rm -rf "$saved"
 }
 trap restore EXIT
 trap 'exit 130' INT
