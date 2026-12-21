@@ -5458,11 +5458,13 @@ mod overlay_dispatch_tests {
         }
         impl CurrentMmMemory for SharedFileWord {}
 
-        let region = carrick_test_support::TestEl1Region::zeroed();
-        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        let _published = host_globals.publish_el1_region(region.as_ptr());
-        let _sched = crate::el1_zone::GuestSchedulerScope::enable(true);
-        let zone = crate::el1_zone::zone().expect("zone tables");
+        // SAFETY: all-zero is the empty zone state; leaked for `with_test_zone`.
+        let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+            let ptr =
+                std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>());
+            assert!(!ptr.is_null());
+            &*ptr.cast()
+        };
 
         let identity = carrick_guest_mem::SharedFutexFileIdentity {
             device: 17,
@@ -5473,6 +5475,7 @@ mod overlay_dispatch_tests {
             identity,
             offset: 0x1040,
         };
+        crate::el1_zone::with_test_zone(zone, || {
         let dispatcher = SyscallDispatcher::new();
         let context = dispatcher.capture_one_task_context().unwrap();
         let reporter = CompatReporter::default();
@@ -5489,8 +5492,7 @@ mod overlay_dispatch_tests {
         );
 
         // Disabled (HVF default): stays on SharedFutexWait.
-        {
-            let _off = crate::el1_zone::SharedFutexZoneScope::enable(false);
+        crate::el1_zone::with_test_shared_futex(false, || {
             let outcome = dispatch_threaded_futex(
                 &context,
                 &clock,
@@ -5510,11 +5512,10 @@ mod overlay_dispatch_tests {
                 matches!(outcome, DispatchOutcome::SharedFutexWait { .. }),
                 "disabled shared zone futex must stay on SharedFutexWait, got {outcome:?}"
             );
-        }
+        });
 
         // Enabled (soft-a64): routes to ZoneFutexWait with SharedObject key.
-        {
-            let _on = crate::el1_zone::SharedFutexZoneScope::enable(true);
+        crate::el1_zone::with_test_shared_futex(true, || {
             let expected_key = carrick_sched_core::FutexQueueKey::SharedObject {
                 device: 17,
                 inode: core::num::NonZeroU64::new(909).unwrap(),
@@ -5608,7 +5609,8 @@ mod overlay_dispatch_tests {
                 ),
                 "root host FUTEX_WAKE must wake native child parked on SharedObject, got {wake_outcome:?}"
             );
-        }
+        });
+        });
     }
 
     /// On the LIVE multithreaded futex path (`dispatch_threaded_futex`), a present

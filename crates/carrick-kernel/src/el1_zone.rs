@@ -640,6 +640,10 @@ pub fn enable_shared_futex(enabled: bool) {
 }
 
 pub fn shared_futex_enabled() -> bool {
+    #[cfg(feature = "test-support")]
+    if let Some(enabled) = TEST_SHARED_FUTEX.get() {
+        return enabled;
+    }
     GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_SHARED_FUTEX != 0
 }
 
@@ -666,6 +670,7 @@ impl Drop for SharedFutexZoneScope {
 #[cfg(feature = "test-support")]
 std::thread_local! {
     static TEST_ZONE: std::cell::Cell<Option<&'static ZoneTables>> = const { std::cell::Cell::new(None) };
+    static TEST_SHARED_FUTEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Bind a VM-free fixture's real scheduler tables to host operations on this
@@ -679,6 +684,21 @@ pub fn with_test_zone<T>(zone: &'static ZoneTables, run: impl FnOnce() -> T) -> 
         }
     }
     let _restore = Restore(TEST_ZONE.replace(Some(zone)));
+    run()
+}
+
+/// Decide [`shared_futex_enabled`] for host operations on this thread, as
+/// [`with_test_zone`] decides their zone: [`SharedFutexZoneScope`] would switch
+/// it for every test running beside this one.
+#[cfg(feature = "test-support")]
+pub fn with_test_shared_futex<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SHARED_FUTEX.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_SHARED_FUTEX.replace(Some(enabled)));
     run()
 }
 
