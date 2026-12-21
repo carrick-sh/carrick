@@ -2222,7 +2222,7 @@ impl SyscallDispatcher {
         // (shrink fence + futex object keying) and private-copied host-file
         // mappings (so read-only `MAP_SHARED` file mappings also key shared
         // futexes by backing object, #4275).
-        let object = host_file_object_identity(&description);
+        let object = host_file_object_identity(description);
         if route == NativeMapRoute::Window && object.is_none() {
             return Served::Refused;
         }
