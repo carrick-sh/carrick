@@ -450,38 +450,54 @@ mod fork_cow {
         }
     }
 
-    /// #3408, the x86 lane: x86 address spaces have no Carrick reservation
-    /// placeholder (`OwnerForkMmu::is_reservation_placeholder` is `false`), so
-    /// a native child inherits every absent, unowned word as it is, inside a
-    /// mapping or past every one. An untouched heap span is such a word, and
-    /// the child's first write resolves through it. Bit 62, the AArch64
-    /// placeholder tag, means nothing here.
+    /// #3408 and #3415, the x86 lane: x86 address spaces have no Carrick
+    /// reservation placeholder (`OwnerForkMmu::is_reservation_placeholder`
+    /// is `false`; bit 62, the AArch64 tag, means nothing here), so past
+    /// every mapping (an untouched heap span) and inside a shared one a
+    /// native child inherits an absent, unowned word as it is. Inside a
+    /// mapping the child does not share (private, `MADV_WIPEONFORK`) the
+    /// word names no frame the child holds: the child gets no terminal and
+    /// takes its own first touch, and a block partly inside one is split in
+    /// the child only. The parent keeps every word and no custody is taken.
     #[test]
-    fn x86_fork_child_inherits_every_absent_word() {
+    fn x86_fork_child_takes_its_own_first_touch_only_inside_unshared_mappings() {
         use carrick_core::mm::fork::{ForkCensus, census_table};
+        use carrick_mmu_core::owner_mmu::OwnerForkMmu;
         let request = sample_request(1);
         let words = TestMemory::new();
         let [root, pdpt, pd] = [0x10_0000, 0x10_1000, 0x10_2000];
         let flags = PRESENT | WRITE | USER;
         words.store(root, pdpt | flags);
         words.store(pdpt, pd | flags);
-        // PDPT[2]: a 1 GiB not-present huge word with bit 62; PD[64] and
-        // PD[1]: 2 MiB ones, the second inside a mapping that starts in it.
+        let absent = |index: u64| (index << 21) | WRITE | USER | HUGE;
+        // PDPT[2]: a 1 GiB not-present huge word with bit 62, past every
+        // mapping. PD[64]: a 2 MiB one past every mapping. PD[1]: one a
+        // private page starts inside. PD[2..5]: wholly private, shared and
+        // wipe-on-fork.
         let gib = (2 << 30) | WRITE | USER | HUGE | (1 << 62);
-        let unmapped = (64 << 21) | WRITE | USER | HUGE;
-        let mapped = (1 << 21) | WRITE | USER | HUGE;
         words.store(pdpt + 2 * 8, gib);
-        words.store(pd + 64 * 8, unmapped);
-        words.store(pd + 8, mapped);
-        let mapping = |start: u64| Mapping {
-            range: ReservationRange::new(start, start + 4096).unwrap(),
+        for index in [1, 2, 3, 4, 64] {
+            words.store(pd + index * 8, absent(index));
+        }
+        let mapping = |start: u64, len: u64, flags: ReservationNodeFlags| Mapping {
+            range: ReservationRange::new(start, start + len).unwrap(),
             protection: ReservationProtection::READ_WRITE,
             anonymous: true,
-            flags: ReservationNodeFlags::PRIVATE,
+            flags,
             generation: ReservationGeneration::new(1).unwrap(),
             host_backing: None,
         };
-        let mappings = vec![mapping((1 << 21) + 4096)];
+        let private = ReservationNodeFlags::ANONYMOUS_PRIVATE;
+        let mappings = vec![
+            mapping((1 << 21) + 4096, 4096, private),
+            mapping(2 << 21, 1 << 21, private),
+            mapping(3 << 21, 1 << 21, ReservationNodeFlags::ANONYMOUS),
+            mapping(
+                4 << 21,
+                1 << 21,
+                private.union(ReservationNodeFlags::WIPEONFORK),
+            ),
+        ];
         let mut census = ForkCensus {
             child: 0,
             parent: 0,
@@ -512,13 +528,33 @@ mod fork_cow {
         assert_eq!(scratch.child[child_pdpt + 2], gib, "an unmapped 1 GiB word");
         assert_eq!(
             scratch.child[child_pd + 64],
-            unmapped,
+            absent(64),
             "an unmapped 2 MiB word"
         );
-        assert_eq!(scratch.child[child_pd + 1], mapped, "a mapped absent word");
+        assert_eq!(scratch.child[child_pd + 2], 0, "a private 2 MiB word");
+        assert_eq!(
+            scratch.child[child_pd + 3],
+            absent(3),
+            "a shared 2 MiB word"
+        );
+        assert_eq!(scratch.child[child_pd + 4], 0, "a wipe-on-fork 2 MiB word");
+        // The block a private page starts inside is split in the child.
+        let split = scratch.child[child_pd + 1];
+        assert!(X86Mmu::is_table(split, 2), "{split:#x}");
+        let pt = offset(split);
+        for index in 0..512 {
+            let expected = if index == 1 {
+                0
+            } else {
+                X86Mmu::split(absent(1), 2, index).unwrap()
+            };
+            assert_eq!(scratch.child[pt + index], expected, "page {index}");
+        }
         assert!(scratch.edits.is_empty(), "the parent keeps every word");
+        assert_eq!(scratch.parent_used, 0, "no parent table");
         assert_eq!(scratch.child_used, census.child);
         assert_eq!(census.custody, 0);
+        assert!(scratch.custody.is_empty());
     }
 
     #[test]
