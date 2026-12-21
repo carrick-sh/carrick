@@ -114,7 +114,7 @@ static inline i64 sys_fork(void) {
 #define NR_EXIT_GROUP 231
 #define NR_OPENAT 257
 #define NR_PIPE2 293
-#define NR_CLONE 56
+#define NR_FORK 57
 
 static inline i64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     i64 ret;
@@ -135,7 +135,7 @@ static inline i64 sys_unlink_path(const char *path) {
     return sc6(NR_UNLINK, (u64)path, 0, 0, 0, 0, 0);
 }
 static inline i64 sys_fork(void) {
-    return sc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+    return sc6(NR_FORK, 0, 0, 0, 0, 0, 0);
 }
 
 #else
@@ -454,6 +454,8 @@ static void run_main(void) {
         fail(11, "W9_read_offset", r, 4093);
     }
     (void)sys_close(fd);
+    /* Avoid pre-existing x86 KVM #3194 (forking a live PROT_NONE page). */
+    (void)sys_munmap(p, 2 * PAGE);
 
     /* W10: two live processes, child munmaps page 1 while parent holds/reuses 'P' */
     i64 f_raw = sys_mmap(2 * PAGE, PROT_READ | PROT_WRITE);

@@ -9912,20 +9912,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> GuestMemory for ForwardVenue<'_, M, 
     fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         // This bounded crossing copy has one frame of host storage at a time.
         // A later inaccessible page leaves Linux the already readable prefix.
-        let limit = length.min(1024 * 1024);
-        let mut bytes = Vec::new();
-        while bytes.len() < limit {
-            let Some(va) = address.checked_add(bytes.len() as u64) else {
-                break;
-            };
-            let count = ((4096 - (va & 4095)) as usize).min(limit - bytes.len());
-            match self.read_bytes_raw(va, count) {
-                Ok(page) => bytes.extend(page),
-                Err(error) if bytes.is_empty() => return Err(error),
-                Err(_) => break,
-            }
-        }
-        Ok(bytes)
+        carrick_guest_mem::read_bytes_prefix_paged(self, address, length.min(1024 * 1024))
     }
 
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {

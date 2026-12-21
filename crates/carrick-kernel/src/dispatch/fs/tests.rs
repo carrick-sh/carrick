@@ -13105,6 +13105,65 @@ fn writev_bad_pointer_still_returns_efault() {
 }
 
 #[test]
+fn writev_spanning_iovec_writes_readable_prefix_on_fault() {
+    const IOV_ADDR: u64 = 0x100000;
+    const BUF_ADDR: u64 = 0x200003;
+    const FULL_LEN: usize = 4093 + 64;
+
+    struct SpanningIovMem {
+        buf: Vec<u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for SpanningIovMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            if address == IOV_ADDR && length == 16 {
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&BUF_ADDR.to_ne_bytes());
+                bytes.extend_from_slice(&(FULL_LEN as u64).to_ne_bytes());
+                return Ok(bytes);
+            }
+            let off = usize::try_from(
+                address
+                    .checked_sub(BUF_ADDR)
+                    .ok_or(MemoryError::OutOfBounds { address, length })?,
+            )
+            .map_err(|_| MemoryError::OutOfBounds { address, length })?;
+            let end = off
+                .checked_add(length)
+                .ok_or(MemoryError::OutOfBounds { address, length })?;
+            self.buf
+                .get(off..end)
+                .map(|s| s.to_vec())
+                .ok_or(MemoryError::OutOfBounds { address, length })
+        }
+        fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            carrick_guest_mem::read_bytes_prefix_paged(self, address, length)
+        }
+        fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+            unreachable!()
+        }
+    }
+    impl carrick_guest_mem::CurrentMmMemory for SpanningIovMem {}
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let mut mem = SpanningIovMem {
+        buf: vec![b'A'; 4093],
+    };
+    let outcome = dispatcher
+        .dispatch(
+            &root,
+            SyscallRequest::new(
+                carrick_abi::syscall::nr::WRITEV.raw(),
+                SyscallArgs::from([1, IOV_ADDR, 1, 0, 0, 0]),
+            ),
+            &mut mem,
+            &CompatReporter::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome, DispatchOutcome::Returned { value: 4093 });
+}
+
+#[test]
 fn owner_copyin_wait_retains_pwritev_and_partial_iov_progress_across_fd_reuse() {
     use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
     use carrick_guest_mem::{MemoryReadSuspension, MemoryReadWait, OwnedReadContinuation};

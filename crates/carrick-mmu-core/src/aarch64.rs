@@ -691,16 +691,59 @@ pub fn terminal_descriptor_may_write(descriptor: u64) -> bool {
     descriptor & SW_EL1_MAY_WRITE != 0
 }
 
-/// Host buffer access for an EL1-owned leaf. COW writes are admitted only
-/// while Linux write intent survives; the caller must privatize before copyout.
-/// Non-EL1 mappings remain subject to the caller's ordinary permission checks.
-pub fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAccess) -> bool {
+/// Host syscall-buffer access classification for one stage-1 terminal
+/// descriptor. Unlike a bare `bool`, absent and retired leaves cannot collapse
+/// into "permitted": callers must either fail closed or explicitly prove the
+/// page is an untouched live mapping through the exact-MM root authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBufferAccess {
+    /// The live or prepared descriptor itself authorizes the requested access
+    /// on its output frame.
+    Permitted,
+    /// The descriptor has no live output (absent / zero, missing upper table,
+    /// or retired). Never permits direct host-buffer access; only an exact-MM
+    /// untouched-root proof may serve read-as-zero or grant copyout backing.
+    Absent,
+    /// The descriptor denies the requested access (host-invalidated leaf,
+    /// malformed leaf, `PROT_NONE` / kernel-only AP, read-only for write, UXN
+    /// for execute, or missing COW write intent). Never permitted.
+    Denied,
+}
+
+impl HostBufferAccess {
+    #[inline]
+    pub const fn is_permitted(self) -> bool {
+        matches!(self, Self::Permitted)
+    }
+
+    #[inline]
+    pub const fn is_absent(self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    #[inline]
+    pub const fn is_denied(self) -> bool {
+        matches!(self, Self::Denied)
+    }
+}
+
+/// Classify host syscall-buffer access for one stage-1 terminal descriptor.
+///
+/// An `Unowned` leaf is permitted only when it is hardware-valid (`VALID != 0`).
+/// Absent leaves (`0`, missing upper table, or `SW_RETIRED`) return
+/// [`HostBufferAccess::Absent`], and host-invalidated non-retired leaves return
+/// [`HostBufferAccess::Denied`]. COW writes are admitted only while Linux write
+/// intent survives; the caller must privatize before copyout.
+pub fn terminal_descriptor_host_buffer_access(
+    descriptor: u64,
+    access: LeafAccess,
+) -> HostBufferAccess {
     // A staged relink leaf is a move in flight under the exact-MM editor:
     // its access is the word the expose restores. A preflight that does not
     // hold the editor must not turn the move into EFAULT (#2611); the copy
     // itself goes through the owner path, which waits on the editor.
     if let Some(exposed) = expose_relink_word(descriptor) {
-        return terminal_descriptor_permits_host_buffer(exposed, access);
+        return terminal_descriptor_host_buffer_access(exposed, access);
     }
     // Invalid, non-retired leaves retain prepared backing and the current AP
     // permissions. Admission here is not residency publication. EL1-served
@@ -708,18 +751,55 @@ pub fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAcce
     // invalid with AP_PRIV_RO (`set_prot_none_denying_host_buffers`), so the
     // AP check below denies both.
     match el1_private_leaf_state(descriptor) {
-        El1PrivateLeafState::Unowned => true,
+        El1PrivateLeafState::Unowned => {
+            if descriptor & VALID != 0 {
+                HostBufferAccess::Permitted
+            } else if descriptor & SW_RETIRED != 0 || descriptor & PA_MASK_4KIB == 0 {
+                HostBufferAccess::Absent
+            } else {
+                HostBufferAccess::Denied
+            }
+        }
         El1PrivateLeafState::Prepared => {
-            terminal_descriptor_permits_el0(descriptor | VALID, access)
+            if terminal_descriptor_permits_el0(descriptor | VALID, access) {
+                HostBufferAccess::Permitted
+            } else {
+                HostBufferAccess::Denied
+            }
         }
         El1PrivateLeafState::Resident => {
-            (access == LeafAccess::Write
+            if (access == LeafAccess::Write
                 && terminal_descriptor_permits_el0(descriptor, LeafAccess::Read)
                 && el1_cow(descriptor)
                 && terminal_descriptor_may_write(descriptor))
                 || terminal_descriptor_permits_el0(descriptor, access)
+            {
+                HostBufferAccess::Permitted
+            } else {
+                HostBufferAccess::Denied
+            }
         }
-        El1PrivateLeafState::Retired | El1PrivateLeafState::Malformed => false,
+        El1PrivateLeafState::Retired => HostBufferAccess::Absent,
+        El1PrivateLeafState::Malformed => HostBufferAccess::Denied,
+    }
+}
+
+/// Host buffer access for an EL1-owned or valid host-mapped leaf. Returns
+/// `false` for absent, retired, host-invalidated, malformed, and denied leaves.
+#[inline]
+pub fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAccess) -> bool {
+    terminal_descriptor_host_buffer_access(descriptor, access).is_permitted()
+}
+
+/// Retained output IPA for a `Prepared` EL1-private 4 KiB leaf. Returns `None`
+/// for every other state (including `Absent`, `Retired`, `Malformed`, and
+/// `Resident` — valid leaves use [`walk_output_ipa`]).
+#[inline]
+pub fn prepared_leaf_output_ipa(descriptor: u64, va: u64) -> Option<u64> {
+    if el1_private_leaf_state(descriptor) == El1PrivateLeafState::Prepared {
+        Some((descriptor & PA_MASK_4KIB) | (va & 0xFFF))
+    } else {
+        None
     }
 }
 
@@ -13056,7 +13136,13 @@ mod tests {
         mgr.set_prot_none(va, PT_PAGE as usize, None).unwrap();
         let descriptor = terminal_descriptor(mgr.debug_walk(va));
         assert_eq!(descriptor & (SW_RETIRED | SW_EL1_PRIVATE | PA_MASK_4KIB), 0);
-        assert!(terminal_descriptor_permits_host_buffer(
+        // The predecessor PROT_NONE is gone (Absent, not Denied), and an
+        // absent leaf never permits direct host-buffer access on its own.
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(descriptor, LeafAccess::Write),
+            HostBufferAccess::Absent
+        );
+        assert!(!terminal_descriptor_permits_host_buffer(
             descriptor,
             LeafAccess::Write
         ));
@@ -13096,6 +13182,110 @@ mod tests {
             terminal_descriptor(mgr.debug_walk(va + PT_PAGE)),
             LeafAccess::Read
         ));
+    }
+
+    #[test]
+    fn host_buffer_access_classifies_absent_retired_invalid_and_prepared_states() {
+        let output = 0x009b_4000_0000;
+        let rw_valid = output | USER_PAGE_FLAGS | UXN;
+        let priv_rw = rw_valid | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE;
+        let priv_ro = (rw_valid & !AP_MASK) | AP_RO | SW_EL1_PRIVATE;
+        let priv_cow =
+            (rw_valid & !AP_MASK) | AP_RO | SW_EL1_PRIVATE | SW_EL1_COW | SW_EL1_MAY_WRITE;
+        let priv_none = (rw_valid & !AP_MASK) | AP_PRIV_RO | SW_EL1_PRIVATE;
+        let prepared_rw = priv_rw & !VALID;
+        let prepared_ro = priv_ro & !VALID;
+        let prepared_none = priv_none & !VALID;
+        let retired = (output | SW_EL1_PRIVATE | SW_RETIRED) & !VALID;
+        let unowned_retired = (output | SW_RETIRED) & !VALID;
+        let host_invalid = output | UXN;
+        let malformed = SW_EL1_PRIVATE;
+
+        for access in [LeafAccess::Read, LeafAccess::Write, LeafAccess::Execute] {
+            // Absent (0) and retired leaves never permit direct host-buffer access.
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(0, access),
+                HostBufferAccess::Absent,
+                "zero descriptor {access:?}"
+            );
+            assert!(!terminal_descriptor_permits_host_buffer(0, access));
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(retired, access),
+                HostBufferAccess::Absent,
+                "retired descriptor {access:?}"
+            );
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(unowned_retired, access),
+                HostBufferAccess::Absent,
+                "unowned retired descriptor {access:?}"
+            );
+            // Host-invalidated non-retired and malformed leaves are denied.
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(host_invalid, access),
+                HostBufferAccess::Denied,
+                "host-invalid descriptor {access:?}"
+            );
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(malformed, access),
+                HostBufferAccess::Denied,
+                "malformed descriptor {access:?}"
+            );
+            // Valid unowned leaf remains permitted.
+            assert_eq!(
+                terminal_descriptor_host_buffer_access(rw_valid, access),
+                HostBufferAccess::Permitted,
+                "valid unowned descriptor {access:?}"
+            );
+            assert_eq!(prepared_leaf_output_ipa(0, 0x1234), None);
+            assert_eq!(prepared_leaf_output_ipa(priv_rw, 0x1234), None);
+            assert_eq!(prepared_leaf_output_ipa(retired, 0x1234), None);
+            assert_eq!(prepared_leaf_output_ipa(malformed, 0x1234), None);
+        }
+
+        // Prepared leaves expose retained output only while Prepared.
+        assert_eq!(
+            prepared_leaf_output_ipa(prepared_rw, 0x4567),
+            Some(output | 0x567)
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(prepared_rw, LeafAccess::Read),
+            HostBufferAccess::Permitted
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(prepared_rw, LeafAccess::Write),
+            HostBufferAccess::Permitted
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(prepared_ro, LeafAccess::Read),
+            HostBufferAccess::Permitted
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(prepared_ro, LeafAccess::Write),
+            HostBufferAccess::Denied
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(prepared_none, LeafAccess::Read),
+            HostBufferAccess::Denied
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(priv_cow, LeafAccess::Write),
+            HostBufferAccess::Permitted
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(priv_none, LeafAccess::Read),
+            HostBufferAccess::Denied
+        );
+        // Staged relink keeps its exposed word's access classification.
+        let staged = stage_relink_word(priv_ro);
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(staged, LeafAccess::Read),
+            HostBufferAccess::Permitted
+        );
+        assert_eq!(
+            terminal_descriptor_host_buffer_access(staged, LeafAccess::Write),
+            HostBufferAccess::Denied
+        );
+        assert_eq!(prepared_leaf_output_ipa(staged, 0x1234), None);
     }
 
     /// Descriptor witness for roreadwrite/protnonesyscall beside a still-cold
