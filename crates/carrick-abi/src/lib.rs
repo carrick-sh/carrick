@@ -2496,7 +2496,13 @@ impl From<NsUid> for u32 {
 }
 
 /// Whether a `ptrace(2)` access check inspects or attaches to the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub enum PtraceAccessLevel {
     /// `PTRACE_MODE_READ`: inspection operations (`kcmp(2)`).
     Read,
@@ -2507,7 +2513,13 @@ pub enum PtraceAccessLevel {
 }
 
 /// Which caller credential pair a `ptrace(2)` access check compares against the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub enum PtraceCredMode {
     /// `PTRACE_MODE_REALCREDS`: caller's `(ruid, rgid)`.
     Realcreds,
@@ -2516,7 +2528,13 @@ pub enum PtraceCredMode {
 }
 
 /// Combined `ptrace(2)` access mode (level and credential modifier).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub struct PtraceAccessMode {
     pub level: PtraceAccessLevel,
     pub creds: PtraceCredMode,
@@ -2542,7 +2560,13 @@ impl PtraceAccessMode {
 }
 
 /// Process dumpable attribute (`prctl(PR_SET_DUMPABLE)`) consulted by `ptrace(2)` step 4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub enum PtraceDumpable {
     /// `SUID_DUMP_DISABLE` (`0`).
     Disable,
@@ -2569,7 +2593,13 @@ impl PtraceDumpable {
 }
 
 /// Caller credentials supplied to [`ptrace_may_access`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub struct PtraceCallerCreds {
     pub ruid: NsUid,
     pub rgid: NsGid,
@@ -2579,7 +2609,13 @@ pub struct PtraceCallerCreds {
 }
 
 /// Target credentials and dumpable attribute supplied to [`ptrace_may_access`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub struct PtraceTargetCreds {
     pub ruid: NsUid,
     pub euid: NsUid,
@@ -2604,7 +2640,13 @@ impl PtraceTargetCreds {
 }
 
 /// Verdict returned by [`ptrace_may_access`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub enum PtraceAccessVerdict {
     Allow,
     Deny,

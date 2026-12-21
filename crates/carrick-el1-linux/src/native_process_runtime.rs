@@ -15078,16 +15078,9 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
             }
         }
         for index in 0..resources.page.entry_count() {
-            let Some((generation, state)) = resources.page.state(index) else {
+            let Some(entry) = resources.live_pool_entry(index) else {
                 continue;
             };
-            if !matches!(
-                state,
-                carrick_el1_abi::EntryState::Born | carrick_el1_abi::EntryState::Published
-            ) {
-                continue;
-            }
-            let entry = EntryRef::new(index as u32, generation);
             let Some(identity) = resources.page.identity(entry) else {
                 continue;
             };
