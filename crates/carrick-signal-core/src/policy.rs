@@ -322,6 +322,28 @@ pub const fn default_delivery(signal: Signal) -> Delivery {
     }
 }
 
+/// Whether `signal`'s default action is a job-control stop (`SIGSTOP`, `SIGTSTP`,
+/// `SIGTTIN`, `SIGTTOU`).
+pub const fn is_stop(signal: Signal) -> bool {
+    matches!(default_delivery(signal), Delivery::Stop)
+}
+
+/// Whether `signal` is `SIGCONT`.
+pub const fn is_continue(signal: Signal) -> bool {
+    matches!(default_delivery(signal), Delivery::Continue)
+}
+
+/// Pending signals that POSIX discards when `signal` is generated.
+pub const fn opposing_job_control_signals(signal: Signal) -> SignalSet {
+    if is_continue(signal) {
+        SignalSet::from_bits((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21))
+    } else if is_stop(signal) {
+        SignalSet::from_bits(1u64 << 17)
+    } else {
+        SignalSet::EMPTY
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaskChange {
     Block(SignalSet),

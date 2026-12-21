@@ -2412,6 +2412,7 @@ fn test_guest_grant_admission() -> carrick_el1_abi::CowSupplyAdmission {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         })
     };
     carrick_el1_abi::CowSupplyAdmission::of_record(Some(record))

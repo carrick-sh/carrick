@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 
 use carrick_abi::keyring::{KeyRequestDefault, KeySerial};
 use carrick_abi::{LINUX_RLIM_INFINITY, LinuxResource, LinuxRlimit, SigSet};
@@ -218,8 +218,7 @@ impl CoreNoteParticipants {
 
 pub use carrick_sched_core::process::TaskIdentity;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JobControlStopInvalidationGeneration(u64);
+pub use carrick_sched_core::process::job_control::StopInvalidation as JobControlStopInvalidationGeneration;
 
 /// Non-forgeable authority for one exact settled ptrace stop.
 ///
@@ -277,25 +276,16 @@ impl PtraceMemoryAccessWitness {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum DefaultStopGeneration {
-    #[default]
-    None,
-    Pending,
-    Cancelled,
-}
-
 use crate::kernel::StopKind;
+use carrick_sched_core::process::job_control::{JobReport, TaskStopCore};
 
 /// Identity of the most recent real group-stop transition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JobControlWaitStopEpoch(u64);
+pub use carrick_sched_core::process::job_control::StopEpoch as JobControlWaitStopEpoch;
 
 #[derive(Debug, Default)]
 struct TaskJobControl {
-    wait_stop_epoch: u64,
-    stopped_by: Option<LinuxSignal>,
-    pending_stop: Option<(LinuxSignal, StopKind)>,
+    core: TaskStopCore,
+    pending_ptrace_stop: Option<LinuxSignal>,
     stopped_by_ptrace: bool,
     ptrace_tracer: Option<TaskKey>,
     ptrace_stop_settled: bool,
@@ -304,9 +294,6 @@ struct TaskJobControl {
     ptrace_resume_signal: Option<LinuxSignal>,
     ptrace_stopped_fault: Option<BoundPtraceSynchronousFault>,
     ptrace_resume_fault: Option<BoundPtraceSynchronousFault>,
-    pending_continue: bool,
-    stop_invalidation_generation: u64,
-    default_stop_generation: DefaultStopGeneration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,7 +373,7 @@ fn ptrace_stop_admission_locked(
 ) -> Result<PtraceStopGeneration, PtraceStopRefusal> {
     if state.ptrace_tracer != Some(tracer)
         || !state.stopped_by_ptrace
-        || state.stopped_by.is_none()
+        || state.core.stopped_by().is_none()
         || state.ptrace_resume_command.is_some()
     {
         return Err(PtraceStopRefusal::NotStopped);
@@ -403,16 +390,6 @@ pub struct PtraceSynchronousFault {
     pub si_code: i32,
     pub si_addr: u64,
     pub interrupted_pc: Option<u64>,
-}
-
-fn advance_job_control_stop_invalidation_generation(state: &mut TaskJobControl) {
-    let Some(next) = state.stop_invalidation_generation.checked_add(1) else {
-        carrick_fatal!(
-            "kernel::job_control",
-            "job-control stop invalidation generation exhausted"
-        );
-    };
-    state.stop_invalidation_generation = next;
 }
 
 fn advance_ptrace_stop_generation(state: &mut TaskJobControl) {
@@ -656,7 +633,6 @@ pub struct Task {
     /// SIGSTOP/SIGCONT because all guest tasks share one Darwin process.
     signal_generation: Mutex<()>,
     job_control: Mutex<TaskJobControl>,
-    job_control_changed: Condvar,
     shared: ArcSwap<TaskShared>,
     threads: Mutex<BTreeMap<LinuxTid, (ThreadKey, ThreadRef)>>,
     cpu: TaskCpu,
@@ -911,7 +887,6 @@ impl Task {
             process_credentials: ArcSwap::new(process_credentials),
             signal_generation: Mutex::new(()),
             job_control: Mutex::new(TaskJobControl::default()),
-            job_control_changed: Condvar::new(),
             shared: ArcSwap::new(shared),
             threads: Mutex::new(BTreeMap::new()),
             cpu: TaskCpu::default(),
@@ -1752,11 +1727,11 @@ impl Task {
     }
 
     pub(in crate::kernel) fn wait_stop_epoch(&self) -> JobControlWaitStopEpoch {
-        JobControlWaitStopEpoch(self.job_control.lock().wait_stop_epoch)
+        self.job_control.lock().core.wait_stop_epoch()
     }
 
     pub fn is_job_control_stopped(&self) -> bool {
-        self.job_control.lock().stopped_by.is_some()
+        self.job_control.lock().core.stopped_by().is_some()
     }
 
     /// Admit `tracer` to operate on this task's current ptrace-stop.
@@ -1811,7 +1786,7 @@ impl Task {
         if self.key() != witness.task.key()
             || job_control.ptrace_tracer != Some(witness.tracer)
             || !job_control.stopped_by_ptrace
-            || job_control.stopped_by.is_none()
+            || job_control.core.stopped_by().is_none()
             || !job_control.ptrace_stop_settled
             || job_control.ptrace_resume_command.is_some()
             || job_control.ptrace_stop_generation != witness.stop_generation
@@ -1858,12 +1833,13 @@ impl Task {
         if state.ptrace_tracer.is_none() {
             return false;
         }
-        if state.stopped_by.is_some() {
+        if state.core.stopped_by().is_some() {
             return state.stopped_by_ptrace;
         }
         advance_ptrace_stop_generation(&mut state);
-        state.stopped_by = Some(signal);
-        state.pending_stop = Some((signal, StopKind::Ptrace));
+        state.core.set_stopped_by(Some(signal));
+        state.pending_ptrace_stop = Some(signal);
+        state.core.set_pending_stop(None);
         state.stopped_by_ptrace = true;
         clear_ptrace_transient_state(&mut state);
         state.ptrace_stopped_fault = fault.map(|fault| BoundPtraceSynchronousFault {
@@ -1933,7 +1909,7 @@ impl Task {
             state.ptrace_resume_fault = resumed_fault;
             state.ptrace_stopped_fault = None;
             if state.ptrace_stop_settled {
-                state.stopped_by = None;
+                state.core.set_stopped_by(None);
                 state.stopped_by_ptrace = false;
                 state.ptrace_stop_settled = false;
             } else {
@@ -1953,7 +1929,6 @@ impl Task {
                 pending.enqueue_standard(signal, None);
             }
         }
-        self.job_control_changed.notify_all();
         true
     }
 
@@ -1976,7 +1951,7 @@ impl Task {
         let Some(command) = state.ptrace_resume_command.take() else {
             return (PtraceStopSettlement::Stopped, newly_settled);
         };
-        state.stopped_by = None;
+        state.core.set_stopped_by(None);
         state.stopped_by_ptrace = false;
         state.ptrace_stop_settled = false;
         let settlement = PtraceStopSettlement::Resumed {
@@ -1985,7 +1960,6 @@ impl Task {
         drop(state);
         drop(lifecycle);
         drop(signal_generation);
-        self.job_control_changed.notify_all();
         // A recorded resume also ends the unsettled window: a parked request
         // must re-evaluate and see the stop is gone (ESRCH).
         (settlement, newly_settled)
@@ -2004,14 +1978,11 @@ impl Task {
         clear_ptrace_transient_state(&mut state);
         let changed = state.stopped_by_ptrace;
         if changed {
-            state.stopped_by = None;
+            state.core.set_stopped_by(None);
             state.stopped_by_ptrace = false;
         }
         drop(state);
         drop(lifecycle);
-        if changed {
-            self.job_control_changed.notify_all();
-        }
         true
     }
 
@@ -2070,22 +2041,10 @@ impl Task {
     /// the cancellation lets the later action fail closed instead of re-stopping
     /// a task after the continue.
     pub(in crate::kernel) fn record_job_control_signal_generation(&self, signal: LinuxSignal) {
-        let mut state = self.job_control.lock();
-        if matches!(
-            signal.raw(),
-            carrick_abi::LINUX_SIGSTOP
-                | carrick_abi::LINUX_SIGTSTP
-                | carrick_abi::LINUX_SIGTTIN
-                | carrick_abi::LINUX_SIGTTOU
-        ) {
-            state.default_stop_generation = DefaultStopGeneration::Pending;
-        } else if matches!(
-            signal.raw(),
-            carrick_abi::LINUX_SIGCONT | carrick_abi::LINUX_SIGKILL
-        ) {
-            advance_job_control_stop_invalidation_generation(&mut state);
-            state.default_stop_generation = DefaultStopGeneration::Cancelled;
-        }
+        self.job_control
+            .lock()
+            .core
+            .record_signal_generation(signal);
     }
 
     /// Snapshot the exact stop-invalidation epoch in which a stop left a
@@ -2097,22 +2056,7 @@ impl Task {
         &self,
         signal: LinuxSignal,
     ) -> Option<JobControlStopInvalidationGeneration> {
-        if !matches!(
-            signal.raw(),
-            carrick_abi::LINUX_SIGSTOP
-                | carrick_abi::LINUX_SIGTSTP
-                | carrick_abi::LINUX_SIGTTIN
-                | carrick_abi::LINUX_SIGTTOU
-        ) {
-            return None;
-        }
-        let state = self.job_control.lock();
-        match state.default_stop_generation {
-            DefaultStopGeneration::Pending => Some(JobControlStopInvalidationGeneration(
-                state.stop_invalidation_generation,
-            )),
-            DefaultStopGeneration::None | DefaultStopGeneration::Cancelled => None,
-        }
+        self.job_control.lock().core.generation_for_dequeue(signal)
     }
 
     /// Publish one default-stop transition and a waitable child-state event.
@@ -2131,34 +2075,17 @@ impl Task {
             return false;
         }
         let mut state = self.job_control.lock();
-        match action_generation {
-            Some(generation)
-                if generation
-                    != JobControlStopInvalidationGeneration(state.stop_invalidation_generation) =>
-            {
-                // Every dequeued stop action is tied to the invalidation epoch
-                // in which it left pending state. A newer stop does not
-                // invalidate it, but any intervening SIGCONT or SIGKILL does,
-                // even if another stop has since made the aggregate state
-                // Pending again.
-                return true;
-            }
-            None if state.default_stop_generation == DefaultStopGeneration::Cancelled => {
-                return true;
-            }
-            Some(_) | None => {}
+        let transitioned = state
+            .core
+            .apply_immediate_stop(signal, action_generation)
+            .unwrap_or_else(|()| {
+                carrick_fatal!("kernel::job_control", "group-stop epoch exhausted")
+            });
+        if transitioned {
+            state.pending_ptrace_stop = None;
+            state.stopped_by_ptrace = false;
+            clear_ptrace_transient_state(&mut state);
         }
-        if state.stopped_by.is_some() {
-            return true;
-        }
-        state.stopped_by = Some(signal);
-        state.wait_stop_epoch = state
-            .wait_stop_epoch
-            .checked_add(1)
-            .unwrap_or_else(|| carrick_fatal!("kernel::job_control", "group-stop epoch exhausted"));
-        state.pending_stop = Some((signal, StopKind::JobControl));
-        state.stopped_by_ptrace = false;
-        clear_ptrace_transient_state(&mut state);
         true
     }
 
@@ -2168,18 +2095,10 @@ impl Task {
             return false;
         }
         let mut state = self.job_control.lock();
-        let changed = state.stopped_by.take().is_some();
+        let changed = state.core.resume(publish_continued);
         if changed {
             state.stopped_by_ptrace = false;
             clear_ptrace_transient_state(&mut state);
-            if publish_continued {
-                state.pending_continue = true;
-            }
-        }
-        drop(state);
-        drop(lifecycle);
-        if changed {
-            self.job_control_changed.notify_all();
         }
         changed
     }
@@ -2205,21 +2124,25 @@ impl Task {
         consume: bool,
     ) -> Option<TaskJobControlEvent> {
         let mut state = self.job_control.lock();
-        if let Some((signal, kind)) = state.pending_stop {
-            if include_stopped || kind == StopKind::Ptrace {
-                if consume {
-                    state.pending_stop = None;
-                }
-                return Some(TaskJobControlEvent::Stopped { signal, kind });
-            }
-        }
-        if include_continued && state.pending_continue {
+        if let Some(signal) = state.pending_ptrace_stop {
             if consume {
-                state.pending_continue = false;
+                state.pending_ptrace_stop = None;
             }
-            return Some(TaskJobControlEvent::Continued);
+            return Some(TaskJobControlEvent::Stopped {
+                signal,
+                kind: StopKind::Ptrace,
+            });
         }
-        None
+        state
+            .core
+            .waitable_event(include_stopped, include_continued, consume)
+            .map(|report| match report {
+                JobReport::Stopped(signal) => TaskJobControlEvent::Stopped {
+                    signal,
+                    kind: StopKind::JobControl,
+                },
+                JobReport::Continued => TaskJobControlEvent::Continued,
+            })
     }
 
     pub(in crate::kernel) fn begin_exit(&self) -> bool {
@@ -2232,13 +2155,12 @@ impl Task {
             *lifecycle = TaskLifecycle::Exiting;
         }
         let mut job_control = self.job_control.lock();
-        job_control.stopped_by = None;
+        job_control.core.set_stopped_by(None);
         job_control.stopped_by_ptrace = false;
         job_control.ptrace_tracer = None;
         clear_ptrace_transient_state(&mut job_control);
         drop(job_control);
         drop(generation);
-        self.job_control_changed.notify_all();
         true
     }
 

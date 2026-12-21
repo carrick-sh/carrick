@@ -8,6 +8,7 @@ pub mod context;
 pub mod exec;
 pub mod exit;
 pub mod identity_allocator;
+pub mod job_control;
 pub mod registry;
 pub mod wait;
 
