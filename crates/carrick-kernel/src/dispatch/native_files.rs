@@ -10396,4 +10396,288 @@ mod tests {
             Err(carrick_abi::LINUX_ENOENT.guest_retval())
         );
     }
+
+    #[test]
+    fn serial_host_task_open_proc_syscall_and_stat_reads_arm_zone_workers() {
+        use carrick_el1_abi::record_el1_region_host_ptr;
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        use carrick_sched_core::{
+            AffinitySource, ShortLockSpin, ThreadIdentity, ZoneNamespaceIds, ZoneNamespaceSource,
+        };
+        use std::collections::HashMap;
+        use std::num::NonZeroU32;
+
+        struct MapNamespaceSource(HashMap<(u64, u64), ZoneNamespaceIds>);
+        impl ZoneNamespaceSource for MapNamespaceSource {
+            fn record_namespace_ids(
+                &self,
+                control_slot: u64,
+                lifecycle_page: u64,
+            ) -> Option<ZoneNamespaceIds> {
+                self.0.get(&(control_slot, lifecycle_page)).copied()
+            }
+        }
+
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                record_el1_region_host_ptr(self.0);
+            }
+        }
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
+        record_el1_region_host_ptr(region.as_mut_ptr() as usize);
+        let zone = carrick_el1_abi::zone_tables().expect("test EL1 region exposes ZoneTables");
+
+        let mut fixture = writable_fixture(Upper::Memory);
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let root_pid = crate::namespace::pid::ns_visible_task_pid(root.task()).unwrap_or(1);
+        let root_tid_raw = u64::try_from(root.thread().key().tid.raw()).unwrap();
+        let root_serial = root.thread().key().serial.raw();
+        let files = root.resources().files();
+
+        let mut visible = HashMap::new();
+        let make_id = |mm: u64, tid: u64, serial: u64, ctl: u64, page: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm,
+            file_table: 0,
+            generation: 1,
+            affinity_source: AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: page,
+            control_slot: ctl,
+        };
+        let vis = |member: u32, group: u32| ZoneNamespaceIds {
+            member: NonZeroU32::new(member).unwrap(),
+            group: NonZeroU32::new(group),
+        };
+
+        let root_mm = 501u64;
+        let root_page = 0x2010u64;
+        let root_rec = zone
+            .alloc_record(make_id(
+                root_mm,
+                root_tid_raw,
+                root_serial,
+                0x1010,
+                root_page,
+            ))
+            .expect("root record");
+        visible.insert((0x1010, root_page), vis(root_pid, root_pid));
+        root.thread()
+            .control_slot()
+            .bind_zone_record(zone.record_ref(root_rec));
+
+        // Ring-born CLONE_THREAD futex worker (not in root.task().threads() or kernel.registry()).
+        let ftid = root_pid + 100;
+        let futex_uaddr = 0x42_0010u64;
+        let futex_rec = zone
+            .alloc_record(make_id(root_mm, 2001, 21, 0x1020, root_page))
+            .expect("futex worker record");
+        visible.insert((0x1020, root_page), vis(ftid, root_pid));
+        let futex_bucket = carrick_sched_core::ZoneTables::bucket_of(root_mm, futex_uaddr);
+        let futex_guard = zone
+            .lock(futex_bucket, &ShortLockSpin)
+            .expect("futex bucket");
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(futex_rec).ctx_mut();
+            ctx.native.x[8] = 98; // AArch64 NR_FUTEX
+            ctx.native.x[0] = futex_uaddr;
+            ctx.native.x[1] = 128; // FUTEX_WAIT_PRIVATE
+            ctx.native.x[2] = 0;
+            ctx.native.sp_el0 = 0x7f00_1000;
+            ctx.native.pc = 0x40_1200;
+        }
+        let futex_seq = zone.next_seq(futex_rec);
+        zone.enqueue(
+            &futex_guard,
+            futex_rec,
+            futex_seq,
+            root_mm,
+            futex_uaddr,
+            u32::MAX,
+            0,
+        )
+        .expect("enqueue futex worker");
+        zone.publish_park(futex_rec, futex_seq);
+        drop(futex_guard);
+
+        // Ring-born CLONE_THREAD pipe-read worker (not in root.task().threads() or kernel.registry()).
+        let ptid = root_pid + 101;
+        let pipe_key = ObjectWaitKey::new(11, 1).expect("pipe object key");
+        zone.bind_object_wait(pipe_key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .expect("bind pipe wait");
+        let pipe_guard = zone
+            .object_wait(pipe_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("pipe wait guard");
+        let pipe_rec = zone
+            .alloc_record(make_id(root_mm, 2002, 22, 0x1030, root_page))
+            .expect("pipe worker record");
+        visible.insert((0x1030, root_page), vis(ptid, root_pid));
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(pipe_rec).ctx_mut();
+            ctx.native.x[8] = 63; // AArch64 NR_READ
+            ctx.native.x[0] = 5;
+            ctx.native.x[1] = 0x42_0020;
+            ctx.native.x[2] = 1;
+            ctx.native.sp_el0 = 0x7f00_2000;
+            ctx.native.pc = 0x40_1300;
+        }
+        let pipe_token = OperationToken::new(3, 2).expect("pipe token");
+        pipe_guard
+            .park(pipe_guard.snapshot(), pipe_rec, pipe_token)
+            .expect("park pipe worker");
+        drop(pipe_guard);
+
+        // Foreign ring-born process in a distinct MM.
+        let other_pid = root_pid + 200;
+        let other_mm = 602u64;
+        let other_page = 0x2020u64;
+        let other_uaddr = 0x43_0010u64;
+        let other_rec = zone
+            .alloc_record(make_id(other_mm, 3001, 31, 0x1040, other_page))
+            .expect("foreign record");
+        visible.insert((0x1040, other_page), vis(other_pid, other_pid));
+        let other_bucket = carrick_sched_core::ZoneTables::bucket_of(other_mm, other_uaddr);
+        let other_guard = zone
+            .lock(other_bucket, &ShortLockSpin)
+            .expect("other bucket");
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(other_rec).ctx_mut();
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = other_uaddr;
+            ctx.native.x[1] = 128;
+            ctx.native.sp_el0 = 0x7f00_3000;
+            ctx.native.pc = 0x40_1400;
+        }
+        let other_seq = zone.next_seq(other_rec);
+        zone.enqueue(
+            &other_guard,
+            other_rec,
+            other_seq,
+            other_mm,
+            other_uaddr,
+            u32::MAX,
+            0,
+        )
+        .expect("enqueue foreign");
+        zone.publish_park(other_rec, other_seq);
+        drop(other_guard);
+
+        assert!(
+            root.kernel()
+                .bind_zone_namespace(Arc::new(MapNamespaceSource(visible)))
+                .is_ok()
+        );
+
+        let open_task = |dispatcher: &mut SyscallDispatcher, path: &str| -> Result<String, i64> {
+            let mut path_nul = path.as_bytes().to_vec();
+            path_nul.push(0);
+            let fd = root_openat(dispatcher, &path_nul, carrick_abi::LINUX_O_RDONLY);
+            if fd < 0 {
+                return Err(fd);
+            }
+            let description = files
+                .slot(FileSlotNumber::for_open_fd(fd as i32).unwrap())
+                .unwrap()
+                .description();
+            let mut contents = Vec::new();
+            assert_eq!(
+                description.inspect_kind(|open| {
+                    if let super::super::fd_table::OpenDescription::SyntheticFile {
+                        contents: bytes,
+                        ..
+                    } = open
+                    {
+                        contents = bytes.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                Some(true),
+                "{path}: expected SyntheticFile"
+            );
+            Ok(String::from_utf8(contents).expect("utf-8 proc file"))
+        };
+
+        let f_stat = open_task(
+            &mut fixture.dispatcher,
+            &format!("/proc/{root_pid}/task/{ftid}/stat"),
+        )
+        .expect("futex worker stat");
+        assert!(
+            f_stat.contains(") S "),
+            "expected sleeping stat: {f_stat:?}"
+        );
+        assert_eq!(
+            open_task(
+                &mut fixture.dispatcher,
+                &format!("/proc/{root_pid}/task/{ftid}/syscall")
+            ),
+            Ok("98 0x420010 0x80 0x0 0x0 0x0 0x0 0x7f001000 0x401200\n".to_owned())
+        );
+        let p_stat = open_task(
+            &mut fixture.dispatcher,
+            &format!("/proc/{root_pid}/task/{ptid}/stat"),
+        )
+        .expect("pipe worker stat");
+        assert!(
+            p_stat.contains(") S "),
+            "expected sleeping stat: {p_stat:?}"
+        );
+        assert_eq!(
+            open_task(
+                &mut fixture.dispatcher,
+                &format!("/proc/{root_pid}/task/{ptid}/syscall")
+            ),
+            Ok("63 0x5 0x420020 0x1 0x0 0x0 0x0 0x7f002000 0x401300\n".to_owned())
+        );
+        assert_eq!(
+            open_task(
+                &mut fixture.dispatcher,
+                &format!("/proc/self/task/{ftid}/syscall")
+            ),
+            Ok("98 0x420010 0x80 0x0 0x0 0x0 0x0 0x7f001000 0x401200\n".to_owned())
+        );
+        assert_eq!(
+            open_task(
+                &mut fixture.dispatcher,
+                &format!("/proc/{other_pid}/syscall")
+            ),
+            Ok("98 0x430010 0x80 0x0 0x0 0x0 0x0 0x7f003000 0x401400\n".to_owned())
+        );
+        let o_stat = open_task(
+            &mut fixture.dispatcher,
+            &format!("/proc/{other_pid}/task/{other_pid}/stat"),
+        )
+        .expect("foreign stat");
+        assert!(
+            o_stat.contains(") S "),
+            "expected sleeping stat: {o_stat:?}"
+        );
+
+        // Cross-MM and absent IDs must return ENOENT.
+        for absent in [
+            format!("/proc/{root_pid}/task/{other_pid}/stat"),
+            format!("/proc/{root_pid}/task/{other_pid}/syscall"),
+            format!("/proc/{root_pid}/task/{}/stat", root_pid + 999),
+            format!("/proc/{root_pid}/task/{}/syscall", root_pid + 999),
+        ] {
+            assert_eq!(
+                open_task(&mut fixture.dispatcher, &absent),
+                Err(carrick_abi::LINUX_ENOENT.guest_retval()),
+                "{absent} must return ENOENT"
+            );
+        }
+    }
 }
