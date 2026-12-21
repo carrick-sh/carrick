@@ -579,7 +579,7 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
     where
         R: Send + 'static,
     {
-        use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOp;
+        use carrick_mmu_core::aarch64::descriptor_txn::{AliasAccess, DescriptorOp};
         let staged = &unpublished.staged;
         let valid = window.valid()
             && self.backing_reply_available(slot, window)
@@ -606,6 +606,27 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
                         && publication.executable == staged.permissions.exec
                         && resident.va == window.fault_page
                         && resident.len == 4096
+                }
+                DescriptorOp::MapAlias {
+                    access,
+                    span,
+                    target_ipa,
+                    backing,
+                } => {
+                    let offset = window.fault_page.checked_sub(window.range.start());
+                    backing == staged.frames[0].1
+                        && span.va == window.fault_page
+                        && span.len == 4096
+                        && offset.is_some_and(|off| {
+                            off.checked_add(4096).is_some_and(|end| {
+                                end <= window.range.len() && end <= staged.length.raw()
+                            }) && target_ipa.raw() == staged.frames[0].0.raw().wrapping_add(off)
+                        })
+                        && access
+                            == AliasAccess::User {
+                                writable: staged.permissions.write,
+                                executable: staged.permissions.exec,
+                            }
                 }
                 _ => false,
             }
