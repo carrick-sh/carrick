@@ -887,6 +887,17 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceAccess<'a, C> {
         } else {
             self.spaces.lower(index);
         }
+        // A slot asleep over threads only this gate held back has no object
+        // wait on it: the release owes it a look at its queue (#4258).
+        if let Some(venue) = self.venue
+            && let Some(kicks) = OwnedObjectWakeEffects::reschedules(
+                venue.zone,
+                venue.waker,
+                venue.zone.take_gate_sleepers(),
+            )
+        {
+            venue.deliver.invoke(venue.zone, venue.waker, kicks);
+        }
     }
     pub fn try_begin_edit(
         self,
@@ -1306,6 +1317,11 @@ mod tests {
             "a gate-blocked native head is not its executor's to load"
         );
         assert_eq!(zone.runnable_head(slot), None);
+        assert_eq!(zone.head_demand(slot), crate::HeadDemand::Gate);
+        assert!(
+            zone.enter_idle(slot, true, &passes),
+            "the slot sleeps: nothing it could poll for makes its head run"
+        );
 
         let owed = core::cell::RefCell::new(std::vec::Vec::new());
         let delivery = |_: &ZoneTables, _: Waker, effects: OwnedObjectWakeEffects<'_>| {
