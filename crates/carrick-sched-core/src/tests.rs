@@ -6139,6 +6139,130 @@ fn unhoming_a_native_root_cannot_cancel_carrier_deadline_custody() {
     assert_eq!(zone.timer_node_count(), 0);
 }
 
+fn publish_host_timer_park(
+    zone: &ZoneTables,
+    record: RecordId,
+    deadline: u64,
+    uaddr: u64,
+) -> (RecordRef, u32) {
+    let seq = zone.next_seq(record);
+    let guard = zone
+        .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
+        .unwrap();
+    zone.arm_timer(SLOT, record, seq).unwrap();
+    zone.enqueue(&guard, record, seq, MM, uaddr, u32::MAX, 0)
+        .unwrap();
+    zone.set_deadline(record, deadline);
+    zone.publish_park(record, seq);
+    (zone.record_ref(record), seq)
+}
+
+#[test]
+fn m6_native_home_timer_survives_reset_and_places_on_driven_home() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    zone.drive_and_publish(SLOT, 1, MM, Some(0), AffinitySource::UNBOUND, &passes);
+    zone.set_slot_affinity(SLOT, 1);
+    let record = zone.current_or_new(SLOT, identity(51)).unwrap();
+    assert_eq!(zone.slot(SLOT).host_record(), Some(record));
+    let exact = publish_native_timer_park(&zone, record, 100);
+    zone.clear_current(SLOT);
+    zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
+    let foreign = zone.take_foreign_timer(SLOT).unwrap();
+    assert!(foreign.native);
+    assert_eq!(foreign.record, exact);
+    assert_eq!(zone.timer_deadline(SLOT), None);
+    assert!(zone.reset_slot(SLOT));
+    assert_eq!(zone.slot(SLOT).host_record(), None);
+    assert_eq!(zone.record(exact.id).home(), Some(SLOT));
+    assert_eq!(
+        zone.expire_native_timer(CounterTick::new(100), &HostWait, &|owned| {
+            let _ = owned.into_parts();
+        }),
+        Some(exact)
+    );
+    // Still driven on SLOT: placement queues on the home slot even though
+    // reset_slot cleared host_record.
+    let placed = zone.place_native_handback(exact, &OwedPasses::new());
+    assert_eq!(
+        placed,
+        Some(NativePlacement::Placed(HostPlacement {
+            slot: SLOT,
+            resched: false,
+        }))
+    );
+    assert_eq!(zone.slot(SLOT).queued(), 1);
+    zone.free_record(exact.id);
+
+    // Driver departs before expiry: placement holds until a driver returns.
+    let record2 = zone.current_or_new(SLOT, identity(52)).unwrap();
+    let exact2 = publish_native_timer_park(&zone, record2, 200);
+    zone.clear_current(SLOT);
+    zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
+    assert!(zone.take_foreign_timer(SLOT).unwrap().native);
+    assert!(zone.reset_slot(SLOT));
+    assert!(zone.leave_slot(SLOT, 1, &mut |_| {}, &mut |_| {}, &OwedPasses::new()));
+    assert_eq!(
+        zone.expire_native_timer(CounterTick::new(200), &HostWait, &|owned| {
+            let _ = owned.into_parts();
+        }),
+        Some(exact2)
+    );
+    assert_eq!(
+        zone.place_native_handback(exact2, &OwedPasses::new()),
+        Some(NativePlacement::Held)
+    );
+    assert_eq!(zone.slot(SLOT).queued(), 0);
+    zone.drive_and_publish(SLOT, 2, MM, Some(0), AffinitySource::UNBOUND, &passes);
+    assert_eq!(zone.slot(SLOT).queued(), 1);
+}
+
+#[test]
+fn m6_host_home_timer_blocks_reset_slot_until_unhomed() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, Some(0), 1);
+    let home = zone.current_or_new(SLOT, identity(61)).unwrap();
+    assert!(!zone.record(home).is_native_owned());
+    let (_home_ref, seq) = publish_host_timer_park(&zone, home, 100, 0x4500);
+    zone.clear_current(SLOT);
+    zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
+    assert_eq!(zone.take_foreign_timer(SLOT), None);
+    assert_eq!(zone.timer_deadline(SLOT), Some(100));
+    assert!(!zone.reset_slot(SLOT));
+    assert_eq!(zone.unhome(SLOT, home, 1), Some((seq, 100)));
+    assert_eq!(zone.timer_deadline(SLOT), None);
+    assert!(zone.reset_slot(SLOT));
+}
+
+#[test]
+fn m6_host_home_timer_shares_slot_with_native_and_foreign_timers() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, Some(0), 1);
+    let home = zone.current_or_new(SLOT, identity(71)).unwrap();
+    let (_home_ref, home_seq) = publish_host_timer_park(&zone, home, 50, 0x4600);
+    let native_child = native_timer_park(&zone, 72, 100);
+    let foreign_host = zone.alloc_record(identity(73)).unwrap();
+    let (foreign_ref, _foreign_seq) = publish_host_timer_park(&zone, foreign_host, 150, 0x4700);
+    zone.clear_current(SLOT);
+    zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
+
+    let first = zone.take_foreign_timer(SLOT).unwrap();
+    assert!(first.native);
+    assert_eq!(first.record, native_child);
+
+    let second = zone.take_foreign_timer(SLOT).unwrap();
+    assert!(!second.native);
+    assert_eq!(second.record, foreign_ref);
+
+    assert_eq!(zone.take_foreign_timer(SLOT), None);
+    assert_eq!(zone.timer_deadline(SLOT), Some(50));
+    assert!(!zone.reset_slot(SLOT));
+    assert_eq!(zone.unhome(SLOT, home, 1), Some((home_seq, 50)));
+    assert_eq!(zone.timer_deadline(SLOT), None);
+    assert!(zone.reset_slot(SLOT));
+    assert_eq!(zone.native_timed_park().unwrap().record, native_child);
+}
+
 #[test]
 fn native_handback_without_an_allowed_driver_is_held() {
     let zone = zone();
