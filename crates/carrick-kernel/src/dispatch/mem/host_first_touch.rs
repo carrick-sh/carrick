@@ -549,7 +549,11 @@ fn mem_untouched_page_permits(
             }),
         Ok(FirstTouchOwner::Host)
             if access == carrick_mmu_core::aarch64::LeafAccess::Read
-                && mem.venue_move_source_covers(page) =>
+                && (mem.venue_move_source_covers(page)
+                    || mem
+                        .resident_fault_ranges
+                        .prot_for_page(page)
+                        .is_some_and(|prot| prot.contains(LinuxProtFlags::READ))) =>
         {
             true
         }
