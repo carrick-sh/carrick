@@ -11364,3 +11364,72 @@ fn mounted_static_x86_shared_futex_two_proc() {
         "guest output must match native Linux oracle"
     );
 }
+
+/// #4275 review P0: a read-only `MAP_SHARED` file mapping in a forked native
+/// child is private copied custody (`SHARED_READ_ONLY`), not a live window.
+/// After a writable parent mapping stores 1 and wakes, the child's
+/// `FUTEX_WAIT(w, 0)` must never block (returning `-ENOSYS` when unrouted, or
+/// `-EAGAIN` if read-only shared maps become live windows — never `ETIMEDOUT`
+/// or `0`).
+#[test]
+fn mounted_static_x86_shared_ro_file_futex_never_blocks() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/shared_ro_file_futex.c");
+    let elf = dir.path().join("shared-ro-file-futex");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_ro_file_futex.c");
+    assert!(
+        compile.status.success(),
+        "compile failed: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let work = tempfile::tempdir().unwrap();
+    let native = clean_command(&elf)
+        .current_dir(work.path())
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run native shared-ro-file-futex oracle");
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "native oracle stderr: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout).trim(),
+        "ro_wait_ret=-1 ro_wait_err=11",
+        "native Linux oracle must return EAGAIN on live read-only MAP_SHARED"
+    );
+    let guest = run_mounted_binary(&elf, "shared-ro-file-futex", false);
+    let stdout = String::from_utf8_lossy(&guest.stdout);
+    assert_eq!(
+        guest.status.code(),
+        Some(7),
+        "guest stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    let line = stdout.trim();
+    assert!(
+        line == "ro_wait_ret=-1 ro_wait_err=38" || line == "ro_wait_ret=-1 ro_wait_err=11",
+        "read-only MAP_SHARED FUTEX_WAIT must return ENOSYS (unrouted) or EAGAIN (live window), never block: got {line:?}"
+    );
+}

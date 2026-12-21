@@ -10,6 +10,7 @@ type OnTerminalVacateHook = Box<dyn FnOnce()>;
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static FUTEX_MAPPING: core::cell::Cell<Option<Result<bool, NativeProcessError>>> = const { core::cell::Cell::new(None) };
+    pub(crate) static FUTEX_MAPPING_CLASS: core::cell::Cell<Option<Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>>> = const { core::cell::Cell::new(None) };
     static TERMINAL_VACATES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static ON_TERMINAL_VACATE_HOOK: std::cell::RefCell<Option<OnTerminalVacateHook>> =
         const { std::cell::RefCell::new(None) };
@@ -973,6 +974,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         _: UserVa,
     ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
     {
+        if let Some(class) = FUTEX_MAPPING_CLASS.with(core::cell::Cell::get) {
+            return class;
+        }
         FUTEX_MAPPING.with(|slot| match slot.get().unwrap_or(Ok(false)) {
             Ok(true) => Ok(Some(
                 carrick_personality_linux::sched::SharedFutexClass::SharedPrivate,
