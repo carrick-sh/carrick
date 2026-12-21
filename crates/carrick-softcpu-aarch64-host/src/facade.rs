@@ -4314,6 +4314,7 @@ pub struct SoftLiveCpuSnapshot {
     pub pstate: u64,
     pub el: u8,
     pub elr_el1: u64,
+    pub spsr_el1: u64,
     pub esr_el1: u64,
     pub far_el1: u64,
     pub lr: u64,
@@ -4322,18 +4323,30 @@ pub struct SoftLiveCpuSnapshot {
     pub x0: u64,
     pub x1: u64,
     pub x8: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub cntvctl: u64,
+    pub cntvcval: u64,
+    pub cntvct: u64,
+    pub irq_pending: u64,
+    pub sgis: u64,
+    pub in_wfi: u64,
+    pub wfi_has_deadline: u64,
+    pub wfi_deadline_ns: u64,
+    pub idle_parks: u64,
 }
 
 impl std::fmt::Display for SoftLiveCpuSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "seq={} pc={:#x} el={} pstate={:#x} elr_el1={:#x} esr_el1={:#x} far_el1={:#x} lr={:#x} sp_el0={:#x} sp_el1={:#x} x0={:#x} x1={:#x} x8={}",
+            "seq={} pc={:#x} el={} pstate={:#x} elr_el1={:#x} spsr_el1={:#x} esr_el1={:#x} far_el1={:#x} lr={:#x} sp_el0={:#x} sp_el1={:#x} x0={:#x} x1={:#x} x8={} ttbr0={:#x} ttbr1={:#x} cntvctl={:#x} cntvcval={:#x} cntvct={:#x} irq_pending={} sgis={:#x} in_wfi={} wfi_has_deadline={} wfi_deadline_ns={} idle_parks={}",
             self.seq,
             self.pc,
             self.el,
             self.pstate,
             self.elr_el1,
+            self.spsr_el1,
             self.esr_el1,
             self.far_el1,
             self.lr,
@@ -4342,6 +4355,17 @@ impl std::fmt::Display for SoftLiveCpuSnapshot {
             self.x0,
             self.x1,
             self.x8,
+            self.ttbr0,
+            self.ttbr1,
+            self.cntvctl,
+            self.cntvcval,
+            self.cntvct,
+            self.irq_pending,
+            self.sgis,
+            self.in_wfi,
+            self.wfi_has_deadline,
+            self.wfi_deadline_ns,
+            self.idle_parks,
         )
     }
 }
@@ -4354,6 +4378,7 @@ struct SoftLiveCpuState {
     pc: AtomicU64,
     pstate: AtomicU64,
     elr_el1: AtomicU64,
+    spsr_el1: AtomicU64,
     esr_el1: AtomicU64,
     far_el1: AtomicU64,
     lr: AtomicU64,
@@ -4362,6 +4387,17 @@ struct SoftLiveCpuState {
     x0: AtomicU64,
     x1: AtomicU64,
     x8: AtomicU64,
+    ttbr0: AtomicU64,
+    ttbr1: AtomicU64,
+    cntvctl: AtomicU64,
+    cntvcval: AtomicU64,
+    cntvct: AtomicU64,
+    irq_pending: AtomicU64,
+    sgis: AtomicU64,
+    in_wfi: AtomicU64,
+    wfi_has_deadline: AtomicU64,
+    wfi_deadline_ns: AtomicU64,
+    idle_parks: AtomicU64,
 }
 
 impl SoftLiveCpuState {
@@ -4372,9 +4408,11 @@ impl SoftLiveCpuState {
         };
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
         self.pc.store(cpu.pc.0, Ordering::Relaxed);
         self.pstate.store(cpu.pstate.save().0, Ordering::Relaxed);
         self.elr_el1.store(cpu.el1.elr.0, Ordering::Relaxed);
+        self.spsr_el1.store(cpu.el1.spsr.0, Ordering::Relaxed);
         self.esr_el1.store(cpu.el1.esr.0, Ordering::Relaxed);
         self.far_el1.store(cpu.el1.far.0, Ordering::Relaxed);
         self.lr.store(gpr(30), Ordering::Relaxed);
@@ -4383,7 +4421,36 @@ impl SoftLiveCpuState {
         self.x0.store(gpr(0), Ordering::Relaxed);
         self.x1.store(gpr(1), Ordering::Relaxed);
         self.x8.store(gpr(8), Ordering::Relaxed);
+        self.ttbr0.store(cpu.named.ttbr0.0, Ordering::Relaxed);
+        self.ttbr1.store(cpu.named.ttbr1.0, Ordering::Relaxed);
+        self.cntvctl.store(cpu.named.cntvctl.0, Ordering::Relaxed);
+        self.cntvcval.store(cpu.named.cntvcval.0, Ordering::Relaxed);
+        self.cntvct.store(cpu.named.cntvct.0, Ordering::Relaxed);
+        self.irq_pending
+            .store(u64::from(cpu.irq_pending()), Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn record_wfi(&self, sgis: u32, in_wfi: bool, deadline: Option<Instant>, idle_parks: u64) {
+        self.sgis.store(u64::from(sgis), Ordering::Relaxed);
+        self.in_wfi.store(u64::from(in_wfi), Ordering::Relaxed);
+        match deadline {
+            Some(at) => {
+                self.wfi_has_deadline.store(1, Ordering::Relaxed);
+                self.wfi_deadline_ns.store(
+                    at.saturating_duration_since(Instant::now())
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+            }
+            None => {
+                self.wfi_has_deadline.store(0, Ordering::Relaxed);
+                self.wfi_deadline_ns.store(0, Ordering::Relaxed);
+            }
+        }
+        self.idle_parks.store(idle_parks, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> Option<SoftLiveCpuSnapshot> {
@@ -4399,6 +4466,7 @@ impl SoftLiveCpuState {
             let pc = self.pc.load(Ordering::Relaxed);
             let pstate = self.pstate.load(Ordering::Relaxed);
             let elr_el1 = self.elr_el1.load(Ordering::Relaxed);
+            let spsr_el1 = self.spsr_el1.load(Ordering::Relaxed);
             let esr_el1 = self.esr_el1.load(Ordering::Relaxed);
             let far_el1 = self.far_el1.load(Ordering::Relaxed);
             let lr = self.lr.load(Ordering::Relaxed);
@@ -4407,6 +4475,17 @@ impl SoftLiveCpuState {
             let x0 = self.x0.load(Ordering::Relaxed);
             let x1 = self.x1.load(Ordering::Relaxed);
             let x8 = self.x8.load(Ordering::Relaxed);
+            let ttbr0 = self.ttbr0.load(Ordering::Relaxed);
+            let ttbr1 = self.ttbr1.load(Ordering::Relaxed);
+            let cntvctl = self.cntvctl.load(Ordering::Relaxed);
+            let cntvcval = self.cntvcval.load(Ordering::Relaxed);
+            let cntvct = self.cntvct.load(Ordering::Relaxed);
+            let irq_pending = self.irq_pending.load(Ordering::Relaxed);
+            let sgis = self.sgis.load(Ordering::Relaxed);
+            let in_wfi = self.in_wfi.load(Ordering::Relaxed);
+            let wfi_has_deadline = self.wfi_has_deadline.load(Ordering::Relaxed);
+            let wfi_deadline_ns = self.wfi_deadline_ns.load(Ordering::Relaxed);
+            let idle_parks = self.idle_parks.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
             let after = self.seq.load(Ordering::Relaxed);
             if before == after {
@@ -4416,6 +4495,7 @@ impl SoftLiveCpuState {
                     pstate,
                     el: ((pstate >> 2) & 0x3) as u8,
                     elr_el1,
+                    spsr_el1,
                     esr_el1,
                     far_el1,
                     lr,
@@ -4424,6 +4504,17 @@ impl SoftLiveCpuState {
                     x0,
                     x1,
                     x8,
+                    ttbr0,
+                    ttbr1,
+                    cntvctl,
+                    cntvcval,
+                    cntvct,
+                    irq_pending,
+                    sgis,
+                    in_wfi,
+                    wfi_has_deadline,
+                    wfi_deadline_ns,
+                    idle_parks,
                 });
             }
         }
@@ -5186,7 +5277,19 @@ where
                         drop(stage2);
                         self.monitor.clear();
                         self.idle_parks += 1;
+                        self.seat.live_cpu.record_wfi(
+                            self.seat.sgis.load(Ordering::Acquire),
+                            true,
+                            deadline,
+                            self.idle_parks,
+                        );
                         self.seat.park(deadline);
+                        self.seat.live_cpu.record_wfi(
+                            self.seat.sgis.load(Ordering::Acquire),
+                            false,
+                            deadline,
+                            self.idle_parks,
+                        );
                         stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
                         self.tenure.acquire();
                     }

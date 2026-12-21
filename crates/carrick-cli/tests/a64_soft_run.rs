@@ -2480,6 +2480,9 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
 
     let rootfs = fixture_rootfs("a64_stream_stdout_before_exit.S", "stream_stdout");
     let upper = tempfile::tempdir().unwrap();
+    let diag = tempfile::tempdir().unwrap();
+    let stall_report = diag.path().join("stall");
+    let summary = diag.path().join("summary.json");
     let bin = assert_cmd::cargo::cargo_bin("carrick");
     let mut child = std::process::Command::new(bin)
         .args(["debug", "soft-run", "--rootfs"])
@@ -2488,12 +2491,39 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
         .arg(upper.path())
         .arg("--el1-elf")
         .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .arg("--stall-report")
+        .arg(&stall_report)
         .args(["--", "/stream_stdout"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn carrick debug soft-run");
+
+    let dump_stall = |child: &mut std::process::Child| -> String {
+        let threads = stalled_threads(child.id(), Duration::from_millis(500));
+        let report = std::fs::read_to_string(&stall_report)
+            .unwrap_or_else(|error| format!("  no stall report ({error})\n"));
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let ended = child.wait_timeout(Duration::from_secs(5)).ok().flatten();
+        if ended.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let record = std::fs::read_to_string(&summary)
+            .unwrap_or_else(|error| format!("no summary ({error})"));
+        format!(
+            "SIGTERM {}; host threads:\n{threads}carrier:\n{report}\nsummary:\n{record}",
+            match ended {
+                Some(status) => format!("ended it ({status})"),
+                None => "did not end it (killed)".to_owned(),
+            }
+        )
+    };
 
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
@@ -2521,10 +2551,11 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
     let live_out = match out_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(bytes)) => bytes,
         other => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let stall = dump_stall(&mut child);
+            let rest_err = err_reader.join().unwrap_or_default();
             panic!(
-                "stdout did not stream LIVE\\n before guest exit (buffered until exit?): {other:?}"
+                "stdout did not stream LIVE\\n before guest exit (buffered until exit?): {other:?}\n{stall}\nrest_err={:?}",
+                String::from_utf8_lossy(&rest_err)
             );
         }
     };
@@ -2533,10 +2564,11 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
     let live_err = match err_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(bytes)) => bytes,
         other => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let stall = dump_stall(&mut child);
+            let rest_out = out_reader.join().unwrap_or_default();
             panic!(
-                "stderr did not stream ERR!\\n before guest exit (buffered until exit?): {other:?}"
+                "stderr did not stream ERR!\\n before guest exit (buffered until exit?): {other:?}\n{stall}\nrest_out={:?}",
+                String::from_utf8_lossy(&rest_out)
             );
         }
     };
@@ -2554,9 +2586,14 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
         .wait_timeout(Duration::from_secs(30))
         .expect("wait_timeout")
         .unwrap_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("carrick debug soft-run did not exit after /release was created");
+            let stall = dump_stall(&mut child);
+            let rest_out = out_reader.join().unwrap_or_default();
+            let rest_err = err_reader.join().unwrap_or_default();
+            panic!(
+                "carrick debug soft-run did not exit after /release was created\n{stall}\nrest_out={:?}\nrest_err={:?}",
+                String::from_utf8_lossy(&rest_out),
+                String::from_utf8_lossy(&rest_err)
+            );
         });
     let rest_out = out_reader.join().expect("join stdout reader");
     let rest_err = err_reader.join().expect("join stderr reader");
