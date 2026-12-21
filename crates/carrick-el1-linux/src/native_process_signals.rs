@@ -3079,4 +3079,192 @@ mod tests {
             .unwrap();
         assert!(matches!(second, CheckpointDelivery::Signal(s, _, _, false) if s == usr2));
     }
+
+    #[test]
+    fn late_thread_after_exec_owes_stop_and_prevents_early_cld_stopped() {
+        let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let c1 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c2 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (r1, _p1) = admit_member(&signals, c1, 1);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        // Exec leaves `job_control.members` populated with `[leader]`.
+        signals.reset_for_exec_survivor(r1);
+        // Late thread born while `Running` must still join the next group stop.
+        let (r2, _p2) = admit_member(&signals, c2, 2);
+
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(ticket)) =
+            signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
+        else {
+            panic!("expected Stop ticket on leader");
+        };
+        let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+            panic!("expected Started");
+        };
+        assert_eq!(
+            c2.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw()),
+            "post-exec late thread must owe the group stop"
+        );
+        let (park1, t4_early) = signals.park_member_for_stop(r1, epoch);
+        assert_eq!(park1, ParkStopOutcome::Parked(epoch));
+        assert_eq!(
+            t4_early.notify_parent, None,
+            "CLD_STOPPED must wait for post-exec late thread"
+        );
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopping {
+                signal: sigstop,
+                epoch
+            }
+        );
+        assert_eq!(signals.wait_job_event(true, false, false), None);
+
+        let (park2, t4_late) = signals.park_member_for_stop(r2, epoch);
+        assert_eq!(park2, ParkStopOutcome::Parked(epoch));
+        assert_eq!(
+            t4_late.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sigstop))
+        );
+        assert_eq!(
+            signals.wait_job_event(true, false, true),
+            Some(JobReport::Stopped(sigstop))
+        );
+        assert_eq!(signals.wait_job_event(true, false, true), None);
+    }
+
+    #[test]
+    fn late_thread_after_exec_dequeues_stop_and_parks() {
+        let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let c1 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c2 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (r1, _p1) = admit_member(&signals, c1, 1);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        signals.reset_for_exec_survivor(r1);
+        let (r2, _p2) = admit_member(&signals, c2, 2);
+
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(ticket)) =
+            signals.take_checkpoint_delivery(r2, SigBlockMask::NONE, false)
+        else {
+            panic!("expected Stop ticket on late thread");
+        };
+        let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+            panic!("expected Started");
+        };
+        assert_eq!(
+            c1.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw())
+        );
+        assert_eq!(
+            c2.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw())
+        );
+        let (park2, t4_early) = signals.park_member_for_stop(r2, epoch);
+        assert_eq!(
+            park2,
+            ParkStopOutcome::Parked(epoch),
+            "late thread dequeuing stop must park, not be refused"
+        );
+        assert_eq!(t4_early.notify_parent, None);
+        let (park1, t4_done) = signals.park_member_for_stop(r1, epoch);
+        assert_eq!(park1, ParkStopOutcome::Parked(epoch));
+        assert_eq!(
+            t4_done.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sigstop))
+        );
+    }
+
+    #[test]
+    fn second_stop_cycle_includes_thread_created_after_continue() {
+        let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let c1 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c2 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c3 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (r1, _p1) = admit_member(&signals, c1, 1);
+        let (r2, _p2) = admit_member(&signals, c2, 2);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        // Cycle 1: stop both r1 and r2, then SIGCONT leaves `[r1: Clear, r2: Clear]`.
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(t1)) =
+            signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
+        else {
+            panic!("expected cycle 1 Stop ticket");
+        };
+        let (BeginStopOutcome::Started(e1), _) = signals.begin_stop(t1, false) else {
+            panic!("expected cycle 1 Started");
+        };
+        let _ = signals.park_member_for_stop(r1, e1);
+        let _ = signals.park_member_for_stop(r2, e1);
+        assert_eq!(
+            signals.wait_job_event(true, false, true),
+            Some(JobReport::Stopped(sigstop))
+        );
+        let _ = signals
+            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .unwrap();
+        assert_eq!(
+            signals.wait_job_event(false, true, true),
+            Some(JobReport::Continued)
+        );
+        assert_eq!(signals.job_phase(), JobPhase::Running);
+
+        // r2 leaves while Running (keeping `_p2` alive in this test verifies
+        // `member_left` removes it from projections and never resurrects it);
+        // r3 joins while Running.
+        let _ = signals.member_left(r2);
+        let (r3, _p3) = admit_member(&signals, c3, 3);
+
+        // Cycle 2: r1 and r3 must both owe the second stop, and exited r2 must not block it.
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(t2)) =
+            signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
+        else {
+            panic!("expected cycle 2 Stop ticket");
+        };
+        let (BeginStopOutcome::Started(e2), _) = signals.begin_stop(t2, false) else {
+            panic!("expected cycle 2 Started");
+        };
+        assert!(e2 > e1);
+        assert_eq!(
+            c3.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(e2.raw()),
+            "post-continue late thread must owe the second stop"
+        );
+        let (park1, early) = signals.park_member_for_stop(r1, e2);
+        assert_eq!(park1, ParkStopOutcome::Parked(e2));
+        assert_eq!(
+            early.notify_parent, None,
+            "CLD_STOPPED must wait for post-continue late thread"
+        );
+        let (park3, done) = signals.park_member_for_stop(r3, e2);
+        assert_eq!(park3, ParkStopOutcome::Parked(e2));
+        assert_eq!(
+            done.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sigstop))
+        );
+        assert_eq!(
+            signals.wait_job_event(true, false, true),
+            Some(JobReport::Stopped(sigstop))
+        );
+        assert_eq!(signals.wait_job_event(true, false, true), None);
+    }
 }
