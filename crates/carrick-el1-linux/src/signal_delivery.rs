@@ -359,32 +359,25 @@ where
         let (selected, saved_mask, new_blocked, restored_before_select) =
             select_checkpoint_delivery(slot, process, thread_blocked);
         thread_blocked = new_blocked;
-        if let Some(stop_req) = match selected {
-            Some(CheckpointDelivery::Stop(ticket)) => Some(JobStopRequest::Ticket(ticket)),
-            Some(CheckpointDelivery::OwedStop(epoch)) => Some(JobStopRequest::Owed(epoch)),
-            _ => None,
-        } {
-            match park_checkpoint_stop(process, frame, machine, stop_req) {
-                Some(SignalReturnRoute::Suspended) => return Some(SignalReturnRoute::Suspended),
-                Some(route) => return Some(route),
-                None => {
-                    // Aborted (SIGCONT / exit won the race before parking):
-                    // restore mask and rewind any retained/forwarded restart.
-                    if !restored_before_select {
-                        let _ = process.take_suspend_mask();
-                        slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
-                    }
-                    if let Some((_, _, _)) = process.take_interrupted_child_wait().map(|w| {
-                        rewind_retained_wait(process, frame, machine, w);
-                        ((), (), ())
-                    }) {
-                    } else {
-                        let _ = machine.restart_forwarded(frame);
-                    }
-                    return None;
+        let selected_signal = match selected {
+            Some(CheckpointDelivery::Stop(ticket)) => {
+                match park_checkpoint_stop(process, frame, machine, JobStopRequest::Ticket(ticket))
+                {
+                    Some(route) => return Some(route),
+                    None => None,
                 }
             }
-        }
+            Some(CheckpointDelivery::OwedStop(epoch)) => {
+                match park_checkpoint_stop(process, frame, machine, JobStopRequest::Owed(epoch)) {
+                    Some(route) => return Some(route),
+                    None => None,
+                }
+            }
+            Some(CheckpointDelivery::Signal(sig, info, action, _forced)) => {
+                Some((sig, info, action))
+            }
+            None => None,
+        };
         // Not parking in JobStop: restore saved_mask now (P0-1).
         if !restored_before_select {
             let _ = process.take_suspend_mask();
@@ -408,10 +401,11 @@ where
                     machine.restart_forwarded(frame)
                 }
             };
-        let Some(CheckpointDelivery::Signal(sig, info, action, _forced)) = selected else {
+        let Some((sig, info, action)) = selected_signal else {
             let _ = rewind_interrupted_wait(process, frame, machine);
             return None;
         };
+        let info = info.map(|info| *info);
         match action.disposition {
             policy::Disposition::Ignore => {
                 if carrick_signal_core::wait::interrupted_wait(
