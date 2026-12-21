@@ -1507,6 +1507,48 @@ impl Staging<'_, '_> {
         })
     }
 
+    fn read_bytes(
+        &mut self,
+        op: HostFileOp,
+        fd: i32,
+        args: [u64; 4],
+        buf: u64,
+        count: u64,
+        user: &mut dyn HostFileUser,
+    ) -> HostFileStage {
+        let capacity = chunk(count);
+        if capacity == 0 {
+            return self.request(op, fd, 0, args, &[], Some(HostFileOutput::bytes(buf, 0)));
+        }
+        let writable = user.writable(buf, capacity);
+        if writable == 0 {
+            return HostFileStage::Fault {
+                address: buf,
+                access: Access::Write,
+            };
+        }
+        let fault = (writable < capacity).then(|| buf.saturating_add(writable as u64));
+        let request = self.request(
+            op,
+            fd,
+            0,
+            args,
+            &[],
+            Some(HostFileOutput::bytes(buf, writable)),
+        );
+        match (fault, request) {
+            (Some(address), HostFileStage::Request { record, output, .. }) => {
+                HostFileStage::FaultAfterPrefix {
+                    address,
+                    access: Access::Write,
+                    prefix: record,
+                    output,
+                }
+            }
+            (_, request) => request,
+        }
+    }
+
     fn read_vectors(
         &mut self,
         fd: i32,
@@ -2452,14 +2494,9 @@ fn stage_call(
             NativeDescriptor::HostBacked { access } if !access.readable() => {
                 errno(carrick_syscall_abi::LINUX_EBADF)
             }
-            NativeDescriptor::HostBacked { .. } => staging.request(
-                HostFileOp::Read,
-                fd,
-                0,
-                [0; 4],
-                &[],
-                Some(HostFileOutput::bytes(buf, chunk(count))),
-            ),
+            NativeDescriptor::HostBacked { .. } => {
+                staging.read_bytes(HostFileOp::Read, fd, [0; 4], buf, count, user)
+            }
         },
         HostFileCall::Pread {
             fd,
@@ -2478,14 +2515,9 @@ fn stage_call(
             NativeDescriptor::HostBacked { .. } if (offset as i64) < 0 => {
                 errno(carrick_syscall_abi::LINUX_EINVAL)
             }
-            NativeDescriptor::HostBacked { .. } => staging.request(
-                HostFileOp::Pread,
-                fd,
-                0,
-                [offset, 0, 0, 0],
-                &[],
-                Some(HostFileOutput::bytes(buf, chunk(count))),
-            ),
+            NativeDescriptor::HostBacked { .. } => {
+                staging.read_bytes(HostFileOp::Pread, fd, [offset, 0, 0, 0], buf, count, user)
+            }
         },
         HostFileCall::Lseek { fd, offset, whence } => match staging.descriptor(fd)? {
             NativeDescriptor::InZone(InZoneKind::Pipe(_) | InZoneKind::Stream(_)) => {

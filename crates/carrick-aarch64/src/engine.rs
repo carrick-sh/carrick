@@ -3198,17 +3198,34 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             .map_err(|error| MemoryError::HostMap(format!("HVPatch sparse mmap backing: {error}")))
     }
 
-    /// The IPA a syscall buffer at guest VA `va` resolves to. Identity (`va`) for
-    /// the common heap/stack/private-mmap pointer — NO page-table walk on the hot
-    /// path. Only a `repoint_private` overlay over a shared-aperture VA
-    /// ([`carrick_mem::memory::needs_stage1_translation`]) walks the live stage-1
-    /// tables to find the overlay IPA whose backing the guest's OWN EL0 accesses
-    /// hit (the VA-keyed window still resolves to the STALE shared aperture).
-    /// High-VA aliases are EXCLUDED: their backend `WindowDesc::base == va`, so
-    /// identity is correct and re-basing on the IPA would miss the window. A walk
-    /// miss falls back to `va` (identity), preserving prior behaviour for an
-    /// unmapped VA.
+    /// The IPA a syscall buffer at guest VA `va` resolves to.
+    ///
+    /// Never falls back to an identity `Gpa` when the stage-1 walk produces no
+    /// output IPA: an absent, retired, host-invalidated, or malformed leaf
+    /// returns `None` so callers fail closed (or explicitly consult the
+    /// exact-MM untouched-root authority for read-as-zero / copyout grant).
+    ///
+    /// On a `CowSupply::GuestGrant` carrier, EL1 COW repoints private root
+    /// leaves (stack, .data/.bss, private mmaps) directly in the live stage-1
+    /// tables (including below-root fork-stock parent tables) to a replacement
+    /// COW grant IPA (`ipa != va`). High-VA aliases keep their VA-keyed backend
+    /// windows, and non-`GuestGrant` carriers keep identity when their live
+    /// stage-1 leaf is valid (or absent tables in host-only fixtures).
     fn syscall_buffer_ipa(&self, va: GuestVa, len: usize) -> Option<Gpa> {
+        self.syscall_buffer_ipa_for(va, len, false)
+    }
+
+    #[cfg(test)]
+    fn syscall_buffer_read_ipa(&self, va: GuestVa, len: usize) -> Option<Gpa> {
+        self.syscall_buffer_ipa_for(va, len, true)
+    }
+
+    fn syscall_buffer_ipa_for(
+        &self,
+        va: GuestVa,
+        len: usize,
+        allow_prepared_read: bool,
+    ) -> Option<Gpa> {
         let raw = va.raw();
         if carrick_mem::memory::needs_stage1_translation(raw, len as u64) {
             return self
@@ -3217,38 +3234,93 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 .flatten()
                 .map(Gpa::new);
         }
-        // On a carrier whose EL1 supplies guest COW grants (`CowSupply::GuestGrant`),
-        // EL1 COW repoints private root leaves (stack, .data/.bss, private mmaps)
-        // directly in the live stage-1 tables (including parent tables allocated
-        // from fork stock on mixed-block splits) to a replacement COW grant IPA
-        // (`ipa != va`). Walk the live tables so host syscall reads/writes hit
-        // the active backing rather than stale pre-COW identity memory, keeping
-        // high-VA aliases excluded (their backend windows are keyed by VA).
-        if !carrick_mem::memory::is_high_va(raw)
-            && V::PROFILE.policies.cow_supply
-                == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant
-            && let Some((_, walk)) = self.diagnostic_fault_page_tables(raw)
-            && let Some(ipa) = carrick_mmu_core::aarch64::walk_output_ipa(walk, raw)
-        {
-            return Some(Gpa::new(ipa));
+        let guest_grant = V::PROFILE.policies.cow_supply
+            == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant;
+        let (ttbr, walk) = match self.diagnostic_fault_page_tables(raw) {
+            Some(pair) => pair,
+            None if guest_grant => return None,
+            None => return Some(Gpa::new(raw)),
+        };
+        if !guest_grant && self.walk_stopped_at_unresolved_table(ttbr, walk) {
+            return Some(Gpa::new(raw));
         }
-        Some(Gpa::new(raw))
+        let ipa = match carrick_mmu_core::aarch64::walk_output_ipa(walk, raw) {
+            Some(ipa) => ipa,
+            None if allow_prepared_read => {
+                let descriptor = carrick_mmu_core::aarch64::terminal_descriptor(walk);
+                if !carrick_mmu_core::aarch64::terminal_descriptor_host_buffer_access(
+                    descriptor,
+                    carrick_mmu_core::aarch64::LeafAccess::Read,
+                )
+                .is_permitted()
+                {
+                    return None;
+                }
+                carrick_mmu_core::aarch64::prepared_leaf_output_ipa(descriptor, raw)?
+            }
+            None if !guest_grant
+                && carrick_mmu_core::aarch64::descriptor_is_valid(
+                    carrick_mmu_core::aarch64::terminal_descriptor(walk),
+                ) =>
+            {
+                return Some(Gpa::new(raw));
+            }
+            None => return None,
+        };
+        if guest_grant && !carrick_mem::memory::is_high_va(raw) {
+            Some(Gpa::new(ipa))
+        } else {
+            Some(Gpa::new(raw))
+        }
     }
 
-    /// Enforce permission transitions served by guest EL1 on host-side syscall
-    /// buffers. Only leaves carrying EL1's private-anonymous software authority
-    /// participate; every other mapping keeps the existing protection registry
-    /// and backend checks.
-    fn el1_private_leaf_permits(
+    /// Enforce permission transitions served by guest EL1 and fail closed on
+    /// absent/retired/invalid leaves for host-side syscall buffers.
+    fn el1_private_leaf_access(
         &self,
         va: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> bool {
-        let Some((_ttbr, walk)) = self.diagnostic_fault_page_tables(va) else {
-            return true;
+    ) -> carrick_mmu_core::aarch64::HostBufferAccess {
+        let guest_grant = V::PROFILE.policies.cow_supply
+            == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant;
+        let Some((ttbr, walk)) = self.diagnostic_fault_page_tables(va) else {
+            return if guest_grant {
+                carrick_mmu_core::aarch64::HostBufferAccess::Denied
+            } else {
+                carrick_mmu_core::aarch64::HostBufferAccess::Permitted
+            };
         };
+        if !guest_grant && self.walk_stopped_at_unresolved_table(ttbr, walk) {
+            return carrick_mmu_core::aarch64::HostBufferAccess::Permitted;
+        }
         let descriptor = carrick_mmu_core::aarch64::terminal_descriptor(walk);
-        carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(descriptor, access)
+        carrick_mmu_core::aarch64::terminal_descriptor_host_buffer_access(descriptor, access)
+    }
+
+    /// True when `walk` ended with `0` only because a valid upper-level table
+    /// pointer (`L0`/`L1`/`L2`) lies outside the primary table region and could
+    /// not be resolved through `page_table_host_ptr`. Never used to admit
+    /// access on `CowSupply::GuestGrant`.
+    fn walk_stopped_at_unresolved_table(&self, ttbr: u64, walk: [u64; 4]) -> bool {
+        const PA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+        const TABLE_BITS: u64 = 0b11;
+        let primary_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE;
+        let root_pa = ttbr & ((1_u64 << 48) - 1);
+        for level in 0..3 {
+            let desc = walk[level];
+            if desc & 1 == 0 || desc & TABLE_BITS != TABLE_BITS {
+                return false;
+            }
+            if walk[level + 1] == 0 {
+                let next_pa = desc & PA_MASK;
+                let in_primary = next_pa
+                    .checked_sub(root_pa)
+                    .and_then(|rel| rel.checked_add(4096))
+                    .is_some_and(|end| end <= primary_size);
+                return !in_primary && self.page_table_host_ptr(next_pa, 4096).is_none();
+            }
+        }
+        false
     }
 
     fn el1_private_range_permits(
@@ -3265,8 +3337,44 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         };
         let mut page = address & !0xfff;
         while page < end {
-            if !self.el1_private_leaf_permits(page, access) {
+            if !self.el1_private_leaf_access(page, access).is_permitted() {
                 return false;
+            }
+            let Some(next) = page.checked_add(0x1000) else {
+                return false;
+            };
+            page = next;
+        }
+        true
+    }
+
+    fn el1_private_range_permits_read_or_absent_zero(&self, address: u64, length: usize) -> bool {
+        use carrick_mmu_core::aarch64::{HostBufferAccess, LeafAccess};
+        if length == 0 {
+            return true;
+        }
+        let Some(end) = address.checked_add(length as u64) else {
+            return false;
+        };
+        let mut page = address & !0xfff;
+        while page < end {
+            let va = page.max(address);
+            let offset = (va - address) as usize;
+            match self.el1_private_leaf_access(page, LeafAccess::Read) {
+                HostBufferAccess::Permitted => {}
+                HostBufferAccess::Absent => {
+                    let chunk = ((page + 0x1000).min(end) - va) as usize;
+                    let pristine_file = self.vm.deferred_anonymous_state().is_some_and(|state| {
+                        let mut probe = [0u8; 4096];
+                        state
+                            .copy_pristine_file(GuestVa::new(va), &mut probe[..chunk])
+                            .unwrap_or(false)
+                    });
+                    if self.fresh_zero_chunk(address, offset, length).is_none() && !pristine_file {
+                        return false;
+                    }
+                }
+                HostBufferAccess::Denied => return false,
             }
             let Some(next) = page.checked_add(0x1000) else {
                 return false;
@@ -3412,20 +3520,29 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             let live = descriptor(self);
             let prepared = live
                 .is_some_and(carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private);
-            if (checked || prepared)
-                && live.is_some_and(|leaf| {
-                    !carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
-                        leaf,
-                        carrick_mmu_core::aarch64::LeafAccess::Write,
-                    )
-                })
-            {
+            let access = live.map(|leaf| {
+                carrick_mmu_core::aarch64::terminal_descriptor_host_buffer_access(
+                    leaf,
+                    carrick_mmu_core::aarch64::LeafAccess::Write,
+                )
+            });
+            let guest_grant = V::PROFILE.policies.cow_supply
+                == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant;
+            let refused = match access {
+                Some(carrick_mmu_core::aarch64::HostBufferAccess::Permitted) => false,
+                Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied) => checked || prepared,
+                Some(carrick_mmu_core::aarch64::HostBufferAccess::Absent) => {
+                    checked && !self.first_touch_external_va(page, 4096)
+                }
+                None => checked && guest_grant,
+            };
+            if refused {
                 carrick_observability::probes::guest_internal_write_fault(
                     page,
                     4096,
                     15,
                     &format!(
-                        "copyout leaf after grant: live={live:x?} checked={checked} prepared={prepared}"
+                        "copyout leaf after grant: live={live:x?} checked={checked} prepared={prepared} access={access:?}"
                     ),
                 );
                 return Err(MemoryError::OutOfBounds { address, length });
@@ -3525,6 +3642,25 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         offset: usize,
         total_len: usize,
     ) -> Result<(u64, Gpa, usize), MemoryError> {
+        self.syscall_buffer_chunk_for(address, offset, total_len, false)
+    }
+
+    fn syscall_buffer_read_chunk(
+        &self,
+        address: u64,
+        offset: usize,
+        total_len: usize,
+    ) -> Result<(u64, Gpa, usize), MemoryError> {
+        self.syscall_buffer_chunk_for(address, offset, total_len, true)
+    }
+
+    fn syscall_buffer_chunk_for(
+        &self,
+        address: u64,
+        offset: usize,
+        total_len: usize,
+        allow_prepared_read: bool,
+    ) -> Result<(u64, Gpa, usize), MemoryError> {
         let offset_u64 = u64::try_from(offset).map_err(|_| MemoryError::OutOfBounds {
             address,
             length: total_len,
@@ -3537,13 +3673,101 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             })?;
         let page_left = (0x1000 - (va & 0xfff)) as usize;
         let len = (total_len - offset).min(page_left);
-        let ipa =
-            self.syscall_buffer_ipa(GuestVa::new(va), len)
-                .ok_or(MemoryError::OutOfBounds {
-                    address,
-                    length: total_len,
-                })?;
+        let ipa = self
+            .syscall_buffer_ipa_for(GuestVa::new(va), len, allow_prepared_read)
+            .ok_or(MemoryError::OutOfBounds {
+                address,
+                length: total_len,
+            })?;
         Ok((va, ipa, len))
+    }
+
+    fn read_into_legacy_raw(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        use carrick_mmu_core::aarch64::{HostBufferAccess, LeafAccess};
+        let length = dst.len();
+        let mut copied = 0usize;
+        while copied < length {
+            let va = address
+                .checked_add(
+                    u64::try_from(copied)
+                        .map_err(|_| MemoryError::OutOfBounds { address, length })?,
+                )
+                .ok_or(MemoryError::OutOfBounds { address, length })?;
+            let page_left = (0x1000 - (va & 0xfff)) as usize;
+            let chunk_len = (length - copied).min(page_left);
+            match self.el1_private_leaf_access(va, LeafAccess::Read) {
+                HostBufferAccess::Permitted => {}
+                HostBufferAccess::Absent => {
+                    if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
+                        dst[copied..copied + zero].fill(0);
+                        copied += zero;
+                        continue;
+                    }
+                    let deferred = match self.vm.deferred_anonymous_state() {
+                        Some(state) => state
+                            .copy_pristine_file(
+                                GuestVa::new(va),
+                                &mut dst[copied..copied + chunk_len],
+                            )
+                            .map_err(|error| {
+                                MemoryError::HostMap(format!(
+                                    "read deferred private file backing: {error}"
+                                ))
+                            })?,
+                        None => false,
+                    };
+                    if deferred {
+                        copied += chunk_len;
+                        continue;
+                    }
+                    self.trace_read_fault(va, length, 0);
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+                HostBufferAccess::Denied => {
+                    self.trace_read_fault(va, length, 0);
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+            }
+            let (va, ipa, chunk_len) = match self.syscall_buffer_read_chunk(address, copied, length)
+            {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let Some(zero) = self.fresh_zero_chunk(address, copied, length) else {
+                        self.trace_read_fault(va, length, 1);
+                        return Err(error);
+                    };
+                    dst[copied..copied + zero].fill(0);
+                    copied += zero;
+                    continue;
+                }
+            };
+            if let Err(error) =
+                self.vm
+                    .translated_read_into(va, ipa.raw(), &mut dst[copied..copied + chunk_len])
+            {
+                if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
+                    dst[copied..copied + zero].fill(0);
+                    copied += zero;
+                    continue;
+                }
+                let deferred = match self.vm.deferred_anonymous_state() {
+                    Some(state) => state
+                        .copy_pristine_file(GuestVa::new(va), &mut dst[copied..copied + chunk_len])
+                        .map_err(|error| {
+                            MemoryError::HostMap(format!(
+                                "read deferred private file backing: {error}"
+                            ))
+                        })?,
+                    None => false,
+                };
+                if !deferred {
+                    self.trace_read_fault(va, length, 2);
+                    return Err(error);
+                }
+            }
+            copied += chunk_len;
+        }
+        Ok(())
     }
 }
 
@@ -4084,18 +4308,36 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         .vm
                         .protections()
                         .is_some_and(|p| p.range_no_access(address, size_of::<u32>()))
-                    || !self.el1_private_range_permits(
-                        address,
-                        size_of::<u32>(),
-                        carrick_mmu_core::aarch64::LeafAccess::Read,
-                    )
                 {
                     return Err(MemoryError::OutOfBounds {
                         address,
                         length: size_of::<u32>(),
                     });
                 }
-                match self.syscall_buffer_chunk(address, 0, size_of::<u32>()) {
+                match self
+                    .el1_private_leaf_access(address, carrick_mmu_core::aarch64::LeafAccess::Read)
+                {
+                    carrick_mmu_core::aarch64::HostBufferAccess::Permitted => {}
+                    carrick_mmu_core::aarch64::HostBufferAccess::Absent => {
+                        return if self.fresh_zero_chunk(address, 0, size_of::<u32>())
+                            == Some(size_of::<u32>())
+                        {
+                            Ok(0)
+                        } else {
+                            Err(MemoryError::OutOfBounds {
+                                address,
+                                length: size_of::<u32>(),
+                            })
+                        };
+                    }
+                    carrick_mmu_core::aarch64::HostBufferAccess::Denied => {
+                        return Err(MemoryError::OutOfBounds {
+                            address,
+                            length: size_of::<u32>(),
+                        });
+                    }
+                }
+                match self.syscall_buffer_read_chunk(address, 0, size_of::<u32>()) {
                     Ok((va, ipa, len)) if len == size_of::<u32>() => {
                         self.vm.translated_atomic_load_u32(va, ipa.raw())
                     }
@@ -4336,70 +4578,22 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         self.prepare_owner_write(ranges, carrick_el1_abi::PortalTransferIntent::UserWrite)
     }
 
+    fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+        carrick_guest_mem::read_bytes_prefix_paged(self, address, length)
+    }
+
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         if self.protections.owner().is_some() {
             return self.read_owner_bytes(address, length);
         }
-        if !self.el1_private_range_permits(
-            address,
-            length,
-            carrick_mmu_core::aarch64::LeafAccess::Read,
-        ) {
+        // Pre-check permissions/absent-zero before allocating `length` bytes,
+        // so an oversized read over an unmapped/denied page fails immediately.
+        if !self.el1_private_range_permits_read_or_absent_zero(address, length) {
             self.trace_read_fault(address, length, 0);
             return Err(MemoryError::OutOfBounds { address, length });
         }
-        // PROT_NONE was gated on the guest VA in the default `read_bytes`. Walk
-        // every page independently so a buffer spanning shared identity and a
-        // private overlay never assumes one physically-contiguous base IPA.
         let mut out = vec![0u8; length];
-        let mut copied = 0usize;
-        while copied < length {
-            let (va, ipa, chunk_len) = match self.syscall_buffer_chunk(address, copied, length) {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    // `out` is already zero.
-                    let Some(zero) = self.fresh_zero_chunk(address, copied, length) else {
-                        self.trace_read_fault(address.wrapping_add(copied as u64), length, 1);
-                        return Err(error);
-                    };
-                    copied += zero;
-                    continue;
-                }
-            };
-            let bytes = match self.vm.translated_read(va, ipa.raw(), chunk_len) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
-                        copied += zero;
-                        continue;
-                    }
-                    let deferred = match self.vm.deferred_anonymous_state() {
-                        Some(state) => state
-                            .copy_pristine_file(
-                                GuestVa::new(va),
-                                &mut out[copied..copied + chunk_len],
-                            )
-                            .map_err(|error| {
-                                MemoryError::HostMap(format!(
-                                    "read deferred private file backing: {error}"
-                                ))
-                            })?,
-                        None => false,
-                    };
-                    if deferred {
-                        copied += chunk_len;
-                        continue;
-                    }
-                    self.trace_read_fault(va, length, 2);
-                    return Err(error);
-                }
-            };
-            if bytes.len() != chunk_len {
-                return Err(MemoryError::OutOfBounds { address, length });
-            }
-            out[copied..copied + chunk_len].copy_from_slice(&bytes);
-            copied += chunk_len;
-        }
+        self.read_into_legacy_raw(address, &mut out)?;
         Ok(out)
     }
 
@@ -4409,58 +4603,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             dst.copy_from_slice(&bytes);
             return Ok(());
         }
-        // No-alloc fixed-size read (`read_u32`/`read_u64`/struct headers), still
-        // page-segmented for fragmented overlays.
-        let length = dst.len();
-        if !self.el1_private_range_permits(
-            address,
-            length,
-            carrick_mmu_core::aarch64::LeafAccess::Read,
-        ) {
-            self.trace_read_fault(address, length, 0);
-            return Err(MemoryError::OutOfBounds { address, length });
-        }
-        let mut copied = 0usize;
-        while copied < length {
-            let (va, ipa, chunk_len) = match self.syscall_buffer_chunk(address, copied, length) {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let Some(zero) = self.fresh_zero_chunk(address, copied, length) else {
-                        self.trace_read_fault(address.wrapping_add(copied as u64), length, 1);
-                        return Err(error);
-                    };
-                    dst[copied..copied + zero].fill(0);
-                    copied += zero;
-                    continue;
-                }
-            };
-            if let Err(error) =
-                self.vm
-                    .translated_read_into(va, ipa.raw(), &mut dst[copied..copied + chunk_len])
-            {
-                if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
-                    dst[copied..copied + zero].fill(0);
-                    copied += zero;
-                    continue;
-                }
-                let deferred = match self.vm.deferred_anonymous_state() {
-                    Some(state) => state
-                        .copy_pristine_file(GuestVa::new(va), &mut dst[copied..copied + chunk_len])
-                        .map_err(|error| {
-                            MemoryError::HostMap(format!(
-                                "read deferred private file backing: {error}"
-                            ))
-                        })?,
-                    None => false,
-                };
-                if !deferred {
-                    self.trace_read_fault(va, length, 2);
-                    return Err(error);
-                }
-            }
-            copied += chunk_len;
-        }
-        Ok(())
+        self.read_into_legacy_raw(address, dst)
     }
 
     fn release_root_facts(&mut self, address: u64, len: usize) {
@@ -11438,6 +11581,429 @@ mod transfer_service_tests {
             engine.vm.unmapped_aliases.lock().unwrap().len(),
             2,
             "negative controls must never call on_unmap"
+        );
+    }
+
+    /// #4281: on a `CowSupply::GuestGrant` carrier, `syscall_buffer_ipa`,
+    /// `read_bytes_raw`, `read_bytes_prefix`, `write_bytes_raw`, and
+    /// `atomic_load_user_u32` must fail closed on absent (`0`), retired,
+    /// host-invalidated, and `PROT_NONE` leaves even after `return_to_root`
+    /// cleared the host `unmapped` mark — never falling back to identity GPA.
+    /// Also verifies readable `Prepared` leaves resolve to their retained
+    /// output IPA (never identity), untouched root-owned anonymous pages read
+    /// as zero via `fresh_zero_chunk`, and a `HostOnly` carrier keeps identity
+    /// only when the live leaf is valid (never when absent).
+    #[test]
+    fn guest_grant_host_buffer_fails_closed_after_return_to_root_and_reads_short_prefix() {
+        use carrick_guest_arch::carrier_capabilities::{CowSupply, ImplementedPolicies};
+        use std::sync::Mutex;
+
+        const DESC_TABLE_OR_PAGE: u64 = 0b11;
+        const DESC_AF: u64 = 1 << 10;
+        const DESC_AP_EL0: u64 = 1 << 6;
+        const DESC_AP_PRIV_RO: u64 = 0b10 << 6;
+        const SW_RETIRED: u64 = 1 << 55;
+        const SW_EL1_PRIVATE: u64 = 1 << 56;
+        const SW_EL1_MAY_WRITE: u64 = 1 << 57;
+
+        struct AbsentLeafVm {
+            root_pa: u64,
+            root_bytes: Vec<u8>,
+            backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
+            protections: Arc<MemoryProtections>,
+            untouched_readable: Mutex<std::collections::BTreeSet<u64>>,
+            reads: Mutex<Vec<(u64, u64, usize)>>,
+        }
+        struct StaticUntouched(Arc<Mutex<std::collections::BTreeSet<u64>>>);
+        impl carrick_hal::FrameCowAuthority for StaticUntouched {
+            fn quiesce(
+                &self,
+            ) -> Result<
+                Box<dyn carrick_hal::FrameCowQuiesce>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn reserve(
+                &self,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<
+                carrick_hal::FrameInventoryReservation,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn apply(
+                &self,
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn mapping_is_live(
+                &self,
+                _: carrick_core_abi::MappingId,
+                _: carrick_hal::FrameId,
+                _: Gpa,
+                _: carrick_hal::FrameLength,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn frame_mapping_count(
+                &self,
+                _: carrick_hal::FrameId,
+            ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn host_untouched_page_permits(
+                &self,
+                page: u64,
+                access: carrick_mmu_core::aarch64::LeafAccess,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(access == carrick_mmu_core::aarch64::LeafAccess::Read
+                    && self.0.lock().unwrap().contains(&page))
+            }
+        }
+        impl GuestVmBackend for AbsentLeafVm {
+            fn host_ptr(&self, base: u64, len: usize) -> Option<*mut u8> {
+                (base == self.root_pa && len <= self.root_bytes.len())
+                    .then_some(self.root_bytes.as_ptr().cast_mut())
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("unexpected write_gpa")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for AbsentLeafVm {
+            const PROFILE: carrick_hal::carrier::CarrierProfile =
+                carrick_hal::carrier::CarrierProfile {
+                    policies: ImplementedPolicies {
+                        cow_supply: CowSupply::GuestGrant,
+                        ..AARCH64_DEFAULT_PROFILE.policies
+                    },
+                    ..AARCH64_DEFAULT_PROFILE
+                };
+            type Vcpu = Cpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                panic!("unused")
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                Some(LegacyProtectionRead::borrowed(&self.protections))
+            }
+            fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+                let allowed = self.untouched_readable.lock().unwrap().clone();
+                Some(Arc::new(StaticUntouched(Arc::new(Mutex::new(allowed)))))
+            }
+            fn translated_read(
+                &self,
+                va: u64,
+                ipa: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, MemoryError> {
+                self.reads.lock().unwrap().push((va, ipa, len));
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let backing = self.backing.lock().unwrap();
+                let bytes = backing.get(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: len,
+                })?;
+                bytes
+                    .get(off..off + len)
+                    .map(|s| s.to_vec())
+                    .ok_or(MemoryError::OutOfBounds {
+                        address: va,
+                        length: len,
+                    })
+            }
+            fn translated_write(
+                &mut self,
+                va: u64,
+                ipa: u64,
+                bytes: &[u8],
+            ) -> Result<(), MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let mut backing = self.backing.lock().unwrap();
+                let dst = backing.get_mut(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: bytes.len(),
+                })?;
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
+                self.protections.set_no_access(address, len, no_access);
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                panic!("unused")
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let root_pa = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let pt_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize;
+        let mut root_bytes = vec![0u8; pt_size];
+        let base_va: u64 = 0x0040_0000;
+        let page0 = base_va; // Resident RW
+        let page1_absent = base_va + 0x1000; // Unowned 0 leaf (munmap + return_to_root)
+        let page2_protnone = base_va + 0x2000; // Prepared PROT_NONE
+        let page3_retired = base_va + 0x3000; // Retired
+        let page4_zero_anon = base_va + 0x4000; // Absent 0 leaf, untouched root-owned anon
+        let page5_prepared_rw = base_va + 0x5000; // Prepared RW pointing to distinct IPA
+        let prepared_ipa: u64 = 0x3_4000_0000;
+
+        let l0_idx = ((base_va >> 39) & 0x1ff) as usize;
+        let l1_idx = ((base_va >> 30) & 0x1ff) as usize;
+        let l2_idx = ((base_va >> 21) & 0x1ff) as usize;
+        let write_desc = |buf: &mut [u8], table_off: usize, idx: usize, val: u64| {
+            let off = table_off + idx * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_desc(
+            &mut root_bytes,
+            0,
+            l0_idx,
+            (root_pa + 0x1000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x1000,
+            l1_idx,
+            (root_pa + 0x2000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x2000,
+            l2_idx,
+            (root_pa + 0x3000) | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page0 >> 12) & 0x1ff) as usize,
+            page0 | DESC_TABLE_OR_PAGE | DESC_AF | DESC_AP_EL0 | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+        );
+        // page1_absent deliberately left 0 (Unowned absent leaf).
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page2_protnone >> 12) & 0x1ff) as usize,
+            page2_protnone | DESC_AF | DESC_AP_PRIV_RO | SW_EL1_PRIVATE,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page3_retired >> 12) & 0x1ff) as usize,
+            page3_retired | SW_RETIRED | SW_EL1_PRIVATE,
+        );
+        // page4_zero_anon deliberately left 0, marked readable in StaticUntouched.
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page5_prepared_rw >> 12) & 0x1ff) as usize,
+            prepared_ipa | DESC_AF | DESC_AP_EL0 | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+        );
+
+        let mut backing = std::collections::BTreeMap::new();
+        backing.insert(page0, vec![b'A'; 4096]);
+        // Seed parent-owned sentinel bytes at identity GPAs for the unmapped,
+        // PROT_NONE, retired, and prepared pages so any identity fallback leaks 'P'.
+        backing.insert(page1_absent, vec![b'P'; 4096]);
+        backing.insert(page2_protnone, vec![b'P'; 4096]);
+        backing.insert(page3_retired, vec![b'P'; 4096]);
+        backing.insert(page5_prepared_rw, vec![b'S'; 4096]);
+        backing.insert(prepared_ipa, vec![b'Q'; 4096]);
+
+        let protections = Arc::new(MemoryProtections::default());
+        let mut untouched_readable = std::collections::BTreeSet::new();
+        untouched_readable.insert(page4_zero_anon);
+
+        let mut engine = Aarch64EngineCore::from_injected_task_only_backend(
+            AbsentLeafVm {
+                root_pa,
+                root_bytes: root_bytes.clone(),
+                backing: Mutex::new(backing),
+                protections: Arc::clone(&protections),
+                untouched_readable: Mutex::new(untouched_readable),
+                reads: Mutex::new(Vec::new()),
+            },
+            Cpu {
+                regs: Vec::new(),
+                runs: 0,
+                ttbr0: root_pa,
+                fail_restore: false,
+                owner_wait: None,
+                owner_fork_wait: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_legacy(protections),
+            None,
+            0,
+            0,
+        );
+
+        // Simulate release_root_territory / HostReturnRetirement::apply clearing unmapped.
+        engine.set_unmapped(page1_absent, 4096, true);
+        engine.return_to_root(page1_absent, 4096);
+
+        // 1. syscall_buffer_ipa must never fall back to identity on absent/invalid/retired leaves.
+        assert_eq!(
+            engine.syscall_buffer_ipa(GuestVa::new(page1_absent), 64),
+            None
+        );
+        assert_eq!(
+            engine.syscall_buffer_ipa(GuestVa::new(page2_protnone), 64),
+            None
+        );
+        assert_eq!(
+            engine.syscall_buffer_ipa(GuestVa::new(page3_retired), 64),
+            None
+        );
+        assert_eq!(
+            engine.syscall_buffer_ipa(GuestVa::new(page5_prepared_rw), 64),
+            None
+        );
+        assert_eq!(
+            engine.syscall_buffer_read_ipa(GuestVa::new(page5_prepared_rw), 64),
+            Some(Gpa::new(prepared_ipa))
+        );
+        assert_eq!(
+            engine.syscall_buffer_read_ipa(GuestVa::new(page1_absent), 64),
+            None
+        );
+
+        // 2. read_bytes_raw fails closed on absent/PROT_NONE/retired and never touches identity GPA.
+        for bad in [page1_absent, page2_protnone, page3_retired] {
+            assert!(matches!(
+                engine.read_bytes_raw(bad, 64),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert!(matches!(
+                engine.read_bytes_prefix(bad, 64),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert!(matches!(
+                engine.atomic_load_user_u32(bad),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert!(matches!(
+                engine.write_bytes_raw(bad, &[1, 2, 3, 4]),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+        }
+        assert!(engine.host_read(page1_absent, 64).is_none());
+        assert!(
+            engine.vm.reads.lock().unwrap().is_empty(),
+            "refused leaves must never reach translated_read"
+        );
+
+        // 3. read_bytes_prefix returns exact short count 4093 on [RW][munmap]+3 and zero 'P' bytes.
+        let prefix = engine.read_bytes_prefix(page0 + 3, 4093 + 64).unwrap();
+        assert_eq!(prefix.len(), 4093);
+        assert!(prefix.iter().all(|&b| b == b'A'));
+
+        // 4. Readable Prepared leaf reads its retained output ('Q'), never stale identity ('S').
+        let prepared_bytes = engine.read_bytes_raw(page5_prepared_rw, 64).unwrap();
+        assert_eq!(prepared_bytes, vec![b'Q'; 64]);
+
+        // 5. Untouched root-owned anon page reads as fresh zero.
+        let zero_bytes = engine.read_bytes_raw(page4_zero_anon, 64).unwrap();
+        assert_eq!(zero_bytes, vec![0u8; 64]);
+        assert_eq!(engine.atomic_load_user_u32(page4_zero_anon).unwrap(), 0);
+
+        // 6. Non-GuestGrant (HostOnly) carrier keeps identity on valid leaf,
+        //    but refuses an absent leaf when its live walk is present.
+        let mut host_only = engine_fixture();
+        host_only.vm.bootstrap = Some(root_bytes);
+        host_only.vcpu.borrow_mut().ttbr0 = root_pa;
+        assert_eq!(
+            host_only.syscall_buffer_ipa(GuestVa::new(page0), 64),
+            Some(Gpa::new(page0))
+        );
+        assert_eq!(
+            host_only.syscall_buffer_ipa(GuestVa::new(page1_absent), 64),
+            None
         );
     }
 }

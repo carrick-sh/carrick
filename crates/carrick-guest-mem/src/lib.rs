@@ -432,6 +432,48 @@ where
     Ok(())
 }
 
+/// Read the longest contiguous readable prefix of `[address, address + length)`
+/// one 4 KiB page at a time, stopping at the first page that fails with
+/// [`MemoryError::OutOfBounds`].
+///
+/// An error on the first byte is returned verbatim. After at least one byte has
+/// been copied, [`MemoryError::OutOfBounds`] ends the transfer and returns the
+/// readable prefix; contention/wait errors and allocation/mapping errors are
+/// propagated rather than turned into a silent short count.
+pub fn read_bytes_prefix_paged(
+    memory: &(impl GuestMemory + ?Sized),
+    address: u64,
+    length: usize,
+) -> Result<Vec<u8>, MemoryError> {
+    const PAGE: u64 = 4096;
+    let mut bytes = Vec::new();
+    while bytes.len() < length {
+        let Some(va) = address.checked_add(bytes.len() as u64) else {
+            break;
+        };
+        let count = ((PAGE - (va & (PAGE - 1))) as usize).min(length - bytes.len());
+        let start = bytes.len();
+        bytes
+            .try_reserve(count)
+            .map_err(|_| MemoryError::MetadataAllocation)?;
+        bytes.resize(start + count, 0);
+        match memory.read_into(va, &mut bytes[start..start + count]) {
+            Ok(()) => {}
+            Err(error) => {
+                bytes.truncate(start);
+                if bytes.is_empty() {
+                    return Err(error);
+                }
+                if matches!(error, MemoryError::OutOfBounds { .. }) {
+                    break;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Backing-sharing classification for a newly published guest VMA.
 ///
 /// This is deliberately typed rather than a boolean: confusing guest-visible
@@ -1715,5 +1757,68 @@ mod zero_tests {
                 .expect("direct read_struct_va large"),
             large
         );
+    }
+
+    #[test]
+    fn read_bytes_prefix_paged_stops_at_fault_and_propagates_non_oob_errors() {
+        struct PagedMem {
+            buf: Vec<u8>,
+            prot: MemoryProtections,
+            suspend_at: Option<u64>,
+        }
+        impl GuestMemory for PagedMem {
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                Some(LegacyProtectionRead::borrowed(&self.prot))
+            }
+            fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                if self.suspend_at == Some(address) {
+                    return Err(MemoryError::HostMap("injected non-oob".into()));
+                }
+                let start = usize::try_from(address)
+                    .map_err(|_| MemoryError::OutOfBounds { address, length })?;
+                let end = start
+                    .checked_add(length)
+                    .ok_or(MemoryError::OutOfBounds { address, length })?;
+                let slice = self
+                    .buf
+                    .get(start..end)
+                    .ok_or(MemoryError::OutOfBounds { address, length })?;
+                Ok(slice.to_vec())
+            }
+            fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+                Ok(())
+            }
+        }
+
+        let mut mem = PagedMem {
+            buf: vec![b'A'; 4096],
+            prot: MemoryProtections::default(),
+            suspend_at: None,
+        };
+        mem.buf.extend(vec![b'B'; 4096]);
+        mem.prot.set_unmapped(4096, 4096, true);
+
+        // Zero-length never touches memory.
+        assert_eq!(read_bytes_prefix_paged(&mem, 4096, 0).unwrap(), b"");
+        // [RW][unmapped]+3 returns exact 4093-byte prefix.
+        let prefix = read_bytes_prefix_paged(&mem, 3, 4093 + 64).unwrap();
+        assert_eq!(prefix.len(), 4093);
+        assert!(prefix.iter().all(|&b| b == b'A'));
+        // First byte unmapped returns OutOfBounds verbatim.
+        assert!(matches!(
+            read_bytes_prefix_paged(&mem, 4096, 64),
+            Err(MemoryError::OutOfBounds {
+                address: 4096,
+                length: 64
+            })
+        ));
+        // Non-OutOfBounds errors after a readable prefix propagate instead of
+        // becoming a silent short read.
+        mem.prot.set_unmapped(4096, 4096, false);
+        mem.suspend_at = Some(4096);
+        assert!(matches!(
+            read_bytes_prefix_paged(&mem, 3, 4093 + 64),
+            Err(MemoryError::HostMap(_))
+        ));
     }
 }
