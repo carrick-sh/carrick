@@ -601,6 +601,35 @@ impl SoftZone {
         X::Error: core::fmt::Debug,
     {
         self.settle_idle_host_work(dispatcher);
+        let Some(zone) = carrick_kernel::el1_zone::zone() else {
+            return Err("the soft carrier's zone turned off under its idle entry".to_owned());
+        };
+        if let Some(current) = zone.slot(SOFT_ZONE_SLOT).current() {
+            return Err(format!(
+                "refusing to return the soft vCPU to idle with {current:?} still on slot 0"
+            ));
+        }
+        if zone.installed_space(SOFT_ZONE_SLOT) != 0 {
+            use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
+            // Mirror `carrick-el1::sched::leave_space` (#1100): move the vCPU
+            // to the maintenance root before releasing the slot's occupancy
+            // word so the next switch-in never sees a kept word over the
+            // maintenance root (`SwitchInStaleRoot`).
+            let idle = engine
+                .vm()
+                .carrier_maintenance_root()
+                .map_err(|e| format!("read the soft maintenance root: {e}"))?
+                .raw();
+            engine
+                .vcpu_mut()
+                .set_sys_reg(carrick_hal::SysReg::Ttbr0, idle)
+                .map_err(|e| format!("switch soft TTBR0 to maintenance root: {e}"))?;
+            engine
+                .vcpu_mut()
+                .set_sys_reg(carrick_hal::SysReg::Ttbr1, idle)
+                .map_err(|e| format!("switch soft TTBR1 to maintenance root: {e}"))?;
+            let _ = zone.release_space(SOFT_ZONE_SLOT);
+        }
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
             .ok_or("the soft idle entry has no EL1 region")?;
         engine
@@ -636,6 +665,12 @@ impl SoftZone {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its idle wait".to_owned());
         };
+        let installed = zone.installed_space(SOFT_ZONE_SLOT);
+        if installed != 0 {
+            return Err(format!(
+                "refusing to enter the soft idle loop with space {installed:#x} still installed on slot 0"
+            ));
+        }
         self.publish_idle_slot(zone);
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
             .ok_or("the soft idle entry has no EL1 region")?;
