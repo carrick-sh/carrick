@@ -1671,6 +1671,7 @@ impl<'a> FsView<'a> {
                             &kernel,
                             Some(&native.owner),
                             native.waiter,
+                            None,
                             request,
                         );
                     let exec_path_provider =
@@ -1750,6 +1751,15 @@ impl<'a> FsView<'a> {
             .is_some()
             .then(|| context.thread().control_slot().zone_record())
             .flatten();
+        let host_caller = zone_request.and_then(|_| {
+            let visible_pid = crate::namespace::pid::ns_visible_task_pid(context.task())?;
+            let internal_pid = u32::try_from(context.task().key().id.raw()).ok()?;
+            Some(HostCallerZone {
+                visible_pid,
+                internal_pid,
+                mm: context.shared().mm().id().raw(),
+            })
+        });
         let zone_authoritative = zone_request.is_some()
             && (carrick_el1_abi::zone_tables().is_some()
                 || zone_owner
@@ -1860,6 +1870,7 @@ impl<'a> FsView<'a> {
                         context.kernel(),
                         zone_owner.as_deref(),
                         zone_waiter,
+                        host_caller,
                         crate::vfs::proc::NativeProcThreadRequest::Stat { pid, tid },
                     )
                     .2;
@@ -1881,6 +1892,7 @@ impl<'a> FsView<'a> {
                 context.kernel(),
                 zone_owner.as_deref(),
                 zone_waiter,
+                host_caller,
                 crate::vfs::proc::NativeProcThreadRequest::Syscall(target),
             )
             .1
@@ -3068,10 +3080,23 @@ fn native_pid_ns_region(
         .and_then(|task| task.pid_ns_region())
 }
 
+/// Live host-side identity of an `OpenSink::Task` caller whose zone home
+/// record was released at the host boundary (`ZoneTables::release_current`).
+/// Lets the shared zone resolver authenticate ring-born `CLONE_THREAD`
+/// workers sharing `mm` and thread-group `visible_pid` without widening
+/// cross-MM or cross-process access.
+#[derive(Clone, Copy)]
+struct HostCallerZone {
+    visible_pid: u32,
+    internal_pid: u32,
+    mm: u64,
+}
+
 fn resolve_native_proc_thread_request(
     kernel: &crate::kernel::Kernel,
     owner: Option<&crate::el1_ipc::HostIpc>,
     waiter: Option<carrick_el1_abi::RecordRef>,
+    host_caller: Option<HostCallerZone>,
     request: crate::vfs::proc::NativeProcThreadRequest,
 ) -> (
     bool,
@@ -3180,17 +3205,28 @@ fn resolve_native_proc_thread_request(
                     }
                 }
                 ProcSyscallTarget::SelfTask(visible_tid) => {
-                    if let Some(record) = waiter
-                        && let Some(me) =
+                    let caller_mm = waiter
+                        .and_then(|record| {
                             crate::el1_zone::record_visible_match(kernel, owner, record)
-                    {
+                        })
+                        .map(|me| (me.mm, None))
+                        .or_else(|| {
+                            host_caller.and_then(|caller| {
+                                std::num::NonZeroU32::new(caller.visible_pid)
+                                    .map(|group| (caller.mm, Some(group)))
+                            })
+                        });
+                    if let Some((mm, required_group)) = caller_mm {
                         let Some(target_match) = crate::el1_zone::find_record_by_visible_tid(
                             kernel,
                             owner,
                             visible_tid,
-                            Some(me.mm),
+                            Some(mm),
                             false,
-                        ) else {
+                        )
+                        .filter(|matched| {
+                            required_group.is_none_or(|group| matched.group == Some(group))
+                        }) else {
                             return (true, None, None);
                         };
                         let observed = observe_match(target_match);
@@ -3214,20 +3250,33 @@ fn resolve_native_proc_thread_request(
                     pid: visible_pid,
                     tid: visible_tid,
                 } => {
-                    if let Some(proc_match) = crate::el1_zone::find_record_by_visible_tid(
+                    let proc_scope = crate::el1_zone::find_record_by_visible_tid(
                         kernel,
                         owner,
                         visible_pid,
                         None,
                         true,
-                    ) {
+                    )
+                    .map(|proc_match| (proc_match.mm, None))
+                    .or_else(|| {
+                        host_caller
+                            .filter(|caller| caller.visible_pid == visible_pid)
+                            .and_then(|caller| {
+                                std::num::NonZeroU32::new(caller.visible_pid)
+                                    .map(|group| (caller.mm, Some(group)))
+                            })
+                    });
+                    if let Some((mm, required_group)) = proc_scope {
                         let Some(target_match) = crate::el1_zone::find_record_by_visible_tid(
                             kernel,
                             owner,
                             visible_tid,
-                            Some(proc_match.mm),
+                            Some(mm),
                             false,
-                        ) else {
+                        )
+                        .filter(|matched| {
+                            required_group.is_none_or(|group| matched.group == Some(group))
+                        }) else {
                             return (true, None, None);
                         };
                         let observed = observe_match(target_match);
@@ -3305,78 +3354,97 @@ fn resolve_native_proc_thread_request(
             tid: visible_tid,
         } => {
             let target_visible = visible_tid.unwrap_or(visible_pid);
-            let (internal_pid, internal_tid, target_serial, observed, tids) = if let Some(
-                proc_match,
-            ) =
+            let proc_info =
                 crate::el1_zone::find_record_by_visible_tid(kernel, owner, visible_pid, None, true)
-            {
-                let target_match = match visible_tid {
-                    Some(tid) => {
-                        let Some(matched) = crate::el1_zone::find_record_by_visible_tid(
+                    .map(|proc_match| (proc_match.tid, proc_match.mm, Some(proc_match), None))
+                    .or_else(|| {
+                        host_caller
+                            .filter(|caller| caller.visible_pid == visible_pid)
+                            .and_then(|caller| {
+                                std::num::NonZeroU32::new(caller.visible_pid).map(|group| {
+                                    (u64::from(caller.internal_pid), caller.mm, None, Some(group))
+                                })
+                            })
+                    });
+            let (internal_pid, internal_tid, target_serial, observed, tids) =
+                if let Some((proc_tid, proc_mm, proc_match, required_group)) = proc_info {
+                    let target_match = match visible_tid {
+                        Some(tid) => {
+                            let Some(matched) = crate::el1_zone::find_record_by_visible_tid(
+                                kernel,
+                                owner,
+                                tid,
+                                Some(proc_mm),
+                                false,
+                            )
+                            .filter(|matched| {
+                                required_group.is_none_or(|group| matched.group == Some(group))
+                            }) else {
+                                return (true, None, None);
+                            };
+                            matched
+                        }
+                        None => match proc_match {
+                            Some(matched) => matched,
+                            None => return (true, None, None),
+                        },
+                    };
+                    let (Ok(internal_pid), Ok(internal_tid)) =
+                        (u32::try_from(proc_tid), u32::try_from(target_match.tid))
+                    else {
+                        return (true, None, None);
+                    };
+                    let observed = observe_match(target_match);
+                    let mut tids = crate::el1_zone::mm_visible_tids(kernel, owner, target_match.mm);
+                    if proc_match.is_none() && !tids.contains(&visible_pid) {
+                        tids.push(visible_pid);
+                    }
+                    if !tids.contains(&target_visible) {
+                        tids.push(target_visible);
+                    }
+                    (
+                        internal_pid,
+                        internal_tid,
+                        Some(target_match.serial),
+                        observed,
+                        tids,
+                    )
+                } else {
+                    let Some(internal_pid) = to_internal(visible_pid) else {
+                        return (true, None, None);
+                    };
+                    let Some(internal_tid) = to_internal(target_visible) else {
+                        return (true, None, None);
+                    };
+                    if visible_tid.is_some()
+                        && !crate::el1_zone::records_share_mm(
                             kernel,
                             owner,
-                            tid,
-                            Some(proc_match.mm),
-                            false,
-                        ) else {
-                            return (true, None, None);
-                        };
-                        matched
+                            u64::from(internal_pid),
+                            u64::from(internal_tid),
+                        )
+                        && find_registry_thread(kernel, internal_tid, None).is_none_or(
+                            |(task, _)| {
+                                u32::try_from(task.key().id.raw()).ok() != Some(internal_pid)
+                            },
+                        )
+                    {
+                        return (true, None, None);
                     }
-                    None => proc_match,
-                };
-                let (Ok(internal_pid), Ok(internal_tid)) = (
-                    u32::try_from(proc_match.tid),
-                    u32::try_from(target_match.tid),
-                ) else {
-                    return (true, None, None);
-                };
-                let observed = observe_match(target_match);
-                let mut tids = crate::el1_zone::mm_visible_tids(kernel, owner, target_match.mm);
-                if !tids.contains(&target_visible) {
-                    tids.push(target_visible);
-                }
-                (
-                    internal_pid,
-                    internal_tid,
-                    Some(target_match.serial),
-                    observed,
-                    tids,
-                )
-            } else {
-                let Some(internal_pid) = to_internal(visible_pid) else {
-                    return (true, None, None);
-                };
-                let Some(internal_tid) = to_internal(target_visible) else {
-                    return (true, None, None);
-                };
-                if visible_tid.is_some()
-                    && !crate::el1_zone::records_share_mm(
+                    let observed = crate::el1_zone::thread_syscall_by_tid(
                         kernel,
                         owner,
-                        u64::from(internal_pid),
                         u64::from(internal_tid),
+                        None,
+                    );
+                    (
+                        internal_pid,
+                        internal_tid,
+                        None,
+                        observed,
+                        vec![target_visible],
                     )
-                    && find_registry_thread(kernel, internal_tid, None).is_none_or(|(task, _)| {
-                        u32::try_from(task.key().id.raw()).ok() != Some(internal_pid)
-                    })
-                {
-                    return (true, None, None);
-                }
-                let observed = crate::el1_zone::thread_syscall_by_tid(
-                    kernel,
-                    owner,
-                    u64::from(internal_tid),
-                    None,
-                );
-                (
-                    internal_pid,
-                    internal_tid,
-                    None,
-                    observed,
-                    vec![target_visible],
-                )
-            };
+                };
             let (state, reg_pair) = match observed {
                 ZoneSyscallObservation::Parked(_) | ZoneSyscallObservation::ParkedUnavailable => {
                     let pair = find_registry_thread(kernel, internal_tid, target_serial);

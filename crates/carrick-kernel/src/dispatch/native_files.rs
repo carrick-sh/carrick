@@ -10454,10 +10454,14 @@ mod tests {
             group: NonZeroU32::new(group),
         };
 
-        let root_mm = 501u64;
+        // Match production: `settle_zone_exit` -> `ZoneTables::release_current`
+        // frees the host-loaded caller's home ZoneRecord at the host boundary,
+        // leaving `zone_record()` pointing at a freed slot while its CLONE_THREAD
+        // workers remain parked in `root_mm`.
+        let root_mm = root.shared().mm().id().raw();
         let root_page = 0x2010u64;
         let root_rec = zone
-            .alloc_host_runnable(make_id(
+            .alloc_record(make_id(
                 root_mm,
                 root_tid_raw,
                 root_serial,
@@ -10469,6 +10473,7 @@ mod tests {
         root.thread()
             .control_slot()
             .bind_zone_record(zone.record_ref(root_rec));
+        zone.free_record(root_rec);
 
         // Ring-born CLONE_THREAD futex worker (not in root.task().threads() or kernel.registry()).
         let ftid = root_pid + 100;
@@ -10573,6 +10578,42 @@ mod tests {
         zone.publish_park(other_rec, other_seq);
         drop(other_guard);
 
+        // CLONE_VM (distinct thread group) sharing `root_mm` must not appear
+        // under `/proc/<root_pid>/task/<tid>` or `/proc/self/task/<tid>`.
+        let clone_vm_pid = root_pid + 150;
+        let clone_vm_page = 0x2030u64;
+        let clone_vm_uaddr = 0x44_0010u64;
+        let clone_vm_rec = zone
+            .alloc_record(make_id(root_mm, 2501, 25, 0x1050, clone_vm_page))
+            .expect("clone_vm record");
+        visible.insert((0x1050, clone_vm_page), vis(clone_vm_pid, clone_vm_pid));
+        let clone_vm_bucket = carrick_sched_core::ZoneTables::bucket_of(root_mm, clone_vm_uaddr);
+        let clone_vm_guard = zone
+            .lock(clone_vm_bucket, &ShortLockSpin)
+            .expect("clone_vm bucket");
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(clone_vm_rec).ctx_mut();
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = clone_vm_uaddr;
+            ctx.native.x[1] = 128;
+            ctx.native.sp_el0 = 0x7f00_4000;
+            ctx.native.pc = 0x40_1500;
+        }
+        let clone_vm_seq = zone.next_seq(clone_vm_rec);
+        zone.enqueue(
+            &clone_vm_guard,
+            clone_vm_rec,
+            clone_vm_seq,
+            root_mm,
+            clone_vm_uaddr,
+            u32::MAX,
+            0,
+        )
+        .expect("enqueue clone_vm");
+        zone.publish_park(clone_vm_rec, clone_vm_seq);
+        drop(clone_vm_guard);
+
         assert!(
             root.kernel()
                 .bind_zone_namespace(Arc::new(MapNamespaceSource(visible)))
@@ -10666,10 +10707,21 @@ mod tests {
             "expected sleeping stat: {o_stat:?}"
         );
 
-        // Cross-MM and absent IDs must return ENOENT.
+        assert_eq!(
+            open_task(
+                &mut fixture.dispatcher,
+                &format!("/proc/{clone_vm_pid}/syscall")
+            ),
+            Ok("98 0x440010 0x80 0x0 0x0 0x0 0x0 0x7f004000 0x401500\n".to_owned())
+        );
+
+        // Cross-MM, distinct-tgid CLONE_VM, and absent IDs must return ENOENT.
         for absent in [
             format!("/proc/{root_pid}/task/{other_pid}/stat"),
             format!("/proc/{root_pid}/task/{other_pid}/syscall"),
+            format!("/proc/{root_pid}/task/{clone_vm_pid}/stat"),
+            format!("/proc/{root_pid}/task/{clone_vm_pid}/syscall"),
+            format!("/proc/self/task/{clone_vm_pid}/syscall"),
             format!("/proc/{root_pid}/task/{}/stat", root_pid + 999),
             format!("/proc/{root_pid}/task/{}/syscall", root_pid + 999),
         ] {
