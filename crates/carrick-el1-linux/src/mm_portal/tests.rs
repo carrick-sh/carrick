@@ -3431,12 +3431,16 @@ fn owner_fork_portal_preserves_occupied_fork_slot_wait_then_publishes() {
 /// invalid words only the root's own host process replaces. A native child
 /// has no such path, so it inherits none: its backing probe read them as a
 /// foreign block, and its anonymous `mmap` there left the ring as ENOSYS.
-/// Every other absent word is inherited as it is. An untouched `[heap]` or
-/// host-mapped page lies outside every reservation node, yet the child's COW
-/// write resolves through its retained output (dropping it SIGSEGVed the
-/// child on HVF).
+/// #3415: an untagged absent page inside a private mapping (the host's
+/// first-touch arming of an untouched page) names a frame only the parent's
+/// host publishes, so the child gets none either and takes its own first
+/// touch (copied as it was, the child's first store found an occupied page
+/// with nothing to publish and the child died). Every other absent word is
+/// inherited as it is: an untouched `[heap]` or host-mapped page lies
+/// outside every reservation node, yet the child's COW write resolves
+/// through its retained output (dropping it SIGSEGVed the child on HVF).
 #[test]
-fn owner_fork_child_drops_only_reservation_placeholders() {
+fn owner_fork_child_drops_placeholders_and_private_absent_pages() {
     // A live user block or page, invalidated: VALID clear, nG set, the
     // output retained.
     const BLOCK: u64 = 1 | (1 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54);
@@ -3453,8 +3457,9 @@ fn owner_fork_child_drops_only_reservation_placeholders() {
     // L1[2] and L2[64]: whole 1 GiB and 2 MiB placeholders past every
     // mapping. L2[65]: an untagged absent 2 MiB word past every mapping (an
     // untouched heap span). L3[1]: an untagged absent page of the imported
-    // mapping `[VA, VA + 8 KiB)`. L3[2]: a guest PROT_NONE page beside it,
-    // L3[3]: what is left of a placeholder block the host split there.
+    // mapping `[VA, VA + 8 KiB)`. L3[2]: an absent page past it (a guest
+    // PROT_NONE page no node covers). L3[3]: what is left of a placeholder
+    // block the host split there.
     let gib = invalid(2 << 30, BLOCK) | PLACEHOLDER;
     let two_mib = invalid(VA + (64 << 21), BLOCK) | PLACEHOLDER;
     let heap = invalid(VA + (65 << 21), BLOCK);
@@ -3490,8 +3495,12 @@ fn owner_fork_child_drops_only_reservation_placeholders() {
     assert_eq!(child_word(1024 + 64), 0, "2 MiB placeholder");
     assert_eq!(child_word(1536 + 3), 0, "split placeholder page");
     assert_eq!(child_word(1024 + 65), heap, "an untouched heap span");
-    assert_eq!(child_word(1536 + 1), mapped, "a mapped absent page");
-    assert_eq!(child_word(1536 + 2), prot_none, "a guest PROT_NONE page");
+    assert_eq!(
+        child_word(1536 + 1),
+        0,
+        "an absent page of a private mapping"
+    );
+    assert_eq!(child_word(1536 + 2), prot_none, "an absent page past it");
     // The parent keeps every word: its host process still owns the arena.
     for (index, word) in words {
         assert_eq!(parent_tables.words[index].load(Ordering::Acquire), word);

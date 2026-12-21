@@ -3283,6 +3283,31 @@ fn soft_run_user_copy_fault_paths_match_native() {
     );
 }
 
+/// #3415: fork(2) with anonymous pages neither process has touched. A
+/// private page is each process's own on its first store (the child's store
+/// into a page the parent never touched SIGSEGVed the native child), and a
+/// shared page is one object both see. Both processes stay live across
+/// every store the fixture checks; each case names its failing stage.
+#[test]
+fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
+    let rootfs = fixture_rootfs_with_flags(
+        "fork_untouched_anon.c",
+        "fork_untouched_anon",
+        &["-fno-stack-protector"],
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_untouched_anon", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(
+        status == Some(0) && stdout.contains("FORK_UNTOUCHED_OK\n"),
+        "fork_untouched_anon failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
 /// #4269: `/proc/<pid>/task/<tid>/syscall` reports the blocked syscall
 /// number, six argument words, SP, and PC in proc(5) format for two live
 /// AArch64 threads (one parked in `futex`, one parked in `read` on a pipe).

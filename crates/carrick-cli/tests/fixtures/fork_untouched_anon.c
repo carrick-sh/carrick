@@ -1,0 +1,592 @@
+/*
+ * #3415: fork(2) inherits an anonymous mapping whose page neither process
+ * has touched. mmap(2): MAP_PRIVATE|MAP_ANONYMOUS pages read as zero and a
+ * private mapping's stores are invisible to every other process; fork(2):
+ * the child gets a copy of the parent's address space, so after the fork
+ * each process's first store to an untouched private page lands in its own
+ * page. A MAP_SHARED|MAP_ANONYMOUS mapping is the same object in both, so
+ * each process sees the other's stores.
+ *
+ * Every case keeps both processes alive across the stores it checks and
+ * orders them with pipes (no sleeps, no polling). Each case runs on its own
+ * fresh mapping; a failing case prints `FAIL <case> <stage> got=.. want=..`
+ * and the run continues, so one red case does not hide another. The exit
+ * status is the number of failed cases; `FORK_UNTOUCHED_OK` is printed only
+ * when every case passes.
+ *
+ *   w12_child_write     the parent never touches the page; only the child
+ *                       writes it (the #3415 reproduction). The parent then
+ *                       reads zero.
+ *   both_write_private  child writes 'C', then the parent writes 'P'; each
+ *                       sees only its own bytes.
+ *   parent_first        the parent writes 'P' first; the child still reads
+ *                       zero, then writes 'C'; each sees only its own bytes.
+ *   mixed_pages         four private pages, page 1 written ('A') before the
+ *                       fork and pages 0, 2 and 3 untouched; the child writes
+ *                       every page, the parent keeps 'A' and zeros.
+ *   copyout_before_fork the kernel's uname(2) copyout makes the page's only
+ *                       store before the fork; the child reads "Linux" and
+ *                       writes 'C', the parent still reads "Linux".
+ *   shared_anon         MAP_SHARED|MAP_ANONYMOUS, untouched at fork: the
+ *                       child writes 'S' and the parent sees it, the parent
+ *                       writes 'T' and the child sees it.
+ *   prot_none_untouched a PROT_NONE private mapping (a reservation, as
+ *                       allocators make one) neither process touched: each
+ *                       makes it writable after the fork, reads zero and
+ *                       sees only its own store.
+ *
+ * Not here: a page the parent wrote and then made PROT_NONE before the
+ * fork (#4317, red on both ISAs today).
+ *
+ * Raw syscalls, no libc: the same source builds for aarch64 (soft-a64,
+ * HVF) and x86_64 (KVM, and natively as the oracle). Written against the
+ * mmap(2), mprotect(2), fork(2), pipe(2) and wait4(2) man pages only.
+ */
+typedef unsigned long u64;
+typedef long i64;
+
+#define PAGE 4096UL
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_SHARED 0x01
+#define MAP_PRIVATE 0x02
+#define MAP_ANONYMOUS 0x20
+#define EINTR 4
+#define SIGCHLD 17
+
+#if defined(__aarch64__)
+#define NR_CLOSE 57
+#define NR_PIPE2 59
+#define NR_READ 63
+#define NR_WRITE 64
+#define NR_EXIT_GROUP 94
+#define NR_CLONE 220
+#define NR_MMAP 222
+#define NR_MPROTECT 226
+#define NR_UNAME 160
+#define NR_WAIT4 260
+
+static inline i64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 x8 __asm__("x8") = nr;
+    register i64 x0 __asm__("x0") = (i64)a0;
+    register u64 x1 __asm__("x1") = a1;
+    register u64 x2 __asm__("x2") = a2;
+    register u64 x3 __asm__("x3") = a3;
+    register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory");
+    return x0;
+}
+static inline i64 sys_fork(void) {
+    return sc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+}
+#define ENTRY
+#elif defined(__x86_64__)
+#define NR_READ 0
+#define NR_WRITE 1
+#define NR_CLOSE 3
+#define NR_MMAP 9
+#define NR_MPROTECT 10
+#define NR_FORK 57
+#define NR_UNAME 63
+#define NR_WAIT4 61
+#define NR_EXIT_GROUP 231
+#define NR_PIPE2 293
+
+static inline i64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 r10 __asm__("r10") = a3;
+    register u64 r8 __asm__("r8") = a4;
+    register u64 r9 __asm__("r9") = a5;
+    i64 ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static inline i64 sys_fork(void) {
+    return sc6(NR_FORK, 0, 0, 0, 0, 0, 0);
+}
+/* The kernel enters `_start` with a 16-byte aligned stack, not the
+ * call-site alignment a C function assumes. */
+#define ENTRY __attribute__((force_align_arg_pointer))
+#else
+#error "aarch64 or x86_64 only"
+#endif
+
+static i64 sys_read(int fd, void *buf, u64 len) {
+    return sc6(NR_READ, (u64)(i64)fd, (u64)buf, len, 0, 0, 0);
+}
+static i64 sys_write(int fd, const void *buf, u64 len) {
+    return sc6(NR_WRITE, (u64)(i64)fd, (u64)buf, len, 0, 0, 0);
+}
+static i64 sys_close(int fd) {
+    return sc6(NR_CLOSE, (u64)(i64)fd, 0, 0, 0, 0, 0);
+}
+static i64 sys_pipe2(int fds[2]) {
+    return sc6(NR_PIPE2, (u64)fds, 0, 0, 0, 0, 0);
+}
+static i64 sys_mmap(u64 len, int prot, int flags) {
+    return sc6(NR_MMAP, 0, len, (u64)prot, (u64)flags, (u64)(i64)-1, 0);
+}
+static i64 sys_mprotect(void *addr, u64 len, int prot) {
+    return sc6(NR_MPROTECT, (u64)addr, len, (u64)prot, 0, 0, 0);
+}
+static i64 sys_uname(void *buf) {
+    return sc6(NR_UNAME, (u64)buf, 0, 0, 0, 0, 0);
+}
+static i64 sys_wait4(i64 pid, int *status) {
+    i64 r;
+    do {
+        r = sc6(NR_WAIT4, (u64)pid, (u64)status, 0, 0, 0, 0);
+    } while (r == -EINTR);
+    return r;
+}
+__attribute__((noreturn)) static void sys_exit(int code) {
+    sc6(NR_EXIT_GROUP, (u64)(i64)code, 0, 0, 0, 0, 0);
+    for (;;) {
+    }
+}
+
+static void puts_fd(int fd, const char *s) {
+    /* Volatile, so an optimising build does not call libc's strlen. */
+    const volatile char *p = s;
+    u64 n = 0;
+    while (p[n]) {
+        n++;
+    }
+    (void)sys_write(fd, s, n);
+}
+static char digits[24];
+static void put_i64(int fd, i64 v) {
+    u64 u = v < 0 ? (u64)(-(v + 1)) + 1 : (u64)v;
+    int d = (int)sizeof digits;
+    do {
+        digits[--d] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u > 0);
+    if (v < 0) {
+        digits[--d] = '-';
+    }
+    (void)sys_write(fd, digits + d, sizeof digits - (u64)d);
+}
+
+/* The current case's name, and whether this process is its child.
+ * `current` starts initialised so the writable segment carries file bytes:
+ * a bss-only segment links with a file offset past the end of the file. */
+static const char *current = "start";
+static int in_child;
+
+/* Name the failing stage. A child exits with 1, which its parent reports;
+ * the parent returns 1 from the case. */
+static int fail(const char *stage, i64 got, i64 want) {
+    puts_fd(2, "FAIL ");
+    puts_fd(2, current);
+    puts_fd(2, in_child ? " child " : " parent ");
+    puts_fd(2, stage);
+    puts_fd(2, " got=");
+    put_i64(2, got);
+    puts_fd(2, " want=");
+    put_i64(2, want);
+    puts_fd(2, "\n");
+    if (in_child) {
+        sys_exit(1);
+    }
+    return 1;
+}
+
+static void fill(volatile unsigned char *p, u64 len, unsigned char value) {
+    for (u64 i = 0; i < len; i++) {
+        p[i] = value;
+    }
+}
+/* The first offset whose byte is not `value`, or -1. */
+static i64 first_other(volatile unsigned char *p, u64 len, unsigned char value) {
+    for (u64 i = 0; i < len; i++) {
+        if (p[i] != value) {
+            return (i64)i;
+        }
+    }
+    return -1;
+}
+
+/* One direction of a case's handshake. */
+struct channel {
+    int c2p[2];
+    int p2c[2];
+};
+static int open_channel(struct channel *ch) {
+    if (sys_pipe2(ch->c2p) != 0 || sys_pipe2(ch->p2c) != 0) {
+        return fail("pipe2", -1, 0);
+    }
+    return 0;
+}
+static void child_side(struct channel *ch) {
+    in_child = 1;
+    (void)sys_close(ch->c2p[0]);
+    (void)sys_close(ch->p2c[1]);
+}
+static void parent_side(struct channel *ch) {
+    (void)sys_close(ch->c2p[1]);
+    (void)sys_close(ch->p2c[0]);
+}
+static void send(int fd, unsigned char token) {
+    if (sys_write(fd, &token, 1) != 1) {
+        (void)fail("send", -1, token);
+    }
+}
+/* Wait for `token`: EOF means the other process died first. */
+static int expect(int fd, unsigned char token, const char *stage) {
+    unsigned char got = 0;
+    i64 r;
+    do {
+        r = sys_read(fd, &got, 1);
+    } while (r == -EINTR);
+    if (r != 1 || got != token) {
+        return fail(stage, r == 1 ? (i64)got : r, token);
+    }
+    return 0;
+}
+/* Reap the case's child; it must have exited 0. */
+static int reap(i64 pid, struct channel *ch) {
+    (void)sys_close(ch->c2p[0]);
+    (void)sys_close(ch->p2c[1]);
+    int status = -1;
+    i64 r = sys_wait4(pid, &status);
+    if (r != pid) {
+        return fail("wait4", r, pid);
+    }
+    if (status != 0) {
+        return fail("child_status", status, 0);
+    }
+    return 0;
+}
+static unsigned char *map(u64 len, int prot, int flags) {
+    i64 raw = sys_mmap(len, prot, flags);
+    if (raw < 0 && raw > -4096) {
+        (void)fail("mmap", raw, 0);
+        return 0;
+    }
+    return (unsigned char *)raw;
+}
+static i64 fork_case(void) {
+    i64 pid = sys_fork();
+    if (pid < 0) {
+        (void)fail("fork", pid, 0);
+    }
+    return pid;
+}
+
+static int w12_child_write(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        fill(page, 64, 'K');
+        i64 at = first_other(page, 64, 'K');
+        if (at >= 0) {
+            fail("reread", at, -1);
+        }
+        send(ch.c2p[1], 'R');
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'R', "wait_ready");
+    i64 at = first_other(page, PAGE, 0);
+    if (at >= 0) {
+        failed |= fail("parent_zero", at, -1);
+    }
+    return failed | reap(pid, &ch);
+}
+
+static int both_write_private(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        fill(page, PAGE, 'C');
+        send(ch.c2p[1], 'c');
+        /* The parent has now written its copy; this one is unchanged. */
+        expect(ch.p2c[0], 'p', "wait_parent_write");
+        i64 at = first_other(page, PAGE, 'C');
+        if (at >= 0) {
+            fail("own_bytes", at, -1);
+        }
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    i64 at = first_other(page, PAGE, 0);
+    if (at >= 0) {
+        failed |= fail("zero_before_write", at, -1);
+    }
+    fill(page, PAGE, 'P');
+    send(ch.p2c[1], 'p');
+    at = first_other(page, PAGE, 'P');
+    if (at >= 0) {
+        failed |= fail("own_bytes", at, -1);
+    }
+    return failed | reap(pid, &ch);
+}
+
+static int parent_first(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        expect(ch.p2c[0], 'p', "wait_parent_write");
+        i64 at = first_other(page, PAGE, 0);
+        if (at >= 0) {
+            fail("zero_after_parent_write", at, -1);
+        }
+        fill(page, PAGE, 'C');
+        at = first_other(page, PAGE, 'C');
+        if (at >= 0) {
+            fail("own_bytes", at, -1);
+        }
+        send(ch.c2p[1], 'c');
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    fill(page, PAGE, 'P');
+    send(ch.p2c[1], 'p');
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    i64 at = first_other(page, PAGE, 'P');
+    if (at >= 0) {
+        failed |= fail("own_bytes", at, -1);
+    }
+    return failed | reap(pid, &ch);
+}
+
+static int mixed_pages(void) {
+    unsigned char *pages =
+        map(4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!pages || open_channel(&ch)) {
+        return 1;
+    }
+    fill(pages + PAGE, PAGE, 'A');
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        i64 at = first_other(pages + PAGE, PAGE, 'A');
+        if (at >= 0) {
+            fail("inherited_bytes", at, -1);
+        }
+        fill(pages, 4 * PAGE, 'c');
+        send(ch.c2p[1], 'c');
+        expect(ch.p2c[0], 'p', "wait_parent_check");
+        at = first_other(pages, 4 * PAGE, 'c');
+        if (at >= 0) {
+            fail("own_bytes", at, -1);
+        }
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    for (u64 i = 0; i < 4; i++) {
+        i64 at = first_other(pages + i * PAGE, PAGE, i == 1 ? 'A' : 0);
+        if (at >= 0) {
+            failed |= fail("own_bytes", (i64)(i * PAGE) + at, -1);
+        }
+    }
+    send(ch.p2c[1], 'p');
+    return failed | reap(pid, &ch);
+}
+
+static int prot_none_untouched(void) {
+    unsigned char *page = map(PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        i64 r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+        if (r != 0) {
+            fail("mprotect_rw", r, 0);
+        }
+        i64 at = first_other(page, PAGE, 0);
+        if (at >= 0) {
+            fail("zero_before_write", at, -1);
+        }
+        fill(page, PAGE, 'C');
+        send(ch.c2p[1], 'c');
+        expect(ch.p2c[0], 'p', "wait_parent_write");
+        at = first_other(page, PAGE, 'C');
+        if (at >= 0) {
+            fail("own_bytes", at, -1);
+        }
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    i64 r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    if (r != 0) {
+        failed |= fail("mprotect_rw", r, 0);
+    } else {
+        i64 at = first_other(page, PAGE, 0);
+        if (at >= 0) {
+            failed |= fail("zero_before_write", at, -1);
+        }
+        fill(page, PAGE, 'P');
+        at = first_other(page, PAGE, 'P');
+        if (at >= 0) {
+            failed |= fail("own_bytes", at, -1);
+        }
+    }
+    send(ch.p2c[1], 'p');
+    return failed | reap(pid, &ch);
+}
+
+/* "Linux" leads uname(2)'s sysname. */
+static i64 not_linux(volatile unsigned char *p) {
+    static const char sysname[] = "Linux";
+    for (u64 i = 0; i < sizeof sysname; i++) {
+        if (p[i] != (unsigned char)sysname[i]) {
+            return (i64)i;
+        }
+    }
+    return -1;
+}
+
+static int copyout_before_fork(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    /* The kernel, not the process, makes the page's first store. */
+    i64 r = sys_uname(page);
+    if (r != 0) {
+        return fail("uname", r, 0);
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        i64 at = not_linux(page);
+        if (at >= 0) {
+            fail("inherited_bytes", at, -1);
+        }
+        fill(page, PAGE, 'C');
+        send(ch.c2p[1], 'c');
+        expect(ch.p2c[0], 'p', "wait_parent_check");
+        at = first_other(page, PAGE, 'C');
+        if (at >= 0) {
+            fail("own_bytes", at, -1);
+        }
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    i64 at = not_linux(page);
+    if (at >= 0) {
+        failed |= fail("own_bytes", at, -1);
+    }
+    send(ch.p2c[1], 'p');
+    return failed | reap(pid, &ch);
+}
+
+static int shared_anon(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!page || open_channel(&ch)) {
+        return 1;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        fill(page, PAGE, 'S');
+        send(ch.c2p[1], 's');
+        expect(ch.p2c[0], 't', "wait_parent_write");
+        i64 at = first_other(page, PAGE, 'T');
+        if (at >= 0) {
+            fail("sees_parent_write", at, -1);
+        }
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 's', "wait_child_write");
+    i64 at = first_other(page, PAGE, 'S');
+    if (at >= 0) {
+        failed |= fail("sees_child_write", at, -1);
+    }
+    fill(page, PAGE, 'T');
+    send(ch.p2c[1], 't');
+    return failed | reap(pid, &ch);
+}
+
+/* `-DFORK_UNTOUCHED_ONLY=n` runs only the n-th case (1-based), to
+ * diagnose one case alone. */
+#ifndef FORK_UNTOUCHED_ONLY
+#define FORK_UNTOUCHED_ONLY 0
+#endif
+static int case_index;
+
+static int run(const char *name, int (*body)(void)) {
+    case_index++;
+    if (FORK_UNTOUCHED_ONLY != 0 && case_index != FORK_UNTOUCHED_ONLY) {
+        return 0;
+    }
+    current = name;
+    int failed = body();
+    if (!failed) {
+        puts_fd(1, "CASE ");
+        puts_fd(1, name);
+        puts_fd(1, " OK\n");
+    }
+    return failed;
+}
+
+ENTRY void _start(void) {
+    int failed = 0;
+    failed += run("w12_child_write", w12_child_write);
+    failed += run("both_write_private", both_write_private);
+    failed += run("parent_first", parent_first);
+    failed += run("mixed_pages", mixed_pages);
+    failed += run("copyout_before_fork", copyout_before_fork);
+    failed += run("shared_anon", shared_anon);
+    failed += run("prot_none_untouched", prot_none_untouched);
+    if (!failed && FORK_UNTOUCHED_ONLY == 0) {
+        puts_fd(1, "FORK_UNTOUCHED_OK\n");
+    }
+    sys_exit(failed);
+}
