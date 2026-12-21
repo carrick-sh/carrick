@@ -557,6 +557,10 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         let thread = resources.thread_pending_set(tid);
         proc.union(thread)
     }
+    /// Process-directed signals currently queued in the shared inbox.
+    pub fn process_pending_set(&self) -> SignalSet {
+        self.resources.lock().inbox.pending().present()
+    }
     pub fn has_deliverable(
         &self,
         tid: carrick_sched_core::RecordRef,
@@ -599,6 +603,32 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         self.default_terminating_deliverable_with_init(tid, blocked, is_namespace_init)
             .is_some()
     }
+    /// Whether any process-directed signal in `signals` that is still queued
+    /// in the shared inbox is unblocked and would terminate by default action.
+    pub fn has_default_terminating_process_pending_with_init(
+        &self,
+        signals: SignalSet,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        let resources = self.resources.lock();
+        let present = resources.inbox.pending().present().intersect(signals);
+        Self::default_terminating_in_present(&resources, None, present, blocked, is_namespace_init)
+            .is_some()
+    }
+    /// Whether any process-directed signal in `signals` that is still queued
+    /// in the shared inbox is deliverable and interrupts waits for a member
+    /// with mask `blocked`.
+    pub fn has_deliverable_process_pending_with_init(
+        &self,
+        signals: SignalSet,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        let resources = self.resources.lock();
+        let present = resources.inbox.pending().present().intersect(signals);
+        Self::deliverable_in_present(&resources, present, blocked, is_namespace_init)
+    }
     /// Preserve the fatal signal selected at service cancellation even when
     /// another member consumes the pending entry before its ACK arrives.
     pub fn default_terminating_deliverable(
@@ -620,13 +650,28 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .pending()
             .present()
             .union(resources.thread_pending_set(tid));
+        Self::default_terminating_in_present(
+            &resources,
+            Some(tid),
+            present,
+            blocked,
+            is_namespace_init,
+        )
+    }
+    fn default_terminating_in_present(
+        resources: &SignalResources<T>,
+        tid: Option<carrick_sched_core::RecordRef>,
+        present: SignalSet,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> Option<Signal> {
         let mut selected = blocked.select(present);
         while let Some(number) = selected.lowest() {
             let Some(signal) = Signal::from_number(number) else {
                 break;
             };
             let init_protected = is_namespace_init
-                && !resources.forced_faults.contains(&(tid, signal))
+                && tid.is_none_or(|tid| !resources.forced_faults.contains(&(tid, signal)))
                 && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
             if !init_protected
                 && resources.actions.action(signal).disposition == Disposition::Default
@@ -655,7 +700,17 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> bool {
         let resources = self.resources.lock();
         let thread = resources.thread_pending_set(tid);
-        let mut selected = blocked.select(resources.inbox.pending().present().union(thread));
+        let present = resources.inbox.pending().present().union(thread);
+        Self::deliverable_in_present(&resources, present, blocked, is_namespace_init)
+            || resources.forced_faults.iter().any(|(id, _)| *id == tid)
+    }
+    fn deliverable_in_present(
+        resources: &SignalResources<T>,
+        present: SignalSet,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        let mut selected = blocked.select(present);
         while let Some(number) = selected.lowest() {
             let Some(signal) = Signal::from_number(number) else {
                 return false;
@@ -672,7 +727,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             }
             selected = selected.without(signal);
         }
-        resources.forced_faults.iter().any(|(id, _)| *id == tid)
+        false
     }
     /// Whether a return checkpoint owes `tid` a dequeue (#3229): whether
     /// `checkpoint_selection`, the set `take_deliverable` dequeues from, is
@@ -788,8 +843,10 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     }
     /// Discard a retiring member's thread-directed pending signals and forced
     /// faults through the existing projection custody while keeping
-    /// process-directed signals with the group (#3981).
-    pub fn discard_thread_pending(&self, tid: carrick_sched_core::RecordRef) {
+    /// process-directed signals with the group (#3981), returning the
+    /// remaining process-directed pending set so the caller can re-offer it
+    /// to live siblings.
+    pub fn discard_thread_pending(&self, tid: carrick_sched_core::RecordRef) -> SignalSet {
         let mut resources = self.resources.lock();
         let _ = resources.take_thread_pending(tid);
         resources.forced_faults.retain(|(record, _)| *record != tid);
@@ -798,6 +855,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .retain(|(record, projection)| *record != tid || projection.strong_count() != 0);
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+        resources.inbox.pending().present()
     }
     pub fn reset_for_exec(&self) {
         let mut res = self.resources.lock();
@@ -1253,7 +1311,9 @@ mod tests {
             Signal::ALRM.bit() | usr2.bit()
         );
 
-        signals.discard_thread_pending(leaver);
+        let remaining = signals.discard_thread_pending(leaver);
+        assert_eq!(remaining, SignalSet::EMPTY.with(usr2));
+        assert_eq!(signals.process_pending_set(), SignalSet::EMPTY.with(usr2));
 
         assert_eq!(leaver_control.pending().load().0, usr2.bit());
         assert_eq!(
@@ -1275,7 +1335,9 @@ mod tests {
         );
         drop(leaver_proj);
         assert_eq!(leaver_control.pending().load().0, 0);
-        signals.discard_thread_pending(leaver);
+        let remaining = signals.discard_thread_pending(leaver);
+        assert_eq!(remaining, SignalSet::EMPTY.with(usr2));
+        assert_eq!(signals.process_pending_set(), SignalSet::EMPTY.with(usr2));
         assert!(
             !signals
                 .resources

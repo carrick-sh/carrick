@@ -5018,7 +5018,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // siblings under the graph lock before validating sole membership
         // (#3435).
         if let Some(registry) = self.runtime.registry.get() {
-            registry.fold_host_receipts(self.runtime, self.key);
+            let fold_wakes = registry.fold_host_receipts(self.runtime, self.key);
+            if !fold_wakes.is_empty()
+                && let Err(error) = self.publish_signal_wakes(fold_wakes)
+            {
+                self.run_failure = Some(error.run_failure_reason().at_caller());
+            }
         }
         let validated = match self.validate_exec_successor(expected_address) {
             Ok(validated) => validated,

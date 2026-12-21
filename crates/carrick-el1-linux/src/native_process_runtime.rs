@@ -274,6 +274,129 @@ fn signal_record_exists<C: ProcessContext>(zone: &ZoneTables<C>, record: RecordR
         })
 }
 
+#[derive(Default)]
+pub(super) struct PendingSignalWakes {
+    interrupts: Vec<RecordRef>,
+    wake_channels: Vec<Arc<WaitChannel>>,
+    fatal_signal_work: bool,
+}
+
+impl PendingSignalWakes {
+    fn is_empty(&self) -> bool {
+        self.interrupts.is_empty() && self.wake_channels.is_empty() && !self.fatal_signal_work
+    }
+}
+
+enum SignalWakeScope {
+    /// `kill()` just enqueued a process-directed signal: kick every member
+    /// that can take a deliverable signal (restricted to members not blocking
+    /// `sig` when a preferred member is named), plus publish the process wait
+    /// channel.
+    Enqueued(Option<carrick_signal_core::policy::Signal>),
+    /// A member retired with process-directed signals remaining (#3981):
+    /// re-offer them to every remaining live member that does not block one of
+    /// them, without disturbing members that block all remaining signals or
+    /// waking solely for unrelated signals.
+    ProcessPending(carrick_signal_core::SignalSet),
+}
+
+/// Collect eligible member interrupts and wait-channel wakes for a
+/// process-directed signal while `graph` is held. Shared by `kill()`,
+/// `retire_thread_identity()`, and `fold_host_receipts()` (#3981).
+#[inline(never)]
+fn collect_signal_member_wakes<'a, M: Clone, C: ProcessContext>(
+    graph: &Graph<'a, M, C>,
+    target_key: TaskKey,
+    target_signals: &NativeProcessSignals<'a, carrick_personality_linux::abi::signal::LinuxSiginfo>,
+    zone: &'a ZoneTables<C>,
+    scope: SignalWakeScope,
+    excluded: &[RecordRef],
+    wakes: &mut PendingSignalWakes,
+) {
+    let mut wake_target = false;
+    if let Ok(row) = graph.owner.task(target_key) {
+        let is_init = row.metadata().namespace_pid == 1;
+        row.native().resources().for_each_live_signal_member(
+            target_key,
+            zone,
+            |signal_record, zone_record, control| {
+                if excluded.contains(&signal_record)
+                    || zone_record.is_some_and(|record| excluded.contains(&record))
+                {
+                    return;
+                }
+                let mask = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+                    carrick_signal_core::SignalSet::from_bits(control.blocked().0),
+                );
+                let should_wake = match scope {
+                    SignalWakeScope::Enqueued(preferred_signal) => {
+                        wakes.fatal_signal_work |= target_signals
+                            .has_default_terminating_deliverable_with_init(
+                                signal_record,
+                                mask,
+                                is_init,
+                            );
+                        preferred_signal.is_none_or(|signal| !mask.contains(signal))
+                            && target_signals.has_deliverable_with_init(
+                                signal_record,
+                                mask,
+                                is_init,
+                            )
+                    }
+                    SignalWakeScope::ProcessPending(remaining) => {
+                        if graph.exiting_raw(&signal_record) {
+                            false
+                        } else {
+                            wakes.fatal_signal_work |= target_signals
+                                .has_default_terminating_process_pending_with_init(
+                                    remaining, mask, is_init,
+                                );
+                            target_signals
+                                .has_deliverable_process_pending_with_init(remaining, mask, is_init)
+                        }
+                    }
+                };
+                if should_wake {
+                    wake_target = true;
+                    if let Some(zone_record) = zone_record
+                        && !wakes.interrupts.contains(&zone_record)
+                    {
+                        wakes.interrupts.push(zone_record);
+                    }
+                }
+            },
+        );
+    }
+    if wake_target {
+        for channel in graph.pending.ipc_channels(&target_key) {
+            if !wakes
+                .wake_channels
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &channel))
+            {
+                wakes.wake_channels.push(channel);
+            }
+        }
+    }
+    let publish_process_channel = match scope {
+        SignalWakeScope::Enqueued(_) => true,
+        SignalWakeScope::ProcessPending(_) => wake_target,
+    };
+    if publish_process_channel
+        && let Some(channel) = graph
+            .owner
+            .task(target_key)
+            .ok()
+            .and_then(|t| t.native().resources().channel.clone())
+        && !wakes
+            .wake_channels
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &channel))
+    {
+        wakes.wake_channels.push(channel);
+    }
+}
+
 fn interrupt_member_wait<
     'a,
     M: Clone,
@@ -3700,11 +3823,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         &self,
         runtime: &NativeProcessRuntime<'a, M, C>,
         process: TaskKey,
-    ) {
+    ) -> PendingSignalWakes {
         let carrier = core::ptr::from_ref(runtime.zone).addr();
         let mut state = self.state.lock();
         let Some((_, keys)) = state.by_process.get(&(carrier, process)) else {
-            return;
+            return PendingSignalWakes::default();
         };
         // Only a published receipt can complete a member; the common entry
         // takes no graph lock.
@@ -3714,7 +3837,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .get(key)
                 .is_some_and(|member| member.control.host_retirement().is_some())
         }) {
-            return;
+            return PendingSignalWakes::default();
         }
         let Some(page) = runtime
             .graph
@@ -3724,7 +3847,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             .ok()
             .map(|row| row.native().resources().page)
         else {
-            return;
+            return PendingSignalWakes::default();
         };
         let completed: Vec<_> = keys
             .iter()
@@ -3741,8 +3864,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             })
             .collect();
         if completed.is_empty() {
-            return;
+            return PendingSignalWakes::default();
         }
+        let mut excluded: Vec<RecordRef> =
+            completed.iter().map(|(_, record, _, _)| *record).collect();
+        let mut wakes = PendingSignalWakes::default();
         let state = &mut *state;
         for (key, record, visible_tid, control_addr) in completed {
             // Prove the row exact before anything is retired. A row whose
@@ -3788,9 +3914,26 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                     }
                     keep
                 });
+                let mut remaining = carrick_signal_core::SignalSet::EMPTY;
+                let signals = resources.signals.clone();
                 for retired_record in retired_records {
                     resources.retire_record_cpu(retired_record, now);
-                    resources.signals.discard_thread_pending(retired_record);
+                    remaining =
+                        remaining.union(resources.signals.discard_thread_pending(retired_record));
+                    if !excluded.contains(&retired_record) {
+                        excluded.push(retired_record);
+                    }
+                }
+                if !remaining.is_empty() {
+                    collect_signal_member_wakes(
+                        &graph,
+                        process,
+                        &signals,
+                        runtime.zone,
+                        SignalWakeScope::ProcessPending(remaining),
+                        &excluded,
+                        &mut wakes,
+                    );
                 }
             }
             graph.retire_member_retained(&record);
@@ -3808,6 +3951,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .folded
                 .record(fold_marker::RingFoldMarker::of(process, record_key), lane);
         }
+        wakes
     }
 
     /// Entry-less members that owe a host receipt, each with the exact birth
@@ -4186,14 +4330,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     ) -> Result<Arc<NativeProcessRuntime<'a, M, C>>, NativeProcessError> {
         let binding = super::common_entry::execution_binding(current);
         let key = NativeExecutionKey::new(source.zone, binding, address)?;
-        let (runtime, process) = self
+        let runtime = self
             .state
             .lock()
             .members
             .get(&key)
-            .map(|member| (member.runtime.clone(), member.process))
+            .map(|member| member.runtime.clone())
             .ok_or(NativeProcessError::Stale)?;
-        self.fold_host_receipts(&runtime, process);
         Ok(runtime)
     }
 
@@ -6699,6 +6842,12 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             service_phase: NativeServicePhase::Unspecified,
             exit_venue: service::EntryExitVenue::DirectCarrierExit,
         });
+        let fold_wakes = registry.fold_host_receipts(self, process);
+        if !fold_wakes.is_empty()
+            && let Err(error) = entry.publish_signal_wakes(fold_wakes)
+        {
+            entry.run_failure = Some(error.run_failure_reason().at_caller());
+        }
         // Every registered entry, on either ISA, imports the standard
         // signals an in-zone host completion admitted on its control before
         // it serves or resumes anything: the one carrier-to-native transfer.
@@ -7531,6 +7680,27 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .map_err(|e| carrick_syscall_abi::LinuxErrno::new(-e.errno() as i32))?;
         }
         Ok(())
+    }
+
+    fn publish_signal_wakes(&mut self, wakes: PendingSignalWakes) -> Result<(), NativeFailure> {
+        if wakes.fatal_signal_work {
+            self.current.linux.mark_native_signal_work();
+        }
+        for record in wakes.interrupts {
+            self.interrupt_signal_record(record);
+        }
+        let mut first_error = None;
+        for channel in wakes.wake_channels {
+            if let Err(error) = self.publish_channel(&channel)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // Dependency: owned interrupt cancellation. Parked object operations retain
@@ -14164,7 +14334,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 let resources = task.native_mut().resources_mut();
                 let now = live_cpu_now(resources.zone);
                 resources.retire_record_cpu(*record, now);
-                resources.signals.discard_thread_pending(*record);
+                let _ = resources.signals.discard_thread_pending(*record);
                 resources.interrupted_child_waits.remove(record);
                 resources.pending_signal_deliveries.remove(record);
             }
@@ -14190,7 +14360,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 // registry rows (#4022): settle on that fold.
                 registry.settle_folded(self.runtime, self.key, self.record);
             }
-            for record in retired {
+            for &record in &retired {
                 if registry.unregister_member(self.runtime, self.key, record)
                     == MemberUnregister::Inconsistent
                 {
@@ -14202,6 +14372,32 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         self.clear_thread_stock_wait();
         drop(self._control_custody.take());
         let mut graph = self.runtime.graph.lock();
+        // Re-offer remaining process-directed signals after `unregister_member`
+        // removed this member from `state.members`, so no signal enqueued by a
+        // single-target producer (`serve_process_alarms`, `admit_external_event`)
+        // before unregistration can be stranded without waking an eligible
+        // surviving sibling (#3981).
+        let mut reoffer_wakes = PendingSignalWakes::default();
+        if !retired.is_empty()
+            && let Ok(task) = graph.owner.task(self.key)
+        {
+            let signals = task.native().resources().signals().clone();
+            let remaining = signals.process_pending_set();
+            if !remaining.is_empty() {
+                if !retired.contains(&self.record) {
+                    retired.push(self.record);
+                }
+                collect_signal_member_wakes(
+                    &graph,
+                    self.key,
+                    &signals,
+                    self.source.zone,
+                    SignalWakeScope::ProcessPending(remaining),
+                    &retired,
+                    &mut reoffer_wakes,
+                );
+            }
+        }
         let leader = graph
             .owner
             .task(self.key)
@@ -14215,6 +14411,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 leader,
                 thread_stock::StockGrowth::Within,
             )
+        {
+            self.run_failure = Some(error.run_failure_reason().at_caller());
+        }
+        drop(graph);
+        if !reoffer_wakes.is_empty()
+            && let Err(error) = self.publish_signal_wakes(reoffer_wakes)
         {
             self.run_failure = Some(error.run_failure_reason().at_caller());
         }
@@ -15584,68 +15786,30 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             )
         });
 
-        let mut wake_channels = Vec::new();
-        let mut interrupts = Vec::new();
-        let mut fatal_signal_work = signal == carrick_signal_core::policy::Signal::KILL;
+        let mut wakes = PendingSignalWakes {
+            fatal_signal_work: signal == carrick_signal_core::policy::Signal::KILL,
+            ..PendingSignalWakes::default()
+        };
+        let preferred_signal = preferred_member.is_some().then_some(signal);
         for (target_key, target_signals, _) in targets {
-            let mut wake_target = false;
             // kill() is process-directed: the signal sits in the process inbox
             // and every member that could take it is kicked, whichever tid
             // was named. If one stops being eligible before its checkpoint
             // (blocks the signal, exits), another kicked member still takes it.
             let _ = target_signals.enqueue(target_key, signal, Some(info));
-            if let Ok(row) = graph.owner.task(target_key) {
-                row.native().resources().for_each_live_signal_member(
-                    target_key,
-                    self.source.zone,
-                    |signal_record, zone_record, control| {
-                        let mask = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
-                            carrick_signal_core::SignalSet::from_bits(control.blocked().0),
-                        );
-                        fatal_signal_work |= target_signals
-                            .has_default_terminating_deliverable_with_init(
-                                signal_record,
-                                mask,
-                                row.metadata().namespace_pid == 1,
-                            );
-                        if (preferred_member.is_none() || !mask.contains(signal))
-                            && target_signals.has_deliverable_with_init(
-                                signal_record,
-                                mask,
-                                row.metadata().namespace_pid == 1,
-                            )
-                        {
-                            wake_target = true;
-                            if let Some(zone_record) = zone_record {
-                                interrupts.push(zone_record);
-                            }
-                        }
-                    },
-                );
-            }
-            if wake_target {
-                wake_channels.extend(graph.pending.ipc_channels(&target_key));
-            }
-            if let Some(channel) = graph
-                .owner
-                .task(target_key)
-                .ok()
-                .and_then(|t| t.native().resources().channel.clone())
-            {
-                wake_channels.push(channel);
-            }
+            collect_signal_member_wakes(
+                &graph,
+                target_key,
+                &target_signals,
+                self.source.zone,
+                SignalWakeScope::Enqueued(preferred_signal),
+                &[],
+                &mut wakes,
+            );
         }
         drop(graph);
-        if fatal_signal_work {
-            self.current.linux.mark_native_signal_work();
-        }
-        for record in interrupts {
-            self.interrupt_signal_record(record);
-        }
-        for channel in wake_channels {
-            self.publish_channel(&channel)
-                .map_err(|error| carrick_syscall_abi::LinuxErrno::new(-error.errno() as i32))?;
-        }
+        self.publish_signal_wakes(wakes)
+            .map_err(|error| carrick_syscall_abi::LinuxErrno::new(-error.errno() as i32))?;
         Ok(())
     }
 
