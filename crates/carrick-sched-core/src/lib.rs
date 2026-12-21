@@ -2073,6 +2073,85 @@ pub struct ZoneSlot {
     /// Exact released execution, independent of reusable records. The slot's
     /// execution owner publishes it; the host authenticates at a CPU stop.
     terminal: [AtomicU64; 4],
+    /// Seqlock guarding `(retained_home_id, retained_home_incarnation)` (even
+    /// = stable, odd = writer active). Appended so offsets 0..128 stay fixed.
+    retained_home_seq: AtomicU32,
+    /// Retained home marker ([`HomeRetention`], #4225, #4258): `NIL` for none,
+    /// [`RETAIN_FIRST_REGISTRATION`] while awaiting the first ring registration,
+    /// else the record id paired with `retained_home_incarnation`.
+    retained_home_id: AtomicU32,
+    /// Incarnation of `retained_home_id` when it names a [`RecordRef`]; 0
+    /// otherwise.
+    retained_home_incarnation: AtomicU64,
+}
+
+/// Retained-home marker value while the loaded thread has no registered ring
+/// record yet: its first native-owned home becomes the retained one.
+const RETAIN_FIRST_REGISTRATION: u32 = u32::MAX;
+const _: () = assert!(ZONE_RECORDS < RETAIN_FIRST_REGISTRATION as usize);
+
+/// What a host load asks its slot to keep as home across entries (#4225, #4258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeRetention {
+    /// The loaded thread's registered, native-owned ring record.
+    Registered(RecordRef),
+    /// The loaded thread has no ring record yet: keep the home its first
+    /// ring registration marks native-owned.
+    FirstRegistration,
+}
+
+/// A slot's retained home ([`ZoneSlot::retained_home`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedHome {
+    None,
+    AwaitingRegistration,
+    Record(RecordRef),
+}
+
+/// Whether the process exit cancellation word holds a published terminal
+/// (`ProcessCancellation::is_terminal`, #4258 edge 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedHomeTerminal {
+    Clear,
+    Published,
+}
+
+impl RetainedHomeTerminal {
+    pub const fn from_published(published: bool) -> Self {
+        if published {
+            Self::Published
+        } else {
+            Self::Clear
+        }
+    }
+}
+
+/// Why [`ZoneTables::retain_home`] or [`ZoneTables::refresh_retained_home`]
+/// refused a home (#4225, #4258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedHomeRefusal {
+    /// The record was freed or reused since the caller named it.
+    Stale,
+    /// The record is not the ring's (a host-owned lane record).
+    NotNativeOwned,
+    /// The record is parked, queued, switched in or handed back (not at rest).
+    Claimed,
+    /// Another slot, or a record already on this one, holds the home.
+    Homed,
+    /// The slot's retained-home marker does not name this exact record, or the
+    /// record is not homed at rest on this slot.
+    NotRestingRetainedHome,
+    /// The incoming identity names a different tid, serial or mm than the
+    /// retained home.
+    IdentityMismatch,
+    /// The incoming identity's execution generation is lower than the
+    /// retained home's.
+    GenerationRegressed,
+    /// The process exit cancellation word holds a published terminal.
+    Terminal,
+    /// A retaining publication supplied no lifecycle page to inspect for
+    /// published terminal state.
+    MissingLifecyclePage,
 }
 
 /// The bit of [`ZoneSlot`]'s drive word set while its driver waits on the
@@ -2216,6 +2295,89 @@ impl ZoneSlot {
     /// The record of the host-loaded thread, if EL1 parked it.
     pub fn host_record(&self) -> Option<RecordId> {
         RecordId::from_raw(self.host_record.load(Ordering::Acquire))
+    }
+
+    fn lock_retained_home(&self) -> u32 {
+        loop {
+            let seq = self.retained_home_seq.load(Ordering::Acquire);
+            if seq & 1 == 0
+                && self
+                    .retained_home_seq
+                    .compare_exchange_weak(
+                        seq,
+                        seq.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                // Order the marker writes after the odd seqlock sequence is visible.
+                core::sync::atomic::fence(Ordering::Release);
+                return seq;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn unlock_retained_home(&self, old_even_seq: u32) {
+        self.retained_home_seq
+            .store(old_even_seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read_retained_home_unlocked(&self) -> RetainedHome {
+        match self.retained_home_id.load(Ordering::Relaxed) {
+            NIL => RetainedHome::None,
+            RETAIN_FIRST_REGISTRATION => RetainedHome::AwaitingRegistration,
+            raw => RecordId::from_raw(raw).map_or(RetainedHome::None, |id| {
+                RetainedHome::Record(RecordRef {
+                    id,
+                    incarnation: self.retained_home_incarnation.load(Ordering::Relaxed),
+                })
+            }),
+        }
+    }
+
+    fn write_retained_home_unlocked(&self, value: RetainedHome) {
+        let (id, incarnation) = match value {
+            RetainedHome::None => (NIL, 0),
+            RetainedHome::AwaitingRegistration => (RETAIN_FIRST_REGISTRATION, 0),
+            RetainedHome::Record(record) => (record.id.raw(), record.incarnation),
+        };
+        self.retained_home_id.store(id, Ordering::Relaxed);
+        self.retained_home_incarnation
+            .store(incarnation, Ordering::Relaxed);
+    }
+
+    fn set_retained_home(&self, value: RetainedHome) {
+        let seq = self.lock_retained_home();
+        self.write_retained_home_unlocked(value);
+        self.unlock_retained_home(seq);
+    }
+
+    fn clear_retained_home_if_record(&self, record: RecordRef) -> bool {
+        let seq = self.lock_retained_home();
+        let matched = self.read_retained_home_unlocked() == RetainedHome::Record(record);
+        if matched {
+            self.write_retained_home_unlocked(RetainedHome::None);
+        }
+        self.unlock_retained_home(seq);
+        matched
+    }
+
+    /// The home the last host load retained here (#4225, #4258).
+    pub fn retained_home(&self) -> RetainedHome {
+        loop {
+            let seq = self.retained_home_seq.load(Ordering::Acquire);
+            if seq & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let value = self.read_retained_home_unlocked();
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.retained_home_seq.load(Ordering::Relaxed) == seq {
+                return value;
+            }
+        }
     }
 
     pub fn state(&self) -> SlotState {
@@ -2512,6 +2674,8 @@ pub struct ZoneCounters {
     /// Host `GroupStop`/`Control` claims refused for a native-owned record
     /// holding no host zone-wait continuation (§2.1 rule 1, L7b.3a).
     pub native_host_claim_refusals: AtomicU64,
+    /// Home-retention or retained-home refresh refusals (#4225, #4258).
+    pub retained_home_refusals: AtomicU64,
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -6709,9 +6873,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// never published (a park or preemption that could not complete).
     pub fn discard_unpublished(&self, slot: SlotId, record: RecordId) {
         let s = self.slot(slot);
+        let exact = self.record_ref(record);
         if s.host_record.load(Ordering::Acquire) == record.raw() {
             s.host_record.store(NIL, Ordering::Release);
         }
+        s.clear_retained_home_if_record(exact);
         self.record(record).home.store(0, Ordering::Release);
         self.free_record(record);
     }
@@ -7743,10 +7909,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             }
             return None;
         }
+        let exact = self.record_ref(record);
         s.current.store(NIL, Ordering::Release);
         if s.host_record.load(Ordering::Acquire) == record.raw() {
             s.host_record.store(NIL, Ordering::Release);
         }
+        s.clear_retained_home_if_record(exact);
         if owned {
             self.free_record(record);
         }
@@ -7769,7 +7937,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let s = self.slot(slot);
         let rec = self.record(record);
         rec.set_affinity(affinity);
-        let owned = self.timers.owned(self.record_ref(record));
+        let exact = self.record_ref(record);
+        let owned = self.timers.owned(exact);
         let timer = owned
             .filter(|ticket| {
                 matches!(ticket.slot, timer_index::Serving::SlotTimer(_))
@@ -7786,8 +7955,181 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let _ =
             s.host_record
                 .compare_exchange(record.raw(), NIL, Ordering::AcqRel, Ordering::Acquire);
+        // A retained home leaves with its record; the next load retains it again.
+        s.clear_retained_home_if_record(exact);
         rec.home.store(0, Ordering::Release);
         timer
+    }
+
+    /// Reinstall `retention` as `slot`'s host home right after
+    /// [`Self::reset_slot`], for a host load of the thread that owns it
+    /// (#4225, #4258). Refused (and counted in
+    /// [`ZoneCounters::retained_home_refusals`]) when a terminal is published,
+    /// or unless `Registered(record)` names that exact incarnation,
+    /// native-owned, unclaimed, and homed on no other slot.
+    pub fn retain_home(
+        &self,
+        slot: SlotId,
+        retention: HomeRetention,
+        terminal: RetainedHomeTerminal,
+    ) -> Result<(), RetainedHomeRefusal> {
+        let result = self.try_retain_home(slot, retention, terminal);
+        if result.is_err() {
+            self.counters
+                .retained_home_refusals
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn try_retain_home(
+        &self,
+        slot: SlotId,
+        retention: HomeRetention,
+        terminal: RetainedHomeTerminal,
+    ) -> Result<(), RetainedHomeRefusal> {
+        if terminal == RetainedHomeTerminal::Published {
+            return Err(RetainedHomeRefusal::Terminal);
+        }
+        let s = self.slot(slot);
+        let record = match retention {
+            HomeRetention::FirstRegistration => {
+                if s.current.load(Ordering::Acquire) != NIL
+                    || s.host_record.load(Ordering::Acquire) != NIL
+                {
+                    return Err(RetainedHomeRefusal::Homed);
+                }
+                s.set_retained_home(RetainedHome::AwaitingRegistration);
+                return Ok(());
+            }
+            HomeRetention::Registered(record) => record,
+        };
+        let rec = self.record(record.id);
+        if rec.incarnation() != record.incarnation {
+            return Err(RetainedHomeRefusal::Stale);
+        }
+        if !rec.is_native_owned() {
+            return Err(RetainedHomeRefusal::NotNativeOwned);
+        }
+        if rec.claim() != Claim::Free {
+            return Err(RetainedHomeRefusal::Claimed);
+        }
+        if rec.home().is_some_and(|home| home != slot)
+            || s.current.load(Ordering::Acquire) != NIL
+            || s.host_record.load(Ordering::Acquire) != NIL
+        {
+            return Err(RetainedHomeRefusal::Homed);
+        }
+        rec.home.store(slot.plus_one(), Ordering::Release);
+        s.host_record.store(record.id.raw(), Ordering::Release);
+        s.set_retained_home(RetainedHome::Record(record));
+        Ok(())
+    }
+
+    /// Whether `record` is `slot`'s retained home at rest (#4225, #4258): the
+    /// exact retained `RecordRef`, live incarnation, homed on `slot`,
+    /// unclaimed (not parked, queued, switched in or handed back), and not
+    /// `slot`'s current record. An exit then belongs to the loaded thread.
+    pub fn is_resting_retained_home(&self, slot: SlotId, record: RecordRef) -> bool {
+        let s = self.slot(slot);
+        let rec = self.record(record.id);
+        s.retained_home() == RetainedHome::Record(record)
+            && rec.incarnation() == record.incarnation
+            && s.host_record.load(Ordering::Acquire) == record.id.raw()
+            && rec.home() == Some(slot)
+            && rec.claim() == Claim::Free
+            && s.current.load(Ordering::Acquire) & !SWITCHED_WAKE != record.id.raw()
+    }
+
+    /// EL1, entering on `slot` with its resting retained home `record`
+    /// (#4225, #4258 edge 6): renew the record's execution identity from the
+    /// loaded task after validating terminal state, incarnation, native
+    /// ownership, resting state, matching `(tid, serial, mm)`, and monotonic
+    /// `generation`. Every refusal is counted in
+    /// [`ZoneCounters::retained_home_refusals`].
+    pub fn refresh_retained_home(
+        &self,
+        slot: SlotId,
+        record: RecordRef,
+        identity: ThreadIdentity,
+        terminal: RetainedHomeTerminal,
+    ) -> Result<(), RetainedHomeRefusal> {
+        let result = self.try_refresh_retained_home(slot, record, identity, terminal);
+        if result.is_err() {
+            self.counters
+                .retained_home_refusals
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn try_refresh_retained_home(
+        &self,
+        slot: SlotId,
+        record: RecordRef,
+        identity: ThreadIdentity,
+        terminal: RetainedHomeTerminal,
+    ) -> Result<(), RetainedHomeRefusal> {
+        if terminal == RetainedHomeTerminal::Published {
+            return Err(RetainedHomeRefusal::Terminal);
+        }
+        let s = self.slot(slot);
+        let rec = self.record(record.id);
+        if rec.incarnation() != record.incarnation {
+            return Err(RetainedHomeRefusal::Stale);
+        }
+        if !rec.is_native_owned() {
+            return Err(RetainedHomeRefusal::NotNativeOwned);
+        }
+        if rec.claim() != Claim::Free {
+            return Err(RetainedHomeRefusal::Claimed);
+        }
+        if s.retained_home() != RetainedHome::Record(record)
+            || s.host_record.load(Ordering::Acquire) != record.id.raw()
+            || rec.home() != Some(slot)
+            || s.current.load(Ordering::Acquire) & !SWITCHED_WAKE == record.id.raw()
+        {
+            return Err(RetainedHomeRefusal::NotRestingRetainedHome);
+        }
+        let current = rec.identity();
+        if identity.tid != current.tid
+            || identity.serial != current.serial
+            || identity.mm != current.mm
+        {
+            return Err(RetainedHomeRefusal::IdentityMismatch);
+        }
+        if identity.generation < current.generation {
+            return Err(RetainedHomeRefusal::GenerationRegressed);
+        }
+        rec.set_identity(identity);
+        Ok(())
+    }
+
+    /// EL1, at the end of an entry that did not park: whether `slot` keeps
+    /// its home `record` (#4225, #4258). A retained record stays; while the
+    /// slot awaits its first registration, a home the entry registered
+    /// native-owned becomes the retained record.
+    pub fn keeps_retained_home(&self, slot: SlotId, record: RecordRef) -> bool {
+        let s = self.slot(slot);
+        let rec = self.record(record.id);
+        let seq = s.lock_retained_home();
+        let kept = match s.read_retained_home_unlocked() {
+            RetainedHome::None => false,
+            RetainedHome::AwaitingRegistration => {
+                if rec.incarnation() == record.incarnation
+                    && rec.is_native_owned()
+                    && s.host_record.load(Ordering::Acquire) == record.id.raw()
+                {
+                    s.write_retained_home_unlocked(RetainedHome::Record(record));
+                    true
+                } else {
+                    false
+                }
+            }
+            RetainedHome::Record(retained) => retained == record,
+        };
+        s.unlock_retained_home(seq);
+        kept
     }
 
     /// Reset `slot` when the host loads a thread on it (nothing switched in);
@@ -7804,6 +8146,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.terminal[0].store(0, Ordering::Release);
         s.current.store(NIL, Ordering::Release);
         s.host_record.store(NIL, Ordering::Release);
+        s.set_retained_home(RetainedHome::None);
 
         // The slot may name another vCPU now (a new mailbox lease): what EL1
         // armed on the old one says nothing about this one's timer.
@@ -9652,6 +9995,9 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneSlot {
                 resched_owed: _,
                 drive: _,
                 terminal: _,
+                retained_home_seq: _,
+                retained_home_id: _,
+                retained_home_incarnation: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9739,6 +10085,21 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneSlot {
             base_offset + ::core::mem::offset_of!(Self, terminal) as u64,
             sink,
         );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_seq,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_id,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_id) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_incarnation,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_incarnation) as u64,
+            sink,
+        );
     }
 }
 
@@ -9793,6 +10154,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 bucket_contentions: _,
                 native_member_forward_refusals: _,
                 native_host_claim_refusals: _,
+                retained_home_refusals: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9998,6 +10360,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.native_host_claim_refusals,
             base_offset + ::core::mem::offset_of!(Self, native_host_claim_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_refusals,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_refusals) as u64,
             sink,
         );
     }
@@ -10332,9 +10699,14 @@ mod layout_manifest {
 
     #[test]
     fn affinity_alias_preserves_slot_layout() {
-        assert_eq!((size_of::<ZoneSlot>(), align_of::<ZoneSlot>()), (128, 64));
+        // Offsets 0..128 are unchanged; retained_home (seqlock + RecordRef)
+        // appends at 128..144, growing ZoneSlot by one 64-byte line.
+        assert_eq!((size_of::<ZoneSlot>(), align_of::<ZoneSlot>()), (192, 64));
         field!(ZoneSlot, affinity_source, AtomicU64, 40, 8, 8);
         field!(ZoneSlot, affinity, AtomicU64, 64, 8, 8);
+        field!(ZoneSlot, retained_home_seq, AtomicU32, 128, 4, 4);
+        field!(ZoneSlot, retained_home_id, AtomicU32, 132, 4, 4);
+        field!(ZoneSlot, retained_home_incarnation, AtomicU64, 136, 8, 8);
     }
 
     #[test]

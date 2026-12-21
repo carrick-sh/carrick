@@ -597,10 +597,33 @@ pub(super) fn process_record_for_call(
     task: &CurrentTask,
     entry: carrick_sched_core::Aarch64EntryContext<'_>,
     ttbr0: u64,
+    page: &ThreadLifecyclePage,
     control: &ThreadControlSlot,
 ) -> Result<RecordId, NativeProcessError> {
     let lane = source.zone.slot(source.slot);
-    let existing = lane.current().or_else(|| lane.host_record());
+    let current = lane.current();
+    let existing = current.or_else(|| lane.host_record());
+    if current.is_none()
+        && let carrick_sched_core::RetainedHome::Record(retained) = lane.retained_home()
+    {
+        // A resting retained home (#4225, #4258 edge 6) renews its execution
+        // identity from the loaded task only after validating incarnation,
+        // resting state, tid/serial/mm, monotonic generation, and terminal.
+        let terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
+            carrick_el1_abi::Lifecycle::process_exit_custody(page)
+                .cancellation()
+                .is_some_and(carrick_core::terminal::ProcessCancellation::is_terminal),
+        );
+        source
+            .zone
+            .refresh_retained_home(
+                source.slot,
+                retained,
+                crate::sched::identity_of(task, lane.affinity()),
+                terminal,
+            )
+            .map_err(|_| NativeProcessError::Stale)?;
+    }
     if let Some(record) = existing
         && unsafe { source.zone.record(record).ctx_mut() }
             .address_context()
@@ -766,9 +789,17 @@ struct AdmissionHome {
 impl Drop for AdmissionHome {
     fn drop(&mut self) {
         let owned = self.source.zone.record(self.record.id);
+        // A home the host load retained (#4225, #4258) stays the slot's across
+        // entries; only that publication sets the marker, so every other lane
+        // discards as before.
+        let retained = self
+            .source
+            .zone
+            .keeps_retained_home(self.source.slot, self.record);
         // A genuine park/switch owns its publication; a retired/reused record
         // is somebody else's custody. Neither may be undone by this entry.
-        if owned.incarnation() == self.record.incarnation
+        if !retained
+            && owned.incarnation() == self.record.incarnation
             && owned.claim() == carrick_sched_core::Claim::Free
             && owned.home() == Some(self.source.slot)
             && !owned.holds_custody()
@@ -880,7 +911,7 @@ fn with_process_entry<X: ForkStockCrossing>(
     site: carrick_el1_abi::ProcessEntrySite,
     dispatch: &mut dyn FnMut(&mut AdmittedProcessEntry<'_, X>),
 ) -> Result<(), NativeProcessError> {
-    let record = process_record_for_call(source, task, entry, ttbr0, control)?;
+    let record = process_record_for_call(source, task, entry, ttbr0, page, control)?;
     let _home = AdmissionHome {
         source,
         record: source.zone.record_ref(record),
