@@ -1396,15 +1396,20 @@ pub(crate) fn thread_syscall_by_zone_record(
 }
 
 /// Resolve the authenticated live identity and guest-visible IDs of `record`.
-/// Uses `owner`'s carrier-scoped zone (or `kernel.carrier_zone()`) when bound;
-/// returns `None` if no carrier retains a supervisor metadata resolver.
+/// Uses the ARM carrier's per-kernel `ZoneNamespaceSource` when `zone_tables()`
+/// serves, or `owner`'s carrier-scoped zone (or `kernel.carrier_zone()`) on
+/// x86 CPL0. Returns `None` if no carrier retains a supervisor metadata
+/// resolver.
 pub(crate) fn record_visible_match(
     kernel: &crate::kernel::Kernel,
     owner: Option<&crate::el1_ipc::HostIpc>,
     record: RecordRef,
 ) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
-    if zone_tables().is_some() {
-        return None;
+    if let Some(zone) = zone_tables() {
+        let resolver = kernel.zone_namespace()?;
+        return zone.record_namespace_match(record, |control_slot, lifecycle_page| {
+            resolver.record_namespace_ids(control_slot, lifecycle_page)
+        });
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
@@ -1425,8 +1430,16 @@ pub(crate) fn find_record_by_visible_tid(
     required_mm: Option<u64>,
     prefer_leader: bool,
 ) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
-    if zone_tables().is_some() {
-        return None;
+    if let Some(zone) = zone_tables() {
+        let resolver = kernel.zone_namespace()?;
+        return zone.find_record_by_namespace_member(
+            visible_tid,
+            required_mm,
+            prefer_leader,
+            |control_slot, lifecycle_page| {
+                resolver.record_namespace_ids(control_slot, lifecycle_page)
+            },
+        );
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
@@ -1447,10 +1460,19 @@ pub(crate) fn mm_visible_tids(
     mm: u64,
 ) -> Vec<u32> {
     let mut tids = Vec::new();
-    if zone_tables().is_none()
-        && let Some(carrier) = owner
-            .and_then(|owner| owner.carrier_zone())
-            .or_else(|| kernel.carrier_zone())
+    if let Some(zone) = zone_tables() {
+        if let Some(resolver) = kernel.zone_namespace() {
+            zone.for_each_mm_namespace_id(
+                mm,
+                |control_slot, lifecycle_page| {
+                    resolver.record_namespace_ids(control_slot, lifecycle_page)
+                },
+                |matched| tids.push(matched.member.get()),
+            );
+        }
+    } else if let Some(carrier) = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone())
     {
         carrier.zone().for_each_mm_namespace_id(
             mm,
@@ -1471,15 +1493,15 @@ pub(crate) fn record_tid(
     owner: Option<&crate::el1_ipc::HostIpc>,
     record: RecordRef,
 ) -> Option<u32> {
-    if let Some(zone) = zone_tables() {
-        let rec = zone.live(record)?;
-        return u32::try_from(rec.identity().tid).ok().filter(|&id| id != 0);
-    }
-    let carrier = owner
-        .and_then(|owner| owner.carrier_zone())
-        .or_else(|| kernel.carrier_zone())?;
-    let rec = carrier.zone().live(record)?;
-    u32::try_from(rec.identity().tid).ok().filter(|&id| id != 0)
+    let key = if let Some(zone) = zone_tables() {
+        thread_key_in(zone, record)?
+    } else {
+        let carrier = owner
+            .and_then(|owner| owner.carrier_zone())
+            .or_else(|| kernel.carrier_zone())?;
+        thread_key_in(carrier.zone(), record)?
+    };
+    u32::try_from(key.tid.raw()).ok()
 }
 
 /// Check whether two live zone TIDs belong to the same address space (used to
@@ -1493,8 +1515,8 @@ pub(crate) fn records_share_mm(
     if pid == tid {
         return true;
     }
-    fn mm_of<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        zone: &carrick_sched_core::ZoneTables<C>,
+    fn mm_of<Ctx: Copy + Send + Sync + zerocopy::FromZeros>(
+        zone: &carrick_sched_core::ZoneTables<Ctx>,
         tid: u64,
     ) -> Option<u64> {
         for raw in 1..carrick_sched_core::ZONE_RECORDS as u32 {
@@ -1524,8 +1546,8 @@ pub(crate) fn records_share_mm(
     })
 }
 
-fn retry_zone_observation<C: Copy + Send + Sync + zerocopy::FromZeros>(
-    wait: &impl LockWait<C>,
+fn retry_zone_observation<Ctx: Copy + Send + Sync + zerocopy::FromZeros>(
+    wait: &impl LockWait<Ctx>,
     mut probe: impl FnMut() -> Result<
         carrick_sched_core::ZoneSyscallObservation,
         carrick_sched_core::ParkedSnapshotBusy,
@@ -1545,7 +1567,13 @@ fn retry_zone_observation<C: Copy + Send + Sync + zerocopy::FromZeros>(
 
 /// The kernel thread a record names.
 pub fn thread_key_of(record: RecordRef) -> Option<crate::kernel::ThreadKey> {
-    let zone = zone().or_else(zone_tables)?;
+    thread_key_in(zone().or_else(zone_tables)?, record)
+}
+
+fn thread_key_in<Ctx: Copy + Send + Sync + zerocopy::FromZeros>(
+    zone: &carrick_sched_core::ZoneTables<Ctx>,
+    record: RecordRef,
+) -> Option<crate::kernel::ThreadKey> {
     let rec = zone.live(record)?;
     let identity = rec.identity();
     let tid = i32::try_from(identity.tid).ok()?;

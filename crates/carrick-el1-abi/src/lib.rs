@@ -5009,7 +5009,7 @@ pub use carrick_sched_core::{
     HostPlacement, HostTransfer, LockWait, OwedPasses, ParkedContextRead, RecordId, RecordRef,
     Requeue, RetainedHome, RetainedHomeRefusal, RetainedHomeTerminal, ServiceHead, SlotDrain,
     SlotId, SlotState, SwitchedIn, ThreadCtx, ThreadIdentity, WakeEffects, WakeRecord, Waker,
-    ZONE_SLOTS,
+    ZONE_SLOTS, ZoneNamespaceIds, ZoneNamespaceSource,
 };
 
 /// The ARM guest and its carrier share one record context type. Every zone

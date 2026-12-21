@@ -2362,16 +2362,24 @@ where
         // The first load's `Bind` admission imports the root's reservation
         // root through this carrier's provider, as an HVF binding installs
         // it: without one, EL1 never admits the root and refuses its BIND.
+        let retained_metadata = engine
+            .backend()
+            .retained_metadata()
+            .map_err(|e| carrier_failed(format!("retain the soft carrier's EL1 region: {e:?}")))?;
         dispatcher
             .install_reservation_provider(Arc::new(CarrierReservations::new(
-                engine.backend().retained_metadata().map_err(|e| {
-                    carrier_failed(format!("retain the soft carrier's EL1 region: {e:?}"))
-                })?,
+                retained_metadata.clone(),
             )))
             .map_err(|e| {
                 carrier_failed(format!(
                     "install the soft carrier's reservation provider: {e:?}"
                 ))
+            })?;
+        root_ctx
+            .kernel()
+            .bind_zone_namespace(Arc::new(retained_metadata))
+            .map_err(|_| {
+                carrier_failed("soft carrier zone namespace resolver is already bound".to_owned())
             })?;
         // EL1 admits the root against the zone's own PID namespace and
         // issuers: hand the kernel's births to them before the first entry,

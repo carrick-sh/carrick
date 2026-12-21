@@ -511,6 +511,63 @@ impl CarrierMetadataAccess {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_sched_core::ZoneNamespaceSource for CarrierMetadataAccess {
+    fn record_namespace_ids(
+        &self,
+        control_slot: u64,
+        lifecycle_page: u64,
+    ) -> Option<carrick_sched_core::ZoneNamespaceIds> {
+        if self.carrier.custody.live_generation() != Some(self.generation) {
+            return None;
+        }
+        let region = retained_abi_region(&self.carrier.custody)?;
+        let (control_ptr, _control_pin) =
+            native_service::retain_ring_record::<carrick_el1_abi::ThreadControlSlot>(
+                &self.carrier.custody,
+                region,
+                carrick_guest_arch::KernelVa::new(control_slot),
+            )
+            .ok()?;
+        if !control_ptr.as_ptr().is_aligned()
+            || self.carrier.custody.live_generation() != Some(self.generation)
+        {
+            return None;
+        }
+        // SAFETY: `retain_ring_record` proved bounds and retained backing for
+        // `control_ptr` (held live by `_control_pin` or the retained ABI
+        // region), alignment was verified above, and `visible_tid` does only
+        // an acquire atomic load.
+        let member = unsafe { control_ptr.as_ref() }
+            .visible_tid()
+            .and_then(core::num::NonZeroU32::new)?;
+        let group = (lifecycle_page != 0)
+            .then(|| {
+                let (page_ptr, _page_pin) =
+                    native_service::retain_ring_record::<carrick_el1_abi::ThreadLifecyclePage>(
+                        &self.carrier.custody,
+                        region,
+                        carrick_guest_arch::KernelVa::new(lifecycle_page),
+                    )
+                    .ok()?;
+                if !page_ptr.as_ptr().is_aligned()
+                    || self.carrier.custody.live_generation() != Some(self.generation)
+                {
+                    return None;
+                }
+                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
+                unsafe { page_ptr.as_ref() }
+                    .root_identity()
+                    .map(|id| id.pid())
+            })
+            .flatten();
+        if self.carrier.custody.live_generation() != Some(self.generation) {
+            return None;
+        }
+        Some(carrick_sched_core::ZoneNamespaceIds { member, group })
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl carrick_aarch64::persistent::Aarch64CarrierMetadata for CarrierMetadataAccess {
     fn carrier_identity(&self) -> core::num::NonZeroU64 {
         self.carrier.custody.transfer_carrier

@@ -2880,7 +2880,11 @@ fn linux_tid_from_u32(raw: u32) -> Option<crate::kernel::LinuxTid> {
 
 fn task_id_from_u32(raw: u32) -> Option<crate::kernel::TaskId> {
     let signed = i32::try_from(raw).ok()?;
-    carrick_personality_linux::identity::task_id_from_linux_pid(signed).ok()
+    if signed <= 0 {
+        return None;
+    }
+    let nonzero = std::num::NonZeroI32::new(signed)?;
+    Some(crate::kernel::TaskId::from_registry_allocation(nonzero))
 }
 
 fn find_registry_thread(
