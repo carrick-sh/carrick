@@ -38,8 +38,9 @@
 //!   fit inside the wall bound.
 //! - The run's correctness checks never depend on `d`.
 
+use carrick_portable::{HostProcessId, process_exit_fd};
 use std::io::{BufRead, BufReader, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -364,11 +365,9 @@ fn cpu_ms(clock: libc::clockid_t) -> f64 {
 /// Wait up to `timeout` for `child` to exit, without reaping it.
 pub fn exits_within(child: &Child, timeout: Duration) -> bool {
     let pid = libc::pid_t::try_from(child.id()).expect("child pid");
-    // SAFETY: pidfd_open(2) takes a pid and flags and returns a new descriptor.
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    assert!(raw >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
-    // SAFETY: `raw` was just returned to this caller, which owns it.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    let pidfd = HostProcessId::from_native(pid)
+        .and_then(process_exit_fd)
+        .expect("watch the child for exit");
     let deadline = Instant::now() + timeout;
     loop {
         let mut exited = libc::pollfd {

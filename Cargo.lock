@@ -375,6 +375,7 @@ dependencies = [
  "carrick-kernel",
  "carrick-mem",
  "carrick-personality-linux",
+ "carrick-portable",
  "carrick-runtime",
  "carrick-softcpu-aarch64",
  "carrick-softcpu-aarch64-host",
