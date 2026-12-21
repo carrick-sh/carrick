@@ -3323,6 +3323,7 @@ fn soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400() {
 #[test]
 fn soft_run_shared_futex_two_proc_matches_native() {
     let rootfs = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_futex_two_proc.c");
     let elf = rootfs.path().join("shared_futex_two_proc");
