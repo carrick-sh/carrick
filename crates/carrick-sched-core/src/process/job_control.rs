@@ -670,7 +670,7 @@ impl<K: Copy + Ord> GroupJobControl<K> {
     /// `T5` / `T5'`: `SIGCONT` was generated on this process (or on a thread of it).
     /// Returns `(discard_opposing_stops, effects)`.
     pub fn note_continue_generated(&mut self) -> (bool, JobEffects) {
-        let sigcont = LinuxSignal::SIGCONT;
+        let sigcont = LinuxSignal::CONT;
         if self.reach == JobReach::Deferred {
             self.core.record_signal_generation(sigcont);
             return (false, JobEffects::NONE);
@@ -718,7 +718,7 @@ impl<K: Copy + Ord> GroupJobControl<K> {
 
     /// `T6`: `SIGKILL` was generated on this process (or on a thread of it).
     pub fn note_kill_generated(&mut self) -> JobEffects {
-        let sigkill = LinuxSignal::SIGKILL;
+        let sigkill = LinuxSignal::KILL;
         self.core.record_signal_generation(sigkill);
         if self.reach == JobReach::Deferred {
             return JobEffects::NONE;
