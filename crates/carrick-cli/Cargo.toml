@@ -123,6 +123,7 @@ rustc-demangle.workspace = true
 carrick-conformance = { path = "../carrick-conformance" }
 carrick-test-support = { path = "../carrick-test-support" }
 carrick-abi = { path = "../carrick-abi" }
+carrick-portable = { path = "../carrick-portable" }
 carrick-xtask = { path = "../carrick-xtask" }
 assert_cmd.workspace = true
 predicates.workspace = true
