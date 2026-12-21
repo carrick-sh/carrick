@@ -21,6 +21,10 @@
  *  12  W10_fork_reuse:      two live processes; child munmaps page 1, parent writes
  *                           'P' into page 1 + a newly mapped page while both live;
  *                           child write(fd, buf+3, 4093+64) == 4093 with only 'C'
+ *  13  W11a_read_untouched: read(fd, untouched RW mmap page, 64) == 64, exact 'D'
+ *  14  W11b_read_ro_fault:  read(fd, untouched PROT_READ mmap page, 64) == -EFAULT
+ *  15  W12_fork_untouched:  two live processes; parent leaves page untouched across
+ *                           fork, child writes 'K', parent write(fd, page, 64) is all 0
  */
 
 typedef unsigned long u64;
@@ -307,6 +311,7 @@ static void run_main(void) {
     }
     (void)sys_unlink_path("/tmp/hwf_main.bin");
     (void)sys_unlink_path("/tmp/hwf_child.bin");
+    (void)sys_unlink_path("/tmp/hwf_parent.bin");
 
     int fd = (int)sys_open("/tmp/hwf_main.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
@@ -314,9 +319,9 @@ static void run_main(void) {
     }
 
     /*
-     * Map all four test regions BEFORE unmapping u+PAGE or protecting p+PAGE,
-     * so a bottom-up first-fit mmap allocator cannot hand u+PAGE out to p, z,
-     * or src while W1..W9 expect u+PAGE to stay unmapped.
+     * Map all test regions BEFORE unmapping u+PAGE or protecting p+PAGE,
+     * so a bottom-up first-fit mmap allocator cannot hand u+PAGE out to any
+     * other region while W1..W9 expect u+PAGE to stay unmapped.
      */
     i64 u_raw = sys_mmap(2 * PAGE, PROT_READ | PROT_WRITE);
     if (u_raw < 0 && u_raw > -4096) {
@@ -334,15 +339,33 @@ static void run_main(void) {
     if (src_raw < 0 && src_raw > -4096) {
         fail(27, "mmap_src", src_raw, 0);
     }
+    i64 r_raw = sys_mmap(PAGE, PROT_READ | PROT_WRITE);
+    if (r_raw < 0 && r_raw > -4096) {
+        fail(31, "mmap_r", r_raw, 0);
+    }
+    i64 ro_raw = sys_mmap(PAGE, PROT_READ | PROT_WRITE);
+    if (ro_raw < 0 && ro_raw > -4096) {
+        fail(32, "mmap_ro", ro_raw, 0);
+    }
+    i64 fu_raw = sys_mmap(PAGE, PROT_READ | PROT_WRITE);
+    if (fu_raw < 0 && fu_raw > -4096) {
+        fail(33, "mmap_fu", fu_raw, 0);
+    }
 
     unsigned char *u = (unsigned char *)u_raw;
     unsigned char *p = (unsigned char *)p_raw;
     unsigned char *z = (unsigned char *)z_raw;
     unsigned char *src = (unsigned char *)src_raw;
+    unsigned char *r_buf = (unsigned char *)r_raw;
+    unsigned char *ro_buf = (unsigned char *)ro_raw;
+    unsigned char *fu_buf = (unsigned char *)fu_raw;
     u64 u_hole = (u64)(u + PAGE);
     if ((u_hole >= (u64)p && u_hole < (u64)p + 2 * PAGE)
         || (u_hole >= (u64)z && u_hole < (u64)z + 2 * PAGE)
-        || (u_hole >= (u64)src && u_hole < (u64)src + 2 * PAGE)) {
+        || (u_hole >= (u64)src && u_hole < (u64)src + 2 * PAGE)
+        || (u_hole >= (u64)r_buf && u_hole < (u64)r_buf + PAGE)
+        || (u_hole >= (u64)ro_buf && u_hole < (u64)ro_buf + PAGE)
+        || (u_hole >= (u64)fu_buf && u_hole < (u64)fu_buf + PAGE)) {
         fail(23, "u_hole_overlaps_live", (i64)u_hole, 0);
     }
 
@@ -466,6 +489,33 @@ static void run_main(void) {
     if (r != 4093) {
         fail(11, "W9_read_offset", r, 4093);
     }
+
+    /* W11a: host read(2) into an untouched, freshly mmap'd RW page */
+    r = sys_lseek(fd, 0, SEEK_SET);
+    if (r != 0) {
+        fail(13, "W11a_seek", r, 0);
+    }
+    r = sys_read(fd, r_buf, 64);
+    if (r != 64) {
+        fail(13, "W11a_read_untouched", r, 64);
+    }
+    for (u64 i = 0; i < 64; i++) {
+        if (r_buf[i] != 'D') {
+            fail(13, "W11a_read_untouched_bytes", (i64)r_buf[i], 'D');
+        }
+    }
+
+    /* W11b: host read(2) into an untouched PROT_READ page fails with EFAULT */
+    r = sys_mprotect(ro_buf, PAGE, PROT_READ);
+    if (r != 0) {
+        fail(14, "W11b_mprotect_ro", r, 0);
+    }
+    r = sys_read(fd, ro_buf, 64);
+    if (r != -EFAULT) {
+        fail(14, "W11b_read_ro_fault", r, -EFAULT);
+    }
+    (void)sys_munmap(r_buf, PAGE);
+    (void)sys_munmap(ro_buf, PAGE);
     (void)sys_close(fd);
     /* Avoid pre-existing x86 KVM #3194 (forking a live PROT_NONE page). */
     (void)sys_munmap(p, 2 * PAGE);
@@ -495,6 +545,8 @@ static void run_main(void) {
         if (r != 0) {
             fail(12, "W10_child_munmap", r, 0);
         }
+        /* W12: child writes 'K' into a page the parent left untouched across fork. */
+        fill_bytes(fu_buf, 64, 'K');
         write_exact_byte(c2p[1], 'R', 12, "W10_child_ready");
         read_exact_byte(p2c[0], 'G', 12, "W10_child_go");
         int cfd = (int)sys_open("/tmp/hwf_child.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -514,6 +566,17 @@ static void run_main(void) {
     (void)sys_close(c2p[1]);
     (void)sys_close(p2c[0]);
     read_exact_byte(c2p[0], 'R', 12, "W10_parent_wait_ready");
+    /* W12: while both live, parent's untouched private page must still read all zeros. */
+    int pfd = (int)sys_open("/tmp/hwf_parent.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (pfd < 0) {
+        fail(15, "W12_parent_open", pfd, 0);
+    }
+    r = sys_write(pfd, fu_buf, 64);
+    if (r != 64) {
+        fail(15, "W12_fork_untouched", r, 64);
+    }
+    verify_file(pfd, verify_buf, 64, 0, 64, 15, "W12_fork_untouched_bytes");
+    (void)sys_close(pfd);
     fill_bytes(shared_va + PAGE, PAGE, 'P');
     i64 reuse_raw = sys_mmap(PAGE, PROT_READ | PROT_WRITE);
     if (reuse_raw < 0 && reuse_raw > -4096) {
@@ -535,6 +598,7 @@ static void run_main(void) {
 
     (void)sys_unlink_path("/tmp/hwf_main.bin");
     (void)sys_unlink_path("/tmp/hwf_child.bin");
+    (void)sys_unlink_path("/tmp/hwf_parent.bin");
     puts_fd(1, "HOST_WRITE_FAULTS_OK\n");
     sys_exit(0);
 }
