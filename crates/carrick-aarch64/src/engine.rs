@@ -4937,7 +4937,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                         .protections()
                         .is_some_and(|p| p.range_write_denied(cursor, len))
             };
-            if !prevalidate_host_write_page(live, backend_ok, || {
+            if !(prevalidate_host_write_page(live, backend_ok, || {
                 self.vm.frame_cow_authority().is_some_and(|authority| {
                     authority
                         .host_untouched_page_permits(
@@ -4946,7 +4946,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                         )
                         .unwrap_or(false)
                 })
-            }) && !(backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
+            }) || backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
             {
                 carrick_observability::probes::guest_internal_write_fault(
                     cursor,
