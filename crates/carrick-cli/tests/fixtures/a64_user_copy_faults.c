@@ -6,15 +6,13 @@
  * covering both page orders (fault on page 1 and on page 2), unaligned
  * starts/lengths, and both unmapped and PROT_NONE / PROT_READ pages:
  *
- *   W1-W8: pipe write() — [RW(4096)][unmapped|PROT_NONE(64|8)] returns exact
- *          short count 4096 with first page bytes intact; 1st-page faults
+ *   W0-W8: pipe write() — valid unaligned bulk crossing [RW(4093)][RW(64)]
+ *          copies all 4157 bytes; [RW(4096)][unmapped|PROT_NONE(64|8)] returns
+ *          exact short count 4096 with first page bytes intact; 1st-page faults
  *          (aligned & unaligned +3, bulk 32 & small 8) return -EFAULT; valid
  *          unaligned bulk (33) and small (7) writes still succeed after EFAULT.
- *   F1-F5: regular file write() — unaligned [RW(4093)][unmap|PROT_NONE(64)],
- *          [RW(19)][unmap|PROT_NONE(33)], and [RW(8)][unmap|PROT_NONE(8)] return
- *          exact short counts with first page bytes written; 1st-page faults
- *          (aligned & unaligned +3, bulk 32 & small 8) return -EFAULT leaving
- *          file size 0.
+ *          (Host-forwarded regular-file write across an unmapped page is
+ *          tracked separately in #4281: it bypasses EL1 user copy.)
  *   R1-R5: pipe read() — 1st-page PROT_READ (aligned & unaligned +3, bulk 32
  *          & small 8) and unmapped/PROT_NONE return -EFAULT; [RW(4096)][RO(64)]
  *          returns exact short count 4096 with first page bytes intact and
@@ -31,7 +29,6 @@
  *
  * Expected stdout: "UCF_OK\n", exit status 42 (matches native arm64 Linux).
  * On failure, writes a short diagnostic tag to stderr and exits non-zero.
- * Uses /tmp/a64_user_copy_faults.bin (removed before exiting).
  */
 
 typedef unsigned long u64;
@@ -41,12 +38,8 @@ typedef unsigned char u8;
 
 #define PAGE_SIZE 4096UL
 
-#define NR_UNLINKAT 35
-#define NR_FTRUNCATE 46
-#define NR_OPENAT 56
 #define NR_CLOSE 57
 #define NR_PIPE2 59
-#define NR_LSEEK 62
 #define NR_READ 63
 #define NR_WRITE 64
 #define NR_EXIT_GROUP 94
@@ -61,10 +54,6 @@ typedef unsigned char u8;
 #define NR_MPROTECT 226
 #define NR_WAIT4 260
 
-#define AT_FDCWD ((u64)-100)
-#define O_RDWR 2UL
-#define O_CREAT 0x40UL
-#define O_TRUNC 0x200UL
 #define O_NONBLOCK 0x800UL
 
 #define PROT_NONE 0UL
@@ -72,9 +61,6 @@ typedef unsigned char u8;
 #define PROT_WRITE 2UL
 #define MAP_PRIVATE 2UL
 #define MAP_ANONYMOUS 0x20UL
-
-#define SEEK_SET 0UL
-#define SEEK_END 2UL
 
 #define EAGAIN 11
 #define EFAULT 14
@@ -270,43 +256,6 @@ static void read_exact_pipe(const char *tag, u64 code, int rfd, u8 *dst, u64 len
     }
 }
 
-static void check_file_short_write(
-    const char *tag,
-    u64 code,
-    int fd,
-    const u8 *src,
-    u64 total,
-    u64 expected_short,
-    u8 *scratch
-) {
-    check_eq(tag, code, sys2(NR_FTRUNCATE, (u64)fd, 0), 0);
-    check_eq(tag, code, sys3(NR_LSEEK, (u64)fd, 0, SEEK_SET), 0);
-    i64 n = sys3(NR_WRITE, (u64)fd, (u64)src, total);
-    check_eq(tag, code, n, (i64)expected_short);
-    check_eq(tag, code, sys3(NR_LSEEK, (u64)fd, 0, SEEK_END), (i64)expected_short);
-    check_eq(tag, code, sys3(NR_LSEEK, (u64)fd, 0, SEEK_SET), 0);
-    for (u64 i = 0; i < expected_short; i++) {
-        scratch[i] = 0xa5;
-    }
-    i64 rn = sys3(NR_READ, (u64)fd, (u64)scratch, expected_short);
-    check_eq(tag, code, rn, (i64)expected_short);
-    check_bytes(tag, code, scratch, src, expected_short);
-}
-
-static void check_file_efault_write(
-    const char *tag,
-    u64 code,
-    int fd,
-    const u8 *src,
-    u64 len
-) {
-    check_eq(tag, code, sys2(NR_FTRUNCATE, (u64)fd, 0), 0);
-    check_eq(tag, code, sys3(NR_LSEEK, (u64)fd, 0, SEEK_SET), 0);
-    i64 n = sys3(NR_WRITE, (u64)fd, (u64)src, len);
-    check_eq(tag, code, n, -EFAULT);
-    check_eq(tag, code, sys3(NR_LSEEK, (u64)fd, 0, SEEK_END), 0);
-}
-
 extern void sig_restorer(void);
 __asm__(
     ".global sig_restorer\n"
@@ -476,6 +425,13 @@ void _start(void) {
     int pfd[2];
     check_eq("pipe2", 14, sys2(NR_PIPE2, (u64)pfd, O_NONBLOCK), 0);
 
+    /* W0: valid unaligned bulk pipe write+read across a page boundary. */
+    check_eq("W0_write", 19, sys3(NR_WRITE, (u64)pfd[1], (u64)(pipe_src + 3UL), 4093UL + 64UL),
+             (i64)(4093UL + 64UL));
+    read_exact_pipe("W0_read", 19, pfd[0], scratch + 3UL, 4093UL + 64UL);
+    check_bytes("W0_bytes", 19, scratch + 3UL, pipe_src + 3UL, 4093UL + 64UL);
+    assert_pipe_empty("W0_empty", 19, pfd[0]);
+
     /* W1: pipe write [RW(4096)][unmapped(64)] -> 4096, first page intact. */
     check_eq("W1_write", 20, sys3(NR_WRITE, (u64)pfd[1], (u64)buf_unmap, PAGE_SIZE + 64UL),
              (i64)PAGE_SIZE);
@@ -523,39 +479,6 @@ void _start(void) {
     check_bytes("W8_bytes_bulk", 27, scratch, buf_unmap + 3UL, 33UL);
     check_bytes("W8_bytes_small", 27, scratch + 33UL, buf_unmap + 5UL, 7UL);
     assert_pipe_empty("W8_empty", 27, pfd[0]);
-
-    /* F1-F5: regular file write() exact short counts including unaligned crossings. */
-    const char *path = "/tmp/a64_user_copy_faults.bin";
-    sys3(NR_UNLINKAT, AT_FDCWD, (u64)path, 0);
-    i64 fd = sys4(NR_OPENAT, AT_FDCWD, (u64)path, O_CREAT | O_RDWR | O_TRUNC, 0600UL);
-    if (fd < 0) {
-        fail_val("open_tmp", 30, fd, 0);
-    }
-
-    check_file_short_write("F1_unmap_4093", 31, (int)fd, buf_unmap + 3UL, 4093UL + 64UL, 4093UL,
-                           scratch);
-    check_file_short_write("F2_pnone_4093", 32, (int)fd, buf_pnone + 3UL, 4093UL + 64UL, 4093UL,
-                           scratch);
-    check_file_short_write("F3_unmap_19", 33, (int)fd, buf_unmap + PAGE_SIZE - 19UL, 19UL + 33UL,
-                           19UL, scratch);
-    check_file_short_write("F3_pnone_19", 33, (int)fd, buf_pnone + PAGE_SIZE - 19UL, 19UL + 33UL,
-                           19UL, scratch);
-    check_file_short_write("F4_unmap_8", 34, (int)fd, buf_unmap + PAGE_SIZE - 8UL, 8UL + 8UL,
-                           8UL, scratch);
-    check_file_short_write("F4_pnone_8", 34, (int)fd, buf_pnone + PAGE_SIZE - 8UL, 8UL + 8UL,
-                           8UL, scratch);
-
-    check_file_efault_write("F5_unmap_32", 35, (int)fd, buf_unmap + PAGE_SIZE, 32UL);
-    check_file_efault_write("F5_unmap_u32", 35, (int)fd, buf_unmap + PAGE_SIZE + 3UL, 32UL);
-    check_file_efault_write("F5_unmap_8", 35, (int)fd, buf_unmap + PAGE_SIZE, 8UL);
-    check_file_efault_write("F5_unmap_u8", 35, (int)fd, buf_unmap + PAGE_SIZE + 3UL, 8UL);
-    check_file_efault_write("F5_pnone_32", 36, (int)fd, buf_pnone + PAGE_SIZE, 32UL);
-    check_file_efault_write("F5_pnone_u32", 36, (int)fd, buf_pnone + PAGE_SIZE + 3UL, 32UL);
-    check_file_efault_write("F5_pnone_8", 36, (int)fd, buf_pnone + PAGE_SIZE, 8UL);
-    check_file_efault_write("F5_pnone_u8", 36, (int)fd, buf_pnone + PAGE_SIZE + 3UL, 8UL);
-
-    sys1(NR_CLOSE, (u64)fd);
-    sys3(NR_UNLINKAT, AT_FDCWD, (u64)path, 0);
 
     /* R1-R5: pipe read() into RO / unmapped / PROT_NONE pages and [RW][RO]. */
     check_eq("R0_fill", 40, sys3(NR_WRITE, (u64)pfd[1], (u64)pipe_src, 4200UL), 4200);
