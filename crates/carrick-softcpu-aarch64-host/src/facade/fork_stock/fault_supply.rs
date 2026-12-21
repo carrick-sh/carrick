@@ -13,8 +13,8 @@ use std::sync::Arc;
 use carrick_aarch64::fork_crossing::{
     AARCH64_ROOT_ADDRESS_MASK, ArmChildBackingStage, ArmExcludedOutcome, AuthenticatedRootCow,
     ExcludedEditor, WakeEffects, answer_arm_absent_file_source, arm_cow_fault_split,
-    stage_arm_child_backing_reply, stage_arm_child_backing_reply_with_len,
-    supply_arm_child_cow_grants, with_arm_mm_excluded_contending,
+    stage_arm_child_backing_reply, stage_arm_child_window_reply, supply_arm_child_cow_grants,
+    with_arm_mm_excluded_contending,
 };
 use carrick_aarch64::persistent::{
     Aarch64NativeService as _, RetainedNativeService, release_taken_fault_selection,
@@ -315,7 +315,7 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
                 publication_len,
             } => {
                 use std::os::fd::AsRawFd;
-                stage_arm_child_backing_reply_with_len(
+                stage_arm_child_window_reply(
                     &mut state.owner,
                     &mut NoTableLedger,
                     handle,
@@ -323,8 +323,7 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
                     reply,
                     window,
                     publication_len,
-                    None,
-                    |frame_owner, rollback, data_len, leaf_perms, _| {
+                    |frame_owner, rollback, data_len, leaf_perms| {
                         let mut s2 = crossing.stage2();
                         let (ipa, owner_token) = s2.allocate_shared_file_window_backing(
                             fd.as_raw_fd(),

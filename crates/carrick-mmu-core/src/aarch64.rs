@@ -1337,7 +1337,53 @@ pub unsafe fn retire_existing_el1_private_pages(
     va: u64,
     len: u64,
 ) -> Result<usize, GuestRetirementError> {
-    use descriptor_txn::{DescriptorOp, DescriptorOutcome, DescriptorRefusal, PageSpan};
+    unsafe {
+        execute_existing_el1_span_op(
+            words,
+            physical_base,
+            byte_len,
+            extra,
+            descriptor_txn::DescriptorOp::Retire(descriptor_txn::PageSpan::new(va, len)),
+        )
+    }
+}
+
+/// Clear existing unowned shared-file-window L3 leaves in `[va, va + len)`
+/// under EL1 authority (#1338, #4275). Absent entries skip cleanly; private
+/// leaves and blocks are refused without splitting. The caller owns the
+/// exact-MM editor and performs the architectural TLB invalidation after
+/// success.
+///
+/// # Safety
+///
+/// Same contract as [`retire_existing_el1_private_pages`].
+pub unsafe fn unmap_existing_el1_window_pages(
+    words: *mut core::sync::atomic::AtomicU64,
+    physical_base: u64,
+    byte_len: usize,
+    extra: Option<descriptor_txn::TableWindow>,
+    va: u64,
+    len: u64,
+) -> Result<usize, GuestRetirementError> {
+    unsafe {
+        execute_existing_el1_span_op(
+            words,
+            physical_base,
+            byte_len,
+            extra,
+            descriptor_txn::DescriptorOp::UnmapWindow(descriptor_txn::PageSpan::new(va, len)),
+        )
+    }
+}
+
+unsafe fn execute_existing_el1_span_op(
+    words: *mut core::sync::atomic::AtomicU64,
+    physical_base: u64,
+    byte_len: usize,
+    extra: Option<descriptor_txn::TableWindow>,
+    op: descriptor_txn::DescriptorOp,
+) -> Result<usize, GuestRetirementError> {
+    use descriptor_txn::{DescriptorOutcome, DescriptorRefusal};
 
     let maintenance = descriptor_txn::CallerInvalidatesAsid;
     let Ok(live) = (unsafe {
@@ -1353,7 +1399,7 @@ pub unsafe fn retire_existing_el1_private_pages(
     match descriptor_txn::execute_descriptor_op(
         &live,
         SubstrateGpa(physical_base),
-        DescriptorOp::Retire(PageSpan::new(va, len)),
+        op,
         &descriptor_txn::TableGrants::NONE,
         &mut journal,
     ) {
