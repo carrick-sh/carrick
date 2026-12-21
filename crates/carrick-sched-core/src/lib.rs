@@ -1756,6 +1756,16 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
             || (self.is_cancelled() && self.needs_native_checkpoint())
     }
 
+    /// Whether the slot's executor hands this queued record to its host
+    /// owner at its next stop ([`ZoneTables::take_host_wanted`]).
+    fn owes_host_drain(&self) -> bool {
+        if self.is_cancelled() {
+            self.needs_native_checkpoint()
+        } else {
+            self.host_wanted()
+        }
+    }
+
     /// The host asked for the thread back while EL1 held its record.
     pub fn host_wanted(&self) -> bool {
         self.host_wanted.is_for(self.incarnation())
@@ -2113,6 +2123,51 @@ pub struct ZoneSlot {
 /// record yet: its first native-owned home becomes the retained one.
 const RETAIN_FIRST_REGISTRATION: u32 = u32::MAX;
 const _: () = assert!(ZONE_RECORDS < RETAIN_FIRST_REGISTRATION as usize);
+
+/// What the head of a slot's run queue needs before EL1 can run it there
+/// (#4258 §2.1 rule 2), decided by [`ZoneTables::head_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadDemand {
+    /// Nothing is queued, or the head runs in ring.
+    Ring,
+    /// Every thread queued is the ring's, held back by its address space's
+    /// gate. No executor can run one either: the slot sleeps until the gate's
+    /// release reschedules it ([`ZoneTables::take_gate_sleepers`]).
+    Gate,
+    /// `record` waits for the slot's stopped executor to sweep it or hand it
+    /// back to its host owner.
+    Drain(RecordRef),
+    /// `record` is a host thread's: only its executor can load it.
+    Load(RecordRef),
+}
+
+impl HeadDemand {
+    /// Whether EL1 leaves the vCPU for the slot's executor.
+    pub const fn needs_host(self) -> bool {
+        matches!(self, Self::Drain(_) | Self::Load(_))
+    }
+}
+
+/// Why a resident seat could not keep its slot (#4258 §2.1 rule 2). Each is
+/// a broken invariant that ends the run, counted in
+/// [`ZoneCounters::resident_head_refusals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentHeadRefusal {
+    /// The executor's drain left this [`HeadDemand::Drain`] head in place.
+    Undrained(RecordRef),
+    /// A host thread's record reached the head of a resident root's slot.
+    HostHead(RecordRef),
+}
+
+/// The first thing a walk of a slot's run queue finds, runnable work first.
+enum QueueHead {
+    Empty,
+    Runnable(RecordId),
+    /// Only records whose threads the host retired, waiting for the sweep.
+    Cancelled(RecordId),
+    /// Only ring-owned records held back by their address spaces' gates.
+    Gated,
+}
 
 /// What a host load asks its slot to keep as home across entries (#4225, #4258).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2793,6 +2848,10 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     /// The earliest in-ring process alarm and its claimed expiry (#3821).
     /// Appended ABI field.
     process_alarm: process_alarm::ProcessAlarmWord,
+    /// One bit per slot asleep over a queue that only a gate release makes
+    /// runnable ([`HeadDemand::Gate`], #4258). The release takes every bit.
+    /// Appended ABI field.
+    gate_sleep_map: [AtomicU64; ZONE_SLOTS.div_ceil(64)],
 }
 
 /// Zero is the unstamped state. The writer owns state 1 until it publishes
@@ -4466,8 +4525,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// service thread, or a thread ready at EL0 in another address space.
     pub fn take_service_head(&self, slot: SlotId, passes: &OwedPasses) -> Option<RecordRef> {
         let guard = self.slot_lock(slot, &SpinForever, passes)?;
-        let s = self.slot(slot);
-        let record = RecordId::from_raw(s.head.load(Ordering::Acquire))?;
+        let record = self.runnable_head(slot)?;
         let rec = self.record(record);
         let Claim::Queued { slot: owner, seq } = rec.claim() else {
             return None;
@@ -4503,8 +4561,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         passes: &OwedPasses,
     ) -> Option<ServiceHead> {
         let guard = self.slot_lock(slot, &SpinForever, passes)?;
-        let s = self.slot(slot);
-        let record = RecordId::from_raw(s.head.load(Ordering::Acquire))?;
+        let record = self.runnable_head(slot)?;
         let rec = self.record(record);
         let Claim::Queued { slot: owner, seq } = rec.claim() else {
             return None;
@@ -4955,9 +5012,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let record = RecordId(cursor);
             let rec = self.record(record);
             cursor = rec.next.load(Ordering::Relaxed);
-            if !(rec.host_wanted() || rec.is_cancelled() && rec.needs_native_checkpoint())
-                || (rec.is_cancelled() && !rec.needs_native_checkpoint())
-            {
+            if !rec.owes_host_drain() {
                 continue;
             }
             let Claim::Queued { slot: owner, seq } = rec.claim() else {
@@ -6474,21 +6529,96 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// switchable until the slot's next [`Self::switch_in`]; a thief takes
     /// only other entries or under the lock).
     pub fn runnable_head(&self, slot: SlotId) -> Option<RecordId> {
-        let s = self.slot(slot);
-        let mut cursor = s.head.load(Ordering::Acquire);
-        // A cancelled record stays queued until the slot's executor sweeps
-        // it at an exit ([`Self::sweep_cancelled`]); the first live one is
-        // the head that runs.
+        match self.queue_head(slot) {
+            QueueHead::Runnable(record) => Some(record),
+            QueueHead::Empty | QueueHead::Cancelled(_) | QueueHead::Gated => None,
+        }
+    }
+
+    /// Walk `slot`'s run queue to the first thread that may run. A cancelled
+    /// record stays queued until the slot's executor sweeps it at an exit
+    /// ([`Self::sweep_cancelled`]), and a ring-owned record stays queued while
+    /// its address space's gate is raised or closed: neither holds back the
+    /// threads behind it, such as the editor that lowers the gate.
+    fn queue_head(&self, slot: SlotId) -> QueueHead {
+        let mut cursor = self.slot(slot).head.load(Ordering::Acquire);
+        let mut waiting = QueueHead::Empty;
         while cursor != NIL {
             let record = RecordId(cursor);
             let rec = self.record(record);
-            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
-                return matches!(rec.claim(), Claim::Queued { slot: owner, .. } if owner == slot)
-                    .then_some(record);
+            if rec.is_cancelled() && !rec.needs_native_checkpoint() {
+                waiting = QueueHead::Cancelled(record);
+            } else if self.gate_blocks(slot, rec) {
+                if matches!(waiting, QueueHead::Empty) {
+                    waiting = QueueHead::Gated;
+                }
+            } else {
+                return match rec.claim() {
+                    Claim::Queued { slot: owner, .. } if owner == slot => {
+                        QueueHead::Runnable(record)
+                    }
+                    _ => QueueHead::Empty,
+                };
             }
             cursor = rec.next.load(Ordering::Acquire);
         }
-        None
+        waiting
+    }
+
+    /// Whether only its address space's gate keeps the ring's own `rec` from
+    /// running on `slot`. Its executor could not run it either: loading it
+    /// would only make the record the host's.
+    fn gate_blocks(&self, slot: SlotId, rec: &ZoneRecord<C>) -> bool {
+        rec.has_native_execution_owner() && !rec.needs_host() && !self.runs_mm_of(slot, rec)
+    }
+
+    /// What the head of `slot`'s run queue needs before EL1 can run it there.
+    pub fn head_demand(&self, slot: SlotId) -> HeadDemand {
+        match self.queue_head(slot) {
+            QueueHead::Empty => HeadDemand::Ring,
+            QueueHead::Gated => HeadDemand::Gate,
+            QueueHead::Cancelled(record) => HeadDemand::Drain(self.record_ref(record)),
+            QueueHead::Runnable(record) => self.runnable_demand(slot, record),
+        }
+    }
+
+    /// [`Self::head_demand`] of the runnable head `record`.
+    fn runnable_demand(&self, slot: SlotId, record: RecordId) -> HeadDemand {
+        let rec = self.record(record);
+        if rec.needs_host() && (rec.owes_host_drain() || rec.has_native_execution_owner()) {
+            HeadDemand::Drain(self.record_ref(record))
+        } else if self.needs_executor(slot, rec) {
+            HeadDemand::Load(self.record_ref(record))
+        } else {
+            HeadDemand::Ring
+        }
+    }
+
+    /// Whether a resident seat keeps `slot` after its drain: the head runs
+    /// in ring or waits for a gate. `drained` is the head the drain was run
+    /// for, if any: finding it again means the drain could not settle it.
+    /// `Ok(Some(record))` asks for a drain of a new head. Every refusal is
+    /// counted ([`ResidentHeadRefusal`]).
+    pub fn resident_head(
+        &self,
+        slot: SlotId,
+        drained: Option<RecordRef>,
+    ) -> Result<Option<RecordRef>, ResidentHeadRefusal> {
+        let refusal = match self.head_demand(slot) {
+            HeadDemand::Ring | HeadDemand::Gate => return Ok(None),
+            HeadDemand::Drain(record) if drained != Some(record) => {
+                self.counters
+                    .resident_head_drains
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(record));
+            }
+            HeadDemand::Drain(record) => ResidentHeadRefusal::Undrained(record),
+            HeadDemand::Load(record) => ResidentHeadRefusal::HostHead(record),
+        };
+        self.counters
+            .resident_head_refusals
+            .fetch_add(1, Ordering::Relaxed);
+        Err(refusal)
     }
 
     /// What a guest `sched_yield` on `slot` owes its caller ([`YieldTurn`]).
@@ -6500,12 +6630,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
-    /// Whether the thread at the head of `slot`'s run queue needs its
-    /// executor ([`Handback::Service`]): EL1 then leaves the vCPU for the
-    /// host instead of switching to it.
+    /// Whether the live thread at the head of `slot`'s run queue needs its
+    /// executor: EL1 then leaves the vCPU for the host instead of switching
+    /// to it. A cancelled record alone never takes the vCPU from a running
+    /// thread; an idle slot leaves for its sweep ([`Self::head_demand`]).
     pub fn head_needs_host(&self, slot: SlotId) -> bool {
         self.runnable_head(slot)
-            .is_some_and(|record| self.needs_executor(slot, self.record(record)))
+            .is_some_and(|record| self.runnable_demand(slot, record).needs_host())
     }
 
     /// Whether `slot` can run `rec` only through its executor: it needs host
@@ -7766,16 +7897,43 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return false;
         };
         if s.len.load(Ordering::Acquire) != 0 {
-            return false;
+            // Publish the sleep, then read the gate (both SeqCst): a release
+            // that lowers it either is seen here or sees this slot asleep
+            // ([`Self::take_gate_sleepers`]).
+            let gated = &self.gate_sleep_map[slot.index() / 64];
+            gated.fetch_or(1 << (slot.index() % 64), Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if !matches!(self.queue_head(slot), QueueHead::Gated) {
+                gated.fetch_and(!(1 << (slot.index() % 64)), Ordering::SeqCst);
+                return false;
+            }
         }
         s.state.store(SlotState::IdleWfi as u32, Ordering::Release);
         word.fetch_or(1 << (slot.index() % 64), Ordering::AcqRel);
         true
     }
 
+    /// A gate was just released: the slots asleep over a queue it may have
+    /// made runnable, each owed a reschedule kick. A slot whose space is still
+    /// paused looks again and goes back to sleep.
+    pub(crate) fn take_gate_sleepers(&self) -> WakeEffects {
+        let mut effects = WakeEffects::default();
+        fence(Ordering::SeqCst);
+        for (word, sleepers) in effects.sgi.iter_mut().zip(&self.gate_sleep_map) {
+            if sleepers.load(Ordering::SeqCst) != 0 {
+                *word = sleepers.swap(0, Ordering::SeqCst);
+            }
+        }
+        effects
+    }
+
     /// EL1: `slot` stops idling (it runs a thread, or leaves for the host).
     pub fn leave_idle(&self, slot: SlotId) {
         self.idle_map[slot.index() / 64].fetch_and(!(1 << (slot.index() % 64)), Ordering::AcqRel);
+        let gated = &self.gate_sleep_map[slot.index() / 64];
+        if gated.load(Ordering::Relaxed) & (1 << (slot.index() % 64)) != 0 {
+            gated.fetch_and(!(1 << (slot.index() % 64)), Ordering::SeqCst);
+        }
         self.slot(slot)
             .state
             .store(SlotState::Running as u32, Ordering::Release);
@@ -9874,6 +10032,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         write_set_bits(out, &self.queued_map)?;
         write!(out, "] held_records=[")?;
         write_set_bits(out, &self.held_map)?;
+        write!(out, "] gate_sleepers=[")?;
+        write_set_bits(out, &self.gate_sleep_map)?;
         writeln!(out, "]")?;
         for (index, bucket) in self.buckets.iter().enumerate() {
             let len = bucket.len.load(Ordering::Relaxed);
@@ -10852,6 +11012,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros>
                 realtime_offset_ns: _,
                 carrier_capabilities: _,
                 process_alarm: _,
+                gate_sleep_map: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -11017,6 +11178,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros>
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.process_alarm,
             base_offset + ::core::mem::offset_of!(Self, process_alarm) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.gate_sleep_map,
+            base_offset + ::core::mem::offset_of!(Self, gate_sleep_map) as u64,
             sink,
         );
     }

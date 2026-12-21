@@ -70,6 +70,7 @@ fn zone_birth_issuer_is_shared_by_borrows_and_isolated_between_carriers() {
 }
 
 const MM: u64 = 7;
+const OTHER_MM: u64 = 9;
 const SLOT: SlotId = SlotId::new(3);
 
 fn identity(tid: u64) -> ThreadIdentity {
@@ -2915,19 +2916,30 @@ fn an_executor_sweeps_cancelled_records_and_takes_its_service_head() {
     );
     zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
     assert_eq!(
-        zone.take_service_head(SLOT, &OwedPasses::new())
-            .map(|r| r.id),
-        None,
-        "a cancelled record is first"
+        zone.head_demand(SLOT),
+        HeadDemand::Load(zone.record_ref(service)),
+        "the cancelled record ahead of it holds nothing back"
     );
-    assert_eq!(zone.sweep_cancelled(SLOT, &OwedPasses::new()), 1);
-    assert_eq!(zone.record(a).claim(), Claim::Free);
     assert_eq!(
         zone.take_service_head(SLOT, &OwedPasses::new())
             .map(|r| r.id),
-        Some(service)
+        Some(service),
+        "the executor takes the thread EL1 left for"
     );
     assert_eq!(zone.record(service).claim(), Claim::Host { seq: 1 });
+    assert_eq!(
+        zone.head_demand(SLOT),
+        HeadDemand::Drain(zone.record_ref(a)),
+        "only the sweep is left"
+    );
+    assert_eq!(
+        zone.take_service_head(SLOT, &OwedPasses::new()),
+        None,
+        "a cancelled record is swept, never loaded"
+    );
+    assert_eq!(zone.sweep_cancelled(SLOT, &OwedPasses::new()), 1);
+    assert_eq!(zone.record(a).claim(), Claim::Free);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Ring);
     assert_eq!(zone.slot(SLOT).queued(), 0);
 }
 
@@ -5788,15 +5800,14 @@ fn native_birth_first_entry_stays_with_the_ring() {
     assert!(matches!(zone.record(born).claim(), Claim::OnCpu { slot, .. } if slot == SLOT));
 }
 
-/// #1100, "not now once, then success" on the executor's real path: the
-/// child's MM is closed when its birth reaches the head, so the slot's
-/// executor takes it. It must come back as ring-routable host custody
-/// (never frozen first-entry custody nobody owns), be placed back by the
-/// ring router, and run once the MM opens.
-/// Red before the fix: the executor got `ServiceHead::FirstEntry`, which
-/// `adopt_born_record` released as `FirstEntryHost` on no queue.
+/// #1100, "not now once, then success": the child's MM is closed when its
+/// birth reaches the head. The birth is the ring's and no executor could run
+/// it either, so it stays queued under its gate (#4258 rule 2): never taken
+/// as host custody, and run once the MM opens.
+/// Red before #4258's typed head: the slot left for its executor, which
+/// adopted the birth and handed it back in a loop.
 #[test]
-fn native_birth_taken_by_an_executor_returns_to_the_ring_then_runs() {
+fn native_birth_behind_a_closed_gate_waits_in_ring_then_runs() {
     let zone = zone();
     host_publish(&zone, SLOT, 0, Some(0), 0);
     zone.enter_guest(SLOT);
@@ -5806,9 +5817,176 @@ fn native_birth_taken_by_an_executor_returns_to_the_ring_then_runs() {
         zone.requeue_preempted(SLOT, born, &OwedPasses::new())
             .is_queued()
     );
-    assert!(
-        zone.head_needs_host(SLOT),
+    let queued = zone.record(born).claim();
+    assert_eq!(
+        zone.head_demand(SLOT),
+        HeadDemand::Gate,
         "a closed MM is not runnable now"
+    );
+    assert!(!zone.head_needs_host(SLOT));
+    assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), None);
+    assert!(
+        zone.take_service_head_for_executor(SLOT, &OwedPasses::new())
+            .is_none(),
+        "the executor cannot run it either"
+    );
+    assert_eq!(zone.record(born).claim(), queued);
+    zone.spaces.open(space);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Ring);
+    assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(born));
+}
+
+/// #4258 §2.1 rule 2: what a slot's run-queue head needs, one arm each.
+#[test]
+fn head_demand_names_what_a_run_queue_head_needs() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    host_publish(&zone, SLOT, MM, Some(0), 0);
+    zone.enter_guest(SLOT);
+    let space = zone
+        .spaces
+        .publish_closed(OTHER_MM, 0x1000, 0x1000)
+        .unwrap();
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Ring, "an empty queue");
+
+    // Ring-owned, its space closed: its gate, and no executor, runs it.
+    let gated = zone
+        .alloc_record(ThreadIdentity {
+            mm: OTHER_MM,
+            ..identity(3)
+        })
+        .unwrap();
+    assert!(zone.mark_native_owned(gated));
+    assert!(zone.requeue_preempted(SLOT, gated, &passes).is_queued());
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Gate);
+
+    // A ring-owned thread behind it runs: the gate holds back only its own.
+    let ring = zone.alloc_record(identity(4)).unwrap();
+    assert!(zone.mark_native_owned(ring));
+    zone.record(ring).claim.store(
+        Claim::Host {
+            seq: zone.next_seq(ring),
+        }
+        .encode(),
+        Ordering::Release,
+    );
+    assert!(
+        zone.place_from_host(ring, &passes)
+            .is_some_and(|placed| placed.slot == SLOT)
+    );
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Ring);
+    assert_eq!(zone.runnable_head(SLOT), Some(ring));
+
+    // The host asks for it: the executor drains it, never loads it.
+    let ring_ref = zone.record_ref(ring);
+    zone.record(ring)
+        .host_wanted
+        .publish(ring_ref.incarnation, Handback::Signal);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Drain(ring_ref));
+    let mut taken = std::vec::Vec::new();
+    assert_eq!(
+        zone.take_host_wanted(SLOT, &mut |record| taken.push(record), &passes),
+        1
+    );
+    assert_eq!(taken, [ring_ref]);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Gate);
+
+    // A cancelled record is the idle slot's sweep, but never preempts.
+    let gated_ref = zone.record_ref(gated);
+    zone.record(gated).request_cancel(gated_ref.incarnation);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Drain(gated_ref));
+    assert!(!zone.head_needs_host(SLOT), "nothing live waits for a host");
+    assert_eq!(zone.sweep_cancelled(SLOT, &passes), 1);
+    assert_eq!(zone.head_demand(SLOT), HeadDemand::Ring);
+    zone.spaces.open(space);
+
+    // A host thread's row needs its own executor.
+    let service = service_record(&zone, 5);
+    assert!(zone.place_from_host(service, &passes).is_some());
+    assert_eq!(
+        zone.head_demand(SLOT),
+        HeadDemand::Load(zone.record_ref(service))
+    );
+    assert!(zone.head_needs_host(SLOT));
+}
+
+/// #4258 §2.1 rule 2: a resident seat asks for one drain per head, refuses
+/// a head its drain left in place, and refuses a host thread's head. Both
+/// refusals are counted and end the run: never a spin on the slot.
+#[test]
+fn a_resident_seat_drains_a_head_once_and_refuses_what_it_cannot_run() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    host_publish(&zone, SLOT, MM, Some(0), 0);
+    zone.enter_guest(SLOT);
+    let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    assert_eq!(zone.resident_head(SLOT, None), Ok(None));
+
+    let wanted = native_birth(&zone, 8);
+    assert!(zone.requeue_preempted(SLOT, wanted, &passes).is_queued());
+    assert_eq!(zone.resident_head(SLOT, None), Ok(None));
+    let wanted = zone.record_ref(wanted);
+    zone.record(wanted.id)
+        .host_wanted
+        .publish(wanted.incarnation, Handback::Signal);
+    assert_eq!(zone.resident_head(SLOT, None), Ok(Some(wanted)));
+    assert_eq!(
+        zone.resident_head(SLOT, Some(wanted)),
+        Err(ResidentHeadRefusal::Undrained(wanted))
+    );
+    assert_eq!(
+        zone.take_host_wanted(SLOT, &mut |_| {}, &passes),
+        1,
+        "the drain settles it"
+    );
+    assert_eq!(zone.resident_head(SLOT, Some(wanted)), Ok(None));
+    assert_eq!(count(&zone.counters.resident_head_drains), 1);
+    assert_eq!(count(&zone.counters.resident_head_refusals), 1);
+
+    let service = service_record(&zone, 5);
+    assert!(zone.place_from_host(service, &passes).is_some());
+    assert_eq!(
+        zone.resident_head(SLOT, None),
+        Err(ResidentHeadRefusal::HostHead(zone.record_ref(service)))
+    );
+    assert_eq!(count(&zone.counters.resident_head_refusals), 2);
+}
+
+/// #4258 §2.1 (a): only a host thread's fresh scheduler row carries
+/// `Service`, and no owner adopts that row: a ring-owned record never makes
+/// a resident seat's slot leave for a `Load`.
+#[test]
+fn no_native_owned_record_carries_a_host_service() {
+    let zone = zone();
+    let service = zone.alloc_host_runnable(identity(2)).unwrap();
+    assert_eq!(zone.record(service).handback(), Some(Handback::Service));
+    assert!(!zone.mark_native_owned(service));
+    assert!(!zone.issue_native_birth(service));
+    assert!(!zone.record(service).has_native_execution_owner());
+    let born = native_birth(&zone, 8);
+    assert_ne!(zone.record(born).handback(), Some(Handback::Service));
+}
+
+/// A native birth its host asked for comes back from the executor as
+/// ring-routable host custody (never first-entry custody nobody owns), and
+/// the ring router places it back (#1100).
+#[test]
+fn native_birth_taken_for_its_host_returns_to_the_ring() {
+    let zone = zone();
+    host_publish(&zone, SLOT, MM, Some(0), 0);
+    zone.enter_guest(SLOT);
+    let born = native_birth(&zone, 8);
+    assert!(
+        zone.requeue_preempted(SLOT, born, &OwedPasses::new())
+            .is_queued()
+    );
+    let incarnation = zone.record_ref(born).incarnation;
+    zone.record(born)
+        .host_wanted
+        .publish(incarnation, Handback::Signal);
+    assert_eq!(
+        zone.head_demand(SLOT),
+        HeadDemand::Drain(zone.record_ref(born))
     );
     let record = match zone.take_service_head_for_executor(SLOT, &OwedPasses::new()) {
         Some(ServiceHead::Record(record)) => record,
@@ -5826,9 +6004,6 @@ fn native_birth_taken_by_an_executor_returns_to_the_ring_then_runs() {
             .is_some()
     );
     assert!(matches!(zone.record(born).claim(), Claim::Queued { .. }));
-    zone.spaces.open(space);
-    assert!(!zone.head_needs_host(SLOT));
-    assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(born));
 }
 
 /// A refused requeue is returned with the claim it observed, and leaves the
