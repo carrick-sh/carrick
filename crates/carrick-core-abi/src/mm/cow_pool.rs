@@ -781,6 +781,7 @@ mod tests {
                 signal_delivery: SignalDelivery::Full,
                 timer_delivery: TimerDelivery::Full,
                 job_control: JobControl::Served,
+                host_thread_birth: crate::carrier_capabilities::HostThreadBirth::Refused,
                 cow_supply,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
             })
