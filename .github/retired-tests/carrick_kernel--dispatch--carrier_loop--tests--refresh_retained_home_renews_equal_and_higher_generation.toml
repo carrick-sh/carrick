@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::refresh_retained_home_renews_equal_and_higher_generation"
+reason = "#4258 L7b.4 (PR #4332): the refresh is part of the load: the record takes the load's generation when it is switched in."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_rested_home_is_switched_in_again_by_the_next_load"
+pr = 4332
