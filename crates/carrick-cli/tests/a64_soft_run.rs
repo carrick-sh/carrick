@@ -5,8 +5,10 @@
 //!
 //! Lane `soft-a64`: `just test-soft-a64-runtime` on a Linux arm64 host
 //! (GitHub's hosted runner through `soft-a64-dispatch.yml`, `suite: runtime`).
-//! The recipe builds the production EL1 image and exports `CARRICK_A64_ELF`;
-//! a run without it fails rather than skips.
+//! The recipe builds the production EL1 image, exports `CARRICK_A64_ELF`, and
+//! builds the `soft-a64` lane targets and `carrick` binary with `--release`
+//! (full debuginfo and overflow-checks on; #4189 owner decision 2026-12-21);
+//! a run without `CARRICK_A64_ELF` fails rather than skips.
 #![cfg(all(
     target_os = "linux",
     target_arch = "aarch64",
@@ -1033,6 +1035,9 @@ fn soft_run_static_go_big_rat_huge_exponents_exit_zero() {
 /// -test.run Test`), passes. On #4172's 5aed4caf2b the row passed 191 tests
 /// in about 27 s and then made no progress in TestIssue45910 for 332 s
 /// (run 49965650247); its parent passed all 231 in 31 s.
+///
+/// Unoptimized `dev` builds still hang in `TestAddVV` (#4171); this lane runs
+/// `carrick` optimized (`--release`) per the #4189 owner decision (2026-12-21).
 #[test]
 fn soft_run_static_go_math_big_short_tests_pass() {
     let rootfs = tempfile::tempdir().unwrap();
