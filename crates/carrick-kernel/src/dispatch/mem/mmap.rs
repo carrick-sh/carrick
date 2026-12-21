@@ -1100,10 +1100,24 @@ impl<'a> MemView<'a> {
             // invariant). The dispatcher reserves the alias IPA and hands the
             // runtime a MapHostAlias carrying a dup'd fd; the runtime mmaps it
             // and builds the VA->IPA stage-1 path.
+            // On Linux, live `MAP_SHARED` file aliases only need host page
+            // alignment (4 KiB on standard x86_64/arm64 hosts), whereas macOS
+            // HVF requires the 16 KiB Apple Silicon granule.
+            let shared_alias_granule = if cfg!(target_os = "linux") {
+                // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+                let host = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if host > 0 && (host as u64).is_power_of_two() {
+                    host as u64
+                } else {
+                    hvf_page
+                }
+            } else {
+                hvf_page
+            };
             let shared_file_alias_candidate = !map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Shared
                 && !map_flags.contains(LinuxMmapFlags::FIXED)
-                && offset.is_multiple_of(hvf_page);
+                && offset.is_multiple_of(shared_alias_granule);
             let shared_anon_window = map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Shared
                 && !map_flags.contains(LinuxMmapFlags::FIXED)
