@@ -305,12 +305,12 @@ impl Kernel {
             // births keep their identity, uid credit and runtime custody.
             record.thread_pool.revoke_unused();
             thread.replace_resources(Arc::clone(&resources));
-            let published_creds = resources.credentials();
-            thread
-                .control_slot()
-                .publish_credentials(task.zone_credentials_for(&published_creds));
+            // Published after the replacement, under the task's credential
+            // authority: a racing capset/PR_SET_DUMPABLE republication either
+            // precedes this one or reads the new credentials itself.
+            task.publish_thread_credentials(&thread);
             if thread.key().tid == LinuxTid::for_task_leader(task_id) {
-                task.replace_process_credentials(published_creds);
+                task.replace_process_credentials(resources.credentials());
             }
             self.observe_thread_publication(&thread, &resources, revision);
             // Observation only: `state` still owns the registry write guard.
@@ -987,6 +987,8 @@ mod credential_authority_tests {
             | carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
 
         let (kernel, root) = bootstrap(8_700);
+        // Start from one of the two capability states the writer toggles.
+        root.task().with_caps(|caps| caps.effective |= tracked);
         let plan = ClonePlan::from_flags(
             LinuxCloneFlags::VM
                 | LinuxCloneFlags::SIGHAND
@@ -1001,6 +1003,11 @@ mod credential_authority_tests {
         let task = Arc::clone(root.task());
         let root_thread = Arc::clone(root.thread());
         let sibling_thread = Arc::clone(sibling.thread());
+        // A new member is published at birth, never left to the next change.
+        assert_eq!(
+            sibling_thread.control_slot().credentials(),
+            Ok(Some(graph_projection(&task, &sibling_thread)))
+        );
 
         // Both writers run free within an epoch; the checker is the third
         // party at each epoch boundary. Readers run free throughout.

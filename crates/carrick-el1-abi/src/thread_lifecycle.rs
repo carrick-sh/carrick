@@ -603,9 +603,27 @@ pub struct ThreadControlSlot {
     pub service: carrick_core_abi::service::ServiceCell,
 }
 
-/// Lock-free seqlock snapshot of a thread's credentials, dumpable attribute,
-/// and relevant effective capability flags (`0` = unpublished, odd = write in
+/// Seqlock snapshot of a thread's credentials, dumpable attribute, and
+/// relevant effective capability flags (`0` = unpublished, odd = write in
 /// progress, even > `0` = stable).
+///
+/// Several writers publish one slot: the host credential authority of the
+/// thread's task (setres*id, capset, `PR_SET_DUMPABLE`, user-namespace
+/// unshare) and the EL1 graph owner. The sequence word is therefore also the
+/// writers' lock, and the only publication API takes the snapshot as a
+/// closure that runs inside the claimed write section:
+///
+/// | state | owner | transition |
+/// |---|---|---|
+/// | even (`0` or stable) | nobody | a writer CASes it to the next odd value |
+/// | odd | exactly one writer | the writer reads its snapshot, stores it, then stores the next even value (or `0` to clear) |
+///
+/// Readers are lock-free and never block a writer: an odd or changed
+/// sequence is `Busy`. Because sections are mutually exclusive, no reader can
+/// accept a mix of two publications; because each snapshot is read only after
+/// the previous section ended, a later publication can never carry an older
+/// snapshot than an earlier one, so the last publication reflects every change
+/// that completed before it began.
 #[repr(C)]
 #[derive(::core::fmt::Debug)]
 pub struct PublishedCredentials {
@@ -639,13 +657,40 @@ impl PublishedCredentials {
         }
     }
 
-    pub fn publish(&self, creds: carrick_sched_core::ZoneCredentials) {
-        let seq = self.seq.load(Ordering::Relaxed);
-        let odd = seq.wrapping_add(1) | 1;
-        let next_even = odd.wrapping_add(1);
-        let even = if next_even == 0 { 2 } else { next_even };
-        self.seq.store(odd, Ordering::Relaxed);
-        fence(Ordering::Release);
+    /// Claim the write section: move the sequence from even to the next odd
+    /// value. Another writer's section is a short, non-blocking run of stores,
+    /// so contention waits for it to end rather than refusing.
+    fn claim_write<W: carrick_sched_core::ShortLockWait>(&self, wait: &W) -> u64 {
+        let mut attempt = 0u32;
+        loop {
+            let seq = self.seq.load(Ordering::Relaxed);
+            if seq & 1 == 0
+                && self
+                    .seq
+                    .compare_exchange_weak(seq, seq | 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                // Order the odd sequence before every field store a reader
+                // could observe.
+                fence(Ordering::Release);
+                return seq | 1;
+            }
+            wait.wait_short(attempt);
+            attempt = attempt.wrapping_add(1);
+        }
+    }
+
+    /// Publish one snapshot. `snapshot` runs inside this slot's exclusive
+    /// write section, after every earlier section ended: a writer reads its
+    /// source of truth there, so it can neither interleave with nor overwrite
+    /// a newer publication. `snapshot` must not block.
+    pub fn publish_with<W: carrick_sched_core::ShortLockWait>(
+        &self,
+        wait: &W,
+        snapshot: impl FnOnce() -> carrick_sched_core::ZoneCredentials,
+    ) {
+        let odd = self.claim_write(wait);
+        let creds = snapshot();
         self.ruid.store(creds.ruid, Ordering::Relaxed);
         self.euid.store(creds.euid, Ordering::Relaxed);
         self.suid.store(creds.suid, Ordering::Relaxed);
@@ -656,7 +701,11 @@ impl PublishedCredentials {
         self.fsgid.store(creds.fsgid, Ordering::Relaxed);
         self.dumpable.store(creds.dumpable, Ordering::Relaxed);
         self.cap_flags.store(creds.cap_flags, Ordering::Relaxed);
-        self.seq.store(even, Ordering::Release);
+        let next_even = odd.wrapping_add(1);
+        self.seq.store(
+            if next_even == 0 { 2 } else { next_even },
+            Ordering::Release,
+        );
     }
 
     pub fn try_read(
@@ -690,7 +739,11 @@ impl PublishedCredentials {
         Ok(Some(creds))
     }
 
+    /// Withdraw the publication. Clearing takes the write section too, so it
+    /// can neither be overwritten by an in-flight writer's release nor let a
+    /// second writer start beside one.
     pub fn clear(&self) {
+        self.claim_write(&carrick_sched_core::ShortLockSpin);
         self.seq.store(0, Ordering::Release);
     }
 }
@@ -904,9 +957,17 @@ impl ThreadControlSlot {
         self.visible_tid.store(0, Ordering::Release);
     }
 
-    /// Publish this thread's live real/effective/saved uid and gid triple.
-    pub fn publish_credentials(&self, creds: carrick_sched_core::ZoneCredentials) {
-        self.credentials.publish(creds);
+    /// Publish this thread's credential projection. `snapshot` reads the
+    /// writer's source of truth inside the slot's exclusive write section
+    /// (see [`PublishedCredentials`]); callers hold the lock that orders their
+    /// own source mutations (the host task's credential authority, or the EL1
+    /// `graph.lock()`), so each snapshot is one state of that graph.
+    pub fn publish_credentials(
+        &self,
+        snapshot: impl FnOnce() -> carrick_sched_core::ZoneCredentials,
+    ) {
+        self.credentials
+            .publish_with(&carrick_sched_core::ShortLockSpin, snapshot);
     }
 
     /// Read this thread's published credentials without blocking. Returns
@@ -4993,11 +5054,14 @@ mod tests {
             dumpable: 0,
             cap_flags: carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE,
         };
-        creds.publish(first);
+        creds.publish_with(&carrick_sched_core::ShortLockSpin, || first);
         assert_eq!(creds.try_read(), Ok(Some(first)));
         // Odd sequence means a writer is in flight -> Busy, never torn credentials.
         creds.seq.fetch_or(1, Ordering::Relaxed);
         assert_eq!(creds.try_read(), Err(ParkedSnapshotBusy));
+        // The simulated writer ends its section; clearing claims it next.
+        creds.seq.fetch_add(1, Ordering::Release);
+        assert_eq!(creds.try_read(), Ok(Some(first)));
         creds.clear();
         assert_eq!(creds.try_read(), Ok(None));
 
@@ -5054,8 +5118,9 @@ mod tests {
                         start.wait();
                         for _ in 0..PUBLICATIONS {
                             source.fetch_add(1, Ordering::SeqCst);
-                            let snapshot = versioned_credentials(source.load(Ordering::SeqCst));
-                            slot.publish_credentials(snapshot);
+                            slot.publish_credentials(|| {
+                                versioned_credentials(source.load(Ordering::SeqCst))
+                            });
                         }
                     })
                 })
