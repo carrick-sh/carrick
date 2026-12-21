@@ -1,3 +1,8 @@
+# #3113: bringup_fns::snapshot reads a stopped vCPU's registers through one
+# X86Vcpu::get_gprs call, which KVM answers with one KVM_GET_REGS and one
+# KVM_GET_SREGS instead of one ioctl per register. The registers read, the
+# segment programming and its VMX entry checks are unchanged. Witness:
+# kvm_x86_engine::vmx_segment_tests::snapshot_reads_the_register_file_once.
 # #4202 deletes the standalone run-elf service loop, its host-fd poll bridge
 # and load_x86_elf_image from bringup_fns.rs. The long-mode segment
 # programming, its VMX entry checks and the VM-free fixtures named below are

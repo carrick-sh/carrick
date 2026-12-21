@@ -1,3 +1,5 @@
+# #3113: kvm.rs gains only a cfg(test) count of register-file ioctls in
+# record_kvm_stat. The pinned CPUID view and its installation are unchanged.
 # #4202 drops the run_elf_service_loop and load_x86_elf_image re-exports
 # from carrick-x86's lib.rs (both deleted). No CPUID or XCR0 code changes.
 # #1580 derives KVM lifecycle sidecar placement from the shared guest layout.

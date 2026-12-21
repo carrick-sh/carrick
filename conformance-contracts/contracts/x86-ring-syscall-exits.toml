@@ -1,3 +1,5 @@
+# #3113: kvm.rs gains only a cfg(test) count of register-file ioctls in
+# record_kvm_stat. This contract's exits, budgets and bindings are unchanged.
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing

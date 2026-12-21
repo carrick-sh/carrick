@@ -195,6 +195,22 @@ pub(crate) fn restore_kvm_vcpu(
 }
 
 impl KvmVcpu {
+    /// One `KVM_GET_REGS`: the authoritative GPRs, RIP and RFLAGS.
+    fn read_regs(&self) -> Result<kvm_bindings::kvm_regs, TrapError> {
+        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
+        self.fd()
+            .get_regs()
+            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_REGS: {e}")))
+    }
+
+    /// One `KVM_GET_SREGS`: the authoritative segments and control registers.
+    fn read_sregs(&self) -> Result<kvm_bindings::kvm_sregs, TrapError> {
+        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
+        self.fd()
+            .get_sregs()
+            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS: {e}")))
+    }
+
     fn collect_x86_fault_record(&mut self, first_data: &[u8]) -> Result<X86Exit, TrapError> {
         use carrick_hal::{HvVcpu, VcpuExit};
 
@@ -267,52 +283,64 @@ impl X86Vcpu for KvmVcpu {
     }
 
     fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
-        // GPRs/RIP/RSP/RFLAGS via KVM_GET_REGS; control regs/EFER via KVM_GET_SREGS.
-        Ok(match reg {
-            X86Reg::Cr0 | X86Reg::Cr2 | X86Reg::Cr3 | X86Reg::Cr4 | X86Reg::Efer => {
-                crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-                let s = self
-                    .fd()
-                    .get_sregs()
-                    .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS: {e}")))?;
-                match reg {
-                    X86Reg::Cr0 => s.cr0,
-                    X86Reg::Cr2 => s.cr2,
-                    X86Reg::Cr3 => s.cr3,
-                    X86Reg::Cr4 => s.cr4,
-                    X86Reg::Efer => s.efer,
-                    _ => unreachable!(),
+        let mut value = [0];
+        self.get_gprs(&[reg], &mut value)?;
+        Ok(value[0])
+    }
+
+    fn get_gprs(&self, regs: &[X86Reg], out: &mut [u64]) -> Result<(), TrapError> {
+        // At most one KVM_GET_REGS and one KVM_GET_SREGS for the whole slice,
+        // each only when the slice names a register it holds. These are the
+        // authoritative ioctls, never the `kvm_run.s.regs` mirror, which a
+        // register write since the last exit has made stale.
+        let mut gprs = None;
+        let mut sregs = None;
+        for (slot, &reg) in out.iter_mut().zip(regs) {
+            *slot = match reg {
+                X86Reg::Cr0 | X86Reg::Cr2 | X86Reg::Cr3 | X86Reg::Cr4 | X86Reg::Efer => {
+                    let s = match &sregs {
+                        Some(s) => s,
+                        None => sregs.insert(self.read_sregs()?),
+                    };
+                    match reg {
+                        X86Reg::Cr0 => s.cr0,
+                        X86Reg::Cr2 => s.cr2,
+                        X86Reg::Cr3 => s.cr3,
+                        X86Reg::Cr4 => s.cr4,
+                        X86Reg::Efer => s.efer,
+                        _ => unreachable!(),
+                    }
                 }
-            }
-            _ => {
-                crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
-                let r = self
-                    .fd()
-                    .get_regs()
-                    .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_REGS: {e}")))?;
-                match reg {
-                    X86Reg::Rax => r.rax,
-                    X86Reg::Rbx => r.rbx,
-                    X86Reg::Rcx => r.rcx,
-                    X86Reg::Rdx => r.rdx,
-                    X86Reg::Rsi => r.rsi,
-                    X86Reg::Rdi => r.rdi,
-                    X86Reg::Rbp => r.rbp,
-                    X86Reg::Rsp => r.rsp,
-                    X86Reg::R8 => r.r8,
-                    X86Reg::R9 => r.r9,
-                    X86Reg::R10 => r.r10,
-                    X86Reg::R11 => r.r11,
-                    X86Reg::R12 => r.r12,
-                    X86Reg::R13 => r.r13,
-                    X86Reg::R14 => r.r14,
-                    X86Reg::R15 => r.r15,
-                    X86Reg::Rip => r.rip,
-                    X86Reg::Rflags => r.rflags,
-                    _ => unreachable!(),
+                _ => {
+                    let r = match &gprs {
+                        Some(r) => r,
+                        None => gprs.insert(self.read_regs()?),
+                    };
+                    match reg {
+                        X86Reg::Rax => r.rax,
+                        X86Reg::Rbx => r.rbx,
+                        X86Reg::Rcx => r.rcx,
+                        X86Reg::Rdx => r.rdx,
+                        X86Reg::Rsi => r.rsi,
+                        X86Reg::Rdi => r.rdi,
+                        X86Reg::Rbp => r.rbp,
+                        X86Reg::Rsp => r.rsp,
+                        X86Reg::R8 => r.r8,
+                        X86Reg::R9 => r.r9,
+                        X86Reg::R10 => r.r10,
+                        X86Reg::R11 => r.r11,
+                        X86Reg::R12 => r.r12,
+                        X86Reg::R13 => r.r13,
+                        X86Reg::R14 => r.r14,
+                        X86Reg::R15 => r.r15,
+                        X86Reg::Rip => r.rip,
+                        X86Reg::Rflags => r.rflags,
+                        _ => unreachable!(),
+                    }
                 }
-            }
-        })
+            };
+        }
+        Ok(())
     }
 
     fn prepare_sysret_resume(&mut self, _layout: BringupLayout) -> Result<(), TrapError> {
@@ -339,10 +367,7 @@ impl X86Vcpu for KvmVcpu {
         let mut sregs = if self.sync_regs_usable() {
             self.run_map().synced_regs().sregs
         } else {
-            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-            self.fd()
-                .get_sregs()
-                .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(sysret): {e}")))?
+            self.read_sregs()?
         };
         // A guest SYSCALL already loaded kernel CS/SS — selector AND the fixed
         // hidden descriptor (base 0, 4 GiB limit, kernel AR) — from STAR, so the
@@ -432,10 +457,7 @@ impl X86Vcpu for KvmVcpu {
         let mut regs = if self.sync_regs_usable() {
             self.run_map().synced_regs().regs
         } else {
-            crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
-            self.fd()
-                .get_regs()
-                .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_REGS(sysret): {e}")))?
+            self.read_regs()?
         };
         let user_pc = regs.rcx;
         let user_rflags = regs.r11 | 0x2;
@@ -476,11 +498,7 @@ impl X86Vcpu for KvmVcpu {
     ) -> Result<(), TrapError> {
         let base = descriptor.base();
         let limit = descriptor.limit();
-        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-        let mut s = self
-            .fd()
-            .get_sregs()
-            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(seg): {e}")))?;
+        let mut s = self.read_sregs()?;
         match seg {
             X86Seg::Gdtr => {
                 s.gdt = kvm_dtable {
@@ -518,20 +536,11 @@ impl X86Vcpu for KvmVcpu {
     }
 
     fn get_fs_base(&self) -> Result<u64, TrapError> {
-        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-        let s = self
-            .fd()
-            .get_sregs()
-            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(fs): {e}")))?;
-        Ok(s.fs.base)
+        Ok(self.read_sregs()?.fs.base)
     }
 
     fn set_fs_base(&mut self, v: u64) -> Result<(), TrapError> {
-        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-        let mut s = self
-            .fd()
-            .get_sregs()
-            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(fs): {e}")))?;
+        let mut s = self.read_sregs()?;
         s.fs.base = v;
         crate::kvm::record_kvm_stat(crate::kvm::KvmStat::SetSregs);
         self.fd()
@@ -540,20 +549,11 @@ impl X86Vcpu for KvmVcpu {
     }
 
     fn get_gs_base(&self) -> Result<u64, TrapError> {
-        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-        let s = self
-            .fd()
-            .get_sregs()
-            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(gs): {e}")))?;
-        Ok(s.gs.base)
+        Ok(self.read_sregs()?.gs.base)
     }
 
     fn set_gs_base(&mut self, v: u64) -> Result<(), TrapError> {
-        crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetSregs);
-        let mut s = self
-            .fd()
-            .get_sregs()
-            .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_SREGS(gs): {e}")))?;
+        let mut s = self.read_sregs()?;
         s.gs.base = v;
         crate::kvm::record_kvm_stat(crate::kvm::KvmStat::SetSregs);
         self.fd()
@@ -677,10 +677,7 @@ impl X86Vcpu for KvmVcpu {
                 let regs = if self.sync_regs_usable() {
                     self.run_map().synced_regs().regs
                 } else {
-                    crate::kvm::record_kvm_stat(crate::kvm::KvmStat::GetRegs);
-                    self.fd().get_regs().map_err(|e| {
-                        TrapError::Hypervisor(format!("KVM_GET_REGS(doorbell): {e}"))
-                    })?
+                    self.read_regs()?
                 };
                 let frame = carrick_guest_mem::X8664SyscallFrame {
                     rax: regs.rax,
