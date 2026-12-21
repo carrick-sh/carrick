@@ -726,8 +726,13 @@ where
     // Peek (do not consume) suspend_mask so a JobStopPark keeps the
     // temporary mask installed on `slot` and `saved_mask` armed (#4261 P0-1).
     let peeked_suspend = process.peek_suspend_mask();
-    let saved_mask = peeked_suspend.unwrap_or(thread_blocked);
-    let temp_mask_restart = peeked_suspend.is_some() && process.is_temp_mask_restart();
+    let Some(saved_mask) = peeked_suspend else {
+        let selected = process
+            .take_checkpoint_delivery_with_restore(thread_blocked, None)
+            .map(|(delivery, _)| delivery);
+        return (selected, thread_blocked, thread_blocked, true);
+    };
+    let temp_mask_restart = process.is_temp_mask_restart();
     // Selection order: temp mask (SIGKILL -> forced -> OwedStop -> unblocked),
     // then restored mask only when NOT restarting an interrupted
     // rt_sigsuspend/ppoll/pselect6 across stop+continue.

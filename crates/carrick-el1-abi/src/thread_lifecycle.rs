@@ -487,12 +487,14 @@ impl<'a> NativePendingCustody<'a> {
             .replace_from_locked_queue(pending);
     }
     /// Publish this member's ring job-control participation word (`SeqCst`,
-    /// ordered after `native_pending` when setting `Wanted`).
+    /// ordered after `native_pending` when setting `Wanted`). Skip the store
+    /// when clearing an already-zero word so no-stop paths pay no fence.
     pub fn replace_job_stop(&self, word: JobStopWord) {
-        self.control
-            .control()
-            .job_stop
-            .store(word.raw(), Ordering::SeqCst);
+        let slot = &self.control.control().job_stop;
+        if word.raw() == 0 && slot.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        slot.store(word.raw(), Ordering::SeqCst);
     }
     pub fn blocked(&self) -> BlockedMask {
         self.control.control().blocked()
@@ -501,9 +503,11 @@ impl<'a> NativePendingCustody<'a> {
 impl Drop for NativePendingCustody<'_> {
     fn drop(&mut self) {
         let control = self.control.control();
-        control
-            .job_stop
-            .store(JobStopWord::CLEAR.raw(), Ordering::SeqCst);
+        if control.job_stop.load(Ordering::Acquire) != 0 {
+            control
+                .job_stop
+                .store(JobStopWord::CLEAR.raw(), Ordering::SeqCst);
+        }
         control
             .native_pending
             .replace_from_locked_queue(PendingSignals(0));
