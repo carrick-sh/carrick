@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::mm_portal::tests::owner_fork_child_drops_only_reservation_placeholders"
+reason = "#3415 (PR #4316): an absent, untagged page inside a private mapping is no longer copied into a native fork child (it takes its own first touch), so the fork drops more than reservation placeholders; the same witness now asserts that page's child word is 0 and was renamed accordingly."
+replaced_by = "carrick_el1_linux::mm_portal::tests::owner_fork_child_drops_placeholders_and_private_absent_pages"
+pr = 4316
