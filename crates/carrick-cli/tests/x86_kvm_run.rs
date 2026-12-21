@@ -9660,7 +9660,8 @@ fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&Over
         let report: String = checks.iter().map(|check| format!("  {check}\n")).collect();
         // Straight to stderr, past libtest's capture: a passing run's margins
         // belong in the lane log too.
-        write!(std::io::stderr(), "{fixture} overhead (#3642):\n{report}").unwrap();
+        let margins = format!("{fixture} overhead (#3642):\n{report}");
+        std::io::stderr().write_all(margins.as_bytes()).unwrap();
         assert!(
             !checks.iter().any(|check| check.exceeded()),
             "{fixture} exceeds its non-sleep overhead budget (#3642):\n{report}"
