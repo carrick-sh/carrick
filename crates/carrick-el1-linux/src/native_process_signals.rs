@@ -1645,6 +1645,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let _ = res.job_control.exec_committed(old_caller, survivor_key);
         }
         res.update_wanted_for_all_members();
+        res.sync_job_words();
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(survivor));
     }
@@ -2537,5 +2538,346 @@ mod tests {
             signals.install_action(task, Signal::KILL, Action::default()),
             Err(SignalActionError::Action(ActionError::Uncatchable))
         );
+    }
+
+    fn admit_member<'a>(
+        signals: &NativeProcessSignals<'a, ()>,
+        control: &'a carrick_el1_abi::ThreadControlSlot,
+        raw: u32,
+    ) -> (
+        carrick_sched_core::RecordRef,
+        Arc<NativeSignalProjection<'a, ()>>,
+    ) {
+        let record = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(raw).unwrap(),
+            incarnation: 1,
+        };
+        let projection = signals.project_member(
+            record,
+            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
+                carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap(),
+            ))
+            .unwrap(),
+        );
+        (record, projection)
+    }
+
+    #[test]
+    fn default_stop_parks_the_group_in_ring_and_sigcont_resumes_it() {
+        let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (rec, _proj) = admit_member(&signals, control, 1);
+        assert_eq!(
+            signals.set_job_reach(JobReach::Ring),
+            JobEffects {
+                sync_non_interrupting: true,
+                ..JobEffects::NONE
+            }
+        );
+        assert!(!control.job_stop().is_owed());
+
+        let (_, t0) = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        assert!(t0.owner_doorbell);
+        assert!(control.job_stop().wants_checkpoint());
+        assert!(signals.stop_wanted(rec, SigBlockMask::NONE, false));
+
+        let ticket = match signals.take_checkpoint_delivery(rec, SigBlockMask::NONE, false) {
+            Some(CheckpointDelivery::Stop(t)) => t,
+            _ => panic!("expected CheckpointDelivery::Stop under JobReach::Ring"),
+        };
+        let (begin, t1) = signals.begin_stop(ticket, false);
+        let epoch = match begin {
+            BeginStopOutcome::Started(e) => e,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopping {
+                signal: sigstop,
+                epoch
+            }
+        );
+        assert!(t1.reach_members);
+
+        let (parked, t4) = signals.park_member_for_stop(rec, epoch);
+        assert_eq!(parked, ParkStopOutcome::Parked(epoch));
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopped {
+                signal: sigstop,
+                epoch
+            }
+        );
+        assert_eq!(
+            t4.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sigstop))
+        );
+        assert_eq!(
+            signals.wait_job_event(true, false, false),
+            Some(JobReport::Stopped(sigstop))
+        );
+        assert_eq!(
+            signals.wait_job_event(true, false, true),
+            Some(JobReport::Stopped(sigstop))
+        );
+        assert_eq!(signals.wait_job_event(true, false, true), None);
+
+        let (_, cont) = signals
+            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .unwrap();
+        assert!(cont.wake_job_channel);
+        assert_eq!(
+            cont.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Continued)
+        );
+        assert_eq!(signals.job_phase(), JobPhase::Running);
+        assert_eq!(
+            signals.unpark_stop_decision(rec, epoch, false),
+            UnparkDecision::Leave
+        );
+        assert_eq!(
+            signals.wait_job_event(false, true, true),
+            Some(JobReport::Continued)
+        );
+    }
+
+    #[test]
+    fn deferred_reach_keeps_the_stop_pending() {
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (rec, _proj) = admit_member(&signals, control, 1);
+        assert_eq!(signals.job_reach(), JobReach::Deferred);
+
+        let (_, effects) = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        assert!(
+            effects.stop_deferred_unreachable
+                && !effects.wake_job_channel
+                && !effects.reach_members
+                && !effects.owner_doorbell
+                && !effects.sync_non_interrupting
+                && !effects.clear_wanted_words
+                && effects.notify_parent.is_none(),
+            "Deferred T0 must ring nothing: {effects:?}"
+        );
+        assert!(!control.job_stop().is_owed());
+        assert!(!signals.stop_wanted(rec, SigBlockMask::NONE, false));
+        assert!(
+            signals
+                .take_checkpoint_delivery(rec, SigBlockMask::NONE, false)
+                .is_none(),
+            "Deferred reach must keep default stop pending"
+        );
+        assert_eq!(signals.pending_count(), 1);
+    }
+
+    #[test]
+    fn two_live_threads_t4_waits_for_all_and_t8_completes_stop() {
+        let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let c1 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c2 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (r1, _p1) = admit_member(&signals, c1, 1);
+        let (r2, _p2) = admit_member(&signals, c2, 2);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let ticket = match signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false) {
+            Some(CheckpointDelivery::Stop(t)) => t,
+            _ => panic!("expected Stop ticket"),
+        };
+        let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+            panic!("expected Started");
+        };
+        let (park1, t4_early) = signals.park_member_for_stop(r1, epoch);
+        assert_eq!(park1, ParkStopOutcome::Parked(epoch));
+        assert_eq!(t4_early.notify_parent, None, "T4 must wait for r2");
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopping {
+                signal: sigstop,
+                epoch
+            }
+        );
+        assert_eq!(signals.wait_job_event(true, false, false), None);
+
+        // r2 exits raw before parking -> T8 finishes T4.
+        let t8 = signals.member_left(r2);
+        assert_eq!(
+            t8.notify_parent,
+            Some(carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sigstop))
+        );
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopped {
+                signal: sigstop,
+                epoch
+            }
+        );
+        assert_eq!(
+            signals.wait_job_event(true, false, true),
+            Some(JobReport::Stopped(sigstop))
+        );
+    }
+
+    #[test]
+    fn exec_while_sibling_stopped_runs_t7x_and_exec_committed() {
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let c1 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let c2 = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (r1, _p1) = admit_member(&signals, c1, 1);
+        let (r2, _p2) = admit_member(&signals, c2, 2);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(ticket)) =
+            signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
+        else {
+            panic!("expected Stop ticket");
+        };
+        let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+            panic!("expected Started");
+        };
+        let _ = signals.park_member_for_stop(r2, epoch);
+        let t7x = signals.begin_closing_exec(r1);
+        assert!(t7x.wake_job_channel);
+        assert_eq!(t7x.notify_parent, None);
+        assert_eq!(
+            signals.unpark_stop_decision(r2, epoch, true),
+            UnparkDecision::Retire
+        );
+        signals.reset_for_exec_survivor(r1);
+        assert_eq!(
+            signals.job_phase(),
+            JobPhase::Stopping {
+                signal: LinuxSignal::for_signal_number(19).unwrap(),
+                epoch
+            }
+        );
+        assert!(
+            signals.stop_wanted(r1, SigBlockMask::NONE, false),
+            "T10 keeps the active stop owed on the exec survivor"
+        );
+        assert_eq!(signals.wait_job_event(true, true, true), None);
+    }
+
+    #[test]
+    fn group_stop_then_sigkill_retires_with_no_wcontinued() {
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (rec, _proj) = admit_member(&signals, control, 1);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        let _ = signals
+            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .unwrap();
+        let Some(CheckpointDelivery::Stop(ticket)) =
+            signals.take_checkpoint_delivery(rec, SigBlockMask::NONE, false)
+        else {
+            panic!("expected Stop ticket");
+        };
+        let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+            panic!("expected Started");
+        };
+        let _ = signals.park_member_for_stop(rec, epoch);
+        let _ = signals.wait_job_event(true, false, true);
+
+        let (_, kill_eff) = signals
+            .enqueue_with_effects(task, Signal::KILL, None, false)
+            .unwrap();
+        assert!(kill_eff.wake_job_channel);
+        assert_eq!(kill_eff.notify_parent, None);
+        assert_eq!(
+            signals.unpark_stop_decision(rec, epoch, false),
+            UnparkDecision::Leave
+        );
+        let _ = signals.begin_closing_exit();
+        assert_eq!(signals.job_phase(), JobPhase::Terminal);
+        assert_eq!(
+            signals.unpark_stop_decision(rec, epoch, false),
+            UnparkDecision::Retire
+        );
+        assert_eq!(signals.wait_job_event(false, true, true), None);
+    }
+
+    #[test]
+    fn default_sigcont_skipped_at_ring_checkpoint_so_restored_mask_delivers_usr1() {
+        let usr1 = Signal::from_number(10).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (rec, _proj) = admit_member(&signals, control, 1);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        let _ = signals
+            .enqueue_with_effects(task, usr1, None, false)
+            .unwrap();
+        let _ = signals
+            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .unwrap();
+        let temp_mask = SigBlockMask::blocking_all_of(SignalSet::EMPTY.with(usr1));
+        assert!(
+            !signals.has_deliverable_with_init(rec, temp_mask, false),
+            "default SIGCONT must not interrupt a Ring wait"
+        );
+        assert!(
+            signals
+                .take_checkpoint_delivery_with_restore(
+                    rec,
+                    temp_mask,
+                    Some(SigBlockMask::NONE),
+                    false
+                )
+                .is_none(),
+            "default SIGCONT must be skipped under temp mask so caller restores orig mask"
+        );
+        assert!(matches!(
+            signals.take_checkpoint_delivery(rec, SigBlockMask::NONE, false),
+            Some(CheckpointDelivery::Signal(s, _, _, false)) if s == usr1
+        ));
+    }
+
+    #[test]
+    fn sigsuspend_restore_prefers_lower_signal_when_both_unblocked_in_orig() {
+        let usr1 = Signal::from_number(10).unwrap();
+        let usr2 = Signal::from_number(12).unwrap();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+        let (rec, _proj) = admit_member(&signals, control, 1);
+        let _ = signals.set_job_reach(JobReach::Ring);
+
+        let _ = signals
+            .enqueue_with_effects(task, usr1, None, false)
+            .unwrap();
+        let _ = signals
+            .enqueue_with_effects(task, usr2, None, false)
+            .unwrap();
+        let temp_mask = SigBlockMask::blocking_all_of(SignalSet::EMPTY.with(usr1));
+        let (first, used_saved) = signals
+            .take_checkpoint_delivery_with_restore(rec, temp_mask, Some(SigBlockMask::NONE), false)
+            .unwrap();
+        assert!(
+            used_saved,
+            "must switch to orig mask to deliver SIGUSR1 before SIGUSR2"
+        );
+        assert!(matches!(first, CheckpointDelivery::Signal(s, _, _, false) if s == usr1));
+        let second = signals
+            .take_checkpoint_delivery(rec, SigBlockMask::NONE, false)
+            .unwrap();
+        assert!(matches!(second, CheckpointDelivery::Signal(s, _, _, false) if s == usr2));
     }
 }
