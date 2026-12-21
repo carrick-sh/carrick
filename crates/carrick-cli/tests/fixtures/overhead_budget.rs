@@ -90,13 +90,16 @@ pub struct TimedRun {
     pub markers_ms: BTreeMap<String, f64>,
 }
 
+/// Join handle returning captured stdout bytes and first-seen marker timestamps.
+pub type StdoutCapture = std::thread::JoinHandle<std::io::Result<(Vec<u8>, BTreeMap<String, f64>)>>;
+
 /// Outcome of running a process with [`run_timed_with_rusage`].
 pub enum TimedOutcome {
     Finished(TimedRun),
     /// The process stayed alive past `hang_timeout` and is still unreaped.
     TimedOut {
         child: Child,
-        out: std::thread::JoinHandle<std::io::Result<(Vec<u8>, BTreeMap<String, f64>)>>,
+        out: StdoutCapture,
         err: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
     },
 }
@@ -178,6 +181,10 @@ fn try_wait4_with_rusage(pid: u32) -> Option<(ExitStatus, f64)> {
 /// Spawn `command`, timestamp each unbuffered stdout line as it arrives, drain
 /// stderr concurrently, and collect `wait4` CPU time upon exit. When
 /// `probe_dilation` is true, measures a pre/post pure-CPU dilation factor.
+// The finished path reaps `child` via `libc::wait4` (which clippy does not
+// recognize as `Child::wait`), and the `TimedOut` path hands `child` to the
+// caller to capture and reap.
+#[allow(clippy::zombie_processes)]
 pub fn run_timed_with_rusage(
     mut command: Command,
     hang_timeout: Duration,
