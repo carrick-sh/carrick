@@ -8034,6 +8034,101 @@ mod production_work_port_tests {
         assert!(served);
         doorbell.expect("peer doorbell").settled();
     }
+
+    #[test]
+    fn run_production_member_skips_stopped_reads_without_shootdown_work() {
+        use super::{
+            FileExecution, ProductionMemberCpu, ShootdownTable, StoppedCpu, TrapError, VcpuExit,
+            run_production_member,
+        };
+        use core::cell::Cell;
+        use core::sync::atomic::Ordering;
+
+        struct CountingCpu {
+            pre: StoppedCpu,
+            post: StoppedCpu,
+            stopped_calls: Cell<usize>,
+            shadow_ended: usize,
+            kicks_queued: usize,
+            in_run: Cell<bool>,
+        }
+
+        impl ProductionMemberCpu for CountingCpu {
+            fn stopped(&self) -> Result<StoppedCpu, TrapError> {
+                self.stopped_calls.set(self.stopped_calls.get() + 1);
+                Ok(if self.in_run.get() {
+                    self.post
+                } else {
+                    self.pre
+                })
+            }
+            fn end_user_interrupt_shadow(&mut self) -> Result<(), TrapError> {
+                self.shadow_ended += 1;
+                Ok(())
+            }
+            fn queue_reentry_kick(&mut self) -> Result<(), TrapError> {
+                self.kicks_queued += 1;
+                Ok(())
+            }
+            fn run_guest(&mut self) -> Result<VcpuExit, TrapError> {
+                self.in_run.set(true);
+                Ok(VcpuExit::Kicked)
+            }
+        }
+
+        let execution = FileExecution::new();
+        let table = ShootdownTable::new();
+
+        // No shootdown generation anywhere: neither pre-run nor post-run needs `stopped()`.
+        let mut idle = CountingCpu {
+            pre: StoppedCpu::Kernel,
+            post: StoppedCpu::UserInterruptible,
+            stopped_calls: Cell::new(0),
+            shadow_ended: 0,
+            kicks_queued: 0,
+            in_run: Cell::new(false),
+        };
+        run_production_member(&mut idle, &table, 0, None, &execution).expect("idle run");
+        assert_eq!(idle.stopped_calls.get(), 0, "no shootdown -> 0 stopped() reads");
+        assert_eq!(idle.kicks_queued, 0);
+
+        // Already served AND already acked: still 0 `stopped()` reads.
+        table.requests[1].generation.store(5, Ordering::Release);
+        table.requests[1].served[0].store(5, Ordering::Release);
+        table.requests[1].ack[0].store(5, Ordering::Release);
+        let mut settled = CountingCpu {
+            pre: StoppedCpu::Kernel,
+            post: StoppedCpu::UserInterruptible,
+            stopped_calls: Cell::new(0),
+            shadow_ended: 0,
+            kicks_queued: 0,
+            in_run: Cell::new(false),
+        };
+        run_production_member(&mut settled, &table, 0, None, &execution).expect("settled run");
+        assert_eq!(
+            settled.stopped_calls.get(),
+            0,
+            "served and acked shootdown -> 0 stopped() reads"
+        );
+        assert_eq!(settled.kicks_queued, 0);
+
+        // Shootdown debt (generation > served) at a shadowed stop ends the shadow and kicks,
+        // and unacked generation > ack advances ack when post-run is UserInterruptible.
+        table.requests[1].generation.store(6, Ordering::Release);
+        let mut indebted = CountingCpu {
+            pre: StoppedCpu::UserShadowed { rip: 0x1000 },
+            post: StoppedCpu::UserInterruptible,
+            stopped_calls: Cell::new(0),
+            shadow_ended: 0,
+            kicks_queued: 0,
+            in_run: Cell::new(false),
+        };
+        run_production_member(&mut indebted, &table, 0, None, &execution).expect("indebted run");
+        assert_eq!(indebted.stopped_calls.get(), 2);
+        assert_eq!(indebted.shadow_ended, 1);
+        assert_eq!(indebted.kicks_queued, 1);
+        assert_eq!(table.requests[1].ack[0].load(Ordering::Acquire), 6);
+    }
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
