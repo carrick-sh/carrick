@@ -66,7 +66,7 @@ lint-source reporting-order witness in `tests/cli.rs`).
 
 | Family | Counts |
 | --- | --- |
-| `personality_ref` | Source references to a personality crate, tests included: one per imported `use` leaf, one per other path mention, and one per use of every name the crate binds from a personality path. See [Names](#names). |
+| `personality_ref` | Source references to a personality crate, tests included: one per imported `use` leaf, one per other path mention, and one per use of every name the crate binds from a personality path, unless the path leads to a definition in a neutral crate. See [Names](#names). |
 | `backend_cfg` | Production backend selectors: each `target_arch`, backend- or ISA-named feature (raw strings decoded), backend-named custom cfg and macro metavariable inside a `cfg`, `cfg_attr` (applied attributes included) or `cfg!`; and each `target_arch` or backend feature written anywhere else, such as a macro argument a `#[cfg($p)]` applies. |
 | `backend_item` | Production items (`mod`, `fn`, types, constants) whose name, raw or not, carries an ISA or backend word (`x86`, `aarch64`, `a64`, `kvm`, `hvf`, `cpl0`, …). |
 | `external_path` | A `#[path]`, `cfg_attr` path or `include!` the parser sees leave `crates/`, or whose path is computed. Unlike dep-info, it also sees loads under a cfg the gate host does not enable. |
@@ -100,6 +100,20 @@ in that file, every use of one a local glob (`use super::*`) brings in, and
 every use of any of them reached by path (`crate::x`, `super::x`). A
 dependency's `pub use` of a personality path is the personality too:
 `dependency::reexport::Item` counts.
+
+What counts is the crate that defines a name, not the crate a path starts in
+(#4319). `carrick-personality-linux` re-exports `carrick-el1-abi`'s thread and
+entry types, so `carrick_personality_linux::abi::thread::ThreadControlSlot` is
+not debt, and importing it binds no personality name. Before a path counts,
+the census follows it through the module tables of the workspace's own
+library sources (`neutral_debt/names.rs`): every `use`, rename and glob, from
+crate to crate, to the definition. There is no list of exempt types. The path
+counts if any definition it may have is on the personality's side, a type
+alias or a module of the personality included. It also counts if no
+definition is found, for example when a macro may generate the name or it
+comes from a crate outside the workspace, so a gap in the tables counts too
+much, not too little. The dependency the path goes through is still a
+`personality_edge`.
 
 ## Membership
 
