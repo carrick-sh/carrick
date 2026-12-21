@@ -6313,7 +6313,11 @@ fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
         ArmedFirstTouchAccess::LiveBacking
     );
     // bus_fault denies both read and write.
-    dispatcher.mem().lock().bus_fault_ranges.push((shared_page, PAGE));
+    dispatcher
+        .mem()
+        .lock()
+        .bus_fault_ranges
+        .push((shared_page, PAGE));
     assert_eq!(
         dispatcher.host_armed_first_touch_access(shared_page, LeafAccess::Read),
         ArmedFirstTouchAccess::Denied
