@@ -519,7 +519,7 @@ fn awaits_stop_custody(action: Action, signal: Signal) -> bool {
 /// pending SIGKILL alone, else its forced fault alone, else every entry
 /// `blocked` admits. Default stops stay pending while [`JobReach::Deferred`]
 /// and are selectable under [`JobReach::Ring`] (when `exec_caller` is none and
-/// the phase is not `Terminal`). [`NativeProcessSignals::take_deliverable_or_stop`]
+/// the phase is not `Terminal`). [`NativeProcessSignals::take_checkpoint_delivery`]
 /// and [`NativeProcessSignals::has_return_work`] share this single rule (#3229).
 fn checkpoint_selection(
     actions: &ActionTable,
