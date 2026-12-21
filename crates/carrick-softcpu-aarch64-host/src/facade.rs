@@ -4428,7 +4428,7 @@ impl SoftLiveCpuState {
     }
 }
 
-/// Read-only handle to a soft vCPU's [`SoftLiveCpuState`], retained by the
+/// Read-only handle to a soft vCPU's `SoftLiveCpuState`, retained by the
 /// carrier's stall reporter so it can inspect the live guest PC without
 /// stopping the vCPU (#4280).
 #[derive(Clone)]
