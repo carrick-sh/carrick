@@ -3329,8 +3329,16 @@ fn region_from_load_segments(
         let bad_file_range = || AddressSpaceError::SegmentBeyondFile {
             virtual_address: segment.virtual_address,
         };
-        let file_offset = usize::try_from(segment.file_offset).map_err(|_| bad_file_range())?;
         let file_size = usize::try_from(segment.file_size).map_err(|_| bad_file_range())?;
+        if file_size == 0 {
+            // A segment with no file bytes (all `.bss`) reads nothing from
+            // the file, so its `p_offset` is not a file range. GNU ld places
+            // such a segment's offset at its page-congruent position, which
+            // may lie past the end of a small static image (#4274's fixture:
+            // `p_offset 0xfff0`, a 7,008-byte file); Linux loads it.
+            continue;
+        }
+        let file_offset = usize::try_from(segment.file_offset).map_err(|_| bad_file_range())?;
         let payload = file
             .get(
                 file_offset
@@ -8084,6 +8092,68 @@ mod loader_tests {
         assert!(regions[1].perms.write);
         assert!(!regions[1].perms.execute);
         assert_eq!(&regions[1].bytes()[0x1234..0x1238], &[5, 6, 7, 8]);
+    }
+
+    /// A `.bss`-only segment (`p_filesz == 0`) whose `p_offset` lies past
+    /// the end of the file loads as zero-filled memory, as on Linux; a
+    /// segment that does read file bytes past the end is still refused.
+    #[test]
+    fn bss_only_segment_with_offset_past_eof_loads_zero_filled() {
+        let mut file = vec![0u8; 0x1200];
+        file[0x1000..0x1004].copy_from_slice(&[1, 2, 3, 4]);
+        let segment = |file_offset, virtual_address, file_size, memory_size, write| LoadSegment {
+            file_offset,
+            virtual_address,
+            file_size,
+            memory_size,
+            alignment: 0x10000,
+            perms: SegmentPerms {
+                read: true,
+                write,
+                execute: !write,
+            },
+        };
+        let plan = |segments| LoadPlan {
+            machine: crate::elf::Machine::Aarch64,
+            entry: 0x40_1000,
+            interpreter: None,
+            program_header_address: None,
+            program_header_entry_size: 56,
+            program_header_count: 2,
+            load_bias: 0,
+            e_type: ElfType::Exec,
+            segments,
+        };
+
+        let regions = regions_from_load_plan_page_aligned(
+            &file,
+            &plan(vec![
+                segment(0x1000, 0x40_1000, 4, 4, false),
+                segment(0xfff0, 0x41_fff0, 0, 0x2_0030, true),
+            ]),
+            0x1000,
+        )
+        .expect("a .bss-only segment past EOF must load");
+        assert_eq!(regions.len(), 2);
+        assert_eq!(&regions[0].bytes()[..4], &[1, 2, 3, 4]);
+        assert_eq!((regions[1].start, regions[1].end), (0x41_f000, 0x44_1000));
+        assert!(regions[1].perms.write);
+        assert!(regions[1].bytes().iter().all(|byte| *byte == 0));
+
+        let refused = regions_from_load_plan_page_aligned(
+            &file,
+            &plan(vec![segment(0xfff0, 0x41_fff0, 8, 0x2_0030, true)]),
+            0x1000,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(AddressSpaceError::SegmentBeyondFile {
+                    virtual_address: 0x41_fff0
+                })
+            ),
+            "a segment reading file bytes past EOF must stay refused: {refused:?}"
+        );
     }
 
     #[test]
