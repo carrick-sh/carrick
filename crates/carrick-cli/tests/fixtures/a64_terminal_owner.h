@@ -15,10 +15,15 @@
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
  * MODE 4 (negative witness): root parks on a futex, never a pipe read.
  *   The same worker must not be released by a report of that unrelated wait.
+ * MODE 5 (sigkill beside a host read): root blocks in `read(0)` on a stdin
+ *   the harness holds open and never writes, a real host wait. The worker
+ *   first sees that read in `/proc/self/task/<root>/syscall`, then calls
+ *   `kill(getpid(), SIGKILL)`. Linux: the process dies by signal 9.
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
  * 95 the blocked read returned, 96 join failed, 97 release EOF,
- * 98 the terminal call returned, 99 wrong release byte, 100+errno read error.
+ * 98 the terminal call returned, 99 wrong release byte, 100+errno read error,
+ * 81..83 the worker could not observe the root's read.
  */
 
 typedef unsigned long u64;
@@ -136,6 +141,10 @@ static __attribute__((noinline)) i64 read_into_page(int fd, char *buf, u64 len) 
     return sys3(63, (u64)fd, (u64)buf, len);
 }
 
+#if TERMINAL_OWNER_MODE == 5
+#include "a64_observe_root_read.h"
+#endif
+
 static int pipe_a[2];
 static volatile u32 root_tidword = 1;
 static volatile u32 worker_tidword = 1;
@@ -171,8 +180,16 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         exit_group(96);
     }
     exit_group(77);
+#elif TERMINAL_OWNER_MODE == 5
+    int unseen = observe_root_in_stdin_read();
+    if (unseen != 0) {
+        exit_group(80 + unseen);
+    }
+    /* kill(getpid(), SIGKILL) */
+    sys2(129, (u64)sys0(172), 9);
+    exit_group(98);
 #else
-#error "TERMINAL_OWNER_MODE must be 1..3"
+#error "TERMINAL_OWNER_MODE must be 1..5"
 #endif
 }
 
@@ -225,6 +242,14 @@ void _start(void) {
     }
     /* FUTEX_WAIT on zero: this park must not impersonate the root pipe read. */
     (void)sys4(98, (u64)&wrong_wait_word, 0, 0, 0);
+    exit_group(95);
+#elif TERMINAL_OWNER_MODE == 5
+    char unwritten = 0;
+    if (spawn_worker() < 0) {
+        exit_group(92);
+    }
+    /* Nobody ever writes stdin: only the group's terminal ends this read. */
+    (void)read_into_page(0, &unwritten, 1);
     exit_group(95);
 #endif
 }

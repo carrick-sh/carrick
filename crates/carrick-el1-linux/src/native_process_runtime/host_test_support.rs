@@ -500,7 +500,7 @@ impl<C: ProcessContext> Drop for HostExecSlot<'_, C> {
 }
 impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     #[cfg(test)]
-    fn entryless_retirement(&self) -> EntrylessRetirement {
+    fn entryless_retirement(&self, _page: &ThreadLifecyclePage) -> EntrylessRetirement {
         ENTRYLESS_RETIREMENT.with(core::cell::Cell::get)
     }
 
@@ -5520,7 +5520,10 @@ mod anonymous_wait_cancellation_tests {
                 slot: sibling.slot,
             };
             let mut service = fixture.service();
-            assert_eq!(service.entryless_retirement(), EntrylessRetirement::Ring);
+            assert_eq!(
+                service.entryless_retirement(fixture.page),
+                EntrylessRetirement::Ring
+            );
             let mut entry = fixture
                 .runtime
                 .enter_registered(
@@ -8454,7 +8457,10 @@ fn non_leader_exec_adopts_after_leader_drain_for<
         )
     });
     let mut leader_service = fixture.service();
-    assert_eq!(leader_service.entryless_retirement(), retirement_mode);
+    assert_eq!(
+        leader_service.entryless_retirement(fixture.page),
+        retirement_mode
+    );
     match retirement_mode {
         EntrylessRetirement::Ring => {
             // The thread-group leader observes the exec drain and retires in-ring
@@ -14931,7 +14937,7 @@ fn host_contended_service_park(
                     Claim::Queued { .. }
                 ));
                 // The stopped executor honours the request from its run queue
-                // (`el1_zone::hand_back_wanted`) before the receipt exists.
+                // (`el1_zone::drain_departed`) before the receipt exists.
                 let mut wanted = alloc::vec::Vec::new();
                 assert_eq!(
                     zone.take_host_wanted(
@@ -15007,7 +15013,7 @@ fn host_contended_service_park(
         "the yield must keep the exact service pending"
     );
 
-    // The stopped executor honours the request (`el1_zone::hand_back_wanted`),
+    // The stopped executor honours the request (`el1_zone::drain_departed`),
     // and the native handback places the exact record back on a slot.
     if !takeover_before_receipt {
         assert!(!fixture.zone.record(record.id).needs_host());

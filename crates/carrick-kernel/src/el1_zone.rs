@@ -2186,20 +2186,24 @@ fn capture_handbacks(records: &[RecordRef]) {
     }
 }
 
-/// The executor of `slot`, stopped: hand every queued thread the host asked
-/// for while EL1 held it to its host continuation (a signal, an exit or
-/// exec drain acts on it there).
-pub fn hand_back_wanted(slot: SlotId) {
-    let Some(zone) = zone() else {
-        return;
-    };
+/// The executor of `slot`, stopped: take off its run queue what EL1 leaves
+/// there for it. A cancelled record is retired, and every thread the host
+/// asked for while EL1 held it goes to its host continuation (a signal, an
+/// exit or exec drain acts on it there).
+///
+/// Every exit settlement, the pool's probe and a resident root's seat drain
+/// here (#4258 §2.1 rule 2), so no head the ring cannot run outlives the
+/// stop.
+pub fn drain_departed(zone: &ZoneTables, slot: SlotId) {
+    zone.note_resident_drain(slot);
+    // Kick the idle CPUs these lock releases owe a scan (#3083).
+    let passes = carrick_sched_core::OwedPasses::new();
+    zone.sweep_cancelled(slot, &passes);
+    passes.deliver(resched_slot);
     let mut wanted = Vec::new();
-    {
-        let passes = carrick_sched_core::OwedPasses::new();
-        let owed = zone.take_host_wanted(slot, &mut |record| wanted.push(record), &passes);
-        passes.deliver(crate::el1_zone::resched_slot);
-        owed
-    };
+    let passes = carrick_sched_core::OwedPasses::new();
+    zone.take_host_wanted(slot, &mut |record| wanted.push(record), &passes);
+    passes.deliver(resched_slot);
     for record in wanted {
         publish_handback(record);
     }

@@ -18,7 +18,7 @@ const LIVE_CLONES: usize =
     carrick_el1_abi::THREAD_POOL_ENTRIES + carrick_el1_abi::THREAD_POOL_SEGMENT_ENTRIES + 4;
 
 /// A root whose page heads a slot, as every ARM carrier's root page does.
-fn slot_root() -> &'static Fixture {
+pub(super) fn slot_root() -> &'static Fixture {
     let slot = Box::leak(Box::new(carrick_el1_abi::LifecycleSlot::with_hatches(
         carrick_el1_abi::LifecycleHatches::ON,
     )));
@@ -32,13 +32,8 @@ fn slot_root() -> &'static Fixture {
     )))
 }
 
-/// One `clone(CLONE_THREAD)` by the root through the production ARM
-/// syscall adapter; the child stays alive (it never runs here).
-fn clone_thread<X: ForkStockCrossing>(
-    fixture: &'static Fixture,
-    service: &mut Aarch64NativeProcessService<'static, X>,
-    cpu: &mut crate::sched::FakeCpu,
-) -> i64 {
+/// The frame of one `clone(CLONE_THREAD)` by the root.
+pub(super) fn clone_thread_frame() -> carrick_el1_abi::TrapFrame {
     let stack = Box::leak(Box::new(carrick_test_support::GuestUserBuffer::zeroed(
         8192,
     )));
@@ -54,6 +49,17 @@ fn clone_thread<X: ForkStockCrossing>(
         stack.arg() + 128,
         stack.arg() + 4,
     ]);
+    frame
+}
+
+/// One `clone(CLONE_THREAD)` by the root through the production ARM
+/// syscall adapter; the child stays alive (it never runs here).
+pub(super) fn clone_thread<X: ForkStockCrossing>(
+    fixture: &'static Fixture,
+    service: &mut Aarch64NativeProcessService<'static, X>,
+    cpu: &mut crate::sched::FakeCpu,
+) -> i64 {
+    let mut frame = clone_thread_frame();
     let route = arm_call_with_cpu(fixture, fixture.control, service, &mut frame, cpu);
     let tid = frame.x[0] as i64;
     assert!(

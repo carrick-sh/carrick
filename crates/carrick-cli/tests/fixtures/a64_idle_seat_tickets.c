@@ -1,30 +1,25 @@
 /*
- * #4073 (L4c layer 2) review P0-2: the soft A64 idle seat, on the #3988
- * terminal-owner harness. This fixture witnesses the idle seat's `Ok(None)`
- * return (S2). It does NOT reach the idle ticket branches (S4, S6): four
- * hosted runs left them alive (49371896888, 49394278141, 49395869124,
- * 49398736465) with the worker's calls placed before, after and away from
- * its first host crossing. The mutants fit this harness's threads being
- * host-owned: EL1 hands a thread it switched onto the idle slot back to a
- * host executor at its first host exit, so its tickets are served on a
- * loaded seat (inferred from the mutants, not traced). S4's witness is the
- * CLI lane (a64_soft_run); see
+ * #4073 (L4c layer 2) review P0-2: the soft A64 idle seat, whose `Ok(None)`
+ * return (S2) this fixture witnesses. S4's witness is the CLI lane; see
  * scripts/mutants/4073-soft-a64-idle-tickets-cli.sh.
  *
- * The root blocks in `read(pipe)` into an untouched anonymous page (the
- * #3902 owner-wait origin), so it waits on the host and the vCPU idles. The
- * worker:
- *   - asks getrandom for entropy;
- *   - clones LEAVES threads one after another, each joined before the next;
- *   - waits for one byte from the real stdin pipe, which the host witness
- *     writes only after the run's report shows the root's host wait;
- *   - writes one byte into the root's pipe, which ends the root's wait.
- * The root then joins the worker and exits 0. No timing sleeps.
+ * The seat is idle only while the root is off it, blocked on the host. Since
+ * #3948 L7b.4 the root waits for a guest object on its own seat, so the root
+ * blocks in `read(0)` on the real stdin pipe:
+ *   1. The harness writes one byte once the run's report shows the root's
+ *      host wait. The root takes it, releases the worker and blocks in
+ *      `read(0)` again; nobody writes that second byte.
+ *   2. The worker first sees the second read in
+ *      `/proc/self/task/<root>/syscall`. On the idle seat it then asks
+ *      getrandom for entropy and clones LEAVES threads one after another,
+ *      each joined before the next.
+ *   3. The worker's exit_group(0) ends the run and the root's read.
+ * No timing sleeps.
  *
- * Failure codes (never an expected status): 81 release read, 83 getrandom,
- * 84 a leaf's clone, 85 a leaf's join, 86 the worker's clone, 87 the
- * worker's join, 88 the root's release write, 91 pipe2, 94 mmap, 95 the
- * root's read returned something else.
+ * Failure codes (never an expected status): 71..73 the worker could not
+ * observe the root's read, 81 the release read, 82 the release wake, 83
+ * getrandom, 84 a leaf's clone, 85 a leaf's join, 86 the worker's clone, 87
+ * the worker's release wait, 95 the root's second read returned.
  */
 
 typedef unsigned long u64;
@@ -36,25 +31,10 @@ struct timespec {
     i64 tv_nsec;
 };
 
-static inline i64 sys0(u64 nr) {
-    register u64 x8 __asm__("x8") = nr;
-    register i64 x0 __asm__("x0");
-    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
-    return x0;
-}
-
 static inline i64 sys1(u64 nr, u64 a0) {
     register u64 x8 __asm__("x8") = nr;
     register i64 x0 __asm__("x0") = (i64)a0;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
-    return x0;
-}
-
-static inline i64 sys2(u64 nr, u64 a0, u64 a1) {
-    register u64 x8 __asm__("x8") = nr;
-    register i64 x0 __asm__("x0") = (i64)a0;
-    register u64 x1 __asm__("x1") = a1;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
     return x0;
 }
 
@@ -77,21 +57,6 @@ static inline i64 sys4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     return x0;
 }
 
-static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    register u64 x8 __asm__("x8") = nr;
-    register i64 x0 __asm__("x0") = (i64)a0;
-    register u64 x1 __asm__("x1") = a1;
-    register u64 x2 __asm__("x2") = a2;
-    register u64 x3 __asm__("x3") = a3;
-    register u64 x4 __asm__("x4") = a4;
-    register u64 x5 __asm__("x5") = a5;
-    __asm__ volatile("svc #0"
-                     : "+r"(x0)
-                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
-                     : "memory");
-    return x0;
-}
-
 static __attribute__((noreturn)) void exit_group(int code) {
     sys1(94, (u64)code);
     __asm__ volatile("brk #0");
@@ -102,15 +67,6 @@ static __attribute__((noreturn)) void exit_thread(int code) {
     sys1(93, (u64)code);
     __asm__ volatile("brk #0");
     __builtin_unreachable();
-}
-
-static char *mmap_untouched_page(void) {
-    /* mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
-    i64 addr = sys6(222, 0, 4096, 3, 0x22, (u64)-1L, 0);
-    if (addr < 0 && addr >= -4095) {
-        return (char *)0;
-    }
-    return (char *)addr;
 }
 
 static int join_tid(volatile u32 *tidword) {
@@ -127,17 +83,13 @@ static int join_tid(volatile u32 *tidword) {
     }
 }
 
-static __attribute__((noinline)) i64 read_into_page(int fd, char *buf, u64 len) {
-    return sys3(63, (u64)fd, (u64)buf, len);
-}
-
+#include "a64_observe_root_read.h"
 
 #define LEAVES 24
 
-static int pipe_a[2];
 static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
-static volatile u32 worker_tidword = 1;
+static volatile u32 released = 0;
 static volatile u32 leaf_tidwords[LEAVES];
 
 static __attribute__((noreturn, used)) void leaf_entry(void) {
@@ -166,7 +118,17 @@ static i64 spawn_leaf(int index) {
 }
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
-    unsigned char entropy[16];
+    while (__atomic_load_n(&released, __ATOMIC_ACQUIRE) == 0) {
+        i64 r = sys4(98, (u64)&released, 0, 0, 0); /* FUTEX_WAIT */
+        if (r != 0 && r != -11) {
+            exit_group(87);
+        }
+    }
+    int unseen = observe_root_in_stdin_read();
+    if (unseen != 0) {
+        exit_group(70 + unseen);
+    }
+    static unsigned char entropy[16];
     if (sys3(278, (u64)entropy, sizeof(entropy), 0) != (i64)sizeof(entropy)) {
         exit_group(83);
     }
@@ -178,24 +140,16 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
             exit_group(85);
         }
     }
-    char release = 0;
-    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
-        exit_group(81);
-    }
-    static const char done = 'd';
-    if (sys3(64, (u64)pipe_a[1], (u64)&done, 1) != 1) {
-        exit_group(88);
-    }
-    exit_thread(0);
+    exit_group(0);
 }
 
 static i64 spawn_worker(void) {
-    u64 flags = 0x250f00UL;
+    u64 flags = 0x50f00UL; /* CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
     register u64 x0 __asm__("x0") = flags;
     register u64 x1 __asm__("x1") = (u64)(worker_stack + sizeof(worker_stack));
     register u64 x2 __asm__("x2") = 0;
     register u64 x3 __asm__("x3") = 0;
-    register u64 x4 __asm__("x4") = (u64)&worker_tidword;
+    register u64 x4 __asm__("x4") = 0;
     register u64 x8 __asm__("x8") = 220; /* clone */
     __asm__ volatile(
         "svc #0\n"
@@ -210,21 +164,17 @@ static i64 spawn_worker(void) {
 }
 
 void _start(void) {
-    if (sys2(59, (u64)pipe_a, 0) != 0) {
-        exit_group(91);
-    }
-    char *buf = mmap_untouched_page();
-    if (!buf) {
-        exit_group(94);
-    }
+    char byte = 0;
     if (spawn_worker() < 0) {
         exit_group(86);
     }
-    if (read_into_page(pipe_a[0], buf, 2) != 1 || buf[0] != 'd') {
-        exit_group(95);
+    if (sys3(63, 0, (u64)&byte, 1) != 1 || byte != 'K') {
+        exit_group(81);
     }
-    if (join_tid(&worker_tidword) != 0) {
-        exit_group(87);
+    __atomic_store_n(&released, 1, __ATOMIC_RELEASE);
+    if (sys3(98, (u64)&released, 1, 1) < 0) { /* FUTEX_WAKE */
+        exit_group(82);
     }
-    exit_group(0);
+    (void)sys3(63, 0, (u64)&byte, 1);
+    exit_group(95);
 }
