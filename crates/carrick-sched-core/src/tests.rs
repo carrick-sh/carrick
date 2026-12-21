@@ -1831,6 +1831,31 @@ fn native_readiness_handback_preserves_the_execution_owner() {
             }
             let exact = zone.record_ref(record);
             zone.publish_park(record, zone.next_seq(record));
+            if native && matches!(kind, Handback::Control | Handback::GroupStop) {
+                // §2.1 rule 1 (L7b.3a): a native-owned record with no host
+                // continuation refuses GroupStop/Control without publishing.
+                assert_eq!(
+                    zone.claim_for_host(
+                        exact,
+                        None,
+                        kind,
+                        &HostWait,
+                        &|owned| {
+                            let _ = owned.into_parts();
+                        },
+                        &OwedPasses::new()
+                    ),
+                    HostClaim::Deferred
+                );
+                assert!(!zone.record(record).host_wanted());
+                assert_eq!(
+                    zone.counters
+                        .native_host_claim_refusals
+                        .load(Ordering::Relaxed),
+                    1
+                );
+                let _proof = zone.mint_host_zone_park(exact).unwrap();
+            }
             assert_eq!(
                 zone.claim_for_host(
                     exact,
@@ -6261,6 +6286,173 @@ fn m6_host_home_timer_shares_slot_with_native_and_foreign_timers() {
     assert_eq!(zone.timer_deadline(SLOT), None);
     assert!(zone.reset_slot(SLOT));
     assert_eq!(zone.native_timed_park().unwrap().record, native_child);
+}
+
+#[test]
+fn native_owned_without_host_continuation_refuses_group_stop_and_control() {
+    let zone = zone();
+    let record = park(&zone, 81, 0x5100);
+    // Re-create as native-owned parked record (mark_native_owned requires Free).
+    zone.free_record(record);
+    let id = zone.alloc_record(identity(82)).unwrap();
+    assert!(zone.mark_native_owned(id));
+    let seq = zone.next_seq(id);
+    let guard = zone
+        .lock(ZoneTables::bucket_of(MM, 0x5100), &HostWait)
+        .unwrap();
+    zone.enqueue(&guard, id, seq, MM, 0x5100, u32::MAX, 0)
+        .unwrap();
+    zone.publish_park(id, seq);
+    drop(guard);
+    let r = zone.record_ref(id);
+    let rec = zone.record(id);
+    assert!(rec.is_native_owned());
+    assert!(!rec.has_host_continuation(r.incarnation));
+
+    for kind in [Handback::GroupStop, Handback::Control] {
+        assert_eq!(
+            zone.claim_for_host(
+                r,
+                None,
+                kind,
+                &HostWait,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new()
+            ),
+            HostClaim::Deferred
+        );
+        assert!(!rec.host_wanted());
+        assert!(matches!(rec.claim(), Claim::Parked { .. }));
+    }
+    assert_eq!(
+        zone.counters
+            .native_host_claim_refusals
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // Minting a HostZonePark publishes the continuation, allowing the claim.
+    let proof = zone.mint_host_zone_park(r).unwrap();
+    assert_eq!(proof.record(), r);
+    assert!(rec.has_host_continuation(r.incarnation));
+    assert_eq!(
+        zone.claim_for_host(
+            r,
+            None,
+            Handback::GroupStop,
+            &HostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &OwedPasses::new()
+        ),
+        HostClaim::Claimed
+    );
+    assert!(zone.clear_host_continuation(r));
+    assert!(!rec.has_host_continuation(r.incarnation));
+
+    // A stale wait cannot clear a recycled record's host continuation.
+    zone.free_record(id);
+    let next_id = zone.alloc_record(identity(83)).unwrap();
+    assert_eq!(next_id, id);
+    let next_seq = zone.next_seq(next_id);
+    zone.publish_park(next_id, next_seq);
+    let next_ref = zone.record_ref(next_id);
+    assert_ne!(next_ref.incarnation, r.incarnation);
+    let _next_proof = zone.mint_host_zone_park(next_ref).unwrap();
+    assert!(!zone.clear_host_continuation(r));
+    assert!(
+        zone.record(next_id)
+            .has_host_continuation(next_ref.incarnation)
+    );
+    assert!(zone.clear_host_continuation(next_ref));
+    assert!(
+        !zone
+            .record(next_id)
+            .has_host_continuation(next_ref.incarnation)
+    );
+}
+
+#[test]
+fn self_yield_succeeds_while_external_control_claim_is_refused() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    enter(&zone, SLOT, 0);
+    zone.set_slot_affinity(SLOT, 1);
+    let id = zone.alloc_record(identity(84)).unwrap();
+    assert!(zone.mark_native_owned(id));
+    let r = zone.record_ref(id);
+    let _ = zone.next_seq(id);
+    assert_eq!(zone.requeue_preempted(SLOT, id, &passes), Requeue::Queued);
+    assert_eq!(zone.switch_in(SLOT, &passes), Some(id));
+    assert_eq!(zone.slot(SLOT).current(), Some(id));
+    assert!(matches!(
+        zone.record(id).claim(),
+        Claim::OnCpu { slot, .. } if slot == SLOT
+    ));
+    assert!(!zone.record(id).has_host_continuation(r.incarnation));
+
+    // External claim_for_host(Control) on the same OnCpu native-owned record
+    // is refused without publishing host_wanted.
+    assert_eq!(
+        zone.claim_for_host(
+            r,
+            None,
+            Handback::Control,
+            &HostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &passes
+        ),
+        HostClaim::Deferred
+    );
+    assert!(!zone.record(id).host_wanted());
+    assert_eq!(
+        zone.counters
+            .native_host_claim_refusals
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Proof rejects wrong incarnation, wrong generation, and wrong slot.
+    let stale_inc = RecordRef {
+        id,
+        incarnation: r.incarnation + 1,
+    };
+    assert!(zone.self_yield_proof(SLOT, stale_inc, 1).is_none());
+    assert!(zone.self_yield_proof(SLOT, r, 99).is_none());
+    assert!(zone.self_yield_proof(OTHER, r, 1).is_none());
+
+    // Self-yield with the running record's proof succeeds and preserves Drain.
+    let proof = zone.self_yield_proof(SLOT, r, 1).unwrap();
+    assert_eq!(
+        zone.claim_self_yield(&proof),
+        HostClaim::El1Held { slot: SLOT }
+    );
+    assert!(zone.record(id).host_wanted());
+    assert!(matches!(
+        zone.record(id).claim(),
+        Claim::OnCpuRequested { slot, .. } if slot == SLOT
+    ));
+    assert!(proof.unswitch(&passes));
+
+    // Cancelled still reaches a native-owned record without a host continuation.
+    assert_eq!(
+        zone.claim_for_host(
+            r,
+            None,
+            Handback::Cancelled,
+            &HostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &passes
+        ),
+        HostClaim::Claimed
+    );
 }
 
 #[test]

@@ -5977,7 +5977,10 @@ mod serial_host {
             let generation = publish(&context, 0x4000);
             let continuation = BlockedContinuation::from_zone_park(
                 capture(&context, generation),
-                ZoneWait::new(zone.record_ref(record), seq),
+                ZoneWait::new(
+                    zone.mint_host_zone_park(zone.record_ref(record)).unwrap(),
+                    seq,
+                ),
                 Some(Duration::from_secs(1)),
             );
             let diagnostic = continuation.diagnostic();
@@ -6080,7 +6083,10 @@ mod serial_host {
         drop(guard);
         let snapshot = zone.parked_futex_snapshot(zone.record_ref(record)).unwrap();
         let diagnostic = ZoneFutexDiagnostic::from(snapshot);
-        let wait = ZoneWait::new(zone.record_ref(record), seq);
+        let wait = ZoneWait::new(
+            zone.mint_host_zone_park(zone.record_ref(record)).unwrap(),
+            seq,
+        );
         // This fixture uses an x86 carrier zone, separate from the ARM global.
         wait.mark_consumed();
         let detail = detail_diagnostic(&ContinuationDetail::Zone(wait), Some(diagnostic));
@@ -6240,7 +6246,7 @@ mod serial_host {
                     RestartClass::RestartSyscall,
                 )
                 .unwrap(),
-                ZoneWait::new(record, seq),
+                ZoneWait::new(zone.mint_host_zone_park(record).unwrap(), seq),
                 None,
             );
             let mut registration = service.prepare_registration(&continuation);
@@ -8974,7 +8980,7 @@ fn serial_host_bridge_nonfatal_owner_wake_has_linear_work() {
             custody.commit_native_signal_owner();
             let write = BlockedContinuation::from_killable_owner_zone_park(
                 capture(context, generation),
-                ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1),
+                ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1),
             );
             let mut registration = service.prepare_registration(&write);
             service.enroll(&mut registration).unwrap();
@@ -9024,7 +9030,7 @@ fn serial_host_bridge_sigkill_wakes_two_native_owner_waiters() {
             .unwrap();
             custody.commit_registration();
             custody.commit_native_signal_owner();
-            let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+            let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
             let write = BlockedContinuation::from_killable_owner_zone_park(
                 capture(context, generation),
                 wait,
@@ -9079,7 +9085,7 @@ fn terminal_zone_capture_has_no_syscall_and_keeps_signals_pending() {
     let lease = context.thread().claim_runnable(executor).unwrap();
     // This test exercises capture and completion, not zone enrollment. No
     // global carrier region is installed and the record is never published.
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     wait.mark_consumed();
     let continuation =
         BlockedContinuation::from_retained_memory_zone_park(&context, &lease, wait).unwrap();
@@ -9121,7 +9127,7 @@ fn retained_write_owner_park_ignores_two_signals_until_release_but_kill_wakes() 
         let (kernel, context) = bootstrap(case);
         let generation = publish(&context, case as u64);
         let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
-        let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+        let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
         let mut write =
             BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
         let mut registration = service.prepare_registration(&write);
@@ -9227,7 +9233,7 @@ fn retained_pipe2_lock_park_keeps_caught_signal_pending_until_release() {
         let (kernel, context) = bootstrap(case);
         let generation = publish(&context, case as u64);
         let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
-        let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+        let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
         let capture = ContinuationCapture::new(
             &context,
             generation,
@@ -9297,7 +9303,7 @@ fn serial_host_native_owner_wait_defers_bridge_sigstop() {
     let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
     custody.commit_registration();
     custody.commit_native_signal_owner();
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     let continuation =
         BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
     let tid = context.thread().key().tid.raw();
@@ -9362,7 +9368,7 @@ fn serial_host_native_projected_sigkill_wakes_killable_owner_wait() {
         Arc::clone(&custody),
     )
     .unwrap();
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     let continuation =
         BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
     let pending = carrick_personality_linux::abi::thread::PendingSignals(
@@ -9396,7 +9402,7 @@ fn serial_host_native_signal_owner_killable_owner_write_ignores_sigalrm_until_si
     let mut action = carrick_abi::LinuxSigaction::empty();
     action.sa_handler = 0x7000;
     context.signal_authority().install_action(sigalrm, action);
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     let write =
         BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
     let tid = context.thread().key().tid.raw();
@@ -9441,7 +9447,7 @@ fn terminal_zone_capture_rejects_another_threads_execution_lease() {
         crate::kernel::objects::ExecutorId::for_transitional_thread(context.thread().registry_id())
             .unwrap();
     let lease = context.thread().claim_runnable(executor).unwrap();
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     wait.mark_consumed();
     assert!(matches!(
         BlockedContinuation::from_retained_memory_zone_park(&other, &lease, wait),
@@ -10155,7 +10161,7 @@ fn fault_owner_resume_after_exec_cancels_once_without_syscall_completion() {
         crate::kernel::objects::ExecutorId::for_transitional_thread(context.thread().registry_id())
             .unwrap();
     let lease = context.thread().claim_runnable(executor).unwrap();
-    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
     wait.mark_consumed();
     let mut continuation =
         BlockedContinuation::from_fault_owner_zone_park(&context, &lease, wait).unwrap();

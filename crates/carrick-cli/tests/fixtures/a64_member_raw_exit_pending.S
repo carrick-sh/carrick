@@ -1,13 +1,15 @@
 // #3981 / #4258 L7b.3a witness (b): a ring thread's raw exit with both a
 // thread-directed pending signal (SIGUSR1) and a process-directed pending
-// signal (SIGUSR2), beside a running sibling. Handler-free: uses only calls
-// soft A64 serves in ring under `SignalDelivery::DefaultActionOnly`
-// (`rt_sigprocmask`, `getpid`, `gettid`, `kill`, `tgkill`, `rt_sigpending`,
-// `clone`, `futex`, `clock_nanosleep`, `write`, `exit`, `exit_group`).
+// signal (SIGUSR2), beside a running sibling. Runs inside a forked child
+// (PID != 1) because PID 1 ignores default SIGUSR2 per signal(7).
+// Handler-free: uses only calls soft A64 serves in ring under
+// `SignalDelivery::DefaultActionOnly` (`clone`, `wait4`, `rt_sigprocmask`,
+// `getpid`, `gettid`, `kill`, `tgkill`, `rt_sigpending`, `futex`,
+// `clock_nanosleep`, `write`, `exit`, `exit_group`).
 //
-// Expected Oracle: stdout "P\n", terminated by SIGUSR2 (signal 12; status 140
-// under `carrick debug soft-run`).
+// Expected Oracle: stdout "P\n", exit 140 (parent observed child WTERMSIG==12).
 // Failure exits:
+//   90 parent clone(SIGCHLD) or wait4 failed
 //   91 rt_sigprocmask(SIG_BLOCK) failed
 //   92 runner clone failed
 //   93 leaver clone failed
@@ -16,11 +18,57 @@
 //   96 runner stopped ticking after the leaver's exit
 //   97 rt_sigpending failed
 //   98 wrong pending mask (must contain SIGUSR2 and not SIGUSR1)
-//   99 unblocking SIGUSR2 did not terminate the group
+//   99 unblocking SIGUSR2 did not terminate the child group
 //  100 leaver getpid/gettid/tgkill/kill failed
+//  102 parent saw unexpected child wait status
 .global _start
 .text
 _start:
+    // Fork so the witness runs as a non-init process (PID != 1).
+    mov x0, #17                 // SIGCHLD
+    mov x1, #0
+    mov x2, #0
+    mov x3, #0
+    mov x4, #0
+    mov x8, #220                // clone
+    svc #0
+    cbz x0, child_main
+    mov x20, #90
+    cmp x0, #0
+    b.lt fail
+    mov x19, x0
+
+parent_wait:
+    mov x0, x19
+    adrp x1, wstatus
+    add x1, x1, :lo12:wstatus
+    mov x2, #0
+    mov x3, #0
+    mov x8, #260                // wait4
+    svc #0
+    cmn x0, #4                  // EINTR
+    b.eq parent_wait
+    mov x20, #90
+    cmp x0, x19
+    b.ne fail
+    adrp x9, wstatus
+    add x9, x9, :lo12:wstatus
+    ldr w9, [x9]
+    and w10, w9, #0x7f
+    cmp w10, #12                // WIFSIGNALED && WTERMSIG == SIGUSR2
+    b.eq parent_ok
+    cbz w10, parent_child_exit
+    mov x20, #102
+    b fail
+parent_child_exit:
+    lsr w20, w9, #8
+    and w20, w20, #0xff
+    b fail
+parent_ok:
+    mov x20, #140
+    b fail
+
+child_main:
     // Block SIGUSR1 (10, bit 0x200) and SIGUSR2 (12, bit 0x800).
     mov x0, #0                  // SIG_BLOCK
     adrp x1, usr12_mask
@@ -207,6 +255,8 @@ leaver:
 
 .data
 .balign 8
+wstatus: .long 0
+         .long 0
 deadline: .quad 20, 0
 tick: .quad 0, 1000000
 pending: .quad 0

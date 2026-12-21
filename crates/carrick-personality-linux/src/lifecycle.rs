@@ -767,6 +767,12 @@ pub trait LifecycleNative<'a>: UserCopy {
     fn leader_exit_venue(&mut self) -> LeaderExitVenue {
         LeaderExitVenue::Host
     }
+    /// Whether the exiting record is owned by the ring with no host zone-wait
+    /// continuation (`is_native_owned() && !has_host_continuation(incarnation)`).
+    /// Read before `serve_exit_pass`'s pending-signal check (§2.1, #3981).
+    fn exit_is_ring_owned(&self) -> bool {
+        false
+    }
     fn monotonic_counter(&mut self) -> Option<(CounterTick, CounterFrequency)> {
         None
     }
@@ -1956,8 +1962,14 @@ fn serve_exit_pass<'a>(
     }
     // A registered robust list is no reason to leave the ring: no lane walks
     // it yet, and a ring-born member has no host lane to leave to (#2109).
-    // A pending signal is delivered (or re-targeted) by the host.
-    if page.pending().load().0 != 0 || slot.pending().load().0 != 0 {
+    // For a ring-owned record with no host continuation (#3981), only a
+    // carrier-owed signal keeps the ExitPending decline; thread-directed
+    // pending signals are discarded on retirement and process-directed signals
+    // stay with the group.
+    let ring_owned = native.exit_is_ring_owned();
+    if slot.carrier_pending().load().0 != 0
+        || (!ring_owned && (page.pending().load().0 != 0 || slot.pending().load().0 != 0))
+    {
         return decline!(LifecycleDecline::ExitPending);
     }
     let binding = native.binding().ok_or(ServeExitDecline::Other)?;

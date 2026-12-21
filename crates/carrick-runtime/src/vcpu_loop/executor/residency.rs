@@ -1144,8 +1144,11 @@ mod tests {
                 RestartClass::Never,
             )
             .unwrap();
-            let continuation =
-                BlockedContinuation::from_zone_park(capture, ZoneWait::new(reference, seq), None);
+            let continuation = BlockedContinuation::from_zone_park(
+                capture,
+                ZoneWait::new(zone.mint_host_zone_park(reference).unwrap(), seq),
+                None,
+            );
 
             // SIGUSR1 arrives while the exact owner operation is parked.
             let authority = context.signal_authority();

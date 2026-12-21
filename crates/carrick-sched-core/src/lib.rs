@@ -907,6 +907,14 @@ impl IncarnationRequest {
     fn clear(&self) {
         self.0.store(0, Ordering::SeqCst);
     }
+
+    fn clear_if(&self, incarnation: u64) -> bool {
+        incarnation != 0
+            && self
+                .0
+                .compare_exchange(incarnation, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
 }
 
 /// A host request carries its reason in the same incarnation-tagged word.
@@ -1037,6 +1045,11 @@ mod record {
         /// The futex wake holding this record's `Transferring` custody chains it
         /// here, between collection and delivery ([`WakeLink`]).
         pub(super) wake: WakeLink,
+        /// Incarnation-tagged host continuation marker, published only when a
+        /// [`HostZonePark`] proof is minted for `ZoneWait::new` and cleared on
+        /// consume or drop (§2.1 rule 1). Placed in trailing padding after
+        /// `wake` (offset 1048) to keep `ZoneRecord` at 1088 bytes.
+        pub(super) host_continuation: IncarnationRequest,
     }
 
     #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
@@ -1077,6 +1090,7 @@ mod record {
                     affinity_source: _,
                     wake: _,
                     ctx: _,
+                    host_continuation: _,
                 } = value;
             };
             carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -1204,6 +1218,11 @@ mod record {
                 base_offset + ::core::mem::offset_of!(Self, wake) as u64,
                 sink,
             );
+            carrick_guest_arch::host_shared_abi::describe_field_via(
+                |value: &Self| &value.host_continuation,
+                base_offset + ::core::mem::offset_of!(Self, host_continuation) as u64,
+                sink,
+            );
         }
     }
 
@@ -1329,6 +1348,7 @@ mod record {
                 native_owned: AtomicU32::new(0),
                 ctx: UnsafeCell::new(zerocopy::FromZeros::new_zeroed()),
                 wake: WakeLink::default(),
+                host_continuation: IncarnationRequest(AtomicU64::new(0)),
             }
         }
 
@@ -1390,6 +1410,7 @@ mod record {
                      native_owned: _,
                      ctx: _,
                      wake: _,
+                     host_continuation: _,
                  }: ZoneRecord| {};
         field!(ZoneRecord, claim, AtomicU64, 0, 8, 8);
         field!(ZoneRecord, incarnation, AtomicU64, 8, 8, 8);
@@ -1417,6 +1438,14 @@ mod record {
         field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
         field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
         field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
+        field!(
+            ZoneRecord,
+            host_continuation,
+            IncarnationRequest,
+            1048,
+            8,
+            8
+        );
     }
 }
 
@@ -1426,6 +1455,7 @@ pub use record::{OwnerWake, ZoneRecord};
 const _: () = {
     assert!(core::mem::offset_of!(ZoneRecord, ctx) == 192);
     assert!(core::mem::offset_of!(ZoneRecord, wake) == 1024);
+    assert!(core::mem::offset_of!(ZoneRecord, host_continuation) == 1048);
     assert!(core::mem::size_of::<ZoneRecord>() == 1088);
     assert!(core::mem::align_of::<ZoneRecord>() == 64);
 };
@@ -1581,6 +1611,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// A native process record has no host scheduler thread to adopt it.
     pub fn is_native_owned(&self) -> bool {
         self.native_owned.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether `incarnation` currently holds a host zone-wait continuation
+    /// minted by [`ZoneTables::mint_host_zone_park`] (§2.1 rule 1).
+    pub fn has_host_continuation(&self, incarnation: u64) -> bool {
+        self.host_continuation.is_for(incarnation)
     }
 
     /// Exception owners and retained native object operations require their
@@ -2473,6 +2509,9 @@ pub struct ZoneCounters {
     /// that does not yet route native-owned member forwards through the shared
     /// member-service owner (#4118 P0 #1 / #4125).
     pub native_member_forward_refusals: AtomicU64,
+    /// Host `GroupStop`/`Control` claims refused for a native-owned record
+    /// holding no host zone-wait continuation (§2.1 rule 1, L7b.3a).
+    pub native_host_claim_refusals: AtomicU64,
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -3031,6 +3070,40 @@ impl Drop for ConsumedWake {
             return;
         }
         debug_assert!(self.0 == 0, "switched-in wake was not settled");
+    }
+}
+
+/// Proof that `record` may enter a host zone wait (`ZoneWait::new`), setting
+/// the record's incarnation-tagged `host_continuation` word (§2.1 rule 1).
+/// Minted only by [`ZoneTables::mint_host_zone_park`].
+#[must_use]
+pub struct HostZonePark {
+    record: RecordRef,
+}
+
+impl HostZonePark {
+    /// The exact record incarnation covered by this host-wait proof.
+    pub fn record(&self) -> RecordRef {
+        self.record
+    }
+}
+
+/// Proof that the caller is executing `record` on `slot` right now
+/// (`slot.current() == Some(record.id)`, `OnCpu | OnCpuRequested` on `slot`,
+/// no switched wake, matching incarnation and execution generation). Required
+/// by [`ZoneTables::claim_self_yield`] so an external caller cannot bypass
+/// [`ZoneTables::claim_for_host`]'s refusal of `Control` for native-owned
+/// records without a host continuation.
+#[must_use]
+pub struct SelfYieldProof<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
+    running: RunningRecord<'a, C>,
+    generation: u64,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> SelfYieldProof<'_, C> {
+    /// Queue the proven running record at the head for its host owner.
+    pub fn unswitch(self, passes: &OwedPasses) -> bool {
+        self.running.unswitch(passes)
     }
 }
 
@@ -4043,6 +4116,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record.last_slot.store(0, Ordering::Relaxed);
         record.next.store(NIL, Ordering::Relaxed);
         record.host_wanted.clear();
+        record.host_continuation.clear();
         record.native_owned.store(0, Ordering::Relaxed);
         self.cpu_ledger.reset_record(id, record.incarnation());
         record.claim.store(Claim::Free.encode(), Ordering::Release);
@@ -6248,6 +6322,90 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             slot,
             seq,
         })
+    }
+
+    /// Mint a [`SelfYieldProof`] for the record currently running on `slot`,
+    /// authenticated against `record` (id + incarnation) and execution
+    /// `generation`.
+    pub fn self_yield_proof(
+        &self,
+        slot: SlotId,
+        record: RecordRef,
+        generation: u64,
+    ) -> Option<SelfYieldProof<'_, C>> {
+        if record.incarnation == 0 || self.slot(slot).current() != Some(record.id) {
+            return None;
+        }
+        let rec = self.record(record.id);
+        if rec.incarnation() != record.incarnation || rec.identity().generation != generation {
+            return None;
+        }
+        let running = self.running_record(slot, record.id)?;
+        if running.record != record {
+            return None;
+        }
+        Some(SelfYieldProof {
+            running,
+            generation,
+        })
+    }
+
+    /// Mark the caller's own `OnCpu` record as yielding to its host owner with
+    /// [`Handback::Control`]. Requires a [`SelfYieldProof`] for this zone and
+    /// does not grant external callers access to `claim_for_host(Control)`.
+    pub fn claim_self_yield(&self, proof: &SelfYieldProof<'_, C>) -> HostClaim {
+        if !core::ptr::eq(proof.running.zone, self) {
+            return HostClaim::Stale;
+        }
+        let r = proof.running.record;
+        let slot = proof.running.slot;
+        let rec = self.record(r.id);
+        loop {
+            let claim = rec.claim();
+            if rec.incarnation() != r.incarnation
+                || rec.identity().generation != proof.generation
+                || self.slot(slot).current() != Some(r.id)
+                || self.has_switched_wake(slot, r.id)
+            {
+                return HostClaim::Stale;
+            }
+            match claim {
+                Claim::OnCpu { slot: owner, seq } | Claim::OnCpuRequested { slot: owner, seq }
+                    if owner == slot && seq == proof.running.seq =>
+                {
+                    rec.host_wanted.publish(r.incarnation, Handback::Control);
+                    if !rec.cas(claim, Claim::OnCpuRequested { slot, seq }) {
+                        continue;
+                    }
+                    self.counters
+                        .el1_held_refusals
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HostClaim::El1Held { slot };
+                }
+                _ => return HostClaim::Stale,
+            }
+        }
+    }
+
+    /// Mint a [`HostZonePark`] proof and publish the record's
+    /// incarnation-tagged `host_continuation` word (§2.1 rule 1).
+    pub fn mint_host_zone_park(&self, record: RecordRef) -> Option<HostZonePark> {
+        let rec = self.live(record)?;
+        rec.host_continuation.publish(record.incarnation);
+        if rec.incarnation() != record.incarnation {
+            rec.host_continuation.clear_if(record.incarnation);
+            return None;
+        }
+        Some(HostZonePark { record })
+    }
+
+    /// Clear `host_continuation` when the host zone wait for `record` is
+    /// consumed or dropped. Uses CAS so a stale wait cannot clear a newer
+    /// incarnation.
+    pub fn clear_host_continuation(&self, record: RecordRef) -> bool {
+        self.record(record.id)
+            .host_continuation
+            .clear_if(record.incarnation)
     }
 
     fn has_switched_wake(&self, slot: SlotId, record: RecordId) -> bool {
@@ -8561,6 +8719,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         passes: &OwedPasses,
     ) -> HostClaim {
         let rec = self.record(r.id);
+        if rec.incarnation() != r.incarnation {
+            return HostClaim::Stale;
+        }
+        if matches!(kind, Handback::GroupStop | Handback::Control)
+            && rec.is_native_owned()
+            && !rec.has_host_continuation(r.incarnation)
+        {
+            self.counters
+                .native_host_claim_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return HostClaim::Deferred;
+        }
         if kind == Handback::GroupStop {
             rec.host_wanted.publish(r.incarnation, kind);
         }
@@ -8588,6 +8758,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let claim = rec.claim();
             if rec.incarnation() != r.incarnation {
                 return HostClaim::Stale;
+            }
+            if matches!(kind, Handback::GroupStop | Handback::Control)
+                && rec.is_native_owned()
+                && !rec.has_host_continuation(r.incarnation)
+            {
+                self.counters
+                    .native_host_claim_refusals
+                    .fetch_add(1, Ordering::Relaxed);
+                return HostClaim::Deferred;
             }
             match claim {
                 Claim::Held { seq: current } => {
@@ -8987,7 +9166,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let c = &self.counters;
         writeln!(
             out,
-            "zone counters: el1_wakes={} host_wakes={} el1_parks={} host_parks={} switches={} steals={} service_exits={} host_service_placements={} host_ready_placements={} resched_kicks={} service_adoptions={} exit_adoptions={} host_handbacks={} lost_adoptions={} stale_services={} held_refusals={} host_queue_claims={} host_executor_parks={} host_queue_takes={} foreign_adoptions={}",
+            "zone counters: el1_wakes={} host_wakes={} el1_parks={} host_parks={} switches={} steals={} service_exits={} host_service_placements={} host_ready_placements={} resched_kicks={} service_adoptions={} exit_adoptions={} host_handbacks={} lost_adoptions={} stale_services={} held_refusals={} host_queue_claims={} host_executor_parks={} host_queue_takes={} foreign_adoptions={} native_host_claim_refusals={}",
             c.el1_wakes.load(Ordering::Relaxed),
             c.host_wakes.load(Ordering::Relaxed),
             c.el1_parks.load(Ordering::Relaxed),
@@ -9008,6 +9187,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             c.host_executor_parks.load(Ordering::Relaxed),
             c.host_queue_takes.load(Ordering::Relaxed),
             c.foreign_adoptions.load(Ordering::Relaxed),
+            c.native_host_claim_refusals.load(Ordering::Relaxed),
         )?;
         writeln!(
             out,
@@ -9598,6 +9778,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 el1_cow_invalidations: _,
                 bucket_contentions: _,
                 native_member_forward_refusals: _,
+                native_host_claim_refusals: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9798,6 +9979,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.native_member_forward_refusals,
             base_offset + ::core::mem::offset_of!(Self, native_member_forward_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_host_claim_refusals,
+            base_offset + ::core::mem::offset_of!(Self, native_host_claim_refusals) as u64,
             sink,
         );
     }

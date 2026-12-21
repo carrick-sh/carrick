@@ -1258,6 +1258,14 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
         }
         queued
     }
+    fn exit_is_ring_owned(&self) -> bool {
+        let Some(id) = self.zone.slot(self.lane.slot).current() else {
+            return false;
+        };
+        let rec = self.zone.record(id);
+        let incarnation = rec.incarnation();
+        rec.is_native_owned() && !rec.has_host_continuation(incarnation)
+    }
     fn exit_record(&self) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
         ExitRecord::on(self.zone, self.lane.slot)
     }

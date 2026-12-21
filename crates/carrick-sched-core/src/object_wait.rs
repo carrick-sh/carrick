@@ -7804,15 +7804,11 @@ mod host_tests {
                     ObjectWaitError::Occupied
                 }
                 Bad::HostRequested => {
+                    let r = zone.record_ref(record);
+                    let generation = rec.identity().generation;
+                    let proof = zone.self_yield_proof(SLOT, r, generation).unwrap();
                     assert!(matches!(
-                        zone.claim_for_host(
-                            zone.record_ref(record),
-                            None,
-                            Handback::Control,
-                            &SpinForever,
-                            &complete,
-                            &OwedPasses::new()
-                        ),
+                        zone.claim_self_yield(&proof),
                         HostClaim::El1Held { slot } if slot == SLOT
                     ));
                     ObjectWaitError::Occupied

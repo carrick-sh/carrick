@@ -3790,6 +3790,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 });
                 for retired_record in retired_records {
                     resources.retire_record_cpu(retired_record, now);
+                    resources.signals.discard_thread_pending(retired_record);
                 }
             }
             graph.retire_member_retained(&record);
@@ -14163,6 +14164,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 let resources = task.native_mut().resources_mut();
                 let now = live_cpu_now(resources.zone);
                 resources.retire_record_cpu(*record, now);
+                resources.signals.discard_thread_pending(*record);
                 resources.interrupted_child_waits.remove(record);
                 resources.pending_signal_deliveries.remove(record);
             }

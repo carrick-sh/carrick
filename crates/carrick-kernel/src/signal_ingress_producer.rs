@@ -440,7 +440,7 @@ mod tests {
             )
             .is_some()
         );
-        let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+        let wait = ZoneWait::for_test_placeholder(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
         let continuation =
             BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
         let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));

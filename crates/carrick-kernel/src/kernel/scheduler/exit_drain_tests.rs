@@ -84,7 +84,10 @@ fn object_wait_exit_drain(defer: bool) {
             RestartClass::Never,
         )
         .unwrap(),
-        crate::kernel::continuation::ZoneWait::new(record, seq),
+        crate::kernel::continuation::ZoneWait::new(
+            zone.mint_host_zone_park(record).unwrap(),
+            seq,
+        ),
         None,
     );
     let mut registration = service.prepare_registration(&continuation);
