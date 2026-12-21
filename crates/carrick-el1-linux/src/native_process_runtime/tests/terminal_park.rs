@@ -52,15 +52,15 @@ pub fn run_with_idle_slot() -> Result<NativeTerminalOutcome, NativeTerminalFailu
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
         Some(fixture.record.id)
     );
+    // Model a running native record's self-yield request (§2.1 rule 1;
+    // external claim_for_host(Control) is refused).
+    let generation = fixture.zone.record(fixture.record.id).identity().generation;
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, fixture.record, generation)
+        .expect("running record mints self-yield proof");
     assert!(matches!(
-        fixture.zone.claim_for_host(
-            fixture.record,
-            None,
-            carrick_sched_core::Handback::Control,
-            &carrick_sched_core::ShortLockSpin,
-            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         carrick_sched_core::HostClaim::El1Held { .. }
     ));
     let mut service = fixture.service();
@@ -346,15 +346,15 @@ fn losing_entryless_exit_group_publishes_terminal_before_record_release() {
             entry: OwnerEntry::Exception,
         })
         .unwrap();
+    // Model a running native record's self-yield request (§2.1 rule 1;
+    // external claim_for_host(Control) is refused).
+    let generation = fixture.zone.record(fixture.record.id).identity().generation;
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, fixture.record, generation)
+        .expect("running record mints self-yield proof");
     assert!(matches!(
-        fixture.zone.claim_for_host(
-            fixture.record,
-            None,
-            carrick_sched_core::Handback::Control,
-            &carrick_sched_core::ShortLockSpin,
-            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         carrick_sched_core::HostClaim::El1Held { .. }
     ));
     assert!(

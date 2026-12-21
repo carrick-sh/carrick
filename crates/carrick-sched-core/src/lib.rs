@@ -1046,7 +1046,7 @@ mod record {
         /// here, between collection and delivery ([`WakeLink`]).
         pub(super) wake: WakeLink,
         /// Incarnation-tagged host continuation marker, published only when a
-        /// [`HostZonePark`] proof is minted for `ZoneWait::new` and cleared on
+        /// [`crate::HostZonePark`] proof is minted for `ZoneWait::new` and cleared on
         /// consume or drop (§2.1 rule 1). Placed in trailing padding after
         /// `wake` (offset 1048) to keep `ZoneRecord` at 1088 bytes.
         pub(super) host_continuation: IncarnationRequest,

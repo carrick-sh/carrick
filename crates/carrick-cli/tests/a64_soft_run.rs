@@ -584,7 +584,7 @@ fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
         .collect();
     assert_eq!(
         (status, stdout.as_slice()),
-        (Some(140), b"P\n"),
+        (Some(140), b"P\n".as_slice()),
         "ring thread raw exit with pending signals diverged: record={record}; census={census:?}; stderr={stderr}"
     );
     assert!(

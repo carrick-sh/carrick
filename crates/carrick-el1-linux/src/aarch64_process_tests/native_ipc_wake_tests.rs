@@ -878,21 +878,15 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 crate::sched::ThreadCpu::save(&mut cpu, &irq, &mut irq_context);
                 let contended = signal.is_some_and(|case| case.contended);
                 if contended {
-                    // A host requester claims the running member first.
+                    // Model a running native record's self-yield request (§2.1
+                    // rule 1; external claim_for_host(Control) is refused).
+                    let generation = fixture.zone.record(child.record.id).identity().generation;
+                    let proof = fixture
+                        .zone
+                        .self_yield_proof(fixture.slot, child.record, generation)
+                        .expect("running child mints self-yield proof");
                     assert_eq!(
-                        fixture.zone.claim_for_host(
-                            child.record,
-                            None,
-                            carrick_sched_core::Handback::Control,
-                            &ShortLockSpin,
-                            &|owned| {
-                                crate::sched::object_wait::deliver_host_completion(
-                                    owned.zone(),
-                                    owned,
-                                )
-                            },
-                            &carrick_sched_core::OwedPasses::new()
-                        ),
+                        fixture.zone.claim_self_yield(&proof),
                         carrick_sched_core::HostClaim::El1Held { slot: fixture.slot }
                     );
                 }
