@@ -426,12 +426,30 @@ pub(super) fn gather_bounded_iovec_bytes_from(
                     suspension,
                 }));
             }
-            Err(_) => {
-                if let Ok(prefix) = memory.read_bytes_prefix(iovec.iov_base, len)
-                    && !prefix.is_empty()
-                {
-                    bytes.extend_from_slice(&prefix);
+            Err(MemoryError::OutOfBounds { .. }) => {
+                match memory.read_bytes_prefix(iovec.iov_base, len) {
+                    Ok(prefix) if !prefix.is_empty() => {
+                        let short = prefix.len() < len;
+                        bytes.extend_from_slice(&prefix);
+                        if short {
+                            faulted = true;
+                            break;
+                        }
+                    }
+                    Err(MemoryError::ReadSuspended(suspension)) => {
+                        return Ok(Some(GatheredIovecOutcome::Suspended {
+                            bytes,
+                            next_iovec: index + 1,
+                            suspension,
+                        }));
+                    }
+                    _ => {
+                        faulted = true;
+                        break;
+                    }
                 }
+            }
+            Err(_) => {
                 faulted = true;
                 break;
             }

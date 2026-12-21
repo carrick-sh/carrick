@@ -432,20 +432,36 @@ where
     Ok(())
 }
 
-/// Read the longest contiguous readable prefix of `[address, address + length)`
-/// one 4 KiB page at a time, stopping at the first page that fails with
-/// [`MemoryError::OutOfBounds`].
+/// Read the longest contiguous readable prefix of `[address, address + length)`.
 ///
-/// An error on the first byte is returned verbatim. After at least one byte has
-/// been copied, [`MemoryError::OutOfBounds`] ends the transfer and returns the
-/// readable prefix; contention/wait errors and allocation/mapping errors are
-/// propagated rather than turned into a silent short count.
+/// Tries one whole-range [`GuestMemory::read_bytes`] call first so owner-mode
+/// continuations always span the full requested byte range and un-faulted
+/// reads avoid per-page transfers. Falls back to reading one 4 KiB page at a
+/// time only on [`MemoryError::OutOfBounds`].
+///
+/// During the paged fallback, an error on the first byte is returned verbatim
+/// except that a [`MemoryError::ReadSuspended`] covering less than `length`
+/// re-issues the whole-range read so no partial-range continuation escapes.
+/// After at least one byte has been copied, [`MemoryError::OutOfBounds`] or
+/// [`MemoryError::ReadSuspended`] ends the transfer and returns the readable
+/// prefix; other non-OOB errors propagate.
 pub fn read_bytes_prefix_paged(
     memory: &(impl GuestMemory + ?Sized),
     address: u64,
     length: usize,
 ) -> Result<Vec<u8>, MemoryError> {
     const PAGE: u64 = 4096;
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    // Try one whole-range read first so owner-mode continuations always span
+    // the full requested byte range and the un-faulted path avoids per-page
+    // transfer setup. Fall back to paging only on OutOfBounds.
+    match memory.read_bytes(address, length) {
+        Ok(bytes) => return Ok(bytes),
+        Err(MemoryError::OutOfBounds { .. }) => {}
+        Err(error) => return Err(error),
+    }
     let mut bytes = Vec::new();
     while bytes.len() < length {
         let Some(va) = address.checked_add(bytes.len() as u64) else {
@@ -461,6 +477,17 @@ pub fn read_bytes_prefix_paged(
             Ok(()) => {}
             Err(error) => {
                 bytes.truncate(start);
+                if matches!(error, MemoryError::ReadSuspended(_)) {
+                    // Never drop an already-copied prefix or emit a
+                    // continuation that covers less than the full range.
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                    if count == length {
+                        return Err(error);
+                    }
+                    return memory.read_bytes(address, length);
+                }
                 if bytes.is_empty() {
                     return Err(error);
                 }
@@ -1771,7 +1798,10 @@ mod zero_tests {
                 Some(LegacyProtectionRead::borrowed(&self.prot))
             }
             fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
-                if self.suspend_at == Some(address) {
+                if self
+                    .suspend_at
+                    .is_some_and(|bad| address <= bad && address.saturating_add(length as u64) > bad)
+                {
                     return Err(MemoryError::HostMap("injected non-oob".into()));
                 }
                 let start = usize::try_from(address)

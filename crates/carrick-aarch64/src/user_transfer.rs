@@ -614,6 +614,7 @@ pub struct OwnedUserTransfer {
     bytes: Vec<u8>,
     offset: usize,
     fork_sequence: Option<NonZeroU64>,
+    allow_short_prefix: bool,
 }
 impl OwnedUserTransfer {
     pub fn new(target: TransferTarget, request: UserTransfer) -> Option<Self> {
@@ -640,7 +641,23 @@ impl OwnedUserTransfer {
             bytes,
             offset: 0,
             fork_sequence: None,
+            allow_short_prefix: false,
         })
+    }
+    /// Allow a `CopyIn` transfer to return its already-copied prefix when a
+    /// later page is refused with `EFAULT`, preserving Linux short counts
+    /// across suspensions.
+    pub fn with_short_prefix(mut self) -> Self {
+        if !self.intent.is_write() {
+            self.allow_short_prefix = true;
+        }
+        self
+    }
+    pub(crate) fn allows_short_prefix(&self) -> bool {
+        self.allow_short_prefix
+    }
+    pub(crate) fn truncate_to_offset(&mut self) {
+        self.bytes.truncate(self.offset);
     }
     /// Scope only the fork task-commit copyout to the exact retained parent
     /// operation. Generic transfers remain excluded while Fork is pending.
