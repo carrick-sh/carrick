@@ -176,8 +176,10 @@ static void put_i64(int fd, i64 v) {
     (void)sys_write(fd, digits + d, sizeof digits - (u64)d);
 }
 
-/* The current case's name, and whether this process is its child. */
-static const char *current;
+/* The current case's name, and whether this process is its child.
+ * `current` starts initialised so the writable segment carries file bytes:
+ * a bss-only segment links with a file offset past the end of the file. */
+static const char *current = "start";
 static int in_child;
 
 /* Name the failing stage. A child exits with 1, which its parent reports;
