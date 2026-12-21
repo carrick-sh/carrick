@@ -2352,8 +2352,21 @@ fn soft_native_child_shared_window_fault_maps_host_file_live_and_reports_object_
         .claim_for_mm(CHILD_MM)
         .unwrap();
     let child_ipa = match claim.txn().unwrap().op {
-        DescriptorOp::Prepare { publication, .. } => publication.ipa,
-        other => panic!("expected Prepare op for window backing, got {other:?}"),
+        DescriptorOp::MapAlias {
+            access:
+                carrick_mmu_core::aarch64::descriptor_txn::AliasAccess::User {
+                    writable: true,
+                    executable: false,
+                },
+            span,
+            target_ipa,
+            ..
+        } => {
+            assert_eq!(span.va, va);
+            assert_eq!(span.len, GUEST_PAGE_BYTES);
+            target_ipa.raw()
+        }
+        other => panic!("expected MapAlias op for window backing, got {other:?}"),
     };
     drop(claim);
 
