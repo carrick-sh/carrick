@@ -17808,6 +17808,20 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
             Err(MemoryError::OutOfBounds { address, length })
         }
+        fn prepare_host_write_checked(
+            &mut self,
+            address: u64,
+            length: usize,
+        ) -> Result<(), MemoryError> {
+            let end = address + length as u64;
+            if address <= self.busy_page + 0xfff
+                && end > self.busy_page
+                && !self.busy_fired.replace(true)
+            {
+                return Err(MemoryError::OwnerWait(self.wait));
+            }
+            Ok(())
+        }
         fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
             self.write_calls.set(self.write_calls.get() + 1);
             let end = address + bytes.len() as u64;
@@ -17862,13 +17876,13 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
     );
     assert_eq!(
         mem.write_calls.get(),
-        1,
-        "SYS_READ Busy must not fall through to deliver_writable_prefix"
+        0,
+        "SYS_READ Busy must stop in prepare_host_write_checked before host read or write_bytes"
     );
     assert_eq!(
         host_offset(raw_fd),
         0,
-        "SYS_READ Busy must rewind host fd offset"
+        "SYS_READ Busy must leave host fd offset untouched without lseek"
     );
     let second = dispatcher
         .dispatch(&root, req, &mut mem, &reporter)
@@ -17890,7 +17904,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
         "SYS_PREAD64 Busy must return OwnerMemoryWait, got {first:?}"
     );
-    assert_eq!(mem.write_calls.get(), 1);
+    assert_eq!(mem.write_calls.get(), 0);
     let second = dispatcher
         .dispatch(&root, req_pread, &mut mem, &reporter)
         .unwrap();

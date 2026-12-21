@@ -831,6 +831,19 @@ pub trait GuestMemory {
         Ok(())
     }
 
+    /// Guest-visible, permission-checked counterpart to
+    /// [`prepare_host_write`](Self::prepare_host_write). Callers that consume
+    /// from a non-seekable host fd (pipe, socket, tty) call this before the
+    /// host read so `PROT_NONE`/`PROT_READ`/unmapped faults and root
+    /// contention (`MemoryError::OwnerWait`) stop before any byte is taken.
+    fn prepare_host_write_checked(
+        &mut self,
+        _address: u64,
+        _length: usize,
+    ) -> Result<(), MemoryError> {
+        Ok(())
+    }
+
     /// Zero `[address, address+len)` in the PHYSICAL backing, bypassing the
     /// guest-visible protection (`set_no_access` / a non-writable mapping).
     /// Used to scrub a reused anon region whose stale content must never reach
