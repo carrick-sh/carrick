@@ -1344,10 +1344,11 @@ impl<'a> ProcView<'a> {
         }
 
         let pidfd_out = if flags & LinuxCloneFlags::PIDFD.bits() != 0 {
-            if !memory.guest_range_is_writable(args.pidfd, core::mem::size_of::<i32>()) {
-                return DispatchOutcome::errno(LINUX_EFAULT);
+            match memory.guest_range_is_writable(args.pidfd, core::mem::size_of::<i32>()) {
+                Ok(true) => Some(args.pidfd),
+                Ok(false) => return DispatchOutcome::errno(LINUX_EFAULT),
+                Err(wait) => return DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
             }
-            Some(args.pidfd)
         } else {
             None
         };

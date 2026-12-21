@@ -1949,6 +1949,7 @@ fn join_transaction(
 struct HostUserCopy<'m, M: carrick_guest_mem::CurrentMmMemory> {
     memory: &'m mut M,
     pending: Vec<(u64, Vec<u8>)>,
+    owner_wait: Option<carrick_el1_abi::PortalOwnerWait>,
 }
 
 impl<M: carrick_guest_mem::CurrentMmMemory> HostUserCopy<'_, M> {
@@ -1971,8 +1972,13 @@ impl<M: carrick_guest_mem::CurrentMmMemory> carrick_el1::substrate::file::UserCo
         if src.is_empty() {
             return true;
         }
-        if !self.memory.guest_range_is_writable(dst_va, src.len()) {
-            return false;
+        match self.memory.guest_range_is_writable(dst_va, src.len()) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(wait) => {
+                self.owner_wait.get_or_insert(wait);
+                return false;
+            }
         }
         self.pending.push((dst_va, src.to_vec()));
         true
@@ -2297,6 +2303,7 @@ pub(crate) fn serve_on_host<M: carrick_guest_mem::CurrentMmMemory>(
     let mut user = HostUserCopy {
         memory,
         pending: Vec::new(),
+        owner_wait: None,
     };
     // SAFETY: the inode is locked and live; the cache pointer is its slot.
     let result = unsafe {
@@ -2311,6 +2318,12 @@ pub(crate) fn serve_on_host<M: carrick_guest_mem::CurrentMmMemory>(
         )
     };
     drop(file_guard);
+    if let Some(wait) = user.owner_wait {
+        // `copy_out` returned false before advancing file offset or mutating
+        // the inode; drop any unlanded pending buffer and park on the root.
+        crate::el1_inotify::deliver_owed_wakes();
+        return Some(crate::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+    }
     let landed = user.finish();
     // The host is already at its boundary: deliver what a write owed now.
     crate::el1_inotify::deliver_owed_wakes();
@@ -4647,5 +4660,49 @@ mod tests {
                 "the group's leader is retained, still parked"
             );
         }
+    }
+
+    #[test]
+    fn host_user_copy_records_owner_wait_from_guest_range_is_writable() {
+        use carrick_el1::substrate::file::UserCopy as _;
+        struct BusyProbe(carrick_el1_abi::PortalOwnerWait);
+        impl carrick_guest_mem::GuestMemory for BusyProbe {
+            fn guest_range_is_writable(
+                &self,
+                _: u64,
+                _: usize,
+            ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+                Err(self.0)
+            }
+            fn read_bytes_raw(
+                &self,
+                address: u64,
+                length: usize,
+            ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+                Err(carrick_guest_mem::MemoryError::OutOfBounds { address, length })
+            }
+            fn write_bytes_raw(
+                &mut self,
+                address: u64,
+                bytes: &[u8],
+            ) -> Result<(), carrick_guest_mem::MemoryError> {
+                Err(carrick_guest_mem::MemoryError::OutOfBounds {
+                    address,
+                    length: bytes.len(),
+                })
+            }
+        }
+        impl carrick_guest_mem::CurrentMmMemory for BusyProbe {}
+
+        let wait = crate::dispatch::copyout::owner_fixture::editor_wait();
+        let mut memory = BusyProbe(wait);
+        let mut copy = HostUserCopy {
+            memory: &mut memory,
+            pending: Vec::new(),
+            owner_wait: None,
+        };
+        assert!(!copy.copy_out(0x20_0000, b"hello"));
+        assert_eq!(copy.owner_wait, Some(wait));
+        assert!(copy.pending.is_empty());
     }
 }

@@ -270,14 +270,18 @@ mod tests {
     }
 
     impl carrick_guest_mem::GuestMemory for SigframeEngine {
-        fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
-            !self.prepared_page.is_some_and(|page| {
+        fn guest_range_is_writable(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+            Ok(!self.prepared_page.is_some_and(|page| {
                 !self.resident
                     && address < page + 4096
                     && address
                         .checked_add(length as u64)
                         .is_some_and(|end| end > page)
-            })
+            }))
         }
 
         fn prepare_host_write(

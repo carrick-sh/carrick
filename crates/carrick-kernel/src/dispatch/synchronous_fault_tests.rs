@@ -29,6 +29,7 @@ struct FaultLaneTrap {
     no_native_fault_venue: bool,
     native_fault_entries: usize,
     injected: Option<SignalInjection>,
+    owner_signal_wait_once: Option<carrick_el1_abi::PortalOwnerWait>,
 }
 
 impl carrick_guest_mem::GuestMemory for FaultLaneTrap {
@@ -90,6 +91,9 @@ impl carrick_hal::SyscallTrap for FaultLaneTrap {
     }
 
     fn inject_signal(&mut self, signal: SignalInjection) -> Result<(), TrapError> {
+        if let Some(wait) = self.owner_signal_wait_once.take() {
+            return Err(TrapError::OwnerSignalWait(wait));
+        }
         self.injected = Some(signal);
         Ok(())
     }
@@ -270,6 +274,82 @@ fn native_owner_without_a_fault_venue_terminates_and_clears_the_slot() {
             .control_slot()
             .synchronous_fault()
             .is_none()
+    );
+}
+
+#[test]
+fn synchronous_fault_owner_wait_leaves_signal_state_untouched_then_injects() {
+    use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use std::num::NonZeroU64;
+
+    let dispatcher = SyscallDispatcher::new();
+    let context = dispatcher.exact_signal_context_for_test();
+    let tid = this_tid(&context);
+    let signal = crate::kernel::LinuxSignal::for_signal_number(SIGSEGV).expect("signal");
+    let mut caught = carrick_abi::LinuxSigaction::empty();
+    caught.sa_handler = HANDLER_VA;
+    caught.sa_restorer = RESTORER_VA;
+    caught.sa_flags = carrick_abi::LINUX_SA_SIGINFO
+        | carrick_abi::LINUX_SA_RESTORER
+        | carrick_abi::LINUX_SA_RESETHAND;
+    context.signal_authority().install_action(signal, caught);
+
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            NonZeroU64::new(1).unwrap(),
+            ReservationMm::new(2).unwrap(),
+            NonZeroU64::new(3).unwrap(),
+        )
+    };
+    let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 17) };
+    let mut trap = FaultLaneTrap {
+        owner_signal_wait_once: Some(wait),
+        ..FaultLaneTrap::default()
+    };
+
+    let first = deliver_synchronous_fault_to_owner(
+        &mut trap,
+        &dispatcher,
+        &context,
+        tid,
+        SIGSEGV,
+        SEGV_MAPERR,
+        ALIAS_VA,
+        None,
+    )
+    .expect("first deliver");
+    assert_eq!(first, SynchronousFaultDelivery::OwnerWait(wait));
+    assert!(trap.injected.is_none());
+    assert!(
+        !dispatcher.signal_blocked(&context, tid, SIGSEGV),
+        "OwnerSignalWait must not block SIGSEGV before inject succeeds"
+    );
+    assert!(
+        dispatcher
+            .registered_signal_handler(&context, SIGSEGV)
+            .is_some(),
+        "OwnerSignalWait must not trigger SA_RESETHAND before inject succeeds"
+    );
+
+    let second = deliver_synchronous_fault_to_owner(
+        &mut trap,
+        &dispatcher,
+        &context,
+        tid,
+        SIGSEGV,
+        SEGV_MAPERR,
+        ALIAS_VA,
+        None,
+    )
+    .expect("retry deliver");
+    assert_eq!(second, SynchronousFaultDelivery::Injected);
+    assert!(trap.injected.is_some());
+    assert!(dispatcher.signal_blocked(&context, tid, SIGSEGV));
+    assert!(
+        dispatcher
+            .registered_signal_handler(&context, SIGSEGV)
+            .is_none(),
+        "SA_RESETHAND must fire once inject succeeds"
     );
 }
 

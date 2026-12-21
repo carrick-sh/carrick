@@ -15794,7 +15794,11 @@ fn xattr_partial_copyout_resumes_after_owner_wait_when_output_overlaps_name_or_f
             self.inner.prepare_write(ranges)
         }
 
-        fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
+        fn guest_range_is_writable(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
             self.inner.guest_range_is_writable(address, length)
         }
 
