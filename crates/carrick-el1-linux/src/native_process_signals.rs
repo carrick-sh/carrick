@@ -2601,10 +2601,15 @@ mod tests {
                 epoch
             }
         );
+        assert_eq!(
+            control.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw())
+        );
         assert!(t1.reach_members);
 
         let (parked, t4) = signals.park_member_for_stop(rec, epoch);
         assert_eq!(parked, ParkStopOutcome::Parked(epoch));
+        assert_eq!(control.job_stop(), carrick_el1_abi::JobStopWord::CLEAR);
         assert_eq!(
             signals.job_phase(),
             JobPhase::Stopped {
@@ -2698,6 +2703,10 @@ mod tests {
         let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
             panic!("expected Started");
         };
+        assert_eq!(
+            c2.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw())
+        );
         let (park1, t4_early) = signals.park_member_for_stop(r1, epoch);
         assert_eq!(park1, ParkStopOutcome::Parked(epoch));
         assert_eq!(t4_early.notify_parent, None, "T4 must wait for r2");
@@ -2750,6 +2759,10 @@ mod tests {
         let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
             panic!("expected Started");
         };
+        assert_eq!(
+            c2.job_stop(),
+            carrick_el1_abi::JobStopWord::owed(epoch.raw())
+        );
         let _ = signals.park_member_for_stop(r2, epoch);
         let t7x = signals.begin_closing_exec(r1);
         assert!(t7x.wake_job_channel);
