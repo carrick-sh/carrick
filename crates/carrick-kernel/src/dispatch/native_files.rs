@@ -10457,7 +10457,7 @@ mod tests {
         let root_mm = 501u64;
         let root_page = 0x2010u64;
         let root_rec = zone
-            .alloc_record(make_id(
+            .alloc_host_runnable(make_id(
                 root_mm,
                 root_tid_raw,
                 root_serial,
