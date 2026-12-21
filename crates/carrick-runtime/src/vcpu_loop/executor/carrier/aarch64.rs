@@ -12,6 +12,8 @@ use carrick_kernel::kernel::objects::MigratableTaskState;
 use crate::hvpatch::{AsidGeneration, AsidLoad, CowInvalidationObserver, Stage1MmLease};
 use crate::vcpu_loop::executor::TaskLoadIdentity;
 
+pub(crate) mod zone;
+
 /// How a zone wait with no object operation in custody ended, as the value
 /// its thread's call returns (`None`: the record's own completed context
 /// already holds it). One rule for every ARM carrier whose executor resumes
