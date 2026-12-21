@@ -417,6 +417,21 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
     fn retain_accepted_epoll_wait(&mut self, _wait: carrick_core_abi::wait::AcceptedWait) -> bool {
         false
     }
+    /// Retain a zero-progress interrupted IPC wait (`pipe`, `sock`, `flock`,
+    /// `F_SETLKW`) so stop+continue and `SA_RESTART` work on both ISAs (#4261).
+    fn retain_zero_progress_restart(&mut self, _orig_arg0: u64) {}
+    /// Retain an interrupted `poll`/`ppoll`/`select`/`pselect6` wait (`RestartClass::Never`).
+    /// `Some(deadline)` restarts `SYS_poll` via `restart_syscall` keeping its deadline;
+    /// `None` restarts `ppoll`/`select`/`pselect6` from `Entry` keeping any temp mask.
+    fn retain_poll_restart(&mut self, _orig_arg0: u64, _poll_deadline: Option<u64>) {}
+    /// Consume a retained `RestartBlock::Poll` deadline for `SYS_restart_syscall`.
+    fn take_poll_restart_deadline(&mut self) -> Option<u64> {
+        None
+    }
+    /// Whether `SYS_restart_syscall` should re-enter `ipc::serve_readiness`.
+    fn has_poll_restart_deadline(&self) -> bool {
+        false
+    }
     /// A syscall entry begins. Answers retained for the rerun of this
     /// thread's last call (the carrier's thread-stock reply, #1974) belong
     /// to exactly this entry: whatever syscall it is, no later entry sees

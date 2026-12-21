@@ -494,6 +494,9 @@ impl<'a> NativePendingCustody<'a> {
             .job_stop
             .store(word.raw(), Ordering::SeqCst);
     }
+    pub fn blocked(&self) -> BlockedMask {
+        self.control.control().blocked()
+    }
 }
 impl Drop for NativePendingCustody<'_> {
     fn drop(&mut self) {
@@ -1330,6 +1333,13 @@ impl ThreadControlSlot {
 
     pub fn forwarded_wait_mask_armed(&self) -> bool {
         self.forwarded_mask_armed.load(Ordering::Acquire) != 0
+    }
+
+    /// Read the saved mask without consuming it, so a `JobStopPark` keeps the
+    /// temporary wait mask installed across stop and continue (#4261 P0-1).
+    pub fn peek_forwarded_wait_mask(&self) -> Option<BlockedMask> {
+        (self.forwarded_mask_armed.load(Ordering::Acquire) != 0)
+            .then(|| BlockedMask(self.forwarded_saved_mask.load(Ordering::Acquire)))
     }
 
     /// The native signal owner consumes the saved mask once, in the same
