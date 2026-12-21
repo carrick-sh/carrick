@@ -1,4 +1,0 @@
-test = "x86_acceleration::fork_cow::x86_fork_child_inherits_every_absent_word"
-reason = "#3415 (PR #4316): a native fork child no longer inherits an absent, unowned word inside a mapping it does not share (private or wipe-on-fork); it takes its own first touch there. The witness now also covers shared, wipe-on-fork and split-block words, asserts the private ones are 0 in the child, and was renamed accordingly."
-replaced_by = "x86_acceleration::fork_cow::x86_fork_child_takes_its_own_first_touch_only_inside_unshared_mappings"
-pr = 4316

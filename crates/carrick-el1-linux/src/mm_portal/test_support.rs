@@ -757,7 +757,7 @@ pub fn change_policy(
         DescriptorOp, DescriptorOutcome, InlineJournal, PageSpan, TableGrants, TerminalEdit,
         execute_descriptor_op,
     };
-    use carrick_mmu_core::aarch64::{PtOp, SubstrateGpa, TerminalRule};
+    use carrick_mmu_core::aarch64::{PtOp, SubstrateGpa, TerminalRule, UntouchedTag};
     let index = spaces.find(mm.raw()).unwrap();
     let _editor = spaces
         .try_begin_edit(
@@ -805,6 +805,7 @@ pub fn change_policy(
                     deny_host_buffers: protection.bits() == 0,
                     fork_arm: false,
                     adopt_private: true,
+                    untouched: UntouchedTag::Drop,
                 },
                 asid_scoped: true,
                 excluded_ipa: 0,

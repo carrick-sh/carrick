@@ -1834,13 +1834,18 @@ impl<'a> MemView<'a> {
             // an eager-backing heuristic (even a fresh low hint is below it).
             // Do not scrub a guest VA with no physical backing. Eager backends
             // still need the permission-independent scrub for PROT_NONE reuse.
-            let private_sparse_anonymous = (sparse_anonymous_backing || lazy_external_anonymous)
-                && map_flags.contains(LinuxMmapFlags::ANONYMOUS)
+            let private_anonymous = map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Private;
+            let private_sparse_anonymous =
+                (sparse_anonymous_backing || lazy_external_anonymous) && private_anonymous;
             let reuse_scrub_needed = !private_sparse_anonymous
                 && (reused || fixed_anonymous) && !address_uses_alias
                 && (map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                     || map_sharing == MmapSharing::Private);
+            // Before the range's old bytes go: what a host copyout by a
+            // sibling stores from here on is the new mapping's.
+            let untouched =
+                private_anonymous.then(|| memory.claim_untouched(address, length_usize));
             if reuse_scrub_needed && !lowering_candidate && !owner_file_backed {
                 // Scrub the reused region's PHYSICAL backing. MUST bypass the
                 // guest-visible permission: a region just reclaimed from munmap
@@ -1908,6 +1913,8 @@ impl<'a> MemView<'a> {
                 // benign (KVM/NVMM host-map lazily, HVF maps the arena eagerly).
                 let publication = if owner_proposal {
                     memory.protect_owner_reserved_range(address, length_usize, 0)
+                } else if let Some(untouched) = untouched {
+                    memory.hide_untouched_private_range(untouched)
                 } else {
                     memory.protect_range(address, length_usize, 0)
                 };
@@ -2063,7 +2070,9 @@ impl<'a> MemView<'a> {
                     && memory
                         .resident_pages(GuestVa::new(address), 1, this.linux_page_size())
                         .is_none()
-                    && memory.protect_range(address, length_usize, 0).is_ok())
+                    && untouched.is_some_and(|untouched| {
+                        memory.hide_untouched_private_range(untouched).is_ok()
+                    }))
                 {
                     this.track_resident_fault_range(address, length, prot_flags);
                     // The temporary inaccessible backing is NOT the guest's VMA
@@ -4538,7 +4547,7 @@ impl<'a> MemView<'a> {
                 let publication = if owner_proposal {
                     cx.memory.protect_owner_reserved_range(address.0, len, prot)
                 } else {
-                    cx.memory.protect_range(address.0, len, prot)
+                    cx.memory.reprotect_range(address.0, len, prot)
                 };
                 if let Err(error) = publication {
                     tracing::error!(
