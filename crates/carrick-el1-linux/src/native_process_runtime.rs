@@ -4303,6 +4303,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             resources.pending_signal_deliveries.remove(&old_record);
         }
         if old_record != reference {
+            if core::ptr::eq(resources.control, control) {
+                source
+                    .zone
+                    .counters
+                    .leader_rehomes
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
             let now = live_cpu_now(resources.zone);
             resources.retire_record_cpu(old_record, now);
             if let Some(projection) = &resources.members[member_index].signal_projection {

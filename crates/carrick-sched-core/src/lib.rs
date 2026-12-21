@@ -2700,6 +2700,22 @@ pub struct ZoneCounters {
     pub native_host_claim_refusals: AtomicU64,
     /// Home-retention or retained-home refresh refusals (#4225, #4258).
     pub retained_home_refusals: AtomicU64,
+    /// Times a thread-group leader's registered member moved onto another
+    /// lane record (`rehome_entry`): a ring-resident root never does
+    /// (#4225, #4258 L7b.4).
+    pub leader_rehomes: AtomicU64,
+    /// Host zone waits refused because the record is a slot's retained home
+    /// (#4258 §2.1 rule 1).
+    pub resident_host_parks: AtomicU64,
+    /// `Unmanaged` thread births refused on a ring-resident root's process,
+    /// whose births are the ring's (#4258 M11).
+    pub resident_unmanaged_births: AtomicU64,
+    /// Run-queue heads a resident seat drained in place
+    /// ([`HeadDemand::Drain`], #4258 §2.1 rule 2).
+    pub resident_head_drains: AtomicU64,
+    /// Run-queue heads a resident seat refused, by [`ResidentHeadRefusal`]:
+    /// each ends the run (#4258 §2.1 rule 2).
+    pub resident_head_refusals: AtomicU64,
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -10507,6 +10523,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 native_member_forward_refusals: _,
                 native_host_claim_refusals: _,
                 retained_home_refusals: _,
+                leader_rehomes: _,
+                resident_host_parks: _,
+                resident_unmanaged_births: _,
+                resident_head_drains: _,
+                resident_head_refusals: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -10717,6 +10738,31 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.retained_home_refusals,
             base_offset + ::core::mem::offset_of!(Self, retained_home_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.leader_rehomes,
+            base_offset + ::core::mem::offset_of!(Self, leader_rehomes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.resident_host_parks,
+            base_offset + ::core::mem::offset_of!(Self, resident_host_parks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.resident_unmanaged_births,
+            base_offset + ::core::mem::offset_of!(Self, resident_unmanaged_births) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.resident_head_drains,
+            base_offset + ::core::mem::offset_of!(Self, resident_head_drains) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.resident_head_refusals,
+            base_offset + ::core::mem::offset_of!(Self, resident_head_refusals) as u64,
             sink,
         );
     }
