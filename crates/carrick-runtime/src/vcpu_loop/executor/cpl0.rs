@@ -1410,7 +1410,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaLeaf<ProductionCpuLease<M, Mem>, 
     ) -> Result<ServicedStop, TrapError> {
         let bound = loaded.as_ref().map(|seat| (seat.task, seat.binding));
         let status = self.service_doorbell(lane, bound, &doorbell)?;
-        if loaded.is_some() {
+        // Only a guest work boundary (`WORK_PORT`) or terminal exit status
+        // can publish host-scheduler work here. In-zone and native-service
+        // doorbells (e.g. every loopback `sendto`) already wake any host
+        // waiter through the scheduler itself and any guest waiter through
+        // its zone queue; poking control unconditionally sent a `tgkill` to
+        // every idle peer vCPU on every crossing (#4250 / #3642).
+        if loaded.is_some()
+            && (status.is_some()
+                || matches!(
+                    doorbell,
+                    CarrierRunExit::PhysicalDoorbell { port, .. }
+                        if port == carrick_x86::cpl0_entry::WORK_PORT
+                ))
+        {
             lane.scheduler().poke_executor_control();
         }
         if let Some(status) = status {
