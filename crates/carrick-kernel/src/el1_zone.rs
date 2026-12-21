@@ -14,7 +14,7 @@
 //! - [`claim`]: take a parked thread for a signal, a timeout, a control wake
 //!   or a cancellation; a thread EL1 holds is reached by kicking its vCPU
 //!   slot (its executor hands it back at that exit), never by writing it.
-//! - [`wake`] / [`requeue`]: host wakes, whose woken records the runtime then
+//! - [`wake`] / [`requeue_key`]: host wakes, whose woken records the runtime then
 //!   hands back to their threads.
 
 use std::sync::{Arc, OnceLock};
@@ -600,18 +600,28 @@ fn hatch_enabled() -> bool {
     })
 }
 
-static GUEST_SCHEDULER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ZONE_MODE_GUEST_INTERRUPTS: u8 = 1 << 0;
+const ZONE_MODE_SHARED_FUTEX: u8 = 1 << 1;
+
+static GUEST_SCHEDULER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The carrier schedules threads in the guest: its VM has the interrupt
 /// controller the in-guest scheduler needs (virtual timer and SGIs taken at
 /// EL1). Without it (`CARRICK_HVF_GIC=0`, other backends) the zone is off,
 /// exactly as with `CARRICK_EL1_FUTEX=0`: a woken thread could otherwise
 /// wait behind a running one with nothing to preempt it.
-static SHARED_FUTEX_IN_ZONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 pub fn enable(guest_interrupts: bool) {
-    GUEST_SCHEDULER.store(guest_interrupts, std::sync::atomic::Ordering::Release);
+    if guest_interrupts {
+        GUEST_SCHEDULER.fetch_or(
+            ZONE_MODE_GUEST_INTERRUPTS,
+            std::sync::atomic::Ordering::Release,
+        );
+    } else {
+        GUEST_SCHEDULER.fetch_and(
+            !ZONE_MODE_GUEST_INTERRUPTS,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 /// Enable routing `SharedFutexLocation::File` through [`ZoneTables`]
@@ -619,11 +629,18 @@ pub fn enable(guest_interrupts: bool) {
 /// dispatcher share the one zone queue (`soft-a64`). HVF stays disabled until
 /// the L7b.8 cutover (#4308).
 pub fn enable_shared_futex(enabled: bool) {
-    SHARED_FUTEX_IN_ZONE.store(enabled, std::sync::atomic::Ordering::Release);
+    if enabled {
+        GUEST_SCHEDULER.fetch_or(ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::Release);
+    } else {
+        GUEST_SCHEDULER.fetch_and(
+            !ZONE_MODE_SHARED_FUTEX,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 pub fn shared_futex_enabled() -> bool {
-    SHARED_FUTEX_IN_ZONE.load(std::sync::atomic::Ordering::Acquire)
+    GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_SHARED_FUTEX != 0
 }
 
 /// Scoped opt-in for [`enable_shared_futex`], matching [`GuestSchedulerScope`].
@@ -631,8 +648,12 @@ pub struct SharedFutexZoneScope(bool);
 
 impl SharedFutexZoneScope {
     pub fn enable(enabled: bool) -> Self {
-        let prev = SHARED_FUTEX_IN_ZONE.swap(enabled, std::sync::atomic::Ordering::AcqRel);
-        Self(prev)
+        let prev = if enabled {
+            GUEST_SCHEDULER.fetch_or(ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::AcqRel)
+        } else {
+            GUEST_SCHEDULER.fetch_and(!ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::AcqRel)
+        };
+        Self(prev & ZONE_MODE_SHARED_FUTEX != 0)
     }
 }
 
@@ -675,7 +696,10 @@ pub fn zone() -> Option<&'static ZoneTables> {
     if let Some(zone) = TEST_ZONE.get() {
         return Some(zone);
     }
-    if !hatch_enabled() || !GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) {
+    if !hatch_enabled()
+        || GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_GUEST_INTERRUPTS
+            == 0
+    {
         return None;
     }
     zone_tables()
@@ -1030,7 +1054,7 @@ impl ZoneFutexQueue {
         wake_key(self.tables, key, bitset, count)
     }
 
-    /// Host `FUTEX_(CMP_)REQUEUE` on this queue ([`requeue`]).
+    /// Host `FUTEX_(CMP_)REQUEUE` on this queue ([`requeue_key`]).
     pub fn requeue<E>(
         self,
         from: carrick_personality_linux::sched::MmFutexKey,
@@ -2782,7 +2806,8 @@ mod tests {
         }
         let _restore = Restore(
             previous,
-            GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire),
+            GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_GUEST_INTERRUPTS
+                != 0,
         );
         carrick_el1_abi::record_el1_region_host_ptr(region.as_mut_ptr() as usize);
         enable(false);

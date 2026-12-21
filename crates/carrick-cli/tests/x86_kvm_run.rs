@@ -11364,7 +11364,16 @@ fn mounted_static_x86_shared_futex_two_proc() {
     let elf = dir.path().join("shared-futex-two-proc");
     let compile = Command::new("cc")
         .timeout(Duration::from_secs(30))
-        .args(["-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
         .arg(&elf)
         .arg(&source)
         .output()
