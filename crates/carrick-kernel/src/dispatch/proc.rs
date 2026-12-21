@@ -6735,6 +6735,90 @@ mod kernel_process_dispatch_tests {
     }
 
     #[test]
+    fn process_vm_readv_denies_root_without_cap_sys_ptrace_and_nondumpable_target() {
+        let (_lane, mut dispatcher, _process, root, lease) = bound_dispatcher(61_160);
+        let mut memory = LinearMemory::new(LOCAL_IOV, vec![0; 0x1000]);
+        let target = process_vm_target(&root, 61_161);
+        let target_pid = target.task().key().id.raw();
+        let target_uid = carrick_abi::NsUid::new(1000);
+        let target_gid = carrick_abi::NsGid::new(1000);
+        let target = root
+            .kernel()
+            .update_credentials(&target, |creds| {
+                creds.set_uid_triple(target_uid, target_uid, target_uid);
+                creds.set_gid_triple(target_gid, target_gid, target_gid);
+            })
+            .expect("drop target credentials");
+        write_iovec(&mut memory, LOCAL_IOV, LOCAL_BUF, 4);
+        write_iovec(&mut memory, REMOTE_IOV, TARGET_VA, 4);
+        assert!(
+            !root
+                .task()
+                .caps()
+                .has_effective(crate::namespace::process::CAP_SYS_PTRACE),
+            "Docker-default root lacks CAP_SYS_PTRACE"
+        );
+        // Root without CAP_SYS_PTRACE reading another uid's memory -> EPERM.
+        assert_eq!(
+            dispatch_with_lease(
+                &mut dispatcher,
+                &root,
+                &mut memory,
+                SYS_PROCESS_VM_READV,
+                [target_pid as u64, LOCAL_IOV, 1, REMOTE_IOV, 1, 0],
+                Some(&lease),
+            ),
+            DispatchOutcome::errno(LINUX_EPERM),
+            "root without CAP_SYS_PTRACE must not read another uid via process_vm_readv",
+        );
+        // Same-uid non-dumpable target without CAP_SYS_PTRACE -> EPERM.
+        let same_uid_target = process_vm_target(&root, 61_162);
+        same_uid_target
+            .task()
+            .set_dumpable(crate::kernel::DumpableMode::Disable);
+        let same_uid_pid = same_uid_target.task().key().id.raw();
+        assert_eq!(
+            dispatch_with_lease(
+                &mut dispatcher,
+                &root,
+                &mut memory,
+                SYS_PROCESS_VM_READV,
+                [same_uid_pid as u64, LOCAL_IOV, 1, REMOTE_IOV, 1, 0],
+                Some(&lease),
+            ),
+            DispatchOutcome::errno(LINUX_EPERM),
+            "root without CAP_SYS_PTRACE must not read non-dumpable same-uid target",
+        );
+        // Granting CAP_SYS_PTRACE overrides both checks.
+        root.task().with_caps(|caps| {
+            caps.effective |= 1u64 << crate::namespace::process::CAP_SYS_PTRACE;
+        });
+        assert_eq!(
+            dispatch_with_lease(
+                &mut dispatcher,
+                &root,
+                &mut memory,
+                SYS_PROCESS_VM_READV,
+                [target_pid as u64, LOCAL_IOV, 1, REMOTE_IOV, 1, 0],
+                Some(&lease),
+            ),
+            DispatchOutcome::Returned { value: 4 },
+        );
+        assert_eq!(
+            dispatch_with_lease(
+                &mut dispatcher,
+                &root,
+                &mut memory,
+                SYS_PROCESS_VM_READV,
+                [same_uid_pid as u64, LOCAL_IOV, 1, REMOTE_IOV, 1, 0],
+                Some(&lease),
+            ),
+            DispatchOutcome::Returned { value: 4 },
+        );
+        let _ = target;
+    }
+
+    #[test]
     fn syscall_requires_execution_lease_matches_selected_canonical_numbers() {
         use crate::dispatch::syscall_requires_execution_lease;
         let empty_args = SyscallArgs::from([0; 6]);
