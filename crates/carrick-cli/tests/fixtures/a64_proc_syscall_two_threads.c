@@ -192,37 +192,6 @@ static int parse_syscall_line(const char *buf, u64 *nr_out, u64 words_out[8]) {
     return 1;
 }
 
-static char *append_i64(char *p, i64 v) {
-    if (v < 0) {
-        *p++ = '-';
-        return append_dec(p, (u64)(-v));
-    }
-    return append_dec(p, (u64)v);
-}
-
-static char *append_probe(char *p, const char *tag, const char *path) {
-    char buf[128];
-    i64 fd = sys4(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0);
-    p = append_str(p, " ");
-    p = append_str(p, tag);
-    p = append_str(p, "=");
-    p = append_i64(p, fd);
-    if (fd >= 0) {
-        i64 n = sys3(NR_READ, (u64)fd, (u64)buf, (u64)(sizeof(buf) - 1));
-        (void)sys1(NR_CLOSE, (u64)fd);
-        p = append_str(p, "/");
-        p = append_i64(p, n);
-        if (n > 0) {
-            p = append_str(p, ":");
-            for (i64 i = 0; i < n && i < 24; i++) {
-                char c = buf[i];
-                *p++ = (c == '\n') ? '|' : c;
-            }
-        }
-    }
-    return p;
-}
-
 static int wait_blocked_syscall(
     int pid,
     int tid,
@@ -239,20 +208,18 @@ static int wait_blocked_syscall(
     build_proc_path(syscall_path, pid, tid, "syscall");
     i64 deadline = now_ns() + 2000000000L;
     char last_stat[256];
-    i64 last_sn = 0;
-    i64 last_n = 0;
     last_stat[0] = '\0';
     last_buf[0] = '\0';
     while (now_ns() < deadline) {
-        last_sn = read_proc_file(stat_path, last_stat, (i64)sizeof(last_stat));
-        if (last_sn > 0) {
+        i64 sn = read_proc_file(stat_path, last_stat, (i64)sizeof(last_stat));
+        if (sn > 0) {
             const char *rp = 0;
-            for (i64 i = 0; i < last_sn; i++) {
+            for (i64 i = 0; i < sn; i++) {
                 if (last_stat[i] == ')') rp = &last_stat[i];
             }
             if (rp && rp[1] == ' ' && rp[2] == 'S') {
-                last_n = read_proc_file(syscall_path, last_buf, 192);
-                if (last_n < 0) {
+                i64 n = read_proc_file(syscall_path, last_buf, 192);
+                if (n < 0) {
                     write_str(label);
                     write_str(" open/read failed\n");
                     return 0;
@@ -273,38 +240,13 @@ static int wait_blocked_syscall(
         }
         (void)sys1(NR_SCHED_YIELD, 0);
     }
-    char line[512];
-    char *p = append_str(line, label);
-    p = append_str(p, " p=");
-    p = append_i64(p, pid);
-    p = append_str(p, " t=");
-    p = append_i64(p, tid);
-    p = append_str(p, " sn=");
-    p = append_i64(p, last_sn);
-    p = append_str(p, " n=");
-    p = append_i64(p, last_n);
-    p = append_probe(p, "st", stat_path);
-    p = append_probe(p, "sy", syscall_path);
-    char alt[96];
-    char *ap = append_str(alt, "/proc/self/task/");
-    ap = append_dec(ap, (u64)tid);
-    ap = append_str(ap, "/syscall");
-    *ap = '\0';
-    p = append_probe(p, "sf", alt);
-    ap = append_str(alt, "/proc/");
-    ap = append_dec(ap, (u64)pid);
-    ap = append_str(ap, "/stat");
-    *ap = '\0';
-    p = append_probe(p, "ps", alt);
-    ap = append_str(alt, "/proc/");
-    ap = append_dec(ap, (u64)tid);
-    ap = append_str(ap, "/syscall");
-    *ap = '\0';
-    p = append_probe(p, "ts", alt);
-    p = append_probe(p, "ss", "/proc/self/syscall");
-    *p++ = '\n';
-    *p = '\0';
-    write_str(line);
+    write_str(label);
+    write_str(" last_stat=");
+    write_str(last_stat[0] ? last_stat : "(empty)\n");
+    write_str(label);
+    write_str(" last=");
+    write_str(last_buf);
+    if (last_buf[0] == '\0') write_str("(empty)\n");
     return 0;
 }
 
