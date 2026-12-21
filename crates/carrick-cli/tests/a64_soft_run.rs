@@ -583,6 +583,12 @@ fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
     let dir = tempfile::tempdir().unwrap();
     let census_dir = dir.path().join("census");
     std::fs::create_dir_all(&census_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `vm_lifecycle::publish_artifact_bytes` rejects group/other-writable
+        // parent dirs (`mode & 0o022 != 0`), so force 0700 regardless of umask.
+        std::fs::set_permissions(&census_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let summary = dir.path().join("summary.json");
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
     cmd.args(["debug", "soft-run", "--rootfs"])

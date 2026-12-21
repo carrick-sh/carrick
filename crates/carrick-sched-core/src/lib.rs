@@ -3088,12 +3088,26 @@ impl HostZonePark {
     }
 }
 
-/// Proof that the caller is executing `record` on `slot` right now
-/// (`slot.current() == Some(record.id)`, `OnCpu | OnCpuRequested` on `slot`,
-/// no switched wake, matching incarnation and execution generation). Required
-/// by [`ZoneTables::claim_self_yield`] so an external caller cannot bypass
-/// [`ZoneTables::claim_for_host`]'s refusal of `Control` for native-owned
-/// records without a host continuation.
+/// Proof that `record` is `slot`'s current `OnCpu | OnCpuRequested` record with
+/// no switched wake, matching incarnation, and matching execution generation.
+/// Required by [`ZoneTables::claim_self_yield`] to separate self-yields from
+/// external `claim_for_host(Control)` refusals on native-owned records without
+/// a host continuation.
+///
+/// Note (#4283): [`ZoneTables::self_yield_proof`] does not yet prove
+/// calling-vCPU identity in the type system (like [`RunningRecord`], any holder
+/// of `&ZoneTables` could call it); callers must only mint one from the seat
+/// currently executing `slot`. External code still cannot construct the struct
+/// directly:
+///
+/// ```compile_fail,E0451
+/// use carrick_sched_core::SelfYieldProof;
+/// fn forge<C: Copy + Send + Sync + zerocopy::FromZeros>(
+///     running: carrick_sched_core::RunningRecord<'_, C>,
+/// ) -> SelfYieldProof<'_, C> {
+///     SelfYieldProof { running, generation: 1 }
+/// }
+/// ```
 #[must_use]
 pub struct SelfYieldProof<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
     running: RunningRecord<'a, C>,
@@ -6326,7 +6340,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Mint a [`SelfYieldProof`] for the record currently running on `slot`,
     /// authenticated against `record` (id + incarnation) and execution
-    /// `generation`.
+    /// `generation`. Must only be called by the seat executing `slot` (#4283).
     pub fn self_yield_proof(
         &self,
         slot: SlotId,
@@ -6350,9 +6364,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         })
     }
 
-    /// Mark the caller's own `OnCpu` record as yielding to its host owner with
-    /// [`Handback::Control`]. Requires a [`SelfYieldProof`] for this zone and
-    /// does not grant external callers access to `claim_for_host(Control)`.
+    /// Mark the seat's own `OnCpu` record as yielding to its host owner with
+    /// [`Handback::Control`]. Requires a [`SelfYieldProof`] for this zone;
+    /// external callers remain refused by `claim_for_host(Control)` (#4283).
     pub fn claim_self_yield(&self, proof: &SelfYieldProof<'_, C>) -> HostClaim {
         if !core::ptr::eq(proof.running.zone, self) {
             return HostClaim::Stale;

@@ -10,6 +10,7 @@ mkdir -p "$logs"
 sched=crates/carrick-sched-core/src/lib.rs
 lifecycle=crates/carrick-personality-linux/src/lifecycle.rs
 signals=crates/carrick-el1-linux/src/native_process_signals.rs
+runtime=crates/carrick-el1-linux/src/native_process_runtime.rs
 arch=$(uname -m)
 active=
 
@@ -134,5 +135,36 @@ assert old in s, "missing take_thread_pending line"
 open(p, "w").write(s.replace(old, new, 1))
 ' 'left:' "discard_thread_pending_clears_private_signals_and_keeps_process_signals" \
     cargo test --locked -p carrick-el1-linux --lib discard_thread_pending_clears_private_signals_and_keeps_process_signals
+
+# Mutant 4: drop the process-directed signal re-offer in retire_thread_identity.
+if [[ $arch == aarch64 || $arch == arm64 ]]; then
+    reoffer_test=ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64
+    fold_test=folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64
+else
+    reoffer_test=ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86
+    fold_test=folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86
+fi
+mutant drop_process_signal_reoffer "$runtime" '
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "if !retired.is_empty()\n            && let Ok(task) = graph.owner.task(self.key)"
+new = "if false && !retired.is_empty()\n            && let Ok(task) = graph.owner.task(self.key)"
+assert old in s, "missing retire_thread_identity re-offer guard"
+open(p, "w").write(s.replace(old, new, 1))
+' "re-offer remaining process-directed SIGALRM" "$reoffer_test" \
+    cargo test --locked -p carrick-el1-linux --lib "$reoffer_test"
+
+# Mutant 5: drop the process-directed signal re-offer in fold_host_receipts.
+mutant drop_fold_signal_reoffer "$runtime" '
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "if !remaining.is_empty() {\n                    collect_signal_member_wakes("
+new = "if false && !remaining.is_empty() {\n                    collect_signal_member_wakes("
+assert old in s, "missing fold_host_receipts re-offer guard"
+open(p, "w").write(s.replace(old, new, 1))
+' "re-offer remaining process-directed SIGALRM" "$fold_test" \
+    cargo test --locked -p carrick-el1-linux --lib "$fold_test"
 
 echo "all L7b.3a mutants killed"

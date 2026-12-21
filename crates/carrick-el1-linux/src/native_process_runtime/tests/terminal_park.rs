@@ -907,7 +907,7 @@ fn refundable_peer_commit_wakes_parked_raw_exit_to_retire_process<C, B>(
                 },
                 fixture.task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut service,
             )
             .unwrap();
@@ -989,7 +989,7 @@ fn refundable_peer_commit_wakes_parked_raw_exit_to_retire_process<C, B>(
             },
             sibling_task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut service_a,
         )
         .unwrap();
@@ -1313,7 +1313,7 @@ fn refused_nonfinal_release_wakes_parked_raw_exit<C, B>(
                 },
                 fixture.task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut service,
             )
             .unwrap();
@@ -1357,7 +1357,7 @@ fn refused_nonfinal_release_wakes_parked_raw_exit<C, B>(
             },
             sibling_task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut service_a,
         )
         .unwrap();
@@ -1465,7 +1465,7 @@ fn resumed_raw_exit_runs_no_pending_signal_handler<C, B>(
                 },
                 fixture.task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut service,
             )
             .unwrap();
@@ -1501,7 +1501,7 @@ fn resumed_raw_exit_runs_no_pending_signal_handler<C, B>(
             },
             sibling_task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut service_a,
         )
         .unwrap();
@@ -1859,7 +1859,7 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
                 },
                 sibling_task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut sibling_service,
             )
             .unwrap();
@@ -1905,7 +1905,7 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
             },
             fixture.task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut leader_service,
         )
         .unwrap();
@@ -2127,7 +2127,7 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
                 },
                 sibling_task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut sibling_service,
             )
             .unwrap();
@@ -2189,7 +2189,7 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
             },
             fixture.task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut leader_service,
         )
         .unwrap();
@@ -2466,7 +2466,7 @@ fn ring_leader_failed_release_leaves_close_parked<C, B>(
                 },
                 sibling_task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut sibling_service,
             )
             .unwrap();
@@ -2516,7 +2516,7 @@ fn ring_leader_failed_release_leaves_close_parked<C, B>(
             },
             fixture.task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut leader_service,
         )
         .unwrap();
@@ -2697,7 +2697,7 @@ fn worker_raw_exit_after_group_close_unregister_is_settled<C, B>(
                 },
                 fixture.task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut leader_service,
             )
             .unwrap();
@@ -2730,7 +2730,7 @@ fn worker_raw_exit_after_group_close_unregister_is_settled<C, B>(
             },
             sibling_task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut worker_service,
         )
         .unwrap();
@@ -2895,7 +2895,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                     sibling_source,
                     sibling.task,
                     fixture.address,
-                    &make_words(fixture.address),
+                    &(fixture.make_words)(fixture.address),
                     &mut sibling_service,
                 )
                 .unwrap();
@@ -3027,15 +3027,19 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
             }
             // The production sibling entry: it folds every member whose
             // exact host retirement is already published.
+            let mut fold_service = fixture.service();
             fixture
-                .registry
-                .for_entry(
+                .runtime
+                .enter_registered(
+                    fixture.registry,
                     BornInZoneSource {
                         zone: fixture.zone,
                         slot: sibling_slot,
                     },
                     sibling_task,
                     fixture.address,
+                    &(fixture.make_words)(fixture.address),
+                    &mut fold_service,
                 )
                 .expect("the sibling is still registered");
             if fold == SiblingFold::AfterCommitRecordsFault {
@@ -3110,7 +3114,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                 },
                 fixture.task,
                 fixture.address,
-                &make_words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut leader_service,
             )
             .unwrap();
@@ -3198,7 +3202,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                         },
                         fixture.task,
                         fixture.address,
-                        &make_words(fixture.address),
+                        &(fixture.make_words)(fixture.address),
                         &mut leader_service,
                     )
                     .unwrap();
@@ -3239,7 +3243,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                     sibling_source,
                     sibling.task,
                     fixture.address,
-                    &make_words(fixture.address),
+                    &(fixture.make_words)(fixture.address),
                     &mut sibling_service,
                 )
                 .unwrap();
@@ -3517,15 +3521,19 @@ where
         .page
         .publish_exact_host_retirement(control, birth.retirement());
 
+    let mut fold_service = fixture.service();
     fixture
-        .registry
-        .for_entry(
+        .runtime
+        .enter_registered(
+            fixture.registry,
             BornInZoneSource {
                 zone: fixture.zone,
                 slot: sibling_slot,
             },
             sibling_task,
             fixture.address,
+            &(fixture.make_words)(fixture.address),
+            &mut fold_service,
         )
         .expect("the sibling is still registered");
     assert!(
@@ -3757,15 +3765,19 @@ fn host_retired_member_fold_leaves_no_marker<C, B>(
     fixture
         .page
         .publish_exact_host_retirement(sibling.control, birth.retirement());
+    let mut fold_service = fixture.service();
     fixture
-        .registry
-        .for_entry(
+        .runtime
+        .enter_registered(
+            fixture.registry,
             BornInZoneSource {
                 zone: fixture.zone,
                 slot: fixture.slot,
             },
             fixture.task,
             fixture.address,
+            &(fixture.make_words)(fixture.address),
+            &mut fold_service,
         )
         .expect("the leader is registered");
     assert!(
@@ -4532,7 +4544,7 @@ fn spawn_born_sibling_at<C: super::ProcessContext + 'static>(
     zone.publish_slot(
         slot,
         1,
-        Some(1),
+        Some(u32::from(slot_num)),
         affinity,
         &carrick_sched_core::OwedPasses::new(),
     );
@@ -4688,6 +4700,7 @@ fn park_member_in_futex<C: super::ProcessContext + 'static>(
     )
     .unwrap();
     drop(guard);
+    fixture.zone.clear_current(slot);
     assert_eq!(fixture.zone.record(record.id).entry_count(), 1);
     assert_eq!(
         fixture.zone.record(record.id).claim(),
@@ -4807,7 +4820,7 @@ fn ring_raw_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
             },
             leaver_task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut leaver_service,
         )
         .unwrap();
@@ -4845,11 +4858,29 @@ fn ring_raw_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
             carrick_sched_core::Claim::Parked { seq },
             "leaver's ring raw exit must re-offer remaining process-directed SIGALRM to the unblocked sleeping sibling"
         );
-        // SAFETY: the record is no longer parked in the futex bucket after interruption.
-        let ret = unsafe { (*fixture.zone.record(sleeper_record.id).ctx_mut()).syscall_return() };
+        let rec = fixture.zone.record(sleeper_record.id);
         assert_eq!(
-            ret,
-            carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+            fixture.zone.counters.host_claims[carrick_sched_core::Handback::Signal as usize]
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1,
+            "re-offer must record a Signal claim on the interrupted futex waiter"
+        );
+        let selected = fixture
+            .zone
+            .switch_in_full(sleeper_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap_or_else(|| {
+                panic!(
+                    "interrupted futex waiter must become runnable: claim={:?} home={:?} needs_host={} current={:?}",
+                    rec.claim(),
+                    rec.home(),
+                    rec.needs_host(),
+                    fixture.zone.slot(sleeper_slot).current(),
+                )
+            });
+        assert_eq!(selected.record(), sleeper_record.id);
+        assert_eq!(
+            fixture.zone.commit_switch_in(sleeper_slot, selected),
+            Some(carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64),
             "interrupted futex waiter must receive -EINTR"
         );
     }
@@ -4976,7 +5007,7 @@ fn folded_host_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
             },
             fixture.task,
             fixture.address,
-            &make_words(fixture.address),
+            &(fixture.make_words)(fixture.address),
             &mut folder_service,
         )
         .unwrap();
@@ -4990,11 +5021,29 @@ fn folded_host_exit_reoffers_chosen_targets_process_sigalrm<C, B>(
         carrick_sched_core::Claim::Parked { seq },
         "folding the chosen target's host receipt must re-offer remaining process-directed SIGALRM to the unblocked sleeping sibling"
     );
-    // SAFETY: the record is no longer parked in the futex bucket after interruption.
-    let ret = unsafe { (*fixture.zone.record(sleeper_record.id).ctx_mut()).syscall_return() };
+    let rec = fixture.zone.record(sleeper_record.id);
     assert_eq!(
-        ret,
-        carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+        fixture.zone.counters.host_claims[carrick_sched_core::Handback::Signal as usize]
+            .load(core::sync::atomic::Ordering::Relaxed),
+        1,
+        "re-offer must record a Signal claim on the interrupted futex waiter"
+    );
+    let selected = fixture
+        .zone
+        .switch_in_full(sleeper_slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap_or_else(|| {
+            panic!(
+                "interrupted futex waiter must become runnable: claim={:?} home={:?} needs_host={} current={:?}",
+                rec.claim(),
+                rec.home(),
+                rec.needs_host(),
+                fixture.zone.slot(sleeper_slot).current(),
+            )
+        });
+    assert_eq!(selected.record(), sleeper_record.id);
+    assert_eq!(
+        fixture.zone.commit_switch_in(sleeper_slot, selected),
+        Some(carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64),
         "interrupted futex waiter must receive -EINTR"
     );
 }
