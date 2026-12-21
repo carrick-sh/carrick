@@ -5853,8 +5853,9 @@ fn delegated_fork_owner_refuses_stock_and_owed_returns_before_publication() {
         child_root
             .guest_mmap(Placement::Fixed(address), PAGE, rw)
             .unwrap();
-        assert!(
+        assert_eq!(
             child.host_untouched_page_permits(address, carrick_mmu_core::aarch64::LeafAccess::Read),
+            carrick_hal::UntouchedPageAccess::Permitted,
             "the child must observe fresh zero, not a returned parent's frame"
         );
         assert!(
@@ -6052,27 +6053,34 @@ fn delegated_host_copyout_is_one_root_grant_per_run() {
         ReservationProtection::READ_WRITE,
     )
     .unwrap();
-    assert!(
-        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Permitted
     );
-    assert!(
-        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write)
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write),
+        carrick_hal::UntouchedPageAccess::Permitted
     );
     let read_only = base + STOCK_WINDOW;
     root.guest_mmap(Placement::Fixed(read_only), PAGE, READ)
         .unwrap();
-    assert!(
+    assert_eq!(
         dispatcher
-            .host_untouched_page_permits(read_only, carrick_mmu_core::aarch64::LeafAccess::Read)
+            .host_untouched_page_permits(read_only, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Permitted
     );
-    assert!(
-        !dispatcher
-            .host_untouched_page_permits(read_only, carrick_mmu_core::aarch64::LeafAccess::Write)
+    assert_eq!(
+        dispatcher
+            .host_untouched_page_permits(read_only, carrick_mmu_core::aarch64::LeafAccess::Write),
+        carrick_hal::UntouchedPageAccess::Denied
     );
-    assert!(!dispatcher.host_untouched_page_permits(
-        read_only + PAGE,
-        carrick_mmu_core::aarch64::LeafAccess::Write
-    ));
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(
+            read_only + PAGE,
+            carrick_mmu_core::aarch64::LeafAccess::Write
+        ),
+        carrick_hal::UntouchedPageAccess::Denied
+    );
 
     let mut venue = CopyoutVenue::default();
     assert_eq!(copyout_grant(&dispatcher, base, PAGE, &mut venue), Ok(true));
@@ -6082,12 +6090,14 @@ fn delegated_host_copyout_is_one_root_grant_per_run() {
         (base, PAGE),
         "a one-page copyout backs one page"
     );
-    assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Denied,
         "the granted page is resident"
     );
-    assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write)
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write),
+        carrick_hal::UntouchedPageAccess::Denied
     );
     assert!(
         stock_span(&dispatcher, base).is_none(),
@@ -6174,8 +6184,9 @@ fn delegated_host_copyout_on_the_guest_lane_commits_after_the_receipt() {
         Ok(false)
     );
     assert_eq!(refused.calls, ["prepare", "publish", "apply", "roll_back"]);
-    assert!(
+    assert_eq!(
         dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Permitted,
         "a refused grant commits nothing"
     );
 
@@ -6185,8 +6196,9 @@ fn delegated_host_copyout_on_the_guest_lane_commits_after_the_receipt() {
     };
     assert_eq!(copyout_grant(&dispatcher, base, PAGE, &mut venue), Ok(true));
     assert_eq!(venue.calls, ["prepare", "publish", "apply", "complete"]);
-    assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Denied
     );
 }
 
@@ -6199,14 +6211,16 @@ fn delegated_host_read_of_an_untouched_page_is_fresh_zero() {
     let root = Root::admit(&dispatcher);
     let base = LINUX_MMAP_BASE + STOCK_WINDOW;
     root.guest_mmap(Placement::Fixed(base), PAGE, READ).unwrap();
-    assert!(
-        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Permitted
     );
-    assert!(
-        !dispatcher.host_untouched_page_permits(
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(
             base + 4 * PAGE,
             carrick_mmu_core::aarch64::LeafAccess::Read
-        )
+        ),
+        carrick_hal::UntouchedPageAccess::Denied
     );
     // A read-only page is no copyout target.
     let mut venue = CopyoutVenue::default();
@@ -6226,8 +6240,14 @@ fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
     let rw = LinuxProtFlags::READ | LinuxProtFlags::WRITE;
     dispatcher.seed_resident_fault_for_test(base, rw.bits());
     // Must NOT widen absent-leaf fresh_zero_chunk authority.
-    assert!(!dispatcher.host_untouched_page_permits(base, LeafAccess::Read));
-    assert!(!dispatcher.host_untouched_page_permits(base, LeafAccess::Write));
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Denied
+    );
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Write),
+        carrick_hal::UntouchedPageAccess::Denied
+    );
     // Private anonymous armed page reads as fresh zero (never touches leftover PA)
     // and authorizes host copyout write (which commits host first touch).
     assert_eq!(
@@ -6412,42 +6432,81 @@ fn delegated_root_mincore_exact_page_authorizes_zero_read_and_copyout_write() {
 
 #[test]
 fn delegated_armed_and_untouched_busy_once_then_success() {
-    use carrick_hal::ArmedFirstTouchAccess;
+    use carrick_hal::{ArmedFirstTouchAccess, UntouchedPageAccess};
     use carrick_mmu_core::aarch64::LeafAccess;
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
     let dispatcher = SyscallDispatcher::new();
     let root = Root::admit(&dispatcher);
     let base = LINUX_MMAP_BASE + STOCK_WINDOW;
     let rw = ReservationProtection::from_bits(3).unwrap();
     root.guest_mmap(Placement::Fixed(base), PAGE, rw).unwrap();
+    let source = root
+        .carrier
+        .table
+        .zone()
+        .space_entry(std::num::NonZeroU64::new(root.mm.raw()).unwrap())
+        .unwrap()
+        .live_notifications()
+        .unwrap();
 
-    // Busy once on armed read: must never collapse Busy to Denied.
-    let read_busy =
-        root.with_held_root_refusal(|| dispatcher.host_armed_first_touch_access(base, LeafAccess::Read));
-    assert_ne!(
-        read_busy,
-        ArmedFirstTouchAccess::Denied,
-        "Busy on armed read must not collapse to Denied"
-    );
+    // Busy once on armed read: must carry exact Busy(wait), then succeed.
+    let read_busy = root.with_held_root_refusal(|| {
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read)
+    });
+    let ArmedFirstTouchAccess::Busy(wait) = read_busy else {
+        panic!("expected ArmedFirstTouchAccess::Busy on armed read, got {read_busy:?}");
+    };
+    assert_eq!(wait.handle().mm(), root.mm);
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
+    assert!(wait.revision() < source.observe(SpaceWaitCause::Reservations).revision());
     assert_eq!(
         dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
         ArmedFirstTouchAccess::PrivateZero
     );
 
-    // Busy once on armed write: must never collapse Busy to Denied.
-    let write_busy =
-        root.with_held_root_refusal(|| dispatcher.host_armed_first_touch_access(base, LeafAccess::Write));
-    assert_ne!(
-        write_busy,
-        ArmedFirstTouchAccess::Denied,
-        "Busy on armed write must not collapse to Denied"
-    );
+    // Busy once on armed write: must carry exact Busy(wait), then succeed.
+    let write_busy = root.with_held_root_refusal(|| {
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Write)
+    });
+    let ArmedFirstTouchAccess::Busy(wait) = write_busy else {
+        panic!("expected ArmedFirstTouchAccess::Busy on armed write, got {write_busy:?}");
+    };
+    assert_eq!(wait.handle().mm(), root.mm);
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
+    assert!(wait.revision() < source.observe(SpaceWaitCause::Reservations).revision());
     assert_eq!(
         dispatcher.host_armed_first_touch_access(base, LeafAccess::Write),
         ArmedFirstTouchAccess::LiveBacking
     );
 
+    // Busy once on untouched read/write: must carry exact Busy(wait), then Permitted.
+    let untouched_read_busy = root.with_held_root_refusal(|| {
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Read)
+    });
+    let UntouchedPageAccess::Busy(wait) = untouched_read_busy else {
+        panic!("expected UntouchedPageAccess::Busy on untouched read, got {untouched_read_busy:?}");
+    };
+    assert_eq!(wait.handle().mm(), root.mm);
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Read),
+        UntouchedPageAccess::Permitted
+    );
+    let untouched_write_busy = root.with_held_root_refusal(|| {
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Write)
+    });
+    let UntouchedPageAccess::Busy(wait) = untouched_write_busy else {
+        panic!("expected UntouchedPageAccess::Busy on untouched write, got {untouched_write_busy:?}");
+    };
+    assert_eq!(wait.handle().mm(), root.mm);
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
+    assert_eq!(
+        dispatcher.host_untouched_page_permits(base, LeafAccess::Write),
+        UntouchedPageAccess::Permitted
+    );
+
     // Busy once on SingleCarrierFirstTouchAuthority::commit_host_first_touch:
-    // must return MemoryError::OwnerWait (not WouldBlock).
+    // must return MemoryError::OwnerWait(wait), then commit on retry.
     let authority = dispatcher.single_carrier_first_touch_authority();
     let commit_err = root
         .with_held_root_refusal(|| {
@@ -6456,12 +6515,19 @@ fn delegated_armed_and_untouched_busy_once_then_success() {
             })
         })
         .unwrap_err();
+    let Some(carrick_guest_mem::MemoryError::OwnerWait(wait)) =
+        commit_err.downcast_ref::<carrick_guest_mem::MemoryError>()
+    else {
+        panic!(
+            "commit_host_first_touch Busy must return MemoryError::OwnerWait, got {commit_err:?}"
+        );
+    };
+    assert_eq!(wait.handle().mm(), root.mm);
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
     assert!(
-        matches!(
-            commit_err.downcast_ref::<carrick_guest_mem::MemoryError>(),
-            Some(carrick_guest_mem::MemoryError::OwnerWait(_))
-        ),
-        "commit_host_first_touch Busy must return MemoryError::OwnerWait, got {commit_err:?}"
+        authority
+            .commit_host_first_touch(base, &mut |_, _| Ok(()))
+            .unwrap()
     );
 }
 
@@ -7158,8 +7224,9 @@ fn delegated_first_touch_observation_under_held_root_retains_owner_wait() {
             .is_some(),
         "resident frame grant plan succeeds when root is free"
     );
-    assert!(
+    assert_eq!(
         dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+        carrick_hal::UntouchedPageAccess::Permitted,
         "host untouched page permits read when root is free"
     );
 
@@ -7186,8 +7253,13 @@ fn delegated_first_touch_observation_under_held_root_retains_owner_wait() {
         "first-touch under held root must still be recognized as root-owned"
     );
     assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
-        "first-touch read permit under held root must decline without observation"
+        matches!(
+            dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read),
+            carrick_hal::UntouchedPageAccess::Busy(wait)
+                if wait.handle().mm() == root.mm
+                    && wait.cause() == carrick_el1_abi::PortalWaitCause::Reservations
+        ),
+        "first-touch read permit under held root must return Busy with the holder's wait receipt"
     );
     let memory = CountingMmapMemory::new(base, PAGE as usize);
     let contended_residency = dispatcher

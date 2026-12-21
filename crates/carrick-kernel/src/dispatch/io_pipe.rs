@@ -381,55 +381,88 @@ fn read_host_pipe_into_unowned(
             &buf[..n_usize.min(64)]
         );
     }
-    if n_usize > 0 && memory.write_bytes(guest_addr, &buf[..n_usize]).is_err() {
-        // Linux advances a regular file's offset only by the bytes it
-        // delivered to user memory: a destination the guest cannot write
-        // yields EFAULT with the offset untouched, and a fault part-way
-        // through yields the delivered prefix (faults are page-granular).
-        // The host `read` already consumed `n` bytes, so deliver what the
-        // destination can take and hand the rest back to the host offset.
-        let delivered = deliver_writable_prefix(memory, guest_addr, &buf[..n_usize]);
-        if offset.is_none() {
-            let undelivered = n_usize - delivered;
-            // A pipe, socket or tty cannot give bytes back (ESPIPE); those
-            // stay consumed, which is the documented residual of this path.
-            // SAFETY: plain lseek on a host fd this dispatch owns for the call.
-            let _ = unsafe { libc::lseek(host_fd, -(undelivered as libc::off_t), libc::SEEK_CUR) };
+    if n_usize > 0 {
+        match memory.write_bytes(guest_addr, &buf[..n_usize]) {
+            Ok(()) => {}
+            Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
+                if offset.is_none() {
+                    // SAFETY: plain lseek on a host fd this dispatch owns for the call.
+                    let _ = unsafe {
+                        libc::lseek(host_fd, -(n_usize as libc::off_t), libc::SEEK_CUR)
+                    };
+                }
+                return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+            }
+            Err(_) => {
+                // Linux advances a regular file's offset only by the bytes it
+                // delivered to user memory: a destination the guest cannot write
+                // yields EFAULT with the offset untouched, and a fault part-way
+                // through yields the delivered prefix (faults are page-granular).
+                // The host `read` already consumed `n` bytes, so deliver what the
+                // destination can take and hand the rest back to the host offset.
+                let delivered = match deliver_writable_prefix(memory, guest_addr, &buf[..n_usize]) {
+                    Ok(delivered) => delivered,
+                    Err((delivered, wait)) => {
+                        if offset.is_some() {
+                            return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+                        }
+                        // SAFETY: plain lseek on a host fd this dispatch owns for the call.
+                        let rewound = unsafe {
+                            libc::lseek(host_fd, -(n_usize as libc::off_t), libc::SEEK_CUR)
+                        };
+                        if rewound >= 0 || delivered == 0 {
+                            return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+                        }
+                        delivered
+                    }
+                };
+                if offset.is_none() {
+                    let undelivered = n_usize - delivered;
+                    // A pipe, socket or tty cannot give bytes back (ESPIPE); those
+                    // stay consumed, which is the documented residual of this path.
+                    // SAFETY: plain lseek on a host fd this dispatch owns for the call.
+                    let _ = unsafe {
+                        libc::lseek(host_fd, -(undelivered as libc::off_t), libc::SEEK_CUR)
+                    };
+                }
+                if delivered == 0 {
+                    return Ok(DispatchOutcome::Errno {
+                        errno: LINUX_EFAULT,
+                    });
+                }
+                return Ok(DispatchOutcome::returned_len_or_errno(delivered));
+            }
         }
-        if delivered == 0 {
-            return Ok(DispatchOutcome::Errno {
-                errno: LINUX_EFAULT,
-            });
-        }
-        return Ok(DispatchOutcome::returned_len_or_errno(delivered));
     }
     Ok(DispatchOutcome::returned_isize_or_errno(n))
 }
 
 /// Copy `bytes` to `guest_addr` one guest page at a time and stop at the
-/// first page the destination refuses; returns the bytes delivered. Only the
-/// slow path after a whole-range copy failed pays this, so it never adds
-/// work to a read that lands in full.
+/// first page the destination refuses; returns the bytes delivered, or the
+/// delivered count paired with the [`carrick_el1_abi::PortalOwnerWait`] when
+/// root contention stops the copy. Only the slow path after a whole-range copy
+/// failed pays this, so it never adds work to a read that lands in full.
 fn deliver_writable_prefix(
     memory: &mut impl CurrentMmMemory,
     guest_addr: u64,
     bytes: &[u8],
-) -> usize {
+) -> Result<usize, (usize, carrick_el1_abi::PortalOwnerWait)> {
     const PAGE: u64 = 4096;
     let mut delivered = 0usize;
     while delivered < bytes.len() {
         let cursor = guest_addr + delivered as u64;
         let page_end = (cursor & !(PAGE - 1)) + PAGE;
         let chunk = ((page_end - cursor) as usize).min(bytes.len() - delivered);
-        if memory
-            .write_bytes(cursor, &bytes[delivered..delivered + chunk])
-            .is_err()
-        {
-            break;
+        match memory.write_bytes(cursor, &bytes[delivered..delivered + chunk]) {
+            Ok(()) => {}
+            Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
+                return Err((delivered, wait));
+            }
+            Err(_) => break,
         }
         delivered += chunk;
     }
-    delivered
+    Ok(delivered)
 }
 
 pub(crate) fn read_host_pipe_at(

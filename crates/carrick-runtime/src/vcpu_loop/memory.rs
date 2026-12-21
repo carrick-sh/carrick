@@ -343,7 +343,7 @@ impl carrick_hal::FrameCowAuthority for KernelFrameCowAuthority {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<carrick_hal::UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
         let runtime = self.runtime.upgrade().ok_or_else(|| {
             std::io::Error::other("host buffer prevalidation lost its exact runtime")
         })?;

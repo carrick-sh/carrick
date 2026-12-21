@@ -91,7 +91,7 @@ pub use threaded::{
     InGuestFlag, MmRetireBroken, OwnerFileFaultOutcome, PhysicalFrameInventory, PhysicalMappingRow,
     PlatformFutex, ProcessForkRequest, RegAccess, SharedFutexFileIdentity, SharedFutexKey,
     SharedFutexLocation, SignalPumpControl, ThreadId, ThreadedEngine,
-    UnpublishedFrameInventoryApply, VcpuKick, VcpuKickDyn, VcpuLeaseChangeSubscription,
+    UnpublishedFrameInventoryApply, UntouchedPageAccess, VcpuKick, VcpuKickDyn, VcpuLeaseChangeSubscription,
     VcpuLeaseDrainEnrollment, VcpuLeaseDrainGuard, VcpuLeaseDrainPoll, VcpuRegistrationEnrollment,
     VcpuRegistry, X86SignalXstate, X86XstateCapabilities, X86XstateComponent,
     aarch64_signal_pstate_source, lookup_fork_projection, read_aarch64_syscall_frame,
