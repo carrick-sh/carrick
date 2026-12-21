@@ -657,19 +657,39 @@ pub struct OwnedObjectWakeEffects<
     C: Copy + Send + Sync + zerocopy::FromZeros = crate::ThreadCtx,
 > {
     zone: &'a ZoneTables<C>,
-    key: ObjectWaitKey,
+    /// The queue whose completion this is. `None`: kicks that complete no
+    /// queued wait ([`Self::reschedules`]).
+    key: Option<ObjectWaitKey>,
     waker: Waker,
     effects: WakeEffects,
     handed: u32,
 }
 impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> OwnedObjectWakeEffects<'a, C> {
+    /// Reschedule kicks a release owes slots that wait on it without a
+    /// queued object wait: `None` when it owes none.
+    pub(crate) fn reschedules(
+        zone: &'a ZoneTables<C>,
+        waker: Waker,
+        effects: WakeEffects,
+    ) -> Option<Self> {
+        (effects != WakeEffects::default()).then_some(Self {
+            zone,
+            key: None,
+            waker,
+            effects,
+            handed: 0,
+        })
+    }
+
     pub(crate) fn missing_venue(self) {
-        assert_eq!(
-            self.zone
-                .object_queue(self.key.index as usize)
-                .completion_mode
-                .load(Ordering::Acquire),
-            0,
+        assert!(
+            self.key.is_some_and(|key| {
+                self.zone
+                    .object_queue(key.index as usize)
+                    .completion_mode
+                    .load(Ordering::Acquire)
+                    == 0
+            }),
             "completion-enabled queue requires an effect delivery venue"
         );
     }
@@ -1322,7 +1342,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'_, C> {
         if notified || handed != 0 || effects != WakeEffects::default() {
             completion(OwnedObjectWakeEffects {
                 zone: self.zone,
-                key: self.key,
+                key: Some(self.key),
                 waker,
                 effects,
                 handed,
@@ -2138,7 +2158,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         };
         Some(OwnedObjectWakeEffects {
             zone: self.zone,
-            key: self.key,
+            key: Some(self.key),
             waker: Waker::El1 { slot: waker },
             effects,
             handed,
@@ -2194,7 +2214,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         }
         Some(OwnedObjectWakeEffects {
             zone: self.zone,
-            key: self.key,
+            key: Some(self.key),
             waker: Waker::El1 { slot: waker },
             effects,
             handed: 0,
@@ -2982,7 +3002,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             rec.object.next.store(0, Ordering::Relaxed);
             completion(OwnedObjectWakeEffects {
                 zone,
-                key,
+                key: Some(key),
                 waker: Waker::Host,
                 effects: WakeEffects::default(),
                 handed: record.raw(),
