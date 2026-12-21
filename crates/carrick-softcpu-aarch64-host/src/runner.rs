@@ -505,6 +505,9 @@ impl SoftZone {
                 serial: root.thread().key().serial,
                 bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
+                // Inert until L7b.4 opts in (#4258).
+                retain_home: None,
+                lifecycle_page: None,
             },
             &mut SoftStoppedSlot,
         )
@@ -512,6 +515,9 @@ impl SoftZone {
             StoppedSlotRefusal::Backend(error) => error,
             StoppedSlotRefusal::Held(held) => {
                 format!("soft zone slot 0 still held threads at the root's load: {held}")
+            }
+            StoppedSlotRefusal::RetainedHome(retention, refusal) => {
+                format!("soft zone slot 0 refused home retention {retention:?}: {refusal:?}")
             }
         })?;
         zone.publication =
@@ -800,6 +806,9 @@ impl SoftZone {
                 serial: root.key().serial,
                 bound_cpu: self.bound_cpu,
                 affinity: root.control_slot().affinity_source(),
+                // Inert until L7b.4 opts in (#4258).
+                retain_home: None,
+                lifecycle_page: None,
             },
             &mut SoftStoppedSlot,
         )
@@ -807,6 +816,9 @@ impl SoftZone {
             StoppedSlotRefusal::Backend(error) => error,
             StoppedSlotRefusal::Held(held) => {
                 format!("soft zone slot 0 still held threads at task reload: {held}")
+            }
+            StoppedSlotRefusal::RetainedHome(retention, refusal) => {
+                format!("soft zone slot 0 refused home retention {retention:?} at task reload: {refusal:?}")
             }
         })
     }
