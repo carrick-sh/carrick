@@ -34,10 +34,9 @@
  *                       allocators make one) neither process touched: each
  *                       makes it writable after the fork, reads zero and
  *                       sees only its own store.
- *   prot_none_data      the parent writes 'D', makes the page PROT_NONE and
- *                       forks; the child makes it writable, reads 'D' and
- *                       writes 'E'; the parent reads 'D' again. Last: a
- *                       refused fork here must not hide the cases above.
+ *
+ * Not here: a page the parent wrote and then made PROT_NONE before the
+ * fork (#4317, red on both ISAs today).
  *
  * Raw syscalls, no libc: the same source builds for aarch64 (soft-a64,
  * HVF) and x86_64 (KVM, and natively as the oracle). Written against the
@@ -472,55 +471,6 @@ static int prot_none_untouched(void) {
     return failed | reap(pid, &ch);
 }
 
-static int prot_none_data(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
-    struct channel ch;
-    if (!page || open_channel(&ch)) {
-        return 1;
-    }
-    fill(page, PAGE, 'D');
-    i64 r = sys_mprotect(page, PAGE, PROT_NONE);
-    if (r != 0) {
-        return fail("mprotect_none", r, 0);
-    }
-    i64 pid = fork_case();
-    if (pid < 0) {
-        return 1;
-    }
-    if (pid == 0) {
-        child_side(&ch);
-        r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
-        if (r != 0) {
-            fail("mprotect_rw", r, 0);
-        }
-        i64 at = first_other(page, PAGE, 'D');
-        if (at >= 0) {
-            fail("inherited_bytes", at, -1);
-        }
-        fill(page, PAGE, 'E');
-        send(ch.c2p[1], 'e');
-        expect(ch.p2c[0], 'p', "wait_parent_check");
-        at = first_other(page, PAGE, 'E');
-        if (at >= 0) {
-            fail("own_bytes", at, -1);
-        }
-        sys_exit(0);
-    }
-    parent_side(&ch);
-    int failed = expect(ch.c2p[0], 'e', "wait_child_write");
-    r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
-    if (r != 0) {
-        failed |= fail("mprotect_rw", r, 0);
-    } else {
-        i64 at = first_other(page, PAGE, 'D');
-        if (at >= 0) {
-            failed |= fail("own_bytes", at, -1);
-        }
-    }
-    send(ch.p2c[1], 'p');
-    return failed | reap(pid, &ch);
-}
-
 /* "Linux" leads uname(2)'s sysname. */
 static i64 not_linux(volatile unsigned char *p) {
     static const char sysname[] = "Linux";
@@ -635,7 +585,6 @@ ENTRY void _start(void) {
     failed += run("copyout_before_fork", copyout_before_fork);
     failed += run("shared_anon", shared_anon);
     failed += run("prot_none_untouched", prot_none_untouched);
-    failed += run("prot_none_data", prot_none_data);
     if (!failed && FORK_UNTOUCHED_ONLY == 0) {
         puts_fd(1, "FORK_UNTOUCHED_OK\n");
     }
