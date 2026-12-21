@@ -99,7 +99,7 @@ old = "let ring_owned = native.exit_is_ring_owned();"
 new = "let _ = native.exit_is_ring_owned(); let ring_owned = false;"
 assert old in s, "missing ring_owned binding"
 open(p, "w").write(s.replace(old, new, 1))
-' "forward refusals" "soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running" \
+' "ExitPending" "soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running" \
         run_soft_a64_exit_pending cargo test --locked -p carrick-cli --no-default-features --features syscall-shim,platform-linux --test a64_soft_run soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running
 else
     mutant restore_exit_pending "$lifecycle" '
