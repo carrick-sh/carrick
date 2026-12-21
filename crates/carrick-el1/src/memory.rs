@@ -538,7 +538,14 @@ pub fn decide_reservation_syscall<
     model: &mut ReservationModel<'_, G, C>,
     file: Option<NativeFileSource>,
 ) -> ReservationDisposition {
-    decide_reservation_syscall_for_origin(frame, current, model, file, ServiceOrigin::Initial)
+    decide_reservation_syscall_for_origin_with_object(
+        frame,
+        current,
+        model,
+        file,
+        None,
+        ServiceOrigin::Initial,
+    )
 }
 
 /// Decide against the same placement venue on initial dispatch and release reprobe.
@@ -550,6 +557,30 @@ pub fn decide_reservation_syscall_for_origin<
     current: &CurrentTask,
     model: &mut ReservationModel<'_, G, C>,
     file: Option<NativeFileSource>,
+    service_origin: ServiceOrigin,
+) -> ReservationDisposition {
+    decide_reservation_syscall_for_origin_with_object(
+        frame,
+        current,
+        model,
+        file,
+        None,
+        service_origin,
+    )
+}
+
+/// Decide against the same placement venue, recording `file_object` in the
+/// source index when a host-file or shared-anonymous mapping is prepared
+/// (#4275).
+pub fn decide_reservation_syscall_for_origin_with_object<
+    G: ReservationGeometry,
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+>(
+    frame: &(impl AnonymousCallView + ?Sized),
+    current: &CurrentTask,
+    model: &mut ReservationModel<'_, G, C>,
+    file: Option<NativeFileSource>,
+    file_object: Option<carrick_core_abi::HostFileObjectIdentity>,
     service_origin: ServiceOrigin,
 ) -> ReservationDisposition {
     use carrick_el1_abi::{ReservationProtection, ReservationRange};
@@ -589,13 +620,23 @@ pub fn decide_reservation_syscall_for_origin<
             let source_offset = MmapSource::of(flags).offset(frame.arguments());
             match file {
                 Some((source, sharing)) => match source.advance(source_offset) {
-                    Some(source) => model.mmap_private_file(
-                        placement,
-                        frame.arguments()[1],
-                        prot,
-                        source,
-                        sharing,
-                    ),
+                    Some(source) => {
+                        let decision = model.mmap_private_file(
+                            placement,
+                            frame.arguments()[1],
+                            prot,
+                            source,
+                            sharing,
+                        );
+                        if let (Ok(Decision::Work(request)), Some(object)) = (decision, file_object)
+                            && let Err(refusal) = model.record_source_object(source, object)
+                        {
+                            let _ = model.refuse(request);
+                            Err(refusal)
+                        } else {
+                            decision
+                        }
+                    }
                     None => return ReservationDisposition::Return(-EINVAL),
                 },
                 // Linux places a free hint at the address asked for
@@ -1967,6 +2008,9 @@ impl NativeFileSource {
 #[derive(Clone, Copy)]
 pub struct NativeMapping {
     pub file: Option<NativeFileSource>,
+    /// Host backing object identity (`st_dev`, `st_ino`) returned alongside
+    /// `file` when backed by a host file (#4275).
+    pub file_object: Option<carrick_core_abi::HostFileObjectIdentity>,
     pub origin: ServiceOrigin,
 }
 
@@ -2114,6 +2158,7 @@ pub fn serve_delegated_anonymous<
         editor,
         NativeMapping {
             file: file.map(NativeFileSource::Copied),
+            file_object: None,
             origin: ServiceOrigin::Initial,
         },
         &crate::alloc::GLOBAL_ALLOCATOR,
@@ -2244,11 +2289,12 @@ fn serve_delegated_anonymous_attempt<
         }
         Err(_) => return forward(Leave::RootUnavailableStale),
     };
-    let decision = decide_reservation_syscall_for_origin(
+    let decision = decide_reservation_syscall_for_origin_with_object(
         frame,
         current,
         &mut model,
         mapping.file,
+        mapping.file_object,
         mapping.origin,
     );
     // Node exhaustion is a metadata-capacity request, not a refusal of the
@@ -2293,11 +2339,12 @@ fn serve_delegated_anonymous_attempt<
             }
             Err(_) => return forward(Leave::RootUnavailableStale),
         };
-        decide_reservation_syscall_for_origin(
+        decide_reservation_syscall_for_origin_with_object(
             frame,
             current,
             &mut model,
             mapping.file,
+            mapping.file_object,
             mapping.origin,
         )
     } else {
@@ -3630,6 +3677,7 @@ mod tests {
                 editor,
                 NativeMapping {
                     file: file.map(NativeFileSource::Copied),
+                    file_object: None,
                     origin: ServiceOrigin::Initial,
                 },
             );
@@ -4452,6 +4500,7 @@ mod tests {
                             &mut Editor::over(RangeBacking::Empty),
                             NativeMapping {
                                 file: None,
+                                file_object: None,
                                 origin: ServiceOrigin::Initial,
                             },
                             &window,
@@ -4572,6 +4621,7 @@ mod tests {
                         &mut Editor::over(RangeBacking::Empty),
                         NativeMapping {
                             file,
+                            file_object: None,
                             origin: ServiceOrigin::Initial,
                         },
                         &storage,
@@ -6929,6 +6979,7 @@ mod tests {
                 &mut editor,
                 NativeMapping {
                     file: Some(NativeFileSource::Window(window_id)),
+                    file_object: None,
                     origin: ServiceOrigin::Initial,
                 },
             );

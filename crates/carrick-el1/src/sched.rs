@@ -512,11 +512,29 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         bitset: u32,
         count: u32,
     ) -> Served {
+        self.wake_word_for(
+            frame,
+            carrick_sched_core::FutexQueueKey::Mm { mm, uaddr },
+            bitset,
+            count,
+        )
+    }
+
+    pub fn wake_word_for(
+        &mut self,
+        frame: &mut TrapFrame,
+        key: carrick_sched_core::FutexQueueKey,
+        bitset: u32,
+        count: u32,
+    ) -> Served {
         let (zone, slot) = (self.zone, self.slot);
         let before = WakerQueue::observe(zone, slot);
-        let guard = zone.futex_bucket(mm, uaddr);
+        let Some(guard) = zone.futex_bucket_for(key) else {
+            frame.x[0] = 0;
+            return Served::Returned { switched: false };
+        };
         let mut effects = WakeEffects::default();
-        let n = zone.wake_placed(guard, mm, uaddr, bitset, count, slot, &mut effects);
+        let n = zone.wake_placed_for(guard, key, bitset, count, slot, &mut effects);
         effects.apply(zone, slot, before, self);
         frame.x[0] = u64::from(n);
         Served::Returned { switched: false }
@@ -579,9 +597,47 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             u64,
         ) -> Result<u32, carrick_core::user_copy::CopyOutcome>,
     ) -> Result<Option<Served>, carrick_core::user_copy::CopyOutcome> {
+        self.wait_word_with_key(
+            frame,
+            mm,
+            carrick_sched_core::FutexQueueKey::Mm { mm, uaddr },
+            carrick_guest_arch::UserVa::new(uaddr & !3),
+            bitset,
+            expected,
+            deadline,
+            mismatch_result,
+            timeout_result,
+            interrupt,
+            read_word,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_word_with_key(
+        &mut self,
+        frame: &mut TrapFrame,
+        mm: u64,
+        key: carrick_sched_core::FutexQueueKey,
+        user_address: carrick_guest_arch::UserVa,
+        bitset: u32,
+        expected: u32,
+        deadline: Option<u64>,
+        mismatch_result: u64,
+        timeout_result: u64,
+        interrupt: impl FnOnce(
+            carrick_sched_core::RecordRef,
+        ) -> Option<carrick_guest_arch::NativeReturnWord>,
+        read_word: impl FnOnce(
+            &U,
+            &CurrentTask,
+            u64,
+        ) -> Result<u32, carrick_core::user_copy::CopyOutcome>,
+    ) -> Result<Option<Served>, carrick_core::user_copy::CopyOutcome> {
         let (zone, slot) = (self.zone, self.slot);
-        let guard = zone.futex_bucket(mm, uaddr);
-        let word = match read_word(self.user, self.task, uaddr) {
+        let Some(guard) = zone.futex_bucket_for(key) else {
+            return Ok(None);
+        };
+        let word = match read_word(self.user, self.task, user_address.raw()) {
             Ok(word) => word,
             Err(refusal) => {
                 drop(guard);
@@ -639,7 +695,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             }
             return Ok(None);
         }
-        let address = carrick_guest_arch::UserVa::new(uaddr & !3);
+        let address = carrick_guest_arch::UserVa::new(user_address.raw() & !3);
         let enrollment = carrick_sched_core::FutexEnrollment {
             address,
             expected,
@@ -648,7 +704,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
                 .and_then(|mm| crate::isa::futex_grant_observation(mm, address)),
         };
         if zone
-            .enqueue_observed(&guard, record, seq, mm, uaddr, bitset, 0, Some(enrollment))
+            .enqueue_observed_for(&guard, record, seq, key, bitset, 0, Some(enrollment))
             .is_err()
         {
             zone.cancel_timer_admission(zone.record_ref(record));
