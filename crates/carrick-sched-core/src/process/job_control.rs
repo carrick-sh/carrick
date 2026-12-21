@@ -86,12 +86,16 @@ impl StopInvalidation {
         self.0
     }
 
+    /// Monotonic counter used solely for equality checks against dequeued stop
+    /// tickets; wrapping after 2^64 invalidations is unreachable in practice.
     pub fn advance(&mut self) {
-        self.0 = self.0.checked_add(1).unwrap_or_else(|| {
-            panic!("job_control stop invalidation generation exhausted");
-        });
+        self.0 = self.0.wrapping_add(1);
     }
 }
+
+/// Returned when [`StopEpoch`] reaches `u64::MAX` and cannot mint a new epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StopEpochExhausted;
 
 /// Aggregate generation state for default stops (moved from host `Task`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -374,19 +378,20 @@ impl TaskStopCore {
     /// Host-path transition: publish a default stop immediately on the first
     /// vCPU applying the stop (no multi-thread `Stopping` barrier).
     /// Returns `Ok(true)` if the task transitioned to stopped, `Ok(false)` if
-    /// already stopped or invalidated, and `Err(())` only on epoch exhaustion.
+    /// already stopped or invalidated, and `Err(StopEpochExhausted)` only on
+    /// epoch exhaustion.
     pub fn apply_immediate_stop(
         &mut self,
         signal: LinuxSignal,
         action_generation: Option<StopInvalidation>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, StopEpochExhausted> {
         if !self.is_stop_generation_valid(action_generation) {
             return Ok(false);
         }
         if self.stopped_by.is_some() {
             return Ok(false);
         }
-        let next = self.wait_stop_epoch.next().ok_or(())?;
+        let next = self.wait_stop_epoch.next().ok_or(StopEpochExhausted)?;
         self.stopped_by = Some(signal);
         self.wait_stop_epoch = next;
         self.pending_stop = Some(signal);
@@ -580,11 +585,9 @@ impl<K: Copy + Ord> GroupJobControl<K> {
                 (BeginStopOutcome::AlreadyStopping(epoch), JobEffects::NONE)
             }
             JobPhase::Running => {
-                let next_epoch = self
-                    .core
-                    .wait_stop_epoch
-                    .next()
-                    .expect("group-stop epoch exhausted");
+                let Some(next_epoch) = self.core.wait_stop_epoch.next() else {
+                    return (BeginStopOutcome::Refused, JobEffects::NONE);
+                };
                 self.core.wait_stop_epoch = next_epoch;
                 self.phase = JobPhase::Stopping {
                     signal: ticket.signal,
@@ -667,7 +670,7 @@ impl<K: Copy + Ord> GroupJobControl<K> {
     /// `T5` / `T5'`: `SIGCONT` was generated on this process (or on a thread of it).
     /// Returns `(discard_opposing_stops, effects)`.
     pub fn note_continue_generated(&mut self) -> (bool, JobEffects) {
-        let sigcont = LinuxSignal::for_signal_number(SIGCONT_NUM).expect("SIGCONT is valid");
+        let sigcont = LinuxSignal::SIGCONT;
         if self.reach == JobReach::Deferred {
             self.core.record_signal_generation(sigcont);
             return (false, JobEffects::NONE);
@@ -715,7 +718,7 @@ impl<K: Copy + Ord> GroupJobControl<K> {
 
     /// `T6`: `SIGKILL` was generated on this process (or on a thread of it).
     pub fn note_kill_generated(&mut self) -> JobEffects {
-        let sigkill = LinuxSignal::for_signal_number(SIGKILL_NUM).expect("SIGKILL is valid");
+        let sigkill = LinuxSignal::SIGKILL;
         self.core.record_signal_generation(sigkill);
         if self.reach == JobReach::Deferred {
             return JobEffects::NONE;

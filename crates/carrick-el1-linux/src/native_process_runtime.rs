@@ -649,7 +649,7 @@ fn notify_job_parent_raw<
         if decision.notify {
             let (code, status) = match notification {
                 carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sig) => {
-                    (carrick_syscall_abi::LINUX_CLD_STOPPED, i32::from(sig.raw()))
+                    (carrick_syscall_abi::LINUX_CLD_STOPPED, sig.raw())
                 }
                 carrick_sched_core::process::job_control::ChildJobNotification::Continued => (
                     carrick_syscall_abi::LINUX_CLD_CONTINUED,
@@ -10241,13 +10241,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // A closing group's exit request ends the wait as a signal does: the
         // member's checkpoint retires it before the answer reaches user mode
         // (#3081).
-        if {
+        let interrupted = {
             let signals = row.native().resources().signals();
             let is_init = row.metadata().namespace_pid == 1;
             signals.has_deliverable_with_init(self.record, blocked, is_init)
                 || signals.stop_wanted(self.record, blocked, is_init)
                 || self.group_exit_requested_in(&graph)
-        } {
+        };
+        if interrupted {
             return Err(carrick_syscall_abi::LINUX_EINTR.guest_retval());
         }
         // Each thread parks its own operation. A running thread holds none:
@@ -10939,7 +10940,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 PendingWaitOutput::WaitId { .. } => {
                     let (code, child_status) = match event.report {
                         JobReport::Stopped(sig) => {
-                            (carrick_syscall_abi::LINUX_CLD_STOPPED, i32::from(sig.raw()))
+                            (carrick_syscall_abi::LINUX_CLD_STOPPED, sig.raw())
                         }
                         JobReport::Continued => (
                             carrick_syscall_abi::LINUX_CLD_CONTINUED,

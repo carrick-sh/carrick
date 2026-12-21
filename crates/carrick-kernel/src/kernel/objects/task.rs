@@ -2078,7 +2078,7 @@ impl Task {
         let transitioned = state
             .core
             .apply_immediate_stop(signal, action_generation)
-            .unwrap_or_else(|()| {
+            .unwrap_or_else(|_| {
                 carrick_fatal!("kernel::job_control", "group-stop epoch exhausted")
             });
         if transitioned {

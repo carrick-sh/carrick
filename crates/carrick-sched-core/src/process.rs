@@ -121,9 +121,15 @@ impl LinuxSignal {
         self.0.get() >= 32
     }
 
+    /// `SIGKILL` (9 on Linux/aarch64 and x86_64): non-catchable termination.
+    pub const SIGKILL: Self = Self(NonZeroI32::new(9).unwrap());
+
     /// `SIGCHLD` (17 on Linux/aarch64): the exit signal an ordinary `fork`
     /// child delivers, and the one `wait(2)` selects by default.
     pub const SIGCHLD: Self = Self(NonZeroI32::new(17).unwrap());
+
+    /// `SIGCONT` (18 on Linux/aarch64 and x86_64): continue a stopped process.
+    pub const SIGCONT: Self = Self(NonZeroI32::new(18).unwrap());
 }
 
 /// The signal a task delivers to its parent when it terminates -- the
