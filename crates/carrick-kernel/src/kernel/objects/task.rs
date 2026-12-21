@@ -28,7 +28,6 @@ use crate::kernel::objects::thread::{ExecDrain, TaskCpuSample, Thread, ThreadKey
 use crate::kernel::objects::{Credentials, FileTable, FsContext, ObjectGraphError, TaskKey};
 use crate::namespace::process::{CapabilitySet, ProcessCredsNs};
 use crate::namespace::user::UserNs;
-use carrick_el1_abi::ThreadControlSlot;
 
 #[derive(Debug)]
 pub struct ThreadResources {
@@ -536,8 +535,8 @@ impl DumpableMode {
 /// credentials (replaced by `setres*id` under the registry lock, then
 /// published here), and the task's capability sets and `dumpable` (changed
 /// only while this guard is held). Every host publication goes through
-/// [`CredentialAuthority::publish`], which reads all three inside the slot's
-/// write section while this guard is held, so:
+/// [`CredentialAuthority::publish`], which hands the slot a reader of all three
+/// that the slot runs inside its write section while this guard is held, so:
 /// - host writers of one task's slots are serialized (no torn publication);
 /// - each publication is one state of the graph (the capability sets and
 ///   `dumpable` cannot change under the guard; the thread's credentials are
@@ -556,16 +555,23 @@ impl CredentialAuthority<'_> {
         self.task.dumpable.store(mode as i32, Ordering::Relaxed);
     }
 
-    /// Publish one projection into `slot`. `credentials` and this guard's
-    /// capability sets and `dumpable` are read inside the slot's write section.
-    fn publish(&self, slot: &ThreadControlSlot, credentials: impl FnOnce() -> Arc<Credentials>) {
-        slot.publish_credentials(|| {
-            zone_credentials(&self.state.caps, self.task.dumpable(), &credentials())
-        });
+    /// Publish one projection. `write` hands `snapshot` to a slot's
+    /// `publish_credentials`, which runs it inside the slot's write section:
+    /// `credentials` and this guard's capability sets and `dumpable` are read
+    /// there, never before.
+    fn publish(
+        &self,
+        credentials: impl Fn() -> Arc<Credentials>,
+        write: impl FnOnce(&dyn Fn() -> carrick_sched_core::ZoneCredentials),
+    ) {
+        write(&|| zone_credentials(&self.state.caps, self.task.dumpable(), &credentials()));
     }
 
     fn publish_thread(&self, thread: &Thread) {
-        self.publish(thread.control_slot(), || thread.scheduling_credentials());
+        self.publish(
+            || thread.scheduling_credentials(),
+            |snapshot| thread.control_slot().publish_credentials(snapshot),
+        );
     }
 
     /// Republish every current member. Membership is read under the guard, so
@@ -1105,18 +1111,26 @@ impl Task {
         self.credential_authority().publish_thread(thread);
     }
 
-    /// Publish `thread`'s credential projection into `slot`, a venue's copy of
-    /// that thread's control slot (the CPL0 bootstrap root slot).
-    pub fn publish_thread_credentials_into(&self, slot: &ThreadControlSlot, thread: &Thread) {
+    /// Publish `thread`'s credential projection into a venue's copy of that
+    /// thread's control slot (the CPL0 bootstrap root slot): `write` passes
+    /// `snapshot` to that slot's `publish_credentials` while this task's
+    /// credential authority is held.
+    pub fn publish_thread_credentials_with(
+        &self,
+        thread: &Thread,
+        write: impl FnOnce(&dyn Fn() -> carrick_sched_core::ZoneCredentials),
+    ) {
         self.credential_authority()
-            .publish(slot, || thread.scheduling_credentials());
+            .publish(|| thread.scheduling_credentials(), write);
     }
 
     /// Publish this process's credentials into a stocked birth slot that has
     /// no [`Thread`] yet.
-    pub(in crate::kernel) fn publish_stock_credentials(&self, slot: &ThreadControlSlot) {
-        self.credential_authority()
-            .publish(slot, || self.process_credentials());
+    pub(in crate::kernel) fn publish_stock_credentials(&self, control: &super::ThreadControlLease) {
+        self.credential_authority().publish(
+            || self.process_credentials(),
+            |snapshot| control.publish_credentials(snapshot),
+        );
     }
 
     /// Build the caller credential view for [`carrick_abi::ptrace_may_access`].
