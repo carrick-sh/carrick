@@ -26,13 +26,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Never a `RecordRef`, so rehoming preserves participation across record reuse.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub struct SignalMemberKey(u64);
+pub struct SignalMemberKey(core::num::NonZeroU64);
+
+pub(crate) const STOP_SIGNAL_BITS: u64 =
+    carrick_signal_core::policy::opposing_job_control_signals(Signal::CONT).bits();
+pub(crate) const JOB_CONTROL_SIGNAL_BITS: u64 =
+    Signal::KILL.bit() | Signal::CONT.bit() | STOP_SIGNAL_BITS;
 
 static NEXT_SIGNAL_MEMBER_KEY: AtomicU64 = AtomicU64::new(1);
 
 impl SignalMemberKey {
     fn next() -> Self {
-        Self(NEXT_SIGNAL_MEMBER_KEY.fetch_add(1, Ordering::Relaxed))
+        let raw = NEXT_SIGNAL_MEMBER_KEY.fetch_add(1, Ordering::Relaxed);
+        Self(core::num::NonZeroU64::new(raw).unwrap_or(core::num::NonZeroU64::MIN))
     }
 }
 
@@ -41,7 +47,7 @@ impl SignalMemberKey {
 /// owed group stop (`T3`).
 #[derive(Debug)]
 pub enum CheckpointDelivery<T> {
-    Signal(Signal, Option<T>, Action, bool),
+    Signal(Signal, Option<alloc::boxed::Box<T>>, Action, bool),
     Stop(StopTicket),
     OwedStop(StopEpoch),
 }
@@ -580,11 +586,7 @@ fn checkpoint_selection(
     } else {
         blocked.select(present)
     };
-    if reach == JobReach::Deferred
-        && selected.bits()
-            & carrick_signal_core::policy::opposing_job_control_signals(Signal::CONT).bits()
-            != 0
-    {
+    if reach == JobReach::Deferred && selected.bits() & STOP_SIGNAL_BITS != 0 {
         let mut inspect = selected;
         while let Some(number) = inspect.lowest() {
             let Some(signal) = Signal::from_number(number) else {
@@ -1162,10 +1164,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         }
         self.publish_fatal(signal);
         let mut resources = self.resources.lock();
-        let effects = if carrick_signal_core::policy::is_stop(signal)
-            || carrick_signal_core::policy::is_continue(signal)
-            || signal == Signal::KILL
-        {
+        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
+        let effects = if is_jc {
             self.resources
                 .job_control_active
                 .store(true, Ordering::Release);
@@ -1174,7 +1174,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             JobEffects::NONE
         };
         let outcome = resources.inbox.enqueue_for(key, signal, info)?;
-        if carrick_signal_core::policy::is_stop(signal)
+        if is_jc
+            && signal.bit() & STOP_SIGNAL_BITS != 0
             && resources.job_control.reach() == JobReach::Ring
             && resources.job_control.phase() == JobPhase::Running
             && resources.job_control.exec_caller().is_none()
@@ -1202,11 +1203,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> (EnqueueOutcome, JobEffects) {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
-        let is_jc = signal.bit()
-            & (Signal::KILL.bit()
-                | Signal::CONT.bit()
-                | carrick_signal_core::policy::opposing_job_control_signals(Signal::CONT).bits())
-            != 0;
+        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
         let effects = if is_jc {
             self.resources
                 .job_control_active
@@ -1217,7 +1214,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         };
         let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
         if is_jc
-            && carrick_signal_core::policy::is_stop(signal)
+            && signal.bit() & STOP_SIGNAL_BITS != 0
             && res.job_control.reach() == JobReach::Ring
             && res.job_control.phase() == JobPhase::Running
             && res.job_control.exec_caller().is_none()
@@ -1249,10 +1246,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> (EnqueueOutcome, JobEffects) {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
-        let effects = if carrick_signal_core::policy::is_stop(signal)
-            || carrick_signal_core::policy::is_continue(signal)
-            || signal == Signal::KILL
-        {
+        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
+        let effects = if is_jc {
             self.resources
                 .job_control_active
                 .store(true, Ordering::Release);
@@ -1264,7 +1259,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .member_pending_mut(tid)
             .reserved_process
             .enqueue(signal, info);
-        if carrick_signal_core::policy::is_stop(signal)
+        if is_jc
+            && signal.bit() & STOP_SIGNAL_BITS != 0
             && res.job_control.reach() == JobReach::Ring
             && res.job_control.phase() == JobPhase::Running
             && res.job_control.exec_caller().is_none()
@@ -1306,11 +1302,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         if res.actions.action(signal).disposition == Disposition::Ignore {
             return None;
         }
-        let is_jc = signal.bit()
-            & (Signal::KILL.bit()
-                | Signal::CONT.bit()
-                | carrick_signal_core::policy::opposing_job_control_signals(Signal::CONT).bits())
-            != 0;
+        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
         let effects = if is_jc {
             self.resources
                 .job_control_active
@@ -1321,7 +1313,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         };
         let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
         if is_jc
-            && carrick_signal_core::policy::is_stop(signal)
+            && signal.bit() & STOP_SIGNAL_BITS != 0
             && res.job_control.reach() == JobReach::Ring
             && res.job_control.phase() == JobPhase::Running
             && res.job_control.exec_caller().is_none()
@@ -1617,7 +1609,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> Option<(Signal, Option<T>, Action, bool)> {
         match self.take_checkpoint_delivery(tid, blocked, is_namespace_init)? {
             CheckpointDelivery::Signal(sig, info, action, forced) => {
-                Some((sig, info, action, forced))
+                Some((sig, info.map(|info| *info), action, forced))
             }
             CheckpointDelivery::Stop(_) | CheckpointDelivery::OwedStop(_) => None,
         }
@@ -1799,7 +1791,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 &mut carrick_signal_core::policy::MaskState::new(active_blocked),
             );
             return Some((
-                CheckpointDelivery::Signal(signal, delivery.entry.info, action, forced),
+                CheckpointDelivery::Signal(
+                    signal,
+                    delivery.entry.info.map(alloc::boxed::Box::new),
+                    action,
+                    forced,
+                ),
                 restored,
             ));
         }

@@ -255,6 +255,51 @@ pub enum NativeServicePhase {
 }
 // Empty-checkpoint hint only; masks and contexts remain in their exact owners.
 static NATIVE_SIGNAL_CONTINUATIONS: AtomicUsize = AtomicUsize::new(0);
+// Empty-map hint for retained `restart_syscall(2)` blocks so no-stop signal
+// deliveries and checkpoints skip locking or inspecting empty maps.
+static ACTIVE_RESTART_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+struct RestartBlocks(SmallMap<RecordRef, (NativeThreadIdentity, RestartBlock)>);
+
+impl RestartBlocks {
+    fn new() -> Self {
+        Self(SmallMap::new())
+    }
+    fn contains_key(&self, key: &RecordRef) -> bool {
+        !self.0.0.is_empty() && self.0.contains_key(key)
+    }
+    fn get(&self, key: &RecordRef) -> Option<&(NativeThreadIdentity, RestartBlock)> {
+        if self.0.0.is_empty() {
+            return None;
+        }
+        self.0.get(key)
+    }
+    fn insert(&mut self, key: RecordRef, value: (NativeThreadIdentity, RestartBlock)) {
+        if self.0.insert(key, value).is_none() {
+            ACTIVE_RESTART_BLOCKS.fetch_add(1, Ordering::Release);
+        }
+    }
+    fn remove(&mut self, key: &RecordRef) {
+        if !self.0.0.is_empty() && self.0.remove(key).is_some() {
+            ACTIVE_RESTART_BLOCKS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    fn clear(&mut self) {
+        if !self.0.0.is_empty() {
+            let count = self.0.0.len();
+            self.0.clear();
+            ACTIVE_RESTART_BLOCKS.fetch_sub(count, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for RestartBlocks {
+    fn drop(&mut self) {
+        if !self.0.0.is_empty() {
+            ACTIVE_RESTART_BLOCKS.fetch_sub(self.0.0.len(), Ordering::Release);
+        }
+    }
+}
 #[cfg(test)]
 const LOCK_SPINS: u32 = 100_000;
 
@@ -2319,12 +2364,7 @@ enum SignalResume {
     ResumeFrame,
 }
 
-const JOB_CONTROL_SIGNAL_BITS: u64 = carrick_signal_core::policy::Signal::KILL.bit()
-    | carrick_signal_core::policy::Signal::CONT.bit()
-    | carrick_signal_core::policy::opposing_job_control_signals(
-        carrick_signal_core::policy::Signal::CONT,
-    )
-    .bits();
+const JOB_CONTROL_SIGNAL_BITS: u64 = super::native_process_signals::JOB_CONTROL_SIGNAL_BITS;
 
 fn is_job_control_signal(signal: carrick_signal_core::policy::Signal) -> bool {
     signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0
@@ -2570,7 +2610,7 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     mm: M,
     address: AddressContext<RootGpa>,
     interrupted_child_waits: SmallMap<RecordRef, InterruptedChildWait<C>>,
-    restart_blocks: SmallMap<RecordRef, (NativeThreadIdentity, RestartBlock)>,
+    restart_blocks: RestartBlocks,
     pending_signal_deliveries: SmallMap<RecordRef, Box<PendingSignalDelivery>>,
     /// Private file byte sources the host-file venue retained for one
     /// record's `mmap`, consumed by that record's next delegated mmap.
@@ -4363,9 +4403,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 carrick_signal_core::wait::clear_non_interrupting_for(key.task.id().raw());
                 let resources = row.native_mut().resources_mut();
                 resources.interrupted_child_waits.remove(&record);
-                if !resources.restart_blocks.0.is_empty() {
-                    resources.restart_blocks.remove(&record);
-                }
+                resources.restart_blocks.remove(&record);
                 resources.pending_signal_deliveries.remove(&record);
                 // A thread that died between the venue's reply and its retry:
                 // its sources stay in the carrier until the MM is torn down.
@@ -4373,7 +4411,6 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 resources._thread_claim.release_thread(key.task.id().raw());
                 let now = live_cpu_now(resources.zone);
                 let mut retired_records = Vec::new();
-                let mut retired_keys = Vec::new();
                 let mut job_left_effects = JobEffects::NONE;
                 resources.members.retain_mut(|member| {
                     let keep = member.record != record && member.thread.id() != key.task.id();
@@ -4384,34 +4421,35 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                             .signal_projection
                             .take()
                             .map(|proj| proj.member_key());
-                        retired_keys.push((member.record, member_key));
-                        retired_records.push(member.record);
+                        retired_records.push((member.record, member_key));
                     }
                     keep
                 });
-                if !retired_keys.is_empty() {
+                if !retired_records.is_empty() {
                     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                    if resources.signals.job_control_active() {
-                        for (retired_record, member_key) in &retired_keys {
+                    let job_active = resources.signals.job_control_active();
+                    if job_active {
+                        for (retired_record, member_key) in &retired_records {
                             job_left_effects.merge(
                                 resources
                                     .signals
                                     .member_left_retired(*retired_record, *member_key),
                             );
                         }
+                        if !resources.members.is_empty() {
+                            let _ = resources.signals.set_job_reach(compute_job_reach(
+                                resources.zone,
+                                &resources.members,
+                            ));
+                        }
                     }
                 }
                 if !job_left_effects.is_empty() {
                     wakes.job_effects.push((process, job_left_effects));
                 }
-                if !resources.members.is_empty() && resources.signals.job_control_active() {
-                    let _ = resources
-                        .signals
-                        .set_job_reach(compute_job_reach(resources.zone, &resources.members));
-                }
                 let mut remaining = carrick_signal_core::SignalSet::EMPTY;
                 let signals = resources.signals.clone();
-                for retired_record in retired_records {
+                for (retired_record, _) in retired_records {
                     resources.retire_record_cpu(retired_record, now);
                     remaining =
                         remaining.union(resources.signals.discard_thread_pending(retired_record));
@@ -4974,7 +5012,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .resources()
                 .pending_signal_deliveries
                 .contains_key(&record)
-            || (!row.native().resources().restart_blocks.0.is_empty()
+            || (ACTIVE_RESTART_BLOCKS.load(Ordering::Relaxed) != 0
                 && row
                     .native()
                     .resources()
@@ -7082,7 +7120,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             mm,
             address,
             interrupted_child_waits: SmallMap::new(),
-            restart_blocks: SmallMap::new(),
+            restart_blocks: RestartBlocks::new(),
             pending_signal_deliveries: SmallMap::new(),
             map_stash: SmallMap::new(),
             pending_child_tid: None,
@@ -10685,6 +10723,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
     pub(crate) fn clear_restart_block(&mut self) {
+        if ACTIVE_RESTART_BLOCKS.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut graph = self.runtime.graph.lock();
         if let Ok(row) = graph.owner.task_mut(self.key) {
             row.native_mut()
@@ -10694,6 +10735,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
     pub(crate) fn has_poll_restart_block(&self) -> bool {
+        if ACTIVE_RESTART_BLOCKS.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let Ok(thread) = NativeThreadIdentity::from_binding(self.binding) else {
             return false;
         };
@@ -10712,6 +10756,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     pub(crate) fn take_poll_restart_block(
         &mut self,
     ) -> Option<carrick_el1_abi::ipc::IpcCounterDeadline> {
+        if ACTIVE_RESTART_BLOCKS.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let thread = NativeThreadIdentity::from_binding(self.binding).ok()?;
         let mut graph = self.runtime.graph.lock();
         let blocks = &mut graph
@@ -10894,6 +10941,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
     pub(crate) fn take_interrupted_child_wait(&mut self) -> Option<RetainedInterruptedWait<C>> {
+        if NATIVE_SIGNAL_CONTINUATIONS.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let thread = NativeThreadIdentity::from_binding(self.binding).ok()?;
         let mut graph = self.runtime.graph.lock();
         let resources = graph
@@ -10961,17 +11011,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Read `suspend_mask` or `forwarded_wait_mask` without consuming it so a
     /// `JobStopPark` keeps the temporary mask installed across stop+continue.
     pub(crate) fn peek_suspend_mask(&self) -> Option<carrick_signal_core::policy::SigBlockMask> {
-        self.runtime
-            .graph
-            .lock()
-            .suspend_mask(&self.record)
-            .or_else(|| {
-                self.control.peek_forwarded_wait_mask().map(|saved| {
-                    carrick_signal_core::policy::SigBlockMask::blocking_all_of(
-                        carrick_signal_core::SignalSet::from_bits(saved.0),
-                    )
-                })
+        let suspended = if NATIVE_SIGNAL_CONTINUATIONS.load(Ordering::Acquire) != 0 {
+            self.runtime.graph.lock().suspend_mask(&self.record)
+        } else {
+            None
+        };
+        suspended.or_else(|| {
+            self.control.peek_forwarded_wait_mask().map(|saved| {
+                carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+                    carrick_signal_core::SignalSet::from_bits(saved.0),
+                )
             })
+        })
     }
     #[inline(never)]
     fn finish_wait_job_event(
@@ -14154,7 +14205,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             mm: prepared.mm(self.service),
             address,
             interrupted_child_waits: SmallMap::new(),
-            restart_blocks: SmallMap::new(),
+            restart_blocks: RestartBlocks::new(),
             pending_signal_deliveries: SmallMap::new(),
             map_stash: SmallMap::new(),
             pending_child_tid: child_tid.set.then_some(child_tid.address),
@@ -15589,39 +15640,39 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ._thread_claim
                 .release_thread(self.binding.task.raw() as i32);
             let resources = task.native_mut().resources_mut();
-            let mut retired_keys = Vec::new();
+            let mut retired_key: Option<crate::native_process_signals::SignalMemberKey> = None;
             resources.members.retain_mut(|member| {
                 let matches_caller = tid == self.calling_tid
                     && (member.record == self.record
                         || core::ptr::eq(member.control.control(), self.control));
                 if matches_caller {
-                    let member_key = member
-                        .signal_projection
-                        .take()
-                        .map(|proj| proj.member_key());
-                    retired_keys.push((member.record, member_key));
+                    if let Some(proj) = member.signal_projection.take()
+                        && retired_key.is_none()
+                    {
+                        retired_key = Some(proj.member_key());
+                    }
                     retired.push(member.record);
                     false
                 } else {
                     true
                 }
             });
-            if !retired_keys.is_empty() {
+            if !retired.is_empty() {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 if resources.signals.job_control_active() {
-                    for (retired_record, member_key) in &retired_keys {
+                    for &retired_record in &retired {
                         job_left_effects.merge(
                             resources
                                 .signals
-                                .member_left_retired(*retired_record, *member_key),
+                                .member_left_retired(retired_record, retired_key.take()),
                         );
                     }
+                    if !resources.members.is_empty() {
+                        let _ = resources
+                            .signals
+                            .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+                    }
                 }
-            }
-            if !resources.members.is_empty() && resources.signals.job_control_active() {
-                let _ = resources
-                    .signals
-                    .set_job_reach(compute_job_reach(resources.zone, &resources.members));
             }
             for record in &retired {
                 let resources = task.native_mut().resources_mut();
@@ -15629,9 +15680,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 resources.retire_record_cpu(*record, now);
                 let _ = resources.signals.discard_thread_pending(*record);
                 resources.interrupted_child_waits.remove(record);
-                if !resources.restart_blocks.0.is_empty() {
-                    resources.restart_blocks.remove(record);
-                }
+                resources.restart_blocks.remove(record);
                 resources.pending_signal_deliveries.remove(record);
             }
             if tid == self.calling_tid
@@ -17482,6 +17531,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
     ) -> Result<carrick_personality_linux::signal::SignalOutcome, carrick_syscall_abi::LinuxErrno>
     {
+        if ACTIVE_RESTART_BLOCKS.load(Ordering::Acquire) == 0 {
+            return Err(carrick_syscall_abi::LINUX_EINTR);
+        }
         let block = {
             let thread = NativeThreadIdentity::from_binding(self.binding)
                 .map_err(|_| carrick_syscall_abi::LINUX_EINTR)?;
