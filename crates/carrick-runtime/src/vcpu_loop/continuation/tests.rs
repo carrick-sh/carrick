@@ -911,11 +911,10 @@ fn serial_host_native_owned_write_park_ignores_caught_sigalrm_until_sigkill() {
     custody.commit_registration();
     custody.commit_native_signal_owner();
     fixture.install_handler(14, false);
+    let record = fixture.record();
+    fixture.zone().publish_park(record.id, 1);
     let wait = carrick_kernel::kernel::continuation::ZoneWait::new(
-        fixture
-            .zone()
-            .mint_host_zone_park(fixture.record())
-            .unwrap(),
+        fixture.zone().mint_host_zone_park(record).unwrap(),
         1,
     );
     let write = BlockedContinuation::from_killable_owner_zone_park(

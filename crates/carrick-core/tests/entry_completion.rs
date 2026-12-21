@@ -2776,7 +2776,7 @@ const OWNED_OPERATION: (u64, u64) = (0x4000_0051, 0x8000_0000_0000_0007);
 /// park it on the editor's release through the neutral rechecked park, the
 /// entry an edit wait and the x86 `#PF` fault waits use, then release.
 fn rechecked_park_under_a_held_editor(shape: HeldEditorRecord) -> HeldEditorPark {
-    use carrick_sched_core::{Handback, HostClaim, ShortLockSpin};
+    use carrick_sched_core::HostClaim;
     let zone = zone();
     let slot = SlotId::new(0);
     let mm = 0x4d01u64;
@@ -2903,17 +2903,11 @@ fn rechecked_park_under_a_held_editor(shape: HeldEditorRecord) -> HeldEditorPark
         // Under the queue guard, after the enrollment.
         || {
             if shape == HeldEditorRecord::OwnsOperationHostRequested {
+                let proof = zone
+                    .self_yield_proof(slot, reference, identity.generation)
+                    .unwrap();
                 assert!(matches!(
-                    zone.claim_for_host(
-                        reference,
-                        None,
-                        Handback::Control,
-                        &ShortLockSpin,
-                        &|owned| {
-                            let _ = owned.into_parts();
-                        },
-                        &carrick_sched_core::OwedPasses::new()
-                    ),
+                    zone.claim_self_yield(&proof),
                     HostClaim::El1Held { slot: held } if held == slot
                 ));
             }

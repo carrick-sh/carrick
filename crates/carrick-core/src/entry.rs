@@ -643,23 +643,14 @@ mod tests {
         let source = BornInZoneSource { zone: &zone, slot };
         let start = prepare_handoff(binding, source, record).unwrap();
         let reference = zone.record_ref(record);
+        let proof = zone.self_yield_proof(slot, reference, 11).unwrap();
         assert!(matches!(
-            zone.claim_for_host(
-                reference,
-                None,
-                Handback::Control,
-                &ShortLockSpin,
-                &|owned| {
-                    let _ = owned.into_parts();
-                },
-                &carrick_sched_core::OwedPasses::new()
-            ),
+            zone.claim_self_yield(&proof),
             HostClaim::El1Held { .. }
         ));
-        let published = zone
-            .running_record(slot, record)
-            .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
+        let published = proof.unswitch(&carrick_sched_core::OwedPasses::new());
         // Deterministically interleave the host claimant before receipt completion.
+        let _host_park = zone.mint_host_zone_park(reference).unwrap();
         assert!(matches!(
             zone.claim_for_host(
                 reference,
@@ -673,6 +664,7 @@ mod tests {
             ),
             HostClaim::Claimed
         ));
+        zone.clear_host_continuation(reference);
         assert!(start.published_yield(published).is_some());
     }
 
