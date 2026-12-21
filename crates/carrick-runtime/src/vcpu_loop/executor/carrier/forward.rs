@@ -734,7 +734,7 @@ impl MemberCrossing {
                 ForwardDisposition::Exit(_)
                 | ForwardDisposition::ThreadExit(_)
                 | ForwardDisposition::Signaled(_),
-            ) => Err(ForwardAuthorityRefusal::HostTaskContext { native }),
+            ) => Err(ForwardAuthorityRefusal::MemberTerminal { native }),
             NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
             NeutralOutcome::SharedFutex(shared_futex) => Ok(Self::SharedFutex(shared_futex)),
             NeutralOutcome::Seat(_)
@@ -767,6 +767,10 @@ pub enum ForwardAuthorityRefusal {
     /// ENOSYS (`carrick_el1_linux::dispatch::unclaimed_native_syscall`), so
     /// none should reach the carrier.
     HostTaskContext { native: u64 },
+    /// A process terminal (exit, thread exit, or signal death) from a
+    /// thread-group member reached the carrier instead of being settled in ring
+    /// (#3981, #4258 M7).
+    MemberTerminal { native: u64 },
     /// The call must wait, and a wait parks only on the waiting task's own
     /// execution lease; this executor holds none for the stopped task.
     BlockingWait,
@@ -796,6 +800,7 @@ impl ForwardAuthorityRefusal {
     pub(crate) const fn family(self) -> &'static str {
         match self {
             Self::HostTaskContext { .. } => "authority_host_task_context",
+            Self::MemberTerminal { .. } => "authority_member_terminal",
             Self::BlockingWait => "authority_blocking_wait",
             Self::SeatUnserved(SeatForwardKind::MemoryModel) => "seat_unserved_memory_model",
             Self::SeatUnserved(SeatForwardKind::HostAlias) => "seat_unserved_host_alias",
@@ -835,6 +840,10 @@ impl std::fmt::Display for ForwardAuthorityRefusal {
             Self::HostTaskContext { native } => write!(
                 formatter,
                 "forward refused: native syscall {native} from an in-zone child, or a process terminal from a thread-group member, reached the carrier (the ring answers it); it needs a host task context it does not own"
+            ),
+            Self::MemberTerminal { native } => write!(
+                formatter,
+                "forward refused: process terminal for native syscall {native} from a thread-group member reached the carrier (the ring owns thread and group exit)"
             ),
             Self::BlockingWait => formatter.write_str(
                 "forward refused: a blocking wait needs the stopped task's own execution lease",
@@ -1223,7 +1232,7 @@ pub(crate) fn serve_member_forward(
     Ok(match lower_forwarded_outcome(disposition) {
         ForwardAction::Complete(value) => Ok(value),
         ForwardAction::RetireThread(_) | ForwardAction::EndProcess(_) => {
-            Err(ForwardAuthorityRefusal::HostTaskContext { native })
+            Err(ForwardAuthorityRefusal::MemberTerminal { native })
         }
     })
 }

@@ -571,6 +571,73 @@ fn assert_thread_fixture_with_flags(
     record
 }
 
+/// #3981 / #4258 L7b.3a witness (b): a ring thread's raw `exit(0)` with both a
+/// private blocked `SIGUSR1` (`tgkill`) and a group-directed blocked `SIGUSR2`
+/// (`kill`) beside a running sibling. The private signal is discarded, the
+/// group signal stays pending for the root, and unblocking `SIGUSR2` terminates
+/// the group with signal 12 (status 140). Runs with `CARRICK_EL1_CENSUS` so a
+/// failure records the exact `ExitPending` / `MemberTerminal` evidence.
+#[test]
+fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
+    let rootfs = fixture_rootfs("a64_member_raw_exit_pending.S", "member_raw_exit_pending");
+    let dir = tempfile::tempdir().unwrap();
+    let census_dir = dir.path().join("census");
+    std::fs::create_dir_all(&census_dir).unwrap();
+    let summary = dir.path().join("summary.json");
+    let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
+    cmd.args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .env("CARRICK_EL1_CENSUS", &census_dir)
+        .env("CARRICK_RUN_ID", format!("3981-m7-{}", std::process::id()))
+        .args(["--", "/member_raw_exit_pending"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    let out = Command::from_std(cmd)
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run carrick debug soft-run");
+    let status = out.status.code();
+    let stdout = std::fs::read(&stdout).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr).unwrap_or_default();
+    let record: serde_json::Value = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let census: Vec<String> = std::fs::read_dir(&census_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect();
+    assert_eq!(
+        (status, stdout.as_slice()),
+        (Some(140), b"P\n"),
+        "ring thread raw exit with pending signals diverged: record={record}; census={census:?}; stderr={stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft threads did not run in the shared executor pool: {record}"
+    );
+}
+
+/// #4258 L7b.3a witness (c): a forked child leaves by raw `exit(5)` and the
+/// parent's `wait4` reads status 5.
+#[test]
+fn soft_run_forked_child_raw_exit_reports_its_status() {
+    assert_thread_fixture(
+        "a64_forked_child_raw_exit.S",
+        "forked_child_raw_exit",
+        b"C\n",
+        "a forked soft A64 child's raw exit(5) did not report status 5 to wait4",
+    );
+}
+
 /// #3901: two live threads hand a futex word back and forth 16 times, then
 /// the worker leaves by a raw `exit` and the root joins it on its cleared
 /// tid word: stdout `P`, exit 42. On main the soft carrier is

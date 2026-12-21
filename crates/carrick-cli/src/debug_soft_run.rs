@@ -292,7 +292,9 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         terminal_owner: None,
         soft_cpu: None,
     };
-    let status = match run_root(&config, options.stall_report) {
+    carrick_runtime::el1_census::init_from_env();
+    let error_census = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let status = match run_root(&config, options.stall_report, error_census.clone()) {
         Ok((run, metrics)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
@@ -342,6 +344,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             }
         }
         Err(error) => {
+            summary.census_published = error_census.load(std::sync::atomic::Ordering::Acquire);
             summary.carrier_error = Some(error);
             CARRIER_ERROR_STATUS
         }
@@ -360,6 +363,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
 fn run_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stall_report: Option<&Path>,
+    error_census: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
@@ -367,7 +371,11 @@ fn run_root(
     ),
     String,
 > {
-    carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config, stall_report)
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{RootLaunch, run_soft_a64_root};
+    run_soft_a64_root(
+        config,
+        RootLaunch::from(stall_report).with_error_census(error_census),
+    )
 }
 
 /// Anywhere else the soft CPU's block runner refuses the host.
@@ -375,6 +383,7 @@ fn run_root(
 fn run_root(
     _config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     _stall_report: Option<&Path>,
+    _error_census: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
