@@ -4373,17 +4373,34 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 resources._thread_claim.release_thread(key.task.id().raw());
                 let now = live_cpu_now(resources.zone);
                 let mut retired_records = Vec::new();
+                let mut retired_keys = Vec::new();
                 let mut job_left_effects = JobEffects::NONE;
-                resources.members.retain(|member| {
+                resources.members.retain_mut(|member| {
                     let keep = member.record != record && member.thread.id() != key.task.id();
                     if !keep {
-                        if resources.signals.job_control_active() {
-                            job_left_effects.merge(resources.signals.member_left(member.record));
-                        }
+                        // Drop our projection before checking `job_control_active` so a
+                        // concurrent `begin_stop` cannot materialize this departing member.
+                        let member_key = member
+                            .signal_projection
+                            .take()
+                            .map(|proj| proj.member_key());
+                        retired_keys.push((member.record, member_key));
                         retired_records.push(member.record);
                     }
                     keep
                 });
+                if !retired_keys.is_empty() {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    if resources.signals.job_control_active() {
+                        for (retired_record, member_key) in &retired_keys {
+                            job_left_effects.merge(
+                                resources
+                                    .signals
+                                    .member_left_retired(*retired_record, *member_key),
+                            );
+                        }
+                    }
+                }
                 if !job_left_effects.is_empty() {
                     wakes.job_effects.push((process, job_left_effects));
                 }
@@ -15572,20 +15589,35 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ._thread_claim
                 .release_thread(self.binding.task.raw() as i32);
             let resources = task.native_mut().resources_mut();
-            resources.members.retain(|member| {
+            let mut retired_keys = Vec::new();
+            resources.members.retain_mut(|member| {
                 let matches_caller = tid == self.calling_tid
                     && (member.record == self.record
                         || core::ptr::eq(member.control.control(), self.control));
                 if matches_caller {
-                    if resources.signals.job_control_active() {
-                        job_left_effects.merge(resources.signals.member_left(member.record));
-                    }
+                    let member_key = member
+                        .signal_projection
+                        .take()
+                        .map(|proj| proj.member_key());
+                    retired_keys.push((member.record, member_key));
                     retired.push(member.record);
                     false
                 } else {
                     true
                 }
             });
+            if !retired_keys.is_empty() {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                if resources.signals.job_control_active() {
+                    for (retired_record, member_key) in &retired_keys {
+                        job_left_effects.merge(
+                            resources
+                                .signals
+                                .member_left_retired(*retired_record, *member_key),
+                        );
+                    }
+                }
+            }
             if !resources.members.is_empty() && resources.signals.job_control_active() {
                 let _ = resources
                     .signals
