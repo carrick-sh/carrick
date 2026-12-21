@@ -506,6 +506,12 @@ impl PreparedThreadClone {
             // invariant violation as an ordinary error would leave a ghost
             // namespace member behind.
             let mut publication_valid = task.publish_thread(Arc::clone(&thread)).is_ok();
+            if publication_valid {
+                // A stocked (ABI-born) slot carries the credentials of its
+                // stocking time, a host clone's carries none: publish this
+                // member's own projection now that `Task::threads` names it.
+                task.publish_thread_credentials(&thread);
+            }
             if matches!(lane, PublicationLane::HostClone { .. }) {
                 thread
                     .control_lease()

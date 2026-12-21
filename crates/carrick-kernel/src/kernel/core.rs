@@ -977,10 +977,7 @@ impl PreparedContainerRoot {
                 .lifecycle()
                 .publish_visible_namespace(container_namespace);
         }
-        let leader_creds = resources.credentials();
-        leader
-            .control_slot()
-            .publish_credentials(task.zone_credentials_for(&leader_creds));
+        task.publish_thread_credentials(&leader);
         kernel.observe_task_publication(&task, &leader, &shared, &resources, TaskRevision::INITIAL);
         state.publish_epoch();
         drop(containers);
@@ -2035,10 +2032,7 @@ impl Kernel {
         {
             fatal_bootstrap_identity("root visible namespace already stamped");
         }
-        let leader_creds = leader.resources().credentials();
-        leader
-            .control_slot()
-            .publish_credentials(task.zone_credentials_for(&leader_creds));
+        task.publish_thread_credentials(&leader);
 
         let task_record = TaskRecord {
             task: Arc::clone(&task),

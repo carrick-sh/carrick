@@ -6649,12 +6649,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             &carrick_personality_linux::identity::TaskCredentials::ROOT,
             1,
         );
-        control.publish_credentials(root_zone_creds);
+        // Admission owns the root's slots exclusively until `Self` exists;
+        // the graph it is about to seed holds exactly these credentials.
+        control.publish_credentials(|| root_zone_creds);
         for (member, _, _) in &imported {
             member
                 .control
                 .control()
-                .publish_credentials(root_zone_creds);
+                .publish_credentials(|| root_zone_creds);
         }
         for member in &owner
             .task(key)
@@ -12810,7 +12812,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 })?;
                 return Err(NativeProcessError::Invalid);
             }
-            control.publish_credentials(zone_credentials(&parent_creds, parent_dumpable));
+            // The child row is seeded from this same capture below; no other
+            // writer can reach its slot before the row exists.
+            control.publish_credentials(|| zone_credentials(&parent_creds, parent_dumpable));
             let born = page
                 .record_born(
                     claim,
@@ -13980,19 +13984,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         {
             return Err(NativeFailure::Stale.errno());
         }
-        let (mm, caller_creds) = {
+        let mm = {
             let graph = self.runtime.graph.lock();
             let task = graph
                 .owner
                 .task(self.key)
                 .map_err(|_| NativeFailure::Stale.errno())?;
-            let creds = task
-                .credentials_for(self.calling_tid)
-                .map(|c| zone_credentials(c, task.dumpable))
+            // The child inherits the caller's credentials; prefer its own row
+            // once spawned. Publish under `graph.lock()`, which orders this
+            // write against `capset`/`PR_SET_DUMPABLE` republication.
+            let creds = control
+                .visible_tid()
+                .and_then(|tid| task.credentials_for(tid).ok())
+                .map_or_else(|| task.credentials_for(self.calling_tid), Ok)
                 .map_err(|_| NativeFailure::Stale.errno())?;
-            (task.native().resources().mm.clone(), creds)
+            control.publish_credentials(|| zone_credentials(creds, task.dumpable));
+            task.native().resources().mm.clone()
         };
-        control.publish_credentials(caller_creds);
         let handle = self
             .service
             .service_mm_handle(&mm)
@@ -14531,7 +14539,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Publish inside `graph.lock()` so concurrent updates cannot overwrite
         // a newer snapshot with an older one.
         self.control
-            .publish_credentials(zone_credentials(creds, dumpable));
+            .publish_credentials(|| zone_credentials(creds, dumpable));
         Ok(())
     }
 }
@@ -14812,7 +14820,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         target_creds.cap_permitted = caps.permitted;
         target_creds.cap_inheritable = caps.inheritable;
         self.control
-            .publish_credentials(zone_credentials(target_creds, dumpable));
+            .publish_credentials(|| zone_credentials(target_creds, dumpable));
         Ok(())
     }
 
@@ -15064,7 +15072,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         // `graph.lock()` protects slot lifetime and orders concurrent updates.
         if let Ok(creds) = task.credentials_for(self.calling_tid) {
             self.control
-                .publish_credentials(zone_credentials(creds, dumpable));
+                .publish_credentials(|| zone_credentials(creds, dumpable));
         }
         let resources = task.native().resources();
         for member in &resources.members {
@@ -15074,7 +15082,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
                 member
                     .control
                     .control()
-                    .publish_credentials(zone_credentials(creds, dumpable));
+                    .publish_credentials(|| zone_credentials(creds, dumpable));
             }
         }
         for index in 0..resources.page.entry_count() {
@@ -15091,7 +15099,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
                 continue;
             };
             if let Ok(creds) = task.credentials_for(identity.visible_tid) {
-                control.publish_credentials(zone_credentials(creds, dumpable));
+                control.publish_credentials(|| zone_credentials(creds, dumpable));
             }
         }
         Ok(())

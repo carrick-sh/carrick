@@ -28,6 +28,7 @@ use crate::kernel::objects::thread::{ExecDrain, TaskCpuSample, Thread, ThreadKey
 use crate::kernel::objects::{Credentials, FileTable, FsContext, ObjectGraphError, TaskKey};
 use crate::namespace::process::{CapabilitySet, ProcessCredsNs};
 use crate::namespace::user::UserNs;
+use carrick_el1_abi::ThreadControlSlot;
 
 #[derive(Debug)]
 pub struct ThreadResources {
@@ -528,6 +529,85 @@ impl DumpableMode {
     }
 }
 
+/// A task's credential authority, held: the sole host writer of its member
+/// threads' `PublishedCredentials`.
+///
+/// A member's published projection derives from three sources: the thread's
+/// credentials (replaced by `setres*id` under the registry lock, then
+/// published here), and the task's capability sets and `dumpable` (changed
+/// only while this guard is held). Every host publication goes through
+/// [`CredentialAuthority::publish`], which reads all three inside the slot's
+/// write section while this guard is held, so:
+/// - host writers of one task's slots are serialized (no torn publication);
+/// - each publication is one state of the graph (the capability sets and
+///   `dumpable` cannot change under the guard; the thread's credentials are
+///   one atomic `Arc`);
+/// - no publication can carry an older snapshot than the one before it, and a
+///   change is published only after it is made, so once the last change's
+///   publication returns the slot equals the graph.
+struct CredentialAuthority<'a> {
+    task: &'a Task,
+    state: MutexGuard<'a, ProcessCredsNs>,
+}
+
+impl CredentialAuthority<'_> {
+    /// `prctl(PR_SET_DUMPABLE)`, fork inheritance and the exec reset.
+    fn set_dumpable(&self, mode: DumpableMode) {
+        self.task.dumpable.store(mode as i32, Ordering::Relaxed);
+    }
+
+    /// Publish one projection into `slot`. `credentials` and this guard's
+    /// capability sets and `dumpable` are read inside the slot's write section.
+    fn publish(&self, slot: &ThreadControlSlot, credentials: impl FnOnce() -> Arc<Credentials>) {
+        slot.publish_credentials(|| {
+            zone_credentials(&self.state.caps, self.task.dumpable(), &credentials())
+        });
+    }
+
+    fn publish_thread(&self, thread: &Thread) {
+        self.publish(thread.control_slot(), || thread.scheduling_credentials());
+    }
+
+    /// Republish every current member. Membership is read under the guard, so
+    /// a member published later reads this guard's changes itself.
+    fn republish_members(&self) {
+        for thread in self.task.threads() {
+            self.publish_thread(&thread);
+        }
+    }
+}
+
+/// The zone-published projection of one thread's credentials under its task's
+/// capability sets and `dumpable`.
+fn zone_credentials(
+    caps: &CapabilitySet,
+    dumpable: DumpableMode,
+    creds: &Credentials,
+) -> carrick_sched_core::ZoneCredentials {
+    let mut cap_flags = 0u32;
+    if caps.has_effective(crate::namespace::process::CAP_SYS_PTRACE) {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE;
+    }
+    if caps.has_effective(crate::namespace::process::CAP_DAC_OVERRIDE) {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE;
+    }
+    if caps.has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH) {
+        cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
+    }
+    carrick_sched_core::ZoneCredentials {
+        ruid: creds.ruid().raw(),
+        euid: creds.euid().raw(),
+        suid: creds.suid().raw(),
+        fsuid: creds.fsuid().raw(),
+        rgid: creds.rgid().raw(),
+        egid: creds.egid().raw(),
+        sgid: creds.sgid().raw(),
+        fsgid: creds.fsgid().raw(),
+        dumpable: dumpable as u32,
+        cap_flags,
+    }
+}
+
 /// Custody of a root exit received on an idle vCPU ([`Task::publish_native_root_exit`]).
 /// `Taken` is terminal: the process crosses its root exit once.
 #[derive(Clone, Copy, Debug)]
@@ -609,7 +689,9 @@ pub struct Task {
     /// `PR_SET_DUMPABLE` (prctl(2)): inherited across fork, reset to
     /// [`DumpableMode::User`] by exec (carrick has no set-uid exec, so the
     /// `suid_dumpable` exception never applies), and shared by every thread.
-    /// Read by ptrace attach permission checks for the TARGET task.
+    /// Read by ptrace attach permission checks for the TARGET task. Stored
+    /// only through [`CredentialAuthority`], under [`Self::creds_ns`]; reads
+    /// stay lock-free.
     dumpable: AtomicI32,
     /// This process's nice value (`getpriority`/`setpriority`): range
     /// [-20, 19], default 0. Inherited across fork and preserved across exec.
@@ -655,6 +737,11 @@ pub struct Task {
     /// One mutex covers both because `unshare(CLONE_NEWUSER)` must replace the
     /// namespace and grant the full set as a single atomic step; splitting
     /// them would let a reader observe a fresh namespace with the old caps.
+    ///
+    /// The same mutex is the task's credential authority
+    /// ([`CredentialAuthority`]): every change to the capability sets or
+    /// `dumpable`, and every host publication of a member thread's
+    /// `PublishedCredentials`, happens while it is held.
     creds_ns: Mutex<ProcessCredsNs>,
     /// This process's resource limits (`getrlimit(2)`, `prlimit(2)`).
     ///
@@ -990,38 +1077,46 @@ impl Task {
     /// read-modify-write (`capset`, `PR_CAPBSET_DROP`, `PR_CAP_AMBIENT_RAISE`)
     /// cannot race a sibling thread of the same process. All threads of a
     /// Linux process share one set, which is why this is task state and not
-    /// thread state.
+    /// thread state. A change republishes every member's credential
+    /// projection before the lock is released.
     pub fn with_caps<R>(&self, f: impl FnOnce(&mut CapabilitySet) -> R) -> R {
-        let out = f(&mut self.creds_ns.lock().caps);
-        self.republish_all_thread_credentials();
+        let mut authority = self.credential_authority();
+        let before = authority.state.caps;
+        let out = f(&mut authority.state.caps);
+        if authority.state.caps != before {
+            authority.republish_members();
+        }
         out
     }
 
-    /// Build the zone-published credential projection for `creds` on this task.
-    pub fn zone_credentials_for(&self, creds: &Credentials) -> carrick_sched_core::ZoneCredentials {
-        let caps = self.caps();
-        let mut cap_flags = 0u32;
-        if caps.has_effective(crate::namespace::process::CAP_SYS_PTRACE) {
-            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE;
+    /// Take this task's credential authority: the sole host writer of its
+    /// members' published credential projections.
+    fn credential_authority(&self) -> CredentialAuthority<'_> {
+        CredentialAuthority {
+            task: self,
+            state: self.creds_ns.lock(),
         }
-        if caps.has_effective(crate::namespace::process::CAP_DAC_OVERRIDE) {
-            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE;
-        }
-        if caps.has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH) {
-            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
-        }
-        carrick_sched_core::ZoneCredentials {
-            ruid: creds.ruid().raw(),
-            euid: creds.euid().raw(),
-            suid: creds.suid().raw(),
-            fsuid: creds.fsuid().raw(),
-            rgid: creds.rgid().raw(),
-            egid: creds.egid().raw(),
-            sgid: creds.sgid().raw(),
-            fsgid: creds.fsgid().raw(),
-            dumpable: self.dumpable() as u32,
-            cap_flags,
-        }
+    }
+
+    /// Publish `thread`'s credential projection into its own control slot.
+    /// Call after any change to the thread's credentials (`setres*id`) and
+    /// once a new member is visible in [`Task::threads`].
+    pub(in crate::kernel) fn publish_thread_credentials(&self, thread: &Thread) {
+        self.credential_authority().publish_thread(thread);
+    }
+
+    /// Publish `thread`'s credential projection into `slot`, a venue's copy of
+    /// that thread's control slot (the CPL0 bootstrap root slot).
+    pub fn publish_thread_credentials_into(&self, slot: &ThreadControlSlot, thread: &Thread) {
+        self.credential_authority()
+            .publish(slot, || thread.scheduling_credentials());
+    }
+
+    /// Publish this process's credentials into a stocked birth slot that has
+    /// no [`Thread`] yet.
+    pub(in crate::kernel) fn publish_stock_credentials(&self, slot: &ThreadControlSlot) {
+        self.credential_authority()
+            .publish(slot, || self.process_credentials());
     }
 
     /// Build the caller credential view for [`carrick_abi::ptrace_may_access`].
@@ -1056,16 +1151,6 @@ impl Task {
         }
     }
 
-    fn republish_all_thread_credentials(&self) {
-        let threads = self.threads();
-        for thread in threads {
-            let creds = thread.scheduling_credentials();
-            thread
-                .control_slot()
-                .publish_credentials(self.zone_credentials_for(&creds));
-        }
-    }
-
     /// This process's user namespace, by value.
     pub fn user_ns(&self) -> UserNs {
         self.creds_ns.lock().user.clone()
@@ -1086,13 +1171,11 @@ impl Task {
     /// no reader sees the new namespace with the old caps.
     pub fn unshare_user_ns(&self) -> crate::namespace::NsId {
         let id = crate::namespace::process::alloc_ns_id();
-        {
-            let mut guard = self.creds_ns.lock();
-            let parent = guard.user.id;
-            guard.user = UserNs::fresh(id, parent);
-            guard.caps = CapabilitySet::full();
-        }
-        self.republish_all_thread_credentials();
+        let mut authority = self.credential_authority();
+        let parent = authority.state.user.id;
+        authority.state.user = UserNs::fresh(id, parent);
+        authority.state.caps = CapabilitySet::full();
+        authority.republish_members();
         id
     }
 
@@ -1113,7 +1196,10 @@ impl Task {
     /// nor the set-user-ID bit. Preserving the whole struct is therefore the
     /// correct execve behaviour and needs no code.
     pub fn inherit_creds_ns_from(&self, parent: &Task) {
-        *self.creds_ns.lock() = parent.creds_ns.lock().clone();
+        let inherited = parent.creds_ns();
+        let mut authority = self.credential_authority();
+        *authority.state = inherited;
+        authority.republish_members();
     }
 
     /// The network namespace this process belongs to. Every guest-facing
@@ -1258,8 +1344,9 @@ impl Task {
     /// `prctl(PR_SET_DUMPABLE)`; fork inheritance copies the parent's value
     /// and exec resets it through [`Task::reset_dumpable_for_exec`].
     pub fn set_dumpable(&self, mode: DumpableMode) {
-        self.dumpable.store(mode as i32, Ordering::Relaxed);
-        self.republish_all_thread_credentials();
+        let authority = self.credential_authority();
+        authority.set_dumpable(mode);
+        authority.republish_members();
     }
 
     /// exec restores the default (prctl(2): "the dumpable attribute is reset

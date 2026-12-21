@@ -570,10 +570,7 @@ impl ForkReservation {
         {
             return Err(KernelOperationError::IdentityObjectMissing);
         }
-        let child_creds = child_resources.credentials();
-        leader
-            .control_slot()
-            .publish_credentials(child.zone_credentials_for(&child_creds));
+        child.publish_thread_credentials(&leader);
         check_failpoint(self.failpoint, KernelFailpoint::AfterObjects)?;
         check_failpoint(self.failpoint, KernelFailpoint::AfterBackendPrepare)?;
         let (start_wait, start_release) = ChildStartWait::pair();

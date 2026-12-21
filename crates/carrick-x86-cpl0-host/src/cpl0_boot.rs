@@ -13516,10 +13516,12 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     /// Publish the initial root task's owning PID namespace and credentials
     /// onto the stopped bootstrap lifecycle page and control slot before guest
     /// entry so `/proc/<pid>/syscall` stays namespace-scoped and access-checked.
+    /// `publish_credentials` is the root task's credential authority writing
+    /// the stopped root slot (`ThreadControlSlot::publish_credentials`).
     pub fn publish_initial_proc_identity(
         &mut self,
         namespace: carrick_el1_abi::VisibleNamespace,
-        credentials: carrick_sched_core::ZoneCredentials,
+        publish_credentials: impl FnOnce(&ThreadControlSlot),
     ) -> Result<(), TrapError> {
         if self.initial_task().is_none()
             || self.has_initial_inventory()
@@ -13538,7 +13540,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         {
             return Err(fail("initial root visible namespace already published"));
         }
-        self.stopped_slot(0).publish_credentials(credentials);
+        publish_credentials(self.stopped_slot(0));
         Ok(())
     }
     pub fn initial_mm_key(&self) -> u64 {

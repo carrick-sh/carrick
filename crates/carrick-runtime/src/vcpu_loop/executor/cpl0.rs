@@ -161,11 +161,13 @@ pub(crate) fn load_prepared_root<C: carrick_x86_cpl0_host::cpl0_boot::Production
         .pid_ns_region()
         .and_then(|region| region.visible_domain())
         .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
-    let root_creds = root_context.resources().credentials();
-    machine.custody_mut().publish_initial_proc_identity(
-        root_namespace,
-        root_context.task().zone_credentials_for(&root_creds),
-    )?;
+    machine
+        .custody_mut()
+        .publish_initial_proc_identity(root_namespace, |slot| {
+            root_context
+                .task()
+                .publish_thread_credentials_into(slot, root_context.thread())
+        })?;
     let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
         address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
         data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),

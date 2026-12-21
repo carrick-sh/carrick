@@ -525,8 +525,7 @@ impl ThreadIdentityPool {
             drop(entries);
             return false;
         }
-        let thread_creds = task.process_credentials();
-        control.publish_credentials(task.zone_credentials_for(&thread_creds));
+        task.publish_stock_credentials(&control);
         let Ok(entry) = page.stock(
             index,
             carrick_el1_abi::EntryIdentity {

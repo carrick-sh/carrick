@@ -8648,7 +8648,7 @@ mod tests {
             // Without visible_namespace published, resolution fails closed.
             assert_eq!(retained.record_namespace_ids(ctl_va, page_va), Ok(None));
             assert!(page.publish_visible_namespace(namespace));
-            ctl.publish_credentials(creds);
+            ctl.publish_credentials(|| creds);
         }
         assert_eq!(
             retained.record_namespace_ids(ctl_va, page_va),
