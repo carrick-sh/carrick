@@ -3463,3 +3463,68 @@ fn soft_run_shared_futex_two_proc_matches_native() {
         "the soft root did not run in the shared executor pool: {record}"
     );
 }
+
+/// #4275 review P0: a read-only `MAP_SHARED` file mapping in a forked native
+/// child is private copied custody (`SHARED_READ_ONLY`), not a live window.
+/// After the root stores 1 and wakes, the child's `FUTEX_WAIT(w, 0)` must
+/// never block (returning `-ENOSYS` when unrouted, or `-EAGAIN` if read-only
+/// shared maps become live windows — never `ETIMEDOUT` or `0`).
+#[test]
+fn soft_run_shared_ro_file_futex_never_blocks() {
+    let rootfs = tempfile::tempdir().unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(upper.path().join("tmp")).unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_ro_file_futex.c");
+    let elf = rootfs.path().join("shared_ro_file_futex");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_ro_file_futex.c");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let (status, out, stderr, record, stall) = soft_run_bounded_with_upper(
+        rootfs.path(),
+        upper.path(),
+        "/shared_ro_file_futex",
+        THREAD_RUN_BOUND,
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stall.as_deref()),
+        (Some(7), None),
+        "shared ro file futex failed on soft A64: {record}; stall: {stall:?}; stdout:\n{stdout}\nstderr: {stderr}"
+    );
+    let line = stdout.trim();
+    assert!(
+        line == "ro_wait_ret=-1 ro_wait_err=38" || line == "ro_wait_ret=-1 ro_wait_err=11",
+        "read-only MAP_SHARED FUTEX_WAIT must return ENOSYS (unrouted) or EAGAIN (live window), never block: got {line:?}\nrecord: {record}"
+    );
+    if line == "ro_wait_ret=-1 ro_wait_err=38" {
+        let counted_futex = record["counted_enosys"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row[0].as_u64() == Some(98)));
+        assert!(
+            counted_futex,
+            "unrouted read-only MAP_SHARED futex must be counted in counted_enosys: {record}"
+        );
+    }
+}
