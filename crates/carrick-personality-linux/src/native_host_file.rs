@@ -3035,7 +3035,7 @@ fn stage_map_source_with(
         [offset, key.length, 0, 0],
         &releases,
         None,
-        host_file::MapSourceReply::BYTES,
+        host_file::MapSourceObjectReply::BYTES,
     );
     match staged {
         HostFileStage::Request {
@@ -3056,14 +3056,14 @@ fn stage_map_source_with(
 
 /// The byte source a private-mapping reply carries, or the syscall result
 /// that replaces the mapping (an errno, or EIO for a missing reply).
-pub fn map_source(record: &[u8]) -> Result<host_file::MapSourceReply, SyscallResult> {
+pub fn map_source(record: &[u8]) -> Result<host_file::MapSourceObjectReply, SyscallResult> {
     let Some(reply) = host_file::reply(record) else {
         return Err(SyscallResult::from_errno(carrick_syscall_abi::LINUX_EIO));
     };
     if reply.result < 0 {
         return Err(SyscallResult::new(reply.result));
     }
-    host_file::MapSourceReply::decode(reply.output)
+    host_file::MapSourceObjectReply::decode(reply.output)
         .ok_or(SyscallResult::from_errno(carrick_syscall_abi::LINUX_EIO))
 }
 

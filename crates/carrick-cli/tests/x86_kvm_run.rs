@@ -2283,10 +2283,10 @@ fn mounted_static_x86_shared_file_window_maps_line_matches_native() {
     }
 }
 
-/// #1338 v3 C5 (A1 fence): a non-private futex WAIT and WAKE on a shared
-/// file window. Until shared futex keys for file pages land (#1338 B), both
-/// are a counted ENOSYS (-38) on x86, never a hang: the root WAITs on a
-/// window word while a forked child stores to it and WAKEs it.
+/// #1338 v3 C5 / #4275: a non-private futex WAIT and WAKE on a shared file
+/// window now meet through the neutral `ZoneTables` owner (keyed by backing
+/// `(st_dev, st_ino, offset)`), never returning the retired `-ENOSYS` fence or
+/// hanging either process.
 #[test]
 fn mounted_static_x86_shared_file_window_futex_is_fenced_never_hangs() {
     if skip_without_kvm() {
@@ -2315,14 +2315,25 @@ fn mounted_static_x86_shared_file_window_futex_is_fenced_never_hangs() {
     let mut rows: Vec<&str> = stdout.lines().collect();
     rows.sort_unstable();
     assert_eq!(
-        (guest.status.code(), rows),
-        (
-            Some(7),
-            vec!["child_wake=ffffffffffffffda", "root_wait=ffffffffffffffda"]
-        ),
+        guest.status.code(),
+        Some(7),
         "stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
+    assert_eq!(rows.len(), 2, "unexpected rows: {rows:?}");
+    let wake = rows[0];
+    let wait = rows[1];
+    assert!(
+        wake == "child_wake=0000000000000000" || wake == "child_wake=0000000000000001",
+        "child_wake must be 0 or 1, got {wake:?} (all: {rows:?})"
+    );
+    assert!(
+        wait == "root_wait=0000000000000000" || wait == "root_wait=fffffffffffffff5",
+        "root_wait must be 0 (woken) or -EAGAIN, got {wait:?} (all: {rows:?})"
+    );
+    if wake == "child_wake=0000000000000001" {
+        assert_eq!(wait, "root_wait=0000000000000000");
+    }
 }
 
 /// #1338 A1 interim shrink fence: a shrink of a host file a shared file
@@ -11286,5 +11297,61 @@ fn mounted_static_x86_proc_syscall_access_enforces_realcreds_and_mode_0400() {
         guest.status,
         String::from_utf8_lossy(&guest.stdout),
         String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
+/// #4275: two live processes (parent and forked child) synchronize through
+/// non-private `MAP_SHARED` futexes in the ring (`MAP_SHARED|MAP_ANONYMOUS`
+/// and file-backed at distinct guest VAs and mapping offsets), verifying
+/// exact wait/wake returns, distinct-offset and distinct-object isolation,
+/// private/shared disjointness, relative timeout `ETIMEDOUT`, and
+/// `FUTEX_WAIT_BITSET` (monotonic and `FUTEX_CLOCK_REALTIME` absolute
+/// deadlines + bitset filtering).
+#[test]
+fn mounted_static_x86_shared_futex_two_proc() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/shared_futex_two_proc.c");
+    let elf = dir.path().join("shared-futex-two-proc");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args(["-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_futex_two_proc.c");
+    assert!(
+        compile.status.success(),
+        "compile failed: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let work = tempfile::tempdir().unwrap();
+    let native = clean_command(&elf)
+        .current_dir(work.path())
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run native shared-futex-two-proc oracle");
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "native oracle stderr: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let guest = run_mounted_binary(&elf, "shared-futex-two-proc", false);
+    assert_eq!(
+        guest.status.code(),
+        Some(7),
+        "guest stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest output must match native Linux oracle"
     );
 }

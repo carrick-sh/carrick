@@ -4068,7 +4068,9 @@ mod tests {
 
         #[test]
         fn published_private_mapping_waits_for_recall_before_source_read() {
-            use carrick_core_abi::host_file::{self, HostFileHeader, HostFileOp, MapSourceReply};
+            use carrick_core_abi::host_file::{
+                self, HostFileHeader, HostFileOp, MapSourceObjectReply,
+            };
             use carrick_el1_abi::ipc::fd;
             use carrick_hal::fork_stock::HostBackingRead;
             let _region = Region::new();
@@ -4085,7 +4087,8 @@ mod tests {
             let slot = crate::kernel::objects::FileSlot::new(Arc::clone(&open.description), 0);
             table.replace_slot(fd::Fd(3), &slot).unwrap();
             let raw = table.id().to_raw();
-            let mut record = vec![0; host_file::record_len(0, MapSourceReply::BYTES).unwrap()];
+            let mut record =
+                vec![0; host_file::record_len(0, MapSourceObjectReply::BYTES).unwrap()];
             host_file::encode(
                 &mut record,
                 HostFileHeader {
@@ -4096,7 +4099,7 @@ mod tests {
                     args: [0; 4],
                 },
                 &[],
-                MapSourceReply::BYTES,
+                MapSourceObjectReply::BYTES,
             )
             .unwrap();
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();

@@ -271,12 +271,12 @@ pub(crate) fn serve_shared_futex(
     ForwardDisposition::Return(count)
 }
 
-/// A private-futex wait in an EL1 zone queue (`DispatchOutcome::ZoneFutexWait`).
+/// A futex wait in an EL1 zone queue (`DispatchOutcome::ZoneFutexWait`).
 #[derive(Debug)]
 pub(crate) struct ZoneFutexWaitForward {
     pub(crate) queue: carrick_kernel::el1_zone::ZoneFutexQueue,
     pub(crate) guest_address: carrick_guest_arch::UserVa,
-    pub(crate) scheduler_address: u64,
+    pub(crate) queue_key: carrick_sched_core::FutexQueueKey,
     pub(crate) value: u32,
     pub(crate) bitset: u32,
     pub(crate) timeout: Option<std::time::Duration>,
@@ -462,16 +462,21 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
         DispatchOutcome::ZoneFutexWait {
             queue,
             uaddr,
+            object,
             value,
             bitset,
             timeout,
             index,
         } => {
+            let queue_key = object.unwrap_or(carrick_sched_core::FutexQueueKey::Mm {
+                mm: queue.key(),
+                uaddr: uaddr.scheduler_address(),
+            });
             return Ok(NeutralOutcome::ZoneFutexWait(Box::new(
                 ZoneFutexWaitForward {
                     queue,
                     guest_address: uaddr.guest_address(),
-                    scheduler_address: uaddr.scheduler_address(),
+                    queue_key,
                     value,
                     bitset,
                     timeout,

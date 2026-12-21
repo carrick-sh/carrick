@@ -967,12 +967,19 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         Ok(())
     }
     #[cfg(test)]
-    fn futex_shared_private(
+    fn futex_shared_mapping(
         &mut self,
         _: &Self::Mm,
         _: UserVa,
-    ) -> Result<bool, NativeProcessError> {
-        FUTEX_MAPPING.with(|slot| slot.get().unwrap_or(Ok(false)))
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
+    {
+        FUTEX_MAPPING.with(|slot| match slot.get().unwrap_or(Ok(false)) {
+            Ok(true) => Ok(Some(
+                carrick_personality_linux::sched::SharedFutexClass::SharedPrivate,
+            )),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        })
     }
     fn prepare_owned_read(
         &mut self,

@@ -9253,3 +9253,180 @@ fn a_wake_resched_onto_another_host_loaded_slot_owes_the_host_one_boundary() {
     assert_eq!((mech.sent, mech.host_work), (1, 0));
     let _ = switched;
 }
+
+/// #4275: `FutexQueueKey` domains (`Mm` private, `Mm` shared-private tag 1,
+/// and `SharedObject` with `object_ino != 0` and tag 2) are strictly disjoint
+/// across all 64-bit `mm` and `uaddr` values. Two processes at different `mm`s
+/// and different guest VAs meet through `SharedObject { device, inode, offset }`,
+/// while distinct offsets, distinct objects at the same VA, and private waits
+/// stay disjoint. `requeue_for` moves an entry while rewriting all key words.
+#[test]
+fn futex_queue_key_domains_disjoint_and_object_wake_and_requeue_cross_mm() {
+    let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+    let mm_zero_a = FutexQueueKey::Mm {
+        mm: 0,
+        uaddr: 0x1000,
+    };
+    let mm_zero_tag1 = FutexQueueKey::Mm {
+        mm: 0,
+        uaddr: 0x1001,
+    };
+    let mm_zero_tag2 = FutexQueueKey::Mm {
+        mm: 0,
+        uaddr: 0x1002,
+    };
+    let obj_a = FutexQueueKey::SharedObject {
+        device: 7,
+        inode: nz(42),
+        offset: 0x1000,
+    };
+    let obj_a_next = FutexQueueKey::SharedObject {
+        device: 7,
+        inode: nz(42),
+        offset: 0x1004,
+    };
+    let obj_b = FutexQueueKey::SharedObject {
+        device: 7,
+        inode: nz(43),
+        offset: 0x1000,
+    };
+    let obj_dev = FutexQueueKey::SharedObject {
+        device: 8,
+        inode: nz(42),
+        offset: 0x1000,
+    };
+    assert!(
+        FutexQueueKey::SharedObject {
+            device: 7,
+            inode: nz(42),
+            offset: 0x1002,
+        }
+        .into_entry_words()
+        .is_none(),
+        "misaligned shared object offset must be rejected"
+    );
+    let words: alloc::vec::Vec<_> = [
+        mm_zero_a,
+        mm_zero_tag1,
+        mm_zero_tag2,
+        obj_a,
+        obj_a_next,
+        obj_b,
+        obj_dev,
+    ]
+    .into_iter()
+    .map(|k| k.into_entry_words().unwrap())
+    .collect();
+    for i in 0..words.len() {
+        for j in (i + 1)..words.len() {
+            assert_ne!(words[i], words[j], "key collision at ({i}, {j})");
+        }
+    }
+
+    let zone = zone();
+    let rec_waiter = zone.alloc_record(identity(11)).unwrap();
+    let rec_diff_off = zone.alloc_record(identity(12)).unwrap();
+    let rec_diff_obj = zone.alloc_record(identity(13)).unwrap();
+    let rec_priv = zone.alloc_record(identity(14)).unwrap();
+
+    let park = |rec: RecordId, key: FutexQueueKey, va: u64| {
+        let guard = zone.futex_bucket_for(key).unwrap();
+        let seq = zone.next_seq(rec);
+        let enrollment = FutexEnrollment {
+            address: carrick_guest_arch::UserVa::new(va),
+            expected: 0,
+            observed: 0,
+            frame: None,
+        };
+        zone.enqueue_observed_for(&guard, rec, seq, key, u32::MAX, 0, Some(enrollment))
+            .unwrap();
+        zone.publish_park(rec, seq);
+    };
+
+    // Waiter in mm=11 at VA 0x40_1000, another mm=14 private at the same VA,
+    // different offset, and different object at the same VA.
+    park(rec_waiter, obj_a, 0x40_1000);
+    park(rec_diff_off, obj_a_next, 0x40_1004);
+    park(rec_diff_obj, obj_b, 0x40_1000);
+    park(
+        rec_priv,
+        FutexQueueKey::Mm {
+            mm: 14,
+            uaddr: 0x40_1000,
+        },
+        0x40_1000,
+    );
+
+    // Non-matching wakes must wake 0.
+    let wake_count = |key: FutexQueueKey| {
+        let guard = zone.futex_bucket_for(key).unwrap();
+        let mut effects = WakeEffects::default();
+        zone.wake_placed_for(guard, key, u32::MAX, 4, SLOT, &mut effects)
+    };
+    assert_eq!(wake_count(obj_dev), 0, "different st_dev must not wake");
+    assert_eq!(
+        wake_count(FutexQueueKey::Mm {
+            mm: 11,
+            uaddr: 0x40_1000
+        }),
+        0,
+        "private key must not wake SharedObject waiter"
+    );
+
+    // Matching object wake crosses MMs and VAs (host path `wake_host_for` too).
+    let mut handed = 0u32;
+    let passes = OwedPasses::new();
+    let guard = zone.futex_bucket_for(obj_a).unwrap();
+    let woken = zone.wake_host_for(
+        guard,
+        obj_a,
+        u32::MAX,
+        4,
+        false,
+        &mut |_| handed += 1,
+        &mut |_| {},
+        &passes,
+    );
+    assert_eq!(
+        (woken, handed),
+        (1, 1),
+        "exact SharedObject wake must hit waiter"
+    );
+    assert_eq!(
+        wake_count(obj_a_next),
+        1,
+        "different offset waiter stayed parked"
+    );
+    assert_eq!(
+        wake_count(obj_b),
+        1,
+        "different object waiter stayed parked"
+    );
+    assert_eq!(
+        wake_count(FutexQueueKey::Mm {
+            mm: 14,
+            uaddr: 0x40_1000
+        }),
+        1,
+        "private waiter stayed parked"
+    );
+
+    // Requeue moves a SharedObject entry to a distinct SharedObject key.
+    let rec_move = zone.alloc_record(identity(15)).unwrap();
+    park(rec_move, obj_a, 0x50_1000);
+    let b1 = ZoneTables::<ThreadCtx>::bucket_of_key(obj_a).unwrap();
+    let b2 = ZoneTables::<ThreadCtx>::bucket_of_key(obj_b).unwrap();
+    let moved = {
+        let g1 = zone.short_lock(b1.min(b2), &ShortLockSpin);
+        let g2 = (b1 != b2).then(|| zone.short_lock(b1.max(b2), &ShortLockSpin));
+        let (from_g, to_g) = match &g2 {
+            Some(g2) if b1 <= b2 => (&g1, g2),
+            Some(g2) => (g2, &g1),
+            None => (&g1, &g1),
+        };
+        zone.requeue_for(from_g, to_g, obj_a, obj_b, 1)
+    };
+    assert_eq!(moved, 1);
+    assert_eq!(wake_count(obj_a), 0, "requeued entry left source key");
+    assert_eq!(wake_count(obj_b), 1, "requeued entry arrived at target key");
+}

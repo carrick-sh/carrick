@@ -43,7 +43,8 @@ use carrick_kernel::el1_delegation::{
     settle_el1_boundary_for,
 };
 use carrick_kernel::el1_zone::{
-    GuestSchedulerScope, SlotKickerRegistration, register_handback_publisher, register_slot_kicker,
+    GuestSchedulerScope, SharedFutexZoneScope, SlotKickerRegistration, register_handback_publisher,
+    register_slot_kicker,
 };
 use carrick_kernel::kernel::continuation::ipc::{host_window_backing, publish_file_table};
 use carrick_kernel::kernel::exec_transaction::{
@@ -331,6 +332,7 @@ pub struct SoftZone {
     cow_settlement: Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
     _kicker: SlotKickerRegistration,
     _scheduler: GuestSchedulerScope,
+    _shared_futex_zone: SharedFutexZoneScope,
 }
 
 /// Whose exit a settled soft vCPU exit is.
@@ -421,6 +423,7 @@ impl SoftZone {
         // The soft vCPU has a GIC CPU interface and an EL1 virtual timer,
         // the interrupts the in-guest scheduler needs.
         let scheduler = GuestSchedulerScope::enable(true);
+        let shared_futex_zone = SharedFutexZoneScope::enable(true);
         let kick = engine.kick_handle();
         let kicker = register_slot_kicker(Box::new(move |slot, wake| {
             use carrick_kernel::el1_zone::SlotWake;
@@ -472,6 +475,7 @@ impl SoftZone {
             cow_settlement: None,
             _kicker: kicker,
             _scheduler: scheduler,
+            _shared_futex_zone: shared_futex_zone,
         };
         if let Ok(retained) = engine.vm().retained_metadata()
             && let Some(settlement) =

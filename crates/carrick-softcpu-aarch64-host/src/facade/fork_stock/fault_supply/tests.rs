@@ -2260,3 +2260,132 @@ fn soft_native_root_cow_fault_service_refuses_stale_incarnation_and_unregistered
     );
     assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
 }
+
+/// #4275: a `HostFileOp::MapShared` window source retained with
+/// `inherit_window` maps the host file's own page directly into `SoftStage2`
+/// (never a private byte copy), so stores through the child's supplied GPA are
+/// immediately visible through an independent `MAP_SHARED` view and
+/// `shared_futex_location` reports `SharedFutexLocation::File` with the exact
+/// `(st_dev, st_ino, offset)`.
+#[test]
+fn soft_native_child_shared_window_fault_maps_host_file_live_and_reports_object_identity() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    struct SharedFileRetention {
+        id: HostBackingIdentity,
+        file: std::fs::File,
+    }
+    impl HostBackingRetention for SharedFileRetention {
+        fn identity(&self) -> HostBackingIdentity {
+            self.id
+        }
+        fn read(&self, _: HostBackingRead) -> Result<Vec<u8>, HostBackingReadError> {
+            Err(HostBackingReadError::Unavailable)
+        }
+        fn host_file(&self) -> Option<std::os::fd::OwnedFd> {
+            self.file.try_clone().ok().map(Into::into)
+        }
+        fn host_file_metadata(&self) -> Option<carrick_hal::fork_stock::HostFileMetadata> {
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::fstat(self.file.as_raw_fd(), &mut st) } != 0 {
+                return None;
+            }
+            Some(carrick_hal::fork_stock::HostFileMetadata {
+                device: st.st_dev as u64,
+                inode: st.st_ino as u64,
+                len: st.st_size as u64,
+            })
+        }
+    }
+
+    let mut c = FaultCarrier::new(true);
+    let mut backing_file = tempfile::NamedTempFile::new().expect("temp shared file");
+    backing_file.as_file().set_len(GUEST_PAGE_BYTES).unwrap();
+    backing_file
+        .write_all(&0x1122_3344u32.to_le_bytes())
+        .unwrap();
+    backing_file.flush().unwrap();
+
+    let file_id =
+        HostBackingIdentity::new(NonZeroU64::new(9).unwrap(), NonZeroU64::new(13).unwrap(), 0);
+    let expected_identity =
+        carrick_host::futex_key::shared_file_key_base(backing_file.as_file().as_raw_fd())
+            .expect("stat temp file");
+    let source: Arc<dyn HostBackingRetention> = Arc::new(SharedFileRetention {
+        id: file_id,
+        file: backing_file.as_file().try_clone().unwrap(),
+    });
+    c.stock
+        .with_live_child_sources(c.child_owner, |sources| sources.inherit_window(source))
+        .expect("child sources");
+
+    let va = 0x7f00_3000_0000;
+    let window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.child_owner.carrier(),
+            mm: c.child_owner.mm(),
+            incarnation: c.child_owner.incarnation(),
+            sequence: NonZeroU64::new(31).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(3).unwrap(),
+        range: ReservationRange::new(va, va + GUEST_PAGE_BYTES).unwrap(),
+        fault_page: va,
+        protection: ReservationProtection::READ_WRITE,
+        host_backing: Some(file_id),
+        fork_sequence: None,
+    };
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Backing(window),
+        0x4800,
+        0x3800,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+    let claim = unsafe { &*reply }
+        .descriptor()
+        .claim_for_mm(CHILD_MM)
+        .unwrap();
+    let child_ipa = match claim.txn().unwrap().op {
+        DescriptorOp::Prepare { publication, .. } => publication.ipa,
+        other => panic!("expected Prepare op for window backing, got {other:?}"),
+    };
+    drop(claim);
+
+    let loc = c
+        .stage2
+        .shared_futex_location(child_ipa + 0x40, 4)
+        .expect("shared futex location for child window");
+    assert_eq!(
+        loc.key(),
+        carrick_guest_mem::SharedFutexKey::File {
+            identity: expected_identity,
+            offset: 0x40,
+        }
+    );
+
+    // Store through a separate host MAP_SHARED view of the same file; the
+    // child's supplied GPA must observe it immediately (live window, not copy).
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            GUEST_PAGE_BYTES as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            backing_file.as_file().as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(raw, libc::MAP_FAILED);
+    let word_ptr = unsafe { raw.cast::<u8>().add(0x40).cast::<u32>() };
+    unsafe { word_ptr.write_volatile(0xaabb_ccdd) };
+    let mut got = [0u8; 4];
+    c.stage2.read_gpa_bytes(child_ipa + 0x40, &mut got).unwrap();
+    unsafe {
+        libc::munmap(raw, GUEST_PAGE_BYTES as usize);
+    }
+    assert_eq!(u32::from_le_bytes(got), 0xaabb_ccdd);
+}

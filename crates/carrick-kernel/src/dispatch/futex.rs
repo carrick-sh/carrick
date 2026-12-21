@@ -284,15 +284,6 @@ pub(crate) fn dispatch_threaded_futex(
         );
     }
 
-    if !futex_flags.contains(LinuxFutexFlags::PRIVATE) {
-        reporter.record(crate::compat::CompatEvent::partial_syscall(
-            98,
-            "futex",
-            request.args,
-            "non-private futex treated as private (shared address space)",
-        ));
-    }
-
     // A futex word that lives in a genuine MAP_SHARED file mapping is an
     // inter-process rendezvous: route it through the host __ulock keyed on the
     // shared physical page so a waker in another carrick process is reached.
@@ -313,6 +304,20 @@ pub(crate) fn dispatch_threaded_futex(
     } else {
         memory.shared_futex_location(address)
     };
+    let zone_shared_object = shared_location.and_then(|location| {
+        if !crate::el1_zone::shared_futex_enabled() {
+            return None;
+        }
+        shared_location_queue_key(location)
+    });
+    if !futex_flags.contains(LinuxFutexFlags::PRIVATE) && zone_shared_object.is_none() {
+        reporter.record(crate::compat::CompatEvent::partial_syscall(
+            98,
+            "futex",
+            request.args,
+            "non-private futex treated as private (shared address space)",
+        ));
+    }
     crate::probes::futex_route(
         address,
         command as i32,
@@ -322,15 +327,14 @@ pub(crate) fn dispatch_threaded_futex(
             .unwrap_or(0),
     );
 
-    // An address space's in-process futexes live in its one queue venue
-    // (#685): the in-guest zone's queues, shared with guest EL1, when the
-    // carrier serves them there (`crate::el1_zone::FutexQueueAuthority`).
-    // The venue belongs to the mm, so every waiter and waker of it, host or
-    // EL1, meets in the same queue.
-    if shared_location.is_none()
+    // An address space's in-process futexes (and `soft-a64` object-backed
+    // `MAP_SHARED` futexes, #4275) live in the one queue venue (#685): the
+    // in-guest zone's queues, shared with guest EL1, when the carrier serves
+    // them there (`crate::el1_zone::FutexQueueAuthority`).
+    if (shared_location.is_none() || zone_shared_object.is_some())
         && let Some(queue) = queue.zone()
     {
-        return dispatch_zone_futex(
+        return dispatch_zone_futex_key(
             clock,
             request,
             memory,
@@ -339,6 +343,7 @@ pub(crate) fn dispatch_threaded_futex(
             futex_flags,
             word,
             queue,
+            zone_shared_object,
             relative_wait,
         );
     }
@@ -586,6 +591,27 @@ pub(crate) fn dispatch_threaded_futex(
     }
 }
 
+fn shared_location_queue_key(
+    location: carrick_guest_mem::SharedFutexLocation,
+) -> Option<carrick_sched_core::FutexQueueKey> {
+    match location {
+        carrick_guest_mem::SharedFutexLocation::File {
+            identity, offset, ..
+        } => {
+            if offset & 3 != 0 {
+                return None;
+            }
+            Some(carrick_sched_core::FutexQueueKey::SharedObject {
+                device: identity.device,
+                inode: core::num::NonZeroU64::new(identity.inode)?,
+                offset,
+            })
+        }
+        carrick_guest_mem::SharedFutexLocation::Direct { .. }
+        | carrick_guest_mem::SharedFutexLocation::Mirror { .. } => None,
+    }
+}
+
 /// The zone half of [`dispatch_threaded_futex`]: argument validation already
 /// happened; `word` is the value read at the top (0 if unreadable for a wake).
 #[allow(clippy::too_many_arguments)]
@@ -598,6 +624,33 @@ pub(crate) fn dispatch_zone_futex(
     futex_flags: LinuxFutexFlags,
     word: u32,
     queue: crate::el1_zone::ZoneFutexQueue,
+    relative_wait: Option<&super::request::RelativeFutexWait>,
+) -> DispatchOutcome {
+    dispatch_zone_futex_key(
+        clock,
+        request,
+        memory,
+        raw_command,
+        command,
+        futex_flags,
+        word,
+        queue,
+        None,
+        relative_wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_zone_futex_key(
+    clock: &crate::kernel::container::ClockDomain,
+    request: SyscallRequest,
+    memory: &mut impl CurrentMmMemory,
+    raw_command: u64,
+    command: u64,
+    futex_flags: LinuxFutexFlags,
+    word: u32,
+    queue: crate::el1_zone::ZoneFutexQueue,
+    object: Option<carrick_sched_core::FutexQueueKey>,
     relative_wait: Option<&super::request::RelativeFutexWait>,
 ) -> DispatchOutcome {
     let address = request.arg(0);
@@ -613,6 +666,10 @@ pub(crate) fn dispatch_zone_futex(
             errno: LINUX_EINVAL,
         };
     };
+    let queue_key = object.unwrap_or(carrick_sched_core::FutexQueueKey::Mm {
+        mm: queue.key(),
+        uaddr: key.scheduler_address(),
+    });
     let value = request.arg(2) as u32;
     let timeout_address = request.arg(3);
     let bitset = if matches!(
@@ -625,7 +682,7 @@ pub(crate) fn dispatch_zone_futex(
     };
     match command {
         LINUX_FUTEX_WAKE => {
-            let woken = queue.wake(key, bitset, value);
+            let woken = queue.wake_key(queue_key, bitset, value);
             DispatchOutcome::ZoneFutexWoken {
                 value: i64::from(woken.count),
                 woken: woken.handed,
@@ -665,6 +722,7 @@ pub(crate) fn dispatch_zone_futex(
             DispatchOutcome::ZoneFutexWait {
                 queue,
                 uaddr: key,
+                object,
                 value,
                 bitset,
                 timeout,
@@ -678,11 +736,6 @@ pub(crate) fn dispatch_zone_futex(
                 };
             }
             let uaddr2 = request.arg(4);
-            if address == uaddr2 {
-                return DispatchOutcome::Errno {
-                    errno: LINUX_EINVAL,
-                };
-            }
             let val3 = request.arg(5) as u32;
             let Some(key2) = carrick_personality_linux::sched::MmFutexKey::for_mapping(
                 UserVa::new(uaddr2),
@@ -692,20 +745,44 @@ pub(crate) fn dispatch_zone_futex(
                     errno: LINUX_EINVAL,
                 };
             };
-            let result = queue.requeue(key, key2, value, request.arg(3) as u32, || {
-                if raw_command != LINUX_FUTEX_CMP_REQUEUE {
-                    return Ok(());
+            let queue_key2 = if object.is_some() {
+                let Some(to_location) = memory.shared_futex_location(uaddr2) else {
+                    return DispatchOutcome::Errno {
+                        errno: LINUX_EFAULT,
+                    };
+                };
+                let Some(to_key) = shared_location_queue_key(to_location) else {
+                    return DispatchOutcome::Errno {
+                        errno: LINUX_EINVAL,
+                    };
+                };
+                to_key
+            } else {
+                carrick_sched_core::FutexQueueKey::Mm {
+                    mm: queue.key(),
+                    uaddr: key2.scheduler_address(),
                 }
-                // CMP_REQUEUE compares under both bucket locks, so no
-                // waiter can enqueue between the check and the requeue.
-                match read_futex_word(memory, address) {
-                    Ok(current) if current == val3 => Ok(()),
-                    Ok(_) => Err(Box::new(DispatchOutcome::Errno {
-                        errno: LINUX_EAGAIN,
-                    })),
-                    Err(refusal) => Err(refusal),
-                }
-            });
+            };
+            if queue_key == queue_key2 {
+                return DispatchOutcome::Errno {
+                    errno: LINUX_EINVAL,
+                };
+            }
+            let result =
+                queue.requeue_key(queue_key, queue_key2, value, request.arg(3) as u32, || {
+                    if raw_command != LINUX_FUTEX_CMP_REQUEUE {
+                        return Ok(());
+                    }
+                    // CMP_REQUEUE compares under both bucket locks, so no
+                    // waiter can enqueue between the check and the requeue.
+                    match read_futex_word(memory, address) {
+                        Ok(current) if current == val3 => Ok(()),
+                        Ok(_) => Err(Box::new(DispatchOutcome::Errno {
+                            errno: LINUX_EAGAIN,
+                        })),
+                        Err(refusal) => Err(refusal),
+                    }
+                });
             match result {
                 Ok((woken, moved)) => DispatchOutcome::ZoneFutexWoken {
                     value: woken.len() as i64 + i64::from(moved),
@@ -841,8 +918,17 @@ pub(crate) fn dispatch_futex_waitv_args(
         .checked_sub(1)
         .and_then(|index| entries.get(index).map(|entry| (index, *entry)))
     {
-        if !entry.private
-            && let Some(location) = memory.shared_futex_location(entry.address)
+        let shared_location = (!entry.private)
+            .then(|| memory.shared_futex_location(entry.address))
+            .flatten();
+        let zone_object = shared_location.and_then(|location| {
+            if !crate::el1_zone::shared_futex_enabled() {
+                return None;
+            }
+            shared_location_queue_key(location)
+        });
+        if let Some(location) = shared_location
+            && zone_object.is_none()
         {
             return DispatchOutcome::SharedFutexWaitv {
                 target: SharedFutexTarget::new(location, location.waiter_key()),
@@ -873,6 +959,7 @@ pub(crate) fn dispatch_futex_waitv_args(
                         };
                     }
                 },
+                object: zone_object,
                 value: entry.value,
                 bitset: u32::MAX,
                 timeout,

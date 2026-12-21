@@ -3118,12 +3118,14 @@ impl<C: carrick_el1_abi::EntryContext> ProcessNative<'_, C> for IdentityOwner {
         self.0
     }
     /// Test guest user buffers stand in for private anonymous memory.
-    fn futex_shared_private(
+    fn futex_shared_mapping(
         &mut self,
         _: UserVa,
         _: Option<carrick_personality_linux::sched::RelativeFutexWait>,
-    ) -> Result<bool, LifecycleOutcome> {
-        Ok(true)
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, LifecycleOutcome> {
+        Ok(Some(
+            carrick_personality_linux::sched::SharedFutexClass::SharedPrivate,
+        ))
     }
     fn fork(&mut self, _child_tid: ProcessForkChildTid) -> LifecycleOutcome {
         panic!("unexpected fork")

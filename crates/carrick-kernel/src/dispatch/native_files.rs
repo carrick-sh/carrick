@@ -276,7 +276,7 @@ enum Served {
     Reply(i64, Vec<u8>),
     Source(
         Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
-        carrick_core_abi::host_file::MapSourceReply,
+        carrick_core_abi::host_file::MapSourceObjectReply,
     ),
     /// The call would block on a host descriptor (e.g. implicit host stdin):
     /// enrolled in the shared `HostReadinessReactor`, awaiting notification
@@ -2201,29 +2201,32 @@ impl SyscallDispatcher {
             Some(Some(None)) => return Served::errno(carrick_abi::LINUX_ENODEV),
             _ => return Served::Refused,
         };
-        // Verify the host file's inode can be named by the shrink fence before
-        // returning a window source. Actual pinning in `host_size::WINDOWED`
-        // and delegation recall wait until the carrier's `WindowSlotBudget`
-        // admits the mapping (#1338 A1, #2975 P0 3).
-        if route == NativeMapRoute::Window
-            && !description
-                .inspect_kind(|open| match open {
-                    crate::dispatch::OpenDescription::HostFile { host_fd, .. } => {
-                        carrick_vfs::host_size::identity(std::os::fd::AsFd::as_fd(host_fd))
-                            .is_some()
-                    }
-                    _ => false,
-                })
-                .unwrap_or(false)
-        {
+        // Read the host file's `(st_dev, st_ino)` for both shared windows
+        // (shrink fence + futex object keying) and private-copied host-file
+        // mappings (so read-only `MAP_SHARED` file mappings also key shared
+        // futexes by backing object, #4275).
+        let object = description
+            .inspect_kind(|open| match open {
+                crate::dispatch::OpenDescription::HostFile { host_fd, .. } => {
+                    carrick_vfs::host_size::identity(std::os::fd::AsFd::as_fd(host_fd)).and_then(
+                        |id| carrick_core_abi::HostFileObjectIdentity::from_raw(id.dev, id.ino),
+                    )
+                }
+                _ => None,
+            })
+            .flatten();
+        if route == NativeMapRoute::Window && object.is_none() {
             return Served::Refused;
         }
         match self.mem().retain_native_private_source(reference, label) {
             Some((source, identity)) => Served::Source(
                 source,
-                carrick_core_abi::host_file::MapSourceReply {
-                    handle: identity.handle(),
-                    generation: identity.generation(),
+                carrick_core_abi::host_file::MapSourceObjectReply {
+                    source: carrick_core_abi::host_file::MapSourceReply {
+                        handle: identity.handle(),
+                        generation: identity.generation(),
+                    },
+                    object,
                 },
             ),
             None => Served::errno(carrick_abi::LINUX_ENOMEM),
@@ -9152,7 +9155,7 @@ mod tests {
             number as i32,
             [0; 4],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         let source = fixture
             .dispatcher
@@ -9247,7 +9250,7 @@ mod tests {
                 fd,
                 [0, 8192, 0, 0],
                 &[],
-                carrick_core_abi::host_file::MapSourceReply::BYTES,
+                carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
             );
             let served =
                 fixture
@@ -9264,9 +9267,10 @@ mod tests {
             .expect("a window retains its source");
         let reply = host_file::reply(&map).unwrap();
         assert_eq!(reply.result, 0);
-        let named = carrick_core_abi::host_file::MapSourceReply::decode(reply.output).unwrap();
+        let named =
+            carrick_core_abi::host_file::MapSourceObjectReply::decode(reply.output).unwrap();
         assert_eq!(
-            (named.handle, named.generation),
+            (named.source.handle, named.source.generation),
             (source.identity().handle(), source.identity().generation())
         );
         let lent = std::fs::File::from(source.host_file().expect("a host file to map"))
@@ -9274,6 +9278,10 @@ mod tests {
             .unwrap();
         let real = std::fs::metadata(&path).unwrap();
         assert_eq!((lent.dev(), lent.ino()), (real.dev(), real.ino()));
+        assert_eq!(
+            named.object.map(|id| (id.device(), id.inode().get())),
+            Some((real.dev(), real.ino()))
+        );
         assert_eq!(lent.len(), 5000);
 
         let (served, map) = shared(read_only);
@@ -9302,7 +9310,7 @@ mod tests {
             fd,
             [0, 4096, 0, 0],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         assert!(
             fixture
@@ -9326,8 +9334,11 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let fixture = fixture_with(SyscallDispatcher::default(), None);
         let anonymous = |fd: i32, offset: u64, length: u64| {
-            let mut bytes =
-                vec![0u8; host_file::record_len(0, host_file::MapSourceReply::BYTES).unwrap()];
+            let mut bytes = vec![
+                0u8;
+                host_file::record_len(0, host_file::MapSourceObjectReply::BYTES)
+                    .unwrap()
+            ];
             host_file::encode(
                 &mut bytes,
                 HostFileHeader {
@@ -9338,7 +9349,7 @@ mod tests {
                     args: [offset, length, 0, 0],
                 },
                 &[],
-                host_file::MapSourceReply::BYTES,
+                host_file::MapSourceObjectReply::BYTES,
             )
             .unwrap();
             let served =
@@ -9442,7 +9453,7 @@ mod tests {
             fd,
             [0; 4],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         let served = fixture
             .dispatcher
@@ -9453,12 +9464,14 @@ mod tests {
             .expect("a mapping retains its source");
         let reply = host_file::reply(&map).unwrap();
         assert_eq!(reply.result, 0);
-        let named = carrick_core_abi::host_file::MapSourceReply::decode(reply.output).unwrap();
+        let named =
+            carrick_core_abi::host_file::MapSourceObjectReply::decode(reply.output).unwrap();
         let identity = source.identity();
         assert_eq!(
-            (named.handle, named.generation),
+            (named.source.handle, named.source.generation),
             (identity.handle(), identity.generation())
         );
+        assert_eq!(named.object, None, "overlay file has no host object");
         let bytes = source
             .read(HostBackingRead::new(identity.advance(4).unwrap(), 4096).unwrap())
             .unwrap();
@@ -9475,7 +9488,7 @@ mod tests {
             fd,
             [0; 4],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         let second = fixture
             .dispatcher
@@ -9506,7 +9519,7 @@ mod tests {
             dir,
             [0; 4],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         assert_eq!(
             fixture.result(None, map_dir).0,
@@ -9518,7 +9531,7 @@ mod tests {
             1,
             [0; 4],
             &[],
-            carrick_core_abi::host_file::MapSourceReply::BYTES,
+            carrick_core_abi::host_file::MapSourceObjectReply::BYTES,
         );
         assert_eq!(
             fixture.serve(None, &mut map_stdio),

@@ -2180,6 +2180,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &self,
         key: carrick_personality_linux::native_host_file::NativeMapKey,
         source: carrick_core_abi::HostBackingIdentity,
+        object: Option<carrick_core_abi::HostFileObjectIdentity>,
+        window: bool,
     ) -> Result<(), NativeProcessError> {
         let mut graph = self.runtime.graph.lock();
         graph
@@ -2190,7 +2192,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .resources_mut()
             .map_stash
             .get_or_insert_with(self.record, Default::default)
-            .retain(key, source);
+            .retain(key, source, object, window);
         Ok(())
     }
 
@@ -6399,13 +6401,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                 // service that already retained the source
                                 // still maps it on the restarted call, after
                                 // whatever cancelled it is delivered.
+                                let is_window = matches!(
+                                    carrick_core_abi::host_file::replied_parts(&pending_file.record),
+                                    Some((header, _, _))
+                                        if header.op == carrick_core_abi::host_file::HostFileOp::MapShared
+                                );
                                 self.stash_map_source(
                                     key,
                                     carrick_core_abi::HostBackingIdentity::new(
-                                        source.handle,
-                                        source.generation,
+                                        source.source.handle,
+                                        source.source.generation,
                                         0,
                                     ),
+                                    source.object,
+                                    is_window,
                                 )?;
                                 Ok(NativeResume::RetrySyscall)
                             }

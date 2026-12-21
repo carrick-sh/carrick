@@ -793,6 +793,9 @@ pub enum DispatchOutcome {
         queue: crate::el1_zone::ZoneFutexQueue,
         #[serde(serialize_with = "serialize_futex_address")]
         uaddr: carrick_personality_linux::sched::MmFutexKey,
+        /// Object-scoped `MAP_SHARED` queue key when routed to `ZoneTables` (#4275).
+        #[serde(skip)]
+        object: Option<carrick_sched_core::FutexQueueKey>,
         value: u32,
         bitset: u32,
         timeout: Option<Duration>,

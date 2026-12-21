@@ -3316,3 +3316,60 @@ fn soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400() {
          status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
 }
+
+/// #4275: two live processes (root and forked native child) synchronize
+/// through non-private `MAP_SHARED` futexes in the shared `ZoneTables` queue
+/// on soft A64 (`MAP_SHARED|MAP_ANONYMOUS` and file-backed at distinct VAs).
+#[test]
+fn soft_run_shared_futex_two_proc_matches_native() {
+    let rootfs = tempfile::tempdir().unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_futex_two_proc.c");
+    let elf = rootfs.path().join("shared_futex_two_proc");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args(["-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_futex_two_proc.c");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/shared_futex_two_proc", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stall.as_deref()),
+        (Some(7), None),
+        "shared futex two-proc diverged on soft A64: {record}; stall: {stall:?}; stdout:\n{stdout}\nstderr: {stderr}"
+    );
+    for expected in [
+        "anon_child_wait_parent_wake=1",
+        "anon_parent_wait_child_wake=1",
+        "file_diff_va_child_wait_parent_wake=1",
+        "file_diff_va_parent_wait_child_wake=1",
+        "anon_diff_offset_no_wake=1",
+        "diff_object_same_va_no_wake=1",
+        "private_wait_shared_wake_disjoint=1",
+        "shared_wait_private_wake_disjoint=1",
+        "anon_timed_rel_etimedout=1",
+        "bitset_mono_abs_past_etimedout=1",
+        "bitset_mono_abs_wake=1",
+        "bitset_real_abs_past_etimedout=1",
+        "bitset_real_abs_wake=1",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected} in soft A64 stdout:\n{stdout}\nrecord: {record}"
+        );
+    }
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
+    );
+}
