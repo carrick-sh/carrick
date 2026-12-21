@@ -3874,13 +3874,29 @@ impl StatRecord {
     }
 
     pub(super) fn synthetic(path: &str, size: usize, mode: u32) -> Self {
+        Self::synthetic_owned(
+            path,
+            size,
+            mode,
+            carrick_abi::NsUid::ROOT,
+            carrick_abi::NsGid::ROOT,
+        )
+    }
+
+    pub(super) fn synthetic_owned(
+        path: &str,
+        size: usize,
+        mode: u32,
+        uid: carrick_abi::NsUid,
+        gid: carrick_abi::NsGid,
+    ) -> Self {
         let path = Path::new(path).to_path_buf();
         Self {
             ino: inode_for_path(&path),
             mode,
             nlink: 1,
-            uid: carrick_abi::NsUid::ROOT,
-            gid: carrick_abi::NsGid::ROOT,
+            uid,
+            gid,
             rdev: 0,
             size: size as u64,
             blocks: None,
@@ -4127,8 +4143,20 @@ impl OpenDescription {
                 guest_ino: base.guest_ino(),
                 fallback: StatRecord::from_metadata(metadata),
             },
-            OpenDescription::SyntheticFile { path, contents, .. } => {
-                let mut record = StatRecord::synthetic(path, contents.len(), LINUX_S_IFREG | 0o444);
+            OpenDescription::SyntheticFile {
+                path,
+                contents,
+                origin,
+                ..
+            } => {
+                let mut record = match origin {
+                    carrick_vfs::SyntheticOrigin::ProcSyscall { owner } => {
+                        let (uid, gid) =
+                            owner.unwrap_or((carrick_abi::NsUid::ROOT, carrick_abi::NsGid::ROOT));
+                        StatRecord::synthetic_owned(path, 0, LINUX_S_IFREG | 0o400, uid, gid)
+                    }
+                    _ => StatRecord::synthetic(path, contents.len(), LINUX_S_IFREG | 0o444),
+                };
                 // An nsfs fd (opened from /proc/<pid>/ns/<type>) reports the
                 // STABLE initial-namespace inode, not a hash of the path, so two
                 // opens of the same ns type fstat to the same st_ino (the

@@ -5003,13 +5003,10 @@ pub const EL1_NAME_CACHE_BASE: u64 = EL1_REGION_BASE + EL1_NAME_CACHE_OFFSET;
 /// Size of the name cache (64 KiB).
 pub const EL1_NAME_CACHE_SIZE: u64 = 0x1_0000;
 
+pub use carrick_sched_core::process::identity_allocator::VisibleNamespace;
 pub use carrick_sched_core::{
     Aarch64ParkedContext, AddressSpaces, BoundedSpin, Claim, CurrentHandback, CurrentRelease,
-    ExcludedEditor, Exhausted, FirstEntryActivation, Handback, HomeRetention, HostClaim,
-    HostPlacement, HostTransfer, LockWait, OwedPasses, ParkedContextRead, RecordId, RecordRef,
-    Requeue, RetainedHome, RetainedHomeRefusal, RetainedHomeTerminal, ServiceHead, SlotDrain,
-    SlotId, SlotState, SwitchedIn, ThreadCtx, ThreadIdentity, WakeEffects, WakeRecord, Waker,
-    ZONE_SLOTS, ZoneNamespaceIds, ZoneNamespaceSource,
+    ExcludedEditor, Exhausted, FirstEntryActivation, Handback, HomeRetention, HostClaim, HostPlacement, HostTransfer, LockWait, OwedPasses, ParkedContextRead, RecordId, RecordRef, Requeue, RetainedHome, RetainedHomeRefusal, RetainedHomeTerminal, ServiceHead, SlotDrain, SlotId, SlotState, SwitchedIn, ThreadCtx, ThreadIdentity, WakeEffects, WakeRecord, Waker, ZONE_SLOTS, ZoneNamespaceIds, ZoneNamespaceSource, ParkedSnapshotBusy, ZoneCredentials,
 };
 
 /// The ARM guest and its carrier share one record context type. Every zone

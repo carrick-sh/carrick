@@ -36,6 +36,17 @@ impl VisibleNamespace {
             None => unreachable!(),
         }
     }
+    pub const fn raw(self) -> NonZeroU64 {
+        self.0
+    }
+    pub const fn from_raw(raw: NonZeroU64) -> Option<Self> {
+        let bits = raw.get();
+        if bits == 1 || ((bits >> 32) != 0 && (bits as u32) != 0) {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
 }
 /// Linux-visible PID/TID; never an internal registry key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

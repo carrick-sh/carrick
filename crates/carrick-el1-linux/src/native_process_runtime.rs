@@ -6642,6 +6642,18 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             None if page.publish_root_identity(root_identity) => {}
             _ => return Err(NativeProcessError::Stale),
         }
+        if !page.publish_visible_namespace(visible_namespace) {
+            return Err(NativeProcessError::Stale);
+        }
+        let root_zone_creds =
+            zone_credentials(&carrick_personality_linux::identity::TaskCredentials::ROOT);
+        control.publish_credentials(root_zone_creds);
+        for (member, _, _) in &imported {
+            member
+                .control
+                .control()
+                .publish_credentials(root_zone_creds);
+        }
         for member in &owner
             .task(key)
             .map_err(|_| NativeProcessError::Stale)?
@@ -12723,6 +12735,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             ) {
                 return Err(NativeProcessError::Invalid);
             }
+            if !page.publish_visible_namespace(parent_container) {
+                return Err(NativeProcessError::Invalid);
+            }
             // SAFETY: this freshly allocated fork-child lifecycle page is
             // exclusively owned by the child's ring `NativeThreadStock` and is
             // never exposed to the host ledger; on abort the loan is discarded.
@@ -12793,6 +12808,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 })?;
                 return Err(NativeProcessError::Invalid);
             }
+            control.publish_credentials(zone_credentials(&parent_creds));
             let born = page
                 .record_born(
                     claim,
@@ -13962,17 +13978,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         {
             return Err(NativeFailure::Stale.errno());
         }
-        let mm = self
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(self.key)
-            .map_err(|_| NativeFailure::Stale.errno())?
-            .native()
-            .resources()
-            .mm
-            .clone();
+        let (mm, caller_creds) = {
+            let graph = self.runtime.graph.lock();
+            let task = graph
+                .owner
+                .task(self.key)
+                .map_err(|_| NativeFailure::Stale.errno())?;
+            let creds = task
+                .credentials_for(self.calling_tid)
+                .map(zone_credentials)
+                .map_err(|_| NativeFailure::Stale.errno())?;
+            (task.native().resources().mm.clone(), creds)
+        };
+        control.publish_credentials(caller_creds);
         let handle = self
             .service
             .service_mm_handle(&mm)
@@ -14500,13 +14518,31 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             &mut carrick_personality_linux::identity::TaskCredentials,
         ) -> Result<(), i64>,
     ) -> Result<(), i64> {
-        let mut graph = self.runtime.graph.lock();
-        let task = graph
-            .owner
-            .task_mut(self.key)
-            .map_err(|_| carrick_personality_linux::identity::ESRCH)?;
-        f(task.credentials_for_mut(self.calling_tid)?)?;
+        let published = {
+            let mut graph = self.runtime.graph.lock();
+            let task = graph
+                .owner
+                .task_mut(self.key)
+                .map_err(|_| carrick_personality_linux::identity::ESRCH)?;
+            let creds = task.credentials_for_mut(self.calling_tid)?;
+            f(creds)?;
+            zone_credentials(creds)
+        };
+        self.control.publish_credentials(published);
         Ok(())
+    }
+}
+
+fn zone_credentials(
+    creds: &carrick_personality_linux::identity::TaskCredentials,
+) -> carrick_sched_core::ZoneCredentials {
+    carrick_sched_core::ZoneCredentials {
+        ruid: creds.ruid.raw(),
+        euid: creds.euid.raw(),
+        suid: creds.suid.raw(),
+        rgid: creds.rgid.raw(),
+        egid: creds.egid.raw(),
+        sgid: creds.sgid.raw(),
     }
 }
 

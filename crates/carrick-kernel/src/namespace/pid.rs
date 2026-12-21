@@ -280,7 +280,7 @@ impl NsSharedRegion {
         Ok(domain)
     }
 
-    pub(crate) fn visible_domain(
+    pub fn visible_domain(
         &self,
     ) -> Option<carrick_sched_core::process::identity_allocator::VisibleNamespace> {
         if !self.claim_is_live() {

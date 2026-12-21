@@ -13512,6 +13512,35 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         self.set_initial_task(identity);
         Ok(())
     }
+
+    /// Publish the initial root task's owning PID namespace and credentials
+    /// onto the stopped bootstrap lifecycle page and control slot before guest
+    /// entry so `/proc/<pid>/syscall` stays namespace-scoped and access-checked.
+    pub fn publish_initial_proc_identity(
+        &mut self,
+        namespace: carrick_el1_abi::VisibleNamespace,
+        credentials: carrick_sched_core::ZoneCredentials,
+    ) -> Result<(), TrapError> {
+        if self.initial_task().is_none()
+            || self.has_initial_inventory()
+            || self
+                .actual_run()
+                .iter()
+                .any(crate::guest_run_lane::GuestRunLane::is_running)
+        {
+            return Err(fail(
+                "initial proc identity requires stopped bound root admission",
+            ));
+        }
+        // SAFETY: this custody owns the stopped bootstrap page until guest entry.
+        if !unsafe { self.metadata_mut::<ThreadLifecyclePage>(0) }
+            .publish_visible_namespace(namespace)
+        {
+            return Err(fail("initial root visible namespace already published"));
+        }
+        self.stopped_slot(0).publish_credentials(credentials);
+        Ok(())
+    }
     pub fn initial_mm_key(&self) -> u64 {
         self.initial_task()
             .map_or(INITIAL_MM_KEY, |identity| identity.mm.raw().get())

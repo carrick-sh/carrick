@@ -3843,35 +3843,51 @@ pub struct HostHandback {
     pub homeless: bool,
 }
 
-/// Namespace-scoped member and group identifiers read from a live zone
-/// record's retained supervisor `control_slot` and `lifecycle_page`.
+/// Real, effective, and saved uid/gid triple published from a live thread's
+/// control slot for ptrace-mode `/proc` access checks and file ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ZoneNamespaceIds {
-    pub member: core::num::NonZeroU32,
-    pub group: Option<core::num::NonZeroU32>,
+pub struct ZoneCredentials {
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub rgid: u32,
+    pub egid: u32,
+    pub sgid: u32,
 }
 
-/// Carrier-scoped reader for the namespace `(member, group)` backed by a live
-/// zone record's retained supervisor `control_slot` and `lifecycle_page`.
-/// Bound per-kernel (or supplied by [`CarrierZoneWake`]), never through a
-/// process-global static.
+/// Namespace-scoped identity, member/group IDs, and credentials read from a
+/// live zone record's retained supervisor `control_slot` and `lifecycle_page`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZoneNamespaceIds {
+    pub namespace: process::identity_allocator::VisibleNamespace,
+    pub member: core::num::NonZeroU32,
+    pub group: Option<core::num::NonZeroU32>,
+    pub credentials: Option<ZoneCredentials>,
+}
+
+/// Carrier-scoped reader for the namespace identity, `(member, group)`, and
+/// credentials backed by a live zone record's retained supervisor
+/// `control_slot` and `lifecycle_page`. Bound per-kernel (or supplied by
+/// [`CarrierZoneWake`]), never through a process-global static.
 pub trait ZoneNamespaceSource: Send + Sync {
     fn record_namespace_ids(
         &self,
         control_slot: u64,
         lifecycle_page: u64,
-    ) -> Option<ZoneNamespaceIds>;
+    ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy>;
 }
 
 /// Authenticated live zone record matching a namespace member/group lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ZoneNamespaceMatch {
     pub reference: RecordRef,
+    pub namespace: process::identity_allocator::VisibleNamespace,
     pub tid: u64,
     pub serial: u64,
     pub mm: u64,
     pub member: core::num::NonZeroU32,
     pub group: Option<core::num::NonZeroU32>,
+    pub credentials: Option<ZoneCredentials>,
 }
 
 /// A carrier-scoped zone a host thread can wake into. A carrier whose zone
@@ -3888,15 +3904,15 @@ pub trait CarrierZoneWake<C: Copy + Send + Sync + zerocopy::FromZeros>: Send + S
     /// The wake's record stays queued, but a halted CPU only runs it if the
     /// interrupt arrives, so the owner of the release must surface this.
     fn take_undelivered(&self) -> Option<WakeUndelivered>;
-    /// Read the namespace `(member, group)` backed by a live zone record's
-    /// supervisor `control_slot` and `lifecycle_page`, if this carrier retains
-    /// direct host mappings for them.
+    /// Read the namespace identity, `(member, group)`, and credentials backed
+    /// by a live zone record's supervisor `control_slot` and `lifecycle_page`,
+    /// if this carrier retains direct host mappings for them.
     fn record_namespace_ids(
         &self,
         _control_slot: u64,
         _lifecycle_page: u64,
-    ) -> Option<ZoneNamespaceIds> {
-        None
+    ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy> {
+        Ok(None)
     }
 }
 
@@ -9588,25 +9604,31 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Resolve the authenticated live identity and namespace IDs of
     /// `reference`, revalidating claim, incarnation, serial, and control slot
-    /// after reading the supervisor metadata.
+    /// after reading the supervisor metadata. When `required_namespace` is
+    /// supplied, records belonging to any other PID namespace are hidden.
     pub fn record_namespace_match(
         &self,
         reference: RecordRef,
-        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
-    ) -> Option<ZoneNamespaceMatch> {
-        let rec = self.records.get(reference.id.raw() as usize)?;
+        required_namespace: Option<process::identity_allocator::VisibleNamespace>,
+        namespace_ids: impl Fn(u64, u64) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy>,
+    ) -> Result<Option<ZoneNamespaceMatch>, ParkedSnapshotBusy> {
+        let Some(rec) = self.records.get(reference.id.raw() as usize) else {
+            return Ok(None);
+        };
         let claim = rec.claim();
         if claim == Claim::Free
             || matches!(claim, Claim::Retiring { .. })
             || rec.incarnation() != reference.incarnation
         {
-            return None;
+            return Ok(None);
         }
         let identity = rec.identity();
         if identity.serial == 0 || identity.control_slot == 0 {
-            return None;
+            return Ok(None);
         }
-        let ids = namespace_ids(identity.control_slot, identity.lifecycle_page)?;
+        let Some(ids) = namespace_ids(identity.control_slot, identity.lifecycle_page)? else {
+            return Ok(None);
+        };
         let post_claim = rec.claim();
         if post_claim == Claim::Free
             || matches!(post_claim, Claim::Retiring { .. })
@@ -9614,31 +9636,37 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             || rec.identity().serial != identity.serial
             || rec.identity().control_slot != identity.control_slot
         {
-            return None;
+            return Ok(None);
         }
-        Some(ZoneNamespaceMatch {
+        if required_namespace.is_some_and(|ns| ids.namespace != ns) {
+            return Ok(None);
+        }
+        Ok(Some(ZoneNamespaceMatch {
             reference,
+            namespace: ids.namespace,
             tid: identity.tid,
             serial: identity.serial,
             mm: identity.mm,
             member: ids.member,
             group: ids.group,
-        })
+            credentials: ids.credentials,
+        }))
     }
 
-    /// Scan live zone records for namespace `member` (optionally constrained
-    /// to `required_mm`), authenticating each record across the supervisor
-    /// read. When `prefer_leader` is true, a record whose `member == group`
-    /// wins if multiple candidates existed.
+    /// Scan live zone records in `caller_namespace` for namespace `member`
+    /// (optionally constrained to `required_mm`), authenticating each record
+    /// across the supervisor read. When `prefer_leader` is true, a record
+    /// whose `member == group` wins if multiple candidates existed.
     pub fn find_record_by_namespace_member(
         &self,
+        caller_namespace: process::identity_allocator::VisibleNamespace,
         member: u32,
         required_mm: Option<u64>,
         prefer_leader: bool,
-        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
-    ) -> Option<ZoneNamespaceMatch> {
+        namespace_ids: impl Fn(u64, u64) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy>,
+    ) -> Result<Option<ZoneNamespaceMatch>, ParkedSnapshotBusy> {
         if member == 0 {
-            return None;
+            return Ok(None);
         }
         let mut fallback = None;
         for raw in 1..ZONE_RECORDS as u32 {
@@ -9658,32 +9686,35 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 continue;
             }
             let reference = self.record_ref(id);
-            let Some(matched) = self.record_namespace_match(reference, &namespace_ids) else {
+            let Some(matched) =
+                self.record_namespace_match(reference, Some(caller_namespace), &namespace_ids)?
+            else {
                 continue;
             };
             if matched.member.get() != member {
                 continue;
             }
             if !prefer_leader || matched.group == Some(matched.member) {
-                return Some(matched);
+                return Ok(Some(matched));
             }
             if fallback.is_none() {
                 fallback = Some(matched);
             }
         }
-        fallback
+        Ok(fallback)
     }
 
-    /// Call `visit` for every live zone record sharing `mm` whose supervisor
-    /// control slot yields namespace IDs.
+    /// Call `visit` for every live zone record in `caller_namespace` sharing
+    /// `mm` whose supervisor control slot yields namespace IDs.
     pub fn for_each_mm_namespace_id(
         &self,
+        caller_namespace: process::identity_allocator::VisibleNamespace,
         mm: u64,
-        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
+        namespace_ids: impl Fn(u64, u64) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy>,
         mut visit: impl FnMut(ZoneNamespaceMatch),
-    ) {
+    ) -> Result<(), ParkedSnapshotBusy> {
         if mm == 0 {
-            return;
+            return Ok(());
         }
         for raw in 1..ZONE_RECORDS as u32 {
             let Some(id) = RecordId::from_raw(raw) else {
@@ -9699,10 +9730,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 continue;
             }
             let reference = self.record_ref(id);
-            if let Some(matched) = self.record_namespace_match(reference, &namespace_ids) {
+            if let Some(matched) =
+                self.record_namespace_match(reference, Some(caller_namespace), &namespace_ids)?
+            {
                 visit(matched);
             }
         }
+        Ok(())
     }
 
     /// Scan live zone records for `tid` (and optional `expected_serial`) and

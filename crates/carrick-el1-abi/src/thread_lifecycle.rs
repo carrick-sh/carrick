@@ -595,8 +595,92 @@ pub struct ThreadControlSlot {
     affinity_host_alias: AtomicU64,
     affinity_guest_alias: AtomicU64,
     release_waiter: carrick_core::lifecycle::MemberReleaseWaiter,
+    /// Per-thread real, effective, and saved uid/gid triple published via a
+    /// lock-free seqlock in the alignment padding before `service` (`272..304`).
+    credentials: PublishedCredentials,
     /// Exact native service custody survives execution-slot reuse.
     pub service: carrick_core_abi::service::ServiceCell,
+}
+
+/// Lock-free seqlock snapshot of a thread's real, effective, and saved uid/gid
+/// triple (`0` = unpublished, odd = write in progress, even > `0` = stable).
+#[repr(C)]
+#[derive(::core::fmt::Debug)]
+pub struct PublishedCredentials {
+    seq: AtomicU64,
+    ruid: AtomicU32,
+    euid: AtomicU32,
+    suid: AtomicU32,
+    rgid: AtomicU32,
+    egid: AtomicU32,
+    sgid: AtomicU32,
+}
+
+impl PublishedCredentials {
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            ruid: AtomicU32::new(0),
+            euid: AtomicU32::new(0),
+            suid: AtomicU32::new(0),
+            rgid: AtomicU32::new(0),
+            egid: AtomicU32::new(0),
+            sgid: AtomicU32::new(0),
+        }
+    }
+
+    pub fn publish(&self, creds: carrick_sched_core::ZoneCredentials) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        let odd = seq.wrapping_add(1) | 1;
+        let next_even = odd.wrapping_add(1);
+        let even = if next_even == 0 { 2 } else { next_even };
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.ruid.store(creds.ruid, Ordering::Relaxed);
+        self.euid.store(creds.euid, Ordering::Relaxed);
+        self.suid.store(creds.suid, Ordering::Relaxed);
+        self.rgid.store(creds.rgid, Ordering::Relaxed);
+        self.egid.store(creds.egid, Ordering::Relaxed);
+        self.sgid.store(creds.sgid, Ordering::Relaxed);
+        self.seq.store(even, Ordering::Release);
+    }
+
+    pub fn try_read(
+        &self,
+    ) -> Result<Option<carrick_sched_core::ZoneCredentials>, carrick_sched_core::ParkedSnapshotBusy>
+    {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if seq1 == 0 {
+            return Ok(None);
+        }
+        if seq1 & 1 != 0 {
+            return Err(carrick_sched_core::ParkedSnapshotBusy);
+        }
+        let creds = carrick_sched_core::ZoneCredentials {
+            ruid: self.ruid.load(Ordering::Relaxed),
+            euid: self.euid.load(Ordering::Relaxed),
+            suid: self.suid.load(Ordering::Relaxed),
+            rgid: self.rgid.load(Ordering::Relaxed),
+            egid: self.egid.load(Ordering::Relaxed),
+            sgid: self.sgid.load(Ordering::Relaxed),
+        };
+        fence(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Relaxed);
+        if seq1 != seq2 {
+            return Err(carrick_sched_core::ParkedSnapshotBusy);
+        }
+        Ok(Some(creds))
+    }
+
+    pub fn clear(&self) {
+        self.seq.store(0, Ordering::Release);
+    }
+}
+
+impl Default for PublishedCredentials {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Quiescent initialization was attempted on a live execution authority.
@@ -710,6 +794,7 @@ impl ThreadControlSlot {
             affinity_host_alias: AtomicU64::new(0),
             affinity_guest_alias: AtomicU64::new(0),
             release_waiter: carrick_core::lifecycle::MemberReleaseWaiter::new(),
+            credentials: PublishedCredentials::new(),
             visible_tid: AtomicU32::new(0),
             fault_address: AtomicU64::new(0),
             fault_code: AtomicU32::new(0),
@@ -797,7 +882,22 @@ impl ThreadControlSlot {
     /// Retire this predecessor incarnation after a committed exec. Its
     /// shared owner cannot authenticate the replacement control slot.
     pub fn retire_identity(&self) {
+        self.credentials.clear();
         self.visible_tid.store(0, Ordering::Release);
+    }
+
+    /// Publish this thread's live real/effective/saved uid and gid triple.
+    pub fn publish_credentials(&self, creds: carrick_sched_core::ZoneCredentials) {
+        self.credentials.publish(creds);
+    }
+
+    /// Read this thread's published credentials without blocking. Returns
+    /// `Err(ParkedSnapshotBusy)` when a concurrent update is in flight.
+    pub fn credentials(
+        &self,
+    ) -> Result<Option<carrick_sched_core::ZoneCredentials>, carrick_sched_core::ParkedSnapshotBusy>
+    {
+        self.credentials.try_read()
     }
 
     /// Promote the sole surviving exec caller to its thread-group leader's
@@ -872,6 +972,7 @@ impl ThreadControlSlot {
         if entry.is_none() {
             self.visible_tid.store(0, Ordering::Relaxed);
         }
+        self.credentials.clear();
         self.fault_signal.store(0, Ordering::Relaxed);
         self.zone_id.store(0, Ordering::Relaxed);
         self.retired_thread.store(0, Ordering::Relaxed);
@@ -1573,6 +1674,9 @@ pub struct ThreadLifecyclePage {
     extension_segments: AtomicU32,
     exit_reservation_wait_mm: AtomicU64,
     exit_reservation_wait_address: AtomicU64,
+    /// Packed [`carrick_sched_core::process::identity_allocator::VisibleNamespace`]
+    /// owning this process's PID namespace (`0` = unpublished; fails closed).
+    visible_namespace: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<ThreadLifecyclePage>() == THREAD_LIFECYCLE_PAGE_SIZE);
@@ -2025,6 +2129,7 @@ carrick_core_abi::shared_layout!(ThreadControlSlot {
     affinity_host_alias,
     affinity_guest_alias,
     release_waiter,
+    credentials,
     service,
 });
 impl carrick_core_abi::SharedLayout for ThreadLifecyclePage {
@@ -2104,6 +2209,7 @@ impl ThreadLifecyclePage {
         page.exit_reservation_wait_mm.store(0, Ordering::Relaxed);
         page.exit_reservation_wait_address
             .store(0, Ordering::Relaxed);
+        page.visible_namespace.store(0, Ordering::Relaxed);
     }
 
     /// Initialize a fork child's own page and carry only the parent's
@@ -2149,6 +2255,7 @@ impl ThreadLifecyclePage {
             extension_segments: AtomicU32::new(0),
             exit_reservation_wait_mm: AtomicU64::new(0),
             exit_reservation_wait_address: AtomicU64::new(0),
+            visible_namespace: AtomicU64::new(0),
         }
     }
 
@@ -2692,6 +2799,26 @@ impl ThreadLifecyclePage {
         )
     }
 
+    /// Publish this process's owning PID namespace once (idempotent for the
+    /// same namespace, refuses replacement).
+    pub fn publish_visible_namespace(
+        &self,
+        namespace: carrick_sched_core::process::identity_allocator::VisibleNamespace,
+    ) -> bool {
+        let raw = namespace.raw().get();
+        self.visible_namespace
+            .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|current| current == raw, |_| true)
+    }
+
+    /// Read this process's owning PID namespace (`None` if unpublished).
+    pub fn visible_namespace(
+        &self,
+    ) -> Option<carrick_sched_core::process::identity_allocator::VisibleNamespace> {
+        core::num::NonZeroU64::new(self.visible_namespace.load(Ordering::Acquire))
+            .and_then(carrick_sched_core::process::identity_allocator::VisibleNamespace::from_raw)
+    }
+
     pub fn pending(&self) -> &PendingSummary {
         &self.pending
     }
@@ -3145,7 +3272,7 @@ pub(crate) mod stock_interleave {
 }
 
 /// Layout facts folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 56] = [
+pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 59] = [
     THREAD_LIFECYCLE_PROTOCOL_VERSION,
     core::mem::offset_of!(PoolEntry, birth) as u64,
     core::mem::offset_of!(ThreadLifecyclePage, terminal) as u64,
@@ -3202,6 +3329,9 @@ pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 56] = [
     ::core::mem::offset_of!(ThreadLifecycleSegment, controls) as u64,
     ::core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_mm) as u64,
     ::core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_address) as u64,
+    ::core::mem::offset_of!(ThreadControlSlot, credentials) as u64,
+    core::mem::size_of::<PublishedCredentials>() as u64,
+    ::core::mem::offset_of!(ThreadLifecyclePage, visible_namespace) as u64,
 ];
 
 const _: () = {
@@ -3312,6 +3442,10 @@ const _: () = {
     assert!(core::mem::offset_of!(ThreadLifecyclePage, extension_segments) == 1160);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_mm) == 1168);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_address) == 1176);
+    assert!(core::mem::offset_of!(ThreadControlSlot, credentials) == 272);
+    assert!(core::mem::size_of::<PublishedCredentials>() == 32);
+    assert!(core::mem::align_of::<PublishedCredentials>() == 8);
+    assert!(core::mem::offset_of!(ThreadLifecyclePage, visible_namespace) == 1184);
 
     assert!(core::mem::size_of::<ThreadLifecycleSegment>() == 8640);
     assert!(core::mem::align_of::<ThreadLifecycleSegment>() == 64);
@@ -3540,6 +3674,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
                 affinity_host_alias: _,
                 affinity_guest_alias: _,
                 release_waiter: _,
+                credentials: _,
                 service: _,
             } = value;
         };
@@ -3714,8 +3849,70 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.credentials,
+            base_offset + ::core::mem::offset_of!(Self, credentials) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.service,
             base_offset + ::core::mem::offset_of!(Self, service) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PublishedCredentials {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _ = |value: &Self| {
+            let Self {
+                seq: _,
+                ruid: _,
+                euid: _,
+                suid: _,
+                rgid: _,
+                egid: _,
+                sgid: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ruid,
+            base_offset + ::core::mem::offset_of!(Self, ruid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.euid,
+            base_offset + ::core::mem::offset_of!(Self, euid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.suid,
+            base_offset + ::core::mem::offset_of!(Self, suid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.rgid,
+            base_offset + ::core::mem::offset_of!(Self, rgid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.egid,
+            base_offset + ::core::mem::offset_of!(Self, egid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.sgid,
+            base_offset + ::core::mem::offset_of!(Self, sgid) as u64,
             sink,
         );
     }
@@ -3751,6 +3948,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadLifecycl
                 extension_segments: _,
                 exit_reservation_wait_mm: _,
                 exit_reservation_wait_address: _,
+                visible_namespace: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -3851,6 +4049,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadLifecycl
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.exit_reservation_wait_address,
             base_offset + ::core::mem::offset_of!(Self, exit_reservation_wait_address) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.visible_namespace,
+            base_offset + ::core::mem::offset_of!(Self, visible_namespace) as u64,
             sink,
         );
     }
@@ -4730,6 +4933,41 @@ mod tests {
     }
 
     #[test]
+    fn published_credentials_seqlock_and_visible_namespace_idempotency() {
+        use carrick_sched_core::process::identity_allocator::VisibleNamespace;
+        use carrick_sched_core::{ParkedSnapshotBusy, ZoneCredentials};
+
+        let creds = PublishedCredentials::new();
+        assert_eq!(creds.try_read(), Ok(None));
+        let first = ZoneCredentials {
+            ruid: 1000,
+            euid: 1000,
+            suid: 0,
+            rgid: 1001,
+            egid: 1002,
+            sgid: 0,
+        };
+        creds.publish(first);
+        assert_eq!(creds.try_read(), Ok(Some(first)));
+        // Odd sequence means a writer is in flight -> Busy, never torn credentials.
+        creds.seq.fetch_or(1, Ordering::Relaxed);
+        assert_eq!(creds.try_read(), Err(ParkedSnapshotBusy));
+        creds.clear();
+        assert_eq!(creds.try_read(), Ok(None));
+
+        let page = ThreadLifecyclePage::new();
+        assert_eq!(page.visible_namespace(), None);
+        let ns1 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x10000_0001).unwrap())
+            .expect("valid namespace 1");
+        let ns2 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x20000_0001).unwrap())
+            .expect("valid namespace 2");
+        assert!(page.publish_visible_namespace(ns1));
+        assert!(page.publish_visible_namespace(ns1));
+        assert!(!page.publish_visible_namespace(ns2));
+        assert_eq!(page.visible_namespace(), Some(ns1));
+    }
+
+    #[test]
     fn visible_tid_belongs_to_each_live_slot_and_survives_birth() {
         let first = ThreadControlSlot::new();
         let second = ThreadControlSlot::new();
@@ -5009,6 +5247,7 @@ mod layout_manifest {
                      affinity_host_alias: _,
                      affinity_guest_alias: _,
                      release_waiter: _,
+                     credentials: _,
                      service: _,
                  }: ThreadControlSlot| {};
         field!(ThreadControlSlot, visible_tid, AtomicU32, 0, 4, 4);
@@ -5103,6 +5342,14 @@ mod layout_manifest {
         );
         field!(
             ThreadControlSlot,
+            credentials,
+            PublishedCredentials,
+            272,
+            32,
+            8
+        );
+        field!(
+            ThreadControlSlot,
             service,
             carrick_core_abi::service::ServiceCell,
             320,
@@ -5155,6 +5402,7 @@ mod layout_manifest {
                      extension_segments: _,
                      exit_reservation_wait_mm: _,
                      exit_reservation_wait_address: _,
+                     visible_namespace: _,
                      root_identity: _,
                  }: ThreadLifecyclePage| {};
         field!(ThreadLifecyclePage, gate, AtomicU32, 0, 4, 4);
@@ -5237,6 +5485,14 @@ mod layout_manifest {
             exit_reservation_wait_address,
             AtomicU64,
             1176,
+            8,
+            8
+        );
+        field!(
+            ThreadLifecyclePage,
+            visible_namespace,
+            AtomicU64,
+            1184,
             8,
             8
         );

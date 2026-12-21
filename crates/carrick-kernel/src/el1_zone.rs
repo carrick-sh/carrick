@@ -1292,18 +1292,15 @@ pub(crate) fn thread_syscall_by_record(
     let tid = carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw();
     let serial = Some(key.serial.raw());
     if let Some(zone) = zone_tables() {
-        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
-            &HostLockWait,
-            || {
-                zone.record_syscall_observation(record, tid, serial, &HostLockWait, &|owned| {
-                    complete_object_wake(owned.zone(), owned);
-                })
-            },
-        );
+        return retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+            zone.record_syscall_observation(record, tid, serial, &HostLockWait, &|owned| {
+                complete_object_wake(owned.zone(), owned);
+            })
+        });
     }
     if let Some(carrier) = kernel.carrier_zone() {
         let wait = CarrierLockWait(carrier.as_ref());
-        return retry_zone_observation(&wait, || {
+        return retry_zone_query(&wait, || {
             carrier
                 .zone()
                 .record_syscall_observation(record, tid, serial, &wait, &|owned| {
@@ -1324,21 +1321,18 @@ pub(crate) fn thread_syscall_by_tid(
     expected_serial: Option<u64>,
 ) -> carrick_sched_core::ZoneSyscallObservation {
     if let Some(zone) = zone_tables() {
-        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
-            &HostLockWait,
-            || {
-                zone.thread_syscall_by_tid(tid, expected_serial, &HostLockWait, &|owned| {
-                    complete_object_wake(owned.zone(), owned);
-                })
-            },
-        );
+        return retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+            zone.thread_syscall_by_tid(tid, expected_serial, &HostLockWait, &|owned| {
+                complete_object_wake(owned.zone(), owned);
+            })
+        });
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
         .or_else(|| kernel.carrier_zone());
     if let Some(carrier) = carrier {
         let wait = CarrierLockWait(carrier.as_ref());
-        return retry_zone_observation(&wait, || {
+        return retry_zone_query(&wait, || {
             carrier
                 .zone()
                 .thread_syscall_by_tid(tid, expected_serial, &wait, &|owned| {
@@ -1360,27 +1354,18 @@ pub(crate) fn thread_syscall_by_zone_record(
     expected_serial: Option<u64>,
 ) -> carrick_sched_core::ZoneSyscallObservation {
     if let Some(zone) = zone_tables() {
-        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
-            &HostLockWait,
-            || {
-                zone.record_syscall_observation(
-                    record,
-                    tid,
-                    expected_serial,
-                    &HostLockWait,
-                    &|owned| {
-                        complete_object_wake(owned.zone(), owned);
-                    },
-                )
-            },
-        );
+        return retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+            zone.record_syscall_observation(record, tid, expected_serial, &HostLockWait, &|owned| {
+                complete_object_wake(owned.zone(), owned);
+            })
+        });
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
         .or_else(|| kernel.carrier_zone());
     if let Some(carrier) = carrier {
         let wait = CarrierLockWait(carrier.as_ref());
-        return retry_zone_observation(&wait, || {
+        return retry_zone_query(&wait, || {
             carrier.zone().record_syscall_observation(
                 record,
                 tid,
@@ -1395,96 +1380,153 @@ pub(crate) fn thread_syscall_by_zone_record(
     carrick_sched_core::ZoneSyscallObservation::NotFound
 }
 
-/// Resolve the authenticated live identity and guest-visible IDs of `record`.
-/// Uses the ARM carrier's per-kernel `ZoneNamespaceSource` when `zone_tables()`
-/// serves, or `owner`'s carrier-scoped zone (or `kernel.carrier_zone()`) on
-/// x86 CPL0. Returns `None` if no carrier retains a supervisor metadata
-/// resolver.
+/// Resolve the authenticated live identity and guest-visible IDs of `record`
+/// (optionally enforcing `required_namespace`). Uses the ARM carrier's
+/// per-kernel `ZoneNamespaceSource` when `zone_tables()` serves, or `owner`'s
+/// carrier-scoped zone (or `kernel.carrier_zone()`) on x86 CPL0. Returns `None`
+/// if no carrier retains a supervisor metadata resolver or namespace disagrees.
 pub(crate) fn record_visible_match(
     kernel: &crate::kernel::Kernel,
     owner: Option<&crate::el1_ipc::HostIpc>,
     record: RecordRef,
+    required_namespace: Option<carrick_el1_abi::VisibleNamespace>,
 ) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
     if let Some(zone) = zone_tables() {
         let resolver = kernel.zone_namespace()?;
-        return zone.record_namespace_match(record, |control_slot, lifecycle_page| {
-            resolver.record_namespace_ids(control_slot, lifecycle_page)
+        return retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+            zone.record_namespace_match(
+                record,
+                required_namespace,
+                |control_slot, lifecycle_page| {
+                    resolver.record_namespace_ids(control_slot, lifecycle_page)
+                },
+            )
         });
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
         .or_else(|| kernel.carrier_zone())?;
-    carrier
-        .zone()
-        .record_namespace_match(record, |control_slot, lifecycle_page| {
-            carrier.record_namespace_ids(control_slot, lifecycle_page)
-        })
+    let wait = CarrierLockWait(carrier.as_ref());
+    retry_zone_query(&wait, || {
+        carrier.zone().record_namespace_match(
+            record,
+            required_namespace,
+            |control_slot, lifecycle_page| {
+                carrier.record_namespace_ids(control_slot, lifecycle_page)
+            },
+        )
+    })
 }
 
-/// Find a live zone record matching `visible_tid` (optionally restricted to
-/// `required_mm`) using the carrier's supervisor metadata mapping.
+/// Find a live zone record inside `caller_namespace` matching `visible_tid`
+/// (optionally restricted to `required_mm`) using the carrier's supervisor
+/// metadata mapping.
 pub(crate) fn find_record_by_visible_tid(
     kernel: &crate::kernel::Kernel,
     owner: Option<&crate::el1_ipc::HostIpc>,
+    caller_namespace: carrick_el1_abi::VisibleNamespace,
     visible_tid: u32,
     required_mm: Option<u64>,
     prefer_leader: bool,
 ) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
     if let Some(zone) = zone_tables() {
         let resolver = kernel.zone_namespace()?;
-        return zone.find_record_by_namespace_member(
-            visible_tid,
-            required_mm,
-            prefer_leader,
-            |control_slot, lifecycle_page| {
-                resolver.record_namespace_ids(control_slot, lifecycle_page)
-            },
-        );
+        return retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+            zone.find_record_by_namespace_member(
+                caller_namespace,
+                visible_tid,
+                required_mm,
+                prefer_leader,
+                |control_slot, lifecycle_page| {
+                    resolver.record_namespace_ids(control_slot, lifecycle_page)
+                },
+            )
+        });
     }
     let carrier = owner
         .and_then(|owner| owner.carrier_zone())
         .or_else(|| kernel.carrier_zone())?;
-    carrier.zone().find_record_by_namespace_member(
-        visible_tid,
-        required_mm,
-        prefer_leader,
-        |control_slot, lifecycle_page| carrier.record_namespace_ids(control_slot, lifecycle_page),
-    )
+    let wait = CarrierLockWait(carrier.as_ref());
+    retry_zone_query(&wait, || {
+        carrier.zone().find_record_by_namespace_member(
+            caller_namespace,
+            visible_tid,
+            required_mm,
+            prefer_leader,
+            |control_slot, lifecycle_page| {
+                carrier.record_namespace_ids(control_slot, lifecycle_page)
+            },
+        )
+    })
 }
 
 /// Collect the sorted, deduplicated guest-visible TIDs of all live zone
-/// records sharing `mm`.
+/// records in `caller_namespace` sharing `mm`.
 pub(crate) fn mm_visible_tids(
     kernel: &crate::kernel::Kernel,
     owner: Option<&crate::el1_ipc::HostIpc>,
+    caller_namespace: carrick_el1_abi::VisibleNamespace,
     mm: u64,
 ) -> Vec<u32> {
-    let mut tids = Vec::new();
     if let Some(zone) = zone_tables() {
-        if let Some(resolver) = kernel.zone_namespace() {
-            zone.for_each_mm_namespace_id(
-                mm,
-                |control_slot, lifecycle_page| {
-                    resolver.record_namespace_ids(control_slot, lifecycle_page)
-                },
-                |matched| tids.push(matched.member.get()),
-            );
-        }
-    } else if let Some(carrier) = owner
+        let Some(resolver) = kernel.zone_namespace() else {
+            return Vec::new();
+        };
+        let mut tids =
+            retry_zone_query::<carrick_el1_abi::Aarch64ParkedContext, _>(&HostLockWait, || {
+                let mut collected = Vec::new();
+                zone.for_each_mm_namespace_id(
+                    caller_namespace,
+                    mm,
+                    |control_slot, lifecycle_page| {
+                        resolver.record_namespace_ids(control_slot, lifecycle_page)
+                    },
+                    |matched| collected.push(matched.member.get()),
+                )?;
+                Ok(collected)
+            });
+        tids.sort_unstable();
+        tids.dedup();
+        return tids;
+    }
+    let Some(carrier) = owner
         .and_then(|owner| owner.carrier_zone())
         .or_else(|| kernel.carrier_zone())
-    {
+    else {
+        return Vec::new();
+    };
+    let wait = CarrierLockWait(carrier.as_ref());
+    let mut tids = retry_zone_query(&wait, || {
+        let mut collected = Vec::new();
         carrier.zone().for_each_mm_namespace_id(
+            caller_namespace,
             mm,
             |control_slot, lifecycle_page| {
                 carrier.record_namespace_ids(control_slot, lifecycle_page)
             },
-            |matched| tids.push(matched.member.get()),
-        );
-    }
+            |matched| collected.push(matched.member.get()),
+        )?;
+        Ok(collected)
+    });
     tids.sort_unstable();
     tids.dedup();
     tids
+}
+
+/// Resolve the exact [`crate::kernel::ThreadKey`] recorded on `record` in whichever zone owns it.
+pub(crate) fn record_thread_key(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    record: RecordRef,
+) -> Option<crate::kernel::ThreadKey> {
+    if let Some(zone) = zone_tables() {
+        thread_key_in(zone, record)
+    } else {
+        let carrier = owner
+            .and_then(|owner| owner.carrier_zone())
+            .or_else(|| kernel.carrier_zone())?;
+        thread_key_in(carrier.zone(), record)
+    }
 }
 
 /// Resolve the Linux TID recorded on `record` in whichever zone owns it.
@@ -1493,70 +1535,18 @@ pub(crate) fn record_tid(
     owner: Option<&crate::el1_ipc::HostIpc>,
     record: RecordRef,
 ) -> Option<u32> {
-    let key = if let Some(zone) = zone_tables() {
-        thread_key_in(zone, record)?
-    } else {
-        let carrier = owner
-            .and_then(|owner| owner.carrier_zone())
-            .or_else(|| kernel.carrier_zone())?;
-        thread_key_in(carrier.zone(), record)?
-    };
+    let key = record_thread_key(kernel, owner, record)?;
     u32::try_from(key.tid.raw()).ok()
 }
 
-/// Check whether two live zone TIDs belong to the same address space (used to
-/// validate `/proc/<pid>/task/<tid>/...` pairs for ring-owned processes).
-pub(crate) fn records_share_mm(
-    kernel: &crate::kernel::Kernel,
-    owner: Option<&crate::el1_ipc::HostIpc>,
-    pid: u64,
-    tid: u64,
-) -> bool {
-    if pid == tid {
-        return true;
-    }
-    fn mm_of<Ctx: Copy + Send + Sync + zerocopy::FromZeros>(
-        zone: &carrick_sched_core::ZoneTables<Ctx>,
-        tid: u64,
-    ) -> Option<u64> {
-        for raw in 1..carrick_sched_core::ZONE_RECORDS as u32 {
-            let id = carrick_el1_abi::RecordId::from_raw(raw)?;
-            let rec = zone.record(id);
-            let claim = rec.claim();
-            if claim == carrick_el1_abi::Claim::Free
-                || matches!(claim, carrick_el1_abi::Claim::Retiring { .. })
-            {
-                continue;
-            }
-            let identity = rec.identity();
-            if identity.tid == tid && identity.serial != 0 {
-                return (identity.mm != 0).then_some(identity.mm);
-            }
-        }
-        None
-    }
-    if let Some(zone) = zone_tables() {
-        return mm_of(zone, pid).is_some_and(|mm| mm_of(zone, tid) == Some(mm));
-    }
-    let carrier = owner
-        .and_then(|owner| owner.carrier_zone())
-        .or_else(|| kernel.carrier_zone());
-    carrier.is_some_and(|carrier| {
-        mm_of(carrier.zone(), pid).is_some_and(|mm| mm_of(carrier.zone(), tid) == Some(mm))
-    })
-}
-
-fn retry_zone_observation<Ctx: Copy + Send + Sync + zerocopy::FromZeros>(
+fn retry_zone_query<Ctx: Copy + Send + Sync + zerocopy::FromZeros, T>(
     wait: &impl LockWait<Ctx>,
-    mut probe: impl FnMut() -> Result<
-        carrick_sched_core::ZoneSyscallObservation,
-        carrick_sched_core::ParkedSnapshotBusy,
-    >,
-) -> carrick_sched_core::ZoneSyscallObservation {
+    mut probe: impl FnMut() -> Result<T, carrick_sched_core::ParkedSnapshotBusy>,
+) -> T {
     let mut attempt = 0u32;
     loop {
         match probe() {
-            Ok(observation) => return observation,
+            Ok(value) => return value,
             Err(carrick_sched_core::ParkedSnapshotBusy) => {
                 let _ = wait.wait(attempt);
                 attempt = attempt.saturating_add(1);

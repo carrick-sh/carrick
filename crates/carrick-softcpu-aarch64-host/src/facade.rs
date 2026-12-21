@@ -4156,26 +4156,40 @@ impl carrick_el1_abi::ZoneNamespaceSource for SoftRetainedMetadata {
         &self,
         control_slot: u64,
         lifecycle_page: u64,
-    ) -> Option<carrick_el1_abi::ZoneNamespaceIds> {
-        let (control_ptr, _control_pin) =
-            self.pin_record::<carrick_el1_abi::ThreadControlSlot>(control_slot)?;
+    ) -> Result<Option<carrick_el1_abi::ZoneNamespaceIds>, carrick_el1_abi::ParkedSnapshotBusy>
+    {
+        if lifecycle_page == 0 {
+            return Ok(None);
+        }
+        let Some((control_ptr, _control_pin)) =
+            self.pin_record::<carrick_el1_abi::ThreadControlSlot>(control_slot)
+        else {
+            return Ok(None);
+        };
+        let Some((page_ptr, _page_pin)) =
+            self.pin_record::<carrick_el1_abi::ThreadLifecyclePage>(lifecycle_page)
+        else {
+            return Ok(None);
+        };
         // SAFETY: `pin_record` proved bounds, alignment, and retained backing
-        // for `control_ptr` (pinned by `_control_pin` or the retained EL1
-        // region), and `visible_tid` performs only an acquire atomic load.
-        let member = unsafe { control_ptr.as_ref() }
-            .visible_tid()
-            .and_then(core::num::NonZeroU32::new)?;
-        let group = (lifecycle_page != 0)
-            .then(|| {
-                let (page_ptr, _page_pin) =
-                    self.pin_record::<carrick_el1_abi::ThreadLifecyclePage>(lifecycle_page)?;
-                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
-                unsafe { page_ptr.as_ref() }
-                    .root_identity()
-                    .map(|id| id.pid())
-            })
-            .flatten();
-        Some(carrick_el1_abi::ZoneNamespaceIds { member, group })
+        // for `page_ptr` and `control_ptr` (pinned by `_page_pin`/`_control_pin`
+        // or the retained EL1 region), and the accessors perform only atomic loads.
+        let page = unsafe { page_ptr.as_ref() };
+        let control = unsafe { control_ptr.as_ref() };
+        let Some(namespace) = page.visible_namespace() else {
+            return Ok(None);
+        };
+        let Some(member) = control.visible_tid().and_then(core::num::NonZeroU32::new) else {
+            return Ok(None);
+        };
+        let group = page.root_identity().map(|id| id.pid());
+        let credentials = control.credentials()?;
+        Ok(Some(carrick_el1_abi::ZoneNamespaceIds {
+            namespace,
+            member,
+            group,
+            credentials,
+        }))
     }
 }
 
@@ -8579,15 +8593,13 @@ mod tests {
         assert!(boot_ctl.publish_visible_tid(41));
         assert_eq!(
             retained.record_namespace_ids(boot_ctl_va, 0),
-            Some(ZoneNamespaceIds {
-                member: core::num::NonZeroU32::new(41).unwrap(),
-                group: None,
-            })
+            Ok(None),
+            "missing lifecycle_page must fail closed"
         );
 
         // Reject out-of-bounds (below bootstrap metadata) and unaligned addresses.
-        assert_eq!(retained.record_namespace_ids(EL1_REGION_BASE, 0), None);
-        assert_eq!(retained.record_namespace_ids(boot_ctl_va + 1, 0), None);
+        assert_eq!(retained.record_namespace_ids(EL1_REGION_BASE, 0), Ok(None));
+        assert_eq!(retained.record_namespace_ids(boot_ctl_va + 1, 0), Ok(None));
 
         // Dynamic metadata extent (mapped via `RetainedMetadataMapper`).
         let dyn_len = core::mem::size_of::<ThreadLifecyclePage>()
@@ -8601,6 +8613,18 @@ mod tests {
         let ctl_off = core::mem::size_of::<ThreadLifecyclePage>()
             .next_multiple_of(core::mem::align_of::<ThreadControlSlot>());
         let ctl_va = page_va + ctl_off as u64;
+        let namespace = carrick_el1_abi::VisibleNamespace::new(
+            core::num::NonZeroU32::new(7).unwrap(),
+            core::num::NonZeroU32::new(1).unwrap(),
+        );
+        let creds = carrick_el1_abi::ZoneCredentials {
+            ruid: 1000,
+            euid: 1000,
+            suid: 1000,
+            rgid: 1000,
+            egid: 1000,
+            sgid: 1000,
+        };
         // SAFETY: `storage` is zeroed, page-aligned, and large enough for both
         // `ThreadLifecyclePage` at 0 and `ThreadControlSlot` at `ctl_off`.
         unsafe {
@@ -8617,24 +8641,30 @@ mod tests {
                 .cast::<ThreadControlSlot>()
                 .as_ref();
             assert!(ctl.publish_visible_tid(23));
+            // Without visible_namespace published, resolution fails closed.
+            assert_eq!(retained.record_namespace_ids(ctl_va, page_va), Ok(None));
+            assert!(page.publish_visible_namespace(namespace));
+            ctl.publish_credentials(creds);
         }
         assert_eq!(
             retained.record_namespace_ids(ctl_va, page_va),
-            Some(ZoneNamespaceIds {
+            Ok(Some(ZoneNamespaceIds {
+                namespace,
                 member: core::num::NonZeroU32::new(23).unwrap(),
                 group: core::num::NonZeroU32::new(10),
-            })
+                credentials: Some(creds),
+            }))
         );
         assert_eq!(
-            retained.record_namespace_ids(EL1_DYNAMIC_METADATA_BASE + 0x7000_0000, 0),
-            None
+            retained.record_namespace_ids(EL1_DYNAMIC_METADATA_BASE + 0x7000_0000, page_va),
+            Ok(None)
         );
 
         assert!(
             extent.try_retire().is_ok(),
             "retire unpinned dynamic extent"
         );
-        assert_eq!(retained.record_namespace_ids(ctl_va, page_va), None);
+        assert_eq!(retained.record_namespace_ids(ctl_va, page_va), Ok(None));
     }
 
     pub(in crate::facade) fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {

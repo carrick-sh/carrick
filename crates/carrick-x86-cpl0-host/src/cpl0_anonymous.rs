@@ -848,42 +848,60 @@ impl<M: CarrierMemoryIo> carrick_sched_core::CarrierZoneWake<carrick_sched_core:
         &self,
         control_slot: u64,
         lifecycle_page: u64,
-    ) -> Option<carrick_sched_core::ZoneNamespaceIds> {
-        let control_gpa = supervisor_storage_physical(
+    ) -> Result<Option<carrick_sched_core::ZoneNamespaceIds>, carrick_sched_core::ParkedSnapshotBusy>
+    {
+        if lifecycle_page == 0 {
+            return Ok(None);
+        }
+        let Some(control_gpa) = supervisor_storage_physical(
             &self.kernel_pod_storage,
             self.has_lifecycle_reserve,
             KernelVa::new(control_slot),
             size_of::<ThreadControlSlot>(),
             align_of::<ThreadControlSlot>(),
-        )?;
-        let control_ptr = self
+        ) else {
+            return Ok(None);
+        };
+        let Some(control_ptr) = self
             ._ram
-            .host_ptr(control_gpa.raw(), size_of::<ThreadControlSlot>())?;
+            .host_ptr(control_gpa.raw(), size_of::<ThreadControlSlot>())
+        else {
+            return Ok(None);
+        };
+        let Some(page_gpa) = supervisor_storage_physical(
+            &self.kernel_pod_storage,
+            self.has_lifecycle_reserve,
+            KernelVa::new(lifecycle_page),
+            size_of::<ThreadLifecyclePage>(),
+            align_of::<ThreadLifecyclePage>(),
+        ) else {
+            return Ok(None);
+        };
+        let Some(page_ptr) = self
+            ._ram
+            .host_ptr(page_gpa.raw(), size_of::<ThreadLifecyclePage>())
+        else {
+            return Ok(None);
+        };
         // SAFETY: `supervisor_storage_physical` verified alignment and bounds
-        // within retained supervisor storage inside `_ram`, and
-        // `ThreadControlSlot::visible_tid` performs only an acquire atomic load.
-        let member = unsafe { &*control_ptr.cast::<ThreadControlSlot>() }
-            .visible_tid()
-            .and_then(std::num::NonZeroU32::new)?;
-        let group = (lifecycle_page != 0)
-            .then(|| {
-                let page_gpa = supervisor_storage_physical(
-                    &self.kernel_pod_storage,
-                    self.has_lifecycle_reserve,
-                    KernelVa::new(lifecycle_page),
-                    size_of::<ThreadLifecyclePage>(),
-                    align_of::<ThreadLifecyclePage>(),
-                )?;
-                let page_ptr = self
-                    ._ram
-                    .host_ptr(page_gpa.raw(), size_of::<ThreadLifecyclePage>())?;
-                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
-                unsafe { &*page_ptr.cast::<ThreadLifecyclePage>() }
-                    .root_identity()
-                    .map(|id| id.pid())
-            })
-            .flatten();
-        Some(carrick_sched_core::ZoneNamespaceIds { member, group })
+        // within retained supervisor storage inside `_ram`, and the accessors
+        // perform only atomic loads.
+        let page = unsafe { &*page_ptr.cast::<ThreadLifecyclePage>() };
+        let control = unsafe { &*control_ptr.cast::<ThreadControlSlot>() };
+        let Some(namespace) = page.visible_namespace() else {
+            return Ok(None);
+        };
+        let Some(member) = control.visible_tid().and_then(std::num::NonZeroU32::new) else {
+            return Ok(None);
+        };
+        let group = page.root_identity().map(|id| id.pid());
+        let credentials = control.credentials()?;
+        Ok(Some(carrick_sched_core::ZoneNamespaceIds {
+            namespace,
+            member,
+            group,
+            credentials,
+        }))
     }
 }
 

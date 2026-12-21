@@ -968,6 +968,25 @@ impl PreparedContainerRoot {
             return Err(error);
         }
         container.bind_kernel(&kernel);
+        let container_namespace = container
+            .pid_region()
+            .and_then(|region| region.visible_domain())
+            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+        let _ = leader
+            .control_lease()
+            .lifecycle()
+            .publish_visible_namespace(container_namespace);
+        let leader_creds = resources.credentials();
+        leader
+            .control_slot()
+            .publish_credentials(carrick_sched_core::ZoneCredentials {
+                ruid: leader_creds.ruid().raw(),
+                euid: leader_creds.euid().raw(),
+                suid: leader_creds.suid().raw(),
+                rgid: leader_creds.rgid().raw(),
+                egid: leader_creds.egid().raw(),
+                sgid: leader_creds.sgid().raw(),
+            });
         kernel.observe_task_publication(&task, &leader, &shared, &resources, TaskRevision::INITIAL);
         state.publish_epoch();
         drop(containers);
@@ -2012,6 +2031,28 @@ impl Kernel {
         {
             fatal_bootstrap_identity("root identity already stamped");
         }
+        let root_namespace = container
+            .pid_region()
+            .and_then(|region| region.visible_domain())
+            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+        if !leader
+            .control_lease()
+            .lifecycle()
+            .publish_visible_namespace(root_namespace)
+        {
+            fatal_bootstrap_identity("root visible namespace already stamped");
+        }
+        let leader_creds = leader.resources().credentials();
+        leader
+            .control_slot()
+            .publish_credentials(carrick_sched_core::ZoneCredentials {
+                ruid: leader_creds.ruid().raw(),
+                euid: leader_creds.euid().raw(),
+                suid: leader_creds.suid().raw(),
+                rgid: leader_creds.rgid().raw(),
+                egid: leader_creds.egid().raw(),
+                sgid: leader_creds.sgid().raw(),
+            });
 
         let task_record = TaskRecord {
             task: Arc::clone(&task),
@@ -2431,6 +2472,29 @@ impl Kernel {
 
     pub fn container(&self, id: ContainerId) -> Option<Arc<Container>> {
         self.containers.lock().get(&id).map(Arc::clone)
+    }
+
+    /// Resolve the single live container owning `namespace`. Never falls back
+    /// to another container; returns `None` when none or more than one match.
+    pub fn container_for_visible_namespace(
+        &self,
+        namespace: carrick_el1_abi::VisibleNamespace,
+    ) -> Option<Arc<Container>> {
+        let containers = self.containers.lock();
+        let mut matched: Option<Arc<Container>> = None;
+        for container in containers.values() {
+            let domain = container
+                .pid_region()
+                .and_then(|region| region.visible_domain())
+                .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+            if domain == namespace {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(Arc::clone(container));
+            }
+        }
+        matched
     }
 
     pub fn container_count(&self) -> usize {

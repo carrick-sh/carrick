@@ -305,8 +305,19 @@ impl Kernel {
             // births keep their identity, uid credit and runtime custody.
             record.thread_pool.revoke_unused();
             thread.replace_resources(Arc::clone(&resources));
+            let published_creds = resources.credentials();
+            thread
+                .control_slot()
+                .publish_credentials(carrick_sched_core::ZoneCredentials {
+                    ruid: published_creds.ruid().raw(),
+                    euid: published_creds.euid().raw(),
+                    suid: published_creds.suid().raw(),
+                    rgid: published_creds.rgid().raw(),
+                    egid: published_creds.egid().raw(),
+                    sgid: published_creds.sgid().raw(),
+                });
             if thread.key().tid == LinuxTid::for_task_leader(task_id) {
-                task.replace_process_credentials(resources.credentials());
+                task.replace_process_credentials(published_creds);
             }
             self.observe_thread_publication(&thread, &resources, revision);
             // Observation only: `state` still owns the registry write guard.
