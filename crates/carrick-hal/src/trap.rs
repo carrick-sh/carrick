@@ -565,6 +565,8 @@ pub enum TrapError {
     OwnerForkRefused { errno: carrick_abi::LinuxErrno },
     #[error("production owner deferred Fork: {0:?}")]
     OwnerForkWait(carrick_el1_abi::PortalOwnerWait),
+    #[error("production owner deferred signal frame write: {0:?}")]
+    OwnerSignalWait(carrick_el1_abi::PortalOwnerWait),
     #[error("guest mapping size {0} does not fit this host")]
     MappingTooLarge(u64),
     #[error("guest mapping at 0x{guest_start:x} with size {mapped_size} overflows")]

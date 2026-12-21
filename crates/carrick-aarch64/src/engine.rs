@@ -3689,7 +3689,6 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             // (or absent) leaf until first touch. Commit host first touch when
             // the exact-MM root authorizes the write; unmapped holes stay closed.
             let absent_arena_first_touch = !prepared
-                && checked
                 && matches!(
                     access,
                     Some(carrick_mmu_core::aarch64::HostBufferAccess::Absent)
@@ -3724,7 +3723,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 && live.is_none_or(host_buffer_leaf_has_no_live_output)
                 && let Some(authority) = self.vm.frame_cow_authority()
             {
-                let permitted = if !checked {
+                let permitted = if !checked && !absent_arena_first_touch {
                     true
                 } else {
                     authority
@@ -4063,8 +4062,8 @@ fn host_buffer_leaf_has_no_live_output(leaf: u64) -> bool {
 fn prevalidate_host_write_page(
     live: Option<u64>,
     backend: impl FnOnce() -> bool,
-    untouched_root: impl FnOnce() -> bool,
-) -> bool {
+    untouched_root: impl FnOnce() -> Result<bool, carrick_el1_abi::PortalOwnerWait>,
+) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
     if live.is_some_and(|leaf| {
         host_buffer_leaf_has_no_live_output(leaf)
             || (carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private(leaf)
@@ -4072,20 +4071,20 @@ fn prevalidate_host_write_page(
                     leaf,
                     carrick_mmu_core::aarch64::LeafAccess::Write,
                 ))
-    }) && untouched_root()
+    }) && untouched_root()?
     {
-        return true;
+        return Ok(true);
     }
     if live.is_some_and(carrick_mmu_core::aarch64::terminal_descriptor_is_retired) {
-        return false;
+        return Ok(false);
     }
-    backend()
+    Ok(backend()
         && live.is_none_or(|leaf| {
             carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
                 leaf,
                 carrick_mmu_core::aarch64::LeafAccess::Write,
             )
-        })
+        }))
 }
 
 /// Serve unbacked copyout pages with one grant per maximal contiguous run,
@@ -5069,9 +5068,13 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         Ok(())
     }
 
-    fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
+    fn guest_range_is_writable(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
         let Some(end) = address.checked_add(length as u64) else {
-            return false;
+            return Ok(false);
         };
         let mut cursor = address;
         while cursor < end {
@@ -5086,29 +5089,35 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                         .protections()
                         .is_some_and(|p| p.range_write_denied(cursor, len))
             };
-            if !(prevalidate_host_write_page(live, backend_ok, || {
-                self.vm.frame_cow_authority().is_some_and(|authority| {
-                    authority
-                        .host_untouched_page_permits(
-                            cursor & !4095,
-                            carrick_mmu_core::aarch64::LeafAccess::Write,
-                        )
-                        .is_ok_and(|res| res == Ok(true))
-                })
-            }) || backend_ok()
-                && self.unowned_resident_fault_write_permitted(cursor & !4095) == Ok(true))
-            {
+            let untouched_ok = prevalidate_host_write_page(live, backend_ok, || {
+                let Some(authority) = self.vm.frame_cow_authority() else {
+                    return Ok(false);
+                };
+                match authority.host_untouched_page_permits(
+                    cursor & !4095,
+                    carrick_mmu_core::aarch64::LeafAccess::Write,
+                ) {
+                    Ok(res) => res,
+                    Err(_) => Ok(false),
+                }
+            })?;
+            let armed_ok = if !untouched_ok && backend_ok() {
+                self.unowned_resident_fault_write_permitted(cursor & !4095)?
+            } else {
+                false
+            };
+            if !(untouched_ok || armed_ok) {
                 carrick_observability::probes::guest_internal_write_fault(
                     cursor,
                     len as u64,
                     8,
                     &format!("root copyout prevalidation refused: live={live:x?}"),
                 );
-                return false;
+                return Ok(false);
             }
             cursor += len as u64;
         }
-        true
+        Ok(true)
     }
 
     fn prepare_host_write(&mut self, address: u64, length: usize) -> Result<(), MemoryError> {
@@ -8322,30 +8331,36 @@ mod tests {
     #[test]
     fn lazy_root_copyout_prevalidation_needs_no_host_mapping() {
         for leaf in [0, (1_u64 << 55) | 0x8000] {
-            assert!(prevalidate_host_write_page(Some(leaf), || false, || true));
-            assert!(!prevalidate_host_write_page(Some(leaf), || false, || false));
+            assert_eq!(
+                prevalidate_host_write_page(Some(leaf), || false, || Ok(true)),
+                Ok(true)
+            );
+            assert_eq!(
+                prevalidate_host_write_page(Some(leaf), || false, || Ok(false)),
+                Ok(false)
+            );
         }
     }
 
     #[test]
     fn prepared_root_copyout_prevalidation_keeps_the_leaf_permission_ceiling() {
         let prepared = (1_u64 << 56) | 0x8000 | (1 << 10) | (1 << 6);
-        assert!(prevalidate_host_write_page(
-            Some(prepared),
-            || false,
-            || true
-        ));
-        assert!(!prevalidate_host_write_page(
-            Some(prepared | (1 << 7)),
-            || false,
-            || true
-        ));
-        assert!(!prevalidate_host_write_page(Some(1), || false, || true));
-        assert!(!prevalidate_host_write_page(
-            Some((1_u64 << 55) | 0x8000),
-            || true,
-            || false
-        ));
+        assert_eq!(
+            prevalidate_host_write_page(Some(prepared), || false, || Ok(true)),
+            Ok(true)
+        );
+        assert_eq!(
+            prevalidate_host_write_page(Some(prepared | (1 << 7)), || false, || Ok(true)),
+            Ok(false)
+        );
+        assert_eq!(
+            prevalidate_host_write_page(Some(1), || false, || Ok(true)),
+            Ok(false)
+        );
+        assert_eq!(
+            prevalidate_host_write_page(Some((1_u64 << 55) | 0x8000), || true, || Ok(false)),
+            Ok(false)
+        );
     }
 
     /// Budget: a host copyout calls the grant service once per maximal
@@ -12536,7 +12551,10 @@ mod transfer_service_tests {
             engine.read_bytes_raw(page8_mincore_priv_ro, 64),
             Err(MemoryError::OutOfBounds { .. })
         ));
-        assert!(!engine.guest_range_is_writable(page8_mincore_priv_ro, 64));
+        assert_eq!(
+            engine.guest_range_is_writable(page8_mincore_priv_ro, 64),
+            Ok(false)
+        );
         assert!(matches!(
             engine.write_bytes_raw(page8_mincore_priv_ro, &[b'W'; 64]),
             Err(MemoryError::OutOfBounds { .. })
@@ -12562,7 +12580,10 @@ mod transfer_service_tests {
         );
         // Host copyout (read(2)) into an untouched armed RW page is admitted and
         // commits first touch before writing.
-        assert!(engine.guest_range_is_writable(page6_mincore_untouched, 64));
+        assert_eq!(
+            engine.guest_range_is_writable(page6_mincore_untouched, 64),
+            Ok(true)
+        );
         engine
             .write_bytes_raw(page6_mincore_untouched, &[b'R'; 64])
             .unwrap();
@@ -12591,7 +12612,10 @@ mod transfer_service_tests {
             engine.atomic_load_user_u32(page7_mincore_private_zero),
             Err(MemoryError::OutOfBounds { .. })
         ));
-        assert!(!engine.guest_range_is_writable(page7_mincore_private_zero, 64));
+        assert_eq!(
+            engine.guest_range_is_writable(page7_mincore_private_zero, 64),
+            Ok(false)
+        );
         assert!(matches!(
             engine.write_bytes_raw(page7_mincore_private_zero, &[b'W'; 64]),
             Err(MemoryError::OutOfBounds { .. })
@@ -13420,14 +13444,14 @@ mod transfer_service_tests {
         );
 
         // Unmapped SW_RETIRED hole must stay closed.
-        assert!(!engine.guest_range_is_writable(hole_page, 64));
+        assert_eq!(engine.guest_range_is_writable(hole_page, 64), Ok(false));
         assert!(matches!(
             engine.write_bytes_raw(hole_page, &[b'X'; 64]),
             Err(MemoryError::OutOfBounds { .. })
         ));
         // Fresh RW mapping reusing an SW_RETIRED arena page must prevalidate,
         // commit host first touch (clearing SW_RETIRED), and accept the write.
-        assert!(engine.guest_range_is_writable(reused_page, 64));
+        assert_eq!(engine.guest_range_is_writable(reused_page, 64), Ok(true));
         engine.write_bytes_raw(reused_page, &[b'G'; 64]).unwrap();
         assert_eq!(
             engine.read_bytes_raw(reused_page, 64).unwrap(),
@@ -14348,7 +14372,9 @@ mod transfer_service_tests {
         let mut root_bytes = vec![0u8; pt_size];
         let base_va = carrick_mem::memory::LINUX_MMAP_BASE;
         let armed_alt_page = base_va + 0x10000;
-        let retired_alt_page = base_va + 0x11000;
+        let armed_alt_page_hi = armed_alt_page + 0x1000;
+        let retired_alt_page = base_va + 0x12000;
+        let retired_alt_page_hi = retired_alt_page + 0x1000;
 
         let l0_idx = ((base_va >> 39) & 0x1ff) as usize;
         let l1_idx = ((base_va >> 30) & 0x1ff) as usize;
@@ -14375,29 +14401,37 @@ mod transfer_service_tests {
             l2_idx,
             (root_pa + 0x3000) | DESC_TABLE_OR_PAGE,
         );
-        write_desc(
-            &mut root_bytes,
-            0x3000,
-            ((armed_alt_page >> 12) & 0x1ff) as usize,
-            armed_alt_page | 0b10 | DESC_AF | DESC_AP_EL0,
-        );
-        write_desc(
-            &mut root_bytes,
-            0x3000,
-            ((retired_alt_page >> 12) & 0x1ff) as usize,
-            retired_alt_page | 0b10 | SW_RETIRED,
-        );
+        for p in [armed_alt_page, armed_alt_page_hi] {
+            write_desc(
+                &mut root_bytes,
+                0x3000,
+                ((p >> 12) & 0x1ff) as usize,
+                p | 0b10 | DESC_AF | DESC_AP_EL0,
+            );
+        }
+        for p in [retired_alt_page, retired_alt_page_hi] {
+            write_desc(
+                &mut root_bytes,
+                0x3000,
+                ((p >> 12) & 0x1ff) as usize,
+                p | 0b10 | SW_RETIRED,
+            );
+        }
 
         let mut backing = std::collections::BTreeMap::new();
-        backing.insert(armed_alt_page, vec![0u8; 4096]);
-        backing.insert(retired_alt_page, vec![0u8; 4096]);
         let mut armed = std::collections::BTreeMap::new();
-        armed.insert(
-            (armed_alt_page, access_key(LeafAccess::Write)),
-            ArmedFirstTouchAccess::LiveBacking,
-        );
         let mut untouched = std::collections::BTreeSet::new();
-        untouched.insert((retired_alt_page, access_key(LeafAccess::Write)));
+        for p in [armed_alt_page, armed_alt_page_hi] {
+            backing.insert(p, vec![0u8; 4096]);
+            armed.insert(
+                (p, access_key(LeafAccess::Write)),
+                ArmedFirstTouchAccess::LiveBacking,
+            );
+        }
+        for p in [retired_alt_page, retired_alt_page_hi] {
+            backing.insert(p, vec![0u8; 4096]);
+            untouched.insert((p, access_key(LeafAccess::Write)));
+        }
         let busy_armed = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let busy_untouched = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let protections = Arc::new(MemoryProtections::default());
@@ -14435,7 +14469,7 @@ mod transfer_service_tests {
             sa_restorer: 0x40_5678,
             pending_syscall_retval: None,
             interrupted_pc: Some(0x40_0000),
-            altstack: Some((alt_page, 4096)),
+            altstack: Some((alt_page, 8192)),
             saved_sigmask: 0,
             fault_siginfo: None,
             queued_siginfo: None,
@@ -14447,38 +14481,59 @@ mod transfer_service_tests {
             sigreturn_trampoline_base: 0x40_9000,
         };
 
-        // 1. Fresh untouched armed sigaltstack while root is Busy once.
+        // 1. Direct guest_range_is_writable on armed page: Busy once -> Err(wait), then Ok(true).
         busy_armed
             .lock()
             .unwrap()
             .insert((armed_alt_page, access_key(LeafAccess::Write)), 1);
-        match carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page)) {
-            Err(TrapError::SignalDeliveryFault) => {
-                panic!("armed sigaltstack Busy turned into SignalDeliveryFault (SIGSEGV)")
-            }
-            Ok(_) => panic!("expected wait on Busy armed sigaltstack"),
-            Err(_) => {}
-        }
-        let info = carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page))
-            .expect("retry on armed sigaltstack must succeed");
-        assert!(info.new_sp >= armed_alt_page && info.new_sp < armed_alt_page + 4096);
-        assert_eq!(engine.get_reg(Reg::Pc).unwrap(), 0x40_1234);
+        assert_eq!(
+            engine.guest_range_is_writable(armed_alt_page, 64),
+            Err(wait)
+        );
+        assert_eq!(engine.guest_range_is_writable(armed_alt_page, 64), Ok(true));
 
-        // 2. Fresh untouched SW_RETIRED sigaltstack while root is Busy once.
+        // 2. Direct guest_range_is_writable on untouched SW_RETIRED page: Busy once -> Err(wait), then Ok(true).
         busy_untouched
             .lock()
             .unwrap()
             .insert((retired_alt_page, access_key(LeafAccess::Write)), 1);
-        match carrick_hal::sigframe::build_sigframe(&mut engine, params(retired_alt_page)) {
-            Err(TrapError::SignalDeliveryFault) => {
-                panic!("untouched sigaltstack Busy turned into SignalDeliveryFault (SIGSEGV)")
+        assert_eq!(
+            engine.guest_range_is_writable(retired_alt_page, 64),
+            Err(wait)
+        );
+        assert_eq!(
+            engine.guest_range_is_writable(retired_alt_page, 64),
+            Ok(true)
+        );
+
+        // 3. Fresh untouched armed sigaltstack while root is Busy once.
+        busy_armed
+            .lock()
+            .unwrap()
+            .insert((armed_alt_page, access_key(LeafAccess::Write)), 1);
+        match carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page)).err() {
+            Some(TrapError::OwnerSignalWait(actual)) => assert_eq!(actual, wait),
+            other => panic!("expected OwnerSignalWait on armed sigaltstack Busy, got {other:?}"),
+        }
+        let info = carrick_hal::sigframe::build_sigframe(&mut engine, params(armed_alt_page))
+            .expect("retry on armed sigaltstack must succeed");
+        assert!(info.new_sp >= armed_alt_page && info.new_sp < armed_alt_page + 8192);
+        assert_eq!(engine.get_reg(Reg::Pc).unwrap(), 0x40_1234);
+
+        // 4. Fresh untouched SW_RETIRED sigaltstack while root is Busy once.
+        busy_untouched
+            .lock()
+            .unwrap()
+            .insert((retired_alt_page, access_key(LeafAccess::Write)), 1);
+        match carrick_hal::sigframe::build_sigframe(&mut engine, params(retired_alt_page)).err() {
+            Some(TrapError::OwnerSignalWait(actual)) => assert_eq!(actual, wait),
+            other => {
+                panic!("expected OwnerSignalWait on untouched sigaltstack Busy, got {other:?}")
             }
-            Ok(_) => panic!("expected wait on Busy untouched sigaltstack"),
-            Err(_) => {}
         }
         let info = carrick_hal::sigframe::build_sigframe(&mut engine, params(retired_alt_page))
             .expect("retry on untouched sigaltstack must succeed");
-        assert!(info.new_sp >= retired_alt_page && info.new_sp < retired_alt_page + 4096);
+        assert!(info.new_sp >= retired_alt_page && info.new_sp < retired_alt_page + 8192);
         assert_eq!(engine.get_reg(Reg::Pc).unwrap(), 0x40_1234);
     }
 }

@@ -918,10 +918,16 @@ pub trait GuestMemory {
 
     /// Whether every byte of `[address, address+length)` is currently guest-WRITABLE
     /// (used by signal delivery to detect an unwritable SA_ONSTACK alt-stack →
-    /// Linux force_sigsegv). Default: `true` (the in-memory backend models no
-    /// protection). The HVF backend overrides this.
-    fn guest_range_is_writable(&self, _address: u64, _length: usize) -> bool {
-        true
+    /// Linux force_sigsegv). Returns `Err(wait)` when the exact-MM root is
+    /// contended (`Busy`) so callers wait and re-probe instead of treating
+    /// contention as unwritable. Default: `Ok(true)` (the in-memory backend
+    /// models no protection).
+    fn guest_range_is_writable(
+        &self,
+        _address: u64,
+        _length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+        Ok(true)
     }
 
     /// Mark a guest range `PROT_NONE` (`no_access=true`) or accessible again

@@ -1373,6 +1373,9 @@ pub enum SynchronousFaultDelivery {
     Terminate(i32),
     /// Writing the guest signal frame faulted; Linux forces default `SIGSEGV`.
     DeliveryFault,
+    /// Writing the guest signal frame hit a contended exact-MM root; wait on
+    /// `wait` and re-run delivery without mutating signal state.
+    OwnerWait(carrick_el1_abi::PortalOwnerWait),
 }
 
 /// Error from [`deliver_synchronous_fault_to_owner`].
@@ -1450,9 +1453,7 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
     } else {
         None
     };
-    let saved_sigmask = dispatcher
-        .enter_signal_handler(context, this_tid, signum, action)
-        .raw();
+    let saved_sigmask = dispatcher.peek_signal_saved_mask(context, this_tid).raw();
     match trap.inject_signal(carrick_hal::SignalInjection {
         signum,
         handler: action.sa_handler,
@@ -1465,8 +1466,15 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
         queued_siginfo: None,
         restart_syscall: false,
     }) {
-        Ok(()) => Ok(SynchronousFaultDelivery::Injected),
-        Err(TrapError::SignalDeliveryFault) => Ok(SynchronousFaultDelivery::DeliveryFault),
+        Ok(()) => {
+            dispatcher.enter_signal_handler(context, this_tid, signum, action);
+            Ok(SynchronousFaultDelivery::Injected)
+        }
+        Err(TrapError::SignalDeliveryFault) => {
+            dispatcher.enter_signal_handler(context, this_tid, signum, action);
+            Ok(SynchronousFaultDelivery::DeliveryFault)
+        }
+        Err(TrapError::OwnerSignalWait(wait)) => Ok(SynchronousFaultDelivery::OwnerWait(wait)),
         Err(error) => Err(SynchronousFaultDeliveryError::Trap(error)),
     }
 }
