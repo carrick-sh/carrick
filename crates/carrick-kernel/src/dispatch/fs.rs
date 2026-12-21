@@ -295,6 +295,7 @@ pub(crate) mod lookup;
 mod mount;
 pub(crate) mod notify;
 mod open;
+pub(in crate::dispatch) use open::resolve_native_proc_syscall_stat;
 pub(in crate::dispatch) mod pathres;
 pub(crate) mod pipe;
 pub(crate) mod proc_synthetic;

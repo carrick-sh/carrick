@@ -414,6 +414,9 @@ pub enum SyntheticOrigin {
     /// `contents` is empty; a read renders the reader's address space, so
     /// only a reader with a task may serve it.
     ProcAddressSpace,
+    /// A `/proc/.../syscall` snapshot with mode `0o400` and the target's
+    /// effective `(uid, gid)` ownership (when published).
+    ProcSyscall { owner: Option<(NsUid, NsGid)> },
 }
 
 /// What a successful [`Vfs::open`] returns. Each variant carries just
@@ -825,6 +828,67 @@ pub struct SyntheticProcThread {
     pub cpus_allowed: carrick_hal::CpuAffinity,
 }
 
+/// Real, effective, and saved uid/gid triple checked by [`ProcAccess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcCredentials {
+    pub ruid: NsUid,
+    pub euid: NsUid,
+    pub suid: NsUid,
+    pub rgid: NsGid,
+    pub egid: NsGid,
+    pub sgid: NsGid,
+}
+
+/// Typed ptrace-level access decision for protected `/proc/<pid>/*` files
+/// (reusable by `/proc/<pid>/syscall` and foreign `mem`/`pagemap` refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcAccess {
+    Allow,
+    Deny,
+}
+
+impl ProcAccess {
+    /// Enforce the `PTRACE_MODE_REALCREDS` rule for `/proc`: allow within the
+    /// same thread group, when the caller's effective uid is 0, or when the
+    /// caller's real uid matches all of the target's real/effective/saved uids
+    /// and the caller's real gid matches all of the target's
+    /// real/effective/saved gids. Unpublished target credentials fail closed
+    /// (`Deny`) for non-root callers outside the thread group.
+    pub fn check_realcreds(
+        caller: ProcCredentials,
+        target: Option<ProcCredentials>,
+        same_thread_group: bool,
+    ) -> Self {
+        if same_thread_group || caller.euid.is_root() {
+            return Self::Allow;
+        }
+        let Some(target) = target else {
+            return Self::Deny;
+        };
+        if caller.ruid == target.ruid
+            && caller.ruid == target.euid
+            && caller.ruid == target.suid
+            && caller.rgid == target.rgid
+            && caller.rgid == target.egid
+            && caller.rgid == target.sgid
+        {
+            Self::Allow
+        } else {
+            Self::Deny
+        }
+    }
+}
+
+/// `/proc/.../syscall` snapshot paired with target ownership and thread-group
+/// membership so `ProcVfs::open` enforces [`ProcAccess`] and reports `0o400`
+/// owned by the target's effective `(uid, gid)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetProcSyscall {
+    pub syscall: SyntheticProcSyscall,
+    pub credentials: Option<ProcCredentials>,
+    pub same_thread_group: bool,
+}
+
 /// One thread's `/proc/<pid>/task/<tid>/syscall` snapshot (proc(5)).
 ///
 /// The syscall number is the guest ISA's native number (`NativeNr`, printed in
@@ -943,8 +1007,8 @@ pub struct OpenContext<'a> {
     pub processes: LazyField<'a, Option<Cow<'a, [SyntheticProcProcess]>>>,
     /// Exact record named by this open's `/proc/<pid>` component, if any.
     pub target_process: LazyField<'a, Option<SyntheticProcRecord>>,
-    /// Exact `/proc/.../syscall` snapshot for the thread named by this open, if any.
-    pub target_syscall: LazyField<'a, Option<SyntheticProcSyscall>>,
+    /// Exact `/proc/.../syscall` snapshot and credentials for the thread named by this open, if any.
+    pub target_syscall: LazyField<'a, Option<TargetProcSyscall>>,
     pub threads: LazyField<'a, Option<Cow<'a, [SyntheticProcThread]>>>,
     pub zombies: LazyField<'a, Option<Cow<'a, [SyntheticProcZombie]>>>,
     pub sysvipc_shm: LazyField<'a, Option<Cow<'a, str>>>,
@@ -1026,7 +1090,7 @@ impl<'a> OpenContext<'a> {
 
     /// `None` means this context has no lazy syscall snapshot provider;
     /// `Some(None)` means the provider ran and proved the thread absent.
-    pub fn target_syscall_lookup(&self) -> Option<Option<&SyntheticProcSyscall>> {
+    pub fn target_syscall_lookup(&self) -> Option<Option<&TargetProcSyscall>> {
         self.target_syscall.get().map(Option::as_ref)
     }
 

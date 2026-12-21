@@ -2000,6 +2000,30 @@ impl SyscallDispatcher {
                 {
                     return native_chdir_lookup(&fs, path);
                 }
+                if !path.is_empty()
+                    && let Ok(resolved) = fs.resolve_at_path(dirfd, path)
+                    && let Some(target) = crate::vfs::proc::parse_proc_syscall_target(&resolved)
+                {
+                    let kernel = Arc::clone(self.kernel_binding.read().kernel());
+                    return match super::fs::resolve_native_proc_syscall_stat(
+                        &kernel,
+                        Some(owner),
+                        waiter,
+                        target,
+                    ) {
+                        Some((uid, gid)) => {
+                            let record = super::StatRecord::synthetic_owned(
+                                &resolved,
+                                0,
+                                carrick_abi::LINUX_S_IFREG | 0o400,
+                                uid,
+                                gid,
+                            );
+                            Served::Reply(0, native_stat_bytes(header.op, &record))
+                        }
+                        None => Served::errno(carrick_abi::LINUX_ENOENT),
+                    };
+                }
                 match fs.path_stat_record_for(None, dirfd, path, flags) {
                     Ok(record) => Served::Reply(0, native_stat_bytes(header.op, &record)),
                     // A caller-relative synthetic answer: unrouted.
@@ -10057,30 +10081,158 @@ mod tests {
 
     #[test]
     fn native_open_proc_stat_matches_task_path_for_same_thread() {
-        let mut fixture = writable_fixture(Upper::Memory);
+        use carrick_sched_core::{
+            AffinitySource, CarrierZoneWake, ParkedContextWords, ParkedSnapshotBusy,
+            ThreadIdentity, ZoneCredentials, ZoneNamespaceIds, ZoneTables,
+        };
+        use std::collections::HashMap;
+        use std::num::NonZeroU32;
+
+        struct SingleZone {
+            zone: carrick_test_support::ZeroedBox<ZoneTables<ParkedContextWords>>,
+            visible: HashMap<(u64, u64), ZoneNamespaceIds>,
+        }
+        impl CarrierZoneWake<ParkedContextWords> for SingleZone {
+            fn zone(&self) -> &ZoneTables<ParkedContextWords> {
+                &self.zone
+            }
+            fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
+            fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                None
+            }
+            fn record_namespace_ids(
+                &self,
+                control_slot: u64,
+                lifecycle_page: u64,
+            ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy> {
+                Ok(self.visible.get(&(control_slot, lifecycle_page)).copied())
+            }
+        }
+
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let mut fixture = fixture_with_owner(
+            SyscallDispatcher::with_rootfs(rootfs),
+            Some(lower),
+            |context| context.kernel().ipc().unwrap(),
+        );
         let root = fixture.dispatcher.capture_one_task_context().unwrap();
         let pid = crate::namespace::pid::ns_visible_task_pid(root.task()).unwrap_or(1);
         let tid = crate::namespace::pid::ns_visible_thread_tid(root.thread()).unwrap_or(pid);
-        let authority = authority_of(&fixture.dispatcher);
+        let resources = super::super::resources::HostRootResources::capture(&root);
         let files = root.resources().files();
+        let namespace = root
+            .task()
+            .pid_ns_region()
+            .and_then(|region| region.visible_domain())
+            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+        // SAFETY: zero is the valid empty state of ZoneTables.
+        let zone = unsafe {
+            carrick_test_support::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
+        };
+        let root_id = zone
+            .alloc_record(ThreadIdentity {
+                tid: u64::try_from(root.thread().key().tid.raw()).unwrap(),
+                serial: root.thread().key().serial.raw(),
+                mm: root.shared().mm().id().raw(),
+                file_table: 0,
+                generation: 1,
+                affinity_source: AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 0x2010,
+                control_slot: 0x1010,
+            })
+            .expect("root zone record");
+        let root_wait_key = carrick_sched_core::object_wait::ObjectWaitKey::new(1, 1).expect("key");
+        zone.bind_object_wait(
+            root_wait_key,
+            &carrick_sched_core::ShortLockSpin,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+        )
+        .expect("bind root");
+        let root_guard = zone
+            .object_wait(
+                root_wait_key,
+                &carrick_sched_core::ShortLockSpin,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+            )
+            .expect("lock root");
+        root_guard
+            .park(
+                root_guard.snapshot(),
+                root_id,
+                carrick_sched_core::object_wait::OperationToken::new(1, 2).expect("token"),
+            )
+            .expect("park root");
+        let mut root_effects = carrick_sched_core::WakeEffects::default();
+        root_guard
+            .notify_object(carrick_el1_abi::SlotId::new(0), &mut root_effects)
+            .expect("notify root");
+        drop(root_guard);
+        let root_ref = zone.record_ref(root_id);
+        let mut visible = HashMap::new();
+        visible.insert(
+            (0x1010, 0x2010),
+            ZoneNamespaceIds {
+                namespace,
+                member: NonZeroU32::new(tid).unwrap(),
+                group: NonZeroU32::new(pid),
+                credentials: Some(ZoneCredentials {
+                    ruid: 0,
+                    euid: 0,
+                    suid: 0,
+                    rgid: 0,
+                    egid: 0,
+                    sgid: 0,
+                }),
+            },
+        );
+        assert!(
+            fixture
+                .owner
+                .bind_carrier_zone(Arc::new(SingleZone { zone, visible }))
+                .is_ok()
+        );
 
         let read_native = |fixture: &Fixture, path: &[u8]| -> Vec<u8> {
-            let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+            let mut open_rec = record(
+                fixture.table,
+                HostFileOp::Openat,
+                FDCWD,
+                [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+                path,
+                0,
+            );
+            fixture
+                .dispatcher
+                .serve_host_root_file(&resources, &mut open_rec, Some(root_ref))
+                .expect("serve openat");
+            let fd = host_file::reply(&open_rec).expect("open reply").result;
             let name = String::from_utf8_lossy(path);
             assert!(fd >= 0, "native open {name} failed: {fd}");
-            let (read, bytes) = fixture.result(
-                None,
-                record(
-                    fixture.table,
-                    HostFileOp::Read,
-                    fd as i32,
-                    [0; 4],
-                    &[],
-                    4096,
-                ),
+            let mut read_rec = record(
+                fixture.table,
+                HostFileOp::Read,
+                fd as i32,
+                [0; 4],
+                &[],
+                4096,
             );
-            assert_eq!(read as usize, bytes.len(), "{name}: read length");
-            bytes
+            fixture
+                .dispatcher
+                .serve_host_root_file(&resources, &mut read_rec, Some(root_ref))
+                .expect("serve read");
+            let reply = host_file::reply(&read_rec).expect("read reply");
+            assert_eq!(
+                reply.result as usize,
+                reply.output.len(),
+                "{name}: read length"
+            );
+            reply.output.to_vec()
         };
         let read_task = |dispatcher: &mut SyscallDispatcher, path_nul: &[u8]| -> Vec<u8> {
             let fd = root_openat(dispatcher, path_nul, carrick_abi::LINUX_O_RDONLY);
@@ -10118,11 +10270,37 @@ mod tests {
             path_nul.push(0);
             let native_bytes = read_native(&fixture, path.as_bytes());
             let task_bytes = read_task(&mut fixture.dispatcher, &path_nul);
+            let native_str = String::from_utf8(native_bytes).expect("utf-8 native stat");
+            let task_str = String::from_utf8(task_bytes).expect("utf-8 task stat");
+            let (native_head, native_tail) = native_str.rsplit_once(") ").expect("native comm");
+            let (task_head, task_tail) = task_str.rsplit_once(") ").expect("task comm");
             assert_eq!(
-                String::from_utf8_lossy(&native_bytes),
-                String::from_utf8_lossy(&task_bytes),
-                "{path} must match identically between OpenSink::Native and OpenSink::Task"
+                native_head, task_head,
+                "{path} header must match identically between OpenSink::Native and OpenSink::Task"
             );
+            let native_fields: Vec<&str> = native_tail.trim_end().split(' ').collect();
+            let task_fields: Vec<&str> = task_tail.trim_end().split(' ').collect();
+            assert_eq!(native_fields.len(), task_fields.len(), "{path} field count");
+            for (idx, (n, t)) in native_fields.iter().zip(task_fields.iter()).enumerate() {
+                // Fields 14 (utime) and 15 (stime) are indices 11 and 12 after ") "
+                // and may advance monotonically between the two reads.
+                if idx == 11 || idx == 12 {
+                    let n_val: u64 = n.parse().expect("native cpu tick");
+                    let t_val: u64 = t.parse().expect("task cpu tick");
+                    assert!(
+                        t_val >= n_val,
+                        "{path} field {} regressed: {n} -> {t}",
+                        idx + 3
+                    );
+                } else {
+                    assert_eq!(
+                        n,
+                        t,
+                        "{path} field {} mismatch: native={native_str:?} task={task_str:?}",
+                        idx + 3
+                    );
+                }
+            }
         }
     }
 
@@ -10130,8 +10308,8 @@ mod tests {
     fn native_open_proc_syscall_distinguishes_two_live_mms_and_retires_gone_pid() {
         use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
         use carrick_sched_core::{
-            AffinitySource, CarrierZoneWake, ParkedContextWords, ShortLockSpin, ThreadIdentity,
-            ZoneNamespaceIds, ZoneTables,
+            AffinitySource, CarrierZoneWake, ParkedContextWords, ParkedSnapshotBusy, ShortLockSpin,
+            ThreadIdentity, ZoneCredentials, ZoneNamespaceIds, ZoneTables,
         };
         use std::collections::HashMap;
         use std::num::NonZeroU32;
@@ -10152,8 +10330,8 @@ mod tests {
                 &self,
                 control_slot: u64,
                 lifecycle_page: u64,
-            ) -> Option<ZoneNamespaceIds> {
-                self.visible.get(&(control_slot, lifecycle_page)).copied()
+            ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy> {
+                Ok(self.visible.get(&(control_slot, lifecycle_page)).copied())
             }
         }
 
@@ -10183,9 +10361,20 @@ mod tests {
             lifecycle_page: page,
             control_slot: ctl,
         };
+        let root_creds = ZoneCredentials {
+            ruid: 0,
+            euid: 0,
+            suid: 0,
+            rgid: 0,
+            egid: 0,
+            sgid: 0,
+        };
+        let ns = carrick_el1_abi::VisibleNamespace::unmapped();
         let vis = |id: u32| ZoneNamespaceIds {
+            namespace: ns,
             member: NonZeroU32::new(id).unwrap(),
             group: NonZeroU32::new(id),
+            credentials: Some(root_creds),
         };
 
         // Process A (MM 101, visible pid/tid 10): parked in futex.
@@ -10284,6 +10473,50 @@ mod tests {
         drop(c_guard);
         let c_ref = zone.record_ref(c_id);
 
+        // Process D (MM 404, visible pid/tid 40): unprivileged uid/gid 1000, running.
+        let d_key = ObjectWaitKey::new(12, 1).expect("object key D");
+        zone.bind_object_wait(d_key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .expect("bind D");
+        let d_guard = zone
+            .object_wait(d_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("object wait D");
+        let d_id = zone
+            .alloc_record(make_id(404, 4004, 44, 0x1040, 0x2040))
+            .expect("record D");
+        d_guard
+            .park(
+                d_guard.snapshot(),
+                d_id,
+                OperationToken::new(3, 2).expect("token D"),
+            )
+            .expect("park D");
+        let mut d_effects = carrick_sched_core::WakeEffects::default();
+        d_guard
+            .notify_object(carrick_el1_abi::SlotId::new(0), &mut d_effects)
+            .expect("notify D to Queued/Running");
+        drop(d_guard);
+        visible.insert(
+            (0x1040, 0x2040),
+            ZoneNamespaceIds {
+                namespace: ns,
+                member: NonZeroU32::new(40).unwrap(),
+                group: NonZeroU32::new(40),
+                credentials: Some(ZoneCredentials {
+                    ruid: 1000,
+                    euid: 1000,
+                    suid: 1000,
+                    rgid: 1000,
+                    egid: 1000,
+                    sgid: 1000,
+                }),
+            },
+        );
+        let d_ref = zone.record_ref(d_id);
+
         let carrier = Arc::new(MappedCarrierZone { zone, visible });
         let carrier_handle = Arc::clone(&carrier);
         assert!(fixture.owner.bind_carrier_zone(carrier).is_ok());
@@ -10333,6 +10566,47 @@ mod tests {
             open_as_c(b"/proc/10/task/20/syscall"),
             Err(carrick_abi::LINUX_ENOENT.guest_retval()),
             "cross-MM /proc/<pidA>/task/<tidB>/syscall must be ENOENT"
+        );
+        // Non-root caller D (1000:1000) cannot open root-owned /proc/10/task/10/syscall,
+        // and statx reports 0400 owned by 0:0.
+        let mut d_open = record(
+            fixture.table,
+            HostFileOp::Openat,
+            FDCWD,
+            [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+            b"/proc/10/task/10/syscall",
+            0,
+        );
+        fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut d_open, Some(d_ref))
+            .expect("serve non-root openat");
+        assert_eq!(
+            host_file::reply(&d_open).expect("non-root reply").result,
+            carrick_abi::LINUX_EACCES.guest_retval(),
+            "non-root /proc/<root>/syscall must fail with EACCES"
+        );
+        let mut statx_rec = record(
+            fixture.table,
+            HostFileOp::Statx,
+            FDCWD,
+            [0xfff, 0, 0, 0],
+            b"/proc/10/task/10/syscall",
+            std::mem::size_of::<carrick_abi::LinuxStatx>(),
+        );
+        fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut statx_rec, Some(d_ref))
+            .expect("serve statx");
+        let statx_reply = host_file::reply(&statx_rec).expect("statx reply");
+        assert_eq!(statx_reply.result, 0);
+        let stx_mode = u16::from_le_bytes(statx_reply.output[0x1c..0x1e].try_into().unwrap());
+        let stx_uid = u32::from_le_bytes(statx_reply.output[0x14..0x18].try_into().unwrap());
+        let stx_gid = u32::from_le_bytes(statx_reply.output[0x18..0x1c].try_into().unwrap());
+        assert_eq!(
+            (stx_mode & 0o7777, stx_uid, stx_gid),
+            (0o400, 0, 0),
+            "statx must report mode 0400 owned by target euid:egid"
         );
         assert_eq!(
             open_as_c(b"/proc/999/syscall"),
@@ -10402,7 +10676,8 @@ mod tests {
         use carrick_el1_abi::record_el1_region_host_ptr;
         use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
         use carrick_sched_core::{
-            AffinitySource, ShortLockSpin, ThreadIdentity, ZoneNamespaceIds, ZoneNamespaceSource,
+            AffinitySource, ParkedSnapshotBusy, ShortLockSpin, ThreadIdentity, ZoneCredentials,
+            ZoneNamespaceIds, ZoneNamespaceSource,
         };
         use std::collections::HashMap;
         use std::num::NonZeroU32;
@@ -10413,8 +10688,8 @@ mod tests {
                 &self,
                 control_slot: u64,
                 lifecycle_page: u64,
-            ) -> Option<ZoneNamespaceIds> {
-                self.0.get(&(control_slot, lifecycle_page)).copied()
+            ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy> {
+                Ok(self.0.get(&(control_slot, lifecycle_page)).copied())
             }
         }
 
@@ -10449,9 +10724,24 @@ mod tests {
             lifecycle_page: page,
             control_slot: ctl,
         };
+        let root_ns = root
+            .task()
+            .pid_ns_region()
+            .and_then(|region| region.visible_domain())
+            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+        let root_creds = ZoneCredentials {
+            ruid: 0,
+            euid: 0,
+            suid: 0,
+            rgid: 0,
+            egid: 0,
+            sgid: 0,
+        };
         let vis = |member: u32, group: u32| ZoneNamespaceIds {
+            namespace: root_ns,
             member: NonZeroU32::new(member).unwrap(),
             group: NonZeroU32::new(group),
+            credentials: Some(root_creds),
         };
 
         // Match production: `settle_zone_exit` -> `ZoneTables::release_current`
@@ -10738,8 +11028,8 @@ mod tests {
         use carrick_kernel_arena::arena::KernelArena;
         use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
         use carrick_sched_core::{
-            AffinitySource, CarrierZoneWake, ParkedContextWords, ShortLockSpin, ThreadIdentity,
-            ZoneNamespaceIds, ZoneTables,
+            AffinitySource, CarrierZoneWake, ParkedContextWords, ParkedSnapshotBusy, ShortLockSpin,
+            ThreadIdentity, ZoneCredentials, ZoneNamespaceIds, ZoneTables,
         };
         use std::collections::HashMap;
         use std::num::NonZeroU32;
@@ -10760,8 +11050,8 @@ mod tests {
                 &self,
                 control_slot: u64,
                 lifecycle_page: u64,
-            ) -> Option<ZoneNamespaceIds> {
-                self.visible.get(&(control_slot, lifecycle_page)).copied()
+            ) -> Result<Option<ZoneNamespaceIds>, ParkedSnapshotBusy> {
+                Ok(self.visible.get(&(control_slot, lifecycle_page)).copied())
             }
         }
 
@@ -10830,9 +11120,28 @@ mod tests {
             lifecycle_page: page,
             control_slot: ctl,
         };
-        let vis = |id: u32| ZoneNamespaceIds {
+        let alpha_ns = alpha
+            .pid_region()
+            .and_then(|region| region.visible_domain())
+            .expect("alpha visible namespace domain");
+        let beta_ns = beta
+            .pid_region()
+            .and_then(|region| region.visible_domain())
+            .expect("beta visible namespace domain");
+        assert_ne!(alpha_ns, beta_ns);
+        let root_creds = ZoneCredentials {
+            ruid: 0,
+            euid: 0,
+            suid: 0,
+            rgid: 0,
+            egid: 0,
+            sgid: 0,
+        };
+        let vis = |namespace: carrick_el1_abi::VisibleNamespace, id: u32| ZoneNamespaceIds {
+            namespace,
             member: NonZeroU32::new(id).unwrap(),
             group: NonZeroU32::new(id),
+            credentials: Some(root_creds),
         };
         let park_futex = |mm: u64,
                           tid: u64,
@@ -10853,7 +11162,8 @@ mod tests {
             unsafe {
                 let ctx = zone.record(id).ctx_mut();
                 let mut words = ParkedContextWords::ZERO;
-                words.frame[..15].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nr, 0, 0, a1, a0]);
+                words.frame[..15]
+                    .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nr, 0, 0, a1, a0]);
                 words.frame[15] = pc;
                 words.frame[18] = sp;
                 *ctx = words;
@@ -10879,7 +11189,7 @@ mod tests {
             0x7f00_2000,
             0x40_2000,
         );
-        visible.insert((0x2010, 0x3010), vis(1));
+        visible.insert((0x2010, 0x3010), vis(beta_ns, 1));
 
         // Allocate Alpha's init (visible pid 1) SECOND.
         let alpha_ref = park_futex(
@@ -10894,7 +11204,7 @@ mod tests {
             0x7f00_1000,
             0x40_1000,
         );
-        visible.insert((0x1010, 0x3020), vis(1));
+        visible.insert((0x1010, 0x3020), vis(alpha_ns, 1));
 
         // Allocate a Beta-only child (visible pid 42) that does not exist in Alpha.
         let beta_child_key = ObjectWaitKey::new(42, 1).expect("beta child key");
@@ -10910,13 +11220,12 @@ mod tests {
         let beta_child_id = zone
             .alloc_record(make_id(beta_mm + 1, 9042, 9042, 0x2042, 0x3042))
             .expect("alloc beta child");
-        visible.insert((0x2042, 0x3042), vis(42));
+        visible.insert((0x2042, 0x3042), vis(beta_ns, 42));
         // SAFETY: exclusively owned unpublished record before park publication.
         unsafe {
             let ctx = zone.record(beta_child_id).ctx_mut();
             let mut words = ParkedContextWords::ZERO;
-            words.frame[..15]
-                .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 35, 0, 0, 0, 0x3333]);
+            words.frame[..15].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 35, 0, 0, 0, 0x3333]);
             words.frame[15] = 0x40_3000;
             words.frame[18] = 0x7f00_3000;
             *ctx = words;

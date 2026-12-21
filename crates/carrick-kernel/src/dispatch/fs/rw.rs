@@ -1575,7 +1575,9 @@ impl<'a> FsView<'a> {
                 OpenDescription::SyntheticFile {
                     contents,
                     offset,
-                    origin: carrick_vfs::SyntheticOrigin::Blob,
+                    origin:
+                        carrick_vfs::SyntheticOrigin::Blob
+                        | carrick_vfs::SyntheticOrigin::ProcSyscall { .. },
                     ..
                 } => {
                     let remaining: &[u8] = contents.get(*offset..).unwrap_or(&[]);

@@ -187,6 +187,21 @@ pub struct LoadSegment {
     pub perms: SegmentPerms,
 }
 
+/// Slice the file bytes backing `segment`. A segment with no file bytes
+/// (`p_filesz == 0`, all `.bss`) reads nothing from the file, so its
+/// `p_offset` is not a file range; GNU ld places such a segment at its
+/// page-congruent position, which may lie past EOF of a small static image
+/// (#4274's fixture: `p_offset 0xfff0` in a 7,008-byte file).
+pub fn segment_file_bytes<'a>(file: &'a [u8], segment: &LoadSegment) -> Option<&'a [u8]> {
+    let file_size = usize::try_from(segment.file_size).ok()?;
+    if file_size == 0 {
+        return Some(&[]);
+    }
+    let file_offset = usize::try_from(segment.file_offset).ok()?;
+    let file_end = file_offset.checked_add(file_size)?;
+    file.get(file_offset..file_end)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ::serde::Serialize)]
 pub struct SegmentPerms {
     pub read: bool,

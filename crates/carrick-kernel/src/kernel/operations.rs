@@ -560,6 +560,28 @@ impl ForkReservation {
         {
             return Err(KernelOperationError::IdentityObjectMissing);
         }
+        let child_namespace = child
+            .pid_ns_region()
+            .and_then(|region| region.visible_domain())
+            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+        if !leader
+            .control_lease()
+            .lifecycle()
+            .publish_visible_namespace(child_namespace)
+        {
+            return Err(KernelOperationError::IdentityObjectMissing);
+        }
+        let child_creds = child_resources.credentials();
+        leader
+            .control_slot()
+            .publish_credentials(carrick_sched_core::ZoneCredentials {
+                ruid: child_creds.ruid().raw(),
+                euid: child_creds.euid().raw(),
+                suid: child_creds.suid().raw(),
+                rgid: child_creds.rgid().raw(),
+                egid: child_creds.egid().raw(),
+                sgid: child_creds.sgid().raw(),
+            });
         check_failpoint(self.failpoint, KernelFailpoint::AfterObjects)?;
         check_failpoint(self.failpoint, KernelFailpoint::AfterBackendPrepare)?;
         let (start_wait, start_release) = ChildStartWait::pair();

@@ -681,6 +681,26 @@ impl<'a> FsView<'a> {
                         Ok(proc_ctx) => proc_ctx,
                         Err(busy) => return Ok(PathLookup::owner_busy(resolved, busy)),
                     };
+                    if let Some(target) = crate::vfs::proc::parse_proc_syscall_target(&resolved) {
+                        let Some((uid, gid)) = super::open::resolve_task_proc_syscall_stat(
+                            context,
+                            self.hvpatch_process().as_deref(),
+                            target,
+                        ) else {
+                            return Err(LINUX_ENOENT);
+                        };
+                        return Ok(PathLookup {
+                            resolved_path: resolved.clone(),
+                            fast_path: FastPathKind::None,
+                            target: LookupTarget::Stat(StatRecord::synthetic_owned(
+                                &resolved,
+                                0,
+                                LINUX_S_IFREG | 0o400,
+                                uid,
+                                gid,
+                            )),
+                        });
+                    }
                     if let Some(contents) = crate::vfs::proc::synthetic_file(&resolved, &proc_ctx) {
                         return Ok(PathLookup {
                             resolved_path: resolved.clone(),

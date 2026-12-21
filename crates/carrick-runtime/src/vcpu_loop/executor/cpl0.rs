@@ -156,6 +156,23 @@ pub(crate) fn load_prepared_root<C: carrick_x86_cpl0_host::cpl0_boot::Production
             })?,
         },
     )?;
+    let root_namespace = root_context
+        .task()
+        .pid_ns_region()
+        .and_then(|region| region.visible_domain())
+        .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
+    let root_creds = root_context.resources().credentials();
+    machine.custody_mut().publish_initial_proc_identity(
+        root_namespace,
+        carrick_sched_core::ZoneCredentials {
+            ruid: root_creds.ruid().raw(),
+            euid: root_creds.euid().raw(),
+            suid: root_creds.suid().raw(),
+            rgid: root_creds.rgid().raw(),
+            egid: root_creds.egid().raw(),
+            sgid: root_creds.sgid().raw(),
+        },
+    )?;
     let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
         address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
         data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),

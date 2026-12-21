@@ -516,54 +516,68 @@ impl carrick_sched_core::ZoneNamespaceSource for CarrierMetadataAccess {
         &self,
         control_slot: u64,
         lifecycle_page: u64,
-    ) -> Option<carrick_sched_core::ZoneNamespaceIds> {
-        if self.carrier.custody.live_generation() != Some(self.generation) {
-            return None;
+    ) -> Result<Option<carrick_sched_core::ZoneNamespaceIds>, carrick_sched_core::ParkedSnapshotBusy>
+    {
+        if lifecycle_page == 0 {
+            return Ok(None);
         }
-        let region = retained_abi_region(&self.carrier.custody)?;
-        let (control_ptr, _control_pin) =
+        if self.carrier.custody.live_generation() != Some(self.generation) {
+            return Ok(None);
+        }
+        let Some(region) = retained_abi_region(&self.carrier.custody) else {
+            return Ok(None);
+        };
+        let Ok((control_ptr, _control_pin)) =
             native_service::retain_ring_record::<carrick_el1_abi::ThreadControlSlot>(
                 &self.carrier.custody,
                 region,
                 carrick_guest_arch::KernelVa::new(control_slot),
             )
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         if !control_ptr.as_ptr().is_aligned()
             || self.carrier.custody.live_generation() != Some(self.generation)
         {
-            return None;
+            return Ok(None);
+        }
+        let Ok((page_ptr, _page_pin)) =
+            native_service::retain_ring_record::<carrick_el1_abi::ThreadLifecyclePage>(
+                &self.carrier.custody,
+                region,
+                carrick_guest_arch::KernelVa::new(lifecycle_page),
+            )
+        else {
+            return Ok(None);
+        };
+        if !page_ptr.as_ptr().is_aligned()
+            || self.carrier.custody.live_generation() != Some(self.generation)
+        {
+            return Ok(None);
         }
         // SAFETY: `retain_ring_record` proved bounds and retained backing for
-        // `control_ptr` (held live by `_control_pin` or the retained ABI
-        // region), alignment was verified above, and `visible_tid` does only
-        // an acquire atomic load.
-        let member = unsafe { control_ptr.as_ref() }
-            .visible_tid()
-            .and_then(core::num::NonZeroU32::new)?;
-        let group = (lifecycle_page != 0)
-            .then(|| {
-                let (page_ptr, _page_pin) =
-                    native_service::retain_ring_record::<carrick_el1_abi::ThreadLifecyclePage>(
-                        &self.carrier.custody,
-                        region,
-                        carrick_guest_arch::KernelVa::new(lifecycle_page),
-                    )
-                    .ok()?;
-                if !page_ptr.as_ptr().is_aligned()
-                    || self.carrier.custody.live_generation() != Some(self.generation)
-                {
-                    return None;
-                }
-                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
-                unsafe { page_ptr.as_ref() }
-                    .root_identity()
-                    .map(|id| id.pid())
-            })
-            .flatten();
+        // `page_ptr` and `control_ptr` (held live by `_page_pin`/`_control_pin`
+        // or the retained ABI region), alignment was verified above, and the
+        // accessors perform only atomic loads.
+        let page = unsafe { page_ptr.as_ref() };
+        let control = unsafe { control_ptr.as_ref() };
+        let Some(namespace) = page.visible_namespace() else {
+            return Ok(None);
+        };
+        let Some(member) = control.visible_tid().and_then(core::num::NonZeroU32::new) else {
+            return Ok(None);
+        };
+        let group = page.root_identity().map(|id| id.pid());
+        let credentials = control.credentials()?;
         if self.carrier.custody.live_generation() != Some(self.generation) {
-            return None;
+            return Ok(None);
         }
-        Some(carrick_sched_core::ZoneNamespaceIds { member, group })
+        Ok(Some(carrick_sched_core::ZoneNamespaceIds {
+            namespace,
+            member,
+            group,
+            credentials,
+        }))
     }
 }
 

@@ -77,8 +77,9 @@ use crate::memory::{
 use carrick_vfs::{
     DirEnt, EntryKind, FsCaller, FsNetworkInterface, FsNetworkView, GuestMemoryRange,
     GuestReportedArch, LazyField, Metadata, OpenContext, OpenContextMemorySnapshot, OpenFlags,
-    ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess, SyntheticProcRecord,
-    SyntheticProcSyscall, SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
+    ProcAccess, ProcCredentials, ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess,
+    SyntheticProcRecord, SyntheticProcSyscall, SyntheticProcThread, SyntheticProcZombie, Vfs,
+    VfsError, VfsHandle,
 };
 
 /// Minimal live state needed by synthetic `/proc` renderers.
@@ -996,12 +997,40 @@ pub(crate) fn is_proc_self_pagemap_path(path: &str, self_pid: u32) -> bool {
 /// `/proc/<pid>/{mem,pagemap}` is a live view of its address space, every
 /// other synthetic file a blob. The description carries this origin, so a
 /// reader decides by type, never by re-reading the path.
+fn caller_proc_credentials(ctx: &OpenContext<'_>) -> ProcCredentials {
+    ProcCredentials {
+        ruid: ctx.ruid,
+        euid: ctx.euid,
+        suid: ctx.suid,
+        rgid: ctx.rgid,
+        egid: ctx.egid,
+        sgid: ctx.sgid,
+    }
+}
+
+fn proc_syscall_origin(path: &str, ctx: &OpenContext<'_>) -> carrick_vfs::SyntheticOrigin {
+    let owner = match ctx.target_syscall_lookup() {
+        Some(Some(target)) => target.credentials.map(|c| (c.euid, c.egid)),
+        _ if matches!(
+            parse_proc_syscall_target(path),
+            Some(ProcSyscallTarget::SelfLeader | ProcSyscallTarget::ThreadSelf)
+        ) =>
+        {
+            Some((ctx.euid, ctx.egid))
+        }
+        _ => None,
+    };
+    carrick_vfs::SyntheticOrigin::ProcSyscall { owner }
+}
+
 fn synthetic_origin_for_open(path: &str, ctx: &OpenContext<'_>) -> carrick_vfs::SyntheticOrigin {
     let normalized = normalize_self_pid_path(path, ctx);
     let path = normalized.as_ref();
     let self_pid = context_self_pid(ctx);
     if is_proc_self_mem_path(path, self_pid) || is_proc_self_pagemap_path(path, self_pid) {
         carrick_vfs::SyntheticOrigin::ProcAddressSpace
+    } else if parse_proc_syscall_target(path).is_some() {
+        proc_syscall_origin(path, ctx)
     } else {
         carrick_vfs::SyntheticOrigin::Blob
     }
@@ -1115,7 +1144,7 @@ pub(crate) fn synthetic_file_for_open(path: &str, ctx: &OpenContext<'_>) -> Opti
         "/proc/self/status" => Some(synthetic_proc_self_status(ctx).into_bytes()),
         // A running/on-CPU task: syscall reports "running", wchan 0 (no newline).
         "/proc/self/syscall" => match ctx.target_syscall_lookup() {
-            Some(lookup) => lookup.map(|syscall| proc_syscall_line(*syscall).into_bytes()),
+            Some(lookup) => lookup.map(|entry| proc_syscall_line(entry.syscall).into_bytes()),
             None => Some(b"running\n".to_vec()),
         },
         "/proc/self/timerslack_ns" => {
@@ -2498,9 +2527,14 @@ impl Vfs for ProcVfs {
                         && matches!(rest, "oom_score" | "oom_adj" | "oom_score_adj")
                 });
         if !liveness_scoped && synthetic_file_for_open(path, &OpenContext::default()).is_some() {
+            let mode = if parse_proc_syscall_target(path).is_some() {
+                0o400
+            } else {
+                0o444
+            };
             return Ok(Metadata {
                 kind: EntryKind::File,
-                mode: 0o444,
+                mode,
                 size: 0,
                 uid: 0,
                 gid: 0,
@@ -2674,6 +2708,33 @@ impl Vfs for ProcVfs {
         // from THIS caller's address space.
         if let Some(errno) = proc_foreign_live_memory_open_errno(path, ctx) {
             return Err(errno);
+        }
+        // `/proc/.../syscall` is mode 0400 and requires ptrace-attach realcreds
+        // access (proc(5), ptrace(2)). Return ENOENT for an absent target and
+        // EACCES when the caller lacks access.
+        if let Some(target_kind) = parse_proc_syscall_target(path) {
+            match ctx.target_syscall_lookup() {
+                Some(Some(entry)) => {
+                    if ProcAccess::check_realcreds(
+                        caller_proc_credentials(ctx),
+                        entry.credentials,
+                        entry.same_thread_group,
+                    ) == ProcAccess::Deny
+                    {
+                        return Err(LINUX_EACCES);
+                    }
+                }
+                Some(None) => return Err(LINUX_ENOENT),
+                None => {
+                    let is_self = matches!(
+                        target_kind,
+                        ProcSyscallTarget::SelfLeader | ProcSyscallTarget::ThreadSelf
+                    );
+                    if !is_self && ctx.process_graph {
+                        return Err(LINUX_ENOENT);
+                    }
+                }
+            }
         }
         let Some(contents) = synthetic_file_for_open(path, ctx) else {
             return Err(
@@ -3724,7 +3785,7 @@ fn synthetic_proc_pid_file(
     if rest == "syscall" {
         return ctx
             .target_syscall_lookup()
-            .and_then(|lookup| lookup.map(|syscall| proc_syscall_line(*syscall).into_bytes()));
+            .and_then(|lookup| lookup.map(|entry| proc_syscall_line(entry.syscall).into_bytes()));
     }
 
     // The OOM knobs are process-wide and answerable for ANY live pid, so they
@@ -6757,7 +6818,11 @@ mod tests {
         ] {
             let ctx = OpenContext {
                 process_graph: true,
-                target_syscall: LazyField::from_value(Some(blocked)),
+                target_syscall: LazyField::from_value(Some(carrick_vfs::TargetProcSyscall {
+                    syscall: blocked,
+                    credentials: None,
+                    same_thread_group: true,
+                })),
                 ..OpenContext::default()
             };
             assert_eq!(
@@ -6785,6 +6850,98 @@ mod tests {
             ),
             Err(LINUX_ENOENT)
         ));
+
+        // lookup reports mode 0o400 for /proc/self/syscall.
+        assert_eq!(
+            proc_vfs.lookup("/proc/self/syscall").expect("lookup").mode,
+            0o400
+        );
+
+        // P0-1: ProcAccess::check_realcreds enforces root / exact real-effective-saved match.
+        let mk_creds = |r: u32, e: u32, s: u32, rg: u32, eg: u32, sg: u32| ProcCredentials {
+            ruid: carrick_abi::NsUid::new(r),
+            euid: carrick_abi::NsUid::new(e),
+            suid: carrick_abi::NsUid::new(s),
+            rgid: carrick_abi::NsGid::new(rg),
+            egid: carrick_abi::NsGid::new(eg),
+            sgid: carrick_abi::NsGid::new(sg),
+        };
+        let open_syscall =
+            |caller: ProcCredentials, target: Option<ProcCredentials>, same_tg: bool| {
+                let ctx = OpenContext {
+                    process_graph: true,
+                    ruid: caller.ruid,
+                    euid: caller.euid,
+                    suid: caller.suid,
+                    rgid: caller.rgid,
+                    egid: caller.egid,
+                    sgid: caller.sgid,
+                    target_syscall: LazyField::from_value(Some(carrick_vfs::TargetProcSyscall {
+                        syscall: blocked,
+                        credentials: target,
+                        same_thread_group: same_tg,
+                    })),
+                    ..OpenContext::default()
+                };
+                proc_vfs.open(
+                    "/proc/7/syscall",
+                    OpenFlags {
+                        read: true,
+                        ..OpenFlags::default()
+                    },
+                    &ctx,
+                )
+            };
+        // Caller euid 0 allowed even against another uid/gid or unpublished creds.
+        assert!(matches!(
+            open_syscall(
+                mk_creds(1000, 0, 1000, 1000, 1000, 1000),
+                Some(mk_creds(2000, 2000, 2000, 2000, 2000, 2000)),
+                false,
+            ),
+            Ok(VfsHandle::Bytes {
+                origin: carrick_vfs::SyntheticOrigin::ProcSyscall { owner: Some((u, g)) },
+                ..
+            }) if u == carrick_abi::NsUid::new(2000) && g == carrick_abi::NsGid::new(2000)
+        ));
+        assert!(
+            open_syscall(mk_creds(0, 0, 0, 0, 0, 0), None, false).is_ok(),
+            "euid 0 passes even when target credentials are unpublished"
+        );
+        // Same real uid/gid matching all of target's real/effective/saved ids allowed.
+        assert!(
+            open_syscall(
+                mk_creds(1000, 1000, 1000, 500, 500, 500),
+                Some(mk_creds(1000, 1000, 1000, 500, 500, 500)),
+                false,
+            )
+            .is_ok()
+        );
+        // Mismatch on any single uid or gid field fails with EACCES.
+        for mismatched in [
+            None,
+            Some(mk_creds(0, 1000, 1000, 500, 500, 500)),
+            Some(mk_creds(1000, 0, 1000, 500, 500, 500)),
+            Some(mk_creds(1000, 1000, 0, 500, 500, 500)),
+            Some(mk_creds(1000, 1000, 1000, 0, 500, 500)),
+            Some(mk_creds(1000, 1000, 1000, 500, 0, 500)),
+            Some(mk_creds(1000, 1000, 1000, 500, 500, 0)),
+        ] {
+            assert_eq!(
+                open_syscall(mk_creds(1000, 1000, 1000, 500, 500, 500), mismatched, false,).err(),
+                Some(LINUX_EACCES),
+                "expected EACCES for target={mismatched:?}"
+            );
+        }
+        // Same thread group allowed even when caller's ruid disagrees with target's suid.
+        assert!(
+            open_syscall(
+                mk_creds(1000, 1000, 0, 500, 500, 500),
+                Some(mk_creds(1000, 1000, 0, 500, 500, 500)),
+                true,
+            )
+            .is_ok()
+        );
 
         for allowed in [
             "/proc/self/syscall",

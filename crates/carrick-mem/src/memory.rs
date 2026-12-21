@@ -3329,28 +3329,11 @@ fn region_from_load_segments(
         let bad_file_range = || AddressSpaceError::SegmentBeyondFile {
             virtual_address: segment.virtual_address,
         };
-        let file_size = usize::try_from(segment.file_size).map_err(|_| bad_file_range())?;
-        if file_size == 0 {
-            // A segment with no file bytes (all `.bss`) reads nothing from
-            // the file, so its `p_offset` is not a file range. GNU ld places
-            // such a segment's offset at its page-congruent position, which
-            // may lie past the end of a small static image (#4274's fixture:
-            // `p_offset 0xfff0`, a 7,008-byte file); Linux loads it.
-            continue;
-        }
-        let file_offset = usize::try_from(segment.file_offset).map_err(|_| bad_file_range())?;
-        let payload = file
-            .get(
-                file_offset
-                    ..file_offset
-                        .checked_add(file_size)
-                        .ok_or_else(bad_file_range)?,
-            )
-            .ok_or_else(bad_file_range)?;
+        let payload = crate::elf::segment_file_bytes(file, segment).ok_or_else(bad_file_range)?;
         if !payload.is_empty() {
             // The first pass bounds this offset and payload by initialized_end.
             let offset = (segment.virtual_address - start) as usize;
-            bytes[offset..offset + file_size].copy_from_slice(payload);
+            bytes[offset..offset + payload.len()].copy_from_slice(payload);
         }
     }
 

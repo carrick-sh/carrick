@@ -174,15 +174,7 @@ fn image_regions<'a>(
             .and_then(|end| end.checked_add(4095))
             .map(|end| end & !4095)
             .ok_or(X86InitialImageError::InvalidRegion)?;
-        let file_start = usize::try_from(segment.file_offset)
-            .map_err(|_| X86InitialImageError::InvalidRegion)?;
-        let file_len =
-            usize::try_from(segment.file_size).map_err(|_| X86InitialImageError::InvalidRegion)?;
-        let file_end = file_start
-            .checked_add(file_len)
-            .ok_or(X86InitialImageError::InvalidRegion)?;
-        let file_bytes = elf
-            .get(file_start..file_end)
+        let file_bytes = crate::elf::segment_file_bytes(elf, segment)
             .ok_or(X86InitialImageError::InvalidRegion)?;
         if segment.file_size > segment.memory_size {
             return Err(X86InitialImageError::InvalidRegion);
@@ -210,4 +202,65 @@ fn image_regions<'a>(
         previous_end = region.end;
     }
     Ok(regions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::LoadSegment;
+
+    fn plan_with_bss(file_offset: u64, file_size: u64) -> LoadPlan {
+        LoadPlan {
+            machine: Machine::X86_64,
+            entry: 0x40_1000,
+            interpreter: None,
+            program_header_address: Some(0x40_0040),
+            program_header_entry_size: 56,
+            program_header_count: 2,
+            segments: vec![
+                LoadSegment {
+                    file_offset: 0,
+                    virtual_address: 0x40_1000,
+                    file_size: 0x100,
+                    memory_size: 0x100,
+                    alignment: 0x1000,
+                    perms: SegmentPerms {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                },
+                LoadSegment {
+                    file_offset,
+                    virtual_address: 0x41_fff0,
+                    file_size,
+                    memory_size: 0x2_0030,
+                    alignment: 0x1000,
+                    perms: SegmentPerms {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                },
+            ],
+            load_bias: 0,
+            e_type: ElfType::Exec,
+        }
+    }
+
+    #[test]
+    fn x86_bss_only_segment_with_offset_past_eof_loads_zero_filled() {
+        let elf = [0u8; 0x200];
+        let regions = image_regions(&elf, &plan_with_bss(0xfff0, 0)).expect("bss-only loads");
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[1].start, 0x41_f000);
+        assert_eq!(regions[1].end, 0x44_1000);
+        assert!(regions[1].file_bytes.is_empty());
+
+        // Non-zero file_size past EOF must still fail closed.
+        assert!(matches!(
+            image_regions(&elf, &plan_with_bss(0xfff0, 16)),
+            Err(X86InitialImageError::InvalidRegion)
+        ));
+    }
 }
