@@ -52,7 +52,7 @@ pub enum IdleLeave {
     /// The venue has its own reason to leave ([`IdleVenue::leaves_for_host`]).
     Venue,
     /// The run queue's head needs this slot's host executor
-    /// ([`ZoneTables::head_needs_host`]).
+    /// ([`crate::HeadDemand::needs_host`]).
     HeadNeedsHost,
 }
 
@@ -146,7 +146,7 @@ where
         zone.leave_idle(slot);
         return IdlePass::Took(taken);
     }
-    if venue.leaves_for_executor() && zone.head_needs_host(slot) {
+    if venue.leaves_for_executor() && zone.head_demand(slot).needs_host() {
         zone.leave_idle(slot);
         return IdlePass::Leave(IdleLeave::HeadNeedsHost);
     }
