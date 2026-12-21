@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::retained_home_marker_clears_on_unhome_and_discard_matching_incarnation"
+reason = "#4258 L7b.4 (PR #4332): same assertions on the switched-in home."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_retained_home_marker_clears_with_its_record"
+pr = 4332

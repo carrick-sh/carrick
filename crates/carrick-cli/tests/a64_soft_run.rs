@@ -133,6 +133,21 @@ fn ipc_ring_wait(record: &serde_json::Value, cause: &str) -> u64 {
         .unwrap_or_else(|| panic!("summary missing ipc_ring_waits.{cause}: {record}"))
 }
 
+/// The root's own IPC wait stayed in the ring (#4258 L7b.4): it parked there
+/// on its registered record and no host zone wait resumed it.
+fn assert_root_waited_resident_in_ring(record: &serde_json::Value, row: &str) {
+    assert!(
+        ipc_ring_wait(record, "parked") >= 1,
+        "{row}: no IPC wait enrolled and parked in the ring: {record}"
+    );
+    assert_eq!(
+        ipc_custody_resumes(record),
+        0,
+        "{row}: a host zone wait resumed the root's IPC operation: {record}"
+    );
+    assert_root_stayed_resident(record, row);
+}
+
 /// The ring path really waits: no pipe, eventfd or epoll call left the ring
 /// for the host (`ipc_ring_waits.leaves`, the host-pipe counter), no ring
 /// wake was left to the host (`woke_deferred`), and no read, poll or epoll
@@ -837,8 +852,8 @@ fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
     );
     assert_eq!(
         record["terminal_owner"].as_str(),
-        Some("idle_root_exit"),
-        "SIGKILL idle root exit must publish its settlement receipt: {record}"
+        Some("loaded_root_exit"),
+        "SIGKILL root exit must publish its settlement receipt: {record}"
     );
 }
 
@@ -958,32 +973,21 @@ fn soft_run_last_sibling_raw_exit_reports_its_status() {
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
 /// (stdout `PIPE\n`, exit 42).
 ///
-/// #4118 (director ruling, 2026-12-15): the siblings are ring-owned births.
-/// The old total (`ipc_custody_resumes >= 2`) counted one host custody resume
-/// per host-adopted waiter; a ring-owned sibling is never host-adopted, so
-/// only the host-loaded root takes one. Each cause is asserted from its own
-/// counter instead: the root's `ZoneWaitEnding::Custody` resume through
-/// `zone::resume_ipc_operation` (`ipc_custody_resumes >= 1`); a read that
-/// enrolled on its pipe's wait queue and parked in the ring
-/// (`ipc_ring_waits.parked >= 1`); the ring writer's wake of it, queued in
-/// the ring (`woke_in_ring >= 1`, none deferred); and no host-pipe leave and
-/// no forwarded read or poll.
+/// #4118 (director ruling, 2026-12-15) and #4258 L7b.4: the siblings and the
+/// root are the ring's, so no host zone wait resumes any of them. Each cause
+/// is asserted from its own counter: the root waited on its registered record
+/// ([`assert_root_waited_resident_in_ring`]); the ring writer's wake of a
+/// parked read, queued in the ring (`woke_in_ring >= 1`, none deferred); and
+/// no host-pipe leave and no forwarded read or poll.
 #[test]
-fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
+fn soft_run_two_threads_pipe_wait_resumes_in_ring() {
     let record = assert_thread_fixture(
         "a64_thread_pipe_wait.c",
         "thread_pipe_wait",
         b"PIPE\n",
-        "soft A64 threads did not resume blocking ring pipe reads through IPC custody",
+        "soft A64 threads did not resume blocking ring pipe reads",
     );
-    assert!(
-        ipc_custody_resumes(&record) >= 1,
-        "pipe wait row: the root did not take its ZoneWaitEnding::Custody resume: {record}"
-    );
-    assert!(
-        ipc_ring_wait(&record, "parked") >= 1,
-        "pipe wait row: no read enrolled on the pipe's wait queue and parked in ring: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "pipe wait row");
     assert!(
         ipc_ring_wait(&record, "woke_in_ring") >= 1,
         "pipe wait row: the writer did not wake the parked reader in ring: {record}"
@@ -994,37 +998,29 @@ fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
 /// #3901 Runtime P0-1 (`epoll_pwait` Custody): zero-sleep two-thread protocol
 /// where `root` blocks in ring `epoll_pwait(epfd, ..., -1)` on a pipe while
 /// `worker` forces a host crossing (`mmap`+`munmap`), writes the pipe, and
-/// exits, resuming `root`'s `epoll_pwait` through `ZoneWaitEnding::Custody` ->
-/// shared `zone::resume_ipc_operation` (stdout `EPOLL\n`, exit 42,
-/// `ipc_custody_resumes >= 1`, zero forwarded `epoll_pwait`).
+/// exits, resuming `root`'s `epoll_pwait` in the ring on its registered record
+/// (stdout `EPOLL\n`, exit 42, zero forwarded `epoll_pwait`).
 ///
-/// #4118 (director ruling, 2026-12-15): each further cause from its own
-/// counter: the root's `epoll_pwait` enrolled on the epoll's wait queue and
-/// parked in the ring (`ipc_ring_waits.parked >= 1`), the ring writer woke it
-/// in the ring (`woke_in_ring >= 1`, none deferred), and no host-pipe leave
-/// and no forwarded read or poll.
+/// #4118 (director ruling, 2026-12-15) and #4258 L7b.4: each cause from its
+/// own counter: the root waited on its registered record
+/// ([`assert_root_waited_resident_in_ring`]), the ring writer woke it in the
+/// ring (`woke_in_ring >= 1`, none deferred), and no host-pipe leave and no
+/// forwarded read or poll.
 #[test]
-fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
+fn soft_run_two_threads_epoll_pwait_resumes_in_ring() {
     let rootfs = fixture_rootfs("a64_thread_epoll_wait.c", "thread_epoll_wait");
     let (status, out, stderr, record, stall) =
         soft_run_bounded_with_release(rootfs.path(), "/thread_epoll_wait", THREAD_RUN_BOUND, true);
     assert_eq!(
         (status, out.as_slice(), stall.as_deref()),
         (Some(42), b"EPOLL\n".as_slice(), None),
-        "two soft A64 threads did not resume blocking ring epoll_pwait through IPC custody: {record}; stderr: {stderr}"
+        "two soft A64 threads did not resume blocking ring epoll_pwait: {record}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,
         "the soft threads did not run in the shared executor pool: {record}"
     );
-    assert!(
-        ipc_custody_resumes(&record) >= 1,
-        "epoll_pwait row did not take the ZoneWaitEnding::Custody resume path: {record}"
-    );
-    assert!(
-        ipc_ring_wait(&record, "parked") >= 1,
-        "epoll_pwait row: the root's epoll_pwait did not enrol and park in ring: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "epoll_pwait row");
     assert!(
         ipc_ring_wait(&record, "woke_in_ring") >= 1,
         "epoll_pwait row: the writer did not wake the epoll waiter in ring: {record}"
@@ -1057,9 +1053,9 @@ fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
 }
 
 /// #3901 N1 / IPC convergence: zero-sleep three-thread protocol reading from
-/// ring pipes into fresh untouched anonymous `mmap` pages (blocking reads
-/// through `ZoneWaitEnding::Custody` plus a ready read across a non-inlined
-/// frame, stdout `MMAPPAGE\n`, exit 42), asserting `ipc_custody_resumes > 0`.
+/// ring pipes into fresh untouched anonymous `mmap` pages (blocking reads plus
+/// a ready read across a non-inlined frame, stdout `MMAPPAGE\n`, exit 42), the
+/// root waiting in the ring on its registered record (#4258 L7b.4).
 #[test]
 fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
     let record = assert_thread_fixture(
@@ -1068,10 +1064,7 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
         b"MMAPPAGE\n",
         "two soft A64 threads did not read from ring pipes into untouched mmap pages",
     );
-    assert!(
-        ipc_custody_resumes(&record) > 0,
-        "pipe-read-into-untouched-mmap row did not take the ZoneWaitEnding::Custody resume path: {record}"
-    );
+    assert_root_waited_resident_in_ring(&record, "pipe-read-into-untouched-mmap row");
 }
 
 /// #3918 N1: a pipe read parked in EL1 whose resumed copy targets an
@@ -1118,9 +1111,9 @@ fn soft_run_pipe_read_into_non_resident_pages_completes_in_ring_without_handback
 /// netpoller waiters in-guest (non-blocking `os.Pipe` reads return `EAGAIN`,
 /// `epoll_pwait` runs inside `runtime.findrunnable` with no user barrier, and
 /// `sysmon`/scheduler futex parks let EL1 switch the woken M in-guest before
-/// any host-forwarded `SYS_exit` vacates seat 0). Deterministic
-/// `ZoneWaitEnding::Custody` coverage for blocking `epoll_pwait` lives in
-/// `soft_run_two_threads_epoll_pwait_resumes_ipc_custody` above.
+/// any host-forwarded `SYS_exit` vacates seat 0). Deterministic coverage of a
+/// root's blocking `epoll_pwait` lives in
+/// `soft_run_two_threads_epoll_pwait_resumes_in_ring` above.
 #[test]
 fn soft_run_static_go_os_pipe_netpoller_roundtrip_exits_zero() {
     let rootfs = go_fixture_rootfs("a64_go_netpoller_pipe", "go_netpoller_pipe");
@@ -3844,7 +3837,11 @@ fn soft_run_root_resident_survives_a_workers_raw_exit() {
 /// parked in the ring. The process ends with the worker's status.
 #[test]
 fn soft_run_root_resident_exit_group_from_a_running_worker() {
-    assert_root_resident_row("root_resident_exit_group", (Some(7), ""));
+    let record = assert_root_resident_row("root_resident_exit_group", (Some(7), ""));
+    assert!(
+        root_residency(&record, "resident_head_drains") > 0,
+        "the root's cancelled record is drained in place, on its own seat: {record}"
+    );
 }
 
 /// #4258 L7b.4 edge 5: the leader leaves by raw `exit` while its worker
@@ -3857,13 +3854,6 @@ fn soft_run_root_resident_survives_a_leaders_raw_exit() {
     );
 }
 
-/// The carrier's report shows the root thread blocked on the host.
-fn soft_root_is_host_blocked(report: &str) -> bool {
-    report
-        .lines()
-        .any(|line| line.starts_with("root thread ") && line.contains("Blocked"))
-}
-
 /// Run one host-read mode of `a64_root_resident.c` with stdin held open;
 /// `release` is written once `ready` holds of the carrier's report.
 fn assert_root_resident_host_read(
@@ -3871,7 +3861,7 @@ fn assert_root_resident_host_read(
     ready: fn(&str) -> bool,
     release: &[u8],
     expected: (Option<i32>, &str),
-) {
+) -> serde_json::Value {
     let rootfs = fixture_rootfs("a64_root_resident.c", mode);
     let (status, out, stderr, record, stall, _) = soft_run_bounded_with_wait_release(
         rootfs.path(),
@@ -3885,20 +3875,24 @@ fn assert_root_resident_host_read(
         expected,
         "{mode} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
-    assert_eq!(
-        forwarded_syscall_count(&record, 63),
-        1,
-        "{mode}: the root's read(0) is the run's one host read: {record}"
-    );
     assert_root_stayed_resident(&record, mode);
+    record
 }
 
 /// #4258 L7b.4 edge 1: the worker's `exit_group` while the root is blocked in
-/// a real host read. The read is cancelled and the process ends with the
-/// worker's status; nothing waits for the root to come back.
+/// a real host read, which the worker first sees in the root's
+/// `/proc/self/task/<tid>/syscall`. The read is cancelled and the process ends
+/// with the worker's status; nothing waits for the root to come back. The
+/// root is off its seat, so the idle lane settles this exit.
 #[test]
 fn soft_run_root_resident_host_read_beside_a_workers_exit_group() {
-    assert_root_resident_host_read("root_resident_read_exit", |_| false, b"", (Some(9), ""));
+    let record =
+        assert_root_resident_host_read("root_resident_read_exit", |_| false, b"", (Some(9), ""));
+    assert_eq!(
+        record["terminal_owner"].as_str(),
+        Some("idle_root_exit"),
+        "idle root exit must publish its settlement receipt: {record}"
+    );
 }
 
 /// #4258 L7b.4 edge 6 and M4: the root blocks in a host read, gives up its
@@ -3906,10 +3900,15 @@ fn soft_run_root_resident_host_read_beside_a_workers_exit_group() {
 /// the reload is a fault on an untouched page, not a call.
 #[test]
 fn soft_run_root_resident_host_read_returns_to_its_registered_record() {
-    assert_root_resident_host_read(
+    let record = assert_root_resident_host_read(
         "root_resident_read",
-        soft_root_is_host_blocked,
+        carrick_test_support::report_watch::soft_root_is_host_blocked,
         b"R",
         (Some(0), "RESIDENT_READ_OK\n"),
+    );
+    assert_eq!(
+        forwarded_syscall_count(&record, 63),
+        1,
+        "the root's read(0) is the run's one host read: {record}"
     );
 }
