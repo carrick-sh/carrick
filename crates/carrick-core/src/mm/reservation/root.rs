@@ -2409,10 +2409,26 @@ impl<
                 | ReservationOperation::ClearAttributes
         ) && self
             .outside_authority_cover(range, ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT);
+        // A shared file window the host placed in its alias aperture lives
+        // outside the allocation layout (#4275). Unmapping or re-protecting
+        // it, or replacing it with another shared file window inside its own
+        // span, remains a root-owned window edit; straddling outside or
+        // replacing non-window mappings still forwards.
+        let shared_window_edit = matches!(
+            operation,
+            ReservationOperation::Retire | ReservationOperation::Protect
+        ) && self
+            .outside_authority_cover(range, ReservationNodeFlags::SHARED_WINDOW);
+        let shared_window_prepare = operation == ReservationOperation::Prepare
+            && source.is_none()
+            && flags.contains(ReservationNodeFlags::SHARED_WINDOW)
+            && self.outside_authority_cover(range, ReservationNodeFlags::SHARED_WINDOW);
         if !external_placement
             && !image_edit
             && !external_prepare
             && !external_advice
+            && !shared_window_edit
+            && !shared_window_prepare
             && !self.in_layout(range)
         {
             return Err(Refusal::ForeignMapping);
@@ -8251,6 +8267,103 @@ mod tests {
         let discard = g.discard_range(mapped).unwrap();
         complete(&mut g, discard);
         assert_eq!(snapshot(&mut g), before, "a discard keeps every node");
+    }
+
+    #[test]
+    fn outside_layout_shared_window_allows_retire_protect_and_window_replace() {
+        let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+        let table = table();
+        let mut g = admitted(&table, 0, 93);
+        let win_base = 0x100_0000_0000u64;
+        let win_span = range(win_base, win_base + 0x2000);
+        let first_page = range(win_base, win_base + 0x1000);
+        let second_page = range(win_base + 0x1000, win_base + 0x2000);
+        let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+        let backing_a = HostBackingIdentity::new(nz(41), nz(1), 0x1000);
+        let obj_a = carrick_core_abi::HostFileObjectIdentity::new(7, nz(1001));
+        let backing_b = HostBackingIdentity::new(nz(42), nz(1), 0);
+        let obj_b = carrick_core_abi::HostFileObjectIdentity::new(7, nz(2002));
+
+        g.insert_opaque_backed(
+            win_span,
+            ReservationProtection::READ_WRITE,
+            win_flags,
+            Some(backing_a),
+        )
+        .unwrap();
+        g.record_source_object(backing_a, obj_a).unwrap();
+
+        // Straddling beyond the window or replacing with an anonymous mapping
+        // outside layout stays ForeignMapping.
+        assert_eq!(
+            g.munmap(range(win_base + 0x1000, win_base + 0x3000)),
+            Err(Refusal::ForeignMapping)
+        );
+        assert_eq!(
+            g.mmap(
+                Placement::Fixed(win_base),
+                0x1000,
+                ReservationProtection::READ_WRITE,
+            ),
+            Err(Refusal::ForeignMapping)
+        );
+        let Decision::Work(req) = g
+            .mmap_private_file(
+                Placement::Fixed(win_base),
+                0x2000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            )
+            .unwrap()
+        else {
+            panic!("expected Work proposal for outside-layout shared window replacement");
+        };
+        g.refuse(req).unwrap();
+        assert_eq!(
+            g.mmap_private_file(
+                Placement::Fixed(win_base + 0x1000),
+                0x2000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            ),
+            Err(Refusal::ForeignMapping)
+        );
+
+        // mprotect inside the outside-layout shared window succeeds.
+        let protect = g.mprotect(first_page, ReservationProtection::READ).unwrap();
+        complete(&mut g, protect);
+        assert_eq!(
+            g.mapping(win_base).unwrap().protection,
+            ReservationProtection::READ
+        );
+
+        // MAP_FIXED replacement with another shared file window keeps
+        // SHARED_WINDOW and binds the replacement object identity.
+        let replace = g
+            .mmap_private_file(
+                Placement::Fixed(win_base),
+                0x1000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            )
+            .unwrap();
+        g.record_source_object(backing_b, obj_b).unwrap();
+        complete(&mut g, replace);
+        let replaced = g.mapping(win_base).unwrap();
+        assert!(replaced.flags.contains(ReservationNodeFlags::SHARED_WINDOW));
+        assert_eq!(replaced.host_backing, Some(backing_b));
+        assert_eq!(g.source_object(backing_b), Some(obj_b));
+
+        // munmap on both the replaced and original window pages succeeds.
+        let retire_first = g.munmap(first_page).unwrap();
+        complete(&mut g, retire_first);
+        assert!(g.mapping(win_base).is_none());
+        let retire_second = g.munmap(second_page).unwrap();
+        complete(&mut g, retire_second);
+        assert!(g.mapping(win_base + 0x1000).is_none());
     }
 
     #[test]
