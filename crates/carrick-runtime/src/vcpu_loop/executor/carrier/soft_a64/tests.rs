@@ -1158,7 +1158,8 @@ fn soft_a64_seat_note_bound_cpu_updates_zone_slot_cpu() {
     let mut seat = factory.claim(0).expect("claim slot 0");
 
     seat.note_bound_cpu(Some(3));
-    seat.view()
+    let _ = seat
+        .view()
         .expect("seat view")
         .zone
         .expect("soft zone")
@@ -1170,7 +1171,8 @@ fn soft_a64_seat_note_bound_cpu_updates_zone_slot_cpu() {
     );
 
     seat.note_bound_cpu(None);
-    seat.view()
+    let _ = seat
+        .view()
         .expect("seat view")
         .zone
         .expect("soft zone")
@@ -2724,11 +2726,12 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
 
 /// #4073 review P0-2: the soft A64 idle seat's `Ok(None)` return (S2),
 /// through the production root driver, on the #3988 terminal-owner harness.
-/// The root parks in a host wait (a pipe read into an untouched page), so
-/// the vCPU idles while the worker asks getrandom, clones and joins 24
-/// threads one after another, and is released over stdin only after the
-/// run's report shows the root's wait. The worker then ends that wait, and
-/// the root exits 0. A refused idle arm ends the run with a carrier error.
+/// The root blocks in a host read of stdin, which takes it off its seat, and
+/// is let through once, after the run's report shows that wait. It releases
+/// the worker and blocks in the same read again; the worker sees that before
+/// it asks getrandom, clones and joins 24 threads one after another on the
+/// idle seat, and ends the run with `exit_group(0)`. A refused idle arm ends
+/// the run with a carrier error.
 ///
 /// At that same wait the lifecycle page must already belong to the ring.
 /// A managed worker cannot ask for unmanaged host stock (former S6).
@@ -2756,7 +2759,7 @@ fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
             .expect("start witnessed root driver");
         let settled = match watch.wait_for(
             std::time::Duration::from_secs(30),
-            carrick_test_support::report_watch::soft_root_has_host_wait,
+            carrick_test_support::report_watch::soft_root_is_host_blocked,
         ) {
             Ok(report) => report,
             Err(error) => {
@@ -2770,17 +2773,17 @@ fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
             }
         };
         assert!(
-            carrick_test_support::report_watch::soft_root_has_host_wait(&settled),
+            carrick_test_support::report_watch::soft_root_is_host_blocked(&settled),
             "release requires a report of the root's settled host wait"
         );
         use std::io::Write as _;
-        child
-            .stdin
-            .take()
-            .expect("release pipe")
+        // Held open: the root's second read must block, not see end of file.
+        let mut stdin = child.stdin.take().expect("release pipe");
+        stdin
             .write_all(b"K")
-            .expect("release the worker after the root's host wait");
+            .expect("release the root's first host read");
         let output = child.wait_with_output().expect("witness process");
+        drop(stdin);
         assert!(
             settled
                 .lines()
@@ -2826,6 +2829,6 @@ fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
     assert_eq!(
         terminal,
         GuestTerminal::Exited(GuestExitStatus::from_linux_code(0)),
-        "the released worker's idle-seat tickets must be served (81..95 name the failed step)"
+        "the released worker's idle-seat tickets must be served (71..95 name the failed step)"
     );
 }

@@ -974,7 +974,6 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             // member has no host lane to retire it, so keep it selectable for
             // its own lifecycle checkpoint (#3862, #3778).
             let host_retires = {
-                let entryless_retirement = service.entryless_retirement();
                 let graph = self.graph.lock();
                 graph.owner.tasks().values().any(|row| {
                     let resources = row.native().resources();
@@ -982,7 +981,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                         member.record == record
                             && member.host_loaded
                             && (member.control.control().entry().is_some()
-                                || entryless_retirement != EntrylessRetirement::Ring)
+                                || service.entryless_retirement(resources.page)
+                                    != EntrylessRetirement::Ring)
                     }) && resources
                         .page
                         .process_exit_custody()
