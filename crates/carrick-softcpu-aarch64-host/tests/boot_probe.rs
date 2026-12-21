@@ -2840,7 +2840,7 @@ fn assert_production_glibc_relocations_and_ifuncs(
     run: &carrick_softcpu_aarch64_host::SoftProcessRun,
     compiler: &str,
 ) {
-    use carrick_guest_mem::GuestMemory as _;
+    use carrick_aarch64::Aarch64Vmm as _;
     use goblin::elf::{reloc::R_AARCH64_JUMP_SLOT, sym::STT_GNU_IFUNC};
     use std::collections::BTreeSet;
 
@@ -2875,7 +2875,10 @@ fn assert_production_glibc_relocations_and_ifuncs(
     };
 
     let read_guest_u64 = |va: u64| -> Option<u64> {
-        let bytes = run.engine.read_bytes(va, 8).ok()?;
+        // After exit_group(0) EL1 parks the carrier on the maintenance root
+        // (which maps no user space), so read the exited process's segment
+        // directly from the carrier's backing (resolving host aliases).
+        let bytes = run.engine.vm().translated_read(va, va, 8).ok()?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
 
