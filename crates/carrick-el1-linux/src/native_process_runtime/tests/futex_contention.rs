@@ -1447,6 +1447,11 @@ fn shared_futex_opaque_private_and_shared_classification<
         Ok(false),
         "MAP_SHARED read-only file mapping must stay unadmitted"
     );
+    assert_eq!(
+        shared_futex_mapping(portal, handle, PROBE_SLOT, UserVa::new(shared_ro_file + 8),),
+        Ok(None),
+        "SHARED_READ_ONLY snapshot mapping must stay unrouted for shared futexes"
+    );
 }
 
 #[test]
@@ -3019,9 +3024,10 @@ fn refundable_peer_rebound_before_enrol_probes_once_and_retires_aarch64() {
 }
 
 /// #4275: `shared_futex_mapping` classifies `MAP_PRIVATE` as `SharedPrivate`,
-/// `MAP_SHARED` window/read-only mappings with a recorded `(st_dev, st_ino)` as
+/// live `MAP_SHARED` window mappings with a recorded `(st_dev, st_ino)` as
 /// `SharedObject { object, offset }` (advancing `offset` from mapping base),
-/// and leaves unbacked/missing-object/misaligned/straddling words unrouted.
+/// and leaves `SHARED_READ_ONLY` snapshots and unbacked/missing-object/
+/// misaligned/straddling words unrouted.
 fn shared_futex_object_classification_and_cross_mm_wake<
     'a,
     P: carrick_core_abi::PinnedMetadataExtent,
@@ -3052,11 +3058,13 @@ fn shared_futex_object_classification_and_cross_mm_wake<
     let va_unbacked = base + 0x40_0000;
     let va_no_obj = base + 0x41_0000;
     let va_other_obj = base + 0x42_0000;
+    let va_ro_shared = base + 0x43_0000;
 
     let backing_a = HostBackingIdentity::new(nz(101), nz(1), 0x1000);
     let backing_b = HostBackingIdentity::new(nz(202), nz(1), 0x1000);
     let backing_no_obj = HostBackingIdentity::new(nz(303), nz(1), 0);
     let backing_other = HostBackingIdentity::new(nz(404), nz(1), 0x1000);
+    let backing_ro = HostBackingIdentity::new(nz(405), nz(1), 0x1000);
     let obj_main = HostFileObjectIdentity::new(9, nz(777));
     let obj_other = HostFileObjectIdentity::new(9, nz(888));
     let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
@@ -3093,14 +3101,23 @@ fn shared_futex_object_classification_and_cross_mm_wake<
         root_a
             .insert_opaque_backed(
                 ReservationRange::new(va_other_obj, va_other_obj + page).unwrap(),
-                ro,
-                ro_flags,
+                rw,
+                win_flags,
                 Some(backing_other),
             )
             .unwrap();
         root_a
             .record_source_object(backing_other, obj_other)
             .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_ro_shared, va_ro_shared + page).unwrap(),
+                ro,
+                ro_flags,
+                Some(backing_ro),
+            )
+            .unwrap();
+        root_a.record_source_object(backing_ro, obj_main).unwrap();
     }
     {
         let mut root_b = portal.root(handle_b.mm(), HELD_SLOT).unwrap();
@@ -3160,6 +3177,16 @@ fn shared_futex_object_classification_and_cross_mm_wake<
             object: obj_other,
             offset: 0x1040,
         }))
+    );
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_ro_shared + 0x40),
+        ),
+        Ok(None),
+        "SHARED_READ_ONLY snapshot must stay unrouted even with a recorded source_object"
     );
 
     // Cross-MM wake via distinct VAs meets in ZoneTables.
