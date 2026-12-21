@@ -2529,30 +2529,33 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
     let mut stderr = child.stderr.take().unwrap();
 
     let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let out_reader = std::thread::spawn(move || {
+    let mut out_reader = Some(std::thread::spawn(move || {
         let mut live = [0u8; 5];
         let res = stdout.read_exact(&mut live);
         let _ = out_tx.send(res.map(|()| live));
         let mut rest = Vec::new();
         let _ = stdout.read_to_end(&mut rest);
         rest
-    });
+    }));
 
     let (err_tx, err_rx) = std::sync::mpsc::channel();
-    let err_reader = std::thread::spawn(move || {
+    let mut err_reader = Some(std::thread::spawn(move || {
         let mut live = [0u8; 5];
         let res = stderr.read_exact(&mut live);
         let _ = err_tx.send(res.map(|()| live));
         let mut rest = Vec::new();
         let _ = stderr.read_to_end(&mut rest);
         rest
-    });
+    }));
 
     let live_out = match out_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(bytes)) => bytes,
         other => {
             let stall = dump_stall(&mut child);
-            let rest_err = err_reader.join().unwrap_or_default();
+            let rest_err = err_reader
+                .take()
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
             panic!(
                 "stdout did not stream LIVE\\n before guest exit (buffered until exit?): {other:?}\n{stall}\nrest_err={:?}",
                 String::from_utf8_lossy(&rest_err)
@@ -2565,7 +2568,10 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
         Ok(Ok(bytes)) => bytes,
         other => {
             let stall = dump_stall(&mut child);
-            let rest_out = out_reader.join().unwrap_or_default();
+            let rest_out = out_reader
+                .take()
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
             panic!(
                 "stderr did not stream ERR!\\n before guest exit (buffered until exit?): {other:?}\n{stall}\nrest_out={:?}",
                 String::from_utf8_lossy(&rest_out)
@@ -2582,21 +2588,38 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
 
     // Release the guest and assert clean exit 42 with DONE\n and zero duplicate output.
     std::fs::write(upper.path().join("release"), b"go\n").expect("create /release");
-    let status = child
+    let status = match child
         .wait_timeout(Duration::from_secs(30))
         .expect("wait_timeout")
-        .unwrap_or_else(|| {
+    {
+        Some(status) => status,
+        None => {
             let stall = dump_stall(&mut child);
-            let rest_out = out_reader.join().unwrap_or_default();
-            let rest_err = err_reader.join().unwrap_or_default();
+            let rest_out = out_reader
+                .take()
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
+            let rest_err = err_reader
+                .take()
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
             panic!(
                 "carrick debug soft-run did not exit after /release was created\n{stall}\nrest_out={:?}\nrest_err={:?}",
                 String::from_utf8_lossy(&rest_out),
                 String::from_utf8_lossy(&rest_err)
             );
-        });
-    let rest_out = out_reader.join().expect("join stdout reader");
-    let rest_err = err_reader.join().expect("join stderr reader");
+        }
+    };
+    let rest_out = out_reader
+        .take()
+        .unwrap()
+        .join()
+        .expect("join stdout reader");
+    let rest_err = err_reader
+        .take()
+        .unwrap()
+        .join()
+        .expect("join stderr reader");
     assert_eq!(
         status.code(),
         Some(42),
