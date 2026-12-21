@@ -13161,6 +13161,137 @@ fn writev_spanning_iovec_writes_readable_prefix_on_fault() {
 }
 
 #[test]
+fn writev_gather_and_per_iovec_propagate_read_suspended_from_prefix_fallback() {
+    use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use carrick_guest_mem::{MemoryReadSuspension, MemoryReadWait, OwnedReadContinuation};
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+
+    const IOV_ADDR: u64 = 0x100000;
+    const BUF_ADDR: u64 = 0x200003;
+    const FULL_LEN: usize = 4093 + 64;
+
+    struct FallbackSuspendMem {
+        wait: PortalOwnerWait,
+        prefix_suspended: Cell<bool>,
+        resume_bytes: Vec<u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for FallbackSuspendMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            if address == IOV_ADDR && length == 16 {
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&BUF_ADDR.to_ne_bytes());
+                bytes.extend_from_slice(&(FULL_LEN as u64).to_ne_bytes());
+                return Ok(bytes);
+            }
+            Err(MemoryError::OutOfBounds { address, length })
+        }
+        fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            assert_eq!((address, length), (BUF_ADDR, FULL_LEN));
+            if !self.prefix_suspended.replace(true) {
+                return Err(MemoryError::ReadSuspended(Box::new(MemoryReadSuspension {
+                    wait: MemoryReadWait::Owner(self.wait),
+                    continuation: OwnedReadContinuation::new(77_u64),
+                })));
+            }
+            Ok(self.resume_bytes.clone())
+        }
+        fn resume_read(&self, continuation: OwnedReadContinuation) -> Result<Vec<u8>, MemoryError> {
+            assert_eq!(continuation.take::<u64>(), Some(77));
+            Ok(self.resume_bytes.clone())
+        }
+        fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+            unreachable!()
+        }
+    }
+    impl carrick_guest_mem::CurrentMmMemory for FallbackSuspendMem {}
+
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            NonZeroU64::new(1).unwrap(),
+            ReservationMm::new(2).unwrap(),
+            NonZeroU64::new(3).unwrap(),
+        )
+    };
+    let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Editor, 9) };
+    let mut expected = vec![b'A'; 4093];
+    expected.extend(vec![b'B'; 64]);
+
+    // 1. Bounded gather path (`fs.rs:429`): ReadSuspended from prefix fallback must
+    //    suspend rather than drop the suspension and report EFAULT.
+    let mem = FallbackSuspendMem {
+        wait,
+        prefix_suspended: Cell::new(false),
+        resume_bytes: expected.clone(),
+    };
+    let iov = [LinuxIovec::new(BUF_ADDR, FULL_LEN as u64)];
+    let gathered = super::gather_bounded_iovec_bytes_from(&mem, &iov, 0, Vec::new()).unwrap();
+    let Some(super::GatheredIovecOutcome::Suspended {
+        bytes,
+        next_iovec,
+        suspension,
+    }) = gathered
+    else {
+        panic!("expected Suspended from gather_bounded_iovec_bytes_from");
+    };
+    assert!(bytes.is_empty());
+    assert_eq!(next_iovec, 1);
+    assert_eq!(mem.resume_read(suspension.continuation).unwrap(), expected);
+
+    // 2. PerIovec path (`rw.rs:5551`): ReadSuspended from prefix fallback must
+    //    suspend, and a resumed non-empty short prefix must write those bytes.
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let contents = Arc::new(parking_lot::RwLock::new(carrick_vfs::SparseBuffer::from(
+        Vec::new(),
+    )));
+    let fd = match dispatcher.install_fd(
+        OpenDescription::InMemoryFile {
+            base: OpenDescriptionBase::new(LINUX_O_WRONLY),
+            path: "/out.bin".to_owned(),
+            contents: Arc::clone(&contents),
+            offset: 0,
+            writable: true,
+            max_size: 8192,
+        },
+        0,
+    ) {
+        DispatchOutcome::Returned { value } => value as i32,
+        other => panic!("install out.bin: {other:?}"),
+    };
+    let mut mem = FallbackSuspendMem {
+        wait,
+        prefix_suspended: Cell::new(false),
+        resume_bytes: vec![b'A'; 4093],
+    };
+    let request = SyscallRequest::new(66, SyscallArgs::from([fd as u64, IOV_ADDR, 1, 0, 0, 0]));
+    let reporter = CompatReporter::default();
+    let outcome = dispatcher
+        .dispatch(&root, request, &mut mem, &reporter)
+        .unwrap();
+    let DispatchOutcome::WriteCopyInSuspended(pending) = outcome else {
+        panic!("expected WriteCopyInSuspended, got {outcome:?}");
+    };
+    let resumed = dispatcher
+        .resume_owned_write_copy_in(
+            &root,
+            request,
+            pending,
+            &mut mem,
+            &reporter,
+            None,
+            crate::dispatch::OrdinaryDispatchRoute {
+                host_wait: None,
+                lease: None,
+                mm_executor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed, DispatchOutcome::Returned { value: 4093 });
+    assert_eq!(contents.read().to_vec(), vec![b'A'; 4093]);
+}
+
+#[test]
 fn owner_copyin_wait_retains_pwritev_and_partial_iov_progress_across_fd_reuse() {
     use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
     use carrick_guest_mem::{MemoryReadSuspension, MemoryReadWait, OwnedReadContinuation};
