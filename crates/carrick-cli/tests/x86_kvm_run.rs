@@ -11321,3 +11321,16 @@ fn mounted_static_x86_proc_syscall_access_enforces_realcreds_and_mode_0400() {
         String::from_utf8_lossy(&guest.stderr)
     );
 }
+
+/// #4281 x86 KVM counterpart: run the exact same freestanding fixture as
+/// soft-a64 (`host_write_faults.c`) against the native x86_64 Linux oracle.
+#[test]
+fn mounted_static_x86_host_write_faults_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host_write_faults");
+    compile_assembly("host_write_faults.c", &elf);
+    compare_mounted_binary_with_native(&elf, b"HOST_WRITE_FAULTS_OK\n", 0, "host_write_faults.c");
+}
