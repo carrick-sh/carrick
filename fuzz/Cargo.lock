@@ -736,6 +736,7 @@ dependencies = [
  "carrick-abi",
  "carrick-guest-mem",
  "oci-client",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
