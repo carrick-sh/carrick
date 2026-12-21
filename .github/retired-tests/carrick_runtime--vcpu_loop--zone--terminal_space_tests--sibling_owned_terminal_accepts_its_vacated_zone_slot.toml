@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::zone::terminal_space_tests::sibling_owned_terminal_accepts_its_vacated_zone_slot"
+reason = "#4324 (PR #4333): the HVF-only owns_installed_space it checked is gone; HVF and soft A64 share carrier_loop::check_exit_space. The replacement keeps its three rows and adds every other exit settlement, stop cause and installed space."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::an_exit_finds_the_exiting_threads_own_address_space"
+pr = 4333
