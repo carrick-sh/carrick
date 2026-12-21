@@ -422,7 +422,7 @@ fn interrupt_member_wait<
     if !runtime.graph.lock().has_member_wait(&record) {
         let mut effects = WakeEffects::default();
         let passes = carrick_sched_core::OwedPasses::new();
-        let claimed = zone.interrupt_parked_futex(
+        let claimed = zone.interrupt_parked_futex_with_context(
             record,
             slot,
             carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
@@ -435,7 +435,43 @@ fn interrupt_member_wait<
             &passes,
         );
         service.send_owed_passes(passes);
-        if claimed {
+        if let Some((orig, was_deadline)) = claimed {
+            let class = if was_deadline.is_some() {
+                carrick_signal_core::wait::RestartClass::Never
+            } else {
+                carrick_signal_core::wait::RestartClass::IfSaRestart
+            };
+            let mut graph = runtime.graph.lock();
+            let mut found = None;
+            for row in graph.owner.tasks().values() {
+                if let Some(member) = row
+                    .native()
+                    .resources()
+                    .members
+                    .iter()
+                    .find(|m| m.record == record)
+                {
+                    found = Some((row.key(), member.thread));
+                    break;
+                }
+            }
+            if let Some((owner_key, thread)) = found
+                && let Ok(row) = graph.owner.task_mut(owner_key)
+            {
+                NATIVE_SIGNAL_CONTINUATIONS.fetch_add(1, Ordering::Release);
+                row.native_mut()
+                    .resources_mut()
+                    .interrupted_child_waits
+                    .insert(
+                        record,
+                        InterruptedChildWait {
+                            thread,
+                            words: Some(Box::new(orig)),
+                            class,
+                            rerun: InterruptedRerun::Entry,
+                        },
+                    );
+            }
             service.wake_effects(effects);
             return Ok(());
         }
@@ -10561,6 +10597,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             InterruptedRerun::Entry,
             Some(original),
         )
+    }
+    pub(crate) fn retain_futex_restart(
+        &mut self,
+        class: carrick_signal_core::wait::RestartClass,
+    ) {
+        let _ = self.retain_current_interrupted_wait(
+            class,
+            InterruptedRerun::Entry,
+            Some(*self.words),
+        );
     }
     pub(crate) fn retain_ipc_restart(
         &mut self,

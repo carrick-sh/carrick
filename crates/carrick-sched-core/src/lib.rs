@@ -6075,18 +6075,33 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         effects: &mut WakeEffects,
         passes: &OwedPasses,
     ) -> bool {
+        self.interrupt_parked_futex_with_context(record, waker, result, wait, effects, passes)
+            .is_some()
+    }
+
+    /// Like [`Self::interrupt_parked_futex`], returning the woken record's
+    /// saved context and deadline read under exclusive `Transferring` custody
+    /// so the caller can retain exact `RestartClass` custody without racing a
+    /// concurrent wake.
+    pub fn interrupt_parked_futex_with_context(
+        &self,
+        record: RecordRef,
+        waker: SlotId,
+        result: u64,
+        wait: &impl ShortLockWait,
+        effects: &mut WakeEffects,
+        passes: &OwedPasses,
+    ) -> Option<(C, Option<u64>)> {
         loop {
-            let Some(rec) = self.live(record) else {
-                return false;
-            };
+            let rec = self.live(record)?;
             if rec.resume_disposition() != object_wait::ResumeDisposition::UserReturn
                 || rec.entry_count() != 1
             {
-                return false;
+                return None;
             }
             let entry_id = rec.first_entry.load(Ordering::Acquire);
             if entry_id == NIL {
-                return false;
+                return None;
             }
             let bucket = self.entry(entry_id).bucket.load(Ordering::Relaxed) as usize;
             let guard = self.short_lock(bucket, wait);
@@ -6095,7 +6110,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 || rec.entry_count() != 1
                 || rec.first_entry.load(Ordering::Acquire) != entry_id
             {
-                return false;
+                return None;
             }
             let entry = self.entry(entry_id);
             if entry.bucket.load(Ordering::Relaxed) as usize != guard.bucket {
@@ -6104,16 +6119,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             // Enrollment owns this bucket through park publication. A sender
             // seeing OnCpu before that publication must wait for its verdict.
             let Claim::Parked { seq } = rec.claim() else {
-                return false;
+                return None;
             };
             if entry.record.load(Ordering::Relaxed) != record.id.raw()
                 || entry.seq.load(Ordering::Relaxed) != seq
             {
-                return false;
+                return None;
             }
             if !rec.cas(Claim::Parked { seq }, Claim::transfer(seq)) {
-                return false;
+                return None;
             }
+            // SAFETY: this call owns exclusive `Transferring` custody before
+            // `deliver_collected_owing` publishes the record to any CPU.
+            let saved_ctx = unsafe { *rec.ctx.get() };
+            let saved_deadline = rec.deadline();
             self.unlink(&guard, entry_id);
             let _ = self.free_sibling_entry(rec, entry_id);
             drop(guard);
@@ -6133,7 +6152,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             if let Some(counter) = self.counters.host_claims.get(Handback::Signal as usize) {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            return true;
+            return Some((saved_ctx, saved_deadline));
         }
     }
 
