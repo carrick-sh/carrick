@@ -1076,8 +1076,14 @@ pub fn record_bytes<T: Copy>(record: &T) -> &[u8] {
 
 pub fn append_records<T: Copy>(buffer: &mut Vec<u8>, records: &[T]) -> Result<u64, TrapError> {
     let offset = u64::try_from(buffer.len()).map_err(|_| fail("initial metadata offset"))?;
-    for record in records {
-        buffer.extend_from_slice(record_bytes(record));
+    if !records.is_empty() {
+        // SAFETY: `records` is a contiguous slice of initialized fixed-layout
+        // ABI records, so copying `size_of_val(records)` bytes matches
+        // appending `record_bytes(record)` for each element in one pass.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(records.as_ptr().cast::<u8>(), core::mem::size_of_val(records))
+        };
+        buffer.extend_from_slice(bytes);
     }
     INITIAL_EXTENT_GPA
         .checked_add(offset)
@@ -8128,6 +8134,22 @@ mod production_work_port_tests {
         assert_eq!(indebted.shadow_ended, 1);
         assert_eq!(indebted.kicks_queued, 1);
         assert_eq!(table.requests[1].ack[0].load(Ordering::Acquire), 6);
+    }
+
+    #[test]
+    fn append_records_copies_slice_bytes_identically() {
+        use super::{INITIAL_EXTENT_GPA, append_records, record_bytes};
+        let records = [0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00_u64];
+        let mut bulk = vec![0xaa];
+        let gpa = append_records(&mut bulk, &records).expect("bulk append");
+        assert_eq!(gpa, INITIAL_EXTENT_GPA + 1);
+        let mut single = vec![0xaa];
+        for record in &records {
+            single.extend_from_slice(record_bytes(record));
+        }
+        assert_eq!(bulk, single);
+        let empty_gpa = append_records(&mut bulk, &([] as [u64; 0])).expect("empty append");
+        assert_eq!(empty_gpa, INITIAL_EXTENT_GPA + bulk.len() as u64);
     }
 }
 
