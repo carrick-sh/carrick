@@ -6,11 +6,20 @@ use carrick_guest_arch::{
     InterruptAck, InterruptBackend, InterruptReason, MmGeneration, RootGpa, WakeToken,
 };
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 /// Sentinel recorded in [`SHOOTDOWN_DRAINED_MM`] when more than one MM drained
 /// on a CPU before its safe notification boundary: notifies all live MMs.
 const DRAINED_ALL_MMS: u64 = u64::MAX;
+
+/// Per-CPU record of whether `IA32_TSC_DEADLINE` (MSR `0x6e0`) was last
+/// written non-zero by [`X86Backend::arm_timer`]. Cleared when
+/// `enable_tsc_deadline()` runs and when `arm_timer(None)` writes zero.
+///
+/// Only non-zero arms advance it to `true`, so a stale pending `TIMER_VECTOR`
+/// from an earlier arm can never hide a disarm of a newer deadline.
+static TSC_DEADLINE_ARMED: [AtomicBool; super::context::native::CPL0_MAX_CPUS] =
+    [const { AtomicBool::new(false) }; super::context::native::CPL0_MAX_CPUS];
 
 /// Per-CPU lock-free record of MM(s) whose shootdown debt this CPU just
 /// drained via `service_shootdowns`, `install_maintenance_root`, or
@@ -1352,6 +1361,13 @@ impl InterruptBackend for X86Backend {
                 // masked while programming `LVT_TIMER` once for this vCPU
                 // incarnation (#3911).
                 unsafe { interrupts::hardware::enable_tsc_deadline() };
+                if let Some(armed) =
+                    usize::try_from(binding.cpu_slot)
+                        .ok()
+                        .and_then(|slot| TSC_DEADLINE_ARMED.get(slot))
+                {
+                    armed.store(false, Ordering::Relaxed);
+                }
                 TSC_DEADLINE
             } else {
                 APIC_UNCALIBRATED
@@ -1362,9 +1378,18 @@ impl InterruptBackend for X86Backend {
         }
         if apic_state == TSC_DEADLINE {
             let value = deadline.map(|d| d.0.raw()).filter(|v| *v != 0);
+            let armed = usize::try_from(binding.cpu_slot)
+                .ok()
+                .and_then(|slot| TSC_DEADLINE_ARMED.get(slot));
+            if value.is_none() && armed.is_some_and(|cell| !cell.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
             // SAFETY: CPUID qualified IA32_TSC_DEADLINE; the argument uses
             // the same absolute TSC domain as `counter()`.
             unsafe { interrupts::hardware::arm_tsc_deadline(value) };
+            if let Some(cell) = armed {
+                cell.store(value.is_some(), Ordering::Relaxed);
+            }
             if value.is_some() {
                 // SAFETY: this vCPU owns `binding` and just wrote a non-zero
                 // deadline to `IA32_TSC_DEADLINE`.
