@@ -166,7 +166,9 @@ pub(crate) fn load_prepared_root<C: carrick_x86_cpl0_host::cpl0_boot::Production
         .publish_initial_proc_identity(root_namespace, |slot| {
             root_context
                 .task()
-                .publish_thread_credentials_into(slot, root_context.thread())
+                .publish_thread_credentials_with(root_context.thread(), |snapshot| {
+                    slot.publish_credentials(snapshot)
+                })
         })?;
     let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
         address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
