@@ -12084,6 +12084,18 @@ struct ReadOnlyWindow {
 }
 
 impl GuestMemory for ReadOnlyWindow {
+    fn guest_range_is_writable(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+        let end = address.saturating_add(length as u64);
+        if length > 0 && address < self.denied.end && end > self.denied.start {
+            return Ok(false);
+        }
+        self.inner.guest_range_is_writable(address, length)
+    }
+
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         self.inner.read_bytes_raw(address, length)
     }
@@ -13102,6 +13114,193 @@ fn writev_bad_pointer_still_returns_efault() {
             .unwrap(),
         DispatchOutcome::errno(LINUX_EFAULT),
     );
+}
+
+#[test]
+fn writev_spanning_iovec_writes_readable_prefix_on_fault() {
+    const IOV_ADDR: u64 = 0x100000;
+    const BUF_ADDR: u64 = 0x200003;
+    const FULL_LEN: usize = 4093 + 64;
+
+    struct SpanningIovMem {
+        buf: Vec<u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for SpanningIovMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            if address == IOV_ADDR && length == 16 {
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&BUF_ADDR.to_ne_bytes());
+                bytes.extend_from_slice(&(FULL_LEN as u64).to_ne_bytes());
+                return Ok(bytes);
+            }
+            let off = usize::try_from(
+                address
+                    .checked_sub(BUF_ADDR)
+                    .ok_or(MemoryError::OutOfBounds { address, length })?,
+            )
+            .map_err(|_| MemoryError::OutOfBounds { address, length })?;
+            let end = off
+                .checked_add(length)
+                .ok_or(MemoryError::OutOfBounds { address, length })?;
+            self.buf
+                .get(off..end)
+                .map(|s| s.to_vec())
+                .ok_or(MemoryError::OutOfBounds { address, length })
+        }
+        fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            carrick_guest_mem::read_bytes_prefix_paged(self, address, length)
+        }
+        fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+            unreachable!()
+        }
+    }
+    impl carrick_guest_mem::CurrentMmMemory for SpanningIovMem {}
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let mut mem = SpanningIovMem {
+        buf: vec![b'A'; 4093],
+    };
+    let outcome = dispatcher
+        .dispatch(
+            &root,
+            SyscallRequest::new(66, SyscallArgs::from([1, IOV_ADDR, 1, 0, 0, 0])),
+            &mut mem,
+            &CompatReporter::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome, DispatchOutcome::Returned { value: 4093 });
+}
+
+#[test]
+fn writev_gather_and_per_iovec_propagate_read_suspended_from_prefix_fallback() {
+    use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use carrick_guest_mem::{MemoryReadSuspension, MemoryReadWait, OwnedReadContinuation};
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+
+    const IOV_ADDR: u64 = 0x100000;
+    const BUF_ADDR: u64 = 0x200003;
+    const FULL_LEN: usize = 4093 + 64;
+
+    struct FallbackSuspendMem {
+        wait: PortalOwnerWait,
+        prefix_suspended: Cell<bool>,
+        resume_bytes: Vec<u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for FallbackSuspendMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            if address == IOV_ADDR && length == 16 {
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&BUF_ADDR.to_ne_bytes());
+                bytes.extend_from_slice(&(FULL_LEN as u64).to_ne_bytes());
+                return Ok(bytes);
+            }
+            Err(MemoryError::OutOfBounds { address, length })
+        }
+        fn read_bytes_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            assert_eq!((address, length), (BUF_ADDR, FULL_LEN));
+            if !self.prefix_suspended.replace(true) {
+                return Err(MemoryError::ReadSuspended(Box::new(MemoryReadSuspension {
+                    wait: MemoryReadWait::Owner(self.wait),
+                    continuation: OwnedReadContinuation::new(77_u64),
+                })));
+            }
+            Ok(self.resume_bytes.clone())
+        }
+        fn resume_read(&self, continuation: OwnedReadContinuation) -> Result<Vec<u8>, MemoryError> {
+            assert_eq!(continuation.take::<u64>(), Some(77));
+            Ok(self.resume_bytes.clone())
+        }
+        fn write_bytes_raw(&mut self, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+            unreachable!()
+        }
+    }
+    impl carrick_guest_mem::CurrentMmMemory for FallbackSuspendMem {}
+
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            NonZeroU64::new(1).unwrap(),
+            ReservationMm::new(2).unwrap(),
+            NonZeroU64::new(3).unwrap(),
+        )
+    };
+    let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Editor, 9) };
+    let mut expected = vec![b'A'; 4093];
+    expected.extend(vec![b'B'; 64]);
+
+    // 1. Bounded gather path (`fs.rs:429`): ReadSuspended from prefix fallback must
+    //    suspend rather than drop the suspension and report EFAULT.
+    let mem = FallbackSuspendMem {
+        wait,
+        prefix_suspended: Cell::new(false),
+        resume_bytes: expected.clone(),
+    };
+    let iov = [LinuxIovec::new(BUF_ADDR, FULL_LEN as u64)];
+    let gathered = super::gather_bounded_iovec_bytes_from(&mem, &iov, 0, Vec::new()).unwrap();
+    let Some(super::GatheredIovecOutcome::Suspended {
+        bytes,
+        next_iovec,
+        suspension,
+    }) = gathered
+    else {
+        panic!("expected Suspended from gather_bounded_iovec_bytes_from");
+    };
+    assert!(bytes.is_empty());
+    assert_eq!(next_iovec, 1);
+    assert_eq!(mem.resume_read(suspension.continuation).unwrap(), expected);
+
+    // 2. PerIovec path (`rw.rs:5551`): ReadSuspended from prefix fallback must
+    //    suspend, and a resumed non-empty short prefix must write those bytes.
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let contents = Arc::new(parking_lot::RwLock::new(carrick_vfs::SparseBuffer::from(
+        Vec::new(),
+    )));
+    let fd = match dispatcher.install_fd(
+        OpenDescription::InMemoryFile {
+            base: OpenDescriptionBase::new(LINUX_O_WRONLY),
+            path: "/out.bin".to_owned(),
+            contents: Arc::clone(&contents),
+            offset: 0,
+            writable: true,
+            max_size: 8192,
+        },
+        0,
+    ) {
+        DispatchOutcome::Returned { value } => value as i32,
+        other => panic!("install out.bin: {other:?}"),
+    };
+    let mut mem = FallbackSuspendMem {
+        wait,
+        prefix_suspended: Cell::new(false),
+        resume_bytes: vec![b'A'; 4093],
+    };
+    let request = SyscallRequest::new(66, SyscallArgs::from([fd as u64, IOV_ADDR, 1, 0, 0, 0]));
+    let reporter = CompatReporter::default();
+    let outcome = dispatcher
+        .dispatch(&root, request, &mut mem, &reporter)
+        .unwrap();
+    let DispatchOutcome::WriteCopyInSuspended(pending) = outcome else {
+        panic!("expected WriteCopyInSuspended, got {outcome:?}");
+    };
+    let resumed = dispatcher
+        .resume_owned_write_copy_in(
+            &root,
+            request,
+            pending,
+            &mut mem,
+            &reporter,
+            None,
+            crate::dispatch::OrdinaryDispatchRoute {
+                host_wait: None,
+                lease: None,
+                mm_executor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed, DispatchOutcome::Returned { value: 4093 });
+    assert_eq!(contents.read().to_vec(), vec![b'A'; 4093]);
 }
 
 #[test]
@@ -15607,7 +15806,11 @@ fn xattr_partial_copyout_resumes_after_owner_wait_when_output_overlaps_name_or_f
             self.inner.prepare_write(ranges)
         }
 
-        fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
+        fn guest_range_is_writable(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
             self.inner.guest_range_is_writable(address, length)
         }
 
@@ -17602,4 +17805,149 @@ mod window_size_door {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o640);
     }
+}
+
+#[test]
+fn host_read_and_pipe_owner_wait_retry_full_count() {
+    use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+
+    struct BusyOnceWriteMem {
+        wait: PortalOwnerWait,
+        busy_page: u64,
+        busy_fired: Cell<bool>,
+        write_calls: Cell<usize>,
+        data: std::collections::BTreeMap<u64, u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for BusyOnceWriteMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            Err(MemoryError::OutOfBounds { address, length })
+        }
+        fn prepare_host_write_checked(
+            &mut self,
+            address: u64,
+            length: usize,
+        ) -> Result<(), MemoryError> {
+            let end = address + length as u64;
+            if address <= self.busy_page + 0xfff
+                && end > self.busy_page
+                && !self.busy_fired.replace(true)
+            {
+                return Err(MemoryError::OwnerWait(self.wait));
+            }
+            Ok(())
+        }
+        fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.write_calls.set(self.write_calls.get() + 1);
+            let end = address + bytes.len() as u64;
+            if address <= self.busy_page + 0xfff
+                && end > self.busy_page
+                && !self.busy_fired.replace(true)
+            {
+                return Err(MemoryError::OwnerWait(self.wait));
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                self.data.insert(address + i as u64, b);
+            }
+            Ok(())
+        }
+    }
+    impl CurrentMmMemory for BusyOnceWriteMem {}
+
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            NonZeroU64::new(1).unwrap(),
+            ReservationMm::new(2).unwrap(),
+            NonZeroU64::new(3).unwrap(),
+        )
+    };
+    let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 7) };
+    let buf: u64 = 0x20_0000;
+    let payload: Vec<u8> = (0..64).map(|i| b'A' + (i % 26)).collect();
+
+    // 1. SYS_READ on regular host file: Busy once -> OwnerMemoryWait with offset rewound, then full 64 bytes.
+    let (mut dispatcher, fd, raw_fd) = host_file_fixture(&payload);
+    // Rewind from write position back to 0.
+    unsafe {
+        libc::lseek(raw_fd, 0, libc::SEEK_SET);
+    }
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let mut mem = BusyOnceWriteMem {
+        wait,
+        busy_page: buf,
+        busy_fired: Cell::new(false),
+        write_calls: Cell::new(0),
+        data: std::collections::BTreeMap::new(),
+    };
+    let req = SyscallRequest::new(63, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
+    let reporter = CompatReporter::default();
+    let first = dispatcher
+        .dispatch(&root, req, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "SYS_READ Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    assert_eq!(
+        mem.write_calls.get(),
+        0,
+        "SYS_READ Busy must stop in prepare_host_write_checked before host read or write_bytes"
+    );
+    assert_eq!(
+        host_offset(raw_fd),
+        0,
+        "SYS_READ Busy must leave host fd offset untouched without lseek"
+    );
+    let second = dispatcher
+        .dispatch(&root, req, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(second, DispatchOutcome::Returned { value: 64 });
+    let got: Vec<u8> = (0..64).map(|i| mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload);
+
+    // 2. SYS_PREAD64 on regular host file: Busy once -> OwnerMemoryWait, then full 64 bytes.
+    let req_pread = SyscallRequest::new(67, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
+    mem.busy_fired.set(false);
+    mem.write_calls.set(0);
+    mem.data.clear();
+    let first = dispatcher
+        .dispatch(&root, req_pread, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "SYS_PREAD64 Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    assert_eq!(mem.write_calls.get(), 0);
+    let second = dispatcher
+        .dispatch(&root, req_pread, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(second, DispatchOutcome::Returned { value: 64 });
+    let got: Vec<u8> = (0..64).map(|i| mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload);
+
+    // 3. In-zone pipe read_pipe_unprepared: Busy once -> OwnerMemoryWait without draining pipe, then full 16 bytes.
+    let pipe: super::pipe::PipeRef = Arc::new(super::pipe::PipeInner::new_connected(1, 4096));
+    pipe.write_bytes(&payload[..16]).unwrap();
+    let mut pipe_mem = BusyOnceWriteMem {
+        wait,
+        busy_page: buf,
+        busy_fired: Cell::new(false),
+        write_calls: Cell::new(0),
+        data: std::collections::BTreeMap::new(),
+    };
+    let authority = super::WaitFdAuthority::internal(super::InternalWaitKind::HostReadiness);
+    let first =
+        super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority.clone());
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "read_pipe_unprepared Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    let second = super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority);
+    assert_eq!(second, DispatchOutcome::Returned { value: 16 });
+    let got: Vec<u8> = (0..16).map(|i| pipe_mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload[..16]);
 }

@@ -1949,6 +1949,7 @@ fn join_transaction(
 struct HostUserCopy<'m, M: carrick_guest_mem::CurrentMmMemory> {
     memory: &'m mut M,
     pending: Vec<(u64, Vec<u8>)>,
+    owner_wait: Option<carrick_el1_abi::PortalOwnerWait>,
 }
 
 impl<M: carrick_guest_mem::CurrentMmMemory> HostUserCopy<'_, M> {
@@ -1971,8 +1972,13 @@ impl<M: carrick_guest_mem::CurrentMmMemory> carrick_el1::substrate::file::UserCo
         if src.is_empty() {
             return true;
         }
-        if !self.memory.guest_range_is_writable(dst_va, src.len()) {
-            return false;
+        match self.memory.guest_range_is_writable(dst_va, src.len()) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(wait) => {
+                self.owner_wait.get_or_insert(wait);
+                return false;
+            }
         }
         self.pending.push((dst_va, src.to_vec()));
         true
@@ -2297,6 +2303,7 @@ pub(crate) fn serve_on_host<M: carrick_guest_mem::CurrentMmMemory>(
     let mut user = HostUserCopy {
         memory,
         pending: Vec::new(),
+        owner_wait: None,
     };
     // SAFETY: the inode is locked and live; the cache pointer is its slot.
     let result = unsafe {
@@ -2311,6 +2318,12 @@ pub(crate) fn serve_on_host<M: carrick_guest_mem::CurrentMmMemory>(
         )
     };
     drop(file_guard);
+    if let Some(wait) = user.owner_wait {
+        // `copy_out` returned false before advancing file offset or mutating
+        // the inode; drop any unlanded pending buffer and park on the root.
+        crate::el1_inotify::deliver_owed_wakes();
+        return Some(crate::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+    }
     let landed = user.finish();
     // The host is already at its boundary: deliver what a write owed now.
     crate::el1_inotify::deliver_owed_wakes();
@@ -4281,6 +4294,58 @@ mod tests {
                 )
                 .is_none()
             );
+            // A root Busy refusal from `guest_range_is_writable` must return
+            // `OwnerMemoryWait` without advancing the delegated file offset.
+            struct BusyOnceProbe {
+                wait: carrick_el1_abi::PortalOwnerWait,
+                busy_once: std::cell::Cell<bool>,
+                inner: crate::dispatch::outcome::LinearMemory,
+            }
+            impl carrick_guest_mem::GuestMemory for BusyOnceProbe {
+                fn guest_range_is_writable(
+                    &self,
+                    address: u64,
+                    length: usize,
+                ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+                    if self.busy_once.replace(false) {
+                        return Err(self.wait);
+                    }
+                    self.inner.guest_range_is_writable(address, length)
+                }
+                fn read_bytes_raw(
+                    &self,
+                    address: u64,
+                    length: usize,
+                ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+                    self.inner.read_bytes_raw(address, length)
+                }
+                fn write_bytes_raw(
+                    &mut self,
+                    address: u64,
+                    bytes: &[u8],
+                ) -> Result<(), carrick_guest_mem::MemoryError> {
+                    self.inner.write_bytes_raw(address, bytes)
+                }
+            }
+            impl carrick_guest_mem::CurrentMmMemory for BusyOnceProbe {}
+            let ctx = crate::dispatch::SyscallDispatcher::new()
+                .capture_one_task_context()
+                .unwrap();
+            let wait = crate::dispatch::copyout::owner_fixture::editor_wait();
+            let mut busy_mem = BusyOnceProbe {
+                wait,
+                busy_once: std::cell::Cell::new(true),
+                inner: crate::dispatch::outcome::LinearMemory::new(0x1000, vec![0; 16]),
+            };
+            assert_eq!(
+                serve_on_host(&ctx, &open.description, 63, [0x1000, 3, 0], &mut busy_mem),
+                Some(crate::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 })
+            );
+            assert_eq!(
+                serve_on_host(&ctx, &open.description, 63, [0x1000, 3, 0], &mut busy_mem),
+                Some(crate::dispatch::DispatchOutcome::Returned { value: 3 })
+            );
+            assert_eq!(busy_mem.read_bytes(0x1000, 3).unwrap(), b"abc");
             recall(&open.description).unwrap();
         }
 

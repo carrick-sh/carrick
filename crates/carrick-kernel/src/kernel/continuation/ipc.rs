@@ -797,6 +797,7 @@ struct HostCopy<'m, M: carrick_guest_mem::CurrentMmMemory> {
     prefetch_va: u64,
     prefetch: Vec<u8>,
     pending: Vec<(u64, Vec<u8>)>,
+    owner_wait: Option<carrick_el1_abi::PortalOwnerWait>,
 }
 
 enum HostOutput<'m, M: carrick_guest_mem::CurrentMmMemory> {
@@ -817,7 +818,13 @@ impl<M: carrick_guest_mem::CurrentMmMemory> UserCopy for HostCopy<'_, M> {
     fn copy_out(&mut self, dst_va: u64, src: &[u8]) -> bool {
         let writable = match &self.output {
             HostOutput::VectorPrepared { .. } => return false,
-            HostOutput::Legacy(memory) => memory.guest_range_is_writable(dst_va, src.len()),
+            HostOutput::Legacy(memory) => match memory.guest_range_is_writable(dst_va, src.len()) {
+                Ok(writable) => writable,
+                Err(wait) => {
+                    self.owner_wait.get_or_insert(wait);
+                    return false;
+                }
+            },
             HostOutput::Prepared { base, capacity, .. } => dst_va
                 .checked_sub(*base)
                 .and_then(|offset| usize::try_from(offset).ok())
@@ -1099,6 +1106,7 @@ pub fn complete_handback<M: carrick_guest_mem::CurrentMmMemory>(
         prefetch_va: 0,
         prefetch: Vec::new(),
         pending: Vec::new(),
+        owner_wait: None,
     };
     if op.kind.writes_bytes() {
         let length = (op.progress.remaining() as u64).min(HOST_STEP_BYTES);
@@ -1167,11 +1175,21 @@ pub fn complete_handback<M: carrick_guest_mem::CurrentMmMemory>(
     if let Some(error) = vector_error {
         return Err(IpcError::from(error));
     }
+    let owner_wait = user.owner_wait;
     let (landed, effect) = user.land();
     region.update_operation(&token, op)?;
     drop(effect);
     if published.readers || published.writers {
         wake.wake(published);
+    }
+    if landed && let Some(wait) = owner_wait {
+        return Ok(IpcHostOutcome::OwnerMemory {
+            token,
+            outcome: Box::new(crate::dispatch::DispatchOutcome::OwnerMemoryWait {
+                wait,
+                committed: 0,
+            }),
+        });
     }
     let written = op.progress.written as i64;
     let outcome = |result: i64| IpcHostOutcome::Complete {
@@ -1228,3 +1246,54 @@ pub fn complete_handback<M: carrick_guest_mem::CurrentMmMemory>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_copy_wait_tests {
+    use super::{HostCopy, HostOutput};
+    use carrick_el1::substrate::file::UserCopy as _;
+
+    #[test]
+    fn host_copy_records_owner_wait_from_guest_range_is_writable() {
+        struct BusyProbe(carrick_el1_abi::PortalOwnerWait);
+        impl carrick_guest_mem::GuestMemory for BusyProbe {
+            fn guest_range_is_writable(
+                &self,
+                _: u64,
+                _: usize,
+            ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+                Err(self.0)
+            }
+            fn read_bytes_raw(
+                &self,
+                address: u64,
+                length: usize,
+            ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+                Err(carrick_guest_mem::MemoryError::OutOfBounds { address, length })
+            }
+            fn write_bytes_raw(
+                &mut self,
+                address: u64,
+                bytes: &[u8],
+            ) -> Result<(), carrick_guest_mem::MemoryError> {
+                Err(carrick_guest_mem::MemoryError::OutOfBounds {
+                    address,
+                    length: bytes.len(),
+                })
+            }
+        }
+        impl carrick_guest_mem::CurrentMmMemory for BusyProbe {}
+
+        let wait = crate::dispatch::copyout::owner_fixture::editor_wait();
+        let mut memory = BusyProbe(wait);
+        let mut copy = HostCopy {
+            output: HostOutput::Legacy(&mut memory),
+            prefetch_va: 0,
+            prefetch: Vec::new(),
+            pending: Vec::new(),
+            owner_wait: None,
+        };
+        assert!(!copy.copy_out(0x20_0000, b"hello"));
+        assert_eq!(copy.owner_wait, Some(wait));
+        assert!(copy.pending.is_empty());
+    }
+}

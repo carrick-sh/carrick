@@ -425,6 +425,29 @@ pub(super) fn gather_bounded_iovec_bytes_from(
                     suspension,
                 }));
             }
+            Err(MemoryError::OutOfBounds { .. }) => {
+                match memory.read_bytes_prefix(iovec.iov_base, len) {
+                    Ok(prefix) if !prefix.is_empty() => {
+                        let short = prefix.len() < len;
+                        bytes.extend_from_slice(&prefix);
+                        if short {
+                            faulted = true;
+                            break;
+                        }
+                    }
+                    Err(MemoryError::ReadSuspended(suspension)) => {
+                        return Ok(Some(GatheredIovecOutcome::Suspended {
+                            bytes,
+                            next_iovec: index + 1,
+                            suspension,
+                        }));
+                    }
+                    _ => {
+                        faulted = true;
+                        break;
+                    }
+                }
+            }
             Err(_) => {
                 faulted = true;
                 break;
@@ -2187,6 +2210,12 @@ impl<'a> FsView<'a> {
                     if value == 0 || (value as usize) < len {
                         break;
                     }
+                }
+                DispatchOutcome::OutputSuspended(mut pending) => {
+                    if total > 0 {
+                        pending.add_prior_host_read_delivered(total as usize);
+                    }
+                    return Ok(DispatchOutcome::OutputSuspended(pending));
                 }
                 _ if total > 0 => return Ok(DispatchOutcome::Returned { value: total }),
                 other => return Ok(other),

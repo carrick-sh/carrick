@@ -786,6 +786,7 @@ pub(in crate::dispatch) struct TaskRead<'t> {
     fd: Fd,
     tid: crate::thread::ThreadId,
     host_wait: Option<&'t (dyn HostWaitRunner + 't)>,
+    completion_binding: Option<&'t crate::kernel::continuation::output::ExactCompletionBinding>,
 }
 
 /// Sequential `read(2)` of a host file description: the host advances the
@@ -801,6 +802,7 @@ fn read_host_file_sequential<M: CurrentMmMemory>(
     nonblocking: bool,
     authority: crate::dispatch::io_pipe::HostPipeAuthority,
     host_wait: Option<&dyn HostWaitRunner>,
+    completion_binding: Option<&crate::kernel::continuation::output::ExactCompletionBinding>,
 ) -> Result<DispatchOutcome, DispatchError> {
     let Some(host_io) = HostFileIo::from_write(open) else {
         return Ok(DispatchOutcome::errno(LINUX_EBADF));
@@ -809,7 +811,8 @@ fn read_host_file_sequential<M: CurrentMmMemory>(
     let host_fd_raw = host_io.raw();
     host_io.record_sequential_io();
     let target = HostPipeReadTarget::new(host_fd_raw, None, nonblocking, authority)
-        .with_host_wait(host_wait);
+        .with_host_wait(host_wait)
+        .with_completion_binding(completion_binding);
     match kernel {
         Some(kernel) => read_host_pipe(kernel, memory, address, length, target),
         None => crate::dispatch::io_pipe::read_host_pipe_unowned(memory, address, length, target),
@@ -1593,6 +1596,7 @@ impl<'a> FsView<'a> {
                     nonblocking,
                     WaitFdAuthority::internal(InternalWaitKind::HostReadiness).into(),
                     None,
+                    None,
                 ),
                 OpenDescription::Directory { .. } => Ok(DispatchOutcome::errno(LINUX_EISDIR)),
                 OpenDescription::Closed { .. } => Ok(DispatchOutcome::errno(LINUX_EBADF)),
@@ -1842,7 +1846,8 @@ impl<'a> FsView<'a> {
                         nonblocking,
                         task.slot_authority,
                     )
-                    .with_host_wait(task.host_wait),
+                    .with_host_wait(task.host_wait)
+                    .with_completion_binding(task.completion_binding),
                 )?;
                 // Darwin reports EOF when the last pty slave closes;
                 // Linux's master read contract is EIO after any rescued
@@ -1916,7 +1921,8 @@ impl<'a> FsView<'a> {
                         task.slot_authority,
                     )
                     .with_socket_flow(flows.as_ref().map(|f| &f.inbound), is_stream)
-                    .with_host_wait(task.host_wait),
+                    .with_host_wait(task.host_wait)
+                    .with_completion_binding(task.completion_binding),
                 )?;
                 return Ok(res);
             }
@@ -1976,6 +1982,7 @@ impl<'a> FsView<'a> {
                     nonblocking,
                     task.slot_authority.into(),
                     task.host_wait,
+                    task.completion_binding,
                 );
             }
         };
@@ -1997,6 +2004,7 @@ impl<'a> FsView<'a> {
         offset: usize,
         slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
         host_wait: Option<&dyn HostWaitRunner>,
+        completion_binding: Option<&crate::kernel::continuation::output::ExactCompletionBinding>,
     ) -> Result<DispatchOutcome, DispatchError> {
         let length = length.min(crate::dispatch::MAX_RW_COUNT);
         let Some(open) = crate::kernel::FileDescription::read_for_io(description) else {
@@ -2022,7 +2030,8 @@ impl<'a> FsView<'a> {
                 false,
                 slot_authority().ok_or(LINUX_EBADF)?,
             )
-            .with_host_wait(host_wait);
+            .with_host_wait(host_wait)
+            .with_completion_binding(completion_binding);
             let outcome = match caller.task() {
                 Some(kernel) => {
                     read_host_pipe_at(kernel, memory, buffer, length, offset as i64, target)?
@@ -3088,6 +3097,12 @@ impl<'a> FsView<'a> {
                     let length =
                         usize::try_from(count).map_err(|_| DispatchError::LengthTooLarge(count))?;
                     let memory = &mut *cx.memory;
+                    let completion_binding =
+                        crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                            cx.kernel,
+                            cx.execution_lease,
+                        )
+                        .ok();
                     let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                         cx.kernel,
                         cx.host_wait,
@@ -3114,7 +3129,8 @@ impl<'a> FsView<'a> {
                             false,
                             WaitFdAuthority::internal(InternalWaitKind::CarrierControl),
                         )
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     );
                 }
                 None => return Ok(DispatchOutcome::errno(LINUX_EBADF)),
@@ -3175,6 +3191,12 @@ impl<'a> FsView<'a> {
             // cx.memory mutably below.
             let tid = Self::ctx_tid(cx);
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3223,6 +3245,7 @@ impl<'a> FsView<'a> {
                     fd,
                     tid,
                     host_wait: host_wait_ref,
+                    completion_binding: completion_binding.as_ref(),
                 }),
             )
 
@@ -3240,6 +3263,12 @@ impl<'a> FsView<'a> {
                 usize::try_from(vlen).map_err(|_| DispatchError::LengthTooLarge(vlen))?;
             let tid = Self::ctx_tid(cx);
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3338,7 +3367,8 @@ impl<'a> FsView<'a> {
                             this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
                         ),
                     )
-                    .with_host_wait(host_wait_ref),
+                    .with_host_wait(host_wait_ref)
+                    .with_completion_binding(completion_binding.as_ref()),
                 )?;
                 return Ok(outcome);
             }
@@ -3388,7 +3418,8 @@ impl<'a> FsView<'a> {
                                 this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
                             ),
                         )
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     )?;
                     return Ok(match (pty_role, outcome) {
                         (
@@ -3419,7 +3450,8 @@ impl<'a> FsView<'a> {
                             ),
                         )
                         .with_socket_flow(flows.as_ref().map(|f| &f.inbound), is_stream)
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     )?;
                     return Ok(res);
                 }
@@ -3591,6 +3623,12 @@ impl<'a> FsView<'a> {
             let offset =
                 usize::try_from(offset).map_err(|_| DispatchError::LengthTooLarge(offset))?;
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3618,6 +3656,7 @@ impl<'a> FsView<'a> {
                 offset,
                 &slot_authority,
                 host_wait_ref,
+                completion_binding.as_ref(),
             )
 
         }
@@ -3656,6 +3695,12 @@ impl<'a> FsView<'a> {
                 return Ok(DispatchOutcome::errno(LINUX_EOPNOTSUPP));
             }
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3739,7 +3784,8 @@ impl<'a> FsView<'a> {
                         false,
                         wait_authority.clone(),
                     )
-                    .with_host_wait(host_wait_ref);
+                    .with_host_wait(host_wait_ref)
+                    .with_completion_binding(completion_binding.as_ref());
                     let outcome = if read_at_current {
                         read_host_pipe(cx.kernel, memory, iov.iov_base, len, target)?
                     } else {
@@ -3752,6 +3798,12 @@ impl<'a> FsView<'a> {
                             if (value as usize) < len {
                                 break;
                             }
+                        }
+                        DispatchOutcome::OutputSuspended(mut pending) => {
+                            if total > 0 {
+                                pending.add_prior_host_read_delivered(total as usize);
+                            }
+                            return Ok(DispatchOutcome::OutputSuspended(pending));
                         }
                         DispatchOutcome::Errno { errno } => return Ok(DispatchOutcome::errno(errno)),
                         other => return Ok(other),
@@ -4097,20 +4149,23 @@ impl<'a> FsView<'a> {
                             *suspension,
                         ));
                     }
-                    Err(_) => match (*cx.memory).read_bytes_prefix(address, length) {
-                        Ok(prefix) if !prefix.is_empty() => {
-                            heap_buf = prefix;
-                            &heap_buf
+                    Err(MemoryError::OutOfBounds { .. }) => {
+                        match (*cx.memory).read_bytes_prefix(address, length) {
+                            Ok(prefix) if !prefix.is_empty() => {
+                                heap_buf = prefix;
+                                &heap_buf
+                            }
+                            Err(MemoryError::ReadSuspended(suspension)) => {
+                                return Ok(this.suspend_write_copy_in(
+                                    target,
+                                    OwnedCopyInOperation::Write { length },
+                                    *suspension,
+                                ));
+                            }
+                            _ => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
                         }
-                        Err(MemoryError::ReadSuspended(suspension)) => {
-                            return Ok(this.suspend_write_copy_in(
-                                target,
-                                OwnedCopyInOperation::Write { length },
-                                *suspension,
-                            ));
-                        }
-                        _ => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
-                    },
+                    }
+                    Err(_) => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
                 }
             } else {
                 match (*cx.memory).read_bytes_prefix(address, length) {
@@ -5058,9 +5113,7 @@ impl<'a> FsView<'a> {
                 }
             }
             WritevCopyInPhase::PerIovec { iovec_index, total } => {
-                let expected_len = usize::try_from(iovecs[iovec_index].iov_len)
-                    .map_err(|_| DispatchError::LengthTooLarge(iovecs[iovec_index].iov_len))?;
-                if bytes.len() < expected_len {
+                if bytes.is_empty() {
                     if total > 0 {
                         return Ok(DispatchOutcome::returned_len_or_errno(total));
                     }
@@ -5548,12 +5601,34 @@ impl<'a> FsView<'a> {
                             *suspension,
                         ));
                     }
+                    Err(MemoryError::OutOfBounds { .. }) => {
+                        match (*cx.memory).read_bytes_prefix(iov_base, iov_len) {
+                            Ok(prefix) if !prefix.is_empty() => prefix,
+                            Err(MemoryError::ReadSuspended(suspension)) => {
+                                return Ok(self.suspend_write_copy_in(
+                                    target,
+                                    OwnedCopyInOperation::Writev(WritevCopyInState {
+                                        iovecs,
+                                        nonblocking,
+                                        phase: WritevCopyInPhase::PerIovec { iovec_index, total },
+                                    }),
+                                    *suspension,
+                                ));
+                            }
+                            _ => {
+                                // Bytes already written are already visible in the
+                                // file, so reporting EFAULT here would both lose the
+                                // count Linux returns AND leave the guest believing
+                                // nothing was written. Report the short count instead;
+                                // EFAULT is correct only when nothing moved.
+                                if total > 0 {
+                                    return Ok(DispatchOutcome::returned_len_or_errno(total));
+                                }
+                                return Ok(DispatchOutcome::errno(LINUX_EFAULT));
+                            }
+                        }
+                    }
                     Err(_) => {
-                        // Bytes already written are already visible in the
-                        // file, so reporting EFAULT here would both lose the
-                        // count Linux returns AND leave the guest believing
-                        // nothing was written. Report the short count instead;
-                        // EFAULT is correct only when nothing moved.
                         if total > 0 {
                             return Ok(DispatchOutcome::returned_len_or_errno(total));
                         }
@@ -5893,6 +5968,11 @@ impl<'a> FsView<'a> {
                 }
                 self.apply_file_writeback(writeback);
                 if let DispatchOutcome::BlockingWrite(write) = outcome {
+                    let next_iovec = if current_iovec_len < iov_len {
+                        iovecs.len()
+                    } else {
+                        iovec_index + 1
+                    };
                     return self.stage_writev_blocking_tail_from(
                         cx,
                         target,
@@ -5901,7 +5981,7 @@ impl<'a> FsView<'a> {
                         write,
                         current_iovec_len,
                         Vec::new(),
-                        iovec_index + 1,
+                        next_iovec,
                         total,
                     );
                 }
@@ -5944,6 +6024,9 @@ impl<'a> FsView<'a> {
                     total = total
                         .checked_add(value as usize)
                         .ok_or(DispatchError::LengthTooLarge(u64::MAX))?;
+                    if (value as usize) < iov_len {
+                        return Ok(DispatchOutcome::returned_len_or_errno(total));
+                    }
                 }
                 other => return Ok(other),
             }

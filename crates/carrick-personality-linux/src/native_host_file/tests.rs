@@ -792,6 +792,72 @@ fn completion_copies_output_only_on_success() {
 }
 
 #[test]
+fn host_file_read_and_pread_request_writable_prefix_and_fault_on_zero_prefix() {
+    for is_pread in [false, true] {
+        let mut user = memory(&[0u8; 4096]);
+        let buf = BASE + 3;
+        let call = if is_pread {
+            HostFileCall::Pread {
+                fd: 3,
+                buf,
+                count: 4093 + 64,
+                offset: 128,
+            }
+        } else {
+            HostFileCall::Read {
+                fd: 3,
+                buf,
+                count: 4093 + 64,
+            }
+        };
+        let stage = run(call, &mut user).unwrap();
+        assert_eq!(stage.fault(), Some((buf + 4093, Access::Write)));
+        assert!(matches!(stage, HostFileStage::FaultAfterPrefix { .. }));
+        let (mut record, output, _) = request(Some(stage.refused()));
+        let output = output.expect("prefix output");
+        assert_eq!(output.address, buf);
+        assert_eq!(output.len, 4093);
+        let parsed = HostFileRequestView::parse(&mut record).unwrap();
+        assert_eq!(
+            parsed.header().op,
+            if is_pread {
+                HostFileOp::Pread
+            } else {
+                HostFileOp::Read
+            }
+        );
+
+        let mut empty = memory(&[]);
+        empty.writable = false;
+        let bad = run(
+            if is_pread {
+                HostFileCall::Pread {
+                    fd: 3,
+                    buf: BASE,
+                    count: 64,
+                    offset: 0,
+                }
+            } else {
+                HostFileCall::Read {
+                    fd: 3,
+                    buf: BASE,
+                    count: 64,
+                }
+            },
+            &mut empty,
+        )
+        .unwrap();
+        assert_eq!(
+            bad,
+            HostFileStage::Fault {
+                address: BASE,
+                access: Access::Write,
+            }
+        );
+    }
+}
+
+#[test]
 fn x86_fstat_completes_the_canonical_reply_in_x86_layout() {
     // #1714: x86_64 `fstat` writes a 144-byte record whose st_nlink/st_mode
     // order differs from the canonical one the carrier replies with.
@@ -873,22 +939,22 @@ fn unwritable_output_requests_write_supply_before_crossing() {
             access: Access::Write
         })
     );
-    // A buffer whose tail runs past the resident range faults at the tail.
+    // A buffer whose tail runs past the resident range faults at the tail
+    // and keeps the writable prefix if that supply is refused (#4281).
     let mut user = memory(b"");
-    assert_eq!(
-        run(
-            HostFileCall::Read {
-                fd: 3,
-                buf: BASE + 4096 - 2,
-                count: 8
-            },
-            &mut user
-        ),
-        Some(HostFileStage::Fault {
-            address: BASE + 4096,
-            access: Access::Write
-        })
-    );
+    let stage = run(
+        HostFileCall::Read {
+            fd: 3,
+            buf: BASE + 4096 - 2,
+            count: 8,
+        },
+        &mut user,
+    )
+    .expect("read stage");
+    assert_eq!(stage.fault(), Some((BASE + 4096, Access::Write)));
+    assert!(matches!(stage, HostFileStage::FaultAfterPrefix { .. }));
+    let (_, output, _) = request(Some(stage.refused()));
+    assert_eq!(output, Some(HostFileOutput::bytes(BASE + 4096 - 2, 2)));
 }
 
 #[test]

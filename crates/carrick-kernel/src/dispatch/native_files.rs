@@ -2241,6 +2241,7 @@ impl SyscallDispatcher {
                     ))
                 },
                 None,
+                None,
             ),
             HostFileOp::Getdents64 => {
                 let Some(lease) = description.retain_fd_lease() else {

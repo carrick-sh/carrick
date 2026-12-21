@@ -83,11 +83,16 @@ impl GuestMemory for CarrierCopyMemory<'_> {
                 length: src.len(),
             })
     }
-    fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
-        self.context
+    fn guest_range_is_writable(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_guest_mem::PortalOwnerWait> {
+        Ok(self
+            .context
             .current_mm(self.execution)
             .and_then(|mm| mm.write_range(GuestVa::new(address), length).map(|_| ()))
-            .is_ok()
+            .is_ok())
     }
     fn protect_range(&mut self, _: u64, _: usize, _: u64) -> Result<(), MemoryError> {
         Err(MemoryError::Unsupported)

@@ -2717,36 +2717,45 @@ where
         let (signum, si_code) =
             classify_synchronous_fault(&*engine, dispatcher, raw_signum, raw_si_code, fault_addr);
         let interrupted_pc = from_el0_direct.then_some(elr);
-        match deliver_synchronous_fault_to_owner(
-            engine,
-            dispatcher,
-            pre_ctx,
-            pre_ctx.thread().registry_id(),
-            signum,
-            si_code,
-            fault_addr,
-            interrupted_pc,
-        )
-        .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
-        {
-            SynchronousFaultDelivery::Injected => return Ok(SoftEl0FaultVerdict::Resumed),
-            SynchronousFaultDelivery::Terminate(term_signum) => {
-                return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
-                    signum: term_signum,
-                    si_code,
-                    fault_addr,
-                    elr,
-                    syndrome,
-                }));
-            }
-            SynchronousFaultDelivery::DeliveryFault => {
-                return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
-                    signum: carrick_abi::LINUX_SIGSEGV,
-                    si_code,
-                    fault_addr,
-                    elr,
-                    syndrome,
-                }));
+        loop {
+            match deliver_synchronous_fault_to_owner(
+                engine,
+                dispatcher,
+                pre_ctx,
+                pre_ctx.thread().registry_id(),
+                signum,
+                si_code,
+                fault_addr,
+                interrupted_pc,
+            )
+            .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
+            {
+                Ok(SynchronousFaultDelivery::Injected) => return Ok(SoftEl0FaultVerdict::Resumed),
+                Ok(SynchronousFaultDelivery::Terminate(term_signum)) => {
+                    return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
+                        signum: term_signum,
+                        si_code,
+                        fault_addr,
+                        elr,
+                        syndrome,
+                    }));
+                }
+                Ok(SynchronousFaultDelivery::DeliveryFault) => {
+                    return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
+                        signum: carrick_abi::LINUX_SIGSEGV,
+                        si_code,
+                        fault_addr,
+                        elr,
+                        syndrome,
+                    }));
+                }
+                Err(wait) => {
+                    let venue =
+                        carrick_kernel::dispatch::carrier_loop::OwnerWaitVenue::published()?;
+                    carrick_kernel::dispatch::carrier_loop::wait_for_owner_memory_release(
+                        venue, pre_ctx, wait, wake_slot,
+                    )?;
+                }
             }
         }
     }

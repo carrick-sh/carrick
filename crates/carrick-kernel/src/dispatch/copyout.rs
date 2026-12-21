@@ -615,6 +615,13 @@ impl CopyoutRefusal {
     pub(crate) fn from_read_error(error: carrick_guest_mem::MemoryError) -> Option<Self> {
         DispatchOutcome::from_owner_memory_error(error).map(|outcome| Self(Box::new(outcome)))
     }
+
+    pub(crate) fn owner_wait(wait: carrick_el1_abi::PortalOwnerWait) -> Self {
+        Self(Box::new(DispatchOutcome::OwnerMemoryWait {
+            wait,
+            committed: 0,
+        }))
+    }
 }
 
 impl From<CopyoutRefusal> for DispatchOutcome {
@@ -1083,8 +1090,13 @@ pub(crate) fn prepare_array<'m, M: CurrentMmMemory>(
         // SAFETY: previous probes are dropped before another borrow; returning
         // transfers the sole live borrow to the returned prepared destination.
         let memory = unsafe { &mut *memory_ptr };
-        let legacy_valid = memory.user_memory_venue() != UserMemoryVenue::Legacy
-            || memory.guest_range_is_writable(address, records * record_size);
+        let legacy_valid = if memory.user_memory_venue() == UserMemoryVenue::Legacy {
+            memory
+                .guest_range_is_writable(address, records * record_size)
+                .map_err(CopyoutRefusal::owner_wait)?
+        } else {
+            true
+        };
         let out = prepare(
             context,
             memory,
@@ -1344,8 +1356,10 @@ pub(crate) mod owner_fixture {
             if let Some(request) = self.supply.take() {
                 return Err(MemoryError::Supply(Box::new(request)));
             }
-            if !self.guest_range_is_writable(address, 4) {
-                return Err(MemoryError::OutOfBounds { address, length: 4 });
+            match self.guest_range_is_writable(address, 4) {
+                Ok(true) => {}
+                Ok(false) => return Err(MemoryError::OutOfBounds { address, length: 4 }),
+                Err(wait) => return Err(MemoryError::OwnerWait(wait)),
             }
             self.inner
                 .atomic_compare_exchange_user_u32(address, expected, desired)
@@ -1369,11 +1383,15 @@ pub(crate) mod owner_fixture {
                 return Err(MemoryPrepareError::Supply(request));
             }
             for range in ranges {
-                if !self.guest_range_is_writable(range.address().raw(), range.len()) {
-                    return Err(MemoryPrepareError::Fault(MemoryError::OutOfBounds {
-                        address: range.address().raw(),
-                        length: range.len(),
-                    }));
+                match self.guest_range_is_writable(range.address().raw(), range.len()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(MemoryPrepareError::Fault(MemoryError::OutOfBounds {
+                            address: range.address().raw(),
+                            length: range.len(),
+                        }));
+                    }
+                    Err(wait) => return Err(MemoryPrepareError::OwnerWait(wait)),
                 }
             }
             Ok(Box::new(Permit {
@@ -1383,17 +1401,21 @@ pub(crate) mod owner_fixture {
             }))
         }
 
-        fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
-            if !self.inner.guest_range_is_writable(address, length) {
-                return false;
+        fn guest_range_is_writable(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+            if !self.inner.guest_range_is_writable(address, length)? {
+                return Ok(false);
             }
             let Some(end) = address.checked_add(length as u64) else {
-                return false;
+                return Ok(false);
             };
-            !self.readonly.iter().any(|&(ro_addr, ro_len)| {
+            Ok(!self.readonly.iter().any(|&(ro_addr, ro_len)| {
                 let ro_end = ro_addr.saturating_add(ro_len as u64);
                 address < ro_end && ro_addr < end
-            })
+            }))
         }
 
         fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
@@ -2185,5 +2207,107 @@ mod owner_memory_action_tests {
                 .expect_err("non-contention outcome must not classify as contention");
             assert_eq!(format!("{other:?}"), expected);
         }
+    }
+
+    #[test]
+    fn guest_range_writable_busy_propagates_owner_wait_across_legacy_callers() {
+        use super::{owner_fixture, prepare_array};
+        use crate::dispatch::LinearMemory;
+        use carrick_guest_mem::{CurrentMmMemory, GuestMemory, GuestVa, MemoryError};
+        use std::cell::Cell;
+        use zerocopy::IntoBytes as _;
+
+        struct LegacyBusyWriteProbe {
+            wait: carrick_el1_abi::PortalOwnerWait,
+            busy_once: Cell<bool>,
+            inner: LinearMemory,
+        }
+        impl GuestMemory for LegacyBusyWriteProbe {
+            fn guest_range_is_writable(
+                &self,
+                address: u64,
+                length: usize,
+            ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+                if self.busy_once.replace(false) {
+                    return Err(self.wait);
+                }
+                self.inner.guest_range_is_writable(address, length)
+            }
+            fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                self.inner.read_bytes_raw(address, length)
+            }
+            fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                self.inner.write_bytes_raw(address, bytes)
+            }
+        }
+        impl CurrentMmMemory for LegacyBusyWriteProbe {}
+
+        let wait = owner_fixture::editor_wait();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().unwrap();
+        let reporter = crate::compat::CompatReporter::default();
+        let base = 0x10_0000u64;
+        let mut memory = LegacyBusyWriteProbe {
+            wait,
+            busy_once: Cell::new(true),
+            inner: LinearMemory::new(base, vec![0u8; 0x4000]),
+        };
+
+        // 1. prepare_array must return OwnerMemoryWait instead of shrinking records.
+        let Err(refusal) = prepare_array(&context, &mut memory, GuestVa::new(base), 8, 8) else {
+            panic!("prepare_array must return Err(CopyoutRefusal) on Busy");
+        };
+        assert_eq!(
+            refusal.into_outcome(),
+            DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+        );
+        let prepared = prepare_array(&context, &mut memory, GuestVa::new(base), 8, 8).unwrap();
+        assert_eq!(prepared.records(), 8);
+        drop(prepared);
+
+        // 2. LINUX_TCGETA ioctl must return OwnerMemoryWait instead of EFAULT.
+        memory.busy_once.set(true);
+        let ioctl_req = crate::dispatch::SyscallRequest::new(
+            carrick_abi::syscall::nr::IOCTL.raw(),
+            crate::dispatch::SyscallArgs::from([
+                0,
+                carrick_abi::LINUX_TCGETA as u64,
+                base + 0x100,
+                0,
+                0,
+                0,
+            ]),
+        );
+        assert_eq!(
+            dispatcher
+                .dispatch(&context, ioctl_req, &mut memory, &reporter)
+                .unwrap(),
+            DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+        );
+
+        // 3. clone3 with CLONE_PIDFD must return OwnerMemoryWait instead of EFAULT.
+        let mut args: carrick_abi::LinuxCloneArgs = zerocopy::FromZeros::new_zeroed();
+        args.flags = carrick_abi::LinuxCloneFlags::PIDFD.bits();
+        args.pidfd = base + 0x200;
+        let args_addr = base + 0x1000;
+        memory.write_bytes(args_addr, args.as_bytes()).unwrap();
+        memory.busy_once.set(true);
+        let clone3_req = crate::dispatch::SyscallRequest::new(
+            carrick_abi::syscall::nr::CLONE3.raw(),
+            crate::dispatch::SyscallArgs::from([
+                args_addr,
+                core::mem::size_of::<carrick_abi::LinuxCloneArgs>() as u64,
+                0,
+                0,
+                0,
+                0,
+            ]),
+        );
+        assert_eq!(
+            dispatcher
+                .dispatch(&context, clone3_req, &mut memory, &reporter)
+                .unwrap(),
+            DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+        );
     }
 }

@@ -74,6 +74,7 @@ pub(crate) struct HostPipeReadTarget<'a> {
     pub is_stream: bool,
     pub offset: Option<i64>,
     pub host_wait: Option<&'a (dyn HostWaitRunner + 'a)>,
+    pub completion_binding: Option<&'a crate::kernel::continuation::output::ExactCompletionBinding>,
 }
 
 impl<'a> HostPipeReadTarget<'a> {
@@ -92,7 +93,16 @@ impl<'a> HostPipeReadTarget<'a> {
             is_stream: false,
             offset: None,
             host_wait: None,
+            completion_binding: None,
         }
+    }
+
+    pub(crate) fn with_completion_binding(
+        mut self,
+        completion_binding: Option<&'a crate::kernel::continuation::output::ExactCompletionBinding>,
+    ) -> Self {
+        self.completion_binding = completion_binding;
+        self
     }
 
     pub(crate) fn with_socket_flow(
@@ -276,160 +286,197 @@ fn read_host_pipe_into_owner(
     Ok(DispatchOutcome::returned_len_or_errno(delivered))
 }
 
+/// Prepare up to `attempt_len` writable bytes starting at `cursor` before a
+/// host `read(2)`/`pread(2)` runs.
+///
+/// Tries the whole range first so ordinary valid buffers pay one check and one
+/// host read. On a non-contention fault, walks page-by-page to find the exact
+/// writable prefix so a read never consumes past a faulting page. Returns:
+/// - `Ok((writable_len, hit_fault))` when `writable_len > 0`;
+/// - `Err(Ok(wait))` on root contention before any byte of this chunk is read;
+/// - `Err(Err(()))` when the very first page faults.
+fn prepare_writable_prefix_before_read(
+    memory: &mut impl CurrentMmMemory,
+    cursor: u64,
+    attempt_len: usize,
+) -> Result<(usize, bool), Result<carrick_el1_abi::PortalOwnerWait, ()>> {
+    match memory.prepare_host_write_checked(cursor, attempt_len) {
+        Ok(()) => return Ok((attempt_len, false)),
+        Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => return Err(Ok(wait)),
+        Err(_) => {}
+    }
+    const PAGE: u64 = 4096;
+    let mut prepared = 0usize;
+    let mut hit_fault = false;
+    while prepared < attempt_len {
+        let Some(page_cursor) = cursor.checked_add(prepared as u64) else {
+            hit_fault = true;
+            break;
+        };
+        let chunk = ((PAGE - (page_cursor & (PAGE - 1))) as usize).min(attempt_len - prepared);
+        match memory.prepare_host_write_checked(page_cursor, chunk) {
+            Ok(()) => prepared += chunk,
+            Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => return Err(Ok(wait)),
+            Err(_) => {
+                hit_fault = true;
+                break;
+            }
+        }
+    }
+    if prepared == 0 {
+        Err(Err(()))
+    } else {
+        Ok((prepared, hit_fault))
+    }
+}
+
 /// read(2) on a host-backed fd (pipe/socket/file). Host-backed descriptions are
 /// adopted non-blocking at creation time, so EAGAIN means a blocking-mode guest
 /// fd hands off to the runtime's lockless kqueue wait via WaitOnFds while a
 /// non-blocking guest fd gets EAGAIN. Never blocks under the dispatcher lock.
 /// `nonblocking` is the guest's intended mode (status_flags / O_NONBLOCK).
-/// The destination is not owner memory, so no task admits the copyout.
+///
+/// The destination is prepared via `prepare_host_write_checked` before each
+/// host read, so faults and root contention stop before any byte is taken.
+/// If a concurrent root change causes `write_bytes` to return `OwnerWait` after
+/// bytes were already consumed, those bytes are retained in
+/// `OutputSuspended(BufferedHostRead)` instead of calling `lseek`.
 fn read_host_pipe_into_unowned(
     memory: &mut impl CurrentMmMemory,
     guest_addr: u64,
     buf: &mut [u8],
     target: HostPipeReadTarget<'_>,
 ) -> Result<DispatchOutcome, super::outcome::DispatchError> {
-    let HostPipeReadTarget {
-        host_fd,
-        host_fd_owner,
-        nonblocking,
-        authority,
-        socket_flow,
-        is_stream,
-        offset,
-        host_wait,
-    } = target;
-    // BLOCKING-IO-OK: host-backed descriptions are made O_NONBLOCK at creation
-    // or adoption sites; EAGAIN becomes WaitOnFds for blocking guest fds.
-    let mut n = 0isize;
-    let read_fn = |buf: &mut [u8]| -> isize {
-        #[cfg(test)]
-        crate::dispatch::budget_meter::record_host_read();
-        if let Some(flow) = socket_flow {
-            let mut ledger = flow.lock_ledger();
-            let n = unsafe {
-                match offset {
-                    Some(off) => libc::pread(
-                        host_fd,
-                        buf.as_mut_ptr() as *mut _,
-                        buf.len(),
-                        off as libc::off_t,
-                    ),
-                    None => libc::read(host_fd, buf.as_mut_ptr() as *mut _, buf.len()),
+    let is_dgram = target.socket_flow.is_some() && !target.is_stream;
+    let mut delivered = 0usize;
+    while delivered < buf.len() {
+        let Some(cursor) = guest_addr.checked_add(delivered as u64) else {
+            return Ok(DispatchOutcome::returned_len_or_errno(delivered));
+        };
+        let remaining = buf.len() - delivered;
+        let attempt_len = if is_dgram {
+            remaining
+        } else {
+            remaining.min(SMALL_HOST_READ_BUF)
+        };
+        let (writable_len, hit_fault) =
+            match prepare_writable_prefix_before_read(memory, cursor, attempt_len) {
+                Ok(prefix) => prefix,
+                Err(Ok(_wait)) if delivered > 0 => {
+                    return Ok(DispatchOutcome::returned_len_or_errno(delivered));
+                }
+                Err(Ok(wait)) => {
+                    return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+                }
+                Err(Err(())) if delivered > 0 => {
+                    return Ok(DispatchOutcome::returned_len_or_errno(delivered));
+                }
+                Err(Err(())) => {
+                    return Ok(DispatchOutcome::Errno {
+                        errno: LINUX_EFAULT,
+                    });
                 }
             };
-            if n > 0 {
-                if is_stream {
-                    ledger.consume_stream(n as usize);
-                } else {
-                    ledger.consume_dgram();
-                }
+        let chunk_offset = match target.offset {
+            Some(base) => {
+                let Some(next) = base.checked_add(delivered as i64) else {
+                    return Err(super::outcome::DispatchError::MemoryPreparation(
+                        "positioned host read offset overflow".into(),
+                    ));
+                };
+                Some(next)
             }
-            drop(ledger);
-            n
+            None => None,
+        };
+        let chunk_host_wait = if delivered == 0 {
+            target.host_wait
         } else {
-            unsafe {
-                match offset {
-                    Some(off) => libc::pread(
-                        host_fd,
-                        buf.as_mut_ptr() as *mut _,
-                        buf.len(),
-                        off as libc::off_t,
-                    ),
-                    None => libc::read(host_fd, buf.as_mut_ptr() as *mut _, buf.len()),
-                }
+            None
+        };
+        let chunk_target = HostPipeReadTarget {
+            host_fd: target.host_fd,
+            host_fd_owner: target.host_fd_owner.clone(),
+            nonblocking: target.nonblocking,
+            authority: target.authority.clone(),
+            socket_flow: target.socket_flow,
+            is_stream: target.is_stream,
+            offset: chunk_offset,
+            host_wait: chunk_host_wait,
+            completion_binding: target.completion_binding,
+        };
+        // BLOCKING-IO-OK: host-backed descriptions are made O_NONBLOCK at
+        // creation or adoption sites; EAGAIN becomes WaitOnFds for blocking
+        // guest fds.
+        let n = host_read_into(&mut buf[delivered..delivered + writable_len], &chunk_target)?;
+        if let Err(e) = n.host_syscall_errno() {
+            if delivered > 0 {
+                return Ok(DispatchOutcome::returned_len_or_errno(delivered));
             }
+            // EINTR: interrupted by a HOST signal. Don't surface it to the
+            // guest — carrick's internal machinery raises frequent host signals
+            // (e.g. the SIGURG vCPU kick), and leaking their EINTR spins the
+            // guest's read in an infinite retry loop. Route through the
+            // readiness wait, which retries transparently and only returns
+            // guest-EINTR when a deliverable guest signal is actually pending
+            // (has_pending_for). Same discipline as host_sleep_interruptible.
+            if e == LINUX_EAGAIN || e == LINUX_EINTR {
+                return Ok(would_block_outcome(
+                    chunk_target.host_fd,
+                    libc::POLLIN,
+                    chunk_target.nonblocking,
+                    chunk_target.host_fd_owner,
+                    chunk_target.authority.into_wait_authority(),
+                ));
+            }
+            return Ok(DispatchOutcome::Errno { errno: e });
         }
-    };
-    if let Some(hw) = host_wait {
-        hw.run_with_host_wait(&mut || {
-            n = read_fn(buf);
-        })?;
-    } else {
-        n = read_fn(buf);
-    }
-    crate::probes::host_pipe_io(host_fd, 0, n as i64);
-    if let Err(e) = n.host_syscall_errno() {
-        // EINTR: interrupted by a HOST signal. Don't surface it to the guest —
-        // carrick's internal machinery raises frequent host signals (e.g. the
-        // SIGURG vCPU kick), and leaking their EINTR spins the guest's read in
-        // an infinite retry loop. Route through the readiness wait, which
-        // retries transparently and only returns guest-EINTR when a deliverable
-        // guest signal is actually pending (has_pending_for). Same discipline as
-        // host_sleep_interruptible.
-        if e == LINUX_EAGAIN || e == LINUX_EINTR {
-            return Ok(would_block_outcome(
-                host_fd,
-                libc::POLLIN,
-                nonblocking,
-                host_fd_owner,
-                authority.into_wait_authority(),
-            ));
-        }
-        return Ok(DispatchOutcome::Errno { errno: e });
-    }
-    let n_usize = n as usize;
-    #[cfg(feature = "trace-io")]
-    if n_usize > 0 {
-        // Offset the read STARTED at. Without it a buffer beginning with an
-        // `ar` member header is ambiguous: normal at a nonzero offset, corrupt
-        // at 0. The read has already advanced the description, so subtract.
-        let start = fs::host_fd_offset(HostFd(host_fd))
-            .map(|end| end.saturating_sub(n_usize as u64))
-            .map_or_else(|| "?".to_owned(), |start| start.to_string());
-        eprintln!(
-            "[IODBG] READ host_fd={host_fd} off={start} n={n_usize} bytes={:02x?}",
-            &buf[..n_usize.min(64)]
-        );
-    }
-    if n_usize > 0 && memory.write_bytes(guest_addr, &buf[..n_usize]).is_err() {
-        // Linux advances a regular file's offset only by the bytes it
-        // delivered to user memory: a destination the guest cannot write
-        // yields EFAULT with the offset untouched, and a fault part-way
-        // through yields the delivered prefix (faults are page-granular).
-        // The host `read` already consumed `n` bytes, so deliver what the
-        // destination can take and hand the rest back to the host offset.
-        let delivered = deliver_writable_prefix(memory, guest_addr, &buf[..n_usize]);
-        if offset.is_none() {
-            let undelivered = n_usize - delivered;
-            // A pipe, socket or tty cannot give bytes back (ESPIPE); those
-            // stay consumed, which is the documented residual of this path.
-            // SAFETY: plain lseek on a host fd this dispatch owns for the call.
-            let _ = unsafe { libc::lseek(host_fd, -(undelivered as libc::off_t), libc::SEEK_CUR) };
-        }
-        if delivered == 0 {
-            return Ok(DispatchOutcome::Errno {
-                errno: LINUX_EFAULT,
-            });
-        }
-        return Ok(DispatchOutcome::returned_len_or_errno(delivered));
-    }
-    Ok(DispatchOutcome::returned_isize_or_errno(n))
-}
-
-/// Copy `bytes` to `guest_addr` one guest page at a time and stop at the
-/// first page the destination refuses; returns the bytes delivered. Only the
-/// slow path after a whole-range copy failed pays this, so it never adds
-/// work to a read that lands in full.
-fn deliver_writable_prefix(
-    memory: &mut impl CurrentMmMemory,
-    guest_addr: u64,
-    bytes: &[u8],
-) -> usize {
-    const PAGE: u64 = 4096;
-    let mut delivered = 0usize;
-    while delivered < bytes.len() {
-        let cursor = guest_addr + delivered as u64;
-        let page_end = (cursor & !(PAGE - 1)) + PAGE;
-        let chunk = ((page_end - cursor) as usize).min(bytes.len() - delivered);
-        if memory
-            .write_bytes(cursor, &bytes[delivered..delivered + chunk])
-            .is_err()
-        {
+        let n_usize = n as usize;
+        if n_usize == 0 {
             break;
         }
-        delivered += chunk;
+        #[cfg(feature = "trace-io")]
+        {
+            let start = fs::host_fd_offset(HostFd(chunk_target.host_fd))
+                .map(|end| end.saturating_sub(n_usize as u64))
+                .map_or_else(|| "?".to_owned(), |start| start.to_string());
+            eprintln!(
+                "[IODBG] READ host_fd={} off={start} n={n_usize} bytes={:02x?}",
+                chunk_target.host_fd,
+                &buf[delivered..delivered + n_usize.min(64)]
+            );
+        }
+        match memory.write_bytes(cursor, &buf[delivered..delivered + n_usize]) {
+            Ok(()) => {}
+            Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
+                let Some(binding) = target.completion_binding else {
+                    return Err(super::outcome::DispatchError::MemoryPreparation(
+                        "host read hit post-read OwnerWait without an execution binding".into(),
+                    ));
+                };
+                let pending = crate::kernel::continuation::output::RetainedOutputCompletion::buffered_host_read(
+                    binding.clone(),
+                    cursor,
+                    buf[delivered..delivered + n_usize].to_vec(),
+                    delivered,
+                );
+                return Ok(pending.suspend(carrick_guest_mem::MemoryReadWait::Owner(wait)));
+            }
+            Err(_) => {
+                return Ok(if delivered > 0 {
+                    DispatchOutcome::returned_len_or_errno(delivered)
+                } else {
+                    DispatchOutcome::Errno {
+                        errno: LINUX_EFAULT,
+                    }
+                });
+            }
+        }
+        delivered += n_usize;
+        if n_usize < writable_len || hit_fault || is_dgram {
+            break;
+        }
     }
-    delivered
+    Ok(DispatchOutcome::returned_len_or_errno(delivered))
 }
 
 pub(crate) fn read_host_pipe_at(
@@ -469,6 +516,7 @@ fn read_host_pipe_raw(
         is_stream,
         offset,
         host_wait,
+        completion_binding: _,
     } = target;
     let mut n = 0isize;
     let read_fn = |dst: *mut u8, len: usize| -> isize {
@@ -1581,6 +1629,307 @@ mod host_pipe_read_pin_tests {
             libc::close(read_fd);
             libc::close(write_fd);
         }
+    }
+
+    #[test]
+    fn non_seekable_fd_busy_once_never_drops_or_duplicates_bytes() {
+        use crate::kernel::continuation::output::ExactCompletionBinding;
+        use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+        use std::cell::Cell;
+        use std::num::NonZeroU64;
+
+        struct NonSeekableBusyOnceMem {
+            wait: PortalOwnerWait,
+            busy_page: u64,
+            busy_on_prepare: bool,
+            busy_on_write: bool,
+            fault_page: Option<u64>,
+            busy_fired: Cell<bool>,
+            data: std::collections::BTreeMap<u64, u8>,
+        }
+        impl GuestMemory for NonSeekableBusyOnceMem {
+            fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                Err(MemoryError::OutOfBounds { address, length })
+            }
+            fn prepare_host_write_checked(
+                &mut self,
+                address: u64,
+                length: usize,
+            ) -> Result<(), MemoryError> {
+                let end = address + length as u64;
+                if let Some(fault_page) = self.fault_page
+                    && address <= fault_page + 0xfff
+                    && end > fault_page
+                {
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+                if self.busy_on_prepare
+                    && address <= self.busy_page + 0xfff
+                    && end > self.busy_page
+                    && !self.busy_fired.replace(true)
+                {
+                    return Err(MemoryError::OwnerWait(self.wait));
+                }
+                Ok(())
+            }
+            fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                let end = address + bytes.len() as u64;
+                if self.busy_on_write
+                    && address <= self.busy_page + 0xfff
+                    && end > self.busy_page
+                    && !self.busy_fired.replace(true)
+                {
+                    return Err(MemoryError::OwnerWait(self.wait));
+                }
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.data.insert(address + i as u64, b);
+                }
+                Ok(())
+            }
+        }
+        impl CurrentMmMemory for NonSeekableBusyOnceMem {}
+
+        let make_non_seekable = |kind: &str| -> (i32, i32) {
+            let mut fds = [-1i32; 2];
+            if kind == "pipe" {
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            } else {
+                assert_eq!(
+                    unsafe {
+                        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr())
+                    },
+                    0
+                );
+            }
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
+            (fds[0], fds[1])
+        };
+
+        let dispatcher = crate::dispatch::SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().unwrap();
+        let mm = (context.shared().mm().id(), 0);
+        let binding = ExactCompletionBinding::new(&context, mm).unwrap();
+        let handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                ReservationMm::new(2).unwrap(),
+                NonZeroU64::new(3).unwrap(),
+            )
+        };
+        let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 9) };
+        let part1: Vec<u8> = (0u8..64).map(|i| b'A' + (i % 26)).collect();
+        let part2: Vec<u8> = (0u8..64).map(|i| b'0' + (i % 10)).collect();
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+
+        for kind in ["pipe", "socketpair"] {
+            // (a) Pre-read Busy in prepare_host_write_checked: stops before libc::read.
+            let (read_fd, write_fd) = make_non_seekable(kind);
+            assert_eq!(
+                unsafe { libc::write(write_fd, part1.as_ptr().cast(), part1.len()) },
+                part1.len() as isize
+            );
+            assert_eq!(
+                unsafe { libc::write(write_fd, part2.as_ptr().cast(), part2.len()) },
+                part2.len() as isize
+            );
+            unsafe { libc::close(write_fd) };
+            let mut mem = NonSeekableBusyOnceMem {
+                wait,
+                busy_page: MEM_BASE,
+                busy_on_prepare: true,
+                busy_on_write: false,
+                fault_page: None,
+                busy_fired: Cell::new(false),
+                data: std::collections::BTreeMap::new(),
+            };
+            let target = || {
+                HostPipeReadTarget::new(
+                    read_fd,
+                    None,
+                    true,
+                    crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+                )
+            };
+            let (outcome, snap) = budget_meter::measure_no_allocations(|| {
+                read_host_pipe_unowned(&mut mem, MEM_BASE, part1.len(), target())
+                    .expect("pre-read Busy must succeed as OwnerMemoryWait")
+            });
+            assert_eq!(
+                outcome,
+                DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+                "{kind}: expected OwnerMemoryWait before host read"
+            );
+            assert_eq!(
+                snap.host_reads, 0,
+                "{kind}: must not consume from non-seekable fd while destination is Busy"
+            );
+            let mut received = Vec::new();
+            for _ in 0..8 {
+                match read_host_pipe_unowned(&mut mem, MEM_BASE, part1.len(), target()).unwrap() {
+                    DispatchOutcome::Returned { value: 0 } => break,
+                    DispatchOutcome::Returned { value } if value > 0 => {
+                        for i in 0..value as usize {
+                            received.push(mem.data[&(MEM_BASE + i as u64)]);
+                        }
+                    }
+                    DispatchOutcome::Errno { errno } if errno == LINUX_EAGAIN => break,
+                    other => panic!("{kind}: unexpected outcome {other:?}"),
+                }
+            }
+            unsafe { libc::close(read_fd) };
+            assert_eq!(
+                received, expected,
+                "{kind}: bytes lost, reordered, or duplicated across pre-read Busy"
+            );
+
+            // (b) Post-read race: prepare succeeds, libc::read takes part1, then
+            // write_bytes hits OwnerWait once -> OutputSuspended(BufferedHostRead)
+            // retains part1 and delivers it in full on resume without lseek.
+            let (read_fd, write_fd) = make_non_seekable(kind);
+            assert_eq!(
+                unsafe { libc::write(write_fd, part1.as_ptr().cast(), part1.len()) },
+                part1.len() as isize
+            );
+            assert_eq!(
+                unsafe { libc::write(write_fd, part2.as_ptr().cast(), part2.len()) },
+                part2.len() as isize
+            );
+            unsafe { libc::close(write_fd) };
+            let mut mem = NonSeekableBusyOnceMem {
+                wait,
+                busy_page: MEM_BASE,
+                busy_on_prepare: false,
+                busy_on_write: true,
+                fault_page: None,
+                busy_fired: Cell::new(false),
+                data: std::collections::BTreeMap::new(),
+            };
+            let target = || {
+                HostPipeReadTarget::new(
+                    read_fd,
+                    None,
+                    true,
+                    crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+                )
+                .with_completion_binding(Some(&binding))
+            };
+            let first = read_host_pipe(&context, &mut mem, MEM_BASE, part1.len(), target())
+                .expect("post-read Busy must suspend with retained bytes");
+            let DispatchOutcome::OutputSuspended(pending) = first else {
+                panic!("{kind}: expected OutputSuspended carrying consumed bytes, got {first:?}");
+            };
+            assert_eq!(
+                pending.wait(),
+                &carrick_guest_mem::MemoryReadWait::Owner(wait)
+            );
+            let resumed = pending
+                .resume(&context, &mut mem, mm, &dispatcher.fs_view())
+                .expect("BufferedHostRead resume failed");
+            assert_eq!(resumed, DispatchOutcome::Returned { value: 64 });
+            let mut received: Vec<u8> = (0..64).map(|i| mem.data[&(MEM_BASE + i)]).collect();
+            let second = read_host_pipe(&context, &mut mem, MEM_BASE, part2.len(), target())
+                .expect("second read after resume failed");
+            assert_eq!(second, DispatchOutcome::Returned { value: 64 });
+            received.extend((0..64).map(|i| mem.data[&(MEM_BASE + i)]));
+            unsafe { libc::close(read_fd) };
+            assert_eq!(
+                received, expected,
+                "{kind}: bytes lost, reordered, or duplicated across post-read Busy"
+            );
+        }
+
+        // (c) Multi-iovec readv post-read race: iovec 0 delivers 32 bytes,
+        // iovec 1 hits post-read OwnerWait after consuming 32 bytes ->
+        // OutputSuspended keeps prior 32 bytes so resume returns 64.
+        let (read_fd, write_fd) = make_non_seekable("pipe");
+        assert_eq!(
+            unsafe { libc::write(write_fd, part1.as_ptr().cast(), part1.len()) },
+            part1.len() as isize
+        );
+        unsafe { libc::close(write_fd) };
+        let iov1_page = MEM_BASE + 0x2000;
+        let mut mem = NonSeekableBusyOnceMem {
+            wait,
+            busy_page: iov1_page,
+            busy_on_prepare: false,
+            busy_on_write: true,
+            fault_page: None,
+            busy_fired: Cell::new(false),
+            data: std::collections::BTreeMap::new(),
+        };
+        let iovecs = [
+            carrick_abi::LinuxIovec {
+                iov_base: MEM_BASE,
+                iov_len: 32,
+            },
+            carrick_abi::LinuxIovec {
+                iov_base: iov1_page,
+                iov_len: 32,
+            },
+        ];
+        let outcome = crate::dispatch::FsView::read_host_pipe_iovecs(
+            &context,
+            &mut mem,
+            &iovecs,
+            HostPipeReadTarget::new(
+                read_fd,
+                None,
+                true,
+                crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+            )
+            .with_completion_binding(Some(&binding)),
+        )
+        .unwrap();
+        let DispatchOutcome::OutputSuspended(pending) = outcome else {
+            panic!("readv iovec 1 post-read Busy must not drop OutputSuspended: {outcome:?}");
+        };
+        assert_eq!(
+            pending
+                .resume(&context, &mut mem, mm, &dispatcher.fs_view())
+                .unwrap(),
+            DispatchOutcome::Returned { value: 64 }
+        );
+        let mut got: Vec<u8> = (0..32).map(|i| mem.data[&(MEM_BASE + i)]).collect();
+        got.extend((0..32).map(|i| mem.data[&(iov1_page + i)]));
+        unsafe { libc::close(read_fd) };
+        assert_eq!(got, part1);
+
+        // (d) Spanning [RW][unmapped]+3 on a pipe: pre-read preparation stops
+        // at 4093 bytes and leaves the remaining 64 bytes unconsumed.
+        let (read_fd, write_fd) = make_non_seekable("pipe");
+        let stream: Vec<u8> = (0..4157).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            unsafe { libc::write(write_fd, stream.as_ptr().cast(), stream.len()) },
+            stream.len() as isize
+        );
+        unsafe { libc::close(write_fd) };
+        let mut mem = NonSeekableBusyOnceMem {
+            wait,
+            busy_page: MEM_BASE + 0x9000,
+            busy_on_prepare: false,
+            busy_on_write: false,
+            fault_page: Some(MEM_BASE + 0x1000),
+            busy_fired: Cell::new(false),
+            data: std::collections::BTreeMap::new(),
+        };
+        let target = HostPipeReadTarget::new(
+            read_fd,
+            None,
+            true,
+            crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+        );
+        assert_eq!(
+            read_host_pipe_unowned(&mut mem, MEM_BASE + 3, 4157, target).unwrap(),
+            DispatchOutcome::Returned { value: 4093 }
+        );
+        let mut tail = vec![0u8; 64];
+        assert_eq!(
+            unsafe { libc::read(read_fd, tail.as_mut_ptr().cast(), tail.len()) },
+            64
+        );
+        unsafe { libc::close(read_fd) };
+        assert_eq!(tail, stream[4093..]);
     }
 }
 

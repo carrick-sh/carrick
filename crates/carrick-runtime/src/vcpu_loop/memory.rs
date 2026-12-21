@@ -343,11 +343,34 @@ impl carrick_hal::FrameCowAuthority for KernelFrameCowAuthority {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<
+        Result<bool, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let runtime = self.runtime.upgrade().ok_or_else(|| {
             std::io::Error::other("host buffer prevalidation lost its exact runtime")
         })?;
-        Ok(runtime.dispatcher.host_untouched_page_permits(page, access))
+        Ok(runtime
+            .dispatcher
+            .host_untouched_page_permits(page, access)
+            .map_err(|busy| busy.wait))
+    }
+
+    fn host_armed_first_touch_access(
+        &self,
+        page: u64,
+        access: carrick_mmu_core::aarch64::LeafAccess,
+    ) -> Result<
+        Result<carrick_hal::ArmedFirstTouchAccess, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            std::io::Error::other("host armed first-touch prevalidation lost its exact runtime")
+        })?;
+        Ok(runtime
+            .dispatcher
+            .host_armed_first_touch_access(page, access)
+            .map_err(|busy| busy.wait))
     }
 
     fn deferred_anonymous_state(&self) -> Option<Arc<carrick_guest_mem::DeferredAnonymousState>> {

@@ -210,26 +210,33 @@ pub fn build_sigframe<E: RegAccess + CurrentMmMemory>(
     // the ordinary whole-range host-buffer check below.
     engine
         .prepare_host_write(new_sp, frame_bytes.len())
-        .map_err(|error| {
+        .map_err(|error| match error {
+            MemoryError::OwnerWait(wait) => TrapError::OwnerSignalWait(wait),
+            other => {
+                carrick_observability::probes::hvpatch_signal_frame_step(
+                    1,
+                    new_sp,
+                    frame_bytes.len() as u64,
+                    signal_frame_memory_error_code(&other),
+                );
+                TrapError::SignalDeliveryFault
+            }
+        })?;
+    match engine.guest_range_is_writable(new_sp, frame_bytes.len()) {
+        Ok(true) => {}
+        Ok(false) => {
             carrick_observability::probes::hvpatch_signal_frame_step(
-                1,
+                2,
                 new_sp,
                 frame_bytes.len() as u64,
-                signal_frame_memory_error_code(&error),
+                1,
             );
-            TrapError::SignalDeliveryFault
-        })?;
-    if !engine.guest_range_is_writable(new_sp, frame_bytes.len()) {
-        carrick_observability::probes::hvpatch_signal_frame_step(
-            2,
-            new_sp,
-            frame_bytes.len() as u64,
-            1,
-        );
-        // Any unwritable signal stack is Linux force_sigsegv territory. This
-        // check also prevents the unchecked frame write below from modifying
-        // runtime-owned executable mappings when a guest forges SP_EL0.
-        return Err(TrapError::SignalDeliveryFault);
+            // Any unwritable signal stack is Linux force_sigsegv territory. This
+            // check also prevents the unchecked frame write below from modifying
+            // runtime-owned executable mappings when a guest forges SP_EL0.
+            return Err(TrapError::SignalDeliveryFault);
+        }
+        Err(wait) => return Err(TrapError::OwnerSignalWait(wait)),
     }
 
     // Write the frame into guest memory at the new SP. An unwritable/
@@ -237,14 +244,17 @@ pub fn build_sigframe<E: RegAccess + CurrentMmMemory>(
     // thread-group by SIGSEGV rather than crashing carrick.
     engine
         .write_bytes_unchecked(new_sp, frame_bytes)
-        .map_err(|error| {
-            carrick_observability::probes::hvpatch_signal_frame_step(
-                3,
-                new_sp,
-                frame_bytes.len() as u64,
-                signal_frame_memory_error_code(&error),
-            );
-            TrapError::SignalDeliveryFault
+        .map_err(|error| match error {
+            MemoryError::OwnerWait(wait) => TrapError::OwnerSignalWait(wait),
+            other => {
+                carrick_observability::probes::hvpatch_signal_frame_step(
+                    3,
+                    new_sp,
+                    frame_bytes.len() as u64,
+                    signal_frame_memory_error_code(&other),
+                );
+                TrapError::SignalDeliveryFault
+            }
         })?;
 
     // Adjust SP_EL0 to point past the freshly-written frame.

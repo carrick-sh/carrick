@@ -874,13 +874,25 @@ pub(crate) fn read_pipe_unprepared<M: CurrentMmMemory>(
     }
     let nonblocking = status_flags & LINUX_O_NONBLOCK != 0;
     let mut offset = 0usize;
+    let mut owner_wait = None;
     let result = pipe.read_with(length, |bytes| {
-        if memory.write_bytes(address + offset as u64, bytes).is_err() {
-            return 0;
+        match memory.write_bytes(address + offset as u64, bytes) {
+            Ok(()) => {
+                offset += bytes.len();
+                bytes.len()
+            }
+            Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
+                owner_wait = Some(wait);
+                0
+            }
+            Err(_) => 0,
         }
-        offset += bytes.len();
-        bytes.len()
     });
+    if offset == 0
+        && let Some(wait) = owner_wait
+    {
+        return DispatchOutcome::OwnerMemoryWait { wait, committed: 0 };
+    }
     match result {
         Ok(count) => DispatchOutcome::returned_len_or_errno(count),
         Err(LINUX_EAGAIN) if !nonblocking => wait_for_pipe_readable(pipe, authority),

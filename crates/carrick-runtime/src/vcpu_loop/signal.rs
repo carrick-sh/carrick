@@ -125,13 +125,15 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap + carrick_guest_mem::CurrentMmM
         fault.si_addr,
         fault.interrupted_pc,
     ) {
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Injected) => {
+        Ok(Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Injected)) => {
             Ok(FaultSignalDisposition::Injected)
         }
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Terminate(signum)) => {
-            Ok(FaultSignalDisposition::Terminate(signum))
-        }
-        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::DeliveryFault) => {
+        Ok(Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Terminate(
+            signum,
+        ))) => Ok(FaultSignalDisposition::Terminate(signum)),
+        Ok(Ok(
+            carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::DeliveryFault,
+        )) => {
             crate::probes::hvpatch_fault_signal_frame_failure(
                 fault.si_addr,
                 fault.signum,
@@ -139,6 +141,7 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap + carrick_guest_mem::CurrentMmM
             );
             Ok(FaultSignalDisposition::Terminate(11))
         }
+        Ok(Err(wait)) => Err(RuntimeError::Trap(TrapError::OwnerSignalWait(wait))),
         Err(
             carrick_kernel::dispatch::carrier_loop::SynchronousFaultDeliveryError::InvalidNativeSignal(
                 _,
@@ -1625,9 +1628,9 @@ where
                 interrupted_pc,
             );
             // Wire form for the sigframe build (see the synchronous-fault arm).
-            let saved_sigmask = dispatcher
-                .enter_signal_handler(context, tid, pending, action)
-                .raw();
+            // Peek without mutating signal state so OwnerSignalWait leaves the
+            // mask, handler stack, armed restore mask, and RESETHAND untouched.
+            let saved_sigmask = dispatcher.peek_signal_saved_mask(context, tid).raw();
             // If rt_sigqueueinfo queued a caller-supplied siginfo for this (tid,
             // signum), hand it to inject_signal. Dispatcher-owned pending
             // dequeues already carried the exact payload; host-slot delivery
@@ -1699,6 +1702,7 @@ where
                 restart_syscall,
             }) {
                 Ok(()) => {
+                    dispatcher.enter_signal_handler(context, tid, pending, action);
                     carrick_kernel::event_ring::rec_signal_inject(
                         tid.raw(),
                         pending,
@@ -1710,7 +1714,15 @@ where
                 // user stack. Terminate the whole thread-group by SIGSEGV (exit
                 // 139).
                 Err(TrapError::SignalDeliveryFault) => {
+                    dispatcher.enter_signal_handler(context, tid, pending, action);
                     Ok(Some(PendingSignalAction::terminate(11))) // SIGSEGV
+                }
+                Err(TrapError::OwnerSignalWait(wait)) => {
+                    if reserved.is_none() {
+                        dispatcher.record_pending_signal_action(context, tid, pending, action);
+                        dispatcher.mark_signal_pending(context, tid, pending);
+                    }
+                    Err(TrapError::OwnerSignalWait(wait).into())
                 }
                 Err(e) => Err(e.into()),
             }
