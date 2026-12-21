@@ -844,6 +844,85 @@ pub fn policy<B: OwnerForkMmu, P: MappingInheritancePolicy>(
     }
 }
 
+/// What a fork child inherits for an absent, untagged terminal
+/// ([`OwnerForkMmu::is_absent_unowned`]) of its parent (#3415).
+///
+/// Such a word is invalid and carries no EL1 custody, yet it may retain an
+/// output: on a host-owned stage-1 (soft-a64) the parent's host arms every
+/// untouched page of a fresh anonymous mapping that way, keeping the
+/// identity frame that only the parent's own host first touch republishes.
+/// A native child has no host process and no custody of that frame, so
+/// copied as it is the word reached the child's fault supply as an
+/// occupied page with nothing to publish and the child died on its first
+/// store. Linux gives each process of a private mapping its own page
+/// (fork(2), mmap(2)): inside one the child takes its own first touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbsentInheritance {
+    /// Outside every mapping (an untouched `[heap]` or host-mapped page),
+    /// inside a shared mapping, or in the control window: the child keeps
+    /// the word as it is.
+    Kept,
+    /// Wholly inside mappings the child does not share with its parent
+    /// ([`Policy::Private`], [`Policy::Omit`], [`Policy::Wipe`]): the child
+    /// gets no terminal there, and its own reservation supplies the page on
+    /// first touch (zero fill, or a private file's source bytes).
+    OwnFirstTouch,
+    /// A block that is partly each: split it in the child only.
+    Mixed,
+}
+
+fn absent_inheritance<B: OwnerForkMmu, P: MappingInheritancePolicy>(
+    policy_provider: &P,
+    mappings: &[Mapping],
+    base: u64,
+    span: u64,
+) -> Result<AbsentInheritance, ForkError> {
+    if B::control_window()
+        .is_some_and(|(start, end)| base < end.raw() && base.saturating_add(span) > start.raw())
+    {
+        return Ok(AbsentInheritance::Kept);
+    }
+    let end = base.checked_add(span).ok_or(ForkError::Invalid)?;
+    let own = |mapping: &Mapping| {
+        matches!(
+            policy_provider.inheritance_policy(mapping),
+            Policy::Private | Policy::Omit | Policy::Wipe
+        )
+    };
+    let start_index = mappings.partition_point(|mapping| mapping.range.end() <= base);
+    let mut cursor = base;
+    // Whether every byte seen so far is the child's own, or kept: a gap
+    // between mappings is kept.
+    let mut seen: Option<bool> = None;
+    let mut mixed = false;
+    let mut note = |owned: bool| {
+        if seen.is_some_and(|prior| prior != owned) {
+            mixed = true;
+        }
+        seen = Some(owned);
+    };
+    for mapping in &mappings[start_index..] {
+        if mapping.range.start() >= end {
+            break;
+        }
+        if mapping.range.start() > cursor {
+            note(false);
+        }
+        note(own(mapping));
+        cursor = mapping.range.end().min(end);
+    }
+    if cursor < end {
+        note(false);
+    }
+    Ok(if mixed {
+        AbsentInheritance::Mixed
+    } else if seen == Some(true) {
+        AbsentInheritance::OwnFirstTouch
+    } else {
+        AbsentInheritance::Kept
+    })
+}
+
 pub struct ForkCensus {
     pub child: usize,
     pub parent: usize,
@@ -918,6 +997,25 @@ pub fn census_entry<
         return Err(ForkError::Core);
     }
     if B::is_absent_unowned(descriptor) {
+        // No custody either way; only a block split in the child costs a
+        // child table (see `copy_entry`).
+        if level < 3
+            && absent_inheritance::<B, P>(policy_provider, mappings, va, 1u64 << SHIFTS[level])?
+                == AbsentInheritance::Mixed
+        {
+            count.child = count.child.checked_add(512).ok_or(ForkError::NoMemory)?;
+            for index in 0..512 {
+                census_entry::<B, P, W>(
+                    policy_provider,
+                    words,
+                    mappings,
+                    B::split(descriptor, level, index).map_err(|_| ForkError::Core)?,
+                    level + 1,
+                    va + ((index as u64) << SHIFTS[level + 1]),
+                    count,
+                )?;
+            }
+        }
         return Ok(());
     }
     let span = 1u64 << SHIFTS[level];
@@ -1058,14 +1156,50 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     }
     // A Carrick reservation placeholder names no mapping and no frame: only
     // the parent's host process replaces it, and a native child has none, so
-    // the child gets no terminal there (#3408). Every other absent word may
-    // still carry an output the child's fault path resolves (an untouched
-    // heap or host-mapped page), so it is inherited as it is.
+    // the child gets no terminal there (#3408).
     if B::is_reservation_placeholder(descriptor) {
         return Ok((descriptor, 0));
     }
+    // The parent keeps any other absent, untagged word: its host still
+    // owns that frame. Inside a mapping the child does not share, the child
+    // gets no terminal and takes its own first touch (#3415,
+    // `AbsentInheritance`); elsewhere (an untouched heap or host-mapped
+    // page) the child inherits the word as it is.
     if B::is_absent_unowned(descriptor) {
-        return Ok((descriptor, descriptor));
+        let span = 1u64 << SHIFTS[level];
+        return match absent_inheritance::<B, P>(policy_provider, &scratch.mappings, va, span)? {
+            AbsentInheritance::Kept => Ok((descriptor, descriptor)),
+            AbsentInheritance::OwnFirstTouch => Ok((descriptor, 0)),
+            // A page lies wholly inside one mapping or none.
+            AbsentInheritance::Mixed if level == 3 => Err(ForkError::Core),
+            AbsentInheritance::Mixed => {
+                let child = scratch.allocate_child()?;
+                for index in 0..512 {
+                    let original =
+                        B::split(descriptor, level, index).map_err(|_| ForkError::Core)?;
+                    let (updated, inherited) = copy_entry::<B, P, W>(
+                        policy_provider,
+                        words,
+                        request,
+                        scratch,
+                        original,
+                        level + 1,
+                        va + ((index as u64) << SHIFTS[level + 1]),
+                    )?;
+                    if updated != original {
+                        return Err(ForkError::Core);
+                    }
+                    scratch.child[child + index] = inherited;
+                }
+                Ok((
+                    descriptor,
+                    B::split_table_word(
+                        FrameGpa::new(request.child_tables.base + child as u64 * 8),
+                        descriptor,
+                    ),
+                ))
+            }
+        };
     }
     if B::is_retired(descriptor) {
         return Ok((descriptor, 0));
