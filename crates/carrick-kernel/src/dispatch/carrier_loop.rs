@@ -1373,9 +1373,6 @@ pub enum SynchronousFaultDelivery {
     Terminate(i32),
     /// Writing the guest signal frame faulted; Linux forces default `SIGSEGV`.
     DeliveryFault,
-    /// Writing the guest signal frame hit a contended exact-MM root; wait on
-    /// `wait` and re-run delivery without mutating signal state.
-    OwnerWait(carrick_el1_abi::PortalOwnerWait),
 }
 
 /// Error from [`deliver_synchronous_fault_to_owner`].
@@ -1414,7 +1411,10 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
     si_code: i32,
     si_addr: u64,
     interrupted_pc: Option<u64>,
-) -> Result<SynchronousFaultDelivery, SynchronousFaultDeliveryError> {
+) -> Result<
+    Result<SynchronousFaultDelivery, carrick_el1_abi::PortalOwnerWait>,
+    SynchronousFaultDeliveryError,
+> {
     let control = context.thread().control_slot();
     if control.native_signal_owner() {
         let signal = carrick_personality_linux::signal::policy::Signal::from_number(signum)
@@ -1422,11 +1422,11 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
         control.publish_synchronous_fault(signal, si_code, si_addr);
         return match trap.enter_native_fault_signal() {
             Ok(carrick_hal::NativeFaultSignalEntry::Entered) => {
-                Ok(SynchronousFaultDelivery::Injected)
+                Ok(Ok(SynchronousFaultDelivery::Injected))
             }
             Ok(carrick_hal::NativeFaultSignalEntry::NoVenue) => {
                 control.clear_synchronous_fault();
-                Ok(SynchronousFaultDelivery::Terminate(signum))
+                Ok(Ok(SynchronousFaultDelivery::Terminate(signum)))
             }
             Err(error) => {
                 control.clear_synchronous_fault();
@@ -1437,7 +1437,7 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
 
     let action = dispatcher.registered_signal_handler(context, signum);
     if dispatcher.signal_blocked(context, this_tid, signum) || action.is_none() {
-        return Ok(SynchronousFaultDelivery::Terminate(signum));
+        return Ok(Ok(SynchronousFaultDelivery::Terminate(signum)));
     }
     // INVARIANT: the `action.is_none()` arm above returned, so this is `Some`.
     #[allow(clippy::unwrap_used)]
@@ -1468,13 +1468,13 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
     }) {
         Ok(()) => {
             dispatcher.enter_signal_handler(context, this_tid, signum, action);
-            Ok(SynchronousFaultDelivery::Injected)
+            Ok(Ok(SynchronousFaultDelivery::Injected))
         }
         Err(TrapError::SignalDeliveryFault) => {
             dispatcher.enter_signal_handler(context, this_tid, signum, action);
-            Ok(SynchronousFaultDelivery::DeliveryFault)
+            Ok(Ok(SynchronousFaultDelivery::DeliveryFault))
         }
-        Err(TrapError::OwnerSignalWait(wait)) => Ok(SynchronousFaultDelivery::OwnerWait(wait)),
+        Err(TrapError::OwnerSignalWait(wait)) => Ok(Err(wait)),
         Err(error) => Err(SynchronousFaultDeliveryError::Trap(error)),
     }
 }
