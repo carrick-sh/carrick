@@ -1074,11 +1074,11 @@ pub fn record_bytes<T: Copy>(record: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((record as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
-pub fn append_records<T: Copy>(buffer: &mut Vec<u8>, records: &[T]) -> Result<u64, TrapError> {
-    let offset = u64::try_from(buffer.len()).map_err(|_| fail("initial metadata offset"))?;
-    for record in records {
-        buffer.extend_from_slice(record_bytes(record));
-    }
+/// Append `bytes` to the staged initial extent and return the guest-physical
+/// address they will have there.
+fn append_staged(staged: &mut Vec<u8>, bytes: &[u8]) -> Result<u64, TrapError> {
+    let offset = u64::try_from(staged.len()).map_err(|_| fail("initial metadata offset"))?;
+    staged.extend_from_slice(bytes);
     INITIAL_EXTENT_GPA
         .checked_add(offset)
         .ok_or_else(|| fail("initial metadata address"))
@@ -12661,7 +12661,7 @@ pub fn load_guest_mm<C: Cpl0BootCarrier>(
     );
     let mut regions = Vec::with_capacity(image.regions.len());
     for region in &image.regions {
-        let source_gpa = append_records(&mut staged, region.file_bytes)?;
+        let source_gpa = append_staged(&mut staged, region.file_bytes)?;
         regions.push(X86InitialBootRegion {
             start: region.start,
             len: region.end - region.start,
@@ -12678,7 +12678,7 @@ pub fn load_guest_mm<C: Cpl0BootCarrier>(
         if value.as_bytes().contains(&0) {
             return Err(fail("NUL in initial argv/env"));
         }
-        let source_gpa = append_records(&mut staged, value.as_bytes())?;
+        let source_gpa = append_staged(&mut staged, value.as_bytes())?;
         strings.push(X86InitialBootString {
             source_gpa,
             len: value.len() as u64,
