@@ -3657,9 +3657,33 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
     let (status, out, stderr, record, stall) =
         soft_run_bounded(rootfs.path(), "/fork_untouched_anon", THREAD_RUN_BOUND);
     let stdout = String::from_utf8_lossy(&out);
+    // The native output, except that this lane still refuses to hand the
+    // child a page that may hold the parent's bytes and is absent at the
+    // fork (#4317). Wrong bytes print `FAIL` and match nothing here; a
+    // refusal that starts being served changes this list.
+    let expected = [
+        "CASE w12_child_write OK",
+        "CASE both_write_private OK",
+        "CASE parent_first OK",
+        "CASE mixed_pages OK",
+        "CASE copyout_before_fork OK",
+        "REFUSED host_copyout_before_fork parent child_signal got=11",
+        "CASE dontneed_before_fork OK",
+        "CASE shared_anon OK",
+        "CASE shared_parent_first OK",
+        "CASE shared_parent_unmaps OK",
+        "REFUSED shared_prot_none child mprotect_rw got=-38",
+        "CASE prot_none_untouched OK",
+        "CASE prot_none_rw_untouched OK",
+        "REFUSED prot_none_data child mprotect_rw got=-38",
+        "REFUSED prot_none_image_data child mprotect_rw got=-38",
+        "FORK_UNTOUCHED_OK",
+        "",
+    ]
+    .join("\n");
     assert!(
-        status == Some(0) && stdout.contains("FORK_UNTOUCHED_OK\n"),
-        "fork_untouched_anon failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+        status == Some(0) && stdout == expected,
+        "fork_untouched_anon: status={status:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         executor_entries(&record) > 0,

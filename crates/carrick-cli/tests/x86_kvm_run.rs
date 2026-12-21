@@ -6157,10 +6157,19 @@ fn mounted_static_x86_fork_untouched_anonymous_pages_match_native() {
         String::from_utf8_lossy(&native.stderr)
     );
     assert_eq!(native.status.code(), Some(0));
+    // The one difference allowed: x86 refuses to fork a space holding a
+    // page that was stored to and is now PROT_NONE (#2875, #4317). Anything
+    // else there, the parent's bytes included, changes this list.
+    let mut expected = String::from_utf8_lossy(&native.stdout).into_owned();
+    for case in ["prot_none_data", "prot_none_image_data"] {
+        let served = format!("CASE {case} OK\n");
+        assert!(expected.contains(&served), "native oracle: {expected}");
+        expected = expected.replace(&served, &format!("REFUSED {case} parent fork got=-5\n"));
+    }
     let guest = run_mounted_binary(&elf, "fork-untouched-anon", false);
     assert_eq!(
         String::from_utf8_lossy(&guest.stdout),
-        String::from_utf8_lossy(&native.stdout),
+        expected,
         "guest stdout vs the native oracle; status: {:?}; stderr: {}",
         guest.status,
         String::from_utf8_lossy(&guest.stderr)
