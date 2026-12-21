@@ -3211,6 +3211,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// COW grant IPA (`ipa != va`). High-VA aliases keep their VA-keyed backend
     /// windows, and non-`GuestGrant` carriers keep identity when their live
     /// stage-1 leaf is valid (or absent tables in host-only fixtures).
+    #[cfg(test)]
     fn syscall_buffer_ipa(&self, va: GuestVa, len: usize) -> Option<Gpa> {
         self.syscall_buffer_ipa_for(va, len, false)
     }

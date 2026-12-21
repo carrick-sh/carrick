@@ -13152,10 +13152,7 @@ fn writev_spanning_iovec_writes_readable_prefix_on_fault() {
     let outcome = dispatcher
         .dispatch(
             &root,
-            SyscallRequest::new(
-                carrick_abi::syscall::nr::WRITEV.raw(),
-                SyscallArgs::from([1, IOV_ADDR, 1, 0, 0, 0]),
-            ),
+            SyscallRequest::new(66, SyscallArgs::from([1, IOV_ADDR, 1, 0, 0, 0])),
             &mut mem,
             &CompatReporter::default(),
         )
