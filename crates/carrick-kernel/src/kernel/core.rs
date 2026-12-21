@@ -669,9 +669,9 @@ impl std::fmt::Debug for HostFairnessClaims {
     }
 }
 
-/// One backend-neutral Linux kernel instance.
-/// Wrapper around a carrier-scoped [`ZoneNamespaceSource`] so [`Kernel`] keeps
-/// its `#[derive(Debug)]` without requiring `Debug` on carrier handles.
+/// Wrapper around a carrier-scoped [`carrick_sched_core::ZoneNamespaceSource`]
+/// so [`Kernel`] keeps its `#[derive(Debug)]` without requiring `Debug` on
+/// carrier handles.
 struct ZoneNamespaceBinding(Arc<dyn carrick_sched_core::ZoneNamespaceSource>);
 
 impl core::fmt::Debug for ZoneNamespaceBinding {
@@ -680,6 +680,7 @@ impl core::fmt::Debug for ZoneNamespaceBinding {
     }
 }
 
+/// One backend-neutral Linux kernel instance.
 #[derive(Debug)]
 pub struct Kernel {
     population_origin: KernelPopulationOrigin,

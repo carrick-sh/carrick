@@ -1669,7 +1669,7 @@ impl<'a> FsView<'a> {
                     let (process_graph, target_syscall, target_process) =
                         resolve_native_proc_thread_request(
                             &kernel,
-                            &native.owner,
+                            Some(&native.owner),
                             native.waiter,
                             request,
                         );
@@ -1733,7 +1733,31 @@ impl<'a> FsView<'a> {
         let runtime_endpoint_container = Some(context.container().id());
         let identity = self.synthetic_proc_identity(context);
         let hvpatch_process = self.hvpatch_process();
-        let process_graph = hvpatch_process.is_some();
+        // On ARM, `carrick-el1-linux/src/dispatch.rs` forwards root `openat`
+        // to the host (`OpenSink::Task`), while CLONE_THREAD workers and
+        // ring-born children live in the zone tables. Share the authoritative
+        // zone resolver with `OpenSink::Native` for thread `stat`/`syscall`.
+        let zone_request = if m.vfs.open_with_native_zone(&m.full_path) {
+            crate::vfs::proc::parse_native_proc_thread_request(&m.full_path)
+        } else {
+            None
+        };
+        let zone_owner = zone_request
+            .is_some()
+            .then(|| context.kernel().existing_ipc())
+            .flatten();
+        let zone_waiter = zone_request
+            .is_some()
+            .then(|| context.thread().control_slot().zone_record())
+            .flatten();
+        let zone_authoritative = zone_request.is_some()
+            && (carrick_el1_abi::zone_tables().is_some()
+                || zone_owner
+                    .as_ref()
+                    .and_then(|owner| owner.carrier_zone())
+                    .is_some()
+                || context.kernel().carrier_zone().is_some());
+        let process_graph = hvpatch_process.is_some() || zone_authoritative;
         let target_pid = path
             .strip_prefix("/proc/")
             .and_then(|rest| rest.split('/').next())
@@ -1778,51 +1802,88 @@ impl<'a> FsView<'a> {
                 .map(std::borrow::Cow::Owned)
         };
         let target_process_provider = || {
-            let visible_pid = target_pid?;
-            let internal_pid = crate::namespace::pid::ns_to_kernel_for(context, visible_pid)?;
-            let task_id = i32::try_from(internal_pid).ok().and_then(|pid| {
-                carrick_personality_linux::identity::task_id_from_linux_pid(pid).ok()
-            })?;
-            let process = hvpatch_process.as_ref()?;
-            let registry = process.kernel_graph().registry();
-            if let Some(live) = registry
-                .live_process(task_id)
-                .filter(|live| live.container == context.container().id())
+            let registry_record = (|| {
+                let visible_pid = target_pid?;
+                let internal_pid = crate::namespace::pid::ns_to_kernel_for(context, visible_pid)?;
+                let task_id = i32::try_from(internal_pid).ok().and_then(|pid| {
+                    carrick_personality_linux::identity::task_id_from_linux_pid(pid).ok()
+                })?;
+                let process = hvpatch_process.as_ref()?;
+                let registry = process.kernel_graph().registry();
+                if let Some(live) = registry
+                    .live_process(task_id)
+                    .filter(|live| live.container == context.container().id())
+                {
+                    let init = context.kernel().container_init(context.container().id())?;
+                    return Self::synthetic_proc_process(context, registry, live, init)
+                        .map(carrick_vfs::SyntheticProcRecord::Live);
+                }
+                registry
+                    .exited_process(task_id)
+                    .filter(|zombie| zombie.container == context.container().id())
+                    .and_then(|zombie| {
+                        let to_ns = |raw: i32| {
+                            u32::try_from(raw).ok().and_then(|raw| {
+                                crate::namespace::pid::kernel_to_ns_for(context, raw)
+                            })
+                        };
+                        Some(carrick_vfs::SyntheticProcRecord::Zombie(
+                            carrick_vfs::SyntheticProcZombie {
+                                pid: to_ns(zombie.key.id.raw())?,
+                                ppid: zombie
+                                    .parent
+                                    .and_then(|parent| to_ns(parent.id.raw()))
+                                    .unwrap_or(1),
+                                pgrp: zombie.namespace_process_group,
+                                session: zombie.namespace_session,
+                                comm: zombie.diagnostic_name,
+                                user_cpu_us: u64::try_from(zombie.rusage.user_time.as_micros())
+                                    .unwrap_or(u64::MAX),
+                                system_cpu_us: u64::try_from(zombie.rusage.system_time.as_micros())
+                                    .unwrap_or(u64::MAX),
+                            },
+                        ))
+                    })
+            })();
+            if let Some(crate::vfs::proc::NativeProcThreadRequest::Stat { pid, tid }) = zone_request
+                && zone_authoritative
             {
-                let init = context.kernel().container_init(context.container().id())?;
-                return Self::synthetic_proc_process(context, registry, live, init)
-                    .map(carrick_vfs::SyntheticProcRecord::Live);
+                let covered = match (&registry_record, tid) {
+                    (Some(carrick_vfs::SyntheticProcRecord::Live(live)), Some(visible_tid)) => {
+                        live.pid == pid && live.tids.contains(&visible_tid)
+                    }
+                    (Some(_), _) => true,
+                    (None, _) => false,
+                };
+                if !covered {
+                    return resolve_native_proc_thread_request(
+                        context.kernel(),
+                        zone_owner.as_deref(),
+                        zone_waiter,
+                        crate::vfs::proc::NativeProcThreadRequest::Stat { pid, tid },
+                    )
+                    .2;
+                }
             }
-            registry
-                .exited_process(task_id)
-                .filter(|zombie| zombie.container == context.container().id())
-                .and_then(|zombie| {
-                    let to_ns = |raw: i32| {
-                        u32::try_from(raw)
-                            .ok()
-                            .and_then(|raw| crate::namespace::pid::kernel_to_ns_for(context, raw))
-                    };
-                    Some(carrick_vfs::SyntheticProcRecord::Zombie(
-                        carrick_vfs::SyntheticProcZombie {
-                            pid: to_ns(zombie.key.id.raw())?,
-                            ppid: zombie
-                                .parent
-                                .and_then(|parent| to_ns(parent.id.raw()))
-                                .unwrap_or(1),
-                            pgrp: zombie.namespace_process_group,
-                            session: zombie.namespace_session,
-                            comm: zombie.diagnostic_name,
-                            user_cpu_us: u64::try_from(zombie.rusage.user_time.as_micros())
-                                .unwrap_or(u64::MAX),
-                            system_cpu_us: u64::try_from(zombie.rusage.system_time.as_micros())
-                                .unwrap_or(u64::MAX),
-                        },
-                    ))
-                })
+            registry_record
         };
         let target_syscall_provider = || {
             let target = crate::vfs::proc::parse_proc_syscall_target(&m.full_path)?;
-            resolve_task_proc_syscall(context, hvpatch_process.as_deref(), target)
+            if let Some(syscall) =
+                resolve_task_proc_syscall(context, hvpatch_process.as_deref(), target)
+            {
+                return Some(syscall);
+            }
+            if !zone_authoritative {
+                return None;
+            }
+            resolve_native_proc_thread_request(
+                context.kernel(),
+                zone_owner.as_deref(),
+                zone_waiter,
+                crate::vfs::proc::NativeProcThreadRequest::Syscall(target),
+            )
+            .1
         };
         let threads_provider = || {
             self.synthetic_proc_threads(context, registry)
@@ -2990,11 +3051,10 @@ fn resolve_task_proc_syscall(
 
 fn native_pid_ns_region(
     kernel: &crate::kernel::Kernel,
-    owner: &crate::el1_ipc::HostIpc,
+    owner: Option<&crate::el1_ipc::HostIpc>,
     waiter: Option<carrick_el1_abi::RecordRef>,
 ) -> Option<Arc<crate::namespace::pid::NsSharedRegion>> {
-    if let Some(tid) =
-        waiter.and_then(|record| crate::el1_zone::record_tid(kernel, Some(owner), record))
+    if let Some(tid) = waiter.and_then(|record| crate::el1_zone::record_tid(kernel, owner, record))
         && let Some((task, _)) = find_registry_thread(kernel, tid, None)
     {
         return task.pid_ns_region();
@@ -3010,7 +3070,7 @@ fn native_pid_ns_region(
 
 fn resolve_native_proc_thread_request(
     kernel: &crate::kernel::Kernel,
-    owner: &crate::el1_ipc::HostIpc,
+    owner: Option<&crate::el1_ipc::HostIpc>,
     waiter: Option<carrick_el1_abi::RecordRef>,
     request: crate::vfs::proc::NativeProcThreadRequest,
 ) -> (
@@ -3057,7 +3117,7 @@ fn resolve_native_proc_thread_request(
     let observe_match = |matched: carrick_sched_core::ZoneNamespaceMatch| {
         crate::el1_zone::thread_syscall_by_zone_record(
             kernel,
-            Some(owner),
+            owner,
             matched.reference,
             matched.tid,
             Some(matched.serial),
@@ -3065,17 +3125,12 @@ fn resolve_native_proc_thread_request(
     };
 
     let resolve_zone_pair = |visible_pid: u32, visible_tid: Option<u32>| {
-        let proc_match = crate::el1_zone::find_record_by_visible_tid(
-            kernel,
-            Some(owner),
-            visible_pid,
-            None,
-            true,
-        )?;
+        let proc_match =
+            crate::el1_zone::find_record_by_visible_tid(kernel, owner, visible_pid, None, true)?;
         let target_match = match visible_tid {
             Some(tid) => crate::el1_zone::find_record_by_visible_tid(
                 kernel,
-                Some(owner),
+                owner,
                 tid,
                 Some(proc_match.mm),
                 false,
@@ -3091,14 +3146,14 @@ fn resolve_native_proc_thread_request(
                 ProcSyscallTarget::SelfLeader => {
                     if let Some(record) = waiter
                         && let Some(me) =
-                            crate::el1_zone::record_visible_match(kernel, Some(owner), record)
+                            crate::el1_zone::record_visible_match(kernel, owner, record)
                     {
                         let leader = me
                             .group
                             .and_then(|tgid| {
                                 crate::el1_zone::find_record_by_visible_tid(
                                     kernel,
-                                    Some(owner),
+                                    owner,
                                     tgid.get(),
                                     Some(me.mm),
                                     true,
@@ -3115,7 +3170,7 @@ fn resolve_native_proc_thread_request(
                 ProcSyscallTarget::ThreadSelf => {
                     if let Some(record) = waiter
                         && let Some(me) =
-                            crate::el1_zone::record_visible_match(kernel, Some(owner), record)
+                            crate::el1_zone::record_visible_match(kernel, owner, record)
                     {
                         let observed = observe_match(me);
                         let syscall = u32::try_from(me.tid).ok().and_then(|tid| {
@@ -3127,11 +3182,11 @@ fn resolve_native_proc_thread_request(
                 ProcSyscallTarget::SelfTask(visible_tid) => {
                     if let Some(record) = waiter
                         && let Some(me) =
-                            crate::el1_zone::record_visible_match(kernel, Some(owner), record)
+                            crate::el1_zone::record_visible_match(kernel, owner, record)
                     {
                         let Some(target_match) = crate::el1_zone::find_record_by_visible_tid(
                             kernel,
-                            Some(owner),
+                            owner,
                             visible_tid,
                             Some(me.mm),
                             false,
@@ -3161,14 +3216,14 @@ fn resolve_native_proc_thread_request(
                 } => {
                     if let Some(proc_match) = crate::el1_zone::find_record_by_visible_tid(
                         kernel,
-                        Some(owner),
+                        owner,
                         visible_pid,
                         None,
                         true,
                     ) {
                         let Some(target_match) = crate::el1_zone::find_record_by_visible_tid(
                             kernel,
-                            Some(owner),
+                            owner,
                             visible_tid,
                             Some(proc_match.mm),
                             false,
@@ -3186,17 +3241,17 @@ fn resolve_native_proc_thread_request(
 
             let (check_pid, target_internal_tid, target_serial) = match target {
                 ProcSyscallTarget::SelfLeader | ProcSyscallTarget::ThreadSelf => {
-                    let Some(internal_tid) = waiter.and_then(|record| {
-                        crate::el1_zone::record_tid(kernel, Some(owner), record)
-                    }) else {
+                    let Some(internal_tid) = waiter
+                        .and_then(|record| crate::el1_zone::record_tid(kernel, owner, record))
+                    else {
                         return (true, None, None);
                     };
                     (None, internal_tid, None)
                 }
                 ProcSyscallTarget::SelfTask(visible_tid) => {
-                    let Some(internal_pid) = waiter.and_then(|record| {
-                        crate::el1_zone::record_tid(kernel, Some(owner), record)
-                    }) else {
+                    let Some(internal_pid) = waiter
+                        .and_then(|record| crate::el1_zone::record_tid(kernel, owner, record))
+                    else {
                         return (true, None, None);
                     };
                     let Some(internal_tid) = to_internal(visible_tid) else {
@@ -3226,7 +3281,7 @@ fn resolve_native_proc_thread_request(
             if let Some(internal_pid) = check_pid
                 && !crate::el1_zone::records_share_mm(
                     kernel,
-                    Some(owner),
+                    owner,
                     u64::from(internal_pid),
                     u64::from(target_internal_tid),
                 )
@@ -3238,7 +3293,7 @@ fn resolve_native_proc_thread_request(
             }
             let observed = crate::el1_zone::thread_syscall_by_tid(
                 kernel,
-                Some(owner),
+                owner,
                 u64::from(target_internal_tid),
                 target_serial,
             );
@@ -3253,18 +3308,13 @@ fn resolve_native_proc_thread_request(
             let (internal_pid, internal_tid, target_serial, observed, tids) = if let Some(
                 proc_match,
             ) =
-                crate::el1_zone::find_record_by_visible_tid(
-                    kernel,
-                    Some(owner),
-                    visible_pid,
-                    None,
-                    true,
-                ) {
+                crate::el1_zone::find_record_by_visible_tid(kernel, owner, visible_pid, None, true)
+            {
                 let target_match = match visible_tid {
                     Some(tid) => {
                         let Some(matched) = crate::el1_zone::find_record_by_visible_tid(
                             kernel,
-                            Some(owner),
+                            owner,
                             tid,
                             Some(proc_match.mm),
                             false,
@@ -3282,8 +3332,7 @@ fn resolve_native_proc_thread_request(
                     return (true, None, None);
                 };
                 let observed = observe_match(target_match);
-                let mut tids =
-                    crate::el1_zone::mm_visible_tids(kernel, Some(owner), target_match.mm);
+                let mut tids = crate::el1_zone::mm_visible_tids(kernel, owner, target_match.mm);
                 if !tids.contains(&target_visible) {
                     tids.push(target_visible);
                 }
@@ -3304,7 +3353,7 @@ fn resolve_native_proc_thread_request(
                 if visible_tid.is_some()
                     && !crate::el1_zone::records_share_mm(
                         kernel,
-                        Some(owner),
+                        owner,
                         u64::from(internal_pid),
                         u64::from(internal_tid),
                     )
@@ -3316,7 +3365,7 @@ fn resolve_native_proc_thread_request(
                 }
                 let observed = crate::el1_zone::thread_syscall_by_tid(
                     kernel,
-                    Some(owner),
+                    owner,
                     u64::from(internal_tid),
                     None,
                 );
