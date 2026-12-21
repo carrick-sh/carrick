@@ -10,17 +10,19 @@
  * and no memory access: every interrupt the host sends after "R\n" and before
  * the child's exit stops the CPU in the child's EL0 code. It then checks its
  * result and a page it wrote after the fork, and exits 7. The parent checks
- * that its own copy of the page kept the parent's value, prints "P\n" and
- * exits 0.
+ * that its own copy of the page kept the parent's value and prints "P\n". It
+ * then reads stdin to its end, so the host decides when its last interrupt was
+ * sent, and exits 0.
  *
  * Failure codes: 81 sigaction, 82 fork, 83 ready marker, 84 the recurrence's
  * result, 85 the child's page, 86 wait4, 87 the child's status, 88 the
- * parent's page, 89 the final marker.
+ * parent's page, 89 the final marker, 90 stdin.
  */
 
 typedef unsigned long u64;
 typedef long i64;
 
+#define NR_READ 63
 #define NR_WRITE 64
 #define NR_EXIT_GROUP 94
 #define NR_RT_SIGACTION 134
@@ -115,5 +117,10 @@ void _start(void) {
         die(88);
     }
     say("P\n", 89);
-    die(0);
+    char byte;
+    i64 got;
+    do {
+        got = sys5(NR_READ, 0, (u64)&byte, 1, 0, 0);
+    } while (got == 1 || got == -EINTR);
+    die(got == 0 ? 0 : 90);
 }
