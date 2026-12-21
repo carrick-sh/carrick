@@ -166,3 +166,19 @@ embed_structural = "The director owns the signed HVF binding; the HVF transport 
 observation = "No versioned WorkObservation counts venue crossings or reactor enrolments yet."
 docker = "The identity fixture's SO_PEERCRED {0,-1,-1} and unprivileged raw-socket EPERM were checked against debian:13 under Docker (amd64 host, uid 1000); unprivileged bind(80) succeeds there (ip_unprivileged_port_start=0), so no privileged-port witness exists. No full Docker differential of the fixture was run."
 # #3862 changes only terminal lifecycle retirement; host-network venue semantics and bindings are unchanged.
+# #3642 / #4250: SyscallDispatcher caches one clean, exclusively-held scratch
+# FileTable across native net calls (checked via take_reusable_scratch_slots
+# and Arc::strong_count == 1, draining on any escaped/dirty table); guest
+# semantics and bindings are unchanged.
+# Witness: carrick-kernel::dispatch::native_files::tests::native_net_calls_reuse_clean_scratch_file_table.
+# #3642 also replaces the fixed 5 s total-wall cap on
+# mounted_static_x86_child_socket_wake_matches_native (3.50 s designed sleep)
+# with a CPU-share-normalized non-sleep budget (overhead_budget.rs, ~60 ms
+# CLOCK_THREAD_CPUTIME_ID pre/post dilation probe d): boot_and_connect <= d*150,
+# fill_row_f <= d*550, exit_and_census <= d*250, total non-sleep <= d*750 ms,
+# carrier cpu <= 800 ms, plus a 15 s hang-capture cap. Detection limits: quiet
+# (d ~= 1.0) catches both +200 ms sleep and +200 ms CPU regressions in connect
+# (10/10 red); load16 (d ~= 2.0..3.2) catches +200 ms CPU regressions (20/20
+# red), while a fixed unscaled +200 ms sleep does not scale with d and can fit
+# inside d * 150 ms when d >= 2.9 with a fast baseline. Correctness checks
+# (exit status, exact oracle stdout, census) run unconditionally regardless of d.

@@ -1,3 +1,8 @@
+# #3642 / #4250: interrupt.rs tracks TSC_DEADLINE_ARMED per CPU and skips
+# redundant wrmsr IA32_TSC_DEADLINE (0x6e0) = 0 disarm writes when already
+# disarmed (still cleared on enable_tsc_deadline, set on every non-zero arm,
+# not cleared on TIMER_VECTOR ack). Arming semantics and bindings are unchanged.
+# Witness: carrick-vmm-kvm::cpl0_entry::tsc_deadline_repeated_disarms_skip_redundant_msr_writes.
 schema_version = 1
 id = "kernel.x86.apic-timer-cost"
 title = "CPL0 timer arms do not repeat local APIC initialization"

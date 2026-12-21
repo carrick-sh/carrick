@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use wait_timeout::ChildExt;
 
+#[path = "fixtures/overhead_budget.rs"]
+mod overhead_budget;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
@@ -9283,7 +9285,65 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// a lost wake prints a wrong line against the oracle instead of hanging.
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
-    compare_socket_fixture_with_native("x86_child_socket_wake.c");
+    // CPU-share-normalized non-sleep overhead budget calibrated on 8-vCPU nested
+    // KVM (#3642): 10v10 interleaved ABBA (`dfaa79643` vs `6633fa5489`) plus 20
+    // extra `load16` runs with a 50-60 ms `CLOCK_THREAD_CPUTIME_ID` dilation
+    // probe `d = (wall_ms / thread_cpu_ms).max(1.0)` (mean of pre and post):
+    // - designed sleep = 3500 ms (200 pre-connect + 200 a + 200 c + 200 d +
+    //   800 d + 300 f + 500 e + 700 g + 400 h).
+    // - boot_and_connect (0 -> child.connect - 200 ms) <= d * 150 ms: head
+    //   77.8..114.8 ms quiet (med 104.5), 52.1..148.2 * d load16 (med 73..92),
+    //   base 259.7..352.1 * d quiet / 234.6..342.3 * d load16 (20/20 red).
+    // - fill_row_f (child.d.write -> child.f.filled) <= d * 550 ms: head
+    //   250.0..520.1 ms quiet (med 268.7), 181.8..464.9 * d load16.
+    // - exit_and_census (child.h.send -> exit) <= d * 250 ms: head 44.5..203.6 ms
+    //   quiet (med 58.0; one quiet teardown/census stall hit 203.6 ms with
+    //   normal cpu=379.4 ms and boot=80.9 ms), 36.2..91.7 * d load16.
+    // - total non-sleep <= d * 750 ms (2x tighter than the old 5000 ms wall
+    //   cap's implicit 1500 ms overhead at d = 1.0): head 403.5..716.9 ms quiet,
+    //   302.8..719.6 * d load16.
+    // - carrier cpu_ms (wait4) <= 800 ms (load-invariant ceiling above the
+    //   observed 715.8 ms quiet host-stall outlier).
+    // Detection limits:
+    // - Quiet (d ~= 1.0): catches both +200 ms sleep and +200 ms CPU in connect
+    //   (10/10 red).
+    // - Load16 (d ~= 2.0..3.2): catches +200 ms CPU in connect (20/20 red). A
+    //   fixed unscaled +200 ms sleep does not grow with d, so at d >= 2.9 with
+    //   a fast baseline it can fit inside d * 150 ms (missed in 5/20 runs in
+    //   ab_dfaa79643 and more on faster runs).
+    // - Unconditional correctness (exit status, stdout match, census check,
+    //   15 s hang capture) always runs regardless of d.
+    const PHASES: &[overhead_budget::PhaseBudget] = &[
+        overhead_budget::PhaseBudget {
+            name: "boot_and_connect",
+            start_marker: None,
+            end_marker: Some("child.connect"),
+            designed_sleep_ms: 200.0,
+            quiet_budget_ms: 150.0,
+        },
+        overhead_budget::PhaseBudget {
+            name: "fill_row_f",
+            start_marker: Some("child.d.write"),
+            end_marker: Some("child.f.filled"),
+            designed_sleep_ms: 0.0,
+            quiet_budget_ms: 550.0,
+        },
+        overhead_budget::PhaseBudget {
+            name: "exit_and_census",
+            start_marker: Some("child.h.send"),
+            end_marker: None,
+            designed_sleep_ms: 0.0,
+            quiet_budget_ms: 250.0,
+        },
+    ];
+    const BUDGET: overhead_budget::OverheadBudget = overhead_budget::OverheadBudget {
+        hang_timeout: Duration::from_secs(15),
+        designed_sleep_ms: 3500.0,
+        max_total_non_sleep_quiet_ms: 750.0,
+        max_cpu_ms: 800.0,
+        phases: PHASES,
+    };
+    compare_socket_fixture_with_native_budget("x86_child_socket_wake.c", Some(&BUDGET));
 }
 
 /// A mixed readiness wait (#1051), the shape of apt's `http` method: a fork
@@ -9369,6 +9429,13 @@ fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
 /// two outputs match, and the census holds no refusal of the socket family
 /// by any caller.
 fn compare_socket_fixture_with_native(fixture: &str) {
+    compare_socket_fixture_with_native_budget(fixture, None);
+}
+
+fn compare_socket_fixture_with_native_budget(
+    fixture: &str,
+    budget: Option<&overhead_budget::OverheadBudget>,
+) {
     if skip_without_kvm() {
         return;
     }
@@ -9378,10 +9445,38 @@ fn compare_socket_fixture_with_native(fixture: &str) {
         .join("tests/fixtures")
         .join(fixture);
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    let native = clean_command(&elf)
-        .timeout(Duration::from_secs(5))
-        .output()
-        .expect("run native x86 network oracle");
+    let native_timed = if let Some(budget) = budget
+        && !using_soft_vcpu()
+    {
+        let mut command = clean_std_command(&elf);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match overhead_budget::run_timed_with_rusage(command, budget.hang_timeout, false) {
+            overhead_budget::TimedOutcome::Finished(run) => Some(run),
+            overhead_budget::TimedOutcome::TimedOut { mut child, .. } => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "native oracle exceeded hang timeout {:?}",
+                    budget.hang_timeout
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let native_output;
+    let native = if let Some(run) = native_timed.as_ref() {
+        &run.output
+    } else {
+        native_output = clean_command(&elf)
+            .timeout(Duration::from_secs(5))
+            .output()
+            .expect("run native x86 network oracle");
+        &native_output
+    };
     assert_eq!(
         native.status.code(),
         Some(0),
@@ -9390,13 +9485,51 @@ fn compare_socket_fixture_with_native(fixture: &str) {
     );
 
     let census_dir = dir.path().join("census");
-    let (guest, _) = run_mounted_binary_in_archive_with_census(
-        &elf,
-        "root-network",
-        false,
-        &empty_image_archive(),
-        Some(&census_dir),
-    );
+    let (guest, guest_timed) = if let Some(budget) = budget
+        && !using_soft_vcpu()
+    {
+        let run_dir = tempfile::tempdir().unwrap();
+        let (command, scoped_run_id) = mounted_run_command(
+            &elf,
+            "root-network",
+            false,
+            &empty_image_archive(),
+            Some(&census_dir),
+            &[],
+            run_dir.path(),
+        );
+        match overhead_budget::run_timed_with_rusage(command, budget.hang_timeout, true) {
+            overhead_budget::TimedOutcome::Finished(run) => (run.output.clone(), Some(run)),
+            overhead_budget::TimedOutcome::TimedOut { child, out, err } => {
+                let out_bytes = std::thread::spawn(move || out.join().unwrap().map(|(b, _)| b));
+                let run = MountedRun {
+                    child,
+                    out: out_bytes,
+                    err,
+                };
+                match capture_at_deadline(run, &scoped_run_id) {
+                    DeadlineEvidence::Captured { output, .. } => (output, None),
+                    DeadlineEvidence::EndedAfterDeadline { output } => panic!(
+                        "the run overran its hang timeout {:?} and then ended (status {:?}) before \
+                         the deadline capture reached it\nstdout:\n{}\nstderr:\n{}",
+                        budget.hang_timeout,
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                }
+            }
+        }
+    } else {
+        let (guest, _) = run_mounted_binary_in_archive_with_census(
+            &elf,
+            "root-network",
+            false,
+            &empty_image_archive(),
+            Some(&census_dir),
+        );
+        (guest, None)
+    };
     // A run that hangs past its deadline writes no census: say what it
     // printed, against the oracle, rather than only that the census is
     // missing.
@@ -9452,6 +9585,18 @@ fn compare_socket_fixture_with_native(fixture: &str) {
         "guest stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
+    if let (Some(budget), Some(native_run), Some(guest_run)) =
+        (budget, native_timed.as_ref(), guest_timed.as_ref())
+    {
+        let summary = overhead_budget::format_summary(budget, native_run, guest_run);
+        let violations = overhead_budget::evaluate_overhead(budget, guest_run);
+        assert!(
+            violations.is_empty(),
+            "non-sleep overhead budget exceeded (#3642):\n{}\n{summary}",
+            violations.join("\n")
+        );
+        eprintln!("{summary}");
+    }
 }
 
 #[test]
