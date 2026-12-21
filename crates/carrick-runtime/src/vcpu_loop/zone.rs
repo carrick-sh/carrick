@@ -1168,7 +1168,7 @@ where
         };
         let settlement = carrick_kernel::dispatch::carrier_loop::settle_zone_exit(zone, slot);
         let (current, own, requeued) = match settlement {
-            ZoneExitSettlement::Released => {
+            ZoneExitSettlement::Released | ZoneExitSettlement::Resident => {
                 return self
                     .exit_space_installed(zone, slot, settlement)
                     .map(|()| None);
@@ -5212,7 +5212,7 @@ mod ipc_tests {
         .unwrap();
     }
 
-    /// #4118 P0 (Bug D, `soft_run_two_threads_epoll_pwait_resumes_ipc_custody`):
+    /// #4118 P0 (Bug D, `soft_run_two_threads_epoll_pwait_resumes_in_ring`):
     /// returning a served ring-owned member's host forward onto its slot must
     /// place it at the run-queue tail behind any already-queued peer (e.g. a
     /// preempted leader waiting to enter `epoll_pwait`), without inflating

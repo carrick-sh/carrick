@@ -690,6 +690,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .native()
                 .resources();
             let Some(stock) = resources.thread_stock.as_ref() else {
+                // A resident root's births are the ring's: a host birth beside
+                // it would put a thread only a host executor can run on a seat
+                // the root never gives up (#4258, M11).
+                if resources.page.leader_is_ring_owned() {
+                    self.source
+                        .zone
+                        .counters
+                        .resident_unmanaged_births
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    return Err(NativeFailure::Stale);
+                }
                 return Ok(ThreadBirthAdmission::Unmanaged);
             };
             stock.release.clone()

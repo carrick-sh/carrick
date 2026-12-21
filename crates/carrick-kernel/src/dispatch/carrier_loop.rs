@@ -1028,6 +1028,9 @@ pub enum ZoneExitSettlement {
     /// EL1 switched the executor's own thread back in and it simply runs
     /// again: its record is retired, and the exit is the thread's.
     Released,
+    /// The own thread is the ring's, on its slot's registered home (#4258):
+    /// it stays switched in across the exit, which is the thread's.
+    Resident,
     /// The own thread was switched in at the SVC of its pending object
     /// operation, which never re-executed (EL1 left with host work after the
     /// switch, or a kick stopped it at EL0): its record `own` is back at the
@@ -1047,28 +1050,24 @@ pub enum ZoneExitSettlement {
 /// anything uses the exit: complete the detached wake claims EL1
 /// transferred, sweep cancelled records, hand back what the host wants, and
 /// move another thread's timed park on this slot's timer to the host
-/// (nothing serves the timer until the vCPU returns). Nothing of the
-/// executor's own thread stays switched in on the slot past this boundary.
+/// (nothing serves the timer until the vCPU returns). Past this boundary only
+/// a ring-resident own thread stays switched in on the slot: its claim is what
+/// makes it the ring's.
 pub fn settle_zone_exit(zone: &ZoneTables, slot: SlotId) -> ZoneExitSettlement {
     crate::el1_zone::hand_back_completions();
-    {
-        let passes = carrick_sched_core::OwedPasses::new();
-        let owed = zone.sweep_cancelled(slot, &passes);
-        passes.deliver(crate::el1_zone::resched_slot);
-        owed
-    };
-    crate::el1_zone::hand_back_wanted(slot);
+    crate::el1_zone::drain_departed(zone, slot);
     crate::el1_zone::hand_back_foreign_timer(slot);
     let s = zone.slot(slot);
-    // A retained home at rest (#4225, #4258: not parked, queued or switched in)
-    // is the loaded thread's record, not a park: the exit is the thread's own.
-    let own = s
-        .host_record()
-        .filter(|record| !zone.is_resting_retained_home(slot, zone.record_ref(*record)));
+    let own = s.host_record();
     let current = s.current();
     if let (Some(switched), Some(own)) = (current, own)
         && switched == own
     {
+        // A registered home's operation the adapter never took still goes back
+        // to the queue below, and resumes from there on the same seat.
+        if zone.is_resident_home(slot, own) && !zone.record(own).holds_custody() {
+            return ZoneExitSettlement::Resident;
+        }
         let passes = carrick_sched_core::OwedPasses::new();
         let owed = zone.release_current(slot, own, &crate::el1_zone::HostLockWait, &passes);
         passes.deliver(crate::el1_zone::resched_slot);
@@ -1135,6 +1134,7 @@ pub fn check_exit_space(
             cause == ZoneStopCause::Terminal,
         ),
         ZoneExitSettlement::Released
+        | ZoneExitSettlement::Resident
         | ZoneExitSettlement::Held {
             current: Some(_), ..
         }
@@ -1186,12 +1186,34 @@ pub struct StoppedSlotLoad<'a> {
     /// The guest CPU the slot's executor is bound to. `None`: any.
     pub bound_cpu: Option<carrick_hal::GuestCpuId>,
     pub affinity: carrick_sched_core::AffinitySource,
-    /// The loaded thread's registered ring record, kept as the slot's home
-    /// across the reset (#4225, #4258). `None` for every seat until it opts in.
-    pub retain_home: Option<carrick_sched_core::HomeRetention>,
-    /// Lifecycle page read for `process_exit_custody().cancellation()` when
-    /// `retain_home` is `Some(_)` (#4258 edge 1).
-    pub lifecycle_page: Option<&'a carrick_el1_abi::ThreadLifecyclePage>,
+    /// The ring residency of the loaded thread (#4225, #4258). `None`: the
+    /// host schedules it.
+    pub residency: Option<StoppedSlotResidency<'a>>,
+}
+
+/// A load that makes its thread resident in the ring on its slot (#4258).
+#[derive(Clone, Copy, Debug)]
+pub struct StoppedSlotResidency<'a> {
+    pub retention: carrick_sched_core::HomeRetention,
+    pub tid: carrick_el1_abi::El1TaskId,
+    /// The execution generation and file table this load runs under: the
+    /// thread's record takes both.
+    pub generation: crate::kernel::objects::ExecutionGeneration,
+    pub file_table: u64,
+    /// The thread's lifecycle page: its process's published terminal refuses
+    /// the load (#4258 edge 1).
+    pub lifecycle_page: &'a carrick_el1_abi::ThreadLifecyclePage,
+}
+
+/// What the executor does with the thread a stopped slot was published for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum StoppedSlotLoaded {
+    /// Enter the guest with it.
+    Runs,
+    /// Its process's terminal was published first, so the ring took no
+    /// record back (#4258 edge 1): retire the thread, never enter it.
+    Terminal,
 }
 
 /// The backend mechanics of a stopped-slot publication: how the slot's vCPU
@@ -1254,7 +1276,7 @@ pub enum StoppedSlotRefusal<E> {
 pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
     load: StoppedSlotLoad<'_>,
     backend: &mut B,
-) -> Result<(), StoppedSlotRefusal<B::Error>> {
+) -> Result<StoppedSlotLoaded, StoppedSlotRefusal<B::Error>> {
     let StoppedSlotLoad {
         slot,
         driver,
@@ -1262,8 +1284,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
         serial,
         bound_cpu,
         affinity,
-        retain_home,
-        lifecycle_page,
+        residency,
     } = load;
     let bound_cpu = bound_cpu.map(carrick_hal::GuestCpuId::as_u32);
     let Some(zone) = crate::el1_zone::zone() else {
@@ -1277,7 +1298,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
             }
         }
         carrick_el1_abi::publish_zone_identity(slot.index(), 0, serial.raw());
-        return Ok(());
+        return Ok(StoppedSlotLoaded::Runs);
     };
     // A compute-only residency must be reachable before its first entry;
     // publishing this only in EL1 idle would lose a remote affinity kick.
@@ -1312,23 +1333,31 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
             queued,
         })));
     }
-    if let Some(retention) = retain_home {
-        let Some(page) = lifecycle_page else {
-            zone.counters
-                .retained_home_refusals
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            return Err(StoppedSlotRefusal::RetainedHome(
-                retention,
-                carrick_sched_core::RetainedHomeRefusal::MissingLifecyclePage,
-            ));
-        };
+    let mut loaded = StoppedSlotLoaded::Runs;
+    if let Some(residency) = residency {
         let terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
-            carrick_el1_abi::Lifecycle::process_exit_custody(page)
+            carrick_el1_abi::Lifecycle::process_exit_custody(residency.lifecycle_page)
                 .cancellation()
                 .is_some_and(carrick_core::terminal::ProcessCancellation::is_terminal),
         );
-        if let Err(refusal) = zone.retain_home(slot, retention, terminal) {
-            return Err(StoppedSlotRefusal::RetainedHome(retention, refusal));
+        let thread = carrick_sched_core::RetainedLoad {
+            tid: residency.tid.raw(),
+            serial: serial.raw(),
+            mm: mm.raw(),
+            generation: residency.generation.raw(),
+            file_table: residency.file_table,
+        };
+        match zone.retain_home(slot, residency.retention, thread, terminal) {
+            Ok(()) => {}
+            Err(carrick_sched_core::RetainedHomeRefusal::Terminal) => {
+                loaded = StoppedSlotLoaded::Terminal;
+            }
+            Err(refusal) => {
+                return Err(StoppedSlotRefusal::RetainedHome(
+                    residency.retention,
+                    refusal,
+                ));
+            }
         }
     }
     // Threads queued here for another address space stay: EL1 leaves
@@ -1345,7 +1374,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
     if zone.slot(slot).queued() != 0 {
         crate::el1_zone::notify_zone_demand_changed();
     }
-    Ok(())
+    Ok(loaded)
 }
 
 /// Classify a declined synchronous guest fault into Linux's `(signum, si_code)`
@@ -1562,6 +1591,7 @@ pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carrick_sched_core::{HomeRest, HomeRetention, RecordId, RetainedHome};
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -1776,8 +1806,7 @@ mod tests {
             serial: crate::kernel::ThreadSerial::from_raw_u64(9).unwrap(),
             bound_cpu: Some(carrick_hal::GuestCpuId::new(2)),
             affinity: carrick_sched_core::AffinitySource::UNBOUND,
-            retain_home: None,
-            lifecycle_page: None,
+            residency: None,
         }
     }
 
@@ -1876,10 +1905,12 @@ mod tests {
         assert_eq!(zone.slot(slot).current(), None);
     }
 
-    fn retained_identity(tid: u64) -> ThreadIdentity {
+    /// The ring identity of the thread [`stopped_load`] names, at execution
+    /// generation 5.
+    fn resident_identity() -> ThreadIdentity {
         ThreadIdentity {
-            tid,
-            serial: tid * 10,
+            tid: RESIDENT_TID.raw(),
+            serial: 9,
             mm: STOPPED_MM,
             file_table: 1,
             generation: 5,
@@ -1889,6 +1920,8 @@ mod tests {
             control_slot: 0,
         }
     }
+
+    const RESIDENT_TID: carrick_el1_abi::El1TaskId = carrick_el1_abi::El1TaskId::from_linux_tid(90);
 
     fn recording_backend() -> RecordingSlotBackend {
         RecordingSlotBackend {
@@ -1902,18 +1935,31 @@ mod tests {
         carrick_el1_abi::ThreadLifecyclePage::new()
     }
 
+    /// The residency of a load at execution generation `generation`.
+    fn residency(
+        retention: HomeRetention,
+        generation: u64,
+        lifecycle_page: &carrick_el1_abi::ThreadLifecyclePage,
+    ) -> StoppedSlotResidency<'_> {
+        StoppedSlotResidency {
+            retention,
+            tid: RESIDENT_TID,
+            generation: crate::kernel::objects::ExecutionGeneration::from_raw(generation),
+            file_table: 2,
+            lifecycle_page,
+        }
+    }
+
     fn publish_with_home(
         zone: &'static ZoneTables,
         slot: SlotId,
-        retain_home: Option<carrick_sched_core::HomeRetention>,
-        lifecycle_page: Option<&carrick_el1_abi::ThreadLifecyclePage>,
-    ) -> Result<(), StoppedSlotRefusal<&'static str>> {
+        residency: Option<StoppedSlotResidency<'_>>,
+    ) -> Result<StoppedSlotLoaded, StoppedSlotRefusal<&'static str>> {
         let mut backend = recording_backend();
         crate::el1_zone::with_test_zone(zone, || {
             publish_stopped_zone_slot(
                 StoppedSlotLoad {
-                    retain_home,
-                    lifecycle_page,
+                    residency,
                     ..stopped_load(slot)
                 },
                 &mut backend,
@@ -1921,119 +1967,157 @@ mod tests {
         })
     }
 
-    /// Retain a registered native-owned record across reset, keeping its full
-    /// `RecordRef` (id + incarnation); a later `None` load clears both.
-    #[test]
-    fn stopped_slot_publication_retains_the_registered_ring_home() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let page = live_page();
-        let record = zone.alloc_record(retained_identity(11)).unwrap();
+    /// The registered record of [`stopped_load`]'s thread, at rest.
+    fn registered_record(zone: &'static ZoneTables) -> RecordRef {
+        let record = zone.alloc_record(resident_identity()).unwrap();
         assert!(zone.mark_native_owned(record));
-        let home = zone.record_ref(record);
-        assert!(
-            publish_with_home(
-                zone,
-                slot,
-                Some(carrick_sched_core::HomeRetention::Registered(home)),
-                Some(&page),
-            )
-            .is_ok()
-        );
-        assert_eq!(zone.slot(slot).host_record(), Some(record));
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::Record(home)
-        );
-        assert_eq!(zone.record(record).home(), Some(slot));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            0
-        );
-        assert!(publish_with_home(zone, slot, None, None).is_ok());
-        assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
+        zone.record_ref(record)
     }
 
-    /// A `None` publication leaves no retained-home marker and causes
-    /// `keeps_retained_home` to answer false even for a native-owned home.
-    #[test]
-    fn none_publication_changes_no_marker_or_slot_state() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        assert!(publish_with_home(zone, slot, None, None).is_ok());
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
-        let root = zone.current_or_new(slot, retained_identity(10)).unwrap();
-        assert!(zone.mark_native_owned(root));
-        let root_ref = zone.record_ref(root);
-        assert!(!zone.keeps_retained_home(slot, root_ref));
-        assert!(!zone.is_resting_retained_home(slot, root_ref));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            0
-        );
+    fn home_refusals(zone: &ZoneTables) -> u64 {
+        zone.counters.retained_home_refusals.load(Ordering::Relaxed)
     }
 
-    /// First registration ignores a host-owned home and keeps only the first
-    /// native-owned home; at rest it settles as the loaded thread's exit,
-    /// while a parked retained home still settles as `own`.
-    #[test]
-    fn first_registration_retains_only_the_registered_home() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
+    /// Load `home`'s thread on `slot` as the ring's own.
+    fn load_resident(zone: &'static ZoneTables, slot: SlotId, home: RecordRef, generation: u64) {
         let page = live_page();
+        let loaded = publish_with_home(
+            zone,
+            slot,
+            Some(residency(
+                HomeRetention::Registered(home),
+                generation,
+                &page,
+            )),
+        );
+        assert!(matches!(loaded, Ok(StoppedSlotLoaded::Runs)));
+    }
+
+    /// A load of `home` that the ring refuses changes nothing and is counted.
+    fn assert_load_refused(
+        zone: &'static ZoneTables,
+        slot: SlotId,
+        home: RecordRef,
+        generation: u64,
+        expected: carrick_sched_core::RetainedHomeRefusal,
+    ) {
+        let page = live_page();
+        let before = home_refusals(zone);
+        let identity = zone.record(home.id).identity();
+        let claim = zone.record(home.id).claim();
+        let retention = HomeRetention::Registered(home);
+        let refused = publish_with_home(zone, slot, Some(residency(retention, generation, &page)));
         assert!(
-            publish_with_home(
-                zone,
-                slot,
-                Some(carrick_sched_core::HomeRetention::FirstRegistration),
-                Some(&page),
-            )
-            .is_ok()
+            matches!(
+                refused,
+                Err(StoppedSlotRefusal::RetainedHome(named, refusal))
+                    if named == retention && refusal == expected
+            ),
+            "expected {expected:?}"
         );
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::AwaitingRegistration
-        );
-        let lane = zone.current_or_new(slot, retained_identity(13)).unwrap();
-        assert!(!zone.keeps_retained_home(slot, zone.record_ref(lane)));
-        zone.discard_unpublished(slot, lane);
-        let root = zone.current_or_new(slot, retained_identity(13)).unwrap();
-        assert!(zone.mark_native_owned(root));
-        let root_ref = zone.record_ref(root);
-        assert!(zone.keeps_retained_home(slot, root_ref));
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::Record(root_ref)
-        );
-        assert_eq!(zone.slot(slot).host_record(), Some(root));
-        assert!(zone.is_resting_retained_home(slot, root_ref));
-        assert_eq!(
-            settle_zone_exit(zone, slot),
-            ZoneExitSettlement::Held {
-                current: None,
-                own: None,
-            }
-        );
-        // Once parked, the retained home is no longer at rest and settles as `own`.
+        assert_eq!(home_refusals(zone), before + 1);
+        assert_eq!(zone.slot(slot).current(), None);
+        assert_eq!(zone.slot(slot).host_record(), None);
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+        assert_eq!(zone.record(home.id).identity(), identity);
+        assert_eq!(zone.record(home.id).claim(), claim);
+    }
+
+    /// Park `record` on the futex word at `uaddr`, as EL1 parks a thread.
+    fn park_record(zone: &ZoneTables, record: RecordId, uaddr: u64) {
         let guard = zone
             .lock(
-                ZoneTables::bucket_of_with_context(STOPPED_MM, 0x2000),
+                ZoneTables::bucket_of_with_context(STOPPED_MM, uaddr),
                 &HostLockWait,
             )
             .unwrap();
-        let seq = zone.next_seq(root);
-        zone.enqueue(&guard, root, seq, STOPPED_MM, 0x2000, u32::MAX, 0)
+        let seq = zone.next_seq(record);
+        zone.enqueue(&guard, record, seq, STOPPED_MM, uaddr, u32::MAX, 0)
             .unwrap();
-        zone.publish_park(root, seq);
-        drop(guard);
-        assert!(!zone.is_resting_retained_home(slot, root_ref));
+        zone.publish_park(record, seq);
+    }
+
+    /// A load of a registered root switches its record in (#4258, M4): the
+    /// ring owns the thread for the whole entry, under this load's execution
+    /// generation and file table. Its host-served exits stay the thread's, and
+    /// leave it switched in.
+    #[test]
+    fn a_registered_load_switches_its_record_in() {
+        for generation in [5, 8] {
+            let zone = heap_zone();
+            let slot = SlotId::new(4);
+            let home = registered_record(zone);
+            load_resident(zone, slot, home, generation);
+            assert_eq!(zone.slot(slot).current(), Some(home.id));
+            assert_eq!(zone.slot(slot).host_record(), Some(home.id));
+            assert_eq!(zone.slot(slot).retained_home(), RetainedHome::Record(home));
+            let rec = zone.record(home.id);
+            assert!(matches!(
+                rec.claim(),
+                carrick_sched_core::Claim::OnCpu { slot: on, .. } if on == slot
+            ));
+            assert_eq!(rec.home(), Some(slot));
+            assert_eq!(
+                rec.identity(),
+                ThreadIdentity {
+                    generation,
+                    file_table: 2,
+                    ..resident_identity()
+                }
+            );
+            for _ in 0..2 {
+                assert_eq!(settle_zone_exit(zone, slot), ZoneExitSettlement::Resident);
+                assert_eq!(zone.slot(slot).current(), Some(home.id));
+            }
+            assert_eq!(zone.unswitched_home(slot), None);
+            assert_eq!(home_refusals(zone), 0);
+        }
+    }
+
+    /// An unload brings the switched-in home to rest: claimed by nobody and
+    /// homed nowhere, so a host wait holds nothing of the ring's. The next
+    /// load switches the same record in, on any slot.
+    #[test]
+    fn a_rested_home_is_switched_in_again_by_the_next_load() {
+        let zone = heap_zone();
+        let slot = SlotId::new(4);
+        let home = registered_record(zone);
+        load_resident(zone, slot, home, 5);
+        assert_eq!(zone.rest_home(slot), HomeRest::Rested(home));
+        let rec = zone.record(home.id);
+        assert_eq!(rec.claim(), carrick_sched_core::Claim::Free);
+        assert_eq!(rec.home(), None);
+        assert_eq!(zone.slot(slot).current(), None);
+        assert_eq!(zone.slot(slot).host_record(), None);
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+        assert_eq!(zone.rest_home(slot), HomeRest::None);
+
+        let other = SlotId::new(5);
+        load_resident(zone, other, home, 6);
+        assert_eq!(zone.slot(other).current(), Some(home.id));
+        assert_eq!(home_refusals(zone), 0);
+    }
+
+    /// Unloading a home the ring still schedules names the record it lets go
+    /// of: the caller refuses to run its thread anywhere else.
+    #[test]
+    fn unloading_a_parked_home_reports_the_record_the_ring_still_owns() {
+        let zone = heap_zone();
+        let slot = SlotId::new(4);
+        let page = live_page();
+        assert!(
+            publish_with_home(
+                zone,
+                slot,
+                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
+            )
+            .is_ok()
+        );
+        let root = zone.current_or_new(slot, resident_identity()).unwrap();
+        assert!(zone.mark_native_owned(root));
+        let home = zone.record_ref(root);
+        park_record(zone, root, 0x2000);
+        assert!(zone.keeps_entry_home(slot, home));
         assert_eq!(
             settle_zone_exit(zone, slot),
             ZoneExitSettlement::Held {
@@ -2041,479 +2125,254 @@ mod tests {
                 own: Some(root),
             }
         );
+        assert_eq!(zone.rest_home(slot), HomeRest::Detached(home));
+        assert!(matches!(
+            zone.record(root).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
     }
 
+    /// Without residency a load leaves no marker, and an entry's native-owned
+    /// home is not kept: every lane that doesn't opt in is unchanged.
     #[test]
-    fn retain_home_refuses_stale_incarnation() {
+    fn a_load_without_residency_retains_nothing() {
+        let zone = heap_zone();
+        let slot = SlotId::new(4);
+        assert!(matches!(
+            publish_with_home(zone, slot, None),
+            Ok(StoppedSlotLoaded::Runs)
+        ));
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+        let root = zone.current_or_new(slot, resident_identity()).unwrap();
+        assert!(zone.mark_native_owned(root));
+        let home = zone.record_ref(root);
+        assert!(!zone.keeps_entry_home(slot, home));
+        assert!(!zone.is_resident_home(slot, root));
+        assert_eq!(zone.unswitched_home(slot), None);
+        assert_eq!(home_refusals(zone), 0);
+    }
+
+    /// The first registration ignores a host-owned home, and switches the
+    /// first native-owned one in.
+    #[test]
+    fn first_registration_switches_in_only_the_registered_home() {
         let zone = heap_zone();
         let slot = SlotId::new(4);
         let page = live_page();
-        let record = zone.alloc_record(retained_identity(21)).unwrap();
-        assert!(zone.mark_native_owned(record));
-        let stale = RecordRef {
-            id: record,
-            incarnation: zone.record(record).incarnation().wrapping_add(1),
-        };
-        let retention = carrick_sched_core::HomeRetention::Registered(stale);
         assert!(matches!(
-            publish_with_home(zone, slot, Some(retention), Some(&page)),
-            Err(StoppedSlotRefusal::RetainedHome(
-                refused,
-                carrick_sched_core::RetainedHomeRefusal::Stale
-            )) if refused == retention
+            publish_with_home(
+                zone,
+                slot,
+                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
+            ),
+            Ok(StoppedSlotLoaded::Runs)
         ));
         assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(
             zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
+            RetainedHome::AwaitingRegistration
         );
+        let lane = zone.current_or_new(slot, resident_identity()).unwrap();
+        assert!(!zone.keeps_entry_home(slot, zone.record_ref(lane)));
+        zone.discard_unpublished(slot, lane);
+
+        let root = zone.current_or_new(slot, resident_identity()).unwrap();
+        assert!(zone.mark_native_owned(root));
+        let home = zone.record_ref(root);
+        assert!(zone.keeps_entry_home(slot, home));
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::Record(home));
+        assert_eq!(zone.slot(slot).current(), Some(root));
+        assert_eq!(settle_zone_exit(zone, slot), ZoneExitSettlement::Resident);
     }
 
+    /// A first registration without a ring stock leaves the root the host's,
+    /// and the refusal is counted (#4258, `NoRingStock`).
     #[test]
-    fn retain_home_refuses_host_owned_record() {
+    fn a_withdrawn_first_registration_retains_nothing() {
         let zone = heap_zone();
         let slot = SlotId::new(4);
         let page = live_page();
-        let record = zone.alloc_record(retained_identity(22)).unwrap();
-        let home = zone.record_ref(record);
-        let retention = carrick_sched_core::HomeRetention::Registered(home);
-        assert!(matches!(
-            publish_with_home(zone, slot, Some(retention), Some(&page)),
-            Err(StoppedSlotRefusal::RetainedHome(
-                refused,
-                carrick_sched_core::RetainedHomeRefusal::NotNativeOwned
-            )) if refused == retention
-        ));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
-    }
-
-    #[test]
-    fn retain_home_refuses_claimed_record() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let page = live_page();
-        let record = zone.alloc_record(retained_identity(23)).unwrap();
-        assert!(zone.mark_native_owned(record));
-        let guard = zone
-            .lock(
-                ZoneTables::bucket_of_with_context(STOPPED_MM, 0x3000),
-                &HostLockWait,
-            )
-            .unwrap();
-        let seq = zone.next_seq(record);
-        zone.enqueue(&guard, record, seq, STOPPED_MM, 0x3000, u32::MAX, 0)
-            .unwrap();
-        zone.publish_park(record, seq);
-        drop(guard);
-        let home = zone.record_ref(record);
-        let retention = carrick_sched_core::HomeRetention::Registered(home);
-        assert!(matches!(
-            publish_with_home(zone, slot, Some(retention), Some(&page)),
-            Err(StoppedSlotRefusal::RetainedHome(
-                refused,
-                carrick_sched_core::RetainedHomeRefusal::Claimed
-            )) if refused == retention
-        ));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
-    }
-
-    #[test]
-    fn retain_home_refuses_already_homed_record() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let other = SlotId::new(5);
-        let page = live_page();
-        let record = zone.current_or_new(other, retained_identity(24)).unwrap();
-        assert!(zone.mark_native_owned(record));
-        let home = zone.record_ref(record);
-        let retention = carrick_sched_core::HomeRetention::Registered(home);
-        assert!(matches!(
-            publish_with_home(zone, slot, Some(retention), Some(&page)),
-            Err(StoppedSlotRefusal::RetainedHome(
-                refused,
-                carrick_sched_core::RetainedHomeRefusal::Homed
-            )) if refused == retention
-        ));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(zone.slot(slot).host_record(), None);
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
-    }
-
-    #[test]
-    fn retain_home_refuses_published_terminal_and_allows_non_terminal_exec() {
-        use carrick_core::terminal::ProcessCancellation;
-        use carrick_el1_abi::Lifecycle;
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let record = zone.alloc_record(retained_identity(25)).unwrap();
-        assert!(zone.mark_native_owned(record));
-        let home = zone.record_ref(record);
-        let retention = carrick_sched_core::HomeRetention::Registered(home);
-
-        // Exec is explicitly non-terminal (`ProcessCancellation::is_terminal`).
-        let exec_page = live_page();
-        exec_page
-            .process_exit_custody()
-            .publish_cancellation(ProcessCancellation::Exec);
-        assert!(publish_with_home(zone, slot, Some(retention), Some(&exec_page)).is_ok());
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            0
-        );
-
-        for (index, cause) in [
-            ProcessCancellation::FatalSignal,
-            ProcessCancellation::GroupExit,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let page = live_page();
-            page.process_exit_custody().publish_cancellation(cause);
-            assert!(matches!(
-                publish_with_home(zone, slot, Some(retention), Some(&page)),
-                Err(StoppedSlotRefusal::RetainedHome(
-                    refused,
-                    carrick_sched_core::RetainedHomeRefusal::Terminal
-                )) if refused == retention
-            ));
-            assert!(matches!(
-                publish_with_home(
-                    zone,
-                    slot,
-                    Some(carrick_sched_core::HomeRetention::FirstRegistration),
-                    Some(&page),
-                ),
-                Err(StoppedSlotRefusal::RetainedHome(
-                    carrick_sched_core::HomeRetention::FirstRegistration,
-                    carrick_sched_core::RetainedHomeRefusal::Terminal
-                ))
-            ));
-            assert_eq!(
-                zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-                (index as u64 + 1) * 2
-            );
-            assert_eq!(zone.slot(slot).host_record(), None);
-            assert_eq!(
-                zone.slot(slot).retained_home(),
-                carrick_sched_core::RetainedHome::None
-            );
-        }
-    }
-
-    #[test]
-    fn retain_home_refuses_missing_lifecycle_page() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let retention = carrick_sched_core::HomeRetention::FirstRegistration;
-        assert!(matches!(
-            publish_with_home(zone, slot, Some(retention), None),
-            Err(StoppedSlotRefusal::RetainedHome(
-                refused,
-                carrick_sched_core::RetainedHomeRefusal::MissingLifecyclePage
-            )) if refused == retention
-        ));
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
-    }
-
-    fn install_resting_home(
-        zone: &'static ZoneTables,
-        slot: SlotId,
-        tid: u64,
-    ) -> (carrick_sched_core::RecordRef, ThreadIdentity) {
-        let page = live_page();
-        let identity = retained_identity(tid);
-        let record = zone.alloc_record(identity).unwrap();
-        assert!(zone.mark_native_owned(record));
-        let home = zone.record_ref(record);
         assert!(
             publish_with_home(
                 zone,
                 slot,
-                Some(carrick_sched_core::HomeRetention::Registered(home)),
-                Some(&page),
+                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
             )
             .is_ok()
         );
-        (home, identity)
+        zone.withdraw_first_registration(slot);
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+        assert_eq!(home_refusals(zone), 1);
+        let root = zone.current_or_new(slot, resident_identity()).unwrap();
+        assert!(zone.mark_native_owned(root));
+        assert!(!zone.keeps_entry_home(slot, zone.record_ref(root)));
+        assert_eq!(zone.slot(slot).current(), None);
+        // Only the wait for a registration is withdrawn.
+        zone.withdraw_first_registration(slot);
+        assert_eq!(home_refusals(zone), 1);
     }
 
     #[test]
-    fn refresh_retained_home_renews_equal_and_higher_generation() {
+    fn a_registered_load_refuses_a_stale_incarnation() {
         let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 30);
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                home,
-                identity,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Ok(())
-        );
-        let next = ThreadIdentity {
-            generation: identity.generation + 4,
-            ..identity
-        };
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                home,
-                next,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Ok(())
-        );
-        assert_eq!(zone.record(home.id).identity(), next);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            0
-        );
-    }
-
-    #[test]
-    fn refresh_retained_home_refuses_stale_incarnation() {
-        let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 31);
+        let home = registered_record(zone);
         let stale = RecordRef {
-            id: home.id,
             incarnation: home.incarnation.wrapping_add(1),
+            ..home
         };
-        let next = ThreadIdentity {
-            generation: identity.generation + 1,
-            ..identity
-        };
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                stale,
-                next,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Err(carrick_sched_core::RetainedHomeRefusal::Stale)
-        );
-        assert_eq!(zone.record(home.id).identity(), identity);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
+        assert_load_refused(
+            zone,
+            SlotId::new(4),
+            stale,
+            5,
+            carrick_sched_core::RetainedHomeRefusal::Stale,
         );
     }
 
     #[test]
-    fn refresh_retained_home_refuses_record_not_at_rest() {
+    fn a_registered_load_refuses_a_host_owned_record() {
         let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 32);
-        let next = ThreadIdentity {
-            generation: identity.generation + 1,
-            ..identity
-        };
-        // Unmarked slot / wrong slot fails closed as NotRestingRetainedHome.
-        assert_eq!(
-            zone.refresh_retained_home(
-                SlotId::new(5),
-                home,
-                next,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Err(carrick_sched_core::RetainedHomeRefusal::NotRestingRetainedHome)
-        );
-        assert_eq!(zone.record(home.id).identity(), identity);
-        // Parked (claimed) retained home fails closed as Claimed.
-        let guard = zone
-            .lock(
-                ZoneTables::bucket_of_with_context(STOPPED_MM, 0x4000),
-                &HostLockWait,
-            )
-            .unwrap();
-        let seq = zone.next_seq(home.id);
-        zone.enqueue(&guard, home.id, seq, STOPPED_MM, 0x4000, u32::MAX, 0)
-            .unwrap();
-        zone.publish_park(home.id, seq);
-        drop(guard);
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                home,
-                next,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Err(carrick_sched_core::RetainedHomeRefusal::Claimed)
-        );
-        assert_eq!(zone.record(home.id).identity(), identity);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            2
+        let home = zone.record_ref(zone.alloc_record(resident_identity()).unwrap());
+        assert_load_refused(
+            zone,
+            SlotId::new(4),
+            home,
+            5,
+            carrick_sched_core::RetainedHomeRefusal::NotNativeOwned,
         );
     }
 
     #[test]
-    fn refresh_retained_home_refuses_other_tid_serial_or_mm() {
+    fn a_registered_load_refuses_a_claimed_record() {
         let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 33);
-        let mismatches = [
+        let home = registered_record(zone);
+        park_record(zone, home.id, 0x3000);
+        assert_load_refused(
+            zone,
+            SlotId::new(4),
+            home,
+            5,
+            carrick_sched_core::RetainedHomeRefusal::Claimed,
+        );
+    }
+
+    #[test]
+    fn a_registered_load_refuses_a_record_homed_on_another_slot() {
+        let zone = heap_zone();
+        let record = zone
+            .current_or_new(SlotId::new(5), resident_identity())
+            .unwrap();
+        assert!(zone.mark_native_owned(record));
+        assert_load_refused(
+            zone,
+            SlotId::new(4),
+            zone.record_ref(record),
+            5,
+            carrick_sched_core::RetainedHomeRefusal::Homed,
+        );
+    }
+
+    /// A registered home is the loaded thread's own: another thread, thread
+    /// incarnation or address space never takes it (#4307).
+    #[test]
+    fn a_registered_load_refuses_another_threads_record() {
+        let mine = resident_identity();
+        for other in [
             ThreadIdentity {
-                tid: identity.tid + 1,
-                generation: identity.generation + 1,
-                ..identity
+                tid: mine.tid + 1,
+                ..mine
             },
             ThreadIdentity {
-                serial: identity.serial + 1,
-                generation: identity.generation + 1,
-                ..identity
+                serial: mine.serial + 1,
+                ..mine
             },
             ThreadIdentity {
-                mm: identity.mm + 1,
-                generation: identity.generation + 1,
-                ..identity
+                mm: mine.mm + 1,
+                ..mine
             },
-        ];
-        for (index, mismatched) in mismatches.into_iter().enumerate() {
-            assert_eq!(
-                zone.refresh_retained_home(
-                    slot,
-                    home,
-                    mismatched,
-                    carrick_sched_core::RetainedHomeTerminal::Clear,
-                ),
-                Err(carrick_sched_core::RetainedHomeRefusal::IdentityMismatch)
-            );
-            assert_eq!(zone.record(home.id).identity(), identity);
-            assert_eq!(
-                zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-                index as u64 + 1
+        ] {
+            let zone = heap_zone();
+            let record = zone.alloc_record(other).unwrap();
+            assert!(zone.mark_native_owned(record));
+            assert_load_refused(
+                zone,
+                SlotId::new(4),
+                zone.record_ref(record),
+                5,
+                carrick_sched_core::RetainedHomeRefusal::IdentityMismatch,
             );
         }
     }
 
     #[test]
-    fn refresh_retained_home_refuses_lower_generation() {
+    fn a_registered_load_refuses_an_older_execution_generation() {
         let zone = heap_zone();
-        let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 34);
-        let lower = ThreadIdentity {
-            generation: identity.generation - 1,
-            ..identity
-        };
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                home,
-                lower,
-                carrick_sched_core::RetainedHomeTerminal::Clear,
-            ),
-            Err(carrick_sched_core::RetainedHomeRefusal::GenerationRegressed)
-        );
-        assert_eq!(zone.record(home.id).identity(), identity);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
+        let home = registered_record(zone);
+        assert_load_refused(
+            zone,
+            SlotId::new(4),
+            home,
+            4,
+            carrick_sched_core::RetainedHomeRefusal::GenerationRegressed,
         );
     }
 
+    /// A process terminal published before the load wins (#4258 edge 1): the
+    /// executor retires the thread, and the ring takes no record back. An
+    /// `execve`'s cancellation of the siblings is not one.
     #[test]
-    fn refresh_retained_home_refuses_published_terminal() {
+    fn a_published_terminal_retires_the_loaded_thread() {
         use carrick_core::terminal::ProcessCancellation;
         use carrick_el1_abi::Lifecycle;
         let zone = heap_zone();
         let slot = SlotId::new(4);
-        let (home, identity) = install_resting_home(zone, slot, 35);
-        let exec_page = live_page();
-        exec_page
-            .process_exit_custody()
-            .publish_cancellation(ProcessCancellation::Exec);
-        let exec_terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
-            exec_page
-                .process_exit_custody()
-                .cancellation()
-                .is_some_and(ProcessCancellation::is_terminal),
-        );
-        let next = ThreadIdentity {
-            generation: identity.generation + 1,
-            ..identity
-        };
-        assert_eq!(
-            zone.refresh_retained_home(slot, home, next, exec_terminal),
-            Ok(())
-        );
-        assert_eq!(zone.record(home.id).identity(), next);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            0
-        );
-        let after_terminal = ThreadIdentity {
-            generation: next.generation + 1,
-            ..next
-        };
-        assert_eq!(
-            zone.refresh_retained_home(
-                slot,
-                home,
-                after_terminal,
-                carrick_sched_core::RetainedHomeTerminal::Published,
+        let home = registered_record(zone);
+        let cases = [
+            (ProcessCancellation::Exec, StoppedSlotLoaded::Runs),
+            (
+                ProcessCancellation::FatalSignal,
+                StoppedSlotLoaded::Terminal,
             ),
-            Err(carrick_sched_core::RetainedHomeRefusal::Terminal)
-        );
-        assert_eq!(zone.record(home.id).identity(), next);
-        assert_eq!(
-            zone.counters.retained_home_refusals.load(Ordering::Relaxed),
-            1
-        );
+            (ProcessCancellation::GroupExit, StoppedSlotLoaded::Terminal),
+        ];
+        for retention in [
+            HomeRetention::FirstRegistration,
+            HomeRetention::Registered(home),
+        ] {
+            for (cause, expected) in cases {
+                let page = live_page();
+                page.process_exit_custody().publish_cancellation(cause);
+                let before = home_refusals(zone);
+                let Ok(loaded) =
+                    publish_with_home(zone, slot, Some(residency(retention, 5, &page)))
+                else {
+                    panic!("{retention:?} under {cause:?} refused the slot");
+                };
+                assert_eq!(loaded, expected, "{retention:?} under {cause:?}");
+                let terminal = expected == StoppedSlotLoaded::Terminal;
+                assert_eq!(home_refusals(zone) - before, u64::from(terminal));
+                if terminal {
+                    assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+                    assert_eq!(zone.slot(slot).current(), None);
+                }
+                let _ = zone.rest_home(slot);
+            }
+        }
     }
 
+    /// The record leaving its slot for good takes the slot's marker with it.
     #[test]
-    fn retained_home_marker_clears_on_unhome_and_discard_matching_incarnation() {
+    fn a_retained_home_marker_clears_with_its_record() {
         let zone = heap_zone();
         let slot = SlotId::new(4);
-        let (home, _) = install_resting_home(zone, slot, 36);
-        let _ = zone.unhome(slot, home.id, 1);
+        let home = registered_record(zone);
+        load_resident(zone, slot, home, 5);
+        let passes = carrick_sched_core::OwedPasses::new();
         assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
+            zone.release_current(slot, home.id, &HostLockWait, &passes),
+            carrick_sched_core::CurrentRelease::Released
         );
-
-        let (home2, _) = install_resting_home(zone, slot, 37);
-        zone.discard_unpublished(slot, home2.id);
-        assert_eq!(
-            zone.slot(slot).retained_home(),
-            carrick_sched_core::RetainedHome::None
-        );
+        assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
+        assert_eq!(zone.slot(slot).current(), None);
     }
 
     #[test]
