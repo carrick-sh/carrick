@@ -3778,3 +3778,138 @@ fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
          stderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
 }
+
+/// One of the run root's residency counts (`root_residency`). A record
+/// without them fails, so a zero cannot pass vacuously.
+fn root_residency(record: &serde_json::Value, count: &str) -> u64 {
+    record
+        .get("root_residency")
+        .and_then(|counts| counts.get(count))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("summary missing root_residency.{count}: {record}"))
+}
+
+/// #4258 L7b.4: the run root stayed on the ring record it registered. It was
+/// never moved onto another lane record, never put in a host zone wait,
+/// never refused its home, and its seat never met a run-queue head it could
+/// not serve; no thread of its process was born outside the ring's stock.
+fn assert_root_stayed_resident(record: &serde_json::Value, row: &str) {
+    for count in [
+        "leader_rehomes",
+        "resident_host_parks",
+        "resident_unmanaged_births",
+        "resident_head_refusals",
+        "retained_home_refusals",
+    ] {
+        assert_eq!(
+            root_residency(record, count),
+            0,
+            "{row}: the root left its registered ring record ({count}): {record}"
+        );
+    }
+}
+
+/// Run one `a64_root_resident.c` mode to its `(status, stdout)`, with the
+/// root on its registered record throughout.
+fn assert_root_resident_row(mode: &str, expected: (Option<i32>, &str)) -> serde_json::Value {
+    let rootfs = fixture_rootfs("a64_root_resident.c", mode);
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &format!("/{mode}"), THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, String::from_utf8_lossy(&out).as_ref()),
+        expected,
+        "{mode} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert_root_stayed_resident(&record, mode);
+    record
+}
+
+/// #4258 L7b.4 (#4225): the root parks 16 times in the ring while its worker
+/// runs, and keeps its registered record. Before the root was resident, each
+/// wait beside a live worker settled it into a host zone wait, and its
+/// reload moved it onto a fresh, host-owned record.
+#[test]
+fn soft_run_root_resident_wait_keeps_its_registered_record() {
+    assert_root_resident_row("root_resident_wait", (Some(0), "RESIDENT_WAIT_OK\n"));
+}
+
+/// #4258 L7b.4: a non-last thread's raw `exit` wakes the root from its wait
+/// on the cleared tid word; the process continues on the root's own record.
+#[test]
+fn soft_run_root_resident_survives_a_workers_raw_exit() {
+    assert_root_resident_row("root_resident_exit", (Some(0), "RESIDENT_EXIT_OK\n"));
+}
+
+/// #4258 L7b.4: `exit_group` from the running worker while the root is
+/// parked in the ring. The process ends with the worker's status.
+#[test]
+fn soft_run_root_resident_exit_group_from_a_running_worker() {
+    assert_root_resident_row("root_resident_exit_group", (Some(7), ""));
+}
+
+/// #4258 L7b.4 edge 5: the leader leaves by raw `exit` while its worker
+/// lives. The worker runs on and its `exit_group` status is the process's.
+#[test]
+fn soft_run_root_resident_survives_a_leaders_raw_exit() {
+    assert_root_resident_row(
+        "root_resident_leader_exit",
+        (Some(11), "RESIDENT_LEADER_EXIT_OK\n"),
+    );
+}
+
+/// The carrier's report shows the root thread blocked on the host.
+fn soft_root_is_host_blocked(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| line.starts_with("root thread ") && line.contains("Blocked"))
+}
+
+/// Run one host-read mode of `a64_root_resident.c` with stdin held open;
+/// `release` is written once `ready` holds of the carrier's report.
+fn assert_root_resident_host_read(
+    mode: &str,
+    ready: fn(&str) -> bool,
+    release: &[u8],
+    expected: (Option<i32>, &str),
+) {
+    let rootfs = fixture_rootfs("a64_root_resident.c", mode);
+    let (status, out, stderr, record, stall, _) = soft_run_bounded_with_wait_release(
+        rootfs.path(),
+        &format!("/{mode}"),
+        THREAD_RUN_BOUND,
+        ready,
+        release,
+    );
+    assert_eq!(
+        (status, String::from_utf8_lossy(&out).as_ref()),
+        expected,
+        "{mode} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert_eq!(
+        forwarded_syscall_count(&record, 63),
+        1,
+        "{mode}: the root's read(0) is the run's one host read: {record}"
+    );
+    assert_root_stayed_resident(&record, mode);
+}
+
+/// #4258 L7b.4 edge 1: the worker's `exit_group` while the root is blocked in
+/// a real host read. The read is cancelled and the process ends with the
+/// worker's status; nothing waits for the root to come back.
+#[test]
+fn soft_run_root_resident_host_read_beside_a_workers_exit_group() {
+    assert_root_resident_host_read("root_resident_read_exit", |_| false, b"", (Some(9), ""));
+}
+
+/// #4258 L7b.4 edge 6 and M4: the root blocks in a host read, gives up its
+/// seat, and comes back onto its registered record. Its first entry after
+/// the reload is a fault on an untouched page, not a call.
+#[test]
+fn soft_run_root_resident_host_read_returns_to_its_registered_record() {
+    assert_root_resident_host_read(
+        "root_resident_read",
+        soft_root_is_host_blocked,
+        b"R",
+        (Some(0), "RESIDENT_READ_OK\n"),
+    );
+}
