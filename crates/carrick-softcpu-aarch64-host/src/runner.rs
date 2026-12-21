@@ -3396,9 +3396,7 @@ mod tests {
             ));
         }
         if after_pc != carrick_mem::memory::el1_idle_entry_va() {
-            failures.push(format!(
-                "expected el1_idle_entry_va, got pc={after_pc:#x}"
-            ));
+            failures.push(format!("expected el1_idle_entry_va, got pc={after_pc:#x}"));
         }
         if after_installed != 0 {
             failures.push(format!(
