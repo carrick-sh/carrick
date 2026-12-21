@@ -387,9 +387,8 @@ fn read_host_pipe_into_unowned(
             Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
                 if offset.is_none() {
                     // SAFETY: plain lseek on a host fd this dispatch owns for the call.
-                    let _ = unsafe {
-                        libc::lseek(host_fd, -(n_usize as libc::off_t), libc::SEEK_CUR)
-                    };
+                    let _ =
+                        unsafe { libc::lseek(host_fd, -(n_usize as libc::off_t), libc::SEEK_CUR) };
                 }
                 return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
             }

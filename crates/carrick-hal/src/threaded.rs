@@ -2708,30 +2708,6 @@ pub enum ArmedFirstTouchAccess {
     /// the retained backing PA (when non-retired and not `AP_PRIV_RO`), and
     /// writes must commit host first touch before copying out.
     LiveBacking,
-    /// Another execution currently holds the delegated reservation root.
-    /// Contention is "not now": the caller must wait on the holder's release
-    /// receipt and probe again rather than returning EFAULT or a short count.
-    Busy(carrick_el1_abi::PortalOwnerWait),
-}
-
-/// Classification of read-only access prevalidation for an untouched root-owned
-/// page, keeping root contention distinct from denial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UntouchedPageAccess {
-    /// No untouched root-owned mapping authorizes the requested access.
-    Denied,
-    /// The exact MM authorizes the requested access to the untouched page.
-    Permitted,
-    /// Another execution currently holds the delegated reservation root.
-    /// Contention is "not now": wait on the holder's release and probe again.
-    Busy(carrick_el1_abi::PortalOwnerWait),
-}
-
-impl UntouchedPageAccess {
-    #[inline]
-    pub const fn is_permitted(self) -> bool {
-        matches!(self, Self::Permitted)
-    }
 }
 
 pub trait FrameCowAuthority: Send + Sync {
@@ -2793,13 +2769,17 @@ pub trait FrameCowAuthority: Send + Sync {
     /// page. The caller authenticates its live descriptor separately. Reads
     /// see fresh zero only without live backing. Copyout prevalidation grants
     /// no residency: a grant or prepared-page commit must revalidate before
-    /// any write.
+    /// any write. Inner `Err(wait)` reports delegated-root contention ("not
+    /// now"): wait on the holder's release receipt and probe again.
     fn host_untouched_page_permits(
         &self,
         _page: u64,
         _access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(UntouchedPageAccess::Denied)
+    ) -> Result<
+        Result<bool, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(Ok(false))
     }
 
     /// Whether this exact MM holds a host-owned first-touch arming
@@ -2807,13 +2787,17 @@ pub trait FrameCowAuthority: Send + Sync {
     /// authorizes `access` on `page` (never a `bus_fault` or `PROT_NONE`
     /// range). Kept separate from [`Self::host_untouched_page_permits`] so
     /// absent-leaf `fresh_zero_chunk` reads never widen to file-backed or
-    /// shared mappings.
+    /// shared mappings. Inner `Err(wait)` reports delegated-root contention
+    /// ("not now"): wait on the holder's release receipt and probe again.
     fn host_armed_first_touch_access(
         &self,
         _page: u64,
         _access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(ArmedFirstTouchAccess::Denied)
+    ) -> Result<
+        Result<ArmedFirstTouchAccess, carrick_el1_abi::PortalOwnerWait>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Ok(Ok(ArmedFirstTouchAccess::Denied))
     }
 
     /// Commit an armed page before the host writes guest memory without an
