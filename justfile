@@ -997,10 +997,14 @@ _soft-a64-el1 logs:
     printf '%s\n' "$elf"
 
 # Soft AArch64 runtime/CLI lane (Linux arm64 only, #3711): builds the
-# production EL1 image, then runs carrick-runtime's lib tests (where the shared
-# executor and the wait routing live) and every `soft-a64` lane target
-# (`[package.metadata.carrick.test-lanes]`, e.g. carrick-cli's a64_soft_run)
-# under CARRICK_VCPU=soft. GitHub's hosted arm64 runner runs it through
+# production EL1 image, then runs carrick-runtime's lib tests (dev profile so
+# unit-test debug_assert! stays active on the shared executor and wait routing)
+# and every `soft-a64` lane target (`[package.metadata.carrick.test-lanes]`,
+# e.g. carrick-cli's a64_soft_run) built with `--release` under CARRICK_VCPU=soft.
+# The lane builds carrick optimized (matching test-soft-x86, nightly suites and
+# production; full debuginfo and overflow-checks stay on, no strip, no lld) per
+# the #4189 owner decision (2026-12-21); unoptimized dev builds still hang on
+# Go math/big TestAddVV (#4171). GitHub's hosted arm64 runner runs it through
 # `soft-a64-dispatch.yml` (`suite: runtime`), so lanes and CI use one command.
 #   just test-soft-a64-runtime [FILTER]   FILTER: one libtest name filter
 #   CARRICK_SOFT_A64_FEATURES  extra carrick-runtime features (comma list)
@@ -1097,8 +1101,8 @@ test-soft-a64-runtime *ARGS:
         n=$((n + 1))
         log="$logs/lane-$n.log"
         logs_run+=("$log")
-        echo "test-soft-a64-runtime: $selection"
-        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection \
+        echo "test-soft-a64-runtime: --release $selection"
+        {{_admit}} {{_cargo}} test --release --locked --no-fail-fast $selection \
             -- "${filter_args[@]+"${filter_args[@]}"}" </dev/null > "$log" 2>&1 || red+=("$selection")
         cat "$log"
     done <<< "$selections"
