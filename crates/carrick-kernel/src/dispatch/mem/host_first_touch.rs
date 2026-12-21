@@ -606,29 +606,27 @@ fn mem_armed_first_touch_access(
                             && map.start < end
                             && map.end > page
                     });
-                let is_file_or_special = mem
-                    .deferred_anonymous
-                    .covers_private_file(GuestVa::new(page), page_size as usize)
-                    || mem
-                        .shared_file_alias_maps
-                        .iter()
-                        .any(|map| map.range.start().raw() < end && map.range.end().raw() > page)
-                    || mem
-                        .writable_memfd_maps
-                        .iter()
-                        .any(|(range, _)| range.start().raw() < end && range.end().raw() > page)
-                    || mem
-                        .private_file_maps
-                        .iter()
-                        .any(|map| map.start < end && map.end > page)
-                    || mem
-                        .core_file_mappings
-                        .iter()
-                        .any(|map| map.start < end && map.end > page)
-                    || mem
-                        .secretmem_maps
-                        .iter()
-                        .any(|range| range.start().raw() < end && range.end().raw() > page);
+                let is_file_or_special =
+                    mem.deferred_anonymous
+                        .covers_private_file(GuestVa::new(page), page_size as usize)
+                        || mem.shared_file_alias_maps.iter().any(|map| {
+                            map.range.start().raw() < end && map.range.end().raw() > page
+                        })
+                        || mem.writable_memfd_maps.iter().any(|(range, _)| {
+                            range.start().raw() < end && range.end().raw() > page
+                        })
+                        || mem
+                            .private_file_maps
+                            .iter()
+                            .any(|map| map.start < end && map.end > page)
+                        || mem
+                            .core_file_mappings
+                            .iter()
+                            .any(|map| map.start < end && map.end > page)
+                        || mem
+                            .secretmem_maps
+                            .iter()
+                            .any(|range| range.start().raw() < end && range.end().raw() > page);
                 if !is_shared && !is_file_or_special {
                     return ArmedFirstTouchAccess::PrivateZero;
                 }
@@ -720,7 +718,12 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
     ) -> Result<carrick_hal::ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
         let page = page_floor(page, self.page_size);
         let mem = self.mm.lock();
-        Ok(mem_armed_first_touch_access(&mem, page, self.page_size, access))
+        Ok(mem_armed_first_touch_access(
+            &mem,
+            page,
+            self.page_size,
+            access,
+        ))
     }
 
     fn commit_host_first_touch(

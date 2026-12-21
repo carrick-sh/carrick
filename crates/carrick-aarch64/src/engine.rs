@@ -3854,31 +3854,29 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     self.trace_read_fault(va, length, 0);
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
-                HostBufferAccess::Denied => {
-                    match self.untouched_resident_fault_read(va) {
-                        Some(UntouchedResidentRead::Zero) => {
-                            dst[copied..copied + chunk_len].fill(0);
-                            copied += chunk_len;
-                            continue;
-                        }
-                        Some(UntouchedResidentRead::Backing(ipa)) => {
-                            if let Err(error) = self.vm.translated_read_into(
-                                va,
-                                ipa.raw(),
-                                &mut dst[copied..copied + chunk_len],
-                            ) {
-                                self.trace_read_fault(va, length, 2);
-                                return Err(error);
-                            }
-                            copied += chunk_len;
-                            continue;
-                        }
-                        None => {
-                            self.trace_read_fault(va, length, 0);
-                            return Err(MemoryError::OutOfBounds { address, length });
-                        }
+                HostBufferAccess::Denied => match self.untouched_resident_fault_read(va) {
+                    Some(UntouchedResidentRead::Zero) => {
+                        dst[copied..copied + chunk_len].fill(0);
+                        copied += chunk_len;
+                        continue;
                     }
-                }
+                    Some(UntouchedResidentRead::Backing(ipa)) => {
+                        if let Err(error) = self.vm.translated_read_into(
+                            va,
+                            ipa.raw(),
+                            &mut dst[copied..copied + chunk_len],
+                        ) {
+                            self.trace_read_fault(va, length, 2);
+                            return Err(error);
+                        }
+                        copied += chunk_len;
+                        continue;
+                    }
+                    None => {
+                        self.trace_read_fault(va, length, 0);
+                        return Err(MemoryError::OutOfBounds { address, length });
+                    }
+                },
             }
             let (va, ipa, chunk_len) = match self.syscall_buffer_read_chunk(address, copied, length)
             {
@@ -4939,20 +4937,16 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                         .protections()
                         .is_some_and(|p| p.range_write_denied(cursor, len))
             };
-            if !prevalidate_host_write_page(
-                live,
-                backend_ok,
-                || {
-                    self.vm.frame_cow_authority().is_some_and(|authority| {
-                        authority
-                            .host_untouched_page_permits(
-                                cursor & !4095,
-                                carrick_mmu_core::aarch64::LeafAccess::Write,
-                            )
-                            .unwrap_or(false)
-                    })
-                },
-            ) && !(backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
+            if !prevalidate_host_write_page(live, backend_ok, || {
+                self.vm.frame_cow_authority().is_some_and(|authority| {
+                    authority
+                        .host_untouched_page_permits(
+                            cursor & !4095,
+                            carrick_mmu_core::aarch64::LeafAccess::Write,
+                        )
+                        .unwrap_or(false)
+                })
+            }) && !(backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
             {
                 carrick_observability::probes::guest_internal_write_fault(
                     cursor,
@@ -11812,7 +11806,9 @@ mod transfer_service_tests {
             backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
             protections: Arc<MemoryProtections>,
             untouched_readable: Mutex<std::collections::BTreeSet<u64>>,
-            armed_access: Arc<Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>>,
+            armed_access: Arc<
+                Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>,
+            >,
             reads: Mutex<Vec<(u64, u64, usize)>>,
         }
         fn access_key(access: carrick_mmu_core::aarch64::LeafAccess) -> u8 {
@@ -11824,7 +11820,9 @@ mod transfer_service_tests {
         }
         struct StaticUntouched {
             untouched: Arc<Mutex<std::collections::BTreeSet<u64>>>,
-            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>>,
+            armed: Arc<
+                Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>,
+            >,
         }
         impl carrick_hal::FrameCowAuthority for StaticUntouched {
             fn quiesce(
@@ -11899,7 +11897,10 @@ mod transfer_service_tests {
                     .armed
                     .lock()
                     .unwrap()
-                    .get(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)))
+                    .get(&(
+                        page,
+                        access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+                    ))
                     .copied()
                     == Some(carrick_hal::ArmedFirstTouchAccess::LiveBacking);
                 if !permitted {
@@ -11907,8 +11908,14 @@ mod transfer_service_tests {
                 }
                 protect(page, 3).map_err(std::io::Error::other)?;
                 let mut armed = self.armed.lock().unwrap();
-                armed.remove(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)));
-                armed.remove(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)));
+                armed.remove(&(
+                    page,
+                    access_key(carrick_mmu_core::aarch64::LeafAccess::Read),
+                ));
+                armed.remove(&(
+                    page,
+                    access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+                ));
                 Ok(true)
             }
         }
@@ -12185,27 +12192,45 @@ mod transfer_service_tests {
         untouched_readable.insert(page4_zero_anon);
         let mut armed_access = std::collections::BTreeMap::new();
         armed_access.insert(
-            (page6_mincore_untouched, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            (
+                page6_mincore_untouched,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Read),
+            ),
             carrick_hal::ArmedFirstTouchAccess::LiveBacking,
         );
         armed_access.insert(
-            (page6_mincore_untouched, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            (
+                page6_mincore_untouched,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+            ),
             carrick_hal::ArmedFirstTouchAccess::LiveBacking,
         );
         armed_access.insert(
-            (page7_mincore_private_zero, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            (
+                page7_mincore_private_zero,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Read),
+            ),
             carrick_hal::ArmedFirstTouchAccess::PrivateZero,
         );
         armed_access.insert(
-            (page7_mincore_private_zero, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            (
+                page7_mincore_private_zero,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+            ),
             carrick_hal::ArmedFirstTouchAccess::LiveBacking,
         );
         armed_access.insert(
-            (page8_mincore_priv_ro, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            (
+                page8_mincore_priv_ro,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Read),
+            ),
             carrick_hal::ArmedFirstTouchAccess::LiveBacking,
         );
         armed_access.insert(
-            (page8_mincore_priv_ro, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            (
+                page8_mincore_priv_ro,
+                access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+            ),
             carrick_hal::ArmedFirstTouchAccess::LiveBacking,
         );
 
@@ -12348,11 +12373,15 @@ mod transfer_service_tests {
         // Private anonymous armed leaf reads zero without ever calling translated_read on its PA.
         let reads_before = engine.vm.reads.lock().unwrap().len();
         assert_eq!(
-            engine.read_bytes_raw(page7_mincore_private_zero, 64).unwrap(),
+            engine
+                .read_bytes_raw(page7_mincore_private_zero, 64)
+                .unwrap(),
             vec![0u8; 64]
         );
         assert_eq!(
-            engine.atomic_load_user_u32(page7_mincore_private_zero).unwrap(),
+            engine
+                .atomic_load_user_u32(page7_mincore_private_zero)
+                .unwrap(),
             0
         );
         assert_eq!(
@@ -12439,7 +12468,8 @@ mod transfer_service_tests {
         let carrier = nz(17);
         let mm = carrick_el1_abi::ReservationMm::new(88).unwrap();
         let incarnation = nz(3);
-        let handle = unsafe { carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
+        let handle =
+            unsafe { carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
 
         struct ScriptedPin {
             identity: carrick_el1_abi::PortalRetainedData,
@@ -12458,11 +12488,7 @@ mod transfer_service_tests {
                 bytes.copy_from_slice(&self.bytes[off..off + bytes.len()]);
                 true
             }
-            fn copy_out(
-                &mut self,
-                _: carrick_el1_abi::PortalCopyRequest<'_>,
-                _: &[u8],
-            ) -> bool {
+            fn copy_out(&mut self, _: carrick_el1_abi::PortalCopyRequest<'_>, _: &[u8]) -> bool {
                 false
             }
         }
@@ -12728,7 +12754,8 @@ mod transfer_service_tests {
                         &self,
                         target: crate::user_transfer::TransferTarget,
                         window: carrick_el1_abi::PortalGrantWindow,
-                    ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                    ) -> Result<crate::user_transfer::TransferPreparation, TrapError>
+                    {
                         self.0.prepare(target, window)
                     }
                     fn publish_executable(

@@ -1798,10 +1798,9 @@ mod zero_tests {
                 Some(LegacyProtectionRead::borrowed(&self.prot))
             }
             fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
-                if self
-                    .suspend_at
-                    .is_some_and(|bad| address <= bad && address.saturating_add(length as u64) > bad)
-                {
+                if self.suspend_at.is_some_and(|bad| {
+                    address <= bad && address.saturating_add(length as u64) > bad
+                }) {
                     return Err(MemoryError::HostMap("injected non-oob".into()));
                 }
                 let start = usize::try_from(address)
@@ -1979,7 +1978,12 @@ mod zero_tests {
             Err(other) => panic!("unexpected error {other:?}"),
         }
         assert!(
-            mem.calls.borrow().iter().filter(|&&(a, l)| a == 3 && l == 4093 + 64).count() >= 2,
+            mem.calls
+                .borrow()
+                .iter()
+                .filter(|&&(a, l)| a == 3 && l == 4093 + 64)
+                .count()
+                >= 2,
             "page-0 suspension must retry the whole range: {:?}",
             mem.calls.borrow()
         );
