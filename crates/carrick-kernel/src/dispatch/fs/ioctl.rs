@@ -1518,8 +1518,12 @@ impl<'a> FsView<'a> {
                 }
                 LINUX_TIOCGWINSZ => DispatchOutcome::errno(LINUX_ENOTTY),
                 LINUX_TCGETA => {
-                    if !cx.memory.guest_range_is_writable(arg, LINUX_TERMIO_SIZE) {
-                        return Ok(DispatchOutcome::errno(LINUX_EFAULT));
+                    match cx.memory.guest_range_is_writable(arg, LINUX_TERMIO_SIZE) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(DispatchOutcome::errno(LINUX_EFAULT)),
+                        Err(wait) => {
+                            return Ok(DispatchOutcome::OwnerMemoryWait { wait, committed: 0 });
+                        }
                     }
                     if !fd_is_tty(&this.captured_file_table().read_open_files(), fd.0) {
                         DispatchOutcome::errno(LINUX_ENOTTY)
@@ -2745,7 +2749,11 @@ mod tests {
                 }
                 self.inner.prepare_write(ranges)
             }
-            fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
+            fn guest_range_is_writable(
+                &self,
+                address: u64,
+                length: usize,
+            ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
                 self.inner.guest_range_is_writable(address, length)
             }
             fn read_bytes_raw(

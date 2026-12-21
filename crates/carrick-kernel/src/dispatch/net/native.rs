@@ -307,8 +307,12 @@ impl StagedMemory {
 }
 
 impl carrick_guest_mem::GuestMemory for StagedMemory {
-    fn guest_range_is_writable(&self, address: u64, length: usize) -> bool {
-        self.find(address, length, true).is_some()
+    fn guest_range_is_writable(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+        Ok(self.find(address, length, true).is_some())
     }
 
     fn read_bytes_raw(

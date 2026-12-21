@@ -784,6 +784,21 @@ impl<'a> SignalView<'a> {
     /// `set_restore_sigmask` analogue — sigsuspend / pselect / ppoll with a
     /// sigmask), THAT mask is what `rt_sigreturn` must restore — the
     /// temp-masked syscall lets the handler run with the temp mask, then
+    /// Read the sigmask that `rt_sigreturn` must restore without mutating
+    /// blocked signals, handler frames, `armed_restore_mask`, or `RESETHAND`.
+    /// Used before `inject_signal` so a transient `OwnerSignalWait` can retry
+    /// without losing or clobbering signal state.
+    pub fn peek_signal_saved_mask(
+        &self,
+        context: &crate::kernel::KernelContext,
+        tid: crate::thread::ThreadId,
+    ) -> SigSet {
+        let state = Self::required_signal_thread(context, tid).signal_state();
+        state
+            .armed_restore_mask()
+            .unwrap_or_else(|| state.blocked())
+    }
+
     /// the original mask comes back. We consume the entry on first use.
     pub fn enter_signal_handler(
         &self,
@@ -2945,6 +2960,15 @@ impl SyscallDispatcher {
     #[inline]
     pub fn reset_signal_handlers_on_execve(&self, context: &crate::kernel::KernelContext) {
         self.signal_view().reset_signal_handlers_on_execve(context)
+    }
+
+    #[inline]
+    pub fn peek_signal_saved_mask(
+        &self,
+        context: &crate::kernel::KernelContext,
+        tid: crate::thread::ThreadId,
+    ) -> SigSet {
+        self.signal_view().peek_signal_saved_mask(context, tid)
     }
 
     #[inline]
