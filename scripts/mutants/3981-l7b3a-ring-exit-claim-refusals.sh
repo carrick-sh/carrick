@@ -94,7 +94,7 @@ old = "let ring_owned = native.exit_is_ring_owned();"
 new = "let _ = native.exit_is_ring_owned(); let ring_owned = false;"
 assert old in s, "missing ring_owned binding"
 open(p, "w").write(s.replace(old, new, 1))
-' "authority_member_terminal" "soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running" \
+' "forward refusals" "soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running" \
         cargo test --locked -p carrick-cli --no-default-features --features syscall-shim,platform-linux --test a64_soft_run soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running
 else
     mutant restore_exit_pending "$lifecycle" '
@@ -105,7 +105,7 @@ old = "let ring_owned = native.exit_is_ring_owned();"
 new = "let _ = native.exit_is_ring_owned(); let ring_owned = false;"
 assert old in s, "missing ring_owned binding"
 open(p, "w").write(s.replace(old, new, 1))
-' "authority_member_terminal" "mounted_static_x86_member_raw_exit_with_pending_signals_matches_native" \
+' "authority_host_task_context" "mounted_static_x86_member_raw_exit_with_pending_signals_matches_native" \
         cargo test --locked -p carrick-cli --no-default-features --features platform-linux --test x86_kvm_run mounted_static_x86_member_raw_exit_with_pending_signals_matches_native
 fi
 
