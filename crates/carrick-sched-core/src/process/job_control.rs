@@ -784,6 +784,23 @@ impl<K: Copy + Ord> GroupJobControl<K> {
         JobEffects::NONE
     }
 
+    /// Replace the tracked member set while `Running` before a
+    /// `Running -> Stopping` transition so every live member owes the upcoming
+    /// stop epoch. Returns `false` and leaves `members` unchanged if the group
+    /// is not `Running`.
+    pub fn replace_members_while_running(&mut self, keys: impl IntoIterator<Item = K>) -> bool {
+        if self.phase != JobPhase::Running {
+            return false;
+        }
+        self.members.clear();
+        for key in keys {
+            self.members.push((key, MemberStop::Clear));
+        }
+        self.members.sort_unstable_by_key(|(k, _)| *k);
+        self.members.dedup_by_key(|(k, _)| *k);
+        true
+    }
+
     /// `T9`: a member joined (`register_root`, `register_child`, `register_thread_member`).
     /// Returns the `MemberStop` state to publish on the newborn's slot word.
     pub fn member_joined(&mut self, key: K) -> (MemberStop, JobEffects) {
@@ -1067,5 +1084,64 @@ mod tests {
                 epoch
             }
         );
+    }
+
+    #[test]
+    fn replace_members_while_running_refreshes_membership_and_refuses_non_running() {
+        let mut jc = GroupJobControl::new(JobReach::Ring);
+        let stop = sig(SIGSTOP_NUM);
+        let _ = jc.member_joined(1u32);
+        // Simulate exec_committed leaving only [leader].
+        let _ = jc.exec_committed(1u32, 1u32);
+        assert_eq!(jc.members(), &[(1u32, MemberStop::Clear)]);
+
+        // Late thread 2 born while Running is materialized before begin_stop.
+        assert!(jc.replace_members_while_running([2u32, 1u32, 2u32]));
+        assert_eq!(
+            jc.members(),
+            &[(1u32, MemberStop::Clear), (2u32, MemberStop::Clear)]
+        );
+
+        let _ = jc.note_stop_generated(stop);
+        let t1 = StopTicket {
+            signal: stop,
+            invalidation: jc.generation_for_dequeue(stop),
+        };
+        let BeginStopOutcome::Started(e1) = jc.begin_stop(t1, false).0 else {
+            panic!("expected cycle 1 start");
+        };
+        // Refused while Stopping and must preserve active membership/state.
+        assert!(!jc.replace_members_while_running([9u32]));
+        assert_eq!(jc.member_stop(1u32), MemberStop::Owed(e1));
+        assert_eq!(jc.member_stop(2u32), MemberStop::Owed(e1));
+
+        assert!(jc.park_member(1u32, e1).1.notify_parent.is_none());
+        assert_eq!(
+            jc.park_member(2u32, e1).1.notify_parent,
+            Some(ChildJobNotification::Stopped(stop))
+        );
+        // Refused while Stopped.
+        assert!(!jc.replace_members_while_running([9u32]));
+
+        // Continue leaves [1: Clear, 2: Clear]; member 2 exited, member 3 joined.
+        let _ = jc.note_continue_generated();
+        assert!(jc.replace_members_while_running([3u32, 1u32]));
+        let _ = jc.note_stop_generated(stop);
+        let t2 = StopTicket {
+            signal: stop,
+            invalidation: jc.generation_for_dequeue(stop),
+        };
+        let BeginStopOutcome::Started(e2) = jc.begin_stop(t2, false).0 else {
+            panic!("expected cycle 2 start");
+        };
+        assert!(jc.park_member(1u32, e2).1.notify_parent.is_none());
+        assert_eq!(
+            jc.park_member(3u32, e2).1.notify_parent,
+            Some(ChildJobNotification::Stopped(stop))
+        );
+
+        let _ = jc.begin_closing_exit();
+        // Refused while Terminal.
+        assert!(!jc.replace_members_while_running([1u32]));
     }
 }

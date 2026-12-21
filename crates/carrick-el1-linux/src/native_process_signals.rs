@@ -159,15 +159,29 @@ impl<'a, T> SignalResources<'a, T> {
             .map(|projection| projection.member_key)
     }
 
+    fn remove_projection(
+        &mut self,
+        record: carrick_sched_core::RecordRef,
+    ) -> Option<SignalMemberKey> {
+        let index = self
+            .projections
+            .binary_search_by_key(&record, |(current, _)| *current)
+            .ok()?;
+        let (_, weak) = self.projections.remove(index);
+        weak.upgrade().map(|projection| projection.member_key)
+    }
+
     fn materialize_job_members(&mut self) {
-        if !self.job_control.members().is_empty() {
+        if self.job_control.phase() != JobPhase::Running {
             return;
         }
-        for (_, weak) in &self.projections {
-            if let Some(projection) = weak.upgrade() {
-                let _ = self.job_control.member_joined(projection.member_key);
-            }
-        }
+        self.projections
+            .retain(|(_, weak)| weak.strong_count() != 0);
+        let live_keys = self
+            .projections
+            .iter()
+            .filter_map(|(_, weak)| weak.upgrade().map(|projection| projection.member_key));
+        let _ = self.job_control.replace_members_while_running(live_keys);
     }
 
     fn sync_job_words(&self) {
@@ -842,7 +856,13 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         self.resources
             .job_control_active
             .store(true, Ordering::Release);
-        if resources.job_control.phase() == JobPhase::Running {
+        // Pairs with the SeqCst fence after dropping `signal_projection` in
+        // member retirement so neither side can miss the other.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if resources.job_control.phase() == JobPhase::Running
+            && resources.job_control.reach() == JobReach::Ring
+            && resources.job_control.exec_caller().is_none()
+        {
             resources.materialize_job_members();
         }
         let (outcome, effects) = resources.job_control.begin_stop(ticket, group_orphaned);
@@ -915,8 +935,10 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         resources.sync_job_words();
         effects
     }
-    pub fn member_left(&self, record: carrick_sched_core::RecordRef) -> JobEffects {
-        let mut resources = self.resources.lock();
+    fn member_left_key_locked(
+        resources: &mut SignalResources<'a, T>,
+        member_key: SignalMemberKey,
+    ) -> JobEffects {
         if resources.job_control.phase() == JobPhase::Running
             && resources.wanted_members.is_empty()
             && !resources.job_words_dirty.load(Ordering::Relaxed)
@@ -924,15 +946,27 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         {
             return JobEffects::NONE;
         }
-        let Some(member_key) = resources.member_key_for(record) else {
-            return JobEffects::NONE;
-        };
         if !resources.wanted_members.is_empty() {
             resources.wanted_members.retain(|k| *k != member_key);
         }
         let effects = resources.job_control.member_left(member_key);
         resources.sync_job_words();
         effects
+    }
+    pub fn member_left_retired(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        known_key: Option<SignalMemberKey>,
+    ) -> JobEffects {
+        let mut resources = self.resources.lock();
+        let removed_key = resources.remove_projection(record);
+        let Some(member_key) = known_key.or(removed_key) else {
+            return JobEffects::NONE;
+        };
+        Self::member_left_key_locked(&mut resources, member_key)
+    }
+    pub fn member_left(&self, record: carrick_sched_core::RecordRef) -> JobEffects {
+        self.member_left_retired(record, None)
     }
     pub fn wait_job_event(
         &self,
