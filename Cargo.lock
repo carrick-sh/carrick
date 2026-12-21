@@ -1181,6 +1181,8 @@ dependencies = [
  "carrick-guest-mem",
  "clap",
  "oci-client",
+ "proptest",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",

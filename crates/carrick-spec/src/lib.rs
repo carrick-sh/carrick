@@ -45,8 +45,8 @@
 //! impls, and trivially pure helpers ([`ImageReference::parse`],
 //! [`Platform::from_oci_str`]). There is no I/O, no syscall, no host or guest
 //! state, and no dependency on any other carrick crate — only general-purpose
-//! utility crates (`oci-client` for reference parsing, `camino` for
-//! UTF-8-guaranteed paths, `serde`/`serde_json`, `thiserror`). Anything that
+//! utility crates (`oci-client` for the reference type, `regex` for its
+//! grammar, `camino` for UTF-8-guaranteed paths, `serde`/`serde_json`, `thiserror`). Anything that
 //! *acts* — pulling a layer, mapping a page, dispatching a syscall — lives in a
 //! crate above this one. If a type here grows a method that touches the
 //! filesystem or the network, it is in the wrong crate.
@@ -74,6 +74,7 @@ use oci_client::Reference;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::LazyLock;
 
 #[derive(Debug, ::thiserror::Error)]
 pub enum OciBootstrapError {
@@ -107,7 +108,7 @@ pub enum OciBootstrapError {
 /// `ImageReference` serializes to its canonical whole (`whole()`, e.g.
 /// `docker.io/library/ubuntu:latest`) and deserializes by re-parsing that
 /// string. The default-registry / default-tag normalization that
-/// `oci_client` applies on parse therefore happens exactly once, on the way in;
+/// [`ImageReference::parse`] applies therefore happens exactly once, on the way in;
 /// a round-trip through JSON is idempotent (re-parsing an already-canonical
 /// string is a no-op), which the `test_image_reference_parsing_and_serialization`
 /// test pins. The constructor [`ImageReference::parse`] is the only way to make
@@ -118,9 +119,18 @@ pub struct ImageReference {
 }
 
 impl ImageReference {
+    /// Parse a Docker-style reference, filling in the default registry
+    /// (`docker.io`), its `library/` namespace and the default tag (`latest`).
+    ///
+    /// This does not use `oci_client`'s own `FromStr`. That one compiles its
+    /// grammar with Unicode classes, so its tag's `\w` repeated 128 times
+    /// expands to every word character in Unicode: 20 to 30 ms of each release
+    /// `carrick run`, 130 ms of a debug one (#3642), to accept tags that the
+    /// OCI distribution spec and Docker refuse. [`REFERENCE`] is ASCII, as the
+    /// spec's grammar is.
     pub fn parse(input: &str) -> Result<Self, OciBootstrapError> {
         Ok(Self {
-            inner: input.parse()?,
+            inner: parse_reference(input)?,
         })
     }
 
@@ -166,6 +176,77 @@ impl<'de> Deserialize<'de> for ImageReference {
         let s = String::deserialize(deserializer)?;
         Self::parse(&s).map_err(serde::de::Error::custom)
     }
+}
+
+/// `[domain[:port]/]path[:tag][@digest]`, capturing the name (domain and path),
+/// the tag and the digest.
+#[allow(clippy::expect_used)]
+static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // Lowercase path components joined by `.`, `_`, `__` or dashes.
+    let component = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+    let label = "[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
+    let pattern = format!(
+        "^((?:{label}(?:\\.{label})*(?::[0-9]+)?/)?{component}(?:/{component})*)\
+         (?::([a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}}))?\
+         (?:@([A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{{32,}}))?$"
+    );
+    regex::RegexBuilder::new(&pattern)
+        .unicode(false)
+        // The compiled grammar's budget: it needs 25 KiB, and with a
+        // Unicode `\w` in the tag it would need 6 MiB.
+        .size_limit(128 << 10)
+        .build()
+        .expect("the reference grammar compiles within its size budget")
+});
+
+/// Longest repository path, as Docker and `oci_client` limit it.
+const REPOSITORY_MAX: usize = 255;
+
+fn parse_reference(input: &str) -> Result<Reference, oci_client::ParseError> {
+    use oci_client::ParseError;
+    if input.is_empty() {
+        return Err(ParseError::NameEmpty);
+    }
+    let parts = REFERENCE
+        .captures(input)
+        .ok_or(ParseError::ReferenceInvalidFormat)?;
+    let part = |index| parts.get(index).map(|found| found.as_str().to_owned());
+    let name = &parts[1];
+    // As Docker decides it: `a/b` is a Docker Hub path, `a.b/c` a registry.
+    let (registry, path) = match name.split_once('/') {
+        Some((first, path)) if first.contains(['.', ':']) || first == "localhost" => (first, path),
+        _ => ("docker.io", name),
+    };
+    let registry = match registry {
+        "index.docker.io" => "docker.io",
+        registry => registry,
+    };
+    let repository = if registry == "docker.io" && !path.contains('/') {
+        format!("library/{path}")
+    } else {
+        path.to_owned()
+    };
+    if repository.len() > REPOSITORY_MAX {
+        return Err(ParseError::NameTooLong);
+    }
+    let registry = registry.to_owned();
+    let Some(digest) = part(3) else {
+        let tag = part(2).unwrap_or_else(|| "latest".to_owned());
+        return Ok(Reference::with_tag(registry, repository, tag));
+    };
+    let (hex, hex_len) = match digest.split_once(':') {
+        Some(("sha256", hex)) => (hex, 64),
+        Some(("sha384", hex)) => (hex, 96),
+        Some(("sha512", hex)) => (hex, 128),
+        _ => return Err(ParseError::DigestUnsupported),
+    };
+    if hex.len() != hex_len {
+        return Err(ParseError::DigestInvalidLength);
+    }
+    Ok(match part(2) {
+        Some(tag) => Reference::with_tag_and_digest(registry, repository, tag, digest),
+        None => Reference::with_digest(registry, repository, digest),
+    })
 }
 
 /// The source of a runnable container/guest image: an OCI image reference or
@@ -1246,6 +1327,73 @@ mod tests {
 
         let deserialized: ImageReference = serde_json::from_str(&serialized).expect("deserialize");
         assert_eq!(deserialized, reference);
+    }
+
+    /// `input` parses to the same reference, or fails with the same error, as
+    /// `oci_client`'s own parser.
+    fn assert_parses_as_oci_client(input: &str) {
+        assert_eq!(
+            parse_reference(input),
+            input.parse::<Reference>(),
+            "{input:?}"
+        );
+    }
+
+    #[test]
+    fn reference_limits_match_oci_client() {
+        let a = |count| "a".repeat(count);
+        let f = |count| "f".repeat(count);
+        for input in [
+            format!("ubuntu:{}", a(128)),
+            format!("ubuntu:{}", a(129)),
+            // The default `library/` namespace counts toward the limit.
+            a(255 - 8),
+            a(256 - 8),
+            format!("ghcr.io/{}", a(255)),
+            format!("ghcr.io/{}", a(256)),
+            format!("{}@bad:{}", a(256), f(64)),
+            format!("a@sha256:{}", f(64)),
+            format!("a@sha256:{}", f(63)),
+            format!("a@sha384:{}", f(96)),
+            format!("a@sha384:{}", f(64)),
+            format!("a:tag@sha512:{}", f(128)),
+            format!("a:tag@sha512:{}", f(31)),
+        ] {
+            assert_parses_as_oci_client(&input);
+        }
+    }
+
+    /// The OCI distribution spec's tag is `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`,
+    /// and `docker tag busybox ubuntu:\u{e9}` answers "invalid reference
+    /// format". `oci_client` accepts it.
+    #[test]
+    fn a_reference_is_ascii() {
+        for input in ["ubuntu:\u{e9}", "ubuntu:a\u{e9}", "\u{e9}", "a/\u{e9}:b"] {
+            assert_eq!(
+                parse_reference(input),
+                Err(oci_client::ParseError::ReferenceInvalidFormat),
+                "{input:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+
+        /// Any ASCII string answers as `oci_client` answers it: one shaped like
+        /// a reference, so that every part of the grammar and of the
+        /// normalization is reached, or the grammar's own pieces in any order.
+        #[test]
+        fn an_ascii_reference_parses_as_oci_client_parses_it(
+            shaped in "((localhost|(index\\.)?docker\\.io|[aZ](\\.b|-)?)(:5000)?/)?\
+                       ([a7](\\.|_|__|--)?b/)?[a7]([._-]{1,3}b)?\
+                       (:[aA0_.-]{1,3})?\
+                       (@(sha256|sha384|x\\+y):([0-9a-f]{64}|[0-9A-F]{96}))?",
+            pieces in "(a|b0|Z|localhost|docker\\.io|/|:|\\.|-|_|@|@sha256:|[0-9a-f]{64}|[ -~\\n]){0,8}",
+        ) {
+            assert_parses_as_oci_client(&shaped);
+            assert_parses_as_oci_client(&pieces);
+        }
     }
 
     #[test]
