@@ -1081,7 +1081,10 @@ pub fn append_records<T: Copy>(buffer: &mut Vec<u8>, records: &[T]) -> Result<u6
         // ABI records, so copying `size_of_val(records)` bytes matches
         // appending `record_bytes(record)` for each element in one pass.
         let bytes = unsafe {
-            core::slice::from_raw_parts(records.as_ptr().cast::<u8>(), core::mem::size_of_val(records))
+            core::slice::from_raw_parts(
+                records.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(records),
+            )
         };
         buffer.extend_from_slice(bytes);
     }
@@ -8095,7 +8098,11 @@ mod production_work_port_tests {
             in_run: Cell::new(false),
         };
         run_production_member(&mut idle, &table, 0, None, &execution).expect("idle run");
-        assert_eq!(idle.stopped_calls.get(), 0, "no shootdown -> 0 stopped() reads");
+        assert_eq!(
+            idle.stopped_calls.get(),
+            0,
+            "no shootdown -> 0 stopped() reads"
+        );
         assert_eq!(idle.kicks_queued, 0);
 
         // Already served AND already acked: still 0 `stopped()` reads.

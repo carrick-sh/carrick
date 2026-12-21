@@ -1361,10 +1361,9 @@ impl InterruptBackend for X86Backend {
                 // masked while programming `LVT_TIMER` once for this vCPU
                 // incarnation (#3911).
                 unsafe { interrupts::hardware::enable_tsc_deadline() };
-                if let Some(armed) =
-                    usize::try_from(binding.cpu_slot)
-                        .ok()
-                        .and_then(|slot| TSC_DEADLINE_ARMED.get(slot))
+                if let Some(armed) = usize::try_from(binding.cpu_slot)
+                    .ok()
+                    .and_then(|slot| TSC_DEADLINE_ARMED.get(slot))
                 {
                     armed.store(false, Ordering::Relaxed);
                 }

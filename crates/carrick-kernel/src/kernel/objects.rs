@@ -2304,8 +2304,8 @@ impl std::fmt::Debug for FileSlotSubscriptions {
 }
 
 impl FileSlotSubscriptions {
-    fn is_empty(&self) -> bool {
-        self.listeners.lock().is_empty()
+    fn is_empty(&mut self) -> bool {
+        self.listeners.get_mut().is_empty()
     }
 
     /// Retire and notify every listener whose authority no longer resolves to
@@ -2435,8 +2435,8 @@ impl FileTableFunctionalGate {
         })
     }
 
-    fn is_clean_and_accepting(&self) -> bool {
-        let state = self.state.lock();
+    fn is_clean_and_accepting(&mut self) -> bool {
+        let state = self.state.get_mut();
         state.accepting && !state.frozen && state.active_uses == 0 && state.active_mutations == 0
     }
 
@@ -3559,32 +3559,31 @@ impl FileTable {
         slots
     }
 
-    /// Drain open slots from an exclusively-held scratch table so it can be
-    /// reused without retiring its gate or reallocating its sub-structures
-    /// (#4250). Returns `None` if any auxiliary table state was populated or
-    /// any internal handle escaped, leaving the caller to call
-    /// [`Self::drain_functional_refs`] and drop it.
-    pub(crate) fn take_reusable_scratch_slots(&self) -> Option<Vec<(i32, FileSlot)>> {
-        if !self.functional_refs_active.load(Ordering::Acquire)
-            || !self.functional_gate.is_clean_and_accepting()
-            || Arc::strong_count(&self.functional_gate) != 1
-            || Arc::strong_count(&self.fd_ceiling) != 1
-            || Arc::strong_count(&self.epoll_wake_registry) != 1
-            || Arc::strong_count(&self.slot_subscriptions) != 1
-            || self.ipc.lock().is_some()
-            || !self.reserved_slots.lock().is_empty()
-            || !self.fd_open_paths.read().is_empty()
-            || !self.epoll_fds.read().is_empty()
-            || !self.epoll_wake_registry.lock().is_empty()
-            || !self.epoll_adoption.lock().is_empty()
-            || !self.slot_subscriptions.is_empty()
-            || *self.stdio_cloexec.lock() != [false; 3]
-            || *self.closed_stdio.lock() != [false; 3]
+    /// Drain open slots from an exclusively-owned scratch table (`Arc::get_mut`)
+    /// so it can be reused without locking, retiring its gate, or reallocating
+    /// its sub-structures (#4250). Returns `None` if any auxiliary table state
+    /// was populated or any internal handle (strong or weak) escaped, leaving
+    /// the caller to call [`Self::drain_functional_refs`] and drop it.
+    pub(crate) fn take_reusable_scratch_slots(&mut self) -> Option<Vec<(i32, FileSlot)>> {
+        if !*self.functional_refs_active.get_mut()
+            || !Arc::get_mut(&mut self.functional_gate)
+                .is_some_and(FileTableFunctionalGate::is_clean_and_accepting)
+            || Arc::get_mut(&mut self.fd_ceiling).is_none()
+            || !Arc::get_mut(&mut self.epoll_wake_registry).is_some_and(|r| r.get_mut().is_empty())
+            || !Arc::get_mut(&mut self.slot_subscriptions)
+                .is_some_and(FileSlotSubscriptions::is_empty)
+            || self.ipc.get_mut().is_some()
+            || !self.reserved_slots.get_mut().is_empty()
+            || !self.fd_open_paths.get_mut().is_empty()
+            || !self.epoll_fds.get_mut().is_empty()
+            || !self.epoll_adoption.get_mut().is_empty()
+            || *self.stdio_cloexec.get_mut() != [false; 3]
+            || *self.closed_stdio.get_mut() != [false; 3]
         {
             return None;
         }
-        let slots: Vec<(i32, FileSlot)> = self.open_files.write().drain().collect();
-        *self.next_fd.lock() = 3;
+        let slots: Vec<(i32, FileSlot)> = self.open_files.get_mut().drain().collect();
+        *self.next_fd.get_mut() = 3;
         Some(slots)
     }
 

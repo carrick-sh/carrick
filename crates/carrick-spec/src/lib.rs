@@ -1445,7 +1445,11 @@ mod tests {
             match (expected, actual) {
                 (Ok(exp), Ok(act)) => {
                     assert_eq!(act.registry(), exp.registry(), "registry for {case:?}");
-                    assert_eq!(act.repository(), exp.repository(), "repository for {case:?}");
+                    assert_eq!(
+                        act.repository(),
+                        exp.repository(),
+                        "repository for {case:?}"
+                    );
                     assert_eq!(act.tag(), exp.tag(), "tag for {case:?}");
                     assert_eq!(act.digest(), exp.digest(), "digest for {case:?}");
                     assert_eq!(act.canonical(), exp.whole(), "canonical for {case:?}");

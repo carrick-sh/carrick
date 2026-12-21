@@ -700,7 +700,7 @@ impl SyscallDispatcher {
                 && !nonblock
                 && args[3] & carrick_abi::LINUX_MSG_DONTWAIT as u64 == 0,
         };
-        let scratch = match self.scratch_net_table.lock().take() {
+        let mut scratch = match self.scratch_net_table.lock().take() {
             Some(reused) => reused,
             None => {
                 let Ok(scratch_id) = self
@@ -772,13 +772,11 @@ impl SyscallDispatcher {
         // Return a clean, exclusively-held scratch table for reuse (#4250);
         // otherwise retire it as a task's table retires at exit so its slots'
         // references pass to this call.
-        let (slots, reusable) = if Arc::strong_count(&scratch) == 1 {
-            match scratch.take_reusable_scratch_slots() {
-                Some(slots) => (slots, Some(scratch)),
-                None => (scratch.drain_functional_refs(), None),
-            }
-        } else {
-            (scratch.drain_functional_refs(), None)
+        let (slots, reusable) = match Arc::get_mut(&mut scratch)
+            .and_then(crate::kernel::FileTable::take_reusable_scratch_slots)
+        {
+            Some(slots) => (slots, Some(scratch)),
+            None => (scratch.drain_functional_refs(), None),
         };
         if let Some(scratch) = reusable {
             *self.scratch_net_table.lock() = Some(scratch);
