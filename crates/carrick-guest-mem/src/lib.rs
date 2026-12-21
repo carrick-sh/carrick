@@ -839,10 +839,23 @@ pub trait GuestMemory {
     /// contention (`MemoryError::OwnerWait`) stop before any byte is taken.
     fn prepare_host_write_checked(
         &mut self,
-        _address: u64,
-        _length: usize,
+        address: u64,
+        length: usize,
     ) -> Result<(), MemoryError> {
-        Ok(())
+        if length == 0 {
+            return Ok(());
+        }
+        if self
+            .protections()
+            .is_some_and(|p| p.range_write_denied(address, length))
+        {
+            return Err(MemoryError::OutOfBounds { address, length });
+        }
+        match self.guest_range_is_writable(address, length) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MemoryError::OutOfBounds { address, length }),
+            Err(wait) => Err(MemoryError::OwnerWait(wait)),
+        }
     }
 
     /// Zero `[address, address+len)` in the PHYSICAL backing, bypassing the
