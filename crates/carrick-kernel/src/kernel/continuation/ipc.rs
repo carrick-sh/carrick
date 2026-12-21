@@ -1249,7 +1249,8 @@ mod tests;
 
 #[cfg(test)]
 mod host_copy_wait_tests {
-    use super::*;
+    use super::{HostCopy, HostOutput};
+    use carrick_el1::substrate::file::UserCopy as _;
 
     #[test]
     fn host_copy_records_owner_wait_from_guest_range_is_writable() {

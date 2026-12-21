@@ -2022,31 +2022,6 @@ impl<'a> FsView<'a> {
         offset: usize,
         slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
         host_wait: Option<&dyn HostWaitRunner>,
-    ) -> Result<DispatchOutcome, DispatchError> {
-        self.pread_description_with_binding(
-            caller,
-            memory,
-            description,
-            buffer,
-            length,
-            offset,
-            slot_authority,
-            host_wait,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::dispatch) fn pread_description_with_binding<M: CurrentMmMemory>(
-        &self,
-        caller: super::IoCaller<'_>,
-        memory: &mut M,
-        description: &Arc<crate::kernel::FileDescription>,
-        buffer: u64,
-        length: usize,
-        offset: usize,
-        slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
-        host_wait: Option<&dyn HostWaitRunner>,
         completion_binding: Option<&crate::kernel::continuation::output::ExactCompletionBinding>,
     ) -> Result<DispatchOutcome, DispatchError> {
         let length = length.min(crate::dispatch::MAX_RW_COUNT);
@@ -3711,7 +3686,7 @@ impl<'a> FsView<'a> {
                 )?;
             }
             let slot_authority = || this.captured_slot_authority(fd.0).map(WaitFdAuthority::logical);
-            this.pread_description_with_binding(
+            this.pread_description(
                 super::IoCaller::Task(cx.kernel),
                 memory,
                 &open_file.description,

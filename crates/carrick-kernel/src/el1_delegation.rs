@@ -4294,6 +4294,58 @@ mod tests {
                 )
                 .is_none()
             );
+            // A root Busy refusal from `guest_range_is_writable` must return
+            // `OwnerMemoryWait` without advancing the delegated file offset.
+            struct BusyOnceProbe {
+                wait: carrick_el1_abi::PortalOwnerWait,
+                busy_once: std::cell::Cell<bool>,
+                inner: crate::dispatch::outcome::LinearMemory,
+            }
+            impl carrick_guest_mem::GuestMemory for BusyOnceProbe {
+                fn guest_range_is_writable(
+                    &self,
+                    address: u64,
+                    length: usize,
+                ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
+                    if self.busy_once.replace(false) {
+                        return Err(self.wait);
+                    }
+                    self.inner.guest_range_is_writable(address, length)
+                }
+                fn read_bytes_raw(
+                    &self,
+                    address: u64,
+                    length: usize,
+                ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+                    self.inner.read_bytes_raw(address, length)
+                }
+                fn write_bytes_raw(
+                    &mut self,
+                    address: u64,
+                    bytes: &[u8],
+                ) -> Result<(), carrick_guest_mem::MemoryError> {
+                    self.inner.write_bytes_raw(address, bytes)
+                }
+            }
+            impl carrick_guest_mem::CurrentMmMemory for BusyOnceProbe {}
+            let ctx = crate::dispatch::SyscallDispatcher::new()
+                .capture_one_task_context()
+                .unwrap();
+            let wait = crate::dispatch::copyout::owner_fixture::editor_wait();
+            let mut busy_mem = BusyOnceProbe {
+                wait,
+                busy_once: std::cell::Cell::new(true),
+                inner: crate::dispatch::outcome::LinearMemory::new(0x1000, vec![0; 16]),
+            };
+            assert_eq!(
+                serve_on_host(&ctx, &open.description, 63, [0x1000, 3, 0], &mut busy_mem),
+                Some(crate::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 })
+            );
+            assert_eq!(
+                serve_on_host(&ctx, &open.description, 63, [0x1000, 3, 0], &mut busy_mem),
+                Some(crate::dispatch::DispatchOutcome::Returned { value: 3 })
+            );
+            assert_eq!(busy_mem.read_bytes(0x1000, 3).unwrap(), b"abc");
             recall(&open.description).unwrap();
         }
 
@@ -4660,49 +4712,5 @@ mod tests {
                 "the group's leader is retained, still parked"
             );
         }
-    }
-
-    #[test]
-    fn host_user_copy_records_owner_wait_from_guest_range_is_writable() {
-        use carrick_el1::substrate::file::UserCopy as _;
-        struct BusyProbe(carrick_el1_abi::PortalOwnerWait);
-        impl carrick_guest_mem::GuestMemory for BusyProbe {
-            fn guest_range_is_writable(
-                &self,
-                _: u64,
-                _: usize,
-            ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
-                Err(self.0)
-            }
-            fn read_bytes_raw(
-                &self,
-                address: u64,
-                length: usize,
-            ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
-                Err(carrick_guest_mem::MemoryError::OutOfBounds { address, length })
-            }
-            fn write_bytes_raw(
-                &mut self,
-                address: u64,
-                bytes: &[u8],
-            ) -> Result<(), carrick_guest_mem::MemoryError> {
-                Err(carrick_guest_mem::MemoryError::OutOfBounds {
-                    address,
-                    length: bytes.len(),
-                })
-            }
-        }
-        impl carrick_guest_mem::CurrentMmMemory for BusyProbe {}
-
-        let wait = crate::dispatch::copyout::owner_fixture::editor_wait();
-        let mut memory = BusyProbe(wait);
-        let mut copy = HostUserCopy {
-            memory: &mut memory,
-            pending: Vec::new(),
-            owner_wait: None,
-        };
-        assert!(!copy.copy_out(0x20_0000, b"hello"));
-        assert_eq!(copy.owner_wait, Some(wait));
-        assert!(copy.pending.is_empty());
     }
 }

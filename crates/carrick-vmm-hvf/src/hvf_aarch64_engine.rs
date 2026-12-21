@@ -2184,12 +2184,8 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         self.state.write_guest_bytes(va, bytes)
     }
 
-    fn guest_range_is_writable(
-        &self,
-        va: u64,
-        len: usize,
-    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
-        Ok(self.state.guest_range_is_writable(va, len))
+    fn guest_range_is_writable(&self, va: u64, len: usize) -> bool {
+        self.state.guest_range_is_writable(va, len)
     }
 
     fn host_read(&self, va: u64, len: usize) -> Option<carrick_guest_mem::HostRead> {

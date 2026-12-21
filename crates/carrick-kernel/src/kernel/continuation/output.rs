@@ -287,9 +287,7 @@ impl RetainedOutputCompletion {
             OutputOperation::RecvfromAddress(address) => {
                 Ok(address.resume(self.binding, context, memory))
             }
-            OutputOperation::BufferedHostRead(buffered) => {
-                Ok(buffered.resume(self.binding, memory))
-            }
+            OutputOperation::BufferedHostRead(buffered) => buffered.resume(self.binding, memory),
         }
     }
     pub(crate) fn suspend(self, wait: MemoryReadWait) -> DispatchOutcome {
@@ -567,48 +565,59 @@ impl BufferedHostRead {
         mut self,
         binding: ExactCompletionBinding,
         memory: &mut impl CurrentMmMemory,
-    ) -> DispatchOutcome {
+    ) -> Result<DispatchOutcome, DispatchError> {
         const PAGE: u64 = 4096;
         while self.offset < self.bytes.len() {
             let chunk_len =
                 ((PAGE - (self.cursor & (PAGE - 1))) as usize).min(self.bytes.len() - self.offset);
-            let wait = match memory.prepare_host_write_checked(self.cursor, chunk_len) {
-                Ok(()) => match memory.write_bytes(
-                    self.cursor,
-                    &self.bytes[self.offset..self.offset + chunk_len],
-                ) {
-                    Ok(()) => {
-                        self.cursor = match self.cursor.checked_add(chunk_len as u64) {
-                            Some(next) => next,
-                            None => {
-                                self.offset += chunk_len;
-                                break;
-                            }
-                        };
+            let Err(error) = memory
+                .prepare_host_write_checked(self.cursor, chunk_len)
+                .and_then(|()| {
+                    memory.write_bytes(
+                        self.cursor,
+                        &self.bytes[self.offset..self.offset + chunk_len],
+                    )
+                })
+            else {
+                self.cursor = match self.cursor.checked_add(chunk_len as u64) {
+                    Some(next) => next,
+                    None => {
                         self.offset += chunk_len;
-                        continue;
+                        break;
                     }
-                    Err(MemoryError::OwnerWait(wait)) => Some(wait),
-                    Err(_) => None,
-                },
-                Err(MemoryError::OwnerWait(wait)) => Some(wait),
-                Err(_) => None,
+                };
+                self.offset += chunk_len;
+                continue;
             };
-            if let Some(wait) = wait {
-                return RetainedOutputCompletion {
-                    binding,
-                    operation: OutputOperation::BufferedHostRead(self),
+            let wait = match error {
+                MemoryError::OwnerWait(wait) => MemoryReadWait::Owner(wait),
+                MemoryError::Physical(wait) => MemoryReadWait::Physical(wait),
+                MemoryError::Supply(request) => MemoryReadWait::Supply(*request),
+                MemoryError::OutOfBounds { .. } => {
+                    let total = self.already_delivered + self.offset;
+                    return Ok(if total > 0 {
+                        DispatchOutcome::returned_len_or_errno(total)
+                    } else {
+                        DispatchOutcome::errno(LINUX_EFAULT)
+                    });
                 }
-                .suspend(MemoryReadWait::Owner(wait));
-            }
-            let total = self.already_delivered + self.offset;
-            return if total > 0 {
-                DispatchOutcome::returned_len_or_errno(total)
-            } else {
-                DispatchOutcome::errno(LINUX_EFAULT)
+                MemoryError::OwnerRetired(_)
+                | MemoryError::ReadSuspended(_)
+                | MemoryError::Unsupported
+                | MemoryError::HostMap(_)
+                | MemoryError::MetadataAllocation => {
+                    return Err(DispatchError::MemoryPreparation(error.to_string()));
+                }
             };
+            return Ok(RetainedOutputCompletion {
+                binding,
+                operation: OutputOperation::BufferedHostRead(self),
+            }
+            .suspend(wait));
         }
-        DispatchOutcome::returned_len_or_errno(self.already_delivered + self.offset)
+        Ok(DispatchOutcome::returned_len_or_errno(
+            self.already_delivered + self.offset,
+        ))
     }
 }
 
