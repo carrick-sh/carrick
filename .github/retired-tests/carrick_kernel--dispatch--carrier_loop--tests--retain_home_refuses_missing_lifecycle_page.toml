@@ -1,0 +1,3 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::retain_home_refuses_missing_lifecycle_page"
+reason = "#4258 L7b.4 (PR #4332): the state is gone: StoppedSlotResidency carries the lifecycle page by type, so a load cannot ask to retain a home without one."
+pr = 4332
