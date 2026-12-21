@@ -9479,7 +9479,14 @@ mod tests {
             (named.source.handle, named.source.generation),
             (identity.handle(), identity.generation())
         );
-        assert_eq!(named.object, None, "overlay file has no host object");
+        let meta = source
+            .host_file_metadata()
+            .expect("host-backed rootfs fixture exposes fstat identity");
+        assert_eq!(
+            named.object,
+            carrick_core_abi::HostFileObjectIdentity::from_raw(meta.device, meta.inode),
+            "host-backed file reply must carry the descriptor's (st_dev, st_ino)"
+        );
         let bytes = source
             .read(HostBackingRead::new(identity.advance(4).unwrap(), 4096).unwrap())
             .unwrap();

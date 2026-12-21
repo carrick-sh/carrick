@@ -372,6 +372,21 @@ fn soft_run_bounded(
     soft_run_bounded_with_release(rootfs, command, bound, false)
 }
 
+fn soft_run_bounded_with_upper(
+    rootfs: &Path,
+    upper: &Path,
+    command: &str,
+    bound: Duration,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
+    soft_run_bounded_inner(rootfs, Some(upper), &[command], bound, false)
+}
+
 /// [`soft_run_bounded`] for a command with arguments (`argv[0]` first).
 fn soft_run_bounded_argv(
     rootfs: &Path,
@@ -384,7 +399,7 @@ fn soft_run_bounded_argv(
     serde_json::Value,
     Option<String>,
 ) {
-    soft_run_bounded_inner(rootfs, argv, bound, false)
+    soft_run_bounded_inner(rootfs, None, argv, bound, false)
 }
 
 fn soft_run_bounded_with_release(
@@ -399,11 +414,12 @@ fn soft_run_bounded_with_release(
     serde_json::Value,
     Option<String>,
 ) {
-    soft_run_bounded_inner(rootfs, &[command], bound, release_after_host_wait)
+    soft_run_bounded_inner(rootfs, None, &[command], bound, release_after_host_wait)
 }
 
 fn soft_run_bounded_inner(
     rootfs: &Path,
+    upper: Option<&Path>,
     argv: &[&str],
     bound: Duration,
     release_after_host_wait: bool,
@@ -422,9 +438,12 @@ fn soft_run_bounded_inner(
         carrick_test_support::report_watch::ReportWatch::new(&stall_report)
             .expect("watch the root settlement report before starting the run")
     });
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
-        .args(["debug", "soft-run", "--rootfs"])
-        .arg(rootfs)
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
+    cmd.args(["debug", "soft-run", "--rootfs"]).arg(rootfs);
+    if let Some(upper) = upper {
+        cmd.arg("--upper").arg(upper);
+    }
+    let mut child = cmd
         .arg("--el1-elf")
         .arg(el1_elf())
         .arg("--summary-out")
@@ -3323,7 +3342,9 @@ fn soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400() {
 #[test]
 fn soft_run_shared_futex_two_proc_matches_native() {
     let rootfs = tempfile::tempdir().unwrap();
+    let upper = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(upper.path().join("tmp")).unwrap();
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_futex_two_proc.c");
     let elf = rootfs.path().join("shared_futex_two_proc");
@@ -3350,8 +3371,12 @@ fn soft_run_shared_futex_two_proc_matches_native() {
         compile.status,
         String::from_utf8_lossy(&compile.stderr)
     );
-    let (status, out, stderr, record, stall) =
-        soft_run_bounded(rootfs.path(), "/shared_futex_two_proc", THREAD_RUN_BOUND);
+    let (status, out, stderr, record, stall) = soft_run_bounded_with_upper(
+        rootfs.path(),
+        upper.path(),
+        "/shared_futex_two_proc",
+        THREAD_RUN_BOUND,
+    );
     let stdout = String::from_utf8_lossy(&out);
     assert_eq!(
         (status, stall.as_deref()),
