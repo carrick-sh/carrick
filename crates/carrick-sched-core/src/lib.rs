@@ -6080,9 +6080,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     }
 
     /// Like [`Self::interrupt_parked_futex`], returning the woken record's
-    /// saved context and deadline read under exclusive `Transferring` custody
-    /// so the caller can retain exact `RestartClass` custody without racing a
-    /// concurrent wake.
+    /// saved context, deadline, and whether it owns an object operation — read
+    /// under exclusive `Transferring` custody so the caller can retain exact
+    /// `RestartClass` custody for futex waits without racing a concurrent wake
+    /// or misclassifying an IPC/object wait.
     pub fn interrupt_parked_futex_with_context(
         &self,
         record: RecordRef,
@@ -6091,7 +6092,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         wait: &impl ShortLockWait,
         effects: &mut WakeEffects,
         passes: &OwedPasses,
-    ) -> Option<(C, Option<u64>)> {
+    ) -> Option<(C, Option<u64>, bool)> {
         loop {
             let rec = self.live(record)?;
             if rec.resume_disposition() != object_wait::ResumeDisposition::UserReturn
@@ -6133,6 +6134,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             // `deliver_collected_owing` publishes the record to any CPU.
             let saved_ctx = unsafe { *rec.ctx.get() };
             let saved_deadline = rec.deadline();
+            let has_object_op = rec.has_object_operation();
             self.unlink(&guard, entry_id);
             let _ = self.free_sibling_entry(rec, entry_id);
             drop(guard);
@@ -6152,7 +6154,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             if let Some(counter) = self.counters.host_claims.get(Handback::Signal as usize) {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            return Some((saved_ctx, saved_deadline));
+            return Some((saved_ctx, saved_deadline, has_object_op));
         }
     }
 

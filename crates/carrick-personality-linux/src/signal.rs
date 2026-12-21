@@ -551,6 +551,11 @@ pub trait ProcessSignals {
         Err(carrick_syscall_abi::LINUX_EINTR)
     }
 
+    /// Whether a retained `RestartBlock::Poll` should dispatch via `PendingFamilies::poll`.
+    fn has_poll_restart(&self) -> bool {
+        false
+    }
+
     /// A restored suspend mask can expose a different pending signal at this
     /// same user-return checkpoint. Never select a second handler after one
     /// was already selected under the temporary mask.

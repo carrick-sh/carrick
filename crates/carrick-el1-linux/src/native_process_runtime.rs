@@ -435,42 +435,47 @@ fn interrupt_member_wait<
             &passes,
         );
         service.send_owed_passes(passes);
-        if let Some((orig, was_deadline)) = claimed {
-            let class = if was_deadline.is_some() {
-                carrick_signal_core::wait::RestartClass::Never
-            } else {
-                carrick_signal_core::wait::RestartClass::IfSaRestart
-            };
-            let mut graph = runtime.graph.lock();
-            let mut found = None;
-            for row in graph.owner.tasks().values() {
-                if let Some(member) = row
-                    .native()
-                    .resources()
-                    .members
-                    .iter()
-                    .find(|m| m.record == record)
-                {
-                    found = Some((row.key(), member.thread));
-                    break;
+        if let Some((orig, was_deadline, has_object_op)) = claimed {
+            // Only futex waits retain restart custody here; object/IPC waits
+            // (`epoll_pwait`, `poll`, `pipe`, ...) settle their own restart
+            // custody when their operation resumes with `Handback::Signal`.
+            if !has_object_op {
+                let class = if was_deadline.is_some() {
+                    carrick_signal_core::wait::RestartClass::Never
+                } else {
+                    carrick_signal_core::wait::RestartClass::IfSaRestart
+                };
+                let mut graph = runtime.graph.lock();
+                let mut found = None;
+                for row in graph.owner.tasks().values() {
+                    if let Some(member) = row
+                        .native()
+                        .resources()
+                        .members
+                        .iter()
+                        .find(|m| m.record == record)
+                    {
+                        found = Some((row.key(), member.thread));
+                        break;
+                    }
                 }
-            }
-            if let Some((owner_key, thread)) = found
-                && let Ok(row) = graph.owner.task_mut(owner_key)
-            {
-                NATIVE_SIGNAL_CONTINUATIONS.fetch_add(1, Ordering::Release);
-                row.native_mut()
-                    .resources_mut()
-                    .interrupted_child_waits
-                    .insert(
-                        record,
-                        InterruptedChildWait {
-                            thread,
-                            words: Some(Box::new(orig)),
-                            class,
-                            rerun: InterruptedRerun::Entry,
-                        },
-                    );
+                if let Some((owner_key, thread)) = found
+                    && let Ok(row) = graph.owner.task_mut(owner_key)
+                {
+                    NATIVE_SIGNAL_CONTINUATIONS.fetch_add(1, Ordering::Release);
+                    row.native_mut()
+                        .resources_mut()
+                        .interrupted_child_waits
+                        .insert(
+                            record,
+                            InterruptedChildWait {
+                                thread,
+                                words: Some(Box::new(orig)),
+                                class,
+                                rerun: InterruptedRerun::Entry,
+                            },
+                        );
+                }
             }
             service.wake_effects(effects);
             return Ok(());
@@ -502,12 +507,14 @@ fn apply_job_effects_raw<
     if effects.is_empty() {
         return Ok(());
     }
-    let (job_channel, member_records, ipc_channels) = {
+    let (job_channel, member_records, ipc_channels, ring_doorbell) = {
         let graph = runtime.graph.lock();
         let Ok(row) = graph.owner.task(process) else {
             return Ok(());
         };
         let resources = row.native().resources();
+        let ring_doorbell =
+            effects.owner_doorbell && resources.members.iter().any(|m| m.host_loaded);
         let job_channel = effects
             .wake_job_channel
             .then(|| resources.job_channel.clone())
@@ -541,11 +548,9 @@ fn apply_job_effects_raw<
         {
             all_channels.push(ch);
         }
-        (job_channel, member_records, all_channels)
+        (job_channel, member_records, all_channels, ring_doorbell)
     };
-    if effects.owner_doorbell
-        && let Some(task) = owner_doorbell
-    {
+    if ring_doorbell && let Some(task) = owner_doorbell {
         task.linux.mark_native_signal_work();
     }
     if let Some(channel) = job_channel {
@@ -9502,7 +9507,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     let _ = self.retain_current_interrupted_wait(
                         carrick_signal_core::wait::RestartClass::Never,
                         InterruptedRerun::Entry,
-                        None,
+                        Some(*self.words),
                     );
                 }
                 return Ok(SignalResume::Outcome(returned(
@@ -10598,15 +10603,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Some(original),
         )
     }
-    pub(crate) fn retain_futex_restart(
-        &mut self,
-        class: carrick_signal_core::wait::RestartClass,
-    ) {
-        let _ = self.retain_current_interrupted_wait(
-            class,
-            InterruptedRerun::Entry,
-            Some(*self.words),
-        );
+    pub(crate) fn retain_futex_restart(&mut self, class: carrick_signal_core::wait::RestartClass) {
+        let _ =
+            self.retain_current_interrupted_wait(class, InterruptedRerun::Entry, Some(*self.words));
     }
     pub(crate) fn retain_ipc_restart(
         &mut self,
@@ -10683,6 +10682,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_personality_linux::abi::signal::LinuxSiginfo,
         >,
     > {
+        self.take_checkpoint_delivery_with_restore(blocked, None)
+            .map(|(delivery, _)| delivery)
+    }
+    #[inline(never)]
+    pub(crate) fn take_checkpoint_delivery_with_restore(
+        &mut self,
+        blocked: carrick_signal_core::policy::SigBlockMask,
+        saved_blocked: Option<carrick_signal_core::policy::SigBlockMask>,
+    ) -> Option<(
+        super::native_process_signals::CheckpointDelivery<
+            carrick_personality_linux::abi::signal::LinuxSiginfo,
+        >,
+        bool,
+    )> {
         self.last_forced_fault = false;
         let (signals, is_init) = {
             let graph = self.runtime.graph.lock();
@@ -10695,13 +10708,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 row.metadata().namespace_pid == 1,
             )
         };
-        let delivery = signals.take_checkpoint_delivery(self.record, blocked, is_init);
-        if let Some(super::native_process_signals::CheckpointDelivery::Signal(_, _, _, forced)) =
+        let (delivery, restored) = signals.take_checkpoint_delivery_with_restore(
+            self.record,
+            blocked,
+            saved_blocked,
+            is_init,
+        )?;
+        if let super::native_process_signals::CheckpointDelivery::Signal(_, _, _, forced) =
             &delivery
         {
             self.last_forced_fault = *forced;
         }
-        delivery
+        Some((delivery, restored))
     }
     #[inline(never)]
     pub(crate) fn park_for_job_stop(
@@ -14554,7 +14572,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         original.set_syscall_return(orig_arg0);
         let rerun = match poll_deadline {
             Some(raw) => InterruptedRerun::RestartSyscall(RestartBlock::Poll {
-                deadline: carrick_el1_abi::ipc::IpcCounterDeadline::at(raw),
+                deadline: if raw == 0 {
+                    carrick_el1_abi::ipc::IpcCounterDeadline::NONE
+                } else {
+                    carrick_el1_abi::ipc::IpcCounterDeadline::at(raw)
+                },
             }),
             None => InterruptedRerun::Entry,
         };
@@ -14569,6 +14591,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
     }
     fn has_poll_restart_deadline(&self) -> bool {
         self.has_poll_restart_block()
+            || self
+                .source
+                .zone
+                .record(self.record.id)
+                .has_object_operation()
     }
     fn scope_rerun_answers_to_entry(&mut self) {
         self.thread_stock_reply = self.take_retained_thread_stock_reply();
@@ -17328,7 +17355,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 let _ = self.retain_current_interrupted_wait(
                     carrick_signal_core::wait::RestartClass::Never,
                     InterruptedRerun::Entry,
-                    None,
+                    Some(*self.words),
                 );
                 return Ok(false);
             }
@@ -17412,6 +17439,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
             RestartBlock::Poll { .. } => Err(carrick_syscall_abi::LINUX_EINTR),
         }
+    }
+
+    fn has_poll_restart(&self) -> bool {
+        self.has_poll_restart_block()
+            || self
+                .source
+                .zone
+                .record(self.record.id)
+                .has_object_operation()
     }
 
     fn take_deliverable(

@@ -356,26 +356,9 @@ where
         let mut thread_blocked = SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(slot.blocked().0),
         );
-        // Peek (do not consume) suspend_mask so a JobStopPark keeps the
-        // temporary mask installed on `slot` and `saved_mask` armed (#4261 P0-1).
-        let peeked_suspend = process.peek_suspend_mask();
-        let saved_mask = peeked_suspend.unwrap_or(thread_blocked);
-        let temp_mask_restart = peeked_suspend.is_some() && process.is_temp_mask_restart();
-        // Selection order: temp mask (SIGKILL -> forced -> OwedStop -> unblocked),
-        // then restored mask only when NOT restarting an interrupted
-        // rt_sigsuspend/ppoll/pselect6 across stop+continue.
-        let mut restored_before_select = false;
-        let selected = match process.take_checkpoint_delivery(thread_blocked) {
-            Some(delivery) => Some(delivery),
-            None if !temp_mask_restart && saved_mask != thread_blocked => {
-                let _ = process.take_suspend_mask();
-                slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
-                thread_blocked = saved_mask;
-                restored_before_select = true;
-                process.take_checkpoint_delivery(saved_mask)
-            }
-            None => None,
-        };
+        let (selected, saved_mask, new_blocked, restored_before_select) =
+            select_checkpoint_delivery(slot, process, thread_blocked);
+        thread_blocked = new_blocked;
         if let Some(stop_req) = match selected {
             Some(CheckpointDelivery::Stop(ticket)) => Some(JobStopRequest::Ticket(ticket)),
             Some(CheckpointDelivery::OwedStop(epoch)) => Some(JobStopRequest::Owed(epoch)),
@@ -721,6 +704,60 @@ struct SignalDeliveryFailure {
 }
 
 #[inline(never)]
+fn select_checkpoint_delivery<'a, M, C, S>(
+    slot: &carrick_el1_abi::ThreadControlSlot,
+    process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+    mut thread_blocked: SigBlockMask,
+) -> (
+    Option<
+        super::native_process_signals::CheckpointDelivery<
+            carrick_personality_linux::abi::signal::LinuxSiginfo,
+        >,
+    >,
+    SigBlockMask,
+    SigBlockMask,
+    bool,
+)
+where
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+{
+    // Peek (do not consume) suspend_mask so a JobStopPark keeps the
+    // temporary mask installed on `slot` and `saved_mask` armed (#4261 P0-1).
+    let peeked_suspend = process.peek_suspend_mask();
+    let saved_mask = peeked_suspend.unwrap_or(thread_blocked);
+    let temp_mask_restart = peeked_suspend.is_some() && process.is_temp_mask_restart();
+    // Selection order: temp mask (SIGKILL -> forced -> OwedStop -> unblocked),
+    // then restored mask only when NOT restarting an interrupted
+    // rt_sigsuspend/ppoll/pselect6 across stop+continue.
+    let mut restored_before_select = false;
+    let saved_for_restore =
+        (!temp_mask_restart && saved_mask != thread_blocked).then_some(saved_mask);
+    let selected =
+        match process.take_checkpoint_delivery_with_restore(thread_blocked, saved_for_restore) {
+            Some((delivery, used_saved)) => {
+                if used_saved {
+                    let _ = process.take_suspend_mask();
+                    slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+                    thread_blocked = saved_mask;
+                    restored_before_select = true;
+                }
+                Some(delivery)
+            }
+            None if saved_for_restore.is_some() => {
+                let _ = process.take_suspend_mask();
+                slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+                thread_blocked = saved_mask;
+                restored_before_select = true;
+                process.take_checkpoint_delivery(saved_mask)
+            }
+            None => None,
+        };
+    (selected, saved_mask, thread_blocked, restored_before_select)
+}
+
+#[inline(never)]
 fn park_checkpoint_stop<'a, M, C, S, A>(
     process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
     frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
@@ -765,6 +802,7 @@ where
     }
 }
 
+#[inline(never)]
 fn rewind_retained_wait<'a, M, C, S, A>(
     process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
     frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
