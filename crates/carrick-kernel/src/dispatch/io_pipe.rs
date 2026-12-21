@@ -1614,6 +1614,123 @@ mod host_pipe_read_pin_tests {
             libc::close(write_fd);
         }
     }
+
+    #[test]
+    fn non_seekable_fd_busy_once_never_drops_or_duplicates_bytes() {
+        use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+        use std::cell::Cell;
+        use std::num::NonZeroU64;
+
+        struct NonSeekableBusyOnceMem {
+            wait: PortalOwnerWait,
+            busy_page: u64,
+            busy_fired: Cell<bool>,
+            data: std::collections::BTreeMap<u64, u8>,
+        }
+        impl GuestMemory for NonSeekableBusyOnceMem {
+            fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                Err(MemoryError::OutOfBounds { address, length })
+            }
+            fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                let end = address + bytes.len() as u64;
+                if address <= self.busy_page + 0xfff
+                    && end > self.busy_page
+                    && !self.busy_fired.replace(true)
+                {
+                    return Err(MemoryError::OwnerWait(self.wait));
+                }
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.data.insert(address + i as u64, b);
+                }
+                Ok(())
+            }
+        }
+        impl CurrentMmMemory for NonSeekableBusyOnceMem {}
+
+        let handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                ReservationMm::new(2).unwrap(),
+                NonZeroU64::new(3).unwrap(),
+            )
+        };
+        let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 9) };
+        let part1: Vec<u8> = (0u8..64).map(|i| b'A' + (i % 26)).collect();
+        let part2: Vec<u8> = (0u8..64).map(|i| b'0' + (i % 10)).collect();
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+
+        for kind in ["pipe", "socketpair"] {
+            let mut fds = [-1i32; 2];
+            if kind == "pipe" {
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            } else {
+                assert_eq!(
+                    unsafe {
+                        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr())
+                    },
+                    0
+                );
+            }
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            assert_eq!(
+                unsafe { libc::write(write_fd, part1.as_ptr().cast(), part1.len()) },
+                part1.len() as isize
+            );
+            assert_eq!(
+                unsafe { libc::write(write_fd, part2.as_ptr().cast(), part2.len()) },
+                part2.len() as isize
+            );
+            unsafe { libc::close(write_fd) };
+
+            let mut mem = NonSeekableBusyOnceMem {
+                wait,
+                busy_page: MEM_BASE,
+                busy_fired: Cell::new(false),
+                data: std::collections::BTreeMap::new(),
+            };
+            let target = || {
+                HostPipeReadTarget::new(
+                    read_fd,
+                    None,
+                    true,
+                    crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+                )
+            };
+
+            let mut received = Vec::new();
+            let mut saw_wait = false;
+            for _ in 0..8 {
+                let outcome = read_host_pipe_unowned(&mut mem, MEM_BASE, part1.len(), target())
+                    .expect("non-seekable read failed");
+                match outcome {
+                    DispatchOutcome::OwnerMemoryWait {
+                        wait: actual,
+                        committed: 0,
+                    } => {
+                        assert_eq!(actual, wait);
+                        saw_wait = true;
+                    }
+                    DispatchOutcome::Returned { value: 0 } => break,
+                    DispatchOutcome::Returned { value } if value > 0 => {
+                        let n = value as usize;
+                        for i in 0..n {
+                            received.push(mem.data[&(MEM_BASE + i as u64)]);
+                        }
+                    }
+                    DispatchOutcome::Errno { errno } if errno == LINUX_EAGAIN => break,
+                    other => panic!("{kind}: unexpected outcome {other:?}"),
+                }
+            }
+            unsafe { libc::close(read_fd) };
+            assert!(saw_wait, "{kind}: expected OwnerMemoryWait");
+            assert_eq!(
+                received, expected,
+                "{kind}: bytes lost, reordered, or duplicated across Busy"
+            );
+        }
+    }
 }
 
 fn try_small_nonblocking_write(
