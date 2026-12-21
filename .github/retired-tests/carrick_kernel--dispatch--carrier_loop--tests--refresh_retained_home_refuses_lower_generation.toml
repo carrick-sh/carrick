@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::refresh_retained_home_refuses_lower_generation"
+reason = "#4258 L7b.4 (PR #4332): a registered load refuses, inside the one load transaction, what the separate refresh or retain step refused; same rows."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::a_registered_load_refuses_an_older_execution_generation"
+pr = 4332

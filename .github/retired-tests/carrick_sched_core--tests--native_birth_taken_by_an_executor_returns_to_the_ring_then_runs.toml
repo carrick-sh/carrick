@@ -1,0 +1,4 @@
+test = "carrick_sched_core::tests::native_birth_taken_by_an_executor_returns_to_the_ring_then_runs"
+reason = "#4258 L7b.4 (PR #4332): an executor no longer adopts a birth its closed address space holds back: the birth waits in ring under its gate (#4258 rule 2). native_birth_taken_for_its_host_returns_to_the_ring keeps the hand-back half."
+replaced_by = "carrick_sched_core::tests::native_birth_behind_a_closed_gate_waits_in_ring_then_runs"
+pr = 4332

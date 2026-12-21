@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::aarch64_process_tests::admission_home_drop_keeps_only_marked_retained_home"
+reason = "#4258 L7b.4 (PR #4332): the entry no longer only keeps a marked home: it switches the first registration in. The replacement drives that through a real entry, and an_unmarked_seat_keeps_its_root_the_hosts keeps the None case."
+replaced_by = "carrick_el1_linux::aarch64_process_tests::resident_root_tests::the_first_entry_switches_the_registered_root_in"
+pr = 4332
