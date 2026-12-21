@@ -414,27 +414,6 @@ static void run_main(void) {
     reset_file(fd, 4);
     r = sys_write(fd, z + 3, 4093 + 64);
     if (r != 4157) {
-        i64 sr = sys_lseek(fd, 0, SEEK_SET);
-        i64 r11a = sys_read(fd, r_buf, 64);
-        i64 mp = sys_mprotect(ro_buf, PAGE, PROT_READ);
-        i64 r11b = sys_read(fd, ro_buf, 64);
-        puts_fd(2, "DIAG z=");
-        put_i64(2, (i64)(u64)z);
-        puts_fd(2, " r_buf=");
-        put_i64(2, (i64)(u64)r_buf);
-        puts_fd(2, " ro_buf=");
-        put_i64(2, (i64)(u64)ro_buf);
-        puts_fd(2, " sr=");
-        put_i64(2, sr);
-        puts_fd(2, " r11a=");
-        put_i64(2, r11a);
-        puts_fd(2, " b0=");
-        put_i64(2, (i64)r_buf[0]);
-        puts_fd(2, " mp=");
-        put_i64(2, mp);
-        puts_fd(2, " r11b=");
-        put_i64(2, r11b);
-        puts_fd(2, "\n");
         fail(4, "W2b_zero_anon_4157", r, 4157);
     }
     verify_file(fd, verify_buf, 4157, 'Z', 64, 4, "W2b_zero_anon_4157_bytes");

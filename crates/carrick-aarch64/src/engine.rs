@@ -3371,16 +3371,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                             .copy_pristine_file(GuestVa::new(va), &mut probe[..chunk])
                             .unwrap_or(false)
                     });
-                    let fresh_zero = self.fresh_zero_chunk(address, offset, length);
-                    if fresh_zero.is_none() && !pristine_file {
-                        let walk = self.diagnostic_fault_page_tables(va);
-                        tracing::warn!(
-                            va = format_args!("{va:#x}"),
-                            ?walk,
-                            ?fresh_zero,
-                            pristine_file,
-                            "diag: el1_private_range_permits Absent denied"
-                        );
+                    if self.fresh_zero_chunk(address, offset, length).is_none() && !pristine_file {
                         return false;
                     }
                 }
@@ -3507,55 +3498,20 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             .protections()
             .is_some_and(|p| p.range_no_access(page, 0x1000))
         {
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                "diag: untouched read no_access"
-            );
             return None;
         }
-        let Some((ttbr, walk)) = self.diagnostic_fault_page_tables(va) else {
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                "diag: untouched read no tables"
-            );
-            return None;
-        };
-        let Some(ipa) = Self::unowned_invalid_retained_ipa(walk, va) else {
-            let (level, leaf) = carrick_mmu_core::aarch64::terminal_entry(walk);
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                ttbr = format_args!("{ttbr:#x}"),
-                walk = ?walk,
-                level,
-                leaf = format_args!("{leaf:#018x}"),
-                "diag: untouched read unowned_invalid_retained_ipa None"
-            );
-            return None;
-        };
-        let Some(authority) = self.vm.frame_cow_authority() else {
-            tracing::warn!(
-                va = format_args!("{va:#x}"),
-                "diag: untouched read no authority"
-            );
-            return None;
-        };
-        let armed = authority
-            .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Read);
-        match armed {
-            Ok(carrick_hal::ArmedFirstTouchAccess::PrivateZero) => {
-                Some(UntouchedResidentRead::Zero)
-            }
-            Ok(carrick_hal::ArmedFirstTouchAccess::LiveBacking) => {
+        let (_, walk) = self.diagnostic_fault_page_tables(va)?;
+        let ipa = Self::unowned_invalid_retained_ipa(walk, va)?;
+        match self
+            .vm
+            .frame_cow_authority()?
+            .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Read)
+            .ok()?
+        {
+            carrick_hal::ArmedFirstTouchAccess::Denied => None,
+            carrick_hal::ArmedFirstTouchAccess::PrivateZero => Some(UntouchedResidentRead::Zero),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking => {
                 Some(UntouchedResidentRead::Backing(ipa))
-            }
-            other => {
-                tracing::warn!(
-                    va = format_args!("{va:#x}"),
-                    ipa = format_args!("{:#x}", ipa.raw()),
-                    ?other,
-                    "diag: untouched read armed access denied"
-                );
-                None
             }
         }
     }
@@ -3686,16 +3642,6 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 None => checked && guest_grant,
             };
             if refused {
-                tracing::warn!(
-                    page = format_args!("{page:#x}"),
-                    live = format_args!("{live:x?}"),
-                    checked,
-                    prepared,
-                    ?access,
-                    unowned_armed_write,
-                    ext_va = self.first_touch_external_va(page, 4096),
-                    "diag: commit_prepared_host_write refused"
-                );
                 carrick_observability::probes::guest_internal_write_fault(
                     page,
                     4096,
