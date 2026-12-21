@@ -5013,6 +5013,95 @@ mod tests {
         assert_eq!(page.visible_namespace(), Some(ns1));
     }
 
+    /// The credential projection a test source holds at version `v`: every
+    /// field derives from `v`, so a mix of two publications is detectable.
+    fn versioned_credentials(v: u32) -> carrick_sched_core::ZoneCredentials {
+        carrick_sched_core::ZoneCredentials {
+            ruid: v,
+            euid: v,
+            suid: v,
+            fsuid: v,
+            rgid: v ^ 0x5a5a,
+            egid: v ^ 0x5a5a,
+            sgid: v ^ 0x5a5a,
+            fsgid: v ^ 0x5a5a,
+            dumpable: v & 1,
+            cap_flags: (v >> 1) & 7,
+        }
+    }
+
+    /// #4274 round 5: several writers with no common lock (a host writer and
+    /// an EL1 writer, or two host paths) publish one slot. Each writer first
+    /// advances the source, then publishes its projection. A reader may accept
+    /// only a whole publication, never one older than a publication it already
+    /// accepted, and the last publication must equal the source.
+    #[test]
+    fn published_credentials_concurrent_writers_never_tear_or_go_stale() {
+        use core::sync::atomic::{AtomicBool, AtomicU32};
+
+        const WRITERS: usize = 3;
+        const READERS: usize = 2;
+        const PUBLICATIONS: u32 = 20_000;
+        let slot = ThreadControlSlot::new();
+        let source = AtomicU32::new(0);
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(WRITERS + READERS);
+        let violations = std::sync::Mutex::new(std::vec::Vec::new());
+        thread::scope(|scope| {
+            let writers: std::vec::Vec<_> = (0..WRITERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..PUBLICATIONS {
+                            source.fetch_add(1, Ordering::SeqCst);
+                            let snapshot = versioned_credentials(source.load(Ordering::SeqCst));
+                            slot.publish_credentials(snapshot);
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut newest = 0;
+                    while !done.load(Ordering::Acquire) {
+                        let Ok(Some(c)) = slot.credentials() else {
+                            continue;
+                        };
+                        if c != versioned_credentials(c.ruid) {
+                            violations
+                                .lock()
+                                .unwrap()
+                                .push(std::format!("torn publication accepted: {c:?}"));
+                            return;
+                        }
+                        if c.ruid < newest {
+                            violations.lock().unwrap().push(std::format!(
+                                "stale publication accepted: {} after {newest}",
+                                c.ruid
+                            ));
+                            return;
+                        }
+                        newest = c.ruid;
+                    }
+                });
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let last = source.load(Ordering::SeqCst);
+        assert_eq!(last, WRITERS as u32 * PUBLICATIONS);
+        let violations = violations.into_inner().unwrap();
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(
+            slot.credentials(),
+            Ok(Some(versioned_credentials(last))),
+            "the last publication must equal the source"
+        );
+    }
+
     #[test]
     fn visible_tid_belongs_to_each_live_slot_and_survives_birth() {
         let first = ThreadControlSlot::new();
