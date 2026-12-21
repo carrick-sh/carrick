@@ -126,7 +126,7 @@ impl ImageReference {
     /// grammar with Unicode classes, so its tag's `\w` repeated 128 times
     /// expands to every word character in Unicode: 20 to 30 ms of each release
     /// `carrick run`, 130 ms of a debug one (#3642), to accept tags that the
-    /// OCI distribution spec and Docker refuse. [`REFERENCE`] is ASCII, as the
+    /// OCI distribution spec and Docker refuse. `REFERENCE` is ASCII, as the
     /// spec's grammar is.
     pub fn parse(input: &str) -> Result<Self, OciBootstrapError> {
         Ok(Self {
