@@ -3461,10 +3461,12 @@ fn soft_run_root_resident_host_read_returns_to_its_registered_record() {
 /// kick the root's vCPU, and the guest ignores SIGTERM. Each is sent only
 /// after the child's ready marker, which its syscall-free loop follows, so the
 /// first already stops the CPU in the child's EL0 code; the rest stop it again
-/// after the parent left the seat for its own wait.
+/// after the parent left the seat for its own wait. The parent holds its exit
+/// until stdin closes, which happens after the last SIGTERM.
 #[test]
 fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
     use std::io::Read as _;
+    use std::sync::mpsc::RecvTimeoutError;
 
     const KICK_PERIOD: Duration = Duration::from_millis(2);
 
@@ -3490,35 +3492,52 @@ fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
         .arg(&stall_report)
         .env("CARRICK_RUN_ID", format!("4324-cli-{}", std::process::id()))
         .args(["--", "/forked_child_el0_kick"])
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()
         .expect("spawn carrick debug soft-run");
 
+    let release = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (marker_tx, marker_rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let mut out = vec![0u8; 2];
-        let ready = stdout.read_exact(&mut out);
-        let _ = ready_tx.send(ready.is_ok());
+        let mut out = Vec::new();
+        // "R\n", then "P\n": one message per marker, then the rest.
+        for _ in 0..2 {
+            let mut marker = [0u8; 2];
+            if stdout.read_exact(&mut marker).is_err() {
+                return out;
+            }
+            out.extend_from_slice(&marker);
+            let _ = marker_tx.send(());
+        }
         let _ = stdout.read_to_end(&mut out);
         out
     });
-    let ready = ready_rx.recv_timeout(THREAD_RUN_BOUND) == Ok(true);
     let started = std::time::Instant::now();
     let mut kicks = 0u32;
+    if marker_rx.recv_timeout(THREAD_RUN_BOUND).is_ok() {
+        // Until "P\n", or the end of an output that never had it.
+        while marker_rx.recv_timeout(KICK_PERIOD) == Err(RecvTimeoutError::Timeout)
+            && started.elapsed() < THREAD_RUN_BOUND
+        {
+            // SAFETY: `child` is our live, unreaped child process.
+            let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "kill(SIGTERM): {}", std::io::Error::last_os_error());
+            kicks += 1;
+        }
+    }
+    // No signal is sent from here on, so none can reach a carrier that has no
+    // guest left to take it.
+    drop(release);
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for carrick") {
             break Some(status);
         }
-        if !ready || started.elapsed() >= THREAD_RUN_BOUND {
+        if started.elapsed() >= THREAD_RUN_BOUND {
             break None;
         }
-        // SAFETY: `child` is our live, unreaped child process.
-        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(rc, 0, "kill(SIGTERM): {}", std::io::Error::last_os_error());
-        kicks += 1;
         std::thread::sleep(KICK_PERIOD);
     };
     let stall = status.is_none().then(|| {
