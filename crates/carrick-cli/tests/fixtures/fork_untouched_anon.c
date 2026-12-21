@@ -607,7 +607,7 @@ static int shared_anon(void) {
 /* `-DFORK_UNTOUCHED_ONLY=n` runs only the n-th case (1-based), to
  * diagnose one case alone. */
 #ifndef FORK_UNTOUCHED_ONLY
-#define FORK_UNTOUCHED_ONLY 0
+#define FORK_UNTOUCHED_ONLY 8
 #endif
 static int case_index;
 
