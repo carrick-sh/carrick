@@ -1409,7 +1409,13 @@ where
             carrick_kernel::kernel::continuation::RestartClass::Never,
         )
         .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
-        let wait = carrick_kernel::kernel::continuation::ZoneWait::new(save.record, seq);
+        let proof =
+            carrick_kernel::el1_zone::mint_host_zone_park(save.record).ok_or_else(|| {
+                RuntimeError::Configuration(
+                    "EL1 zone settle lost its record incarnation".to_owned(),
+                )
+            })?;
+        let wait = carrick_kernel::kernel::continuation::ZoneWait::new(proof, seq);
         let continuation = match policy {
             ZoneWaitPolicy::KillableOwnerMemory => {
                 carrick_kernel::kernel::continuation::BlockedContinuation::from_killable_owner_zone_park(capture, wait)
@@ -1719,7 +1725,13 @@ where
                     Ok(exit)
                 }
                 (OwnerMemoryAction::Retained, None, None) => {
-                    let wait = carrick_kernel::kernel::continuation::ZoneWait::new(record, seq);
+                    let proof =
+                        carrick_kernel::el1_zone::mint_host_zone_park(record).ok_or_else(|| {
+                            RuntimeError::Configuration(
+                                "retained memory zone park lost its record incarnation".to_owned(),
+                            )
+                        })?;
+                    let wait = carrick_kernel::kernel::continuation::ZoneWait::new(proof, seq);
                     let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_retained_memory_zone_park(
                         &context,
                         control.execution_lease_mut().map_err(RuntimeError::Trap)?,
@@ -1740,8 +1752,13 @@ where
                     ))
                 }
                 (OwnerMemoryAction::Fault, None, None) => {
-                    let zone_wait =
-                        carrick_kernel::kernel::continuation::ZoneWait::new(record, seq);
+                    let proof =
+                        carrick_kernel::el1_zone::mint_host_zone_park(record).ok_or_else(|| {
+                            RuntimeError::Configuration(
+                                "fault owner zone park lost its record incarnation".to_owned(),
+                            )
+                        })?;
+                    let zone_wait = carrick_kernel::kernel::continuation::ZoneWait::new(proof, seq);
                     let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_fault_owner_zone_park(
                         &context,
                         control.execution_lease_mut().map_err(RuntimeError::Trap)?,

@@ -236,8 +236,11 @@ fn deferred_control_handback(registered: bool, checkpoint: bool) {
             RestartClass::Never,
         )
         .unwrap();
-        let continuation =
-            BlockedContinuation::from_zone_park(capture, ZoneWait::new(*record, 0), None);
+        let continuation = BlockedContinuation::from_zone_park(
+            capture,
+            ZoneWait::new(fixture.zone.mint_host_zone_park(*record).unwrap(), 0),
+            None,
+        );
         scheduler.make_runnable(member.thread().key()).unwrap();
         let running = scheduler.take(&executor).unwrap();
         let mut registration = waits.prepare_registration(&continuation);

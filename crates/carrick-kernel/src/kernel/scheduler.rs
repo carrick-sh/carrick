@@ -6859,7 +6859,7 @@ mod tests {
                 RestartClass::Never,
             )
             .unwrap(),
-            crate::kernel::continuation::ZoneWait::new(record, 1),
+            crate::kernel::continuation::ZoneWait::for_test_placeholder(record, 1),
             None,
         );
         let id = continuation.id();
@@ -13136,7 +13136,10 @@ mod tests {
                     RestartClass::Never,
                 )
                 .unwrap(),
-                crate::kernel::continuation::ZoneWait::new(record, seq),
+                crate::kernel::continuation::ZoneWait::new(
+                    zone.mint_host_zone_park(record).unwrap(),
+                    seq,
+                ),
                 None,
             );
             let continuation_id = continuation.id();
@@ -13234,7 +13237,10 @@ mod tests {
                     RestartClass::Never,
                 )
                 .unwrap(),
-                crate::kernel::continuation::ZoneWait::new(record, seq),
+                crate::kernel::continuation::ZoneWait::new(
+                    zone.mint_host_zone_park(record).unwrap(),
+                    seq,
+                ),
                 None,
             );
             let continuation_id = continuation.id();

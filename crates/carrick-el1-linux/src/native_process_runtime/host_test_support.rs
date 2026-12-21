@@ -1335,6 +1335,10 @@ impl<C: ProcessContext + 'static> NativeSignalFixture<C> {
         self.record
     }
 
+    pub fn zone(&self) -> &'static ZoneTables<C> {
+        self.zone
+    }
+
     pub fn control_slot(&self) -> &ThreadControlSlot {
         self.control
     }

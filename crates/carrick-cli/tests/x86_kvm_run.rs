@@ -1512,14 +1512,12 @@ fn mounted_static_x86_root_raw_exit_with_pending_signal_matches_native() {
 }
 
 /// #3981 / #4258 L7b.3a: a non-last ring thread raw-exits with both a private
-/// blocked SIGUSR1 (`tgkill`) and a process-directed blocked SIGUSR2 (`kill`).
-/// The private SIGUSR1 must be discarded, while the process-directed SIGUSR2
-/// stays pending for the group and terminates it by signal 12 (status 140)
-/// when the root unblocks SIGUSR2 (native oracle: `P\n`, signal 12).
+/// blocked SIGUSR1 (`tgkill`) and a process-directed blocked SIGUSR2 (`kill`)
+/// inside a forked non-init child. The private SIGUSR1 must be discarded,
+/// while the process-directed SIGUSR2 stays pending for the child group and
+/// terminates it by signal 12 when unblocked (native oracle: `P\n`, exit 140).
 #[test]
 fn mounted_static_x86_member_raw_exit_with_pending_signals_matches_native() {
-    use std::os::unix::process::ExitStatusExt;
-
     if skip_without_kvm() {
         return;
     }
@@ -1527,38 +1525,7 @@ fn mounted_static_x86_member_raw_exit_with_pending_signals_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("assembly-guest");
     compile_assembly(fixture, &elf);
-    let native = Command::from_std(clean_std_command(&elf))
-        .timeout(Duration::from_secs(5))
-        .output()
-        .expect("run native x86 Linux oracle");
-    assert_eq!(
-        native.stdout,
-        b"P\n",
-        "native stderr: {}",
-        String::from_utf8_lossy(&native.stderr)
-    );
-    assert_eq!(
-        native.status.signal(),
-        Some(12),
-        "native status: {:?}",
-        native.status
-    );
-
-    let (guest, _) = run_mounted_binary_in_archive(&elf, fixture, false, &empty_image_archive());
-    assert_eq!(
-        guest.stdout,
-        b"P\n",
-        "guest status {:?}, stdout {:?}, stderr {}",
-        guest.status,
-        String::from_utf8_lossy(&guest.stdout),
-        String::from_utf8_lossy(&guest.stderr)
-    );
-    assert!(
-        guest.status.signal() == Some(12) || guest.status.code() == Some(140),
-        "expected SIGUSR2 (signal 12 / status 140), got {:?}; stderr {}",
-        guest.status,
-        String::from_utf8_lossy(&guest.stderr)
-    );
+    compare_mounted_binary_with_native(&elf, b"P\n", 140, fixture);
 }
 
 /// With #2142 serving the x86 run root's execve, mounted static self-exec

@@ -587,6 +587,30 @@ impl<
             |venue| venue.leader_exit_venue(),
         )
     }
+    fn exit_is_ring_owned(&self) -> bool {
+        if !self.frame.arm_scheduler()
+            && let Some(source) = self.source
+        {
+            let Some(id) = source.zone.slot(source.slot).current() else {
+                return false;
+            };
+            let rec = source.zone.record(id);
+            let incarnation = rec.incarnation();
+            return rec.is_native_owned() && !rec.has_host_continuation(incarnation);
+        }
+        let Some(zone) = self.zone.as_ref() else {
+            return false;
+        };
+        let Some(slot) = self.frame.slot() else {
+            return false;
+        };
+        let Some(id) = zone.tables.slot(slot).current() else {
+            return false;
+        };
+        let rec = zone.tables.record(id);
+        let incarnation = rec.incarnation();
+        rec.is_native_owned() && !rec.has_host_continuation(incarnation)
+    }
     fn route_host_thread_exit(
         &mut self,
         verdict: carrick_core::terminal::RetirementVerdict,

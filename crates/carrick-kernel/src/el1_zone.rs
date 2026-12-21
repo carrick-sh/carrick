@@ -811,6 +811,20 @@ pub fn host_resume_ready(record: RecordRef) -> bool {
         .is_some_and(|zone| zone.host_resume_readiness(record) == Some(true))
 }
 
+/// Mint a [`carrick_sched_core::HostZonePark`] proof from the global zone
+/// tables and publish `host_continuation` on `record` (§2.1 rule 1).
+pub fn mint_host_zone_park(record: RecordRef) -> Option<carrick_sched_core::HostZonePark> {
+    zone_tables()?.mint_host_zone_park(record)
+}
+
+/// Clear the incarnation-tagged `host_continuation` word published for a host
+/// zone wait when that wait is consumed or dropped (§2.1 rule 1).
+pub fn clear_host_continuation(record: RecordRef) {
+    if let Some(zone) = zone_tables() {
+        zone.clear_host_continuation(record);
+    }
+}
+
 /// Retire a parked thread whose host continuation is gone: free a record
 /// the host could claim, or flag one EL1 holds so its slot discards it.
 pub fn cancel(record: RecordRef) {
@@ -2671,6 +2685,97 @@ mod tests {
                 sigpipe: false,
             }
         );
+    }
+
+    #[test]
+    fn serial_claim_group_stop_refuses_native_owned_without_host_continuation() {
+        use crate::kernel::continuation::test_support::bootstrap;
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        let (kernel, context) = bootstrap(153_910);
+        let plan = crate::kernel::ClonePlan::from_flags(
+            crate::linux_abi::LinuxCloneFlags::THREAD
+                | crate::linux_abi::LinuxCloneFlags::SIGHAND
+                | crate::linux_abi::LinuxCloneFlags::VM,
+        )
+        .unwrap();
+        let sibling = kernel
+            .clone_thread(
+                &context,
+                plan,
+                crate::thread::ThreadId::synthetic_for_tests(153_911),
+                None,
+            )
+            .unwrap();
+        let layout =
+            std::alloc::Layout::from_size_align(carrick_el1_abi::EL1_REGION_SIZE as usize, 64)
+                .unwrap();
+        // SAFETY: an aligned zeroed carrier region is a valid empty ABI image.
+        let region = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!region.is_null());
+        carrick_el1_abi::record_el1_region_host_ptr(region as usize);
+        let zone = carrick_el1_abi::zone_tables().unwrap();
+        let key = context.thread().key();
+        let sibling_key = sibling.thread().key();
+        let alloc_native = |k: crate::kernel::ThreadKey| {
+            let id = zone
+                .alloc_record(ThreadIdentity {
+                    tid: k.tid.raw() as u64,
+                    serial: k.serial.raw(),
+                    mm: 7,
+                    file_table: 1,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(id));
+            id
+        };
+        let ring_only = alloc_native(key);
+        let host_parked = alloc_native(sibling_key);
+        let lane = ObjectWaitKey::new(1, 2).unwrap();
+        zone.bind_object_wait(lane, &HostLockWait, &|owned| {
+            crate::el1_zone::complete_object_wake(owned.zone(), owned)
+        })
+        .unwrap();
+        for (parked, token) in [(ring_only, 1), (host_parked, 2)] {
+            let queue = zone
+                .object_wait(lane, &HostLockWait, &|owned| {
+                    crate::el1_zone::complete_object_wake(owned.zone(), owned)
+                })
+                .unwrap();
+            queue
+                .park(
+                    queue.snapshot(),
+                    parked,
+                    OperationToken::new(token, 1).unwrap(),
+                )
+                .unwrap();
+        }
+        let _proof = zone
+            .mint_host_zone_park(zone.record_ref(host_parked))
+            .unwrap();
+        claim_group_stop(&[key, sibling_key]);
+        let ring_still_parked = matches!(zone.record(ring_only).claim(), Claim::Parked { .. });
+        let ring_wanted = zone.record(ring_only).host_wanted();
+        let host_claimed = matches!(zone.record(host_parked).claim(), Claim::Host { .. });
+        let host_reason = zone.record(host_parked).handback();
+        let refusals = zone
+            .counters
+            .native_host_claim_refusals
+            .load(std::sync::atomic::Ordering::Relaxed);
+        carrick_el1_abi::record_el1_region_host_ptr(0);
+        // SAFETY: the original aligned allocation is no longer published.
+        unsafe {
+            std::alloc::dealloc(region, layout);
+        }
+        assert!(ring_still_parked);
+        assert!(!ring_wanted);
+        assert_eq!(refusals, 1);
+        assert!(host_claimed);
+        assert_eq!(host_reason, Some(Handback::GroupStop));
     }
 
     /// Contract kernel.el1.deferred-handback-identity. The slot evacuation

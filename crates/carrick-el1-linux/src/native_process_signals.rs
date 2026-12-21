@@ -786,6 +786,19 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         let delivery = delivery?;
         Some((delivery.entry.signal, delivery.entry.info))
     }
+    /// Discard a retiring member's thread-directed pending signals and forced
+    /// faults through the existing projection custody while keeping
+    /// process-directed signals with the group (#3981).
+    pub fn discard_thread_pending(&self, tid: carrick_sched_core::RecordRef) {
+        let mut resources = self.resources.lock();
+        let _ = resources.take_thread_pending(tid);
+        resources.forced_faults.retain(|(record, _)| *record != tid);
+        resources
+            .projections
+            .retain(|(record, projection)| *record != tid || projection.strong_count() != 0);
+        self.resources
+            .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+    }
     pub fn reset_for_exec(&self) {
         let mut res = self.resources.lock();
         res.actions = res.actions.clone_for_exec();
@@ -1189,6 +1202,87 @@ mod tests {
         assert_eq!(
             signals.take_timedwait(old, SignalSet::EMPTY.with(usr1)),
             Some((usr1, Some(41)))
+        );
+    }
+
+    #[test]
+    fn discard_thread_pending_clears_private_signals_and_keeps_process_signals() {
+        let leaver_control = carrick_el1_abi::ThreadControlSlot::new();
+        let survivor_control = carrick_el1_abi::ThreadControlSlot::new();
+        let task = key(41, 11);
+        let signals = fresh::<()>(task);
+        let leaver = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(1).unwrap(),
+            incarnation: 1,
+        };
+        let survivor = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(2).unwrap(),
+            incarnation: 1,
+        };
+        let leaver_custody = Arc::new(
+            carrick_core::lifecycle::MemberControlCustody::retain(&leaver_control).unwrap(),
+        );
+        let survivor_custody = Arc::new(
+            carrick_core::lifecycle::MemberControlCustody::retain(&survivor_control).unwrap(),
+        );
+        let leaver_proj = signals.project_member(
+            leaver,
+            carrick_el1_abi::NativePendingCustody::try_admit(leaver_custody.clone()).unwrap(),
+        );
+        let _survivor_proj = signals.project_member(
+            survivor,
+            carrick_el1_abi::NativePendingCustody::try_admit(survivor_custody).unwrap(),
+        );
+        assert_eq!(
+            carrick_el1_abi::NativePendingCustody::try_admit(leaver_custody).err(),
+            Some(carrick_el1_abi::NativePendingAlreadyAdmitted),
+            "discard must reuse the existing NativePendingCustody without admitting a second writer"
+        );
+        let usr1 = Signal::from_number(10).unwrap();
+        let usr2 = Signal::from_number(12).unwrap();
+        signals.enqueue_thread(leaver, usr1, None);
+        signals.enqueue_thread(survivor, Signal::ALRM, None);
+        signals.enqueue(task, usr2, None).unwrap();
+        signals.force_fault(leaver, Signal::SEGV, SigBlockMask::NONE, None);
+        assert_eq!(
+            leaver_control.pending().load().0,
+            usr1.bit() | usr2.bit() | Signal::SEGV.bit()
+        );
+        assert_eq!(
+            survivor_control.pending().load().0,
+            Signal::ALRM.bit() | usr2.bit()
+        );
+
+        signals.discard_thread_pending(leaver);
+
+        assert_eq!(leaver_control.pending().load().0, usr2.bit());
+        assert_eq!(
+            survivor_control.pending().load().0,
+            Signal::ALRM.bit() | usr2.bit()
+        );
+        assert_eq!(signals.pending_set(leaver), SignalSet::EMPTY.with(usr2));
+        assert_eq!(
+            signals.pending_set(survivor),
+            SignalSet::EMPTY.with(Signal::ALRM).with(usr2)
+        );
+        assert!(
+            !signals
+                .resources
+                .lock()
+                .forced_faults
+                .iter()
+                .any(|(record, _)| *record == leaver)
+        );
+        drop(leaver_proj);
+        assert_eq!(leaver_control.pending().load().0, 0);
+        signals.discard_thread_pending(leaver);
+        assert!(
+            !signals
+                .resources
+                .lock()
+                .projections
+                .iter()
+                .any(|(record, _)| *record == leaver)
         );
     }
 

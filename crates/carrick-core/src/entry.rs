@@ -417,14 +417,21 @@ pub fn yield_current_to_host<C: EntryContext>(
     {
         return Err(HostYieldRefusal::NotUserReturn);
     }
-    match source.zone.claim_for_host(
-        source.zone.record_ref(record),
-        None,
-        carrick_sched_core::Handback::Control,
-        &carrick_sched_core::ShortLockSpin,
-        completion,
-        passes,
-    ) {
+    let record_ref = carrick_sched_core::RecordRef {
+        id: record,
+        incarnation: start.record.incarnation.0,
+    };
+    let Some(proof) =
+        source
+            .zone
+            .self_yield_proof(source.slot, record_ref, binding.generation.raw())
+    else {
+        return Err(HostYieldRefusal::Claim(
+            carrick_sched_core::HostClaim::Stale,
+        ));
+    };
+    let _ = completion;
+    match source.zone.claim_self_yield(&proof) {
         carrick_sched_core::HostClaim::El1Held { slot } if slot == source.slot => {}
         claim => return Err(HostYieldRefusal::Claim(claim)),
     }
@@ -432,12 +439,7 @@ pub fn yield_current_to_host<C: EntryContext>(
     // the row immediately after the queue lock is released. Do not reread
     // its now independently owned custody to decide whether we handed off.
     start
-        .published_yield(
-            source
-                .zone
-                .running_record(source.slot, record)
-                .is_some_and(|running| running.unswitch(passes)),
-        )
+        .published_yield(proof.unswitch(passes))
         .ok_or(HostYieldRefusal::Unpublished)
 }
 

@@ -1474,8 +1474,11 @@ impl SoftA64ExitService {
             RestartClass::Never,
         )
         .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+        let proof = carrick_kernel::el1_zone::mint_host_zone_park(record).ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 zone park lost its record incarnation".into())
+        })?;
         let continuation =
-            BlockedContinuation::from_zone_park(capture, ZoneWait::new(record, seq), timeout);
+            BlockedContinuation::from_zone_park(capture, ZoneWait::new(proof, seq), timeout);
         binding.zone_parked.store(true, Ordering::Release);
         Ok(ServicedStop::Settled(ExecutorExit::BlockedContinuation {
             continuation: Box::new(continuation),
@@ -2168,9 +2171,15 @@ impl SoftA64ExitService {
                     RestartClass::Never,
                 )
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                let proof =
+                    carrick_kernel::el1_zone::mint_host_zone_park(record).ok_or_else(|| {
+                        TrapError::Hypervisor(
+                            "soft A64 zone park lost its record incarnation".into(),
+                        )
+                    })?;
                 let continuation = BlockedContinuation::from_zone_park(
                     capture,
-                    ZoneWait::new(record, seq),
+                    ZoneWait::new(proof, seq),
                     timeout,
                 );
                 binding.zone_parked.store(true, Ordering::Release);
@@ -2199,9 +2208,15 @@ impl SoftA64ExitService {
                     RestartClass::Never,
                 )
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                let proof =
+                    carrick_kernel::el1_zone::mint_host_zone_park(record).ok_or_else(|| {
+                        TrapError::Hypervisor(
+                            "soft A64 owner-zone park lost its record incarnation".into(),
+                        )
+                    })?;
                 let continuation = BlockedContinuation::from_killable_owner_zone_park(
                     capture,
-                    ZoneWait::new(record, seq),
+                    ZoneWait::new(proof, seq),
                 );
                 let mut slot = binding.pending_owner_zone()?;
                 if slot.is_some() {
@@ -3071,9 +3086,16 @@ impl SoftA64ExitService {
                             engine.discard_terminal_syscall_continuation()?;
                             lane.seat_mut().idle_parked = false;
                             *binding.image_slot()? = Some(clear_syscall_continuation(state));
+                            let proof = carrick_kernel::el1_zone::mint_host_zone_park(record)
+                                .ok_or_else(|| {
+                                    TrapError::Hypervisor(
+                                        "soft A64 futex zone park lost its record incarnation"
+                                            .into(),
+                                    )
+                                })?;
                             let continuation = BlockedContinuation::from_zone_park(
                                 capture,
-                                ZoneWait::new(record, seq),
+                                ZoneWait::new(proof, seq),
                                 timeout,
                             );
                             binding.zone_parked.store(true, Ordering::Release);
@@ -3138,9 +3160,16 @@ impl SoftA64ExitService {
                             origin: NativeOwnerWaitOrigin::HostTrap,
                             frame: Some(frame),
                         });
+                        let proof = carrick_kernel::el1_zone::mint_host_zone_park(record)
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "soft A64 IPC lock zone park lost its record incarnation"
+                                        .into(),
+                                )
+                            })?;
                         let continuation = BlockedContinuation::from_killable_owner_zone_park(
                             capture,
-                            ZoneWait::new(record, seq),
+                            ZoneWait::new(proof, seq),
                         );
                         return Ok(ExecutorExit::BlockedContinuation {
                             continuation: Box::new(continuation),
@@ -3268,10 +3297,18 @@ impl SoftA64ExitService {
                                             origin: NativeOwnerWaitOrigin::HostTrap,
                                             frame: Some(frame),
                                         });
+                                        let proof =
+                                            carrick_kernel::el1_zone::mint_host_zone_park(record)
+                                                .ok_or_else(|| {
+                                                    TrapError::Hypervisor(
+                                                        "soft A64 owner zone park lost its record incarnation"
+                                                            .into(),
+                                                    )
+                                                })?;
                                         let continuation =
                                             BlockedContinuation::from_killable_owner_zone_park(
                                                 capture,
-                                                ZoneWait::new(record, seq),
+                                                ZoneWait::new(proof, seq),
                                             );
                                         return Ok(ExecutorExit::BlockedContinuation {
                                             continuation: Box::new(continuation),
@@ -4454,8 +4491,8 @@ pub fn run_soft_a64_root<
 
 /// Live EL1 counters mapped at `EL1_COUNTERS_BASE` in the soft engine's stage-2
 /// region. Returns `None` when the EL1 region is not mapped or misaligned.
-fn soft_el1_counters(
-    engine: &SoftAarch64Engine<HostBlockRunner>,
+fn soft_el1_counters<X: PoolExecutor>(
+    engine: &SoftAarch64Engine<X>,
 ) -> Option<&carrick_el1_abi::Counters> {
     use carrick_el1_abi::{Counters, EL1_COUNTERS_BASE};
     let ptr = carrick_hal::GuestVmBackend::host_ptr(

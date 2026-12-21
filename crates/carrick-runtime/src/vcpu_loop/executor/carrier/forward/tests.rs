@@ -196,10 +196,7 @@ mod vfork_release {
 #[test]
 fn member_crossing_splits_finished_from_waiting() {
     let finished = member(DispatchOutcome::Returned { value: 2 }, 1);
-    assert!(matches!(
-        finished,
-        Ok(MemberCrossing::NonBlocking(ForwardDisposition::Return(2)))
-    ));
+    assert!(matches!(finished, Ok(MemberCrossing::NonBlocking(2))));
     assert!(matches!(
         finished.and_then(MemberCrossing::settle::<()>),
         Ok(ForwardDecision::Immediate(ForwardDisposition::Return(2)))
@@ -211,9 +208,7 @@ fn member_crossing_splits_finished_from_waiting() {
             },
             1
         ),
-        Ok(MemberCrossing::NonBlocking(ForwardDisposition::Refused(
-            carrick_abi::LINUX_EBADF
-        )))
+        Ok(MemberCrossing::NonBlocking(v)) if v == carrick_abi::LINUX_EBADF.guest_retval()
     ));
     let waiting = member(fd_wait(), 0);
     assert!(matches!(waiting, Ok(MemberCrossing::Continuation)));

@@ -710,8 +710,8 @@ pub(crate) enum HostContextCrossing {
 #[derive(Debug)]
 pub(crate) enum MemberCrossing {
     /// The call finished without waiting; the stopped CPU resumes the member
-    /// with this result.
-    NonBlocking(ForwardDisposition),
+    /// with this guest return value (a result, or a refusal's negative errno).
+    NonBlocking(i64),
     /// A cross-process shared-futex wake or requeue that completes without
     /// parking.
     SharedFutex(SharedFutexForward),
@@ -730,12 +730,17 @@ impl MemberCrossing {
         native: u64,
     ) -> Result<Self, ForwardAuthorityRefusal> {
         match neutral {
+            NeutralOutcome::Settled(ForwardDisposition::Return(value)) => {
+                Ok(Self::NonBlocking(value))
+            }
+            NeutralOutcome::Settled(ForwardDisposition::Refused(errno)) => {
+                Ok(Self::NonBlocking(errno.guest_retval()))
+            }
             NeutralOutcome::Settled(
                 ForwardDisposition::Exit(_)
                 | ForwardDisposition::ThreadExit(_)
                 | ForwardDisposition::Signaled(_),
             ) => Err(ForwardAuthorityRefusal::MemberTerminal { native }),
-            NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
             NeutralOutcome::SharedFutex(shared_futex) => Ok(Self::SharedFutex(shared_futex)),
             NeutralOutcome::Seat(_)
             | NeutralOutcome::ZoneFutexWait(_)
@@ -748,7 +753,9 @@ impl MemberCrossing {
 
     pub(crate) fn settle<H>(self) -> Result<ForwardDecision<H>, ForwardAuthorityRefusal> {
         match self {
-            Self::NonBlocking(disposition) => Ok(ForwardDecision::Immediate(disposition)),
+            Self::NonBlocking(value) => Ok(ForwardDecision::Immediate(ForwardDisposition::Return(
+                value,
+            ))),
             Self::SharedFutex(shared_futex) => Ok(ForwardDecision::SharedFutex(shared_futex)),
             Self::Continuation => Err(ForwardAuthorityRefusal::BlockingWait),
         }
@@ -1217,23 +1224,13 @@ pub(crate) fn serve_member_forward(
     }
     .map_err(|error| TrapError::Hypervisor(format!("dispatch a member's forward: {error}")))?;
     let outcome = settle_shared_futex_outcome(dispatcher, outcome);
-    let decision = match settle_dispatched::<core::convert::Infallible>(
-        outcome,
-        HostContextCrossing::Member,
-        native,
-        ForwardRequest::Syscall(request),
-    )? {
-        Ok(decision) => decision,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let ForwardDecision::Immediate(disposition) = decision else {
-        return Ok(Err(ForwardAuthorityRefusal::BlockingWait));
-    };
-    Ok(match lower_forwarded_outcome(disposition) {
-        ForwardAction::Complete(value) => Ok(value),
-        ForwardAction::RetireThread(_) | ForwardAction::EndProcess(_) => {
-            Err(ForwardAuthorityRefusal::MemberTerminal { native })
+    let neutral = serve_neutral(outcome)?;
+    Ok(match MemberCrossing::of(neutral, native) {
+        Ok(MemberCrossing::NonBlocking(value)) => Ok(value),
+        Ok(MemberCrossing::SharedFutex(_) | MemberCrossing::Continuation) => {
+            Err(ForwardAuthorityRefusal::BlockingWait)
         }
+        Err(refusal) => Err(refusal),
     })
 }
 

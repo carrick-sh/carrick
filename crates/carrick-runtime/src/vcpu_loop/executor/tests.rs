@@ -10166,7 +10166,7 @@ fn serial_host_root_exit_member_loads_without_its_retired_zone_residency() {
             RestartClass::Never,
         )
         .unwrap(),
-        ZoneWait::new(record, sequence),
+        ZoneWait::new(zone.mint_host_zone_park(record).unwrap(), sequence),
         None,
     );
     let mut registration = service.prepare_registration(&continuation);
@@ -10789,7 +10789,7 @@ fn serial_host_zone_handback_between_scan_and_idle_enrollment_is_claimed() {
             RestartClass::Never,
         )
         .unwrap(),
-        ZoneWait::new(reference, sequence),
+        ZoneWait::new(zone.mint_host_zone_park(reference).unwrap(), sequence),
         None,
     );
     let mut registration = service.prepare_registration(&continuation);
@@ -10944,7 +10944,7 @@ fn zone_park_wake_loads_on_second_executor(wake_before_save: bool) {
                     RestartClass::Never,
                 )
                 .unwrap(),
-                ZoneWait::new(reference, sequence),
+                ZoneWait::new(zone.mint_host_zone_park(reference).unwrap(), sequence),
                 None,
             ));
             record = Some(reference);
@@ -11144,7 +11144,7 @@ fn terminal_zone_wait_before_queued_claim(
             RestartClass::Never,
         )
         .unwrap(),
-        ZoneWait::new(record, sequence),
+        ZoneWait::new(zone.mint_host_zone_park(record).unwrap(), sequence),
         None,
     );
     let mut registration = service.prepare_registration(&continuation);

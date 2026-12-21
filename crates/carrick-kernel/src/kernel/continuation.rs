@@ -1117,7 +1117,16 @@ pub struct ZoneWait {
 }
 
 impl ZoneWait {
-    pub fn new(record: carrick_el1_abi::RecordRef, armed_seq: u32) -> Self {
+    pub fn new(proof: carrick_sched_core::HostZonePark, armed_seq: u32) -> Self {
+        Self {
+            record: proof.record(),
+            armed_seq,
+            consumed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_placeholder(record: carrick_el1_abi::RecordRef, armed_seq: u32) -> Self {
         Self {
             record,
             armed_seq,
@@ -1126,7 +1135,9 @@ impl ZoneWait {
     }
 
     pub(crate) fn mark_consumed(&self) {
-        self.consumed.store(true, Ordering::Release);
+        if !self.consumed.swap(true, Ordering::AcqRel) {
+            crate::el1_zone::clear_host_continuation(self.record);
+        }
     }
 }
 
@@ -1134,6 +1145,7 @@ impl Drop for ZoneWait {
     fn drop(&mut self) {
         if !self.consumed.load(Ordering::Acquire) {
             crate::el1_zone::cancel(self.record);
+            crate::el1_zone::clear_host_continuation(self.record);
         }
     }
 }
