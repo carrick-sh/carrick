@@ -189,6 +189,10 @@ fn stream_receive_stops_at_a_sender_credential_boundary() {
 #[test]
 fn failed_copyout_does_not_leave_stale_sender_credentials() {
     use carrick_abi::{LINUX_EFAULT, syscall::nr};
+    let mut first = sys::recvmsg_stream(slot(0), 1, 32, 0).ret(1);
+    first.label = "first_after_efault";
+    let mut second = sys::recvmsg_stream(slot(0), 1, 32, 0).ret(1);
+    second.label = "second_after_efault";
     let report = ScriptedBackend::new()
         .run_root(vec![
             Step::Sys(
@@ -205,7 +209,10 @@ fn failed_copyout_does_not_leave_stale_sender_credentials() {
             ]),
             Step::Sys(sys::wait4(last_child(), 0)),
             Step::Sys(sys::write(slot(1), b"b").ret(1)),
-            // The host read consumes 'a' before the invalid guest copyout.
+            // Native Linux 6.12 arm64 (and x86_64) oracle for
+            // unix_passcred_read_efault.c: read(fd, (void *)1, 1) returns
+            // -EFAULT without consuming 'a', so the following recvmsg calls
+            // deliver ('a', child pid 2) and then ('b', parent pid 1).
             Step::Sys(
                 Syscall::new(
                     "read_bad_pointer",
@@ -214,13 +221,34 @@ fn failed_copyout_does_not_leave_stale_sender_credentials() {
                 )
                 .errno(LINUX_EFAULT),
             ),
-            Step::Sys(sys::recvmsg_stream(slot(0), 1, 32, 0).ret(1)),
+            Step::Sys(first),
+            Step::Sys(second),
             Step::Sys(sys::exit_group(0)),
         ])
         .expect("failed copyout must not desynchronize bytes and sender metadata");
-    assert_eq!(report.output_tagged("iov"), b"b");
-    let control = report.output_tagged("control");
-    assert_eq!(i32::from_le_bytes(control[16..20].try_into().unwrap()), 1);
+    for (label, payload, sender) in [
+        ("first_after_efault", b"a", 2),
+        ("second_after_efault", b"b", 1),
+    ] {
+        let outputs = report.outputs_for(label);
+        assert_eq!(
+            &outputs
+                .iter()
+                .find(|out| out.tag == Some("iov"))
+                .unwrap()
+                .bytes[..payload.len()],
+            payload
+        );
+        let control = &outputs
+            .iter()
+            .find(|out| out.tag == Some("control"))
+            .unwrap()
+            .bytes;
+        assert_eq!(
+            i32::from_le_bytes(control[16..20].try_into().unwrap()),
+            sender
+        );
+    }
 }
 
 #[test]
