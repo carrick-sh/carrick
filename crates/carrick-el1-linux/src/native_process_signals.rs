@@ -1420,6 +1420,28 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         blocked: SigBlockMask,
         is_namespace_init: bool,
     ) -> Option<CheckpointDelivery<T>> {
+        self.take_checkpoint_delivery_with_restore(tid, blocked, None, is_namespace_init)
+            .map(|(delivery, _)| delivery)
+    }
+    /// Like [`Self::take_checkpoint_delivery`], also handling a completed
+    /// temporary-mask wait (`rt_sigsuspend`, `ppoll`, `pselect6`, `epoll_pwait`)
+    /// whose persistent mask `saved_blocked` is being restored at this same
+    /// checkpoint. Returns `(delivery, restored_saved_mask)`.
+    ///
+    /// If `blocked` (the temporary mask) admits a normal signal `sig_t` that is
+    /// also unblocked in `saved_blocked`, and `saved_blocked` admits a lower-
+    /// numbered deliverable signal `sig_s`, deliver `sig_s` under `saved_blocked`
+    /// first (`sigsuspend_blocks_usr1_across_stop`, matching Linux 6.12).
+    #[inline(never)]
+    pub fn take_checkpoint_delivery_with_restore(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        saved_blocked: Option<SigBlockMask>,
+        is_namespace_init: bool,
+    ) -> Option<(CheckpointDelivery<T>, bool)> {
+        let mut active_blocked = blocked;
+        let mut restored = false;
         loop {
             let mut resources = self.resources.lock();
             let member_key = resources.member_key_for(tid);
@@ -1446,7 +1468,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 &resources.actions,
                 present,
                 forced,
-                blocked,
+                active_blocked,
                 effective_reach,
             );
             // C0: owed group stop runs after SIGKILL and forced faults, before ordinary signals.
@@ -1458,7 +1480,55 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 && resources.job_control.phase().is_stopping_or_stopped()
             {
                 resources.restore_member_pending(tid, member_pending);
-                return Some(CheckpointDelivery::OwedStop(epoch));
+                return Some((CheckpointDelivery::OwedStop(epoch), restored));
+            }
+            if !restored
+                && !present.contains(Signal::KILL)
+                && forced.is_none()
+                && let Some(orig) = saved_blocked
+                && orig != active_blocked
+            {
+                let first_deliverable = |mask: SigBlockMask| -> Option<Signal> {
+                    let mut cand = checkpoint_selection(
+                        &resources.actions,
+                        present,
+                        None,
+                        mask,
+                        effective_reach,
+                    );
+                    while let Some(num) = cand.lowest() {
+                        let sig = Signal::from_number(num)?;
+                        let action = resources.actions.action(sig);
+                        let default_kind = carrick_signal_core::policy::default_delivery(sig);
+                        let skip = action.disposition == Disposition::Ignore
+                            || (action.disposition == Disposition::Default
+                                && (default_kind == carrick_signal_core::policy::Delivery::Ignore
+                                    || (effective_reach == JobReach::Ring
+                                        && default_kind
+                                            == carrick_signal_core::policy::Delivery::Continue)
+                                    || (is_namespace_init
+                                        && carrick_signal_core::policy::is_init_protected_default_signal(
+                                            sig.number(),
+                                        ))));
+                        if !skip {
+                            return Some(sig);
+                        }
+                        cand = cand.without(sig);
+                    }
+                    None
+                };
+                if let Some(sig_t) = first_deliverable(active_blocked)
+                    && !(effective_reach == JobReach::Ring
+                        && awaits_stop_custody(resources.actions.action(sig_t), sig_t))
+                    && orig.select(SignalSet::EMPTY.with(sig_t)).contains(sig_t)
+                    && let Some(sig_s) = first_deliverable(orig)
+                    && sig_s.number() < sig_t.number()
+                {
+                    active_blocked = orig;
+                    restored = true;
+                    resources.restore_member_pending(tid, member_pending);
+                    continue;
+                }
             }
             let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), unblocked);
             resources.restore_member_pending(tid, member_pending);
@@ -1475,10 +1545,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                     .refresh_summary(&resources, ProjectionUpdate::Member(tid));
             }
             let action = resources.actions.action(signal);
+            let default_kind = carrick_signal_core::policy::default_delivery(signal);
             if action.disposition == Disposition::Ignore
                 || (action.disposition == Disposition::Default
-                    && (carrick_signal_core::policy::default_delivery(signal)
-                        == carrick_signal_core::policy::Delivery::Ignore
+                    && (default_kind == carrick_signal_core::policy::Delivery::Ignore
+                        || (effective_reach == JobReach::Ring
+                            && default_kind == carrick_signal_core::policy::Delivery::Continue)
                         || (!forced
                             && is_namespace_init
                             && carrick_signal_core::policy::is_init_protected_default_signal(
@@ -1492,22 +1564,23 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 resources.sync_job_words();
                 if let Ok(linux_signal) = LinuxSignal::for_signal_number(signal.number()) {
                     let invalidation = resources.job_control.generation_for_dequeue(linux_signal);
-                    return Some(CheckpointDelivery::Stop(StopTicket {
-                        signal: linux_signal,
-                        invalidation,
-                    }));
+                    return Some((
+                        CheckpointDelivery::Stop(StopTicket {
+                            signal: linux_signal,
+                            invalidation,
+                        }),
+                        restored,
+                    ));
                 }
                 continue;
             }
             resources.actions.prepare_delivery(
                 signal,
-                &mut carrick_signal_core::policy::MaskState::new(blocked),
+                &mut carrick_signal_core::policy::MaskState::new(active_blocked),
             );
-            return Some(CheckpointDelivery::Signal(
-                signal,
-                delivery.entry.info,
-                action,
-                forced,
+            return Some((
+                CheckpointDelivery::Signal(signal, delivery.entry.info, action, forced),
+                restored,
             ));
         }
     }
