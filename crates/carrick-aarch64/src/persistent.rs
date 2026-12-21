@@ -1260,7 +1260,8 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
                     }
                     found
                 }
-                carrick_core_abi::host_file::HostFileOp::MapPrivate => {
+                carrick_core_abi::host_file::HostFileOp::MapPrivate
+                | carrick_core_abi::host_file::HostFileOp::MapShared => {
                     let mut admitted = None;
                     let bytes = payload.bytes_mut();
                     if with_sources(&mut |sources| {
@@ -1286,6 +1287,7 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         } else {
             None
         };
+        let is_window = operation == carrick_core_abi::host_file::HostFileOp::MapShared;
         match serve(
             capability_authority,
             request,
@@ -1306,7 +1308,11 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
                 let mut source_slot = Some(source);
                 let inherited = with_sources(&mut |sources| {
                     if let Some(source) = source_slot.take() {
-                        sources.inherit(source);
+                        if is_window {
+                            sources.inherit_window(source);
+                        } else {
+                            sources.inherit(source);
+                        }
                     }
                 });
                 if inherited.is_none() || source_slot.is_some() {

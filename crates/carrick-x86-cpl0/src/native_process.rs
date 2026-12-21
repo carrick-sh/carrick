@@ -1860,16 +1860,17 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         };
         self.copy_signal_bytes(mm, address, bytes)
     }
-    fn futex_shared_private(
+    fn futex_shared_mapping(
         &mut self,
         mm: &Mm,
         address: UserVa,
-    ) -> Result<bool, NativeProcessError> {
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
+    {
         // The neutral MM owner authenticates the mapping; ISA code supplies
         // only its portal, the authenticated MM handle and current worker, as
         // for every other MM service.
         let handle = self.service_mm_handle(mm)?;
-        carrick_el1_linux::native_process_runtime::private_anonymous_futex_mapping(
+        carrick_el1_linux::native_process_runtime::shared_futex_mapping(
             &portal()?,
             handle,
             self.worker(),

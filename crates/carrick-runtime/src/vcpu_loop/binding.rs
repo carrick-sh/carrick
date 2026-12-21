@@ -3700,13 +3700,14 @@ where
             DispatchOutcome::ZoneFutexWait {
                 queue,
                 uaddr,
+                object,
                 value,
                 bitset,
                 timeout,
                 index,
             } => {
                 return self.zone_park(
-                    engine, control, frame, queue, uaddr, value, bitset, timeout, index,
+                    engine, control, frame, queue, uaddr, object, value, bitset, timeout, index,
                 );
             }
             DispatchOutcome::ZoneFutexWoken { value, woken } => {

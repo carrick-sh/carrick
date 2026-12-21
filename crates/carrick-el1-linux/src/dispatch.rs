@@ -1725,12 +1725,20 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
         ));
     }
     // AArch64 native numbers are the canonical Linux numbers.
-    let call = HostFileCall::decode(
-        carrick_syscall_abi::CanonicalNr::new(frame.x[8]),
-        &[
-            frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
-        ],
-    )?;
+    // For native descendants, decode `MAP_SHARED|MAP_ANONYMOUS` and upgrade a
+    // writable `MAP_SHARED` file mapping to `HostFileCall::MapShared` (matching
+    // x86 CPL0's `anonymous.rs`, #4275). The ARM root stays on `HostFileCall::decode`
+    // so its `MAP_SHARED` goes through the host dispatcher's shared alias/aperture.
+    let raw_args = [
+        frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
+    ];
+    let canonical = carrick_syscall_abi::CanonicalNr::new(frame.x[8]);
+    let call = if origin == carrick_core_abi::service::ServiceOrigin::Descendant {
+        HostFileCall::decode_map_source(canonical, &raw_args)
+            .or_else(|| HostFileCall::decode(canonical, &raw_args))?
+    } else {
+        HostFileCall::decode(canonical, &raw_args)?
+    };
     if origin == carrick_core_abi::service::ServiceOrigin::Initial {
         let at_empty = carrick_personality_linux::native_host_file::LINUX_AT_EMPTY_PATH as u64;
         // The ARM root's filesystem and host-opened descriptor table live in
@@ -1799,8 +1807,20 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
         resolve: &mut descriptor,
         releases,
     };
-    stage_native_host_file(call, task, validator, &mut namespace)
-        .or_else(|| call.unstaged_for(origin))
+    let staged = stage_native_host_file(call, task, validator, &mut namespace);
+    if staged.is_none()
+        && origin == carrick_core_abi::service::ServiceOrigin::Descendant
+        && let HostFileCall::MapPrivate(key) = call
+    {
+        return stage_native_host_file(
+            HostFileCall::MapShared(key),
+            task,
+            validator,
+            &mut namespace,
+        )
+        .or_else(|| call.unstaged_for(origin));
+    }
+    staged.or_else(|| call.unstaged_for(origin))
 }
 
 /// The byte sources the caller's reservation owner retired, for the
@@ -5000,7 +5020,7 @@ impl<
                         process.binding() == super::common_entry::execution_binding(task)
                     });
                     let mut authenticate = process.map(|process| {
-                        move |address, retained| process.futex_shared_private(address, retained)
+                        move |address, retained| process.futex_shared_mapping(address, retained)
                     });
                     let mut sched =
                         native_scheduler(zone, task, counters, zslot, &mut self.handoff);
@@ -5256,7 +5276,14 @@ impl<
             memory::reservations::shared_guest(),
             &mut memory::HardwareAnonymousEditor,
             memory::NativeMapping {
-                file: file.map(memory::NativeFileSource::Copied),
+                file: file.map(|id| {
+                    if take.matched_window {
+                        memory::NativeFileSource::Window(id)
+                    } else {
+                        memory::NativeFileSource::Copied(id)
+                    }
+                }),
+                file_object: take.matched_object,
                 origin,
             },
         );

@@ -3017,3 +3017,246 @@ fn refundable_peer_rebound_before_enrol_probes_once_and_retires_aarch64() {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
 }
+
+/// #4275: `shared_futex_mapping` classifies `MAP_PRIVATE` as `SharedPrivate`,
+/// `MAP_SHARED` window/read-only mappings with a recorded `(st_dev, st_ino)` as
+/// `SharedObject { object, offset }` (advancing `offset` from mapping base),
+/// and leaves unbacked/missing-object/misaligned/straddling words unrouted.
+fn shared_futex_object_classification_and_cross_mm_wake<
+    'a,
+    P: carrick_core_abi::PinnedMetadataExtent,
+    Policy: carrick_core::mm::reservation::ReservationPolicy,
+    Geometry: carrick_core::mm::reservation::ReservationGeometry,
+    Venue: carrick_core::mm::transaction::OwnerVenue<C>,
+    B: carrick_mmu_core::owner_mmu::OwnerMmu,
+    C: ProcessContext + 'static,
+>(
+    portal: &carrick_core::mm::transaction::MmPortal<'a, P, Policy, Geometry, Venue, B, C>,
+    zone: &carrick_sched_core::ZoneTables<C>,
+    handle_a: carrick_core_abi::El1MmHandle,
+    handle_b: carrick_core_abi::El1MmHandle,
+    base: u64,
+) {
+    use carrick_core_abi::{
+        HostBackingIdentity, HostFileObjectIdentity, ReservationNodeFlags, ReservationProtection,
+        ReservationRange,
+    };
+    use carrick_personality_linux::sched::SharedFutexClass;
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let rw = ReservationProtection::READ_WRITE;
+    let ro = ReservationProtection::READ;
+    let page = 0x1000u64;
+    let va_a = base + 0x20_0000;
+    let va_b = base + 0x35_0000;
+    let va_unbacked = base + 0x40_0000;
+    let va_no_obj = base + 0x41_0000;
+    let va_other_obj = base + 0x42_0000;
+
+    let backing_a = HostBackingIdentity::new(nz(101), nz(1), 0x1000);
+    let backing_b = HostBackingIdentity::new(nz(202), nz(1), 0x1000);
+    let backing_no_obj = HostBackingIdentity::new(nz(303), nz(1), 0);
+    let backing_other = HostBackingIdentity::new(nz(404), nz(1), 0x1000);
+    let obj_main = HostFileObjectIdentity::new(9, nz(777));
+    let obj_other = HostFileObjectIdentity::new(9, nz(888));
+    let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+    let ro_flags = ReservationNodeFlags::PRIVATE
+        .union(ReservationNodeFlags::FILE)
+        .union(ReservationNodeFlags::SHARED_READ_ONLY);
+
+    {
+        let mut root_a = portal.root(handle_a.mm(), HELD_SLOT).unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_a, va_a + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_a),
+            )
+            .unwrap();
+        root_a.record_source_object(backing_a, obj_main).unwrap();
+        root_a
+            .insert_opaque(
+                ReservationRange::new(va_unbacked, va_unbacked + page).unwrap(),
+                rw,
+                ReservationNodeFlags::SHARED_ANONYMOUS,
+            )
+            .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_no_obj, va_no_obj + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_no_obj),
+            )
+            .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_other_obj, va_other_obj + page).unwrap(),
+                ro,
+                ro_flags,
+                Some(backing_other),
+            )
+            .unwrap();
+        root_a
+            .record_source_object(backing_other, obj_other)
+            .unwrap();
+    }
+    {
+        let mut root_b = portal.root(handle_b.mm(), HELD_SLOT).unwrap();
+        root_b
+            .insert_opaque_backed(
+                ReservationRange::new(va_b, va_b + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_b),
+            )
+            .unwrap();
+        root_b.record_source_object(backing_b, obj_main).unwrap();
+    }
+
+    let class_a = shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_a + 0x40))
+        .unwrap()
+        .expect("va_a must resolve to SharedObject");
+    let class_b = shared_futex_mapping(portal, handle_b, PROBE_SLOT, UserVa::new(va_b + 0x40))
+        .unwrap()
+        .expect("va_b must resolve to SharedObject");
+    assert_eq!(
+        class_a,
+        SharedFutexClass::SharedObject {
+            object: obj_main,
+            offset: 0x1040,
+        }
+    );
+    assert_eq!(class_a, class_b);
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_unbacked + 0x40)
+        ),
+        Ok(None),
+        "unbacked SHARED_ANONYMOUS must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_no_obj + 0x40)),
+        Ok(None),
+        "SHARED_WINDOW without source_object must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_a + 0x42)),
+        Ok(None),
+        "misaligned address must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_other_obj + 0x40),
+        ),
+        Ok(Some(SharedFutexClass::SharedObject {
+            object: obj_other,
+            offset: 0x1040,
+        }))
+    );
+
+    // Cross-MM wake via distinct VAs meets in ZoneTables.
+    let key_a = class_a
+        .queue_key(handle_a.mm(), UserVa::new(va_a + 0x40))
+        .unwrap();
+    let key_b = class_b
+        .queue_key(handle_b.mm(), UserVa::new(va_b + 0x40))
+        .unwrap();
+    assert_eq!(key_a, key_b);
+    let rec_a = zone
+        .alloc_record(carrick_sched_core::ThreadIdentity {
+            tid: 901,
+            serial: 901,
+            mm: handle_a.mm().raw(),
+            file_table: 0,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    let guard = zone.futex_bucket_for(key_a).unwrap();
+    let seq = zone.next_seq(rec_a);
+    zone.enqueue_observed_for(&guard, rec_a, seq, key_a, u32::MAX, 0, None)
+        .unwrap();
+    zone.publish_park(rec_a, seq);
+    drop(guard);
+
+    let wake_guard = zone.futex_bucket_for(key_b).unwrap();
+    let mut effects = carrick_sched_core::WakeEffects::default();
+    let woken = zone.wake_placed_for(
+        wake_guard,
+        key_b,
+        u32::MAX,
+        1,
+        SlotId::from_index(0).unwrap(),
+        &mut effects,
+    );
+    assert_eq!(
+        woken, 1,
+        "process B at va_b must wake process A waiting at va_a via shared (st_dev, st_ino, offset)"
+    );
+}
+
+#[test]
+fn shared_futex_object_cross_mm_wake_aarch64() {
+    use crate::mm_portal::test_support::{ROOT, Region, VA, admit_notified, nodes};
+    let region = Region::new();
+    let zone = region.zone();
+    let mm_a = admit_notified(&region, 81, ROOT, 1, 0);
+    let mm_b = admit_notified(&region, 82, ROOT + 0x4000, 1, 0);
+    let view = nodes(&region);
+    let portal: crate::mm_portal::MmPortal<'_, crate::mm_portal::test_support::NoPin> =
+        crate::mm_portal::MmPortal::new(
+            NonZeroU64::new(1).unwrap(),
+            region.table(),
+            &zone.spaces,
+            &view,
+        )
+        .with_zone(zone)
+        .unwrap();
+    let handle_a = portal.admitted_handle(mm_a, 0).unwrap();
+    let handle_b = portal.admitted_handle(mm_b, 0).unwrap();
+    shared_futex_object_classification_and_cross_mm_wake(&portal, zone, handle_a, handle_b, VA);
+}
+
+#[test]
+fn shared_futex_object_cross_mm_wake_x86() {
+    use crate::mm_portal::test_support::{
+        NoPin, ROOT, Region, VA, admit_notified_x86, x86_nodes, x86_roots, x86_zone,
+    };
+    type X86Portal<'a> = carrick_core::mm::transaction::MmPortal<
+        'a,
+        NoPin,
+        carrick_personality_linux::mm::LinuxReservationPolicy,
+        carrick_el1::memory::reservations::X86Cpl0ReservationGeometry,
+        X86Venue,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        carrick_sched_core::ParkedContextWords,
+    >;
+    let region = Region::new();
+    let zone = x86_zone(&region);
+    let mm_a = admit_notified_x86(&region, 81, ROOT, 1, 0);
+    let mm_b = admit_notified_x86(&region, 82, ROOT + 0x4000, 1, 0);
+    let view = x86_nodes(&region);
+    let portal: X86Portal<'_> = carrick_core::mm::transaction::MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        x86_roots(&region),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap()
+    .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let handle_a = portal.admitted_handle(mm_a, 0).unwrap();
+    let handle_b = portal.admitted_handle(mm_b, 0).unwrap();
+    shared_futex_object_classification_and_cross_mm_wake(&portal, zone, handle_a, handle_b, VA);
+}

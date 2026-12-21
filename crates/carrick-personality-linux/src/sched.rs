@@ -34,6 +34,52 @@ pub const FUTEX_WAIT_BITSET_PRIVATE_REALTIME: u64 =
 pub const EAGAIN: i64 = -11;
 pub const ETIMEDOUT_RESULT: u64 = (-110_i64) as u64;
 
+/// Authenticated queue identity of a non-private futex word (#2124, #4275).
+///
+/// Linux keys non-private futexes on `MAP_PRIVATE` memory by `(mm, va)` in a
+/// domain distinct from `FUTEX_*_PRIVATE`, and non-private futexes on
+/// `MAP_SHARED` memory by backing object `(st_dev, st_ino)` and byte offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedFutexClass {
+    SharedPrivate,
+    SharedObject {
+        object: carrick_core_abi::HostFileObjectIdentity,
+        offset: u64,
+    },
+}
+
+impl SharedFutexClass {
+    pub const fn queue_key(
+        self,
+        mm: ReservationMm,
+        address: UserVa,
+    ) -> Option<carrick_sched_core::FutexQueueKey> {
+        match self {
+            Self::SharedPrivate => {
+                if address.raw() & 3 != 0 {
+                    None
+                } else {
+                    Some(carrick_sched_core::FutexQueueKey::Mm {
+                        mm: mm.raw(),
+                        uaddr: address.raw() | 1,
+                    })
+                }
+            }
+            Self::SharedObject { object, offset } => {
+                if offset & 3 != 0 {
+                    None
+                } else {
+                    Some(carrick_sched_core::FutexQueueKey::SharedObject {
+                        device: object.device(),
+                        inode: object.inode(),
+                        offset,
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// MM-scoped futex identity, distinct from the aligned address used for
 /// guest memory access. Shared mappings require a different object authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

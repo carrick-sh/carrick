@@ -160,6 +160,7 @@ fn publish_injected_release(
 
 type StagedFileSource = (
     carrick_el1::memory::NativeFileSource,
+    Option<carrick_core_abi::HostFileObjectIdentity>,
     crate::rust_alloc::boxed::Box<[u8]>,
 );
 
@@ -325,10 +326,11 @@ impl X86AnonymousVenue<'_> {
                     .map(|reply| {
                         Some((
                             pages(carrick_el1_abi::HostBackingIdentity::new(
-                                reply.handle,
-                                reply.generation,
+                                reply.source.handle,
+                                reply.source.generation,
                                 0,
                             )),
+                            reply.object,
                             record,
                         ))
                     })
@@ -350,7 +352,7 @@ impl X86AnonymousVenue<'_> {
     /// already-allocated POD record.
     #[inline(never)]
     fn release_unplaced_file(staged: Option<StagedFileSource>) {
-        let Some((source, mut record)) = staged else {
+        let Some((source, _, mut record)) = staged else {
             return;
         };
         let identity = match source {
@@ -427,7 +429,8 @@ impl PendingAnonymousVenue for X86AnonymousVenue<'_> {
                 return DelegatedStep::Settle;
             }
         };
-        let file = staged.as_ref().map(|(source, _)| *source);
+        let file = staged.as_ref().map(|(source, _, _)| *source);
+        let file_object = staged.as_ref().and_then(|(_, object, _)| *object);
         let has_file = file.is_some();
         match carrick_el1::memory::serve_delegated_mapping(
             &mut self.frame,
@@ -438,6 +441,7 @@ impl PendingAnonymousVenue for X86AnonymousVenue<'_> {
             &mut editor,
             carrick_el1::memory::NativeMapping {
                 file,
+                file_object,
                 origin: self.origin,
             },
         ) {

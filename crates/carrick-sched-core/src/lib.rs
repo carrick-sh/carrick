@@ -1953,7 +1953,48 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     }
 }
 
-/// One futex wait-queue entry: a record waiting on `(mm, uaddr)`.
+/// Disjoint futex wait-queue key domains in [`ZoneTables`] (#4275).
+///
+/// `ZoneEntry` stores MM-scoped keys with `object_ino == 0` and object-scoped
+/// `MAP_SHARED` keys with `object_ino != 0` (and `uaddr = offset | 2`,
+/// `mm = 0`), keeping all domains strictly disjoint with zero extra storage
+/// inside `ZoneEntry`'s existing 64-byte alignment padding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FutexQueueKey {
+    Mm {
+        mm: u64,
+        uaddr: u64,
+    },
+    SharedObject {
+        device: u64,
+        inode: core::num::NonZeroU64,
+        offset: u64,
+    },
+}
+
+impl FutexQueueKey {
+    /// Raw `(mm, uaddr, object_dev, object_ino)` tuple stored in [`ZoneEntry`].
+    /// Returns `None` for a misaligned `SharedObject` offset.
+    pub const fn into_entry_words(self) -> Option<(u64, u64, u64, u64)> {
+        match self {
+            Self::Mm { mm, uaddr } => Some((mm, uaddr, 0, 0)),
+            Self::SharedObject {
+                device,
+                inode,
+                offset,
+            } => {
+                if offset & 3 != 0 {
+                    None
+                } else {
+                    Some((0, offset | 2, device, inode.get()))
+                }
+            }
+        }
+    }
+}
+
+/// One futex wait-queue entry: a record waiting on `(mm, uaddr)` or a shared
+/// backing object `(object_dev, object_ino, offset)`.
 #[repr(C, align(64))]
 #[cfg_attr(all(test, feature = "loom"), derive(Default))]
 pub struct ZoneEntry {
@@ -1969,7 +2010,12 @@ pub struct ZoneEntry {
     index: AtomicU32,
     mm: AtomicU64,
     uaddr: AtomicU64,
+    /// Backing object `st_dev` for [`FutexQueueKey::SharedObject`] (0 for MM keys).
+    object_dev: AtomicU64,
+    /// Backing object `st_ino` for [`FutexQueueKey::SharedObject`] (0 for MM keys).
+    object_ino: AtomicU64,
 }
+const _: () = assert!(core::mem::size_of::<ZoneEntry>() == 64);
 
 /// A futex hash bucket: a lock and a doubly linked FIFO of entries.
 #[repr(C, align(16))]
@@ -4040,6 +4086,19 @@ fn mix(mm: u64, uaddr: u64) -> usize {
     (h as usize) % ZONE_BUCKETS
 }
 
+fn mix_entry_words(mm: u64, uaddr: u64, dev: u64, ino: u64) -> usize {
+    if ino == 0 {
+        return mix(mm, uaddr);
+    }
+    let mut h = dev.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ino.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (uaddr >> 2).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) % ZONE_BUCKETS
+}
+
 impl ZoneTables<ThreadCtx> {
     /// The bucket that `(mm, uaddr)` hashes to.
     pub fn bucket_of(mm: u64, uaddr: u64) -> usize {
@@ -4098,6 +4157,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// Context-independent hashing for an owner's actual saved-context ABI.
     pub fn bucket_of_with_context(mm: u64, uaddr: u64) -> usize {
         mix(mm, uaddr)
+    }
+
+    /// The bucket that `key` hashes to. Returns `None` for a misaligned
+    /// [`FutexQueueKey::SharedObject`] offset.
+    pub fn bucket_of_key(key: FutexQueueKey) -> Option<usize> {
+        let (mm, uaddr, dev, ino) = key.into_entry_words()?;
+        Some(mix_entry_words(mm, uaddr, dev, ino))
     }
     pub fn record(&self, id: RecordId) -> &ZoneRecord<C> {
         &self.records[id.index()]
@@ -4297,6 +4363,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// forward, an errno or a run failure.
     pub fn futex_bucket(&self, mm: u64, uaddr: u64) -> BucketGuard<'_, C> {
         self.short_lock(Self::bucket_of_with_context(mm, uaddr), &ShortLockSpin)
+    }
+
+    /// Acquire the short bucket lock for `key` (MM-scoped or shared object).
+    pub fn futex_bucket_for(&self, key: FutexQueueKey) -> Option<BucketGuard<'_, C>> {
+        Some(self.short_lock(Self::bucket_of_key(key)?, &ShortLockSpin))
     }
 
     /// Acquire a short bucket lock with no contention failure state.
@@ -5115,6 +5186,32 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         index: u32,
         enrollment: Option<FutexEnrollment>,
     ) -> Result<(), Exhausted> {
+        self.enqueue_observed_for(
+            guard,
+            record,
+            seq,
+            FutexQueueKey::Mm { mm, uaddr },
+            bitset,
+            index,
+            enrollment,
+        )
+    }
+
+    /// Link an entry for `key` (MM-scoped or object-scoped `MAP_SHARED`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_observed_for(
+        &self,
+        guard: &BucketGuard<'_, C>,
+        record: RecordId,
+        seq: u32,
+        key: FutexQueueKey,
+        bitset: u32,
+        index: u32,
+        enrollment: Option<FutexEnrollment>,
+    ) -> Result<(), Exhausted> {
+        let Some((mm, uaddr, object_dev, object_ino)) = key.into_entry_words() else {
+            return Err(Exhausted);
+        };
         let Some(entry_id) = Self::alloc_bit(&self.entry_map, ZONE_ENTRIES) else {
             self.counters.exhausted.fetch_add(1, Ordering::Relaxed);
             return Err(Exhausted);
@@ -5124,6 +5221,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         entry.seq.store(seq, Ordering::Relaxed);
         entry.mm.store(mm, Ordering::Relaxed);
         entry.uaddr.store(uaddr, Ordering::Relaxed);
+        entry.object_dev.store(object_dev, Ordering::Relaxed);
+        entry.object_ino.store(object_ino, Ordering::Relaxed);
         entry.bitset.store(bitset, Ordering::Relaxed);
         entry.index.store(index, Ordering::Relaxed);
         let rec = self.record(record);
@@ -5388,6 +5487,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         count: u32,
         woken: &mut [WakeRecord<'a, C>],
     ) -> u32 {
+        self.wake_for(guard, FutexQueueKey::Mm { mm, uaddr }, bitset, count, woken)
+    }
+
+    pub fn wake_for<'a>(
+        &'a self,
+        guard: &BucketGuard<'_, C>,
+        key: FutexQueueKey,
+        bitset: u32,
+        count: u32,
+        woken: &mut [WakeRecord<'a, C>],
+    ) -> u32 {
+        let Some(key_words) = key.into_entry_words() else {
+            return 0;
+        };
         let bucket = &self.buckets[guard.bucket];
         let limit = (count as usize).min(woken.len());
         // A record the host claimed meanwhile (a signal or a timeout needs no
@@ -5398,7 +5511,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         while cursor != NIL && done < limit {
             let entry = self.entry(cursor);
             let next = entry.next.load(Ordering::Relaxed);
-            if let Some(record) = self.eligible(entry, mm, uaddr, bitset) {
+            if let Some(record) = self.eligible_words(entry, key_words, bitset) {
                 let seq = entry.seq.load(Ordering::Relaxed);
                 let index = u64::from(entry.index.load(Ordering::Relaxed));
                 let identity = self.record_ref(record);
@@ -5438,24 +5551,39 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         limit: u32,
         waker: SlotId,
     ) -> WakeList<'_, C> {
+        self.collect_wakes_for(guard, FutexQueueKey::Mm { mm, uaddr }, bitset, limit, waker)
+    }
+
+    /// Collect up to `limit` eligible parks matching `key` (MM-scoped or
+    /// object-scoped `MAP_SHARED`) under `guard`.
+    pub fn collect_wakes_for(
+        &self,
+        guard: &BucketGuard<'_, C>,
+        key: FutexQueueKey,
+        bitset: u32,
+        limit: u32,
+        waker: SlotId,
+    ) -> WakeList<'_, C> {
         WakeList {
             zone: self,
             bucket: guard.bucket,
             waker,
-            chain: self.collect_chain(guard, mm, uaddr, bitset, limit),
+            chain: match key.into_entry_words() {
+                Some(words) => self.collect_chain_words(guard, words, bitset, limit),
+                None => WakeChain::default(),
+            },
         }
     }
 
-    /// The collection [`Self::collect_wakes`] and [`Self::wake_host`] share:
+    /// The collection [`Self::collect_wakes_for`] and [`Self::wake_host_for`] share:
     /// under `guard`, move up to `limit` eligible parks to `Transferring`
     /// custody, off the bucket queue, onto one chain through their records
     /// ([`WakeLink`]). The whole wake is collected in this one hold, so a
     /// racing waker can't split its count (#3191). It takes no other lock.
-    fn collect_chain(
+    fn collect_chain_words(
         &self,
         guard: &BucketGuard<'_, C>,
-        mm: u64,
-        uaddr: u64,
+        key_words: (u64, u64, u64, u64),
         bitset: u32,
         limit: u32,
     ) -> WakeChain {
@@ -5465,7 +5593,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         while cursor != NIL && chain.len < limit {
             let entry = self.entry(cursor);
             let next = entry.next.load(Ordering::Relaxed);
-            if let Some(record) = self.eligible(entry, mm, uaddr, bitset) {
+            if let Some(record) = self.eligible_words(entry, key_words, bitset) {
                 let seq = entry.seq.load(Ordering::Relaxed);
                 let index = entry.index.load(Ordering::Relaxed);
                 let rec = self.record(record);
@@ -5577,7 +5705,28 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         waker: SlotId,
         effects: &mut WakeEffects,
     ) -> u32 {
-        let list = self.collect_wakes(&guard, mm, uaddr, bitset, count, waker);
+        self.wake_placed_for(
+            guard,
+            FutexQueueKey::Mm { mm, uaddr },
+            bitset,
+            count,
+            waker,
+            effects,
+        )
+    }
+
+    /// [`Self::wake_placed`] for `key` (MM-scoped or object-scoped `MAP_SHARED`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wake_placed_for(
+        &self,
+        guard: BucketGuard<'_, C>,
+        key: FutexQueueKey,
+        bitset: u32,
+        count: u32,
+        waker: SlotId,
+        effects: &mut WakeEffects,
+    ) -> u32 {
+        let list = self.collect_wakes_for(&guard, key, bitset, count, waker);
         let woken = list.chain.len;
         list.release(guard).deliver(effects);
         woken
@@ -6158,11 +6307,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
-    /// The record `entry` wakes for `(mm, uaddr, bitset)`, if it is a live
+    /// The record `entry` wakes for `key_words` and `bitset`, if it is a live
     /// park.
-    fn eligible(&self, entry: &ZoneEntry, mm: u64, uaddr: u64, bitset: u32) -> Option<RecordId> {
+    fn eligible_words(
+        &self,
+        entry: &ZoneEntry,
+        (mm, uaddr, object_dev, object_ino): (u64, u64, u64, u64),
+        bitset: u32,
+    ) -> Option<RecordId> {
         if entry.mm.load(Ordering::Relaxed) != mm
             || entry.uaddr.load(Ordering::Relaxed) != uaddr
+            || entry.object_dev.load(Ordering::Relaxed) != object_dev
+            || entry.object_ino.load(Ordering::Relaxed) != object_ino
             || entry.bitset.load(Ordering::Relaxed) & bitset == 0
         {
             return None;
@@ -6265,15 +6421,42 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         to: u64,
         count: u32,
     ) -> u32 {
+        self.requeue_for(
+            from_guard,
+            to_guard,
+            FutexQueueKey::Mm { mm, uaddr: from },
+            FutexQueueKey::Mm { mm, uaddr: to },
+            count,
+        )
+    }
+
+    /// Move up to `count` live waiters of `from` to `to`, under both buckets'
+    /// locks (the same guard twice when they share a bucket).
+    pub fn requeue_for(
+        &self,
+        from_guard: &BucketGuard<'_, C>,
+        to_guard: &BucketGuard<'_, C>,
+        from: FutexQueueKey,
+        to: FutexQueueKey,
+        count: u32,
+    ) -> u32 {
+        let (Some(from_words), Some((to_mm, to_uaddr, to_dev, to_ino))) =
+            (from.into_entry_words(), to.into_entry_words())
+        else {
+            return 0;
+        };
         let bucket = &self.buckets[from_guard.bucket];
         let mut moved = 0;
         let mut cursor = bucket.head.load(Ordering::Relaxed);
         while cursor != NIL && moved < count {
             let entry = self.entry(cursor);
             let next = entry.next.load(Ordering::Relaxed);
-            if self.eligible(entry, mm, from, u32::MAX).is_some() {
+            if self.eligible_words(entry, from_words, u32::MAX).is_some() {
                 self.unlink(from_guard, cursor);
-                entry.uaddr.store(to, Ordering::Relaxed);
+                entry.mm.store(to_mm, Ordering::Relaxed);
+                entry.uaddr.store(to_uaddr, Ordering::Relaxed);
+                entry.object_dev.store(to_dev, Ordering::Relaxed);
+                entry.object_ino.store(to_ino, Ordering::Relaxed);
                 self.link_tail(to_guard, cursor);
                 moved += 1;
             }
@@ -9020,7 +9203,35 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         placed: &mut impl FnMut(HostPlacement),
         passes: &OwedPasses,
     ) -> u32 {
-        let mut chain = self.collect_chain(&guard, mm, uaddr, bitset, count);
+        self.wake_host_for(
+            guard,
+            FutexQueueKey::Mm { mm, uaddr },
+            bitset,
+            count,
+            place,
+            handed,
+            placed,
+            passes,
+        )
+    }
+
+    /// [`Self::wake_host`] for `key` (MM-scoped or object-scoped `MAP_SHARED`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wake_host_for<'a>(
+        &'a self,
+        guard: BucketGuard<'_, C>,
+        key: FutexQueueKey,
+        bitset: u32,
+        count: u32,
+        place: bool,
+        handed: &mut impl FnMut(HostTransfer<'a, C>),
+        placed: &mut impl FnMut(HostPlacement),
+        passes: &OwedPasses,
+    ) -> u32 {
+        let Some(key_words) = key.into_entry_words() else {
+            return 0;
+        };
+        let mut chain = self.collect_chain_words(&guard, key_words, bitset, count);
         drop(guard);
         let woken = chain.len;
         while let Some(collected) = self.unchain(&mut chain) {
@@ -10247,6 +10458,8 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneEntry {
                 index: _,
                 mm: _,
                 uaddr: _,
+                object_dev: _,
+                object_ino: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -10297,6 +10510,16 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneEntry {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.uaddr,
             base_offset + ::core::mem::offset_of!(Self, uaddr) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.object_dev,
+            base_offset + ::core::mem::offset_of!(Self, object_dev) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.object_ino,
+            base_offset + ::core::mem::offset_of!(Self, object_ino) as u64,
             sink,
         );
     }

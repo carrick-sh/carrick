@@ -978,7 +978,21 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
                         &custody,
                         |row| row.release(&SOFT_OWNER_FORK_SEAL, &mut &*backend),
                     )?;
+                    let window_sources: Vec<_> = parent_child_sources
+                        .as_ref()
+                        .map(|parent| {
+                            rows.iter()
+                                .filter_map(|row| {
+                                    let source = row.retained_host_backing()?;
+                                    parent.is_window(source.identity()).then_some(source)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let mut physical = NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, rows);
+                    for source in window_sources {
+                        physical.sources_mut().inherit_window(source);
+                    }
                     if let Some(executable) = parent_executable.clone() {
                         physical.sources_mut().bind_executable(executable);
                     }

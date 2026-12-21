@@ -6,7 +6,7 @@ mod fold_marker;
 mod futex;
 mod service;
 mod vfork_loans;
-pub use futex::private_anonymous_futex_mapping;
+pub use futex::{private_anonymous_futex_mapping, shared_futex_mapping};
 pub(crate) mod thread_stock;
 use super::{
     native_fork_refusal::{NativeForkStage, at_busy_site, busy},
@@ -1849,14 +1849,15 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
             Err(carrick_core::mm::transaction::MmError::Core)
         }
     }
-    /// Authenticate a shared futex on private anonymous storage. Shared file or
-    /// shared anonymous backing needs an object key and remains unrouted here.
-    fn futex_shared_private(
+    /// Authenticate a shared futex word as private anonymous storage or a
+    /// `MAP_SHARED` object-backed mapping in this task's MM (#2124, #4275).
+    fn futex_shared_mapping(
         &mut self,
         _mm: &Self::Mm,
         _address: UserVa,
-    ) -> Result<bool, NativeProcessError> {
-        Ok(false)
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
+    {
+        Ok(None)
     }
     fn counter_frequency(
         &self,
@@ -2485,6 +2486,8 @@ struct MapStash {
     live: Option<(
         carrick_personality_linux::native_host_file::NativeMapKey,
         carrick_core_abi::HostBackingIdentity,
+        Option<carrick_core_abi::HostFileObjectIdentity>,
+        bool,
     )>,
     orphans: Vec<carrick_core_abi::HostBackingIdentity>,
 }
@@ -2504,8 +2507,10 @@ impl MapStash {
         &mut self,
         key: carrick_personality_linux::native_host_file::NativeMapKey,
         source: carrick_core_abi::HostBackingIdentity,
+        object: Option<carrick_core_abi::HostFileObjectIdentity>,
+        window: bool,
     ) {
-        if let Some((_, replaced)) = self.live.replace((key, source)) {
+        if let Some((_, replaced, _, _)) = self.live.replace((key, source, object, window)) {
             self.orphan(replaced);
         }
     }
@@ -14874,11 +14879,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         };
         let mut take = carrick_personality_linux::lifecycle::MapSourceTake {
             matched: None,
+            matched_object: None,
+            matched_window: false,
             orphans: stash.orphans,
         };
         match stash.live {
-            Some((retained, source)) if retained == key => take.matched = Some(source),
-            Some((_, source)) => take.orphans.push(source),
+            Some((retained, source, object, window)) if retained == key => {
+                take.matched = Some(source);
+                take.matched_object = object;
+                take.matched_window = window;
+            }
+            Some((_, source, _, _)) => take.orphans.push(source),
             None => {}
         }
         take
@@ -14890,11 +14901,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
     ) -> Option<LifecycleOutcome> {
         self.serve_native_futex(call, copy)
     }
-    fn futex_shared_private(
+    fn futex_shared_mapping(
         &mut self,
         address: UserVa,
         retained: Option<carrick_personality_linux::sched::RelativeFutexWait>,
-    ) -> Result<bool, LifecycleOutcome> {
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, LifecycleOutcome> {
         self.authenticate_shared_futex(address, retained)
     }
     fn enqueue_thread(

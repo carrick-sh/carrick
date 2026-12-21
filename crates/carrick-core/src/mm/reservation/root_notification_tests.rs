@@ -285,6 +285,104 @@ fn delayed_old_root_admission_cannot_demote_reused_notification_word() {
         .unwrap();
 }
 
+/// #4275: `record_source_object` stores `(st_dev, st_ino)` in the source tree
+/// node's unused fields, rejects conflicting identities, survives `split_at`,
+/// and propagates to the child across `copy_walk` (fork).
+#[test]
+fn source_object_survives_split_and_fork_and_rejects_conflict() {
+    let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+    let region = fixture::Region::new();
+    let zone = region.zone();
+    let parent_mm = fixture::admit_notified(&region, 91, 0x30000, 1, 0);
+    let child_mm = ReservationMm::new(92).unwrap();
+    let parent_entry = zone.space_entry(nz(parent_mm.raw())).unwrap();
+    let child_entry = zone
+        .spaces
+        .publish_closed(child_mm.raw(), 0x34000, 0x34000)
+        .unwrap();
+    fn deliver(
+        _: &carrick_el1_abi::ZoneTables,
+        _: carrick_sched_core::Waker,
+        effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ) {
+        let _ = effects.deliver_handbacks(&mut |_| {});
+    }
+    let venue = RootReleaseVenue::new(
+        region.table(),
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(deliver),
+        },
+    )
+    .unwrap();
+    region
+        .table()
+        .publish(
+            child_entry.index(),
+            child_mm,
+            carrick_personality_linux::mm::LinuxReservationLayout {
+                heap: ReservationRange::new(0x1000, 0x100000).unwrap(),
+                arena: ReservationRange::new(0x100000, 0x1000000).unwrap(),
+                brk: 0x1000,
+                address_limit: u64::MAX,
+                data_limit: u64::MAX,
+                external_address_bytes: 0,
+                external_data_bytes: 0,
+            },
+        )
+        .unwrap();
+    let backing = carrick_core_abi::HostBackingIdentity::new(nz(55), nz(1), 0x1000);
+    let obj = carrick_core_abi::HostFileObjectIdentity::new(12, nz(3456));
+    let conflict = carrick_core_abi::HostFileObjectIdentity::new(12, nz(9999));
+    let base = 0x50_0000u64;
+    let two_pages = ReservationRange::new(base, base + 0x2000).unwrap();
+    let win_flags = carrick_core_abi::ReservationNodeFlags::FILE
+        .union(carrick_core_abi::ReservationNodeFlags::SHARED_WINDOW);
+    {
+        let mut parent = venue
+            .lock(parent_entry.index().index(), parent_mm, &NoRootWait)
+            .unwrap();
+        parent
+            .insert_opaque_backed(
+                two_pages,
+                carrick_core_abi::ReservationProtection::READ_WRITE,
+                win_flags,
+                Some(backing),
+            )
+            .unwrap();
+        parent.record_source_object(backing, obj).unwrap();
+        assert_eq!(parent.source_object(backing), Some(obj));
+        assert_eq!(parent.record_source_object(backing, obj), Ok(()));
+        assert!(parent.record_source_object(backing, conflict).is_err());
+
+        // Split the mapping by retiring the second page; the first half keeps
+        // the exact source object identity.
+        parent
+            .retire_opaque(ReservationRange::new(base + 0x1000, base + 0x2000).unwrap())
+            .unwrap();
+        let half = parent.mapping(base).unwrap();
+        assert_eq!(parent.source_object(half.host_backing.unwrap()), Some(obj));
+
+        let mut child = venue
+            .lock(child_entry.index(), child_mm, &NoRootWait)
+            .unwrap();
+        parent.clone_into(&mut child).unwrap();
+        let child_map = child.mapping(base).unwrap();
+        assert_eq!(
+            child.source_object(child_map.host_backing.unwrap()),
+            Some(obj),
+            "fork copy_walk must propagate source_object into child source tree"
+        );
+        child.retire().unwrap();
+        zone.spaces.close(parent_entry.index());
+        parent.retire().unwrap();
+    }
+}
+
 mod fixture {
     use super::*;
     pub struct Region(carrick_el1_linux::mm_portal::test_support::Region);

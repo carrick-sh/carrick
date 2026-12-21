@@ -402,6 +402,7 @@ impl SoftStage2 {
             backing: host._backing,
         };
         let mut rest_start = whole.ipa();
+        let mut rest_template = template;
         for cut in [span.ipa(), span.end()] {
             if cut <= rest_start || cut >= whole.end() {
                 continue;
@@ -416,15 +417,16 @@ impl SoftStage2 {
             self.reinstall_survivor(
                 Self::checked_window_extent(rest_start, cut)?,
                 left,
-                template,
+                rest_template,
             );
+            rest_template = rest_template.advance_shared(at as u64);
             rest = right;
             rest_start = cut;
         }
         self.reinstall_survivor(
             Self::checked_window_extent(rest_start, whole.end())?,
             rest,
-            template,
+            rest_template,
         );
         Ok(())
     }
