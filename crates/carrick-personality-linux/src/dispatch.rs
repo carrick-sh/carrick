@@ -886,6 +886,7 @@ const fn route_shared(ordinal: u64, allocator_control: u64) -> Family {
         }
         124 => Family::Sched(SchedCall::Yield),
         93 => Family::Lifecycle(LifecycleCall::Exit),
+        128 => Family::Signal(crate::signal::SignalCall::RestartSyscall),
         129 => Family::Signal(crate::signal::SignalCall::Kill),
         130 => Family::Signal(crate::signal::SignalCall::Tkill),
         131 => Family::Signal(crate::signal::SignalCall::Tgkill),

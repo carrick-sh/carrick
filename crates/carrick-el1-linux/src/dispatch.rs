@@ -28,7 +28,7 @@ use core::sync::atomic::Ordering;
 
 /// ARM frame access is retained for scheduler/IPC park leaves that have not
 /// yet acquired an ISA-neutral saved-context contract.
-#[derive(::core::clone::Clone, ::core::marker::Copy)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, PartialEq, Eq)]
 pub enum PollTimeoutKind {
     Milliseconds,
     Timespec,
@@ -7647,6 +7647,8 @@ impl<
         let mut sigpipe_owed = false;
         let disposition = if ordinal.raw() == 73
             || carrick_personality_linux::dispatch::select_ordinal(ordinal)
+            || (ordinal.raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw()
+                && super::file::UserCopy::has_poll_restart_deadline(&user))
         {
             ipc::serve_readiness(
                 &mut exec,

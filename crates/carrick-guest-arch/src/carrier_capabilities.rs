@@ -480,7 +480,7 @@ impl RootIdentity {
 }
 
 /// Separate ABI layout rows for the carrier and process lifetime records.
-pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
+pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 34] = [
     2,
     24,
     8,

@@ -303,6 +303,7 @@ fn query(target: WaitTarget) -> WaitQuery {
     WaitQuery {
         target,
         class: WaitChildClass::Sigchld,
+        exited: true,
         job_control: WaitJobControl::NONE,
     }
 }

@@ -658,6 +658,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                         // SA_RESTART frame publication. Preserve arg0 in its
                         // existing mailbox marker, only before any progress.
                         if op.progress.written == 0 && op.kind != IpcOpKind::EpollWait {
+                            user.retain_zero_progress_restart(op.orig_x0);
                             sched.mark_restart(frame, op.orig_x0);
                         }
                     }
@@ -1315,6 +1316,9 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             timeval: ordinal.raw() == carrick_syscall_abi::CARRICK_PRIVATE_X86_SELECT,
             ..IpcSelectOutput::EMPTY
         });
+    let poll_restart_deadline = (ordinal.raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw())
+        .then(|| user.take_poll_restart_deadline())
+        .flatten();
     let timeout_kind = frame.poll_timeout_kind();
     let (timeout_arg, is_timeval, poll_nfds) = if let Some(layout) = &select {
         if (arg0 as i32) < 0 {
@@ -1322,7 +1326,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
         }
         (argument_word(frame, 4), layout.timeval, 0)
     } else {
-        if !frame.may_serve_poll() {
+        if poll_restart_deadline.is_none() && !frame.may_serve_poll() {
             return IpcServed::Forward;
         }
         (argument_word(frame, 2), false, argument_word(frame, 1))
@@ -1382,6 +1386,11 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             {
                 finish(sched, token, region);
                 *keep_sigmask = true;
+                let poll_dl = (select.is_none()
+                    && timeout_kind == PollTimeoutKind::Milliseconds
+                    && ordinal.raw() != 73)
+                    .then_some(op.deadline.get().unwrap_or(0));
+                user.retain_poll_restart(op.orig_x0, poll_dl);
                 let result = LINUX_EINTR.guest_retval();
                 if let Some(layout) = &select {
                     match native_select_output(*layout, op.buf, sched, &[], op.deadline, result) {
@@ -1437,19 +1446,26 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
         (pollfd, deadline, Some((token, op)))
     } else {
         // An owed set's rebuild is an accepted replay of its own deadline.
-        let accepted = rebuilt.or_else(|| {
-            user.take_accepted_epoll_wait().map(|accepted| {
-                accepted
-                    .deadline
-                    .map_or(carrick_el1_abi::ipc::IpcCounterDeadline::NONE, |tick| {
-                        carrick_el1_abi::ipc::IpcCounterDeadline::at(tick.raw())
-                    })
-            })
-        });
+        let accepted = rebuilt
+            .or_else(|| poll_restart_deadline.map(carrick_el1_abi::ipc::IpcCounterDeadline::at))
+            .or_else(|| {
+                user.take_accepted_epoll_wait().map(|accepted| {
+                    accepted
+                        .deadline
+                        .map_or(carrick_el1_abi::ipc::IpcCounterDeadline::NONE, |tick| {
+                            carrick_el1_abi::ipc::IpcCounterDeadline::at(tick.raw())
+                        })
+                })
+            });
         let mut pollfd = PollFd::default();
         if let Some(deadline) = accepted {
             if user.interrupt_pending_wait() {
                 *keep_sigmask = true;
+                let poll_dl = (select.is_none()
+                    && timeout_kind == PollTimeoutKind::Milliseconds
+                    && ordinal.raw() != 73)
+                    .then_some(deadline.get().unwrap_or(0));
+                user.retain_poll_restart(arg0, poll_dl);
                 let result = LINUX_EINTR.guest_retval();
                 if let Some(layout) = &select {
                     match native_select_output(

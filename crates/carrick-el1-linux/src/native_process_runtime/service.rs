@@ -4664,6 +4664,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // its own successor MM. The row now owns that MM like a fork child.
         drop(resources.vfork_lifecycle.take());
         resources.interrupted_child_waits.clear();
+        resources.restart_blocks.clear();
         resources.pending_signal_deliveries.clear();
         let mut effects = ExecCommitEffects::DELIVERIES_CLEARED;
         resources.pending_child_tid = None;

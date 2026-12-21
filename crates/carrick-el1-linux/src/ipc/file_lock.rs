@@ -222,6 +222,7 @@ pub(crate) fn serve_file_lock<E: IpcExecution, M: UserCopy>(
                     frame,
                     carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
                 );
+                user.retain_zero_progress_restart(op.orig_x0);
                 sched.mark_restart(frame, op.orig_x0);
                 return IpcServed::Returned { switched: false };
             }

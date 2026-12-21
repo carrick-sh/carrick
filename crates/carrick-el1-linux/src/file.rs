@@ -360,6 +360,24 @@ impl<U: UserCopy, C: carrick_core_abi::EntryContext> UserCopy for OwnerCopy<'_, 
             .as_deref_mut()
             .is_some_and(|owner| owner.retain_accepted_epoll_wait(wait))
     }
+    fn retain_zero_progress_restart(&mut self, orig_arg0: u64) {
+        if let Some(owner) = self.owner.as_deref_mut() {
+            owner.retain_zero_progress_restart(orig_arg0);
+        }
+    }
+    fn retain_poll_restart(&mut self, orig_arg0: u64, poll_deadline: Option<u64>) {
+        if let Some(owner) = self.owner.as_deref_mut() {
+            owner.retain_poll_restart(orig_arg0, poll_deadline);
+        }
+    }
+    fn take_poll_restart_deadline(&mut self) -> Option<u64> {
+        self.owner.as_deref_mut()?.take_poll_restart_deadline()
+    }
+    fn has_poll_restart_deadline(&self) -> bool {
+        self.owner
+            .as_deref()
+            .is_some_and(|owner| owner.has_poll_restart_deadline())
+    }
     fn take_accepted_epoll_wait(&mut self) -> Option<carrick_core_abi::wait::AcceptedWait> {
         self.owner.as_deref_mut()?.take_accepted_epoll_wait()
     }

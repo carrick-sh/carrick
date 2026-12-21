@@ -8860,6 +8860,8 @@ fn publish_test_carrier_record(
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::GuestGrant,
                     private_file_venue: PrivateFileVenue::OwnerGrant,
+                    host_thread_birth:
+                        carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
                 },
             ))
     });

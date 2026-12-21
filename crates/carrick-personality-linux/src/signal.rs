@@ -273,6 +273,8 @@ pub enum SignalCall {
     PidfdSendSignal,
     /// x86 `pause(2)`: `rt_sigsuspend` with the caller's current mask.
     Pause,
+    /// `restart_syscall(2)`: resumes a stopped sleep or `poll` block, else `EINTR`.
+    RestartSyscall,
     /// The per-process interval timer (#2876).
     Itimer(crate::itimer::ItimerCall),
 }
@@ -541,6 +543,12 @@ pub trait ProcessSignals {
 
     fn take_suspend_mask(&mut self) -> Option<carrick_signal_core::policy::SigBlockMask> {
         None
+    }
+
+    /// Resume a retained `restart_syscall(2)` block (`RestartBlock::Sleep`),
+    /// or return `EINTR` when no block is armed.
+    fn restart_syscall(&mut self) -> Result<SignalOutcome, carrick_syscall_abi::LinuxErrno> {
+        Err(carrick_syscall_abi::LINUX_EINTR)
     }
 
     /// A restored suspend mask can expose a different pending signal at this
@@ -990,6 +998,16 @@ pub fn invoke(call: SignalCall, native: &mut dyn SignalNative<'_>) -> Option<Sig
             }
         }
         SignalCall::Itimer(call) => crate::itimer::invoke(call, native),
+        SignalCall::RestartSyscall => {
+            let outcome = {
+                let signals = native.process_signals()?;
+                signals.restart_syscall()
+            };
+            match outcome {
+                Ok(outcome) => Some(outcome),
+                Err(e) => returned(e.guest_retval(), false),
+            }
+        }
         SignalCall::RtSigtimedwait => {
             let [uthese_ptr, uinfo_ptr, uts_ptr, size, _, _] = args;
             if size != RT_SIGSET_SIZE {

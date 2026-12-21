@@ -2,11 +2,16 @@
 //! Signal and child-exit decisions remain in the shared Linux signal policy.
 extern crate alloc;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use carrick_el1::lock::SpinLock;
-use carrick_el1_abi::{Lifecycle, ThreadLifecyclePage};
-use carrick_personality_linux::signal::{EnqueueOutcome, SignalInbox, StaleTarget};
+use carrick_el1_abi::{JobStopWord, Lifecycle, ThreadLifecyclePage};
+use carrick_personality_linux::signal::{EnqueueOutcome, PendingSignals, SignalInbox, StaleTarget};
 use carrick_sched_core::process::exit::{
     DefaultSignalDisposition, ExitSignalDisposition, ExitSignalSource, ExitSignalState,
+};
+use carrick_sched_core::process::job_control::{
+    BeginStopOutcome, GroupJobControl, JobEffects, JobPhase, JobReach, JobReport, MemberStop,
+    ParkStopOutcome, StopEpoch, StopTicket, UnparkDecision,
 };
 use carrick_sched_core::process::{LinuxSignal, TaskKey};
 use carrick_signal_core::SignalSet;
@@ -17,11 +22,40 @@ use carrick_signal_core::policy::{
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Stable per-thread identity key for [`GroupJobControl`] membership.
+/// Never a `RecordRef`, so rehoming preserves participation across record reuse.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub struct SignalMemberKey(u64);
+
+static NEXT_SIGNAL_MEMBER_KEY: AtomicU64 = AtomicU64::new(1);
+
+impl SignalMemberKey {
+    fn next() -> Self {
+        Self(NEXT_SIGNAL_MEMBER_KEY.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Outcome of dequeueing at a return checkpoint: a signal delivery, a newly
+/// dequeued default stop with its invalidation ticket (`T1`), or an already
+/// owed group stop (`T3`).
+#[derive(Debug)]
+pub enum CheckpointDelivery<T> {
+    Signal(Signal, Option<T>, Action, bool),
+    Stop(StopTicket),
+    OwedStop(StopEpoch),
+}
+
 /// The retained thread control authority supplies the live typed mask.
 pub trait BlockedMaskSource {
     fn blocked_mask(&self) -> SigBlockMask;
 }
 impl BlockedMaskSource for carrick_el1_abi::ThreadControlSlot {
+    fn blocked_mask(&self) -> SigBlockMask {
+        SigBlockMask::blocking_all_of(SignalSet::from_bits(self.blocked().0))
+    }
+}
+impl BlockedMaskSource for carrick_el1_abi::NativePendingCustody<'_> {
     fn blocked_mask(&self) -> SigBlockMask {
         SigBlockMask::blocking_all_of(SignalSet::from_bits(self.blocked().0))
     }
@@ -36,8 +70,6 @@ impl<S: BlockedMaskSource + ?Sized> BlockedMaskSource for Arc<S> {
         (**self).blocked_mask()
     }
 }
-use alloc::vec::Vec;
-use carrick_personality_linux::signal::PendingSignals;
 
 /// Per-member pending signal queues separated by ownership origin (#3981).
 ///
@@ -108,6 +140,166 @@ struct SignalResources<'a, T> {
         carrick_sched_core::RecordRef,
         Weak<NativeSignalProjection<'a, T>>,
     )>,
+    job_control: GroupJobControl<SignalMemberKey>,
+    wanted_members: Vec<SignalMemberKey>,
+}
+
+impl<'a, T> SignalResources<'a, T> {
+    fn member_key_for(&self, record: carrick_sched_core::RecordRef) -> Option<SignalMemberKey> {
+        let index = self
+            .projections
+            .binary_search_by_key(&record, |(current, _)| *current)
+            .ok()?;
+        self.projections[index]
+            .1
+            .upgrade()
+            .map(|projection| projection.member_key)
+    }
+
+    fn sync_job_words(&self) {
+        for (record, weak) in &self.projections {
+            let Some(projection) = weak.upgrade() else {
+                continue;
+            };
+            let word = if self.job_control.reach() != JobReach::Ring {
+                JobStopWord::CLEAR
+            } else {
+                match self.job_control.member_stop(projection.member_key) {
+                    MemberStop::Owed(epoch) => JobStopWord::owed(epoch.raw()),
+                    MemberStop::Parked(_) => JobStopWord::CLEAR,
+                    MemberStop::Clear => {
+                        if self.wanted_members.contains(&projection.member_key) {
+                            let _ = record;
+                            JobStopWord::wanted()
+                        } else {
+                            JobStopWord::CLEAR
+                        }
+                    }
+                }
+            };
+            projection.control.replace_job_stop(word);
+        }
+    }
+
+    fn member_wants_stop(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+    ) -> bool {
+        if self.job_control.reach() != JobReach::Ring
+            || self.job_control.exec_caller().is_some()
+            || self.job_control.phase() == JobPhase::Terminal
+        {
+            return false;
+        }
+        let present = self
+            .inbox
+            .pending()
+            .present()
+            .union(self.member_pending_set(record));
+        let forced = self
+            .forced_faults
+            .iter()
+            .find_map(|(id, signal)| (*id == record).then_some(*signal));
+        let selected =
+            checkpoint_selection(&self.actions, present, forced, blocked, JobReach::Ring);
+        let mut inspect = selected;
+        while let Some(number) = inspect.lowest() {
+            let Some(signal) = Signal::from_number(number) else {
+                break;
+            };
+            if awaits_stop_custody(self.actions.action(signal), signal) {
+                return true;
+            }
+            inspect = inspect.without(signal);
+        }
+        false
+    }
+
+    fn update_wanted_for_all_members(&mut self) {
+        self.wanted_members.clear();
+        if self.job_control.reach() != JobReach::Ring
+            || self.job_control.phase() != JobPhase::Running
+            || self.job_control.exec_caller().is_some()
+        {
+            return;
+        }
+        let mut wanted = Vec::new();
+        for (record, weak) in &self.projections {
+            let Some(projection) = weak.upgrade() else {
+                continue;
+            };
+            let blocked = projection.blocked_mask();
+            if self.member_wants_stop(*record, blocked) {
+                wanted.push(projection.member_key);
+            }
+        }
+        self.wanted_members = wanted;
+    }
+
+    fn clear_wanted_if_requested(&mut self, effects: JobEffects) {
+        if effects.clear_wanted_words {
+            self.wanted_members.clear();
+        }
+    }
+
+    fn apply_generation_side_effects(
+        &mut self,
+        signal: Signal,
+        is_namespace_init: bool,
+    ) -> JobEffects {
+        let Some(linux_signal) = LinuxSignal::for_signal_number(signal.number()).ok() else {
+            return JobEffects::NONE;
+        };
+        if carrick_signal_core::policy::is_stop(signal) {
+            if self.job_control.reach() == JobReach::Ring
+                && is_namespace_init
+                && self.actions.action(signal).disposition == Disposition::Default
+                && carrick_signal_core::policy::is_init_protected_default_signal(signal.number())
+            {
+                return JobEffects::NONE;
+            }
+            let (discard_sigcont, want, effects) =
+                self.job_control.note_stop_generated(linux_signal);
+            if discard_sigcont {
+                let opposing = carrick_signal_core::policy::opposing_job_control_signals(signal);
+                self.discard_from_all_queues(opposing);
+            }
+            let _ = want;
+            effects
+        } else if carrick_signal_core::policy::is_continue(signal) {
+            let (discard_stops, effects) = self.job_control.note_continue_generated();
+            if discard_stops {
+                let opposing = carrick_signal_core::policy::opposing_job_control_signals(signal);
+                self.discard_from_all_queues(opposing);
+            }
+            self.clear_wanted_if_requested(effects);
+            effects
+        } else if signal == Signal::KILL {
+            let effects = self.job_control.note_kill_generated();
+            self.clear_wanted_if_requested(effects);
+            effects
+        } else {
+            JobEffects::NONE
+        }
+    }
+
+    fn discard_from_all_queues(&mut self, selected: SignalSet) {
+        self.inbox.pending_mut().discard(selected);
+        let forced_faults = &self.forced_faults;
+        for (record, pending) in self.member_pending.iter_mut() {
+            let mut safe = selected;
+            for (fault_rec, fault_sig) in forced_faults {
+                if fault_rec == record {
+                    safe = safe.without(*fault_sig);
+                }
+            }
+            pending.private.discard(safe);
+            pending.reserved_process.discard(selected);
+        }
+        self.member_pending
+            .retain(|(_, pending)| !pending.is_empty());
+    }
 }
 
 impl<T> SignalResources<'_, T> {
@@ -280,6 +472,10 @@ impl<'a, T> SignalShared<'a, T> {
         }
         let before = self.summary.swap(present, Ordering::Relaxed);
         publish_summary_delta(before, present);
+        // Publish `native_pending` (above, SeqCst) BEFORE `job_stop` (SeqCst)
+        // so any lock-free reader observing `Wanted` also observes the stop
+        // in `native_pending` (#4261 rev-3 P1-2).
+        resources.sync_job_words();
     }
     fn publish_projection(
         &self,
@@ -321,16 +517,16 @@ fn awaits_stop_custody(action: Action, signal: Signal) -> bool {
 }
 /// The pending signals a return checkpoint may dequeue for one thread: a
 /// pending SIGKILL alone, else its forced fault alone, else every entry
-/// `blocked` admits. Default stops stay pending for the stop owner this lane
-/// does not have yet, so they are never selected (and never owe a return
-/// checkpoint). [`NativeProcessSignals::take_deliverable`] dequeues from this
-/// set and [`NativeProcessSignals::has_return_work`] asks whether it is empty:
-/// one rule for both (#3229).
+/// `blocked` admits. Default stops stay pending while [`JobReach::Deferred`]
+/// and are selectable under [`JobReach::Ring`] (when `exec_caller` is none and
+/// the phase is not `Terminal`). [`NativeProcessSignals::take_deliverable_or_stop`]
+/// and [`NativeProcessSignals::has_return_work`] share this single rule (#3229).
 fn checkpoint_selection(
     actions: &ActionTable,
     present: SignalSet,
     forced: Option<Signal>,
     blocked: SigBlockMask,
+    reach: JobReach,
 ) -> SignalSet {
     let mut selected = if present.contains(Signal::KILL) {
         SignalSet::EMPTY.with(Signal::KILL)
@@ -339,15 +535,17 @@ fn checkpoint_selection(
     } else {
         blocked.select(present)
     };
-    let mut inspect = selected;
-    while let Some(number) = inspect.lowest() {
-        let Some(signal) = Signal::from_number(number) else {
-            break;
-        };
-        if awaits_stop_custody(actions.action(signal), signal) {
-            selected = selected.without(signal);
+    if reach == JobReach::Deferred {
+        let mut inspect = selected;
+        while let Some(number) = inspect.lowest() {
+            let Some(signal) = Signal::from_number(number) else {
+                break;
+            };
+            if awaits_stop_custody(actions.action(signal), signal) {
+                selected = selected.without(signal);
+            }
+            inspect = inspect.without(signal);
         }
-        inspect = inspect.without(signal);
     }
     selected
 }
@@ -357,8 +555,15 @@ fn checkpoint_selection(
 pub struct NativeSignalProjection<'a, T> {
     owner: Weak<SignalShared<'a, T>>,
     control: carrick_el1_abi::NativePendingCustody<'a>,
+    member_key: SignalMemberKey,
 }
 impl<T> NativeSignalProjection<'_, T> {
+    pub fn member_key(&self) -> SignalMemberKey {
+        self.member_key
+    }
+    pub fn blocked_mask(&self) -> SigBlockMask {
+        self.control.blocked_mask()
+    }
     pub fn rehome(&self, record: carrick_sched_core::RecordRef) {
         let Some(owner) = self.owner.upgrade() else {
             return;
@@ -426,6 +631,8 @@ impl<T> NativeForkSignals<T> {
                     member_pending: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
+                    job_control: GroupJobControl::new(JobReach::Deferred),
+                    wanted_members: Vec::new(),
                 },
             )),
         }
@@ -446,18 +653,32 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                     member_pending: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
+                    job_control: GroupJobControl::new(JobReach::Deferred),
+                    wanted_members: Vec::new(),
                 },
             )),
         }
+    }
+    pub fn key(&self) -> TaskKey {
+        self.key
     }
     pub fn project_member(
         &self,
         record: carrick_sched_core::RecordRef,
         control: carrick_el1_abi::NativePendingCustody<'a>,
     ) -> Arc<NativeSignalProjection<'a, T>> {
+        self.project_member_with_reach(record, control).0
+    }
+    pub fn project_member_with_reach(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        control: carrick_el1_abi::NativePendingCustody<'a>,
+    ) -> (Arc<NativeSignalProjection<'a, T>>, MemberStop, JobEffects) {
+        let member_key = SignalMemberKey::next();
         let projection = Arc::new(NativeSignalProjection {
             owner: Arc::downgrade(&self.resources),
             control,
+            member_key,
         });
         let mut resources = self.resources.lock();
         resources
@@ -469,9 +690,201 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         resources
             .projections
             .insert(index, (record, Arc::downgrade(&projection)));
+        let (member_stop, effects) = resources.job_control.member_joined(member_key);
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::Member(record));
-        projection
+        (projection, member_stop, effects)
+    }
+    pub fn set_job_reach(&self, reach: JobReach) -> JobEffects {
+        let mut resources = self.resources.lock();
+        let effects = resources.job_control.set_reach(reach);
+        if effects.sync_non_interrupting {
+            if reach == JobReach::Ring {
+                resources.update_wanted_for_all_members();
+            } else {
+                resources.wanted_members.clear();
+            }
+            resources.sync_job_words();
+        }
+        effects
+    }
+    pub fn job_reach(&self) -> JobReach {
+        self.resources.lock().job_control.reach()
+    }
+    pub fn job_phase(&self) -> JobPhase {
+        self.resources.lock().job_control.phase()
+    }
+    pub fn job_epoch(&self) -> StopEpoch {
+        self.resources.lock().job_control.epoch()
+    }
+    pub fn is_member_parked_in_stop(&self, record: carrick_sched_core::RecordRef) -> bool {
+        let resources = self.resources.lock();
+        let Some(member_key) = resources.member_key_for(record) else {
+            return false;
+        };
+        matches!(
+            resources.job_control.member_stop(member_key),
+            MemberStop::Parked(_)
+        )
+    }
+    pub fn clear_wanted_if_masked(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+    ) {
+        let mut resources = self.resources.lock();
+        if resources.job_control.reach() != JobReach::Ring {
+            return;
+        }
+        let Some(member_key) = resources.member_key_for(record) else {
+            return;
+        };
+        if resources.wanted_members.contains(&member_key)
+            && !resources.member_wants_stop(record, blocked)
+        {
+            resources.wanted_members.retain(|k| *k != member_key);
+            resources.sync_job_words();
+        }
+    }
+    pub fn begin_stop(
+        &self,
+        ticket: StopTicket,
+        group_orphaned: bool,
+    ) -> (BeginStopOutcome, JobEffects) {
+        let mut resources = self.resources.lock();
+        let (outcome, effects) = resources.job_control.begin_stop(ticket, group_orphaned);
+        resources.clear_wanted_if_requested(effects);
+        if matches!(outcome, BeginStopOutcome::Started(_)) {
+            resources.wanted_members.clear();
+        }
+        resources.sync_job_words();
+        (outcome, effects)
+    }
+    pub fn park_member_for_stop(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        epoch: StopEpoch,
+    ) -> (ParkStopOutcome, JobEffects) {
+        let mut resources = self.resources.lock();
+        let Some(member_key) = resources.member_key_for(record) else {
+            return (ParkStopOutcome::Refused, JobEffects::NONE);
+        };
+        let (outcome, effects) = resources.job_control.park_member(member_key, epoch);
+        resources.sync_job_words();
+        (outcome, effects)
+    }
+    pub fn unpark_stop_decision(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        parked_epoch: StopEpoch,
+        terminal_requested: bool,
+    ) -> UnparkDecision {
+        let resources = self.resources.lock();
+        let Some(member_key) = resources.member_key_for(record) else {
+            return if terminal_requested || resources.job_control.phase() == JobPhase::Terminal {
+                UnparkDecision::Retire
+            } else {
+                UnparkDecision::Leave
+            };
+        };
+        let kill_pending = resources
+            .inbox
+            .pending()
+            .present()
+            .union(resources.member_pending_set(record))
+            .contains(Signal::KILL);
+        resources.job_control.unpark_decision(
+            member_key,
+            parked_epoch,
+            terminal_requested,
+            kill_pending,
+        )
+    }
+    pub fn begin_closing_exit(&self) -> JobEffects {
+        let mut resources = self.resources.lock();
+        let effects = resources.job_control.begin_closing_exit();
+        resources.clear_wanted_if_requested(effects);
+        resources.sync_job_words();
+        effects
+    }
+    pub fn begin_closing_exec(&self, caller: carrick_sched_core::RecordRef) -> JobEffects {
+        let mut resources = self.resources.lock();
+        let Some(member_key) = resources.member_key_for(caller) else {
+            return JobEffects::NONE;
+        };
+        let effects = resources.job_control.begin_closing_exec(member_key);
+        resources.clear_wanted_if_requested(effects);
+        resources.sync_job_words();
+        effects
+    }
+    pub fn member_left(&self, record: carrick_sched_core::RecordRef) -> JobEffects {
+        let mut resources = self.resources.lock();
+        let Some(member_key) = resources.member_key_for(record) else {
+            return JobEffects::NONE;
+        };
+        resources.wanted_members.retain(|k| *k != member_key);
+        let effects = resources.job_control.member_left(member_key);
+        resources.sync_job_words();
+        effects
+    }
+    pub fn wait_job_event(
+        &self,
+        include_stopped: bool,
+        include_continued: bool,
+        consume: bool,
+    ) -> Option<JobReport> {
+        self.resources
+            .lock()
+            .job_control
+            .wait_event(include_stopped, include_continued, consume)
+    }
+    /// Whether `stop_wanted()` holds for `tid` (#4261 J3): `JobReach::Ring`
+    /// and either the checkpoint selection contains a default stop or the
+    /// member is `Wanted`/`Owed` for an active stop epoch.
+    pub fn stop_wanted(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        let resources = self.resources.lock();
+        if resources.job_control.reach() != JobReach::Ring
+            || resources.job_control.exec_caller().is_some()
+            || resources.job_control.phase() == JobPhase::Terminal
+        {
+            return false;
+        }
+        if let Some(member_key) = resources.member_key_for(tid) {
+            if matches!(
+                resources.job_control.member_stop(member_key),
+                MemberStop::Owed(_)
+            ) {
+                return true;
+            }
+            if resources.wanted_members.contains(&member_key) {
+                return true;
+            }
+        }
+        let present = resources
+            .inbox
+            .pending()
+            .present()
+            .union(resources.member_pending_set(tid));
+        let mut selected = blocked.select(present);
+        while let Some(number) = selected.lowest() {
+            let Some(signal) = Signal::from_number(number) else {
+                break;
+            };
+            let action = resources.actions.action(signal);
+            let init_protected = is_namespace_init
+                && action.disposition == Disposition::Default
+                && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
+            if !init_protected && awaits_stop_custody(action, signal) {
+                return true;
+            }
+            selected = selected.without(signal);
+        }
+        false
     }
     /// Future rt_sigaction adapters update this authority after wire validation.
     pub fn install_action(
@@ -505,6 +918,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             member_pending.retain(|(_, pending)| !pending.is_empty());
             self.resources
                 .refresh_summary(&resources, ProjectionUpdate::All);
+        } else if carrick_signal_core::policy::is_stop(signal)
+            && resources.job_control.reach() == JobReach::Ring
+        {
+            resources.update_wanted_for_all_members();
+            resources.sync_job_words();
         }
         Ok(old)
     }
@@ -559,6 +977,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     pub fn non_interrupting_signals(&self) -> SignalSet {
         let resources = self.resources.lock();
         let mut set = resources.actions.non_interrupting_signals();
+        // #4261 rev-3 / #4267 oracle: a default SIGCONT interrupts no Ring wait.
+        if resources.job_control.reach() == JobReach::Ring
+            && resources.actions.action(Signal::CONT).disposition == Disposition::Default
+        {
+            set = set.with(Signal::CONT);
+        }
         for (_, signal) in &resources.forced_faults {
             set = set.without(*signal);
         }
@@ -570,15 +994,33 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         signal: Signal,
         info: Option<T>,
     ) -> Result<EnqueueOutcome, StaleTarget> {
+        let (outcome, _effects) = self.enqueue_with_effects(key, signal, info, false)?;
+        Ok(outcome)
+    }
+    pub fn enqueue_with_effects(
+        &self,
+        key: TaskKey,
+        signal: Signal,
+        info: Option<T>,
+        is_namespace_init: bool,
+    ) -> Result<(EnqueueOutcome, JobEffects), StaleTarget> {
         if key != self.key {
             return Err(StaleTarget);
         }
         self.publish_fatal(signal);
         let mut resources = self.resources.lock();
-        let outcome = resources.inbox.enqueue_for(key, signal, info);
+        let effects = resources.apply_generation_side_effects(signal, is_namespace_init);
+        let outcome = resources.inbox.enqueue_for(key, signal, info)?;
+        if carrick_signal_core::policy::is_stop(signal)
+            && resources.job_control.reach() == JobReach::Ring
+            && resources.job_control.phase() == JobPhase::Running
+            && resources.job_control.exec_caller().is_none()
+        {
+            resources.update_wanted_for_all_members();
+        }
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::None);
-        outcome
+        Ok((outcome, effects))
     }
     pub fn enqueue_thread(
         &self,
@@ -586,12 +1028,29 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         signal: Signal,
         info: Option<T>,
     ) -> EnqueueOutcome {
+        self.enqueue_thread_with_effects(tid, signal, info, false).0
+    }
+    pub fn enqueue_thread_with_effects(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        signal: Signal,
+        info: Option<T>,
+        is_namespace_init: bool,
+    ) -> (EnqueueOutcome, JobEffects) {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
+        let effects = res.apply_generation_side_effects(signal, is_namespace_init);
         let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
+        if carrick_signal_core::policy::is_stop(signal)
+            && res.job_control.reach() == JobReach::Ring
+            && res.job_control.phase() == JobPhase::Running
+            && res.job_control.exec_caller().is_none()
+        {
+            res.update_wanted_for_all_members();
+        }
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        outcome
+        (outcome, effects)
     }
     /// Reserve a process-directed external signal on `tid` so the observing
     /// member retains wait-interruption priority without losing the signal if
@@ -602,15 +1061,33 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         signal: Signal,
         info: Option<T>,
     ) -> EnqueueOutcome {
+        self.enqueue_reserved_process_with_effects(tid, signal, info, false)
+            .0
+    }
+    pub fn enqueue_reserved_process_with_effects(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        signal: Signal,
+        info: Option<T>,
+        is_namespace_init: bool,
+    ) -> (EnqueueOutcome, JobEffects) {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
+        let effects = res.apply_generation_side_effects(signal, is_namespace_init);
         let outcome = res
             .member_pending_mut(tid)
             .reserved_process
             .enqueue(signal, info);
+        if carrick_signal_core::policy::is_stop(signal)
+            && res.job_control.reach() == JobReach::Ring
+            && res.job_control.phase() == JobPhase::Running
+            && res.job_control.exec_caller().is_none()
+        {
+            res.update_wanted_for_all_members();
+        }
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        outcome
+        (outcome, effects)
     }
     fn publish_fatal(&self, signal: Signal) {
         if signal == Signal::KILL {
@@ -627,15 +1104,34 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         signal: Signal,
         info: Option<T>,
     ) -> Option<EnqueueOutcome> {
+        let (outcome, _effects) =
+            self.enqueue_thread_unless_ignored_with_effects(tid, signal, info, false)?;
+        Some(outcome)
+    }
+    pub fn enqueue_thread_unless_ignored_with_effects(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        signal: Signal,
+        info: Option<T>,
+        is_namespace_init: bool,
+    ) -> Option<(EnqueueOutcome, JobEffects)> {
         self.publish_fatal(signal);
         let mut res = self.resources.lock();
         if res.actions.action(signal).disposition == Disposition::Ignore {
             return None;
         }
+        let effects = res.apply_generation_side_effects(signal, is_namespace_init);
         let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
+        if carrick_signal_core::policy::is_stop(signal)
+            && res.job_control.reach() == JobReach::Ring
+            && res.job_control.phase() == JobPhase::Running
+            && res.job_control.exec_caller().is_none()
+        {
+            res.update_wanted_for_all_members();
+        }
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        Some(outcome)
+        Some((outcome, effects))
     }
     pub fn pending_set(&self, tid: carrick_sched_core::RecordRef) -> SignalSet {
         let resources = self.resources.lock();
@@ -713,7 +1209,13 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     ) -> bool {
         let resources = self.resources.lock();
         let present = resources.inbox.pending().present().intersect(signals);
-        Self::deliverable_in_present(&resources, present, blocked, is_namespace_init)
+        Self::deliverable_in_present(
+            &resources,
+            present,
+            blocked,
+            is_namespace_init,
+            resources.job_control.reach(),
+        )
     }
     /// Preserve the fatal signal selected at service cancellation even when
     /// another member consumes the pending entry before its ACK arrives.
@@ -787,14 +1289,29 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         let resources = self.resources.lock();
         let member = resources.member_pending_set(tid);
         let present = resources.inbox.pending().present().union(member);
-        Self::deliverable_in_present(&resources, present, blocked, is_namespace_init)
-            || resources.forced_faults.iter().any(|(id, _)| *id == tid)
+        // POSIX defers all non-SIGKILL delivery while stopped in `JobStopPark`.
+        if let Some(member_key) = resources.member_key_for(tid)
+            && matches!(
+                resources.job_control.member_stop(member_key),
+                MemberStop::Parked(_)
+            )
+        {
+            return present.contains(Signal::KILL);
+        }
+        Self::deliverable_in_present(
+            &resources,
+            present,
+            blocked,
+            is_namespace_init,
+            resources.job_control.reach(),
+        ) || resources.forced_faults.iter().any(|(id, _)| *id == tid)
     }
     fn deliverable_in_present(
         resources: &SignalResources<T>,
         present: SignalSet,
         blocked: SigBlockMask,
         is_namespace_init: bool,
+        reach: JobReach,
     ) -> bool {
         let mut selected = blocked.select(present);
         while let Some(number) = selected.lowest() {
@@ -805,7 +1322,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let init_protected = is_namespace_init
                 && action.disposition == Disposition::Default
                 && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
+            let non_interrupting_cont = reach == JobReach::Ring
+                && action.disposition == Disposition::Default
+                && carrick_signal_core::policy::is_continue(signal);
             if !init_protected
+                && !non_interrupting_cont
                 && carrick_signal_core::policy::action_interrupts_wait(signal, action)
                 && !awaits_stop_custody(action, signal)
             {
@@ -829,6 +1350,18 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         blocked: SigBlockMask,
     ) -> bool {
         let resources = self.resources.lock();
+        let reach = resources.job_control.reach();
+        if reach == JobReach::Ring
+            && let Some(member_key) = resources.member_key_for(tid)
+            && matches!(
+                resources.job_control.member_stop(member_key),
+                MemberStop::Owed(_)
+            )
+            && resources.job_control.phase().is_stopping_or_stopped()
+            && resources.job_control.exec_caller().is_none()
+        {
+            return true;
+        }
         let present = resources
             .inbox
             .pending()
@@ -838,9 +1371,23 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .forced_faults
             .iter()
             .find_map(|(id, signal)| (*id == tid).then_some(*signal));
-        checkpoint_selection(&resources.actions, present, forced, blocked)
-            .lowest()
-            .is_some()
+        let effective_reach = if reach == JobReach::Ring
+            && resources.job_control.exec_caller().is_none()
+            && resources.job_control.phase() != JobPhase::Terminal
+        {
+            JobReach::Ring
+        } else {
+            JobReach::Deferred
+        };
+        checkpoint_selection(
+            &resources.actions,
+            present,
+            forced,
+            blocked,
+            effective_reach,
+        )
+        .lowest()
+        .is_some()
     }
     pub fn take_deliverable(
         &self,
@@ -856,8 +1403,26 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         blocked: SigBlockMask,
         is_namespace_init: bool,
     ) -> Option<(Signal, Option<T>, Action, bool)> {
+        match self.take_checkpoint_delivery(tid, blocked, is_namespace_init)? {
+            CheckpointDelivery::Signal(sig, info, action, forced) => {
+                Some((sig, info, action, forced))
+            }
+            CheckpointDelivery::Stop(_) | CheckpointDelivery::OwedStop(_) => None,
+        }
+    }
+    /// Single return-checkpoint dequeue rule (C0):
+    /// `SIGKILL` -> forced fault -> owed group stop -> unblocked signal
+    /// (including default stop when `JobReach::Ring`, `exec_caller.is_none()`,
+    /// and `phase != Terminal`).
+    pub fn take_checkpoint_delivery(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> Option<CheckpointDelivery<T>> {
         loop {
             let mut resources = self.resources.lock();
+            let member_key = resources.member_key_for(tid);
             let mut member_pending = resources.take_member_pending(tid);
             let forced = resources
                 .forced_faults
@@ -868,10 +1433,33 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .pending()
                 .present()
                 .union(member_pending.present());
-            // This lane has no process stop/wait-event custody yet; the
-            // selection preserves default stops for that owner instead of
-            // consuming a silent no-op.
-            let unblocked = checkpoint_selection(&resources.actions, present, forced, blocked);
+            let reach = resources.job_control.reach();
+            let effective_reach = if reach == JobReach::Ring
+                && resources.job_control.exec_caller().is_none()
+                && resources.job_control.phase() != JobPhase::Terminal
+            {
+                JobReach::Ring
+            } else {
+                JobReach::Deferred
+            };
+            let unblocked = checkpoint_selection(
+                &resources.actions,
+                present,
+                forced,
+                blocked,
+                effective_reach,
+            );
+            // C0: owed group stop runs after SIGKILL and forced faults, before ordinary signals.
+            if effective_reach == JobReach::Ring
+                && !present.contains(Signal::KILL)
+                && forced.is_none()
+                && let Some(key) = member_key
+                && let MemberStop::Owed(epoch) = resources.job_control.member_stop(key)
+                && resources.job_control.phase().is_stopping_or_stopped()
+            {
+                resources.restore_member_pending(tid, member_pending);
+                return Some(CheckpointDelivery::OwedStop(epoch));
+            }
             let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), unblocked);
             resources.restore_member_pending(tid, member_pending);
             self.resources
@@ -899,11 +1487,28 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             {
                 continue;
             }
+            if effective_reach == JobReach::Ring && awaits_stop_custody(action, signal) {
+                resources.update_wanted_for_all_members();
+                resources.sync_job_words();
+                if let Ok(linux_signal) = LinuxSignal::for_signal_number(signal.number()) {
+                    let invalidation = resources.job_control.generation_for_dequeue(linux_signal);
+                    return Some(CheckpointDelivery::Stop(StopTicket {
+                        signal: linux_signal,
+                        invalidation,
+                    }));
+                }
+                continue;
+            }
             resources.actions.prepare_delivery(
                 signal,
                 &mut carrick_signal_core::policy::MaskState::new(blocked),
             );
-            return Some((signal, delivery.entry.info, action, forced));
+            return Some(CheckpointDelivery::Signal(
+                signal,
+                delivery.entry.info,
+                action,
+                forced,
+            ));
         }
     }
     pub fn take_timedwait(
@@ -962,6 +1567,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         res.forced_faults.retain(|(record, _)| *record == survivor);
         res.projections
             .retain(|(record, projection)| *record == survivor && projection.strong_count() != 0);
+        if let Some(survivor_key) = res.member_key_for(survivor) {
+            let old_caller = res.job_control.exec_caller().unwrap_or(survivor_key);
+            let _ = res.job_control.exec_committed(old_caller, survivor_key);
+        }
+        res.update_wanted_for_all_members();
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(survivor));
     }
