@@ -11241,3 +11241,50 @@ fn mounted_static_x86_proc_syscall_reports_futex_and_pipe_read_threads() {
         String::from_utf8_lossy(&guest.stderr)
     );
 }
+
+/// #4269 P0-1: `/proc/<pid>/syscall` enforces ptrace-attach realcreds access
+/// (`EACCES` across uid boundaries, same-uid sibling allowed) and reports
+/// mode `0o400` owned by the target's `euid:egid`.
+#[test]
+fn mounted_static_x86_proc_syscall_access_enforces_realcreds_and_mode_0400() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("proc-syscall-access");
+    compile_assembly_with_flags(
+        "x86_proc_syscall_access.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    // Running the native oracle requires uid 0 to call setresuid/setresgid.
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let native = clean_command(&elf)
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("run native proc-syscall-access oracle");
+        assert_eq!(
+            (native.status.code(), native.stdout.as_slice()),
+            (Some(7), b"proc_syscall_access=ok\n".as_slice()),
+            "native oracle failed: status={:?} stdout={} stderr={}",
+            native.status,
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+    }
+
+    let guest = run_mounted_binary(&elf, "proc-syscall-access", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (Some(7), b"proc_syscall_access=ok\n".as_slice()),
+        "guest /proc/<pid>/syscall access check mismatch: status={:?} stdout={} stderr={}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}

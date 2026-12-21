@@ -10732,4 +10732,261 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn native_and_task_proc_syscall_scope_to_caller_container_namespace() {
+        use carrick_kernel_arena::arena::KernelArena;
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        use carrick_sched_core::{
+            AffinitySource, CarrierZoneWake, ParkedContextWords, ShortLockSpin, ThreadIdentity,
+            ZoneNamespaceIds, ZoneTables,
+        };
+        use std::collections::HashMap;
+        use std::num::NonZeroU32;
+
+        struct MappedCarrierZone {
+            zone: carrick_test_support::ZeroedBox<ZoneTables<ParkedContextWords>>,
+            visible: HashMap<(u64, u64), ZoneNamespaceIds>,
+        }
+        impl CarrierZoneWake<ParkedContextWords> for MappedCarrierZone {
+            fn zone(&self) -> &ZoneTables<ParkedContextWords> {
+                &self.zone
+            }
+            fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
+            fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                None
+            }
+            fn record_namespace_ids(
+                &self,
+                control_slot: u64,
+                lifecycle_page: u64,
+            ) -> Option<ZoneNamespaceIds> {
+                self.visible.get(&(control_slot, lifecycle_page)).copied()
+            }
+        }
+
+        let arena = Box::leak(Box::new(KernelArena::create().expect("test kernel arena")));
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let mut fixture = fixture_with_owner(
+            SyscallDispatcher::with_rootfs(rootfs),
+            Some(lower),
+            |context| context.kernel().ipc().unwrap(),
+        );
+        let alpha_ctx = fixture.dispatcher.capture_one_task_context().unwrap();
+        let kernel = Arc::clone(alpha_ctx.kernel());
+        let alpha = alpha_ctx.container();
+        if alpha.pid_region().is_none() {
+            alpha
+                .install_pid_ns(
+                    crate::namespace::pid::NsSharedRegion::allocate(arena)
+                        .expect("alpha pid namespace"),
+                )
+                .expect("install alpha pid namespace");
+        }
+        let alpha_resources = super::super::resources::HostRootResources::capture(&alpha_ctx);
+
+        let beta = Arc::new(crate::kernel::Container::new(
+            crate::kernel::LaunchContext::unmanaged(crate::kernel::RunId::new("beta-p02")),
+        ));
+        beta.install_pid_ns(
+            crate::namespace::pid::NsSharedRegion::allocate(arena).expect("beta pid namespace"),
+        )
+        .expect("install beta pid namespace");
+        let beta_ctx = kernel
+            .prepare_container_root(
+                carrick_hal::ThreadId::synthetic_for_tests(4_290),
+                None,
+                "beta-init".to_owned(),
+                Arc::clone(&beta),
+                None,
+            )
+            .expect("prepare beta root")
+            .commit()
+            .expect("commit beta root");
+
+        let alpha_tid = u64::try_from(alpha_ctx.thread().key().tid.raw()).unwrap();
+        let alpha_serial = alpha_ctx.thread().key().serial.raw();
+        let alpha_mm = alpha_ctx.shared().mm().id().raw();
+        let beta_tid = u64::try_from(beta_ctx.thread().key().tid.raw()).unwrap();
+        let beta_serial = beta_ctx.thread().key().serial.raw();
+        let beta_mm = beta_ctx.shared().mm().id().raw();
+        assert_ne!(alpha_tid, beta_tid);
+        assert_ne!(alpha_mm, beta_mm);
+
+        // SAFETY: zero is the valid empty state of ZoneTables.
+        let zone = unsafe {
+            carrick_test_support::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
+        };
+        let mut visible = HashMap::new();
+        let make_id = |mm: u64, tid: u64, serial: u64, ctl: u64, page: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm,
+            file_table: 0,
+            generation: 1,
+            affinity_source: AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: page,
+            control_slot: ctl,
+        };
+        let vis = |id: u32| ZoneNamespaceIds {
+            member: NonZeroU32::new(id).unwrap(),
+            group: NonZeroU32::new(id),
+        };
+        let park_futex = |mm: u64,
+                          tid: u64,
+                          serial: u64,
+                          ctl: u64,
+                          page: u64,
+                          nr: u64,
+                          a0: u64,
+                          a1: u64,
+                          sp: u64,
+                          pc: u64| {
+            let id = zone
+                .alloc_record(make_id(mm, tid, serial, ctl, page))
+                .expect("alloc zone record");
+            let bucket = ZoneTables::bucket_of(mm, a0);
+            let guard = zone.lock(bucket, &ShortLockSpin).expect("bucket");
+            // SAFETY: exclusively owned unpublished record before park publication.
+            unsafe {
+                let ctx = zone.record(id).ctx_mut();
+                let mut words = ParkedContextWords::ZERO;
+                words.frame[..15].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nr, 0, 0, a1, a0]);
+                words.frame[15] = pc;
+                words.frame[18] = sp;
+                *ctx = words;
+            }
+            let seq = zone.next_seq(id);
+            zone.enqueue(&guard, id, seq, mm, a0, u32::MAX, 0)
+                .expect("enqueue");
+            zone.publish_park(id, seq);
+            drop(guard);
+            zone.record_ref(id)
+        };
+
+        // Allocate Beta's init (visible pid 1) FIRST so any unscoped scan hits Beta before Alpha.
+        let beta_ref = park_futex(
+            beta_mm,
+            beta_tid,
+            beta_serial,
+            0x2010,
+            0x3010,
+            0,
+            0x2222,
+            0x1,
+            0x7f00_2000,
+            0x40_2000,
+        );
+        visible.insert((0x2010, 0x3010), vis(1));
+
+        // Allocate Alpha's init (visible pid 1) SECOND.
+        let alpha_ref = park_futex(
+            alpha_mm,
+            alpha_tid,
+            alpha_serial,
+            0x1010,
+            0x3020,
+            202,
+            0x1111,
+            0x80,
+            0x7f00_1000,
+            0x40_1000,
+        );
+        visible.insert((0x1010, 0x3020), vis(1));
+
+        // Allocate a Beta-only child (visible pid 42) that does not exist in Alpha.
+        let beta_child_key = ObjectWaitKey::new(42, 1).expect("beta child key");
+        zone.bind_object_wait(beta_child_key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .expect("bind beta child");
+        let beta_child_guard = zone
+            .object_wait(beta_child_key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("lock beta child");
+        let beta_child_id = zone
+            .alloc_record(make_id(beta_mm + 1, 9042, 9042, 0x2042, 0x3042))
+            .expect("alloc beta child");
+        visible.insert((0x2042, 0x3042), vis(42));
+        // SAFETY: exclusively owned unpublished record before park publication.
+        unsafe {
+            let ctx = zone.record(beta_child_id).ctx_mut();
+            let mut words = ParkedContextWords::ZERO;
+            words.frame[..15]
+                .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 35, 0, 0, 0, 0x3333]);
+            words.frame[15] = 0x40_3000;
+            words.frame[18] = 0x7f00_3000;
+            *ctx = words;
+        }
+        beta_child_guard
+            .park(
+                beta_child_guard.snapshot(),
+                beta_child_id,
+                OperationToken::new(42, 2).expect("token"),
+            )
+            .expect("park beta child");
+        drop(beta_child_guard);
+
+        let carrier = Arc::new(MappedCarrierZone { zone, visible });
+        assert!(fixture.owner.bind_carrier_zone(carrier).is_ok());
+
+        let open_native = |waiter: Option<carrick_el1_abi::RecordRef>, path: &[u8]| {
+            let mut open_rec = record(
+                fixture.table,
+                HostFileOp::Openat,
+                FDCWD,
+                [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+                path,
+                0,
+            );
+            fixture
+                .dispatcher
+                .serve_host_root_file(&alpha_resources, &mut open_rec, waiter)
+                .expect("serve openat");
+            let fd = host_file::reply(&open_rec).expect("open reply").result;
+            if fd < 0 {
+                return Err(fd);
+            }
+            let mut read_rec = record(fixture.table, HostFileOp::Read, fd as i32, [0; 4], &[], 256);
+            fixture
+                .dispatcher
+                .serve_host_root_file(&alpha_resources, &mut read_rec, waiter)
+                .expect("serve read");
+            let reply = host_file::reply(&read_rec).expect("read reply");
+            assert_eq!(reply.result as usize, reply.output.len());
+            Ok(String::from_utf8(reply.output.to_vec()).expect("utf-8"))
+        };
+
+        // Alpha's /proc/1/syscall must be Alpha's init (202), never Beta's (0).
+        assert_eq!(
+            open_native(Some(alpha_ref), b"/proc/1/syscall"),
+            Ok("202 0x1111 0x80 0x0 0x0 0x0 0x0 0x7f001000 0x401000\n".to_owned())
+        );
+        // Beta's /proc/1/syscall must be Beta's init (0), never Alpha's (202).
+        assert_eq!(
+            open_native(Some(beta_ref), b"/proc/1/syscall"),
+            Ok("0 0x2222 0x1 0x0 0x0 0x0 0x0 0x7f002000 0x402000\n".to_owned())
+        );
+        // Beta-only pid 42 must not be visible from Alpha on either Native or Task sink.
+        assert_eq!(
+            open_native(Some(alpha_ref), b"/proc/42/syscall"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval())
+        );
+        // Without a caller waiter, OpenSink::Native must fail closed (never first-container fallback).
+        assert_eq!(
+            open_native(None, b"/proc/1/syscall"),
+            Err(carrick_abi::LINUX_ENOENT.guest_retval())
+        );
+        assert_eq!(
+            root_openat(
+                &mut fixture.dispatcher,
+                b"/proc/42/syscall\0",
+                carrick_abi::LINUX_O_RDONLY
+            ),
+            carrick_abi::LINUX_ENOENT.guest_retval()
+        );
+    }
 }
