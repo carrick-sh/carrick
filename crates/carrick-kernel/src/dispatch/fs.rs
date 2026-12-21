@@ -427,6 +427,11 @@ pub(super) fn gather_bounded_iovec_bytes_from(
                 }));
             }
             Err(_) => {
+                if let Ok(prefix) = memory.read_bytes_prefix(iovec.iov_base, len)
+                    && !prefix.is_empty()
+                {
+                    bytes.extend_from_slice(&prefix);
+                }
                 faulted = true;
                 break;
             }

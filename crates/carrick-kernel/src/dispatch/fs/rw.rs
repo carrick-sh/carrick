@@ -5596,17 +5596,20 @@ impl<'a> FsView<'a> {
                             *suspension,
                         ));
                     }
-                    Err(_) => {
-                        // Bytes already written are already visible in the
-                        // file, so reporting EFAULT here would both lose the
-                        // count Linux returns AND leave the guest believing
-                        // nothing was written. Report the short count instead;
-                        // EFAULT is correct only when nothing moved.
-                        if total > 0 {
-                            return Ok(DispatchOutcome::returned_len_or_errno(total));
+                    Err(_) => match (*cx.memory).read_bytes_prefix(iov_base, iov_len) {
+                        Ok(prefix) if !prefix.is_empty() => prefix,
+                        _ => {
+                            // Bytes already written are already visible in the
+                            // file, so reporting EFAULT here would both lose the
+                            // count Linux returns AND leave the guest believing
+                            // nothing was written. Report the short count instead;
+                            // EFAULT is correct only when nothing moved.
+                            if total > 0 {
+                                return Ok(DispatchOutcome::returned_len_or_errno(total));
+                            }
+                            return Ok(DispatchOutcome::errno(LINUX_EFAULT));
                         }
-                        return Ok(DispatchOutcome::errno(LINUX_EFAULT));
-                    }
+                    },
                 }
             };
             // Preserve this before any destination arm takes ownership of
@@ -5941,6 +5944,11 @@ impl<'a> FsView<'a> {
                 }
                 self.apply_file_writeback(writeback);
                 if let DispatchOutcome::BlockingWrite(write) = outcome {
+                    let next_iovec = if current_iovec_len < iov_len {
+                        iovecs.len()
+                    } else {
+                        iovec_index + 1
+                    };
                     return self.stage_writev_blocking_tail_from(
                         cx,
                         target,
@@ -5949,7 +5957,7 @@ impl<'a> FsView<'a> {
                         write,
                         current_iovec_len,
                         Vec::new(),
-                        iovec_index + 1,
+                        next_iovec,
                         total,
                     );
                 }
@@ -5992,6 +6000,9 @@ impl<'a> FsView<'a> {
                     total = total
                         .checked_add(value as usize)
                         .ok_or(DispatchError::LengthTooLarge(u64::MAX))?;
+                    if (value as usize) < iov_len {
+                        return Ok(DispatchOutcome::returned_len_or_errno(total));
+                    }
                 }
                 other => return Ok(other),
             }
