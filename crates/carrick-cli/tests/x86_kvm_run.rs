@@ -9505,7 +9505,12 @@ fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&Over
         String::from_utf8_lossy(&native.stderr)
     );
 
-    let census_dir = dir.path().join("census");
+    // The carrier fsyncs its census before it exits. That is evidence this
+    // harness asks for, not a cost of the run, and on a disk it takes as long
+    // as every other writer's journal commit: 66 ms was seen beside a cargo
+    // build. On tmpfs an fsync does not wait.
+    let memory = tempfile::tempdir_in("/dev/shm").expect("a tmpfs at /dev/shm");
+    let census_dir = memory.path().join("census");
     let budget = budget.filter(|_| !using_soft_vcpu());
     let (guest, timing) = match budget {
         Some(budget) => {

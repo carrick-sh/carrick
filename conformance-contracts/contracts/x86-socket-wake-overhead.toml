@@ -36,8 +36,11 @@ that phase than on the quiet calibration host, and c how much more CPU time. d
 covers a slower CPU, a busy one, and load that comes and goes during the run; c
 covers a slower CPU only.
 
+The carrier's census goes to tmpfs. The carrier fsyncs it before exit, and on a
+disk that waits for other processes' writes, which neither d nor c measures.
+
 The boot CPU bound sits between two measured populations on a debug carrier:
-54 to 67 ms, quiet, under 16 CPU hogs and in the parallel test lane, against 195
+51 to 68 ms, quiet, under 16 CPU hogs and in the parallel test lane, against 195
 to 238 ms before the image-reference grammar stopped compiling Unicode classes
 at every start. fill_row_f's budgets are ceilings on a cost already known to be
 pathological, about 200x native (#4325); they are not an accepted ratio.
