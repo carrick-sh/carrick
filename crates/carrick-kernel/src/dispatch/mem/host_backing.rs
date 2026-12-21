@@ -14,15 +14,16 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SourceKey {
-    Description(usize),
+    Description(usize, bool),
     Image(usize, u64),
 }
 impl SourceKey {
-    fn of(source: &PrivateFileBacking) -> Self {
+    fn of(source: &PrivateFileBacking, shared_window: bool) -> Self {
         match source {
-            PrivateFileBacking::Description(reference) => {
-                Self::Description(std::ptr::from_ref(reference.description()) as usize)
-            }
+            PrivateFileBacking::Description(reference) => Self::Description(
+                std::ptr::from_ref(reference.description()) as usize,
+                shared_window,
+            ),
             PrivateFileBacking::LoadedImage {
                 initialized_offset,
                 bytes,
@@ -34,6 +35,7 @@ struct Record {
     key: SourceKey,
     label: String,
     source: PrivateFileBacking,
+    shared_window: bool,
     custody: Arc<HostBackingCustody>,
     handle: NonZeroU64,
 }
@@ -65,8 +67,25 @@ impl HostBackingCustody {
         source: PrivateFileBacking,
         label: String,
     ) -> Option<HostBackingLease> {
+        self.retain_labeled_source_kind(source, label, false)
+    }
+
+    pub(super) fn retain_labeled_shared_window(
+        self: &Arc<Self>,
+        source: PrivateFileBacking,
+        label: String,
+    ) -> Option<HostBackingLease> {
+        self.retain_labeled_source_kind(source, label, true)
+    }
+
+    fn retain_labeled_source_kind(
+        self: &Arc<Self>,
+        source: PrivateFileBacking,
+        label: String,
+        shared_window: bool,
+    ) -> Option<HostBackingLease> {
         let mut state = self.state.lock();
-        let key = SourceKey::of(&source);
+        let key = SourceKey::of(&source, shared_window);
         if let Some(record) = state.sources.get(&key).and_then(Weak::upgrade) {
             return Some(HostBackingLease(record));
         }
@@ -81,6 +100,7 @@ impl HostBackingCustody {
             key,
             label,
             source,
+            shared_window,
             custody: Arc::clone(self),
             handle,
         });
@@ -105,9 +125,10 @@ impl HostBackingCustody {
                 .ok()?,
         )?;
         let record = Arc::new(Record {
-            key: SourceKey::of(&source),
+            key: SourceKey::of(&source, false),
             label,
             source,
+            shared_window: false,
             custody: Arc::clone(self),
             handle,
         });
@@ -191,6 +212,9 @@ impl carrick_hal::fork_stock::HostBackingRetention for HostBackingLease {
                 _ => None,
             })
             .flatten()
+    }
+    fn is_shared_window(&self) -> bool {
+        self.0.shared_window
     }
     fn host_file_metadata(&self) -> Option<carrick_hal::fork_stock::HostFileMetadata> {
         let PrivateFileBacking::Description(reference) = &self.0.source else {

@@ -1864,8 +1864,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         &mut self,
         mm: &Mm,
         address: UserVa,
-    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
-    {
+    ) -> Result<Option<carrick_core_abi::SharedFutexClass>, NativeProcessError> {
         // The neutral MM owner authenticates the mapping; ISA code supplies
         // only its portal, the authenticated MM handle and current worker, as
         // for every other MM service.

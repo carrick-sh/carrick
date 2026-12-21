@@ -173,7 +173,7 @@ impl<C: ThreadCpu, U: UserWord> Adapter<'_, '_, '_, C, U> {
                 }
             }
         };
-        class.queue_key(mm, address)
+        carrick_personality_linux::sched::shared_futex_queue_key(class, mm, address)
     }
 }
 impl<C: ThreadCpu, U: UserWord> FutexVenue for Adapter<'_, '_, '_, C, U> {

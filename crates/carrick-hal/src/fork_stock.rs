@@ -116,6 +116,11 @@ pub trait HostBackingRetention: Send + Sync {
     fn host_file(&self) -> Option<std::os::fd::OwnedFd> {
         None
     }
+    /// Whether this retained source represents a live `MAP_SHARED` window
+    /// rather than a private copy-on-write byte source.
+    fn is_shared_window(&self) -> bool {
+        false
+    }
     /// Device, inode, and byte length read directly via `fstat` without
     /// duplicating the descriptor (#2975 Codex P0 #4).
     fn host_file_metadata(&self) -> Option<HostFileMetadata> {

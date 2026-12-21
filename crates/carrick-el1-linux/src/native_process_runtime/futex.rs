@@ -157,7 +157,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         address: UserVa,
     ) -> Option<carrick_sched_core::FutexQueueKey> {
         if self.shared {
-            self.resolved_class?.queue_key(mm, address)
+            carrick_personality_linux::sched::shared_futex_queue_key(
+                self.resolved_class?,
+                mm,
+                address,
+            )
         } else {
             let key = MmFutexKey::private(address)?;
             Some(carrick_sched_core::FutexQueueKey::Mm {

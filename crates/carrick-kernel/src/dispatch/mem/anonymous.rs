@@ -1396,37 +1396,88 @@ impl MemState {
                         boundaries.push(source.end.min(end));
                     }
                 }
+                if crate::el1_zone::shared_futex_enabled()
+                    && vma.provenance == VmaBackingProvenance::SharedFile
+                {
+                    for source in &self.shared_file_alias_maps {
+                        let s_start = source.range.start().raw();
+                        let s_end = source.range.end().raw();
+                        if source.mapping.is_some() && s_start < end && s_end > start {
+                            boundaries.push(s_start.max(start));
+                            boundaries.push(s_end.min(end));
+                        }
+                    }
+                }
                 boundaries.sort_unstable();
                 boundaries.dedup();
                 for span in boundaries.windows(2) {
-                    let backing = self
-                        .root_file_source(&root, span[0], span[1])
-                        .map(|source| {
-                            let lease = self
-                                .host_backing_custody
-                                .retain_labeled_source(source.backing.clone(), vma.path.clone())
-                                .unwrap_or_else(|| {
-                                    broken_root(
-                                        "retained file source capacity",
-                                        Refusal::MetadataRequired,
-                                    )
-                                });
-                            let offset = source
-                                .offset
-                                .checked_add(span[0] - source.start)
-                                .unwrap_or_else(|| {
-                                    broken_root("retained file source offset", Refusal::Invalid)
-                                });
-                            let identity = lease.identity(offset);
-                            backing_leases.push(lease);
-                            identity
-                        });
+                    let mut flags = opaque_flags(vma, self);
+                    let mut source_object = None;
+                    let backing = if let Some(source) =
+                        self.root_file_source(&root, span[0], span[1])
+                    {
+                        let lease = self
+                            .host_backing_custody
+                            .retain_labeled_source(source.backing.clone(), vma.path.clone())
+                            .unwrap_or_else(|| {
+                                broken_root(
+                                    "retained file source capacity",
+                                    Refusal::MetadataRequired,
+                                )
+                            });
+                        let offset = source
+                            .offset
+                            .checked_add(span[0] - source.start)
+                            .unwrap_or_else(|| {
+                                broken_root("retained file source offset", Refusal::Invalid)
+                            });
+                        let identity = lease.identity(offset);
+                        backing_leases.push(lease);
+                        Some(identity)
+                    } else if crate::el1_zone::shared_futex_enabled()
+                        && vma.provenance == VmaBackingProvenance::SharedFile
+                        && let Some(source) = self.shared_file_alias_maps.iter().find(|source| {
+                            source.mapping.is_some()
+                                && source.range.start().raw() <= span[0]
+                                && source.range.end().raw() >= span[1]
+                        })
+                        && let Some(mapping) = source.mapping.clone()
+                    {
+                        let lease = self
+                            .host_backing_custody
+                            .retain_labeled_shared_window(
+                                PrivateFileBacking::Description(mapping),
+                                vma.path.clone(),
+                            )
+                            .unwrap_or_else(|| {
+                                broken_root(
+                                    "retained shared window capacity",
+                                    Refusal::MetadataRequired,
+                                )
+                            });
+                        let offset = source
+                            .row_file_offset
+                            .checked_add(span[0] - source.range.start().raw())
+                            .unwrap_or_else(|| {
+                                broken_root("retained shared window offset", Refusal::Invalid)
+                            });
+                        let identity = lease.identity(offset);
+                        source_object = crate::dispatch::native_files::host_file_object_identity(
+                            &source.description,
+                        );
+                        flags = flags.union(ReservationNodeFlags::SHARED_WINDOW);
+                        backing_leases.push(lease);
+                        Some(identity)
+                    } else {
+                        None
+                    };
                     rows.push((
                         span[0],
                         span[1],
                         protection(vma.read, vma.write, vma.execute),
-                        opaque_flags(vma, self),
+                        flags,
                         backing,
+                        source_object,
                     ));
                 }
             }
@@ -1472,6 +1523,7 @@ impl MemState {
                                         .advance(piece_start - mapping.range.start())
                                         .ok_or(Refusal::Invalid)?,
                                 ),
+                                None,
                             ));
                         }
                     }
@@ -1480,13 +1532,16 @@ impl MemState {
             for &(segment_start, segment_end) in &segments {
                 model.retire_opaque(reservation_range(segment_start, segment_end)?)?;
             }
-            for (row_start, row_end, prot, flags, backing) in rows {
+            for (row_start, row_end, prot, flags, backing, source_object) in rows {
                 model.insert_opaque_backed(
                     reservation_range(row_start, row_end)?,
                     prot,
                     flags,
                     backing,
                 )?;
+                if let (Some(backing), Some(object)) = (backing, source_object) {
+                    model.record_source_object(backing, object)?;
+                }
             }
             Ok(())
         })
