@@ -711,6 +711,10 @@ impl<'a> MemView<'a> {
                             continue;
                         }
                         if step.action == Action::DiscardPrivateAnonymous {
+                            // Before the old bytes go: a sibling's copyout
+                            // that lands from here on is not discarded.
+                            let untouched =
+                                cx.memory.claim_untouched(segment.start, segment_len);
                             let discarded = match cx.memory.discard_private_anonymous(segment.start, segment_len) {
                                 Ok(discarded) => discarded,
                                 Err(carrick_guest_mem::RepointPrivateError::Clean(_)) => {
@@ -733,8 +737,6 @@ impl<'a> MemView<'a> {
                                     return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
                                 }
                             }
-                        }
-                        if step.action == Action::DiscardPrivateAnonymous {
                             this.mark_range_nonresident(segment.start, segment_len as u64);
                             // Discarding the pages puts them back where a fresh
                             // anonymous mapping starts: not resident, and resident
@@ -748,7 +750,10 @@ impl<'a> MemView<'a> {
                                     .memory
                                     .resident_pages(GuestVa::new(segment.start), 1, this.linux_page_size())
                                     .is_none()
-                                && cx.memory.protect_range(segment.start, segment_len, 0).is_ok()
+                                && cx
+                                    .memory
+                                    .hide_untouched_private_range(untouched)
+                                    .is_ok()
                             {
                                 // This mapping stays readable; its next
                                 // first-touch publication must restore the

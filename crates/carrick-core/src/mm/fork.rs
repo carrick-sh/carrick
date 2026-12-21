@@ -845,29 +845,26 @@ pub fn policy<B: OwnerForkMmu, P: MappingInheritancePolicy>(
 }
 
 /// What a fork child inherits for an absent, untagged terminal
-/// ([`OwnerForkMmu::is_absent_unowned`]) of its parent (#3415).
+/// ([`OwnerForkMmu::is_absent_unowned`] and not
+/// [`OwnerForkMmu::is_reservation_placeholder`]) of its parent (#3415).
 ///
 /// Such a word is invalid and carries no EL1 custody, yet it may retain an
-/// output: on a host-owned stage-1 (soft-a64) the parent's host arms every
-/// untouched page of a fresh anonymous mapping that way (and seals its
-/// shared aperture so), keeping the identity frame that only the parent's
-/// own host first touch republishes. A native child has no host process
-/// and no custody of that frame, so copied as it is the word reached the
-/// child's fault supply with nothing to publish: a private page's first
-/// store died with SIGSEGV, a shared page's ended the run. Linux gives each
-/// process of a private mapping its own page, and both processes of a
-/// shared mapping the same page (fork(2), mmap(2)).
+/// output: on a host-owned stage-1 (soft-a64) the parent's host invalidates
+/// a page by clearing only VALID (`mprotect(PROT_NONE)`, first-touch arming,
+/// a sealed window), and only its own later edit republishes the identity
+/// frame. The word alone does not say whether that frame holds the parent's
+/// bytes. A page nothing stored to is a placeholder and never gets here, so
+/// what a child may do with any other word follows from its mapping alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AbsentInheritance {
-    /// Outside every mapping (an untouched `[heap]` or host-mapped page),
-    /// inside a shared mapping with a host source, or in the control window:
-    /// the child keeps the word as it is.
+    /// The child keeps the word as it is. Inside a private mapping the page
+    /// may hold bytes the parent stored before it became inaccessible, which
+    /// fork(2) gives the child copy-on-write: with nothing to read them from,
+    /// the child's `mprotect` or first touch there is refused, never served
+    /// zeros (#4317 serves it). Likewise outside every mapping (an untouched
+    /// `[heap]` or host-mapped page), inside a shared mapping with a host
+    /// source, and in the control window.
     Kept,
-    /// Wholly inside mappings the child does not share with its parent
-    /// ([`Policy::Private`], [`Policy::Omit`], [`Policy::Wipe`]): the child
-    /// gets no terminal there, and its own reservation supplies the page on
-    /// first touch (zero fill, or a private file's source bytes).
-    OwnFirstTouch,
     /// Wholly inside one shared mapping ([`Policy::Keep`]) with no host
     /// source, whose pages are its parent's own outputs: the child shares
     /// the frame, published with the mapping's protection under shared
@@ -880,9 +877,8 @@ enum AbsentInheritance {
 impl AbsentInheritance {
     fn of<P: MappingInheritancePolicy>(policy_provider: &P, mapping: &Mapping) -> Self {
         match policy_provider.inheritance_policy(mapping) {
-            Policy::Private | Policy::Omit | Policy::Wipe => Self::OwnFirstTouch,
             Policy::Keep if mapping.host_backing.is_none() => Self::Shared(mapping.protection),
-            Policy::Keep | Policy::Mixed => Self::Kept,
+            _ => Self::Kept,
         }
     }
 }
@@ -890,9 +886,15 @@ impl AbsentInheritance {
 fn absent_inheritance<B: OwnerForkMmu, P: MappingInheritancePolicy>(
     policy_provider: &P,
     mappings: &[Mapping],
+    descriptor: u64,
     base: u64,
     span: u64,
 ) -> Result<AbsentInheritance, ForkError> {
+    use carrick_core_abi::ReservationProtection;
+    // No frame to share, whatever the mapping.
+    if shared_absent_leaf::<B>(descriptor, span, ReservationProtection::READ_WRITE).is_none() {
+        return Ok(AbsentInheritance::Kept);
+    }
     if B::control_window()
         .is_some_and(|(start, end)| base < end.raw() && base.saturating_add(span) > start.raw())
     {
@@ -1028,11 +1030,14 @@ pub fn census_entry<
     if level == 0 {
         return Err(ForkError::Core);
     }
+    if B::is_reservation_placeholder(descriptor) {
+        return Ok(());
+    }
     if B::is_absent_unowned(descriptor) {
         // As `copy_entry` decides it: a shared frame is one custody record,
         // and a block split in the child one child table.
         let span = 1u64 << SHIFTS[level];
-        match absent_inheritance::<B, P>(policy_provider, mappings, va, span)? {
+        match absent_inheritance::<B, P>(policy_provider, mappings, descriptor, va, span)? {
             AbsentInheritance::Shared(protection) => {
                 if shared_absent_leaf::<B>(descriptor, span, protection).is_some() {
                     count.custody = count.custody.checked_add(1).ok_or(ForkError::NoMemory)?;
@@ -1192,23 +1197,28 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     if level == 0 {
         return Err(ForkError::Core);
     }
-    // A Carrick reservation placeholder names no mapping and no frame: only
-    // the parent's host process replaces it, and a native child has none, so
-    // the child gets no terminal there (#3408).
+    // A Carrick reservation placeholder holds none of the guest's bytes: no
+    // mapping owns it (#3408), or a private anonymous one does and nothing
+    // stored there (#3415). Only the parent's host process publishes its
+    // output, and a native child has none, so the child gets no terminal and
+    // its own reservation supplies the page on first touch.
     if B::is_reservation_placeholder(descriptor) {
         return Ok((descriptor, 0));
     }
-    // The parent keeps any other absent, untagged word: its host still
-    // owns that frame. Inside a mapping the child does not share, the child
-    // gets no terminal and takes its own first touch; inside a shared one
-    // without a host source it shares the frame (#3415,
-    // `AbsentInheritance`); elsewhere (an untouched heap or host-mapped
-    // page) the child inherits the word as it is.
+    // The parent keeps any other absent word: its host still owns that
+    // frame, which may hold stored bytes. The child shares the frame of a
+    // shared mapping without a host source, and otherwise gets the word as
+    // it is (`AbsentInheritance`).
     if B::is_absent_unowned(descriptor) {
         let span = 1u64 << SHIFTS[level];
-        return match absent_inheritance::<B, P>(policy_provider, &scratch.mappings, va, span)? {
+        return match absent_inheritance::<B, P>(
+            policy_provider,
+            &scratch.mappings,
+            descriptor,
+            va,
+            span,
+        )? {
             AbsentInheritance::Kept => Ok((descriptor, descriptor)),
-            AbsentInheritance::OwnFirstTouch => Ok((descriptor, 0)),
             AbsentInheritance::Shared(protection) => {
                 match shared_absent_leaf::<B>(descriptor, span, protection) {
                     Some((leaf, ipa)) => {

@@ -1442,7 +1442,7 @@ impl<'a> MemView<'a> {
             return Ok(());
         }
         for sub in &untouched {
-            memory.protect_range(sub.start().raw(), sub.len(), 0)?;
+            memory.reprotect_range(sub.start().raw(), sub.len(), 0)?;
         }
         let mem_authority = self.mem();
         let mut mem = mem_authority.lock();
