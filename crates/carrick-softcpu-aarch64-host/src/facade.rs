@@ -4122,6 +4122,61 @@ impl SoftRetainedMetadata {
     ) -> Result<(NonNull<u8>, SoftMetadataPin), MetadataResolutionError> {
         self.stage2.aperture.pin_range(address, len, alignment)
     }
+
+    /// Resolve a typed record in either the retained EL1 bootstrap/heap window
+    /// or a live dynamic metadata aperture extent (pinned for the guard's life).
+    fn pin_record<T>(&self, address: u64) -> Option<(NonNull<T>, Option<SoftMetadataPin>)> {
+        let len = core::mem::size_of::<T>();
+        let align = core::mem::align_of::<T>();
+        if len == 0 || !align.is_power_of_two() || !address.is_multiple_of(align as u64) {
+            return None;
+        }
+        if address < carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE {
+            let offset =
+                usize::try_from(address.checked_sub(carrick_el1_abi::EL1_REGION_BASE)?).ok()?;
+            if !carrick_aarch64::fork_crossing::fork_custody_in_retained_region(offset, len) {
+                return None;
+            }
+            // SAFETY: `self.stage2` retains `EL1_REGION_SIZE` bytes at
+            // `self.region`, and `fork_custody_in_retained_region` verified
+            // `offset..offset + len` lies within it.
+            let pointer = unsafe { self.region.as_ptr().add(offset) };
+            if !(pointer as usize).is_multiple_of(align) {
+                return None;
+            }
+            return NonNull::new(pointer.cast::<T>()).map(|ptr| (ptr, None));
+        }
+        let (pointer, pin) = self.pin_metadata_range(address, len, align).ok()?;
+        Some((pointer.cast::<T>(), Some(pin)))
+    }
+}
+
+impl carrick_el1_abi::ZoneNamespaceSource for SoftRetainedMetadata {
+    fn record_namespace_ids(
+        &self,
+        control_slot: u64,
+        lifecycle_page: u64,
+    ) -> Option<carrick_el1_abi::ZoneNamespaceIds> {
+        let (control_ptr, _control_pin) =
+            self.pin_record::<carrick_el1_abi::ThreadControlSlot>(control_slot)?;
+        // SAFETY: `pin_record` proved bounds, alignment, and retained backing
+        // for `control_ptr` (pinned by `_control_pin` or the retained EL1
+        // region), and `visible_tid` performs only an acquire atomic load.
+        let member = unsafe { control_ptr.as_ref() }
+            .visible_tid()
+            .and_then(core::num::NonZeroU32::new)?;
+        let group = (lifecycle_page != 0)
+            .then(|| {
+                let (page_ptr, _page_pin) =
+                    self.pin_record::<carrick_el1_abi::ThreadLifecyclePage>(lifecycle_page)?;
+                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
+                unsafe { page_ptr.as_ref() }
+                    .root_identity()
+                    .map(|id| id.pid())
+            })
+            .flatten();
+        Some(carrick_el1_abi::ZoneNamespaceIds { member, group })
+    }
 }
 
 /// One retained mapping in its exact soft carrier, by its grant identity.
@@ -8481,6 +8536,105 @@ mod tests {
         );
         drop(stage2);
         drop(storage);
+    }
+
+    #[test]
+    fn soft_retained_metadata_reads_zone_namespace_ids_from_region_and_dynamic_extent() {
+        use carrick_el1_abi::{
+            EL1_BOOTSTRAP_METADATA_OFFSET, EL1_DYNAMIC_METADATA_BASE, EL1_REGION_BASE,
+            EL1_REGION_SIZE, ThreadControlSlot, ThreadLifecyclePage, ZoneNamespaceIds,
+            ZoneNamespaceSource,
+        };
+
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        stage2
+            .map_owned_anonymous(EL1_REGION_BASE, EL1_REGION_SIZE, rw_perms(), false)
+            .expect("map EL1 region");
+        let region = NonNull::new(
+            stage2
+                .host_ptr(EL1_REGION_BASE, EL1_REGION_SIZE as usize)
+                .expect("EL1 region host ptr"),
+        )
+        .expect("non-null EL1 region");
+        let stage2 = Arc::new(ExclusiveStage2::new(stage2).expect("ExclusiveStage2"));
+        let retained = SoftRetainedMetadata {
+            carrier: stage2.carrier,
+            stage2: Arc::clone(&stage2),
+            region,
+        };
+
+        // Bootstrap/heap metadata window inside the retained EL1 region.
+        let boot_ctl_va = EL1_REGION_BASE + EL1_BOOTSTRAP_METADATA_OFFSET;
+        let boot_ctl_off = EL1_BOOTSTRAP_METADATA_OFFSET as usize;
+        // SAFETY: `boot_ctl_off` lies in the mapped zeroed EL1 region with
+        // page alignment (greater than `align_of::<ThreadControlSlot>()`).
+        let boot_ctl = unsafe {
+            let ptr = region
+                .as_ptr()
+                .add(boot_ctl_off)
+                .cast::<ThreadControlSlot>();
+            assert!(ptr.is_aligned());
+            &*ptr
+        };
+        assert!(boot_ctl.publish_visible_tid(41));
+        assert_eq!(
+            retained.record_namespace_ids(boot_ctl_va, 0),
+            Some(ZoneNamespaceIds {
+                member: core::num::NonZeroU32::new(41).unwrap(),
+                group: None,
+            })
+        );
+
+        // Reject out-of-bounds (below bootstrap metadata) and unaligned addresses.
+        assert_eq!(retained.record_namespace_ids(EL1_REGION_BASE, 0), None);
+        assert_eq!(retained.record_namespace_ids(boot_ctl_va + 1, 0), None);
+
+        // Dynamic metadata extent (mapped via `RetainedMetadataMapper`).
+        let dyn_len = core::mem::size_of::<ThreadLifecyclePage>()
+            .next_power_of_two()
+            .max(16 * GUEST_PAGE_BYTES as usize);
+        let storage = Arc::new(TestHostPages::new(dyn_len));
+        let extent = retained
+            .map_retained(storage.clone())
+            .expect("map retained dynamic extent");
+        let page_va = extent.extent.base();
+        let ctl_off = core::mem::size_of::<ThreadLifecyclePage>()
+            .next_multiple_of(core::mem::align_of::<ThreadControlSlot>());
+        let ctl_va = page_va + ctl_off as u64;
+        // SAFETY: `storage` is zeroed, page-aligned, and large enough for both
+        // `ThreadLifecyclePage` at 0 and `ThreadControlSlot` at `ctl_off`.
+        unsafe {
+            let page = storage.base.cast::<ThreadLifecyclePage>().as_ref();
+            let root_id = carrick_guest_arch::carrier_capabilities::RootIdentity::of_namespace(
+                Some(10),
+                Some(10),
+            )
+            .expect("root identity");
+            assert!(page.publish_root_identity(root_id));
+            let ctl = storage
+                .base
+                .add(ctl_off)
+                .cast::<ThreadControlSlot>()
+                .as_ref();
+            assert!(ctl.publish_visible_tid(23));
+        }
+        assert_eq!(
+            retained.record_namespace_ids(ctl_va, page_va),
+            Some(ZoneNamespaceIds {
+                member: core::num::NonZeroU32::new(23).unwrap(),
+                group: core::num::NonZeroU32::new(10),
+            })
+        );
+        assert_eq!(
+            retained.record_namespace_ids(EL1_DYNAMIC_METADATA_BASE + 0x7000_0000, 0),
+            None
+        );
+
+        assert!(
+            extent.try_retire().is_ok(),
+            "retire unpinned dynamic extent"
+        );
+        assert_eq!(retained.record_namespace_ids(ctl_va, page_va), None);
     }
 
     pub(in crate::facade) fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {

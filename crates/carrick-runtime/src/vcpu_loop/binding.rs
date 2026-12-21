@@ -7040,6 +7040,16 @@ where
                     "native terminal wake registration failed: {error:?}"
                 ))));
             }
+            if context
+                .kernel()
+                .bind_zone_namespace(Arc::new(access.clone()))
+                .is_err()
+            {
+                prepared.fail_exact();
+                return VcpuLoopLaunch::Direct(Err(RuntimeError::Configuration(
+                    "carrier zone namespace resolver already bound".to_owned(),
+                )));
+            }
             if let Err(error) = kernel.dispatcher.install_reservation_provider(Arc::new(
                 super::thread_lifecycle::carrier_reservations(access),
             )) {

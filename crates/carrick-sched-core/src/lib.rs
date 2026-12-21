@@ -3851,6 +3851,18 @@ pub struct ZoneNamespaceIds {
     pub group: Option<core::num::NonZeroU32>,
 }
 
+/// Carrier-scoped reader for the namespace `(member, group)` backed by a live
+/// zone record's retained supervisor `control_slot` and `lifecycle_page`.
+/// Bound per-kernel (or supplied by [`CarrierZoneWake`]), never through a
+/// process-global static.
+pub trait ZoneNamespaceSource: Send + Sync {
+    fn record_namespace_ids(
+        &self,
+        control_slot: u64,
+        lifecycle_page: u64,
+    ) -> Option<ZoneNamespaceIds>;
+}
+
 /// Authenticated live zone record matching a namespace member/group lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ZoneNamespaceMatch {

@@ -670,6 +670,16 @@ impl std::fmt::Debug for HostFairnessClaims {
 }
 
 /// One backend-neutral Linux kernel instance.
+/// Wrapper around a carrier-scoped [`ZoneNamespaceSource`] so [`Kernel`] keeps
+/// its `#[derive(Debug)]` without requiring `Debug` on carrier handles.
+struct ZoneNamespaceBinding(Arc<dyn carrick_sched_core::ZoneNamespaceSource>);
+
+impl core::fmt::Debug for ZoneNamespaceBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ZoneNamespaceBinding")
+    }
+}
+
 #[derive(Debug)]
 pub struct Kernel {
     population_origin: KernelPopulationOrigin,
@@ -680,6 +690,11 @@ pub struct Kernel {
     /// (`need_resched`, `should_preempt`, `observe_demand`) can read the
     /// carrier-scoped zone without acquiring `ipc` under `preemption` (#4142).
     ipc_once: std::sync::OnceLock<Arc<crate::el1_ipc::HostIpc>>,
+    /// Carrier-scoped reader for guest-visible namespace IDs backed by a live
+    /// zone record's retained supervisor `control_slot` and `lifecycle_page`.
+    /// Bound once by ARM carriers (soft A64, HVF); x86 CPL0 supplies the same
+    /// lookup through its carrier-scoped zone. Per-kernel (never global).
+    zone_namespace: std::sync::OnceLock<ZoneNamespaceBinding>,
     /// The carrier scheduler currently driven by a `PreemptionDriver` for
     /// this kernel. Per-kernel (not process-global), so concurrent CPL0
     /// carriers deliver `WORK_PORT` zone-demand notices only to their own
@@ -1736,6 +1751,25 @@ impl Kernel {
         self.ipc_once.get().and_then(|owner| owner.carrier_zone())
     }
 
+    /// Carrier-scoped zone namespace ID resolver bound by ARM carriers (soft
+    /// A64, HVF), keyed per-kernel instead of through a process-global static.
+    pub(crate) fn zone_namespace(
+        &self,
+    ) -> Option<&Arc<dyn carrick_sched_core::ZoneNamespaceSource>> {
+        self.zone_namespace.get().map(|binding| &binding.0)
+    }
+
+    /// Bind this kernel's carrier-scoped zone namespace ID resolver once.
+    /// A second binding is refused, never replaced.
+    pub fn bind_zone_namespace(
+        &self,
+        source: Arc<dyn carrick_sched_core::ZoneNamespaceSource>,
+    ) -> Result<(), Arc<dyn carrick_sched_core::ZoneNamespaceSource>> {
+        self.zone_namespace
+            .set(ZoneNamespaceBinding(source))
+            .map_err(|binding| binding.0)
+    }
+
     pub(crate) fn carrier_zone_queued_on_cpu(&self, cpu: u32) -> usize {
         self.carrier_zone()
             .map_or(0, |carrier| carrier.zone().queued_on_cpu(cpu))
@@ -2056,6 +2090,7 @@ impl Kernel {
             fd_ceiling,
             ipc: Mutex::new(None),
             ipc_once: std::sync::OnceLock::new(),
+            zone_namespace: std::sync::OnceLock::new(),
             zone_demand_scheduler: Mutex::new(None),
             host_fairness: Mutex::new(HostFairnessClaims::default()),
             hvpatch_child_token_issuer,
