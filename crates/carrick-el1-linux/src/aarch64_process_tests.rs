@@ -24,6 +24,8 @@ mod native_signal_work_return_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod pipe_metadata_tests;
 #[cfg(test)]
+mod resident_root_tests;
+#[cfg(test)]
 mod root_thread_stock_tests;
 
 use super::aarch64_process::{Aarch64NativeProcessService, ForkStockCrossing};
@@ -1234,11 +1236,22 @@ fn arm_unregistered_host_cancel_commits_terminal_intent_before_record_release() 
                     fixture.zone.live(reference).is_some(),
                     "{owner:?} must retain its record"
                 );
+                // The slot's executor settles its queue the way every exit
+                // does: a cancelled record is swept, never taken for service.
+                let cancelled = matches!(trigger, Trigger::CancelledRecord);
+                assert_eq!(
+                    fixture
+                        .zone
+                        .sweep_cancelled(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+                    usize::from(cancelled),
+                    "{owner:?} {trigger:?}"
+                );
                 assert_eq!(
                     fixture
                         .zone
                         .take_service_head(fixture.slot, &carrick_sched_core::OwedPasses::new()),
-                    Some(reference)
+                    (!cancelled).then_some(reference),
+                    "{owner:?} {trigger:?}"
                 );
                 assert_eq!(fixture.page.live(), 1);
                 assert_eq!(
@@ -2578,7 +2591,6 @@ fn first_process_call_acquires_a_root_authenticated_home_record() {
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         ttbr0,
-        fixture.page,
         fixture.control,
     )
     .unwrap();
@@ -2605,7 +2617,6 @@ fn host_home_process_call_seeds_an_unpublished_root_context() {
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         ttbr0,
-        fixture.page,
         fixture.control,
     )
     .unwrap();
@@ -2613,225 +2624,6 @@ fn host_home_process_call_seeds_an_unpublished_root_context() {
     assert_eq!(
         unsafe { fixture.zone.record(record).ctx_mut() }.address_context(),
         Some(fixture.address)
-    );
-}
-
-#[test]
-fn admission_home_drop_keeps_only_marked_retained_home() {
-    use carrick_sched_core::{HomeRetention, RetainedHome, RetainedHomeTerminal};
-
-    // 1. Unmarked slot: production entry discards the unpublished home on return.
-    let unmarked = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
-    let mut service1 = unmarked.process_service();
-    let ttbr0_1 = fixture_ttbr0(unmarked);
-    unmarked
-        .enter(unmarked.control, ttbr0_1, &mut service1, |_| ())
-        .unwrap();
-    assert_eq!(unmarked.zone.slot(unmarked.slot).host_record(), None);
-    assert_eq!(
-        unmarked.zone.slot(unmarked.slot).retained_home(),
-        RetainedHome::None
-    );
-
-    // 2. FirstRegistration: a host-owned home whose entry fails before
-    //    register_root is still discarded and the slot stays awaiting.
-    let host_only = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
-    assert!(host_only.zone.reset_slot(host_only.slot));
-    host_only
-        .zone
-        .retain_home(
-            host_only.slot,
-            HomeRetention::FirstRegistration,
-            RetainedHomeTerminal::Clear,
-        )
-        .unwrap();
-    let mut service2 = host_only.process_service();
-    let refused = host_only.enter(host_only.control, 0x123, &mut service2, |_| ());
-    assert_eq!(refused, Err(NativeProcessError::Stale));
-    assert_eq!(host_only.zone.slot(host_only.slot).host_record(), None);
-    assert_eq!(
-        host_only.zone.slot(host_only.slot).retained_home(),
-        RetainedHome::AwaitingRegistration
-    );
-
-    // 3. FirstRegistration: once register_root marks the home native-owned,
-    //    AdmissionHome::drop keeps it and promotes the marker to its RecordRef.
-    let marked = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
-    assert!(marked.zone.reset_slot(marked.slot));
-    marked
-        .zone
-        .retain_home(
-            marked.slot,
-            HomeRetention::FirstRegistration,
-            RetainedHomeTerminal::Clear,
-        )
-        .unwrap();
-    let mut service3 = marked.process_service();
-    let ttbr0_3 = fixture_ttbr0(marked);
-    marked
-        .enter(marked.control, ttbr0_3, &mut service3, |_| ())
-        .unwrap();
-    let root = marked
-        .zone
-        .slot(marked.slot)
-        .host_record()
-        .expect("retained native-owned root stays homed");
-    let root_ref = marked.zone.record_ref(root);
-    assert_eq!(
-        marked.zone.slot(marked.slot).retained_home(),
-        RetainedHome::Record(root_ref)
-    );
-    // Re-entering with the exact retained RecordRef keeps the same home.
-    marked
-        .enter(marked.control, ttbr0_3, &mut service3, |_| ())
-        .unwrap();
-    assert_eq!(marked.zone.slot(marked.slot).host_record(), Some(root));
-    assert_eq!(
-        marked.zone.slot(marked.slot).retained_home(),
-        RetainedHome::Record(root_ref)
-    );
-}
-
-#[test]
-fn process_record_for_call_refreshes_resting_retained_home_and_fails_closed() {
-    use carrick_core::terminal::ProcessCancellation;
-    use carrick_core_abi::entry::SnapshotGeneration;
-    use carrick_el1_abi::Lifecycle;
-    use carrick_sched_core::{HomeRetention, RetainedHomeTerminal};
-
-    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
-    let source = BornInZoneSource {
-        zone: fixture.zone,
-        slot: fixture.slot,
-    };
-    let ttbr0 = fixture_ttbr0(fixture);
-    let record = process_record_for_call(
-        source,
-        &fixture.task,
-        Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-        ttbr0,
-        fixture.page,
-        fixture.control,
-    )
-    .unwrap();
-    assert!(fixture.zone.mark_native_owned(record));
-    let home = fixture.zone.record_ref(record);
-    assert!(fixture.zone.reset_slot(fixture.slot));
-    fixture
-        .zone
-        .retain_home(
-            fixture.slot,
-            HomeRetention::Registered(home),
-            RetainedHomeTerminal::Clear,
-        )
-        .unwrap();
-
-    // Higher execution generation refreshes the resting retained home.
-    let before = fixture.zone.record(record).identity();
-    fixture.task.execution.generation.store(
-        SnapshotGeneration::from_raw(before.generation + 4),
-        Ordering::Release,
-    );
-    let refreshed = process_record_for_call(
-        source,
-        &fixture.task,
-        Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-        ttbr0,
-        fixture.page,
-        fixture.control,
-    )
-    .unwrap();
-    assert_eq!(refreshed, record);
-    assert_eq!(
-        fixture.zone.record(record).identity().generation,
-        before.generation + 4
-    );
-
-    // Lower generation fails closed with Stale and increments refusals.
-    fixture.task.execution.generation.store(
-        SnapshotGeneration::from_raw(before.generation + 2),
-        Ordering::Release,
-    );
-    assert_eq!(
-        process_record_for_call(
-            source,
-            &fixture.task,
-            Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-            ttbr0,
-            fixture.page,
-            fixture.control,
-        ),
-        Err(NativeProcessError::Stale)
-    );
-    assert_eq!(
-        fixture
-            .zone
-            .counters
-            .retained_home_refusals
-            .load(Ordering::Relaxed),
-        1
-    );
-
-    // A pending non-terminal Exec cancellation does NOT refuse a reload.
-    fixture.task.execution.generation.store(
-        SnapshotGeneration::from_raw(before.generation + 5),
-        Ordering::Release,
-    );
-    fixture
-        .page
-        .process_exit_custody()
-        .publish_cancellation(ProcessCancellation::Exec);
-    assert_eq!(
-        process_record_for_call(
-            source,
-            &fixture.task,
-            Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-            ttbr0,
-            fixture.page,
-            fixture.control,
-        ),
-        Ok(record)
-    );
-    assert_eq!(
-        fixture.zone.record(record).identity().generation,
-        before.generation + 5
-    );
-    assert_eq!(
-        fixture
-            .zone
-            .counters
-            .retained_home_refusals
-            .load(Ordering::Relaxed),
-        1
-    );
-
-    // Upgrading to a published terminal fails closed with Stale.
-    fixture.task.execution.generation.store(
-        SnapshotGeneration::from_raw(before.generation + 6),
-        Ordering::Release,
-    );
-    fixture
-        .page
-        .process_exit_custody()
-        .publish_cancellation(ProcessCancellation::GroupExit);
-    assert_eq!(
-        process_record_for_call(
-            source,
-            &fixture.task,
-            Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-            ttbr0,
-            fixture.page,
-            fixture.control,
-        ),
-        Err(NativeProcessError::Stale)
-    );
-    assert_eq!(
-        fixture
-            .zone
-            .counters
-            .retained_home_refusals
-            .load(Ordering::Relaxed),
-        2
     );
 }
 
@@ -9521,7 +9313,6 @@ fn arm_root_entry_refuses_wrong_binding_and_root_incarnation() {
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         ttbr0,
-        fixture.page,
         fixture.control,
     )
     .unwrap();
@@ -10297,7 +10088,6 @@ fn arm_permission_fault_keeps_signal_owner_after_admission_home_release() {
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         fixture_ttbr0(fixture),
-        fixture.page,
         fixture.control,
     )
     .unwrap();
@@ -16917,7 +16707,6 @@ fn arm_parked_wait4_signal_wake_case(restart: bool, replace: bool, check_member:
             &fixture.task,
             Aarch64EntryContext::saved(&saved),
             fixture_ttbr0(fixture),
-            fixture.page,
             fixture.control,
         )
         .unwrap();
@@ -23050,7 +22839,6 @@ fn futex_lazy_timespec_redispatches_through_the_owner_and_reruns() {
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         fixture_ttbr0(fixture),
-        fixture.page,
         fixture.control,
     )
     .unwrap();
@@ -23277,7 +23065,6 @@ fn futex_owner_wait_episode(
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
         fixture_ttbr0(fixture),
-        fixture.page,
         fixture.control,
     )
     .unwrap();

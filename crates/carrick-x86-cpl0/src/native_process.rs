@@ -1012,6 +1012,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
     /// owns the root leader's retirement too.
     fn entryless_retirement(
         &self,
+        _page: &carrick_el1_abi::ThreadLifecyclePage,
     ) -> carrick_el1_linux::native_process_runtime::EntrylessRetirement {
         carrick_el1_linux::native_process_runtime::EntrylessRetirement::Ring
     }

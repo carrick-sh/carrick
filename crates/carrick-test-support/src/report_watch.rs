@@ -20,6 +20,14 @@ pub fn soft_root_has_host_wait(report: &str) -> bool {
         .any(|line| line == "root read wait evidence: ZoneParkedObjectWait")
 }
 
+/// The diagnostic shows the root thread itself blocked on the host, off its
+/// seat; a wait it parked in the ring reads otherwise.
+pub fn soft_root_is_host_blocked(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| line.starts_with("root thread ") && line.contains("Blocked"))
+}
+
 impl ReportWatch {
     pub fn new(path: &Path) -> Result<Self, String> {
         let parent = path.parent().ok_or("report has no parent directory")?;
@@ -133,7 +141,7 @@ pub fn bounded_self_test_command(
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_self_test_command, soft_root_has_host_wait};
+    use super::{bounded_self_test_command, soft_root_has_host_wait, soft_root_is_host_blocked};
 
     #[test]
     fn root_wait_report_requires_an_exact_settlement_verdict() {
@@ -151,6 +159,16 @@ mod tests {
         ));
         assert!(!soft_root_has_host_wait(
             "root read wait evidence: ZoneParkedObjectWaitForeign\n"
+        ));
+    }
+
+    #[test]
+    fn root_host_block_report_requires_the_root_threads_own_line() {
+        assert!(soft_root_is_host_blocked(
+            "scheduler: x\nroot thread TaskKey(1): Some(Blocked)\n"
+        ));
+        assert!(!soft_root_is_host_blocked(
+            "root thread TaskKey(1): Some(Running)\nbindings: Blocked\n"
         ));
     }
 
