@@ -578,65 +578,78 @@ fn mem_armed_first_touch_access(
     page_size: u64,
     access: carrick_mmu_core::aarch64::LeafAccess,
 ) -> carrick_hal::ArmedFirstTouchAccess {
+    use carrick_core_abi::mm::ReservationNodeFlags;
     use carrick_hal::ArmedFirstTouchAccess;
     let needed = match access {
         carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
         carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
         carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
     };
-    match mem.try_first_touch_owner(page) {
+    if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
+        return ArmedFirstTouchAccess::Denied;
+    }
+    let (prot, root_is_private_anon) = match mem.try_first_touch_owner(page) {
         Ok(FirstTouchOwner::Host) => {
-            if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
-                return ArmedFirstTouchAccess::Denied;
-            }
             let Some(prot) = mem.resident_fault_ranges.prot_for_page(page) else {
                 return ArmedFirstTouchAccess::Denied;
             };
-            if !prot.contains(needed) {
-                return ArmedFirstTouchAccess::Denied;
-            }
-            if access == carrick_mmu_core::aarch64::LeafAccess::Read {
-                let end = page.saturating_add(page_size);
-                let is_shared = mem
-                    .dynamic_maps
-                    .iter()
-                    .chain(mem.address_space_regions.iter().flatten())
-                    .any(|map| {
-                        map.sharing == super::ProcMapSharing::Shared
-                            && map.start < end
-                            && map.end > page
-                    });
-                let is_file_or_special =
-                    mem.deferred_anonymous
-                        .covers_private_file(GuestVa::new(page), page_size as usize)
-                        || mem.shared_file_alias_maps.iter().any(|map| {
-                            map.range.start().raw() < end && map.range.end().raw() > page
-                        })
-                        || mem.writable_memfd_maps.iter().any(|(range, _)| {
-                            range.start().raw() < end && range.end().raw() > page
-                        })
-                        || mem
-                            .private_file_maps
-                            .iter()
-                            .any(|map| map.start < end && map.end > page)
-                        || mem
-                            .core_file_mappings
-                            .iter()
-                            .any(|map| map.start < end && map.end > page)
-                        || mem
-                            .secretmem_maps
-                            .iter()
-                            .any(|range| range.start().raw() < end && range.end().raw() > page);
-                if !is_shared && !is_file_or_special {
-                    return ArmedFirstTouchAccess::PrivateZero;
-                }
-            }
-            ArmedFirstTouchAccess::LiveBacking
+            (prot, true)
         }
-        Ok(FirstTouchOwner::Root(..) | FirstTouchOwner::Unmapped)
-        | Err(RootAccessRefusal::Busy(_)) => ArmedFirstTouchAccess::Denied,
+        Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
+            let Some(prot) = mem.root_armed_prot(&mapping, incarnation, page) else {
+                return ArmedFirstTouchAccess::Denied;
+            };
+            let private_anon = mapping.anonymous
+                && mapping.flags.contains(ReservationNodeFlags::PRIVATE)
+                && !mapping.flags.contains(ReservationNodeFlags::FILE)
+                && mapping.host_backing.is_none();
+            (prot, private_anon)
+        }
+        Ok(FirstTouchOwner::Unmapped) | Err(RootAccessRefusal::Busy(_)) => {
+            return ArmedFirstTouchAccess::Denied;
+        }
         Err(refusal) => super::anonymous::broken_root("an armed first-touch observation", refusal),
+    };
+    if !prot.contains(needed) {
+        return ArmedFirstTouchAccess::Denied;
     }
+    if access == carrick_mmu_core::aarch64::LeafAccess::Read {
+        let end = page.saturating_add(page_size);
+        let is_shared = mem
+            .dynamic_maps
+            .iter()
+            .chain(mem.address_space_regions.iter().flatten())
+            .any(|map| {
+                map.sharing == super::ProcMapSharing::Shared && map.start < end && map.end > page
+            });
+        let is_file_or_special = mem
+            .deferred_anonymous
+            .covers_private_file(GuestVa::new(page), page_size as usize)
+            || mem
+                .shared_file_alias_maps
+                .iter()
+                .any(|map| map.range.start().raw() < end && map.range.end().raw() > page)
+            || mem
+                .writable_memfd_maps
+                .iter()
+                .any(|(range, _)| range.start().raw() < end && range.end().raw() > page)
+            || mem
+                .private_file_maps
+                .iter()
+                .any(|map| map.start < end && map.end > page)
+            || mem
+                .core_file_mappings
+                .iter()
+                .any(|map| map.start < end && map.end > page)
+            || mem
+                .secretmem_maps
+                .iter()
+                .any(|range| range.start().raw() < end && range.end().raw() > page);
+        if root_is_private_anon && !is_shared && !is_file_or_special {
+            return ArmedFirstTouchAccess::PrivateZero;
+        }
+    }
+    ArmedFirstTouchAccess::LiveBacking
 }
 
 struct SingleCarrierFirstTouchAuthority {
@@ -737,6 +750,9 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
         };
         let (prot, owner) = {
             let mem = self.mm.lock();
+            if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
+                return Ok(false);
+            }
             match mem.try_first_touch_owner(page) {
                 Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
                     let Some(prot) = mem.root_armed_prot(&mapping, incarnation, page) else {
@@ -745,9 +761,6 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
                     (prot.bits(), super::fault::ResidencyOwner::Root(incarnation))
                 }
                 Ok(FirstTouchOwner::Host) => {
-                    if super::fault::bus_fault_contains(&mem.bus_fault_ranges, page) {
-                        return Ok(false);
-                    }
                     let Some(prot) = mem.resident_fault_ranges.prot_for_page(page) else {
                         return Ok(false);
                     };
