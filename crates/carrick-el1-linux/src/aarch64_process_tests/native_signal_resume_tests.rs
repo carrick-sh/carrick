@@ -4693,3 +4693,22 @@ fn arm_signal_delivery_and_sigreturn_reanchor_preemption_slice() {
         &mut env.service,
     );
 }
+
+#[test]
+fn final_user_return_runs_checkpoint_for_marked_restart_esr() {
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0xfffe,
+        ..Default::default()
+    };
+    let mut ran = false;
+    let returned =
+        crate::dispatch::final_user_return(&mut frame, carrick_el1_abi::Action::Served, |_| {
+            ran = true;
+            carrick_el1_abi::Action::Idle
+        });
+    assert!(
+        ran,
+        "final_user_return must run the checkpoint for esr=0xfffe"
+    );
+    assert_eq!(returned, carrick_el1_abi::Action::Idle);
+}
