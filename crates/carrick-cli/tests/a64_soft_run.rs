@@ -3316,3 +3316,32 @@ fn soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400() {
          status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
 }
+
+/// #3948 L7b.3b / #4261 (ARM soft ISA witness): a multi-threaded child stops
+/// in ring via `GroupJobControl`, reports `CLD_STOPPED` (`WNOWAIT` does not
+/// consume) and `CLD_CONTINUED` via `waitid` without `WEXITED`, resumes both
+/// threads after `SIGCONT`, and retires cleanly on `SIGKILL` while stopped
+/// without emitting `WCONTINUED`.
+#[test]
+fn soft_run_group_stop_threads_matches_native() {
+    let rootfs = fixture_rootfs_with_flags(
+        "group_stop_threads.c",
+        "group_stop_threads",
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/group_stop_threads", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(42), b"GST_OK\n".as_slice(), None),
+        "group stop/continue diverged on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
+    );
+}

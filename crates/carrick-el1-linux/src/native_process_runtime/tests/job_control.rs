@@ -1,0 +1,390 @@
+//! Focused runtime witnesses for #3948 L7b.3b (`GroupJobControl`, edge 2,
+//! futex stop-interrupt restart custody, wait copy-before-consume, and J5a
+//! restart blocks).
+use super::super::*;
+use super::{native_exec_fixture, words};
+use carrick_el1_abi::BornInZoneSource;
+use carrick_el1_abi::ipc::IpcCounterDeadline;
+use carrick_personality_linux::lifecycle::ProcessNative;
+use carrick_personality_linux::signal::ProcessSignals;
+use carrick_sched_core::ParkedContextWords;
+use carrick_sched_core::process::job_control::{BeginStopOutcome, JobReach, JobReport};
+use carrick_sched_core::process::wait::{WaitJobControl, WaitQuery};
+use carrick_sched_core::process::{LinuxSignal, WaitChildClass, WaitTarget};
+use carrick_sched_core::{Claim, OwedPasses};
+use carrick_signal_core::policy::{Action, Disposition, HandlerAddress, SigBlockMask, Signal};
+use carrick_signal_core::wait::RestartClass;
+
+fn root_key(fixture: &super::NativeSignalFixture) -> TaskKey {
+    let graph = fixture.runtime.graph.lock();
+    graph.owner.tasks().values().next().unwrap().key()
+}
+
+#[test]
+fn host_parked_member_op_interrupted_then_stops_at_reload() {
+    let fixture = native_exec_fixture();
+    let child_process = root_key(&fixture);
+    let signals = fixture
+        .runtime
+        .graph
+        .lock()
+        .owner
+        .task(child_process)
+        .unwrap()
+        .native()
+        .resources()
+        .signals()
+        .clone();
+
+    // Deferred reach: T0 sets no job_stop owed bit and rings no doorbell.
+    let (_, def_eff) = signals
+        .enqueue_with_effects(child_process, Signal::STOP, None, false)
+        .unwrap();
+    assert!(
+        def_eff.stop_deferred_unreachable
+            && !def_eff.wake_job_channel
+            && !def_eff.reach_members
+            && !def_eff.owner_doorbell
+            && def_eff.notify_parent.is_none(),
+        "Deferred T0 must ring nothing: {def_eff:?}"
+    );
+    assert!(!fixture.control.job_stop().is_owed());
+
+    // Mark member host_loaded (edge 2), switch to JobReach::Ring, and enqueue SIGSTOP.
+    {
+        let mut graph = fixture.runtime.graph.lock();
+        let resources = graph
+            .owner
+            .task_mut(child_process)
+            .unwrap()
+            .native_mut()
+            .resources_mut();
+        resources
+            .members
+            .iter_mut()
+            .find(|m| m.record == fixture.record)
+            .unwrap()
+            .host_loaded = true;
+    }
+    let _ = signals.set_job_reach(JobReach::Ring);
+    let (_, eff_stop) = signals
+        .enqueue_with_effects(child_process, Signal::STOP, None, false)
+        .unwrap();
+    assert!(
+        eff_stop.owner_doorbell && eff_stop.reach_members,
+        "T0 under Ring with a host_loaded member must owe reach + doorbell: {eff_stop:?}"
+    );
+    assert!(fixture.control.job_stop().wants_checkpoint());
+
+    let mut service = fixture.service();
+    apply_job_effects_raw(
+        &fixture.runtime,
+        child_process,
+        eff_stop,
+        None,
+        fixture.zone,
+        fixture.slot,
+        &mut service,
+        Some(fixture.task),
+    )
+    .unwrap();
+    assert!(
+        fixture.task.linux.has_pending_host_work(),
+        "edge 2: host_loaded member must receive the owner doorbell"
+    );
+    let ticket = match signals.take_checkpoint_delivery(fixture.record, SigBlockMask::NONE, false) {
+        Some(crate::native_process_signals::CheckpointDelivery::Stop(t)) => t,
+        _ => panic!("expected Stop at reload checkpoint"),
+    };
+    let (begin, _) = signals.begin_stop(ticket, false);
+    assert!(matches!(begin, BeginStopOutcome::Started(_)));
+    assert!(fixture.control.job_stop().is_owed());
+}
+
+#[test]
+fn wait_job_event_efault_and_wnowait_keep_latch() {
+    let fixture = native_exec_fixture();
+    let key = root_key(&fixture);
+    let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+    let signals = fixture
+        .runtime
+        .graph
+        .lock()
+        .owner
+        .task(key)
+        .unwrap()
+        .native()
+        .resources()
+        .signals()
+        .clone();
+    let _ = signals.set_job_reach(JobReach::Ring);
+    let _ = signals
+        .enqueue_with_effects(key, Signal::STOP, None, false)
+        .unwrap();
+    let Some(crate::native_process_signals::CheckpointDelivery::Stop(ticket)) =
+        signals.take_checkpoint_delivery(fixture.record, SigBlockMask::NONE, false)
+    else {
+        panic!("expected Stop");
+    };
+    let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+        panic!("expected Started");
+    };
+    let _ = signals.park_member_for_stop(fixture.record, epoch);
+
+    // WNOWAIT (consume = false) peeks without draining the latch.
+    assert_eq!(
+        signals.wait_job_event(true, false, false),
+        Some(JobReport::Stopped(sigstop))
+    );
+    assert_eq!(
+        signals.wait_job_event(true, false, false),
+        Some(JobReport::Stopped(sigstop))
+    );
+
+    // Faulting copyout in finish_wait_job_event returns EFAULT and keeps the latch.
+    let saved = words(fixture.address);
+    let mut service = fixture.service();
+    service.refuse_copy = true;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let query = WaitQuery {
+        target: WaitTarget::Any,
+        class: WaitChildClass::All,
+        exited: false,
+        job_control: WaitJobControl {
+            stopped: true,
+            continued: false,
+        },
+    };
+    let outcome = entry.finish_wait_job_event(
+        query,
+        UserVa::new(1), // unmapped fault address
+        PendingWaitOutput::Wait4 {
+            rusage: UserVa::new(0),
+        },
+        &fixture.address,
+        NativeJobEvent {
+            child_key: key,
+            namespace_pid: 41,
+            ruid: 0,
+            report: JobReport::Stopped(sigstop),
+        },
+    );
+    assert!(
+        matches!(outcome, Err(NativeFailure::Fault)),
+        "expected NativeFailure::Fault (EFAULT)"
+    );
+    drop(entry);
+    assert_eq!(
+        signals.wait_job_event(true, false, true),
+        Some(JobReport::Stopped(sigstop)),
+        "EFAULT on wait status copy must not consume the stop latch"
+    );
+    assert_eq!(signals.wait_job_event(true, false, true), None);
+}
+
+#[test]
+fn futex_stop_interrupt_retains_untimed_ifsarestart_and_timed_never() {
+    for timed in [false, true] {
+        let fixture = native_exec_fixture();
+        let address = 0x4000u64;
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let record_id = fixture.record.id;
+        let guard = fixture.zone.short_lock(
+            ZoneTables::<ParkedContextWords>::bucket_of_with_context(1, address),
+            &NativeBucketWait {
+                lifetime: core::marker::PhantomData,
+                probe: None,
+            },
+        );
+        let seq = fixture.zone.next_seq(record_id);
+        fixture
+            .zone
+            .set_deadline(record_id, if timed { 10_000 } else { 0 });
+        fixture
+            .zone
+            .enqueue(&guard, record_id, seq, 1, address, u32::MAX, 0)
+            .unwrap();
+        // SAFETY: fixture holds this exact OnCpu record under its bucket guard.
+        unsafe {
+            *fixture.zone.record(record_id).ctx_mut() = words(fixture.address);
+        }
+        let binding = carrick_core::entry::binding(&fixture.task.execution, &fixture.task.mm);
+        let start = carrick_core::entry::prepare_handoff(binding, source, record_id).unwrap();
+        assert!(
+            carrick_core::entry::publish_handoff_park(
+                start,
+                &guard,
+                carrick_el1_abi::EntryRecordGeneration(seq),
+                &OwedPasses::new(),
+            )
+            .is_some()
+        );
+        drop(guard);
+        assert!(matches!(
+            fixture.zone.record(record_id).claim(),
+            Claim::Parked { .. }
+        ));
+
+        let mut service = fixture.service();
+        interrupt_member_wait(
+            &fixture.runtime,
+            fixture.zone,
+            fixture.slot,
+            &mut service,
+            fixture.record,
+            None,
+        )
+        .unwrap();
+
+        let expected = if timed {
+            RestartClass::Never
+        } else {
+            RestartClass::IfSaRestart
+        };
+        let key = root_key(&fixture);
+        let retained_class = fixture
+            .runtime
+            .graph
+            .lock()
+            .owner
+            .task(key)
+            .unwrap()
+            .native()
+            .resources()
+            .interrupted_child_waits
+            .get(&fixture.record)
+            .expect("futex stop interrupt must retain InterruptedChildWait")
+            .class;
+        assert_eq!(retained_class, expected);
+    }
+}
+
+#[test]
+fn j5a_restart_block_and_poll_deadline_custody() {
+    let fixture = native_exec_fixture();
+    let saved = words(fixture.address);
+    let mut service = fixture.service();
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+
+    // restart_syscall with no retained block returns EINTR.
+    assert_eq!(
+        ProcessSignals::restart_syscall(&mut *entry),
+        Err(carrick_syscall_abi::LINUX_EINTR)
+    );
+
+    // Handler install clears a retained restart block.
+    entry.store_restart_block(RestartBlock::Poll {
+        deadline: IpcCounterDeadline::at(12345),
+    });
+    assert!(entry.has_poll_restart_block());
+    entry.clear_restart_block();
+    assert!(!entry.has_poll_restart_block());
+
+    // Infinite poll (raw 0) preserves IpcCounterDeadline::NONE across retain/take.
+    ProcessNative::retain_poll_restart(&mut *entry, 7, Some(0));
+    let retained = entry.take_interrupted_child_wait().unwrap();
+    assert_eq!(retained.class, RestartClass::Never);
+    if let InterruptedRerun::RestartSyscall(block) = retained.rerun {
+        entry.store_restart_block(block);
+    } else {
+        panic!("expected RestartSyscall(Poll)");
+    }
+    assert_eq!(
+        ProcessNative::take_poll_restart_deadline(&mut *entry),
+        Some(0),
+        "infinite poll deadline must round-trip as raw 0 (NONE), not 1"
+    );
+
+    // Finite poll preserves its exact counter deadline.
+    ProcessNative::retain_poll_restart(&mut *entry, 7, Some(99_999));
+    let retained = entry.take_interrupted_child_wait().unwrap();
+    if let InterruptedRerun::RestartSyscall(block) = retained.rerun {
+        entry.store_restart_block(block);
+    } else {
+        panic!("expected RestartSyscall(Poll)");
+    }
+    assert_eq!(
+        ProcessNative::take_poll_restart_deadline(&mut *entry),
+        Some(99_999)
+    );
+
+    // Forwarded temporary mask survives peek_suspend_mask across JobStopPark.
+    let usr1 = Signal::from_number(10).unwrap();
+    assert!(ProcessNative::arm_wait_sigmask(&mut *entry, usr1.bit()));
+    assert_eq!(entry.peek_suspend_mask(), Some(SigBlockMask::NONE));
+    assert!(fixture.control.forwarded_wait_mask_armed());
+    assert_eq!(fixture.control.blocked().0, usr1.bit());
+    ProcessNative::disarm_wait_sigmask(&mut *entry);
+    assert_eq!(fixture.control.blocked().0, 0);
+}
+
+#[test]
+fn t0_before_t1_and_deferred_t0_effects() {
+    let fixture = native_exec_fixture();
+    let key = root_key(&fixture);
+    let usr1 = Signal::from_number(10).unwrap();
+    let signals = fixture
+        .runtime
+        .graph
+        .lock()
+        .owner
+        .task(key)
+        .unwrap()
+        .native()
+        .resources()
+        .signals()
+        .clone();
+    let _ = signals.set_job_reach(JobReach::Ring);
+
+    signals
+        .install_action(
+            key,
+            usr1,
+            Action {
+                disposition: Disposition::Handler(HandlerAddress(0x400000)),
+                ..Action::default()
+            },
+        )
+        .unwrap();
+
+    // T0 before T1: stop_wanted() is true and default SIGCONT does not interrupt.
+    let _ = signals
+        .enqueue_with_effects(key, Signal::STOP, None, false)
+        .unwrap();
+    assert!(signals.stop_wanted(fixture.record, SigBlockMask::NONE, false));
+    let (_, cont_eff) = signals
+        .enqueue_with_effects(key, Signal::CONT, None, false)
+        .unwrap();
+    assert_eq!(cont_eff.notify_parent, None);
+    assert!(!signals.has_deliverable_with_init(fixture.record, SigBlockMask::NONE, false));
+    assert!(!signals.stop_wanted(fixture.record, SigBlockMask::NONE, false));
+}
