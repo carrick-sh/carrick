@@ -97,7 +97,7 @@ run_mutant \
     par_inverted \
     $'if par & 1 != 0 {\n            return false;\n        }' \
     $'if par & 1 == 0 {\n            return false;\n        }' \
-    "FAIL W1_write got=-14 want=4096"
+    "FAIL W0_write got=-14 want=4157"
 
 run_mutant \
     drop_page_reprobe \
