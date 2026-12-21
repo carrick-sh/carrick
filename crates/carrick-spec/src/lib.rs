@@ -119,6 +119,13 @@ pub struct ImageReference {
 
 impl ImageReference {
     pub fn parse(input: &str) -> Result<Self, OciBootstrapError> {
+        // Fast path for common ASCII tagged references: `oci_spec`'s parser
+        // compiles a Unicode regex on first use (`[\w]` expands every Unicode
+        // word codepoint), costing ~160 ms of every debug `carrick run`.
+        // Everything outside this exact grammar falls back to `input.parse()`.
+        if let Some(inner) = parse_ascii_tagged_reference(input) {
+            return Ok(Self { inner });
+        }
         Ok(Self {
             inner: input.parse()?,
         })
@@ -166,6 +173,140 @@ impl<'de> Deserialize<'de> for ImageReference {
         let s = String::deserialize(deserializer)?;
         Self::parse(&s).map_err(serde::de::Error::custom)
     }
+}
+
+fn is_ascii_lower_alnum(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+fn is_valid_domain_label(label: &[u8]) -> bool {
+    let Some((&first, rest)) = label.split_first() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    let Some((&last, middle)) = rest.split_last() else {
+        return true;
+    };
+    last.is_ascii_alphanumeric()
+        && middle
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_dotted_domain(domain: &str) -> bool {
+    let mut parts = domain.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_domain_label(first.as_bytes()) {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
+        if !is_valid_domain_label(part.as_bytes()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn is_valid_repo_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let mut i = 0usize;
+    let start = i;
+    while i < bytes.len() && is_ascii_lower_alnum(bytes[i]) {
+        i += 1;
+    }
+    if i == start {
+        return false;
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' => i += 1,
+            b'_' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'_' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'-' => {
+                while i < bytes.len() && bytes[i] == b'-' {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+        let seg = i;
+        while i < bytes.len() && is_ascii_lower_alnum(bytes[i]) {
+            i += 1;
+        }
+        if i == seg {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_ascii_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn parse_ascii_tagged_reference(input: &str) -> Option<Reference> {
+    if input.is_empty() || !input.is_ascii() || input.contains('@') {
+        return None;
+    }
+    let (name, tag) = match input.split_once(':') {
+        Some((name, tag)) => {
+            if tag.contains(':') || !is_valid_ascii_tag(tag) {
+                return None;
+            }
+            (name, tag)
+        }
+        None => (input, "latest"),
+    };
+    let (registry, remainder) = match name.split_once('/') {
+        Some((first, rest))
+            if first == "localhost" || (first.contains('.') && is_valid_dotted_domain(first)) =>
+        {
+            let registry = if first == "index.docker.io" {
+                "docker.io"
+            } else {
+                first
+            };
+            (registry, rest)
+        }
+        _ => ("docker.io", name),
+    };
+    if !remainder.split('/').all(is_valid_repo_component) {
+        return None;
+    }
+    let repository = if registry == "docker.io" && !remainder.contains('/') {
+        format!("library/{remainder}")
+    } else {
+        remainder.to_owned()
+    };
+    if repository.len() > 255 {
+        return None;
+    }
+    Some(Reference::with_tag(
+        registry.to_owned(),
+        repository,
+        tag.to_owned(),
+    ))
 }
 
 /// The source of a runnable container/guest image: an OCI image reference or
@@ -1246,6 +1387,78 @@ mod tests {
 
         let deserialized: ImageReference = serde_json::from_str(&serialized).expect("deserialize");
         assert_eq!(deserialized, reference);
+    }
+
+    #[test]
+    fn test_image_reference_ascii_fast_path_matches_oci_spec() {
+        let long_tag_ok = format!("ubuntu:{}", "a".repeat(128));
+        let long_tag_bad = format!("ubuntu:{}", "a".repeat(129));
+        let long_repo_ok = format!("docker.io/library/{}", "a".repeat(255 - 8));
+        let long_repo_bad = format!("docker.io/library/{}", "a".repeat(256 - 8));
+        let cases = [
+            "x86-kvm-hello:latest",
+            "ubuntu",
+            "ubuntu:24.04",
+            "busybox",
+            "test.com:tag",
+            "test.com:5000",
+            "test.com/repo:tag",
+            "docker.io/library/ubuntu:latest",
+            "docker.io/ubuntu",
+            "index.docker.io/busybox",
+            "index.docker.io/library/busybox:1.36",
+            "localhost/repo:v1",
+            "ghcr.io/org/sub/app:V1_2.3-4",
+            "a__b/c._d:tag",
+            "a--b/c---d:_tag.1-2",
+            "lowercase:Uppercase",
+            "test:5000/repo:tag",
+            "repo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "a.b/c",
+            "a.b/c:tag",
+            "a/b/c:tag",
+            "",
+            "ubuntu:",
+            ":tag",
+            "foo..bar",
+            "foo___bar",
+            "foo._bar",
+            "foo_.bar",
+            "foo.-bar",
+            "-foo",
+            "foo-",
+            ".foo",
+            "foo.",
+            "UPPER/foo",
+            "localhost/UPPER",
+            "bad..host/repo:tag",
+            "-bad.host/repo:tag",
+            "bad-.host/repo:tag",
+            &long_tag_ok,
+            &long_tag_bad,
+            &long_repo_ok,
+            &long_repo_bad,
+        ];
+        for case in cases {
+            let expected = case.parse::<Reference>();
+            let actual = ImageReference::parse(case);
+            match (expected, actual) {
+                (Ok(exp), Ok(act)) => {
+                    assert_eq!(act.registry(), exp.registry(), "registry for {case:?}");
+                    assert_eq!(act.repository(), exp.repository(), "repository for {case:?}");
+                    assert_eq!(act.tag(), exp.tag(), "tag for {case:?}");
+                    assert_eq!(act.digest(), exp.digest(), "digest for {case:?}");
+                    assert_eq!(act.canonical(), exp.whole(), "canonical for {case:?}");
+                }
+                (Err(_), Err(_)) => {}
+                (exp, act) => panic!("mismatch for {case:?}: expected {exp:?}, got {act:?}"),
+            }
+        }
+        // Confirm the fast path itself handles the common case without falling back.
+        assert!(parse_ascii_tagged_reference("x86-kvm-hello:latest").is_some());
+        assert!(parse_ascii_tagged_reference("ubuntu:24.04").is_some());
+        assert!(parse_ascii_tagged_reference("docker.io/library/ubuntu:latest").is_some());
+        assert!(parse_ascii_tagged_reference("localhost/app:1").is_some());
     }
 
     #[test]
