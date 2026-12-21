@@ -4957,9 +4957,9 @@ mod tests {
 
         let page = ThreadLifecyclePage::new();
         assert_eq!(page.visible_namespace(), None);
-        let ns1 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x10000_0001).unwrap())
+        let ns1 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x0001_0000_0001).unwrap())
             .expect("valid namespace 1");
-        let ns2 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x20000_0001).unwrap())
+        let ns2 = VisibleNamespace::from_raw(core::num::NonZeroU64::new(0x0002_0000_0001).unwrap())
             .expect("valid namespace 2");
         assert!(page.publish_visible_namespace(ns1));
         assert!(page.publish_visible_namespace(ns1));

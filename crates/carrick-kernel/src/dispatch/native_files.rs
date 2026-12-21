@@ -11148,7 +11148,7 @@ mod tests {
                           serial: u64,
                           ctl: u64,
                           page: u64,
-                          nr: u64,
+                          syscall_nr: u64,
                           a0: u64,
                           a1: u64,
                           sp: u64,
@@ -11163,7 +11163,7 @@ mod tests {
                 let ctx = zone.record(id).ctx_mut();
                 let mut words = ParkedContextWords::ZERO;
                 words.frame[..15]
-                    .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nr, 0, 0, a1, a0]);
+                    .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, syscall_nr, 0, 0, a1, a0]);
                 words.frame[15] = pc;
                 words.frame[18] = sp;
                 *ctx = words;
