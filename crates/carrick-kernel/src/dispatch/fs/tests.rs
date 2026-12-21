@@ -17801,6 +17801,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         wait: PortalOwnerWait,
         busy_page: u64,
         busy_fired: Cell<bool>,
+        write_calls: Cell<usize>,
         data: std::collections::BTreeMap<u64, u8>,
     }
     impl carrick_guest_mem::GuestMemory for BusyOnceWriteMem {
@@ -17808,6 +17809,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
             Err(MemoryError::OutOfBounds { address, length })
         }
         fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.write_calls.set(self.write_calls.get() + 1);
             let end = address + bytes.len() as u64;
             if address <= self.busy_page + 0xfff
                 && end > self.busy_page
@@ -17845,6 +17847,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         wait,
         busy_page: buf,
         busy_fired: Cell::new(false),
+        write_calls: Cell::new(0),
         data: std::collections::BTreeMap::new(),
     };
     let req = SyscallRequest::new(63, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
@@ -17855,6 +17858,11 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
         "SYS_READ Busy must return OwnerMemoryWait, got {first:?}"
     );
+    assert_eq!(
+        mem.write_calls.get(),
+        1,
+        "SYS_READ Busy must not fall through to deliver_writable_prefix"
+    );
     assert_eq!(host_offset(raw_fd), 0, "SYS_READ Busy must rewind host fd offset");
     let second = dispatcher.dispatch(&root, req, &mut mem, &reporter).unwrap();
     assert_eq!(second, DispatchOutcome::Returned { value: 64 });
@@ -17864,6 +17872,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
     // 2. SYS_PREAD64 on regular host file: Busy once -> OwnerMemoryWait, then full 64 bytes.
     let req_pread = SyscallRequest::new(67, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
     mem.busy_fired.set(false);
+    mem.write_calls.set(0);
     mem.data.clear();
     let first = dispatcher
         .dispatch(&root, req_pread, &mut mem, &reporter)
@@ -17873,6 +17882,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
         "SYS_PREAD64 Busy must return OwnerMemoryWait, got {first:?}"
     );
+    assert_eq!(mem.write_calls.get(), 1);
     let second = dispatcher
         .dispatch(&root, req_pread, &mut mem, &reporter)
         .unwrap();
@@ -17887,6 +17897,7 @@ fn host_read_and_pipe_owner_wait_retry_full_count() {
         wait,
         busy_page: buf,
         busy_fired: Cell::new(false),
+        write_calls: Cell::new(0),
         data: std::collections::BTreeMap::new(),
     };
     let authority = super::WaitFdAuthority::internal(super::InternalWaitKind::HostReadiness);

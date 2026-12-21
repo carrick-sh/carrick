@@ -511,7 +511,7 @@ impl SyscallDispatcher {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> bool {
+    ) -> carrick_hal::UntouchedPageAccess {
         let page = page_floor(page, self.linux_page_size());
         let mem_authority = self.mem();
         let mem = mem_authority.lock();
@@ -548,26 +548,33 @@ fn mem_untouched_page_permits(
     mem: &super::MemState,
     page: u64,
     access: carrick_mmu_core::aarch64::LeafAccess,
-) -> bool {
+) -> carrick_hal::UntouchedPageAccess {
+    use carrick_hal::UntouchedPageAccess;
     match mem.try_first_touch_owner(page) {
-        Ok(FirstTouchOwner::Root(mapping, incarnation)) => mem
-            .root_armed_prot(&mapping, incarnation, page)
-            .is_some_and(|prot| {
-                prot.contains(match access {
-                    carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
-                    carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
-                    carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
+        Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
+            if mem
+                .root_armed_prot(&mapping, incarnation, page)
+                .is_some_and(|prot| {
+                    prot.contains(match access {
+                        carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
+                        carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
+                        carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
+                    })
                 })
-            }),
+            {
+                UntouchedPageAccess::Permitted
+            } else {
+                UntouchedPageAccess::Denied
+            }
+        }
         Ok(FirstTouchOwner::Host)
             if access == carrick_mmu_core::aarch64::LeafAccess::Read
                 && mem.venue_move_source_covers(page) =>
         {
-            true
+            UntouchedPageAccess::Permitted
         }
-        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) | Err(RootAccessRefusal::Busy(_)) => {
-            false
-        }
+        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) => UntouchedPageAccess::Denied,
+        Err(RootAccessRefusal::Busy(busy)) => UntouchedPageAccess::Busy(busy.wait),
         Err(refusal) => super::anonymous::broken_root("a first-touch observation", refusal),
     }
 }
@@ -605,9 +612,8 @@ fn mem_armed_first_touch_access(
                 && mapping.host_backing.is_none();
             (prot, private_anon)
         }
-        Ok(FirstTouchOwner::Unmapped) | Err(RootAccessRefusal::Busy(_)) => {
-            return ArmedFirstTouchAccess::Denied;
-        }
+        Ok(FirstTouchOwner::Unmapped) => return ArmedFirstTouchAccess::Denied,
+        Err(RootAccessRefusal::Busy(busy)) => return ArmedFirstTouchAccess::Busy(busy.wait),
         Err(refusal) => super::anonymous::broken_root("an armed first-touch observation", refusal),
     };
     if !prot.contains(needed) {
@@ -718,7 +724,7 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
         &self,
         page: u64,
         access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<carrick_hal::UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
         let page = page_floor(page, self.page_size);
         let mem = self.mm.lock();
         Ok(mem_untouched_page_permits(&mem, page, access))
@@ -770,10 +776,9 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
                     (prot.bits(), super::fault::ResidencyOwner::Host)
                 }
                 Ok(FirstTouchOwner::Unmapped) => return Ok(false),
-                Err(RootAccessRefusal::Busy(_)) => {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "root reservation busy during single-carrier host first touch",
+                Err(RootAccessRefusal::Busy(busy)) => {
+                    return Err(Box::new(carrick_guest_mem::MemoryError::OwnerWait(
+                        busy.wait,
                     )));
                 }
                 Err(refusal) => super::anonymous::broken_root("a host first-touch commit", refusal),

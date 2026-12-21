@@ -2708,6 +2708,30 @@ pub enum ArmedFirstTouchAccess {
     /// the retained backing PA (when non-retired and not `AP_PRIV_RO`), and
     /// writes must commit host first touch before copying out.
     LiveBacking,
+    /// Another execution currently holds the delegated reservation root.
+    /// Contention is "not now": the caller must wait on the holder's release
+    /// receipt and probe again rather than returning EFAULT or a short count.
+    Busy(carrick_el1_abi::PortalOwnerWait),
+}
+
+/// Classification of read-only access prevalidation for an untouched root-owned
+/// page, keeping root contention distinct from denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntouchedPageAccess {
+    /// No untouched root-owned mapping authorizes the requested access.
+    Denied,
+    /// The exact MM authorizes the requested access to the untouched page.
+    Permitted,
+    /// Another execution currently holds the delegated reservation root.
+    /// Contention is "not now": wait on the holder's release and probe again.
+    Busy(carrick_el1_abi::PortalOwnerWait),
+}
+
+impl UntouchedPageAccess {
+    #[inline]
+    pub const fn is_permitted(self) -> bool {
+        matches!(self, Self::Permitted)
+    }
 }
 
 pub trait FrameCowAuthority: Send + Sync {
@@ -2774,8 +2798,8 @@ pub trait FrameCowAuthority: Send + Sync {
         &self,
         _page: u64,
         _access: carrick_mmu_core::aarch64::LeafAccess,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(false)
+    ) -> Result<UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(UntouchedPageAccess::Denied)
     }
 
     /// Whether this exact MM holds a host-owned first-touch arming
