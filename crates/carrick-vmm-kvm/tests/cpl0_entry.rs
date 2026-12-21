@@ -3168,6 +3168,76 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
     );
 }
 
+/// #4250 / #3642: once `IA32_TSC_DEADLINE` is already disarmed (either right
+/// after `enable_tsc_deadline` or after a disarming `arm_timer(None)`),
+/// repeated `arm_timer(None)` calls must skip `wrmsr 0x6e0 = 0` instead of
+/// taking an intercepted MSR exit on every scheduler pass.
+#[test]
+fn tsc_deadline_repeated_disarms_skip_redundant_msr_writes() {
+    const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
+    const ROUNDS: usize = 128;
+    let mut bytes = Vec::new();
+    let emit_arm = |out: &mut Vec<u8>, deadline: u64| {
+        out.extend_from_slice(&[0x48, 0xbe]); // mov rsi, deadline
+        out.extend_from_slice(&deadline.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0xbf]); // mov rdi, 1 (arm_timer)
+        out.extend_from_slice(&1_u64.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
+        out.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
+        out.extend_from_slice(&[0x0f, 0x05]); // syscall
+    };
+    let emit_observe = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0xb8]); // mov rdi, rax; mov rax, OBSERVE_NATIVE
+        out.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
+        out.extend_from_slice(&[0x0f, 0x05]); // syscall
+    };
+    // Initialize TSC-deadline mode, arm once, disarm once.
+    emit_arm(&mut bytes, 0x0000_7fff_0000_0001);
+    emit_arm(&mut bytes, 0);
+    emit_observe(&mut bytes);
+    // Repeat `arm_timer(None)` ROUNDS times while already disarmed.
+    bytes.extend_from_slice(&[0x48, 0xc7, 0xc3]); // mov rbx, ROUNDS (imm32)
+    bytes.extend_from_slice(&(ROUNDS as u32).to_le_bytes());
+    let loop_start = bytes.len();
+    emit_arm(&mut bytes, 0);
+    bytes.extend_from_slice(&[0x48, 0xff, 0xcb]); // dec rbx
+    let rel = (loop_start as isize) - ((bytes.len() + 2) as isize);
+    bytes.extend_from_slice(&[0x75, i8::try_from(rel).expect("short loop") as u8]);
+    emit_observe(&mut bytes);
+    bytes.extend_from_slice(&[0x0f, 0x0b]); // ud2
+
+    let idle = [0x0f, 0x0b];
+    let mut carrier =
+        Cpl0Carrier::boot_with_interrupts(physical_inventory(), &image(), [&bytes[..], &idle[..]])
+            .expect("real KVM + CPL0 image with interrupts");
+    let stats = carrier.kernel_stats().expect("KVM kernel stats");
+    let init = carrier.observe(0).expect("initial disarm observation");
+    assert_eq!(init.result, 0);
+    if !carrier.has_tsc_deadline(0).expect("installed CPUID") {
+        return;
+    }
+    let exits_before = stats
+        .totals()
+        .expect("stats before loop")
+        .get("exits")
+        .expect("KVM exits counter");
+    let done = carrier.observe(0).expect("loop completion observation");
+    assert_eq!(done.result, 0);
+    let exits_after = stats
+        .totals()
+        .expect("stats after loop")
+        .get("exits")
+        .expect("KVM exits counter");
+    let delta = exits_after.saturating_sub(exits_before);
+    // Only the loop's own observe syscall exit (no MSR exits) should occur;
+    // writing `wrmsr 0x6e0 = 0` on every disarm adds ROUNDS (128) exits.
+    assert!(
+        delta < 32,
+        "{ROUNDS} redundant arm_timer(None) calls must not emit wrmsr 0x6e0 exits \
+         (exits delta={delta}, before={exits_before}, after={exits_after})"
+    );
+}
+
 #[test]
 fn shared_kernel_frequency_uses_published_kvm_binding() {
     const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
