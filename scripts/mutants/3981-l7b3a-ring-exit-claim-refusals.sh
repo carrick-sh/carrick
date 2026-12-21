@@ -86,6 +86,11 @@ open(p, "w").write(s)
 
 # Mutant 2: restore ExitPending decline for ring-owned records.
 if [[ $arch == aarch64 || $arch == arm64 ]]; then
+    run_soft_a64_exit_pending() {
+        local elf
+        elf=$(just _soft-a64-el1 "$logs/restore_exit_pending_el1") || return 2
+        CARRICK_A64_ELF="$elf" CARRICK_VCPU=soft "$@"
+    }
     mutant restore_exit_pending "$lifecycle" '
 import sys
 p = sys.argv[1]
@@ -95,7 +100,7 @@ new = "let _ = native.exit_is_ring_owned(); let ring_owned = false;"
 assert old in s, "missing ring_owned binding"
 open(p, "w").write(s.replace(old, new, 1))
 ' "forward refusals" "soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running" \
-        cargo test --locked -p carrick-cli --no-default-features --features syscall-shim,platform-linux --test a64_soft_run soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running
+        run_soft_a64_exit_pending cargo test --locked -p carrick-cli --no-default-features --features syscall-shim,platform-linux --test a64_soft_run soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running
 else
     mutant restore_exit_pending "$lifecycle" '
 import sys

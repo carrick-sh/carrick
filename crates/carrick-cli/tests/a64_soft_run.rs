@@ -584,7 +584,6 @@ fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
     let census_dir = dir.path().join("census");
     std::fs::create_dir_all(&census_dir).unwrap();
     let summary = dir.path().join("summary.json");
-    let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
     cmd.args(["debug", "soft-run", "--rootfs"])
         .arg(rootfs.path())
@@ -595,16 +594,14 @@ fn soft_run_member_raw_exit_with_pending_signals_leaves_its_siblings_running() {
         .env("CARRICK_EL1_CENSUS", &census_dir)
         .env("CARRICK_RUN_ID", format!("3981-m7-{}", std::process::id()))
         .args(["--", "/member_raw_exit_pending"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout).unwrap())
-        .stderr(std::fs::File::create(&stderr).unwrap());
+        .stdin(std::process::Stdio::null());
     let out = Command::from_std(cmd)
         .timeout(THREAD_RUN_BOUND)
         .output()
         .expect("run carrick debug soft-run");
     let status = out.status.code();
-    let stdout = std::fs::read(&stdout).unwrap_or_default();
-    let stderr = std::fs::read_to_string(&stderr).unwrap_or_default();
+    let stdout = out.stdout;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     let record: serde_json::Value = std::fs::read(&summary)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
