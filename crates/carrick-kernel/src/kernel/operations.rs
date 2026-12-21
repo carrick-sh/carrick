@@ -560,14 +560,13 @@ impl ForkReservation {
         {
             return Err(KernelOperationError::IdentityObjectMissing);
         }
-        let child_namespace = child
+        if let Some(child_namespace) = child
             .pid_ns_region()
             .and_then(|region| region.visible_domain())
-            .unwrap_or_else(carrick_el1_abi::VisibleNamespace::unmapped);
-        if !leader
-            .control_lease()
-            .lifecycle()
-            .publish_visible_namespace(child_namespace)
+            && !leader
+                .control_lease()
+                .lifecycle()
+                .publish_visible_namespace(child_namespace)
         {
             return Err(KernelOperationError::IdentityObjectMissing);
         }
