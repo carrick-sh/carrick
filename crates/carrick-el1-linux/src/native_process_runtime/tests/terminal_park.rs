@@ -5752,10 +5752,11 @@ fn folded_host_exit_reoffers_reserved_external_process_signal<C, B>(
 }
 
 /// #3981 / PR #4273 fix round 3 P0 (pre-unregister race): if
-/// `admit_external_event` reserves a process-scope `Terminal` `SIGINT` on the
-/// exiting member after the first `discard_thread_pending` + `drop(graph)` and
-/// before `unregister_member`, `retire_thread_identity` must reclaim it back
-/// into the process inbox after `unregister_member` before re-offering.
+/// `admit_external_event` runs between the first `discard_thread_pending` +
+/// `drop(graph)` and `unregister_member`, `retire_thread_identity` must still
+/// ensure the signal ends up in the process inbox and wakes an unblocked
+/// sleeping sibling (reclaiming any reservation minted before zone release or
+/// re-offering an inbox fallback).
 #[cfg(test)]
 fn ring_raw_exit_reclaims_external_signal_reserved_before_unregister<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,

@@ -3750,15 +3750,27 @@ impl<M: Clone, C: ProcessContext> carrick_core::terminal::RingRegistryRow<Native
     }
 }
 
+/// Delivery scope for a signal admitted to a registered member (#3821, #3981).
+enum MemberSignalScope {
+    /// Directed to one thread (`tkill`, `tgkill`, thread-scope external event).
+    Thread,
+    /// Process-directed signal delivered either straight to the shared inbox or
+    /// temporarily reserved on the observing member for wait-interruption
+    /// priority.
+    Process(ProcessSignalDelivery),
+}
+
+enum ProcessSignalDelivery {
+    Inbox,
+    ClaimedByMember,
+}
+
 /// One signal admitted to a registered member (#3821 shares this with
 /// external ingress).
 struct MemberSignal {
     signal: carrick_signal_core::policy::Signal,
     info: Option<carrick_syscall_abi::LinuxSiginfo>,
-    /// Thread-directed rather than process-directed.
-    thread_scope: bool,
-    /// The observing member claimed the wait this signal interrupts.
-    claimed_by_member: bool,
+    scope: MemberSignalScope,
     /// A host fault is never init-protected.
     host_fault: bool,
 }
@@ -4667,14 +4679,22 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             | carrick_el1_abi::ExternalSignalSource::HostFault
             | carrick_el1_abi::ExternalSignalSource::InZoneIpc => None,
         };
+        let scope = match event.scope() {
+            carrick_el1_abi::ExternalSignalScope::Thread => MemberSignalScope::Thread,
+            carrick_el1_abi::ExternalSignalScope::Process if claimed_by_member => {
+                MemberSignalScope::Process(ProcessSignalDelivery::ClaimedByMember)
+            }
+            carrick_el1_abi::ExternalSignalScope::Process => {
+                MemberSignalScope::Process(ProcessSignalDelivery::Inbox)
+            }
+        };
         let Some(admitted) = Self::enqueue_member_signal(
             &graph,
             member,
             MemberSignal {
                 signal: event.signal(),
                 info,
-                thread_scope: event.scope() == carrick_el1_abi::ExternalSignalScope::Thread,
-                claimed_by_member,
+                scope,
                 host_fault: event.source() == carrick_el1_abi::ExternalSignalSource::HostFault,
             },
         )?
@@ -4717,15 +4737,21 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         {
             return Ok(None);
         }
-        let reserve_for_claimed_member = admitted.claimed_by_member
-            && !blocked.contains(signal)
-            && carrick_signal_core::policy::action_interrupts_wait(signal, action);
-        if admitted.thread_scope || reserve_for_claimed_member {
-            signals.enqueue_thread(member.record, signal, admitted.info);
-        } else {
-            signals
-                .enqueue(member.process, signal, admitted.info)
-                .map_err(|_| NativeProcessError::Stale)?;
+        match admitted.scope {
+            MemberSignalScope::Thread => {
+                signals.enqueue_thread(member.record, signal, admitted.info);
+            }
+            MemberSignalScope::Process(ProcessSignalDelivery::ClaimedByMember)
+                if !blocked.contains(signal)
+                    && carrick_signal_core::policy::action_interrupts_wait(signal, action) =>
+            {
+                signals.enqueue_reserved_process(member.record, signal, admitted.info);
+            }
+            MemberSignalScope::Process(_) => {
+                signals
+                    .enqueue(member.process, signal, admitted.info)
+                    .map_err(|_| NativeProcessError::Stale)?;
+            }
         }
         let interrupt = signals.has_deliverable_with_init(
             member.record,
@@ -4865,8 +4891,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 MemberSignal {
                     signal: alarm,
                     info: Some(carrick_syscall_abi::LinuxSiginfo::kernel(alarm.number())),
-                    thread_scope: false,
-                    claimed_by_member: false,
+                    scope: MemberSignalScope::Process(ProcessSignalDelivery::Inbox),
                     host_fault: false,
                 },
             )? {
@@ -14382,6 +14407,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             && let Ok(task) = graph.owner.task(self.key)
         {
             let signals = task.native().resources().signals().clone();
+            // Reclaim any external signal reserved on this member if a
+            // concurrent `admit_external_event` checked `signal_record_exists`
+            // before release and enqueued after the first graph drop (#3981),
+            // and discard any racing thread-private signal before re-offering.
+            for &record in &retired {
+                let _ = signals.discard_thread_pending(record);
+            }
             let remaining = signals.process_pending_set();
             if !remaining.is_empty() {
                 if !retired.contains(&self.record) {

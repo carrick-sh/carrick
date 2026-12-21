@@ -121,17 +121,9 @@ mutant retarget_private_to_group "$signals" '
 import sys
 p = sys.argv[1]
 s = open(p).read()
-old = "let _ = resources.take_thread_pending(tid);"
-new = """let leaked = resources.take_thread_pending(tid);
-        let mut bits = leaked.present().bits();
-        while bits != 0 {
-            let num = bits.trailing_zeros() as i32 + 1;
-            bits &= bits - 1;
-            if let Some(sig) = Signal::from_number(num) {
-                let _ = resources.inbox.enqueue_for(self.key, sig, None);
-            }
-        }"""
-assert old in s, "missing take_thread_pending line"
+old = "drop(removed.private);"
+new = "removed.private.prepend_into(resources.inbox.pending_mut());"
+assert old in s, "missing drop(removed.private) line"
 open(p, "w").write(s.replace(old, new, 1))
 ' 'left:' "discard_thread_pending_clears_private_signals_and_keeps_process_signals" \
     cargo test --locked -p carrick-el1-linux --lib discard_thread_pending_clears_private_signals_and_keeps_process_signals
@@ -140,9 +132,11 @@ open(p, "w").write(s.replace(old, new, 1))
 if [[ $arch == aarch64 || $arch == arm64 ]]; then
     reoffer_test=ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64
     fold_test=folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_aarch64
+    reserved_test=ring_raw_exit_reoffers_reserved_external_process_signal_aarch64
 else
     reoffer_test=ring_raw_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86
     fold_test=folded_host_exit_reoffers_chosen_targets_process_sigalrm_to_sleeping_sibling_x86
+    reserved_test=ring_raw_exit_reoffers_reserved_external_process_signal_x86
 fi
 mutant drop_process_signal_reoffer "$runtime" '
 import sys
@@ -166,5 +160,31 @@ assert old in s, "missing fold_host_receipts re-offer guard"
 open(p, "w").write(s.replace(old, new, 1))
 ' "re-offer remaining process-directed SIGALRM" "$fold_test" \
     cargo test --locked -p carrick-el1-linux --lib "$fold_test"
+
+# Mutant 6: drop moving reserved_process signals back to the shared inbox in
+# discard_thread_pending.
+mutant drop_reserved_process_moveback "$signals" '
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "if !removed.reserved_process.is_empty() {"
+new = "if false && !removed.reserved_process.is_empty() {"
+assert old in s, "missing discard_thread_pending reserved_process move-back"
+open(p, "w").write(s.replace(old, new, 1))
+' "reserved process-scope SIGINT must move back to the process inbox" "$reserved_test" \
+    cargo test --locked -p carrick-el1-linux --lib "$reserved_test"
+
+# Mutant 7: route ClaimedByMember external process signals back into
+# enqueue_thread (thread-private queue) instead of enqueue_reserved_process.
+mutant route_reserved_to_thread_private "$runtime" '
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "signals.enqueue_reserved_process(member.record, signal, admitted.info);"
+new = "signals.enqueue_thread(member.record, signal, admitted.info);"
+assert old in s, "missing enqueue_reserved_process call"
+open(p, "w").write(s.replace(old, new, 1))
+' "reserved process-scope SIGINT must move back to the process inbox" "$reserved_test" \
+    cargo test --locked -p carrick-el1-linux --lib "$reserved_test"
 
 echo "all L7b.3a mutants killed"
