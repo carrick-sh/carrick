@@ -786,6 +786,7 @@ pub(in crate::dispatch) struct TaskRead<'t> {
     fd: Fd,
     tid: crate::thread::ThreadId,
     host_wait: Option<&'t (dyn HostWaitRunner + 't)>,
+    completion_binding: Option<&'t crate::kernel::continuation::output::ExactCompletionBinding>,
 }
 
 /// Sequential `read(2)` of a host file description: the host advances the
@@ -801,6 +802,7 @@ fn read_host_file_sequential<M: CurrentMmMemory>(
     nonblocking: bool,
     authority: crate::dispatch::io_pipe::HostPipeAuthority,
     host_wait: Option<&dyn HostWaitRunner>,
+    completion_binding: Option<&crate::kernel::continuation::output::ExactCompletionBinding>,
 ) -> Result<DispatchOutcome, DispatchError> {
     let Some(host_io) = HostFileIo::from_write(open) else {
         return Ok(DispatchOutcome::errno(LINUX_EBADF));
@@ -809,7 +811,8 @@ fn read_host_file_sequential<M: CurrentMmMemory>(
     let host_fd_raw = host_io.raw();
     host_io.record_sequential_io();
     let target = HostPipeReadTarget::new(host_fd_raw, None, nonblocking, authority)
-        .with_host_wait(host_wait);
+        .with_host_wait(host_wait)
+        .with_completion_binding(completion_binding);
     match kernel {
         Some(kernel) => read_host_pipe(kernel, memory, address, length, target),
         None => crate::dispatch::io_pipe::read_host_pipe_unowned(memory, address, length, target),
@@ -1593,6 +1596,7 @@ impl<'a> FsView<'a> {
                     nonblocking,
                     WaitFdAuthority::internal(InternalWaitKind::HostReadiness).into(),
                     None,
+                    None,
                 ),
                 OpenDescription::Directory { .. } => Ok(DispatchOutcome::errno(LINUX_EISDIR)),
                 OpenDescription::Closed { .. } => Ok(DispatchOutcome::errno(LINUX_EBADF)),
@@ -1842,7 +1846,8 @@ impl<'a> FsView<'a> {
                         nonblocking,
                         task.slot_authority,
                     )
-                    .with_host_wait(task.host_wait),
+                    .with_host_wait(task.host_wait)
+                    .with_completion_binding(task.completion_binding),
                 )?;
                 // Darwin reports EOF when the last pty slave closes;
                 // Linux's master read contract is EIO after any rescued
@@ -1916,7 +1921,8 @@ impl<'a> FsView<'a> {
                         task.slot_authority,
                     )
                     .with_socket_flow(flows.as_ref().map(|f| &f.inbound), is_stream)
-                    .with_host_wait(task.host_wait),
+                    .with_host_wait(task.host_wait)
+                    .with_completion_binding(task.completion_binding),
                 )?;
                 return Ok(res);
             }
@@ -1976,6 +1982,7 @@ impl<'a> FsView<'a> {
                     nonblocking,
                     task.slot_authority.into(),
                     task.host_wait,
+                    task.completion_binding,
                 );
             }
         };
@@ -1997,6 +2004,32 @@ impl<'a> FsView<'a> {
         offset: usize,
         slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
         host_wait: Option<&dyn HostWaitRunner>,
+    ) -> Result<DispatchOutcome, DispatchError> {
+        self.pread_description_with_binding(
+            caller,
+            memory,
+            description,
+            buffer,
+            length,
+            offset,
+            slot_authority,
+            host_wait,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::dispatch) fn pread_description_with_binding<M: CurrentMmMemory>(
+        &self,
+        caller: super::IoCaller<'_>,
+        memory: &mut M,
+        description: &Arc<crate::kernel::FileDescription>,
+        buffer: u64,
+        length: usize,
+        offset: usize,
+        slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
+        host_wait: Option<&dyn HostWaitRunner>,
+        completion_binding: Option<&crate::kernel::continuation::output::ExactCompletionBinding>,
     ) -> Result<DispatchOutcome, DispatchError> {
         let length = length.min(crate::dispatch::MAX_RW_COUNT);
         let Some(open) = crate::kernel::FileDescription::read_for_io(description) else {
@@ -2022,7 +2055,8 @@ impl<'a> FsView<'a> {
                 false,
                 slot_authority().ok_or(LINUX_EBADF)?,
             )
-            .with_host_wait(host_wait);
+            .with_host_wait(host_wait)
+            .with_completion_binding(completion_binding);
             let outcome = match caller.task() {
                 Some(kernel) => {
                     read_host_pipe_at(kernel, memory, buffer, length, offset as i64, target)?
@@ -3088,6 +3122,12 @@ impl<'a> FsView<'a> {
                     let length =
                         usize::try_from(count).map_err(|_| DispatchError::LengthTooLarge(count))?;
                     let memory = &mut *cx.memory;
+                    let completion_binding =
+                        crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                            cx.kernel,
+                            cx.execution_lease,
+                        )
+                        .ok();
                     let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                         cx.kernel,
                         cx.host_wait,
@@ -3114,7 +3154,8 @@ impl<'a> FsView<'a> {
                             false,
                             WaitFdAuthority::internal(InternalWaitKind::CarrierControl),
                         )
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     );
                 }
                 None => return Ok(DispatchOutcome::errno(LINUX_EBADF)),
@@ -3175,6 +3216,12 @@ impl<'a> FsView<'a> {
             // cx.memory mutably below.
             let tid = Self::ctx_tid(cx);
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3223,6 +3270,7 @@ impl<'a> FsView<'a> {
                     fd,
                     tid,
                     host_wait: host_wait_ref,
+                    completion_binding: completion_binding.as_ref(),
                 }),
             )
 
@@ -3240,6 +3288,12 @@ impl<'a> FsView<'a> {
                 usize::try_from(vlen).map_err(|_| DispatchError::LengthTooLarge(vlen))?;
             let tid = Self::ctx_tid(cx);
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3338,7 +3392,8 @@ impl<'a> FsView<'a> {
                             this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
                         ),
                     )
-                    .with_host_wait(host_wait_ref),
+                    .with_host_wait(host_wait_ref)
+                    .with_completion_binding(completion_binding.as_ref()),
                 )?;
                 return Ok(outcome);
             }
@@ -3388,7 +3443,8 @@ impl<'a> FsView<'a> {
                                 this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
                             ),
                         )
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     )?;
                     return Ok(match (pty_role, outcome) {
                         (
@@ -3419,7 +3475,8 @@ impl<'a> FsView<'a> {
                             ),
                         )
                         .with_socket_flow(flows.as_ref().map(|f| &f.inbound), is_stream)
-                        .with_host_wait(host_wait_ref),
+                        .with_host_wait(host_wait_ref)
+                        .with_completion_binding(completion_binding.as_ref()),
                     )?;
                     return Ok(res);
                 }
@@ -3591,6 +3648,12 @@ impl<'a> FsView<'a> {
             let offset =
                 usize::try_from(offset).map_err(|_| DispatchError::LengthTooLarge(offset))?;
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3609,7 +3672,7 @@ impl<'a> FsView<'a> {
                 )?;
             }
             let slot_authority = || this.captured_slot_authority(fd.0).map(WaitFdAuthority::logical);
-            this.pread_description(
+            this.pread_description_with_binding(
                 super::IoCaller::Task(cx.kernel),
                 memory,
                 &open_file.description,
@@ -3618,6 +3681,7 @@ impl<'a> FsView<'a> {
                 offset,
                 &slot_authority,
                 host_wait_ref,
+                completion_binding.as_ref(),
             )
 
         }
@@ -3656,6 +3720,12 @@ impl<'a> FsView<'a> {
                 return Ok(DispatchOutcome::errno(LINUX_EOPNOTSUPP));
             }
             let memory = &mut *cx.memory;
+            let completion_binding =
+                crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                    cx.kernel,
+                    cx.execution_lease,
+                )
+                .ok();
             let mut host_wait_releaser = SyscallHostWaitReleaser::new(
                 cx.kernel,
                 cx.host_wait,
@@ -3739,7 +3809,8 @@ impl<'a> FsView<'a> {
                         false,
                         wait_authority.clone(),
                     )
-                    .with_host_wait(host_wait_ref);
+                    .with_host_wait(host_wait_ref)
+                    .with_completion_binding(completion_binding.as_ref());
                     let outcome = if read_at_current {
                         read_host_pipe(cx.kernel, memory, iov.iov_base, len, target)?
                     } else {
@@ -3752,6 +3823,12 @@ impl<'a> FsView<'a> {
                             if (value as usize) < len {
                                 break;
                             }
+                        }
+                        DispatchOutcome::OutputSuspended(mut pending) => {
+                            if total > 0 {
+                                pending.add_prior_host_read_delivered(total as usize);
+                            }
+                            return Ok(DispatchOutcome::OutputSuspended(pending));
                         }
                         DispatchOutcome::Errno { errno } => return Ok(DispatchOutcome::errno(errno)),
                         other => return Ok(other),

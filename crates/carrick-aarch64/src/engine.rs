@@ -5115,6 +5115,22 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         self.commit_prepared_host_write(address, length, false)
     }
 
+    fn prepare_host_write_checked(
+        &mut self,
+        address: u64,
+        length: usize,
+    ) -> Result<(), MemoryError> {
+        if length > 0
+            && self
+                .vm
+                .protections()
+                .is_some_and(|p| p.range_write_denied(address, length))
+        {
+            return Err(MemoryError::OutOfBounds { address, length });
+        }
+        self.commit_prepared_host_write(address, length, true)
+    }
+
     fn host_read(&self, address: u64, len: usize) -> Option<carrick_guest_mem::HostRead> {
         let authority = self.protections.clone();
         let _legacy = authority.legacy()?;

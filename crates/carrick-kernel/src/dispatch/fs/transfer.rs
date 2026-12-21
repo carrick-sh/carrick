@@ -1702,19 +1702,28 @@ impl<'a> FsView<'a> {
                     let bytes = &bytes[..room.map_or(bytes.len(), |room| bytes.len().min(room))];
                     Ok(this.splice_write_out(cx.kernel.container().tty_registry(), SpliceOutputTarget { fd: fd.0, offset_address: 0, nonblocking }, bytes, memory, tid))
                 }
-                VmDir::ReadHost(hfd, owner) => Ok(Self::read_host_pipe_iovecs(
-                    cx.kernel,
-                    memory,
-                    &iovecs,
-                    HostPipeReadTarget::new(
-                        hfd.get(),
-                        owner,
-                        nonblocking,
-                        WaitFdAuthority::logical(
-                            this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
-                        ),
-                    ),
-                )?),
+                VmDir::ReadHost(hfd, owner) => {
+                    let completion_binding =
+                        crate::kernel::continuation::output::ExactCompletionBinding::capture(
+                            cx.kernel,
+                            cx.execution_lease,
+                        )
+                        .ok();
+                    Ok(Self::read_host_pipe_iovecs(
+                        cx.kernel,
+                        memory,
+                        &iovecs,
+                        HostPipeReadTarget::new(
+                            hfd.get(),
+                            owner,
+                            nonblocking,
+                            WaitFdAuthority::logical(
+                                this.captured_slot_authority(fd.0).ok_or(LINUX_EBADF)?,
+                            ),
+                        )
+                        .with_completion_binding(completion_binding.as_ref()),
+                    )?)
+                }
                 VmDir::ReadMem => {
                     let Some((pipe, status_flags)) = this.pipe_reader(fd.0) else {
                         return Ok(DispatchOutcome::errno(LINUX_EINVAL));

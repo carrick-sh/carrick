@@ -2211,6 +2211,12 @@ impl<'a> FsView<'a> {
                         break;
                     }
                 }
+                DispatchOutcome::OutputSuspended(mut pending) => {
+                    if total > 0 {
+                        pending.add_prior_host_read_delivered(total as usize);
+                    }
+                    return Ok(DispatchOutcome::OutputSuspended(pending));
+                }
                 _ if total > 0 => return Ok(DispatchOutcome::Returned { value: total }),
                 other => return Ok(other),
             }

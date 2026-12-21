@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Exact task incarnation, thread incarnation, MM and independent ASID.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ExactCompletionBinding {
     task: KernelTaskBinding,
     thread: ThreadKey,
@@ -103,6 +103,7 @@ enum OutputOperation {
     FdWait(FdWaitOutput),
     RecvfromAddress(RecvfromAddress),
     DirectoryRead(DirectoryReadOutput),
+    BufferedHostRead(BufferedHostRead),
 }
 
 /// Dependency-free, move-only operation. It never owns a permit or editor.
@@ -131,6 +132,13 @@ impl SuspendedOutputCompletion {
     }
     pub fn into_parts(self) -> (RetainedOutputCompletion, MemoryReadWait) {
         (self.operation, self.wait)
+    }
+    /// Add bytes already delivered by earlier iovecs of the same `readv` /
+    /// `preadv` call so resuming a buffered host read returns the total count.
+    pub(crate) fn add_prior_host_read_delivered(&mut self, prior: usize) {
+        if let OutputOperation::BufferedHostRead(ref mut buffered) = self.operation.operation {
+            buffered.already_delivered = buffered.already_delivered.saturating_add(prior);
+        }
     }
     /// Direct settlement for VM-free callers; runtime routing uses into_parts.
     pub fn resume(
@@ -244,6 +252,22 @@ impl RetainedOutputCompletion {
             operation: OutputOperation::DirectoryRead(output),
         }
     }
+    pub(crate) fn buffered_host_read(
+        binding: ExactCompletionBinding,
+        cursor: u64,
+        bytes: Vec<u8>,
+        already_delivered: usize,
+    ) -> Self {
+        Self {
+            binding,
+            operation: OutputOperation::BufferedHostRead(BufferedHostRead {
+                cursor,
+                bytes,
+                offset: 0,
+                already_delivered,
+            }),
+        }
+    }
     fn publish(
         self,
         context: &KernelContext,
@@ -262,6 +286,9 @@ impl RetainedOutputCompletion {
                 .map_err(DispatchError::CompletionInvariant),
             OutputOperation::RecvfromAddress(address) => {
                 Ok(address.resume(self.binding, context, memory))
+            }
+            OutputOperation::BufferedHostRead(buffered) => {
+                Ok(buffered.resume(self.binding, memory))
             }
         }
     }
@@ -520,6 +547,68 @@ impl RecvfromAddress {
                 .unwrap_or_else(|_| DispatchOutcome::errno(LINUX_EINVAL)),
             Err(fault) => fault.outcome(),
         }
+    }
+}
+
+/// Bytes already consumed from a host fd (possibly non-seekable) when the
+/// subsequent guest-memory copy hit `MemoryError::OwnerWait` after pre-read
+/// preparation. Retained here so resuming delivers them in order without ever
+/// rewinding with `lseek`.
+#[derive(Debug, PartialEq, Eq)]
+struct BufferedHostRead {
+    cursor: u64,
+    bytes: Vec<u8>,
+    offset: usize,
+    already_delivered: usize,
+}
+
+impl BufferedHostRead {
+    fn resume(
+        mut self,
+        binding: ExactCompletionBinding,
+        memory: &mut impl CurrentMmMemory,
+    ) -> DispatchOutcome {
+        const PAGE: u64 = 4096;
+        while self.offset < self.bytes.len() {
+            let chunk_len =
+                ((PAGE - (self.cursor & (PAGE - 1))) as usize).min(self.bytes.len() - self.offset);
+            let wait = match memory.prepare_host_write_checked(self.cursor, chunk_len) {
+                Ok(()) => match memory.write_bytes(
+                    self.cursor,
+                    &self.bytes[self.offset..self.offset + chunk_len],
+                ) {
+                    Ok(()) => {
+                        self.cursor = match self.cursor.checked_add(chunk_len as u64) {
+                            Some(next) => next,
+                            None => {
+                                self.offset += chunk_len;
+                                break;
+                            }
+                        };
+                        self.offset += chunk_len;
+                        continue;
+                    }
+                    Err(MemoryError::OwnerWait(wait)) => Some(wait),
+                    Err(_) => None,
+                },
+                Err(MemoryError::OwnerWait(wait)) => Some(wait),
+                Err(_) => None,
+            };
+            if let Some(wait) = wait {
+                return RetainedOutputCompletion {
+                    binding,
+                    operation: OutputOperation::BufferedHostRead(self),
+                }
+                .suspend(MemoryReadWait::Owner(wait));
+            }
+            let total = self.already_delivered + self.offset;
+            return if total > 0 {
+                DispatchOutcome::returned_len_or_errno(total)
+            } else {
+                DispatchOutcome::errno(LINUX_EFAULT)
+            };
+        }
+        DispatchOutcome::returned_len_or_errno(self.already_delivered + self.offset)
     }
 }
 
