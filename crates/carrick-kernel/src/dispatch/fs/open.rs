@@ -3032,7 +3032,7 @@ fn task_id_from_u32(raw: u32) -> Option<crate::kernel::TaskId> {
     Some(crate::kernel::TaskId::from_registry_allocation(nonzero))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
 struct ResolvedCallerCreds {
     ptrace: carrick_abi::PtraceCallerCreds,
     euid: carrick_abi::NsUid,
