@@ -104,45 +104,67 @@ fn host_parked_member_op_interrupted_then_stops_at_reload() {
 #[test]
 fn wait_job_event_efault_and_wnowait_keep_latch() {
     let fixture = native_exec_fixture();
-    let key = root_key(&fixture);
+    let parent_key = root_key(&fixture);
     let sigstop = LinuxSignal::for_signal_number(19).unwrap();
-    let signals = fixture
-        .runtime
-        .graph
-        .lock()
-        .owner
-        .task(key)
-        .unwrap()
-        .native()
-        .resources()
-        .signals()
-        .clone();
-    let _ = signals.set_job_reach(JobReach::Ring);
-    let _ = signals
-        .enqueue_with_effects(key, Signal::STOP, None, false)
+    let saved = words(fixture.address);
+
+    // Fork a real child so `consume_wait(parent_key, Exact(child_key))` genuinely
+    // matches the child latch when `finish_wait_job_event` tries to consume it.
+    let child_key = {
+        let mut service = fixture.service();
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let LifecycleOutcome::Returned { result, .. } = entry.fork(ProcessForkChildTid::NONE)
+        else {
+            panic!("expected fork return");
+        };
+        fixture
+            .runtime
+            .namespace_child_key(parent_key, result.raw() as u32)
+            .unwrap()
+    };
+    let (child_signals, child_rec) = {
+        let graph = fixture.runtime.graph.lock();
+        let resources = graph.owner.task(child_key).unwrap().native().resources();
+        (resources.signals().clone(), resources.members[0].record)
+    };
+    let _ = child_signals.set_job_reach(JobReach::Ring);
+    let _ = child_signals
+        .enqueue_with_effects(child_key, Signal::STOP, None, false)
         .unwrap();
     let Some(crate::native_process_signals::CheckpointDelivery::Stop(ticket)) =
-        signals.take_checkpoint_delivery(fixture.record, SigBlockMask::NONE, false)
+        child_signals.take_checkpoint_delivery(child_rec, SigBlockMask::NONE, false)
     else {
         panic!("expected Stop");
     };
-    let (BeginStopOutcome::Started(epoch), _) = signals.begin_stop(ticket, false) else {
+    let (BeginStopOutcome::Started(epoch), _) = child_signals.begin_stop(ticket, false) else {
         panic!("expected Started");
     };
-    let _ = signals.park_member_for_stop(fixture.record, epoch);
+    let _ = child_signals.park_member_for_stop(child_rec, epoch);
 
     // WNOWAIT (consume = false) peeks without draining the latch.
     assert_eq!(
-        signals.wait_job_event(true, false, false),
+        child_signals.wait_job_event(true, false, false),
         Some(JobReport::Stopped(sigstop))
     );
     assert_eq!(
-        signals.wait_job_event(true, false, false),
+        child_signals.wait_job_event(true, false, false),
         Some(JobReport::Stopped(sigstop))
     );
 
     // Faulting copyout in finish_wait_job_event returns EFAULT and keeps the latch.
-    let saved = words(fixture.address);
     let mut service = fixture.service();
     service.refuse_copy = true;
     let mut entry = fixture
@@ -176,8 +198,8 @@ fn wait_job_event_efault_and_wnowait_keep_latch() {
         },
         &fixture.address,
         NativeJobEvent {
-            child_key: key,
-            namespace_pid: 41,
+            child_key,
+            namespace_pid: 42,
             ruid: 0,
             report: JobReport::Stopped(sigstop),
         },
@@ -188,11 +210,11 @@ fn wait_job_event_efault_and_wnowait_keep_latch() {
     );
     drop(entry);
     assert_eq!(
-        signals.wait_job_event(true, false, true),
+        child_signals.wait_job_event(true, false, true),
         Some(JobReport::Stopped(sigstop)),
         "EFAULT on wait status copy must not consume the stop latch"
     );
-    assert_eq!(signals.wait_job_event(true, false, true), None);
+    assert_eq!(child_signals.wait_job_event(true, false, true), None);
 }
 
 #[test]
