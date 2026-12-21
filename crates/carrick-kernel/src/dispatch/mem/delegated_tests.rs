@@ -6217,6 +6217,26 @@ fn delegated_host_read_of_an_untouched_page_is_fresh_zero() {
     assert!(venue.calls.is_empty());
 }
 
+#[test]
+fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
+    let dispatcher = SyscallDispatcher::new();
+    let base = LINUX_MMAP_BASE;
+    let rw = LinuxProtFlags::READ | LinuxProtFlags::WRITE;
+    dispatcher.seed_resident_fault_for_test(base, rw.bits());
+    assert!(
+        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    );
+    assert!(
+        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write)
+    );
+    dispatcher.mem().lock().resident_fault_ranges.disarm(
+        carrick_vfs::GuestMemoryRange::new(GuestVa::new(base), GuestVa::new(base + PAGE)).unwrap(),
+    );
+    assert!(
+        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    );
+}
+
 /// Budget: a copyout run of `n` pages at any offset costs at most two
 /// grants per power-of-two size class (its aligned pieces) and backs
 /// exactly the run. Adversarial rows: unaligned starts, odd lengths, a run
