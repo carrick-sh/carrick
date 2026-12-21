@@ -6241,14 +6241,13 @@ fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
     // SingleCarrierFirstTouchAuthority commits host-owned RW pages on copyout.
     let authority = dispatcher.single_carrier_first_touch_authority();
     let mut protected = None;
-    assert_eq!(
+    assert!(
         authority
             .commit_host_first_touch(base, &mut |page, prot| {
                 protected = Some((page, prot));
                 Ok(())
             })
-            .unwrap(),
-        true
+            .unwrap()
     );
     assert_eq!(protected, Some((base, rw.bits())));
     assert_eq!(
@@ -6266,11 +6265,10 @@ fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
         dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Write),
         ArmedFirstTouchAccess::Denied
     );
-    assert_eq!(
-        authority
+    assert!(
+        !authority
             .commit_host_first_touch(ro_page, &mut |_, _| panic!("must not commit PROT_READ"))
-            .unwrap(),
-        false
+            .unwrap()
     );
     // Shared armed page reads from live backing, never PrivateZero.
     let shared_page = base + 2 * PAGE;
