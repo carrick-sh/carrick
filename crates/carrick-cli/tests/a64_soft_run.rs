@@ -2989,3 +2989,24 @@ fn soft_run_root_fixed_anonymous_mmap_of_a_free_page_maps_it() {
          status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
 }
+
+#[test]
+fn soft_run_host_write_faults_short_count_and_fork_reuse() {
+    let rootfs = fixture_rootfs("host_write_faults.c", "host_write_faults");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/host_write_faults", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        status,
+        Some(0),
+        "host_write_faults failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        stdout.contains("HOST_WRITE_FAULTS_OK\n"),
+        "expected HOST_WRITE_FAULTS_OK; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
