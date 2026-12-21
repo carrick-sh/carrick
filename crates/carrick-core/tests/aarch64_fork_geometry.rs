@@ -764,16 +764,19 @@ fn arm_fork_split_tables_never_inherit_leaf_upper_bits() {
     );
 }
 
-/// #3415: an untouched page of a fresh RW anonymous mapping on a host-owned
+/// #3415: an untouched page of a fresh anonymous mapping on a host-owned
 /// stage-1 (soft-a64) is an absent, untagged leaf that keeps its identity
 /// output: the host's first-touch arming cleared only VALID. A native child
-/// has no host process and no custody of that frame, so inside a mapping it
+/// has no host process and no custody of that frame. Inside a mapping it
 /// does not share it gets no terminal and takes its own first touch (zero
-/// fill from its own reservation), whatever the mapping's protection. The
-/// same leaf past every mapping (an untouched `[heap]` page) or inside a
-/// shared mapping is inherited as it is; a block partly inside a private
-/// mapping is split in the child only. The parent keeps every word, and no
-/// custody is taken for any of them.
+/// fill from its own reservation), whatever the mapping's protection.
+/// Inside a shared mapping with no host source it shares the frame: the
+/// output published valid with the mapping's protection, under shared
+/// frame custody, as a touched page's is; a shared mapping that grants no
+/// access, or one with a host source, keeps the word as it is. Past every
+/// mapping (an untouched `[heap]` page) the word is inherited as it is. A
+/// block partly inside a mapping is split in the child only, and the parent
+/// keeps every word.
 #[test]
 fn arm_fork_child_takes_its_own_first_touch_for_absent_private_leaves() {
     const VALID: u64 = 1;
@@ -789,8 +792,10 @@ fn arm_fork_child_takes_its_own_first_touch_for_absent_private_leaves() {
     let armed_block = |va: u64| (va | USER_BLOCK_FLAGS | UXN | NON_GLOBAL) & !VALID;
     let page = |index: u64| index * GRANULE_SIZE;
     // L3[1]: a private RW page. L3[2]: a private PROT_NONE page. L3[3]: a
-    // shared page. L3[4]: a wipe-on-fork page. L3[5]: past every mapping.
-    for index in 1..=5 {
+    // shared RW page. L3[4]: a wipe-on-fork page. L3[5]: past every mapping.
+    // L3[6]: a shared read-only page. L3[7]: a shared PROT_NONE page.
+    // L3[8]: a shared page with a host source.
+    for index in 1..=8 {
         mem.store(l3_pa + index * 8, armed(page(index)));
     }
     // L2[1]: a 2 MiB block whose second page a private mapping covers.
@@ -807,17 +812,27 @@ fn arm_fork_child_takes_its_own_first_touch_for_absent_private_leaves() {
         host_backing: None,
     };
     let private = ReservationNodeFlags::ANONYMOUS_PRIVATE;
+    let shared = ReservationNodeFlags::SHARED_ANONYMOUS;
     let rw = ReservationProtection::READ_WRITE;
+    let mut sourced = mapping(page(8), GRANULE_SIZE, rw, ReservationNodeFlags::FILE);
+    sourced.host_backing = Some(carrick_core_abi::HostBackingIdentity::new(
+        NonZeroU64::new(7).unwrap(),
+        NonZeroU64::new(1).unwrap(),
+        0,
+    ));
     let mappings = vec![
         mapping(page(1), GRANULE_SIZE, rw, private),
         mapping(page(2), GRANULE_SIZE, ReservationProtection::NONE, private),
-        mapping(page(3), GRANULE_SIZE, rw, ReservationNodeFlags::ANONYMOUS),
+        mapping(page(3), GRANULE_SIZE, rw, shared),
         mapping(
             page(4),
             GRANULE_SIZE,
             rw,
             private.union(ReservationNodeFlags::WIPEONFORK),
         ),
+        mapping(page(6), GRANULE_SIZE, ReservationProtection::READ, shared),
+        mapping(page(7), GRANULE_SIZE, ReservationProtection::NONE, shared),
+        sourced,
         mapping(block_va + GRANULE_SIZE, GRANULE_SIZE, rw, private),
         mapping(2 << SHIFTS[2], 1 << SHIFTS[2], rw, private),
     ];
@@ -865,11 +880,15 @@ fn arm_fork_child_takes_its_own_first_touch_for_absent_private_leaves() {
     assert_eq!(scratch.parent_used, 0, "no parent table");
     assert!(scratch.edits.is_empty(), "the parent keeps every word");
     assert_eq!(mem.snapshot(), before);
-    assert!(
-        scratch.custody.is_empty(),
-        "no custody: {:?}",
-        scratch.custody
-    );
+    // Only the two shared pages that grant access are shared frames.
+    let shared_frame = |index: u64| PortalForkCustody::Frame {
+        va: page(index),
+        ipa: page(index),
+        len: GRANULE_SIZE,
+        shared: true,
+    };
+    assert_eq!(scratch.custody, vec![shared_frame(3), shared_frame(6)]);
+    assert_eq!(scratch.custody.len(), census.custody, "custody count exact");
     let offset = |word: u64| ((word & Aarch64Mmu::ADDRESS_MASK) - req.child_tables.base) / 8;
     let child_l1 = offset(scratch.child[0]) as usize;
     let child_l2 = offset(scratch.child[child_l1]) as usize;
@@ -877,7 +896,28 @@ fn arm_fork_child_takes_its_own_first_touch_for_absent_private_leaves() {
     let child = |table: usize, index: u64| scratch.child[table + index as usize];
     assert_eq!(child(child_l3, 1), 0, "a private RW page");
     assert_eq!(child(child_l3, 2), 0, "a private PROT_NONE page");
-    assert_eq!(child(child_l3, 3), armed(page(3)), "a shared page");
+    // A shared page is the parent's frame, valid with the mapping's
+    // protection: EL0 read/write (AP 01) or read-only (AP 11), UXN kept.
+    assert_eq!(
+        child(child_l3, 3),
+        armed(page(3)) | VALID,
+        "a shared RW page"
+    );
+    assert_eq!(
+        child(child_l3, 6),
+        (armed(page(6)) & !AP_RW) | AP_RO | VALID,
+        "a shared read-only page"
+    );
+    assert_eq!(
+        child(child_l3, 7),
+        armed(page(7)),
+        "a shared PROT_NONE page"
+    );
+    assert_eq!(
+        child(child_l3, 8),
+        armed(page(8)),
+        "a shared page with a host source"
+    );
     assert_eq!(child(child_l3, 4), 0, "a wipe-on-fork page");
     assert_eq!(child(child_l3, 5), armed(page(5)), "past every mapping");
     assert_eq!(child(child_l2, 2), 0, "a wholly private block");
