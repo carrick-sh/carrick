@@ -611,6 +611,44 @@ static int shared_anon(void) {
 #endif
 static int case_index;
 
+/* Probe (do not merge): every page touched by the parent before the fork, so
+ * main serves the child's stores as COW; the child loops over its copy at
+ * EL0 while the parent waits on a pipe. */
+static int touched_cow_loop(void) {
+    unsigned char *pages =
+        map(4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    struct channel ch;
+    if (!pages || open_channel(&ch)) {
+        return 1;
+    }
+    fill(pages, 4 * PAGE, 'A');
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        child_side(&ch);
+        for (int round = 0; round < 8; round++) {
+            fill(pages, 4 * PAGE, (unsigned char)('c' + round));
+            i64 at = first_other(pages, 4 * PAGE, (unsigned char)('c' + round));
+            if (at >= 0) {
+                fail("own_bytes", at, round);
+            }
+        }
+        send(ch.c2p[1], 'c');
+        expect(ch.p2c[0], 'p', "wait_parent_check");
+        sys_exit(0);
+    }
+    parent_side(&ch);
+    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
+    i64 at = first_other(pages, 4 * PAGE, 'A');
+    if (at >= 0) {
+        failed |= fail("own_bytes", at, -1);
+    }
+    send(ch.p2c[1], 'p');
+    return failed | reap(pid, &ch);
+}
+
 static int run(const char *name, int (*body)(void)) {
     case_index++;
     if (FORK_UNTOUCHED_ONLY != 0 && case_index != FORK_UNTOUCHED_ONLY) {
@@ -628,6 +666,15 @@ static int run(const char *name, int (*body)(void)) {
 
 ENTRY void _start(void) {
     int failed = 0;
+    for (int i = 0; i < 6; i++) {
+        failed += run("touched_cow_loop", touched_cow_loop);
+    }
+    if (failed || 1) {
+        if (!failed) {
+            puts_fd(1, "FORK_UNTOUCHED_OK\n");
+        }
+        sys_exit(failed);
+    }
     failed += run("w12_child_write", w12_child_write);
     failed += run("both_write_private", both_write_private);
     failed += run("parent_first", parent_first);
