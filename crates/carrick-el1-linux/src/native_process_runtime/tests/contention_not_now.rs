@@ -521,7 +521,7 @@ fn host_request_during_park_yields_then_reparks<
 ) {
     use carrick_personality_linux::signal::{ProcessSignals, SignalOutcome};
     use carrick_personality_linux::sleep::{SleepDeadline, SleepRequest};
-    use carrick_sched_core::{Claim, Handback, HostClaim, ShortLockSpin};
+    use carrick_sched_core::{Claim, HostClaim};
     let fixture = native_exec_fixture_for::<C, B>(make_words);
     assert!(fixture.zone.mark_native_owned(fixture.record.id));
     let source = BornInZoneSource {
@@ -559,16 +559,15 @@ fn host_request_during_park_yields_then_reparks<
             )
             .unwrap();
         let sem = entry.semget(0, 1, 0o600).unwrap();
-        // The host requests this exact running leader before it parks.
+        // Model a running native record's self-yield request (§2.1 rule 1;
+        // external claim_for_host(Control) is refused).
+        let generation = fixture.zone.record(record.id).identity().generation;
+        let proof = fixture
+            .zone
+            .self_yield_proof(fixture.slot, record, generation)
+            .expect("running leader mints self-yield proof");
         assert_eq!(
-            fixture.zone.claim_for_host(
-                record,
-                None,
-                Handback::Control,
-                &ShortLockSpin,
-                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
-                &carrick_sched_core::OwedPasses::new()
-            ),
+            fixture.zone.claim_self_yield(&proof),
             HostClaim::El1Held { slot: fixture.slot }
         );
         match park {

@@ -6129,6 +6129,9 @@ mod anonymous_wait_cancellation_tests {
         let fixture = native_exec_fixture();
         let sibling = add_signal_sibling(&fixture, None, false);
         let key = park_anonymous_sibling(&fixture, &sibling);
+        // Model a host zone-wait continuation so Control may claim this parked
+        // native record (§2.1 rule 1).
+        let _host_park = fixture.zone.mint_host_zone_park(sibling.record).unwrap();
         assert_eq!(
             fixture.zone.claim_for_host(
                 sibling.record,
@@ -6140,6 +6143,7 @@ mod anonymous_wait_cancellation_tests {
             ),
             carrick_sched_core::HostClaim::Claimed,
         );
+        fixture.zone.clear_host_continuation(sibling.record);
         let record = fixture.zone.live(sibling.record).unwrap();
         assert_eq!(
             fixture
@@ -14828,7 +14832,7 @@ fn host_contended_service_park(
 ) {
     use carrick_core_abi::service::{ServiceCell, ServiceOperation};
     use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry, ResumeDisposition};
-    use carrick_sched_core::{Claim, Handback, HostClaim, ShortLockSpin};
+    use carrick_sched_core::{Claim, HostClaim, ShortLockSpin};
 
     let capacity = NativeServiceCapacityFixture::new(1);
     let fixture = &capacity.fixture;
@@ -14840,15 +14844,14 @@ fn host_contended_service_park(
     let identity = fixture.zone.record(record.id).identity();
     // A second live process: the root task is alive and not the child.
     assert_ne!(record.id, fixture.record.id);
+    // Model a running native record's self-yield request (§2.1 rule 1;
+    // external claim_for_host(Control) is refused).
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, record, identity.generation)
+        .expect("running member mints self-yield proof");
     assert_eq!(
-        fixture.zone.claim_for_host(
-            record,
-            None,
-            Handback::Control,
-            &ShortLockSpin,
-            &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         HostClaim::El1Held { slot: fixture.slot }
     );
     let mut service = fixture.service();
@@ -15134,7 +15137,7 @@ fn host_contended_service_park(
 #[cfg(test)]
 #[test]
 fn host_request_during_owner_wait_park_yields_then_reparks() {
-    use carrick_sched_core::{Claim, Handback, HostClaim, ShortLockSpin};
+    use carrick_sched_core::{Claim, HostClaim, ShortLockSpin};
     let fixture = native_exec_fixture();
     let mut service = fixture.service();
     let handle = service.service_mm_handle(&fixture.address).unwrap();
@@ -15177,15 +15180,13 @@ fn host_request_during_owner_wait_park_yields_then_reparks() {
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
         Some(fixture.record.id)
     );
+    let generation = fixture.zone.record(fixture.record.id).identity().generation;
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, fixture.record, generation)
+        .expect("running leader mints self-yield proof");
     assert_eq!(
-        fixture.zone.claim_for_host(
-            fixture.record,
-            None,
-            Handback::Control,
-            &ShortLockSpin,
-            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         HostClaim::El1Held { slot: fixture.slot }
     );
     let saved = words(fixture.address);
@@ -18013,16 +18014,14 @@ fn contended_service_before_the_owners_rerun(
     };
     assert_eq!(owner_state(), (Some(Handback::Signal), true));
     let identity = fixture.zone.record(record.id).identity();
-    // A host requester claims the running member first (#1467).
+    // Model a running native record's self-yield request (§2.1 rule 1;
+    // external claim_for_host(Control) is refused).
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, record, identity.generation)
+        .expect("running owner mints self-yield proof");
     assert_eq!(
-        fixture.zone.claim_for_host(
-            record,
-            None,
-            Handback::Control,
-            &ShortLockSpin,
-            &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         HostClaim::El1Held { slot: fixture.slot }
     );
     let operation = ServiceOperation::CarrierWork {
@@ -18920,7 +18919,7 @@ fn reap_refused_by_sibling_birth_parks_then_reaps() {
 /// reruns the retained wait, which parks.
 #[cfg(test)]
 fn host_request_during_child_wait_park(vfork: bool) {
-    use carrick_sched_core::{Claim, Handback, HostClaim, ShortLockSpin};
+    use carrick_sched_core::{Claim, HostClaim};
     let capacity = NativeServiceCapacityFixture::new(1);
     let fixture = &capacity.fixture;
     let source = BornInZoneSource {
@@ -18960,16 +18959,15 @@ fn host_request_during_child_wait_park(vfork: bool) {
         assert!(result.raw() > 0, "fork result {}", result.raw());
         Some(result.raw())
     };
-    // The host requests this exact running child before it parks.
+    // Model a running native record's self-yield request (§2.1 rule 1;
+    // external claim_for_host(Control) is refused).
+    let generation = fixture.zone.record(record.id).identity().generation;
+    let proof = fixture
+        .zone
+        .self_yield_proof(fixture.slot, record, generation)
+        .expect("running child mints self-yield proof");
     assert_eq!(
-        fixture.zone.claim_for_host(
-            record,
-            None,
-            Handback::Control,
-            &ShortLockSpin,
-            &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
-            &carrick_sched_core::OwedPasses::new()
-        ),
+        fixture.zone.claim_self_yield(&proof),
         HostClaim::El1Held { slot: fixture.slot }
     );
     let outcome = match grandchild {
@@ -19895,6 +19893,13 @@ fn native_arm_pselect6_handback(
             IpcCause::Stop => Handback::GroupStop,
             IpcCause::Control => unreachable!(),
         };
+        // GroupStop may claim a parked native record only when it carries a
+        // host zone-wait continuation (§2.1 rule 1, e.g. HVF ZoneWait).
+        let _host_park = if handback == Handback::GroupStop {
+            Some(fixture.zone.mint_host_zone_park(record).unwrap())
+        } else {
+            None
+        };
         assert!(matches!(
             fixture.zone.claim_for_host(
                 record,
@@ -19906,6 +19911,9 @@ fn native_arm_pselect6_handback(
             ),
             HostClaim::Claimed
         ));
+        if _host_park.is_some() {
+            fixture.zone.clear_host_continuation(record);
+        }
     } else {
         if eof {
             table.close(Fd(1)).unwrap();
