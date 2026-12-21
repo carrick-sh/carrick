@@ -90,6 +90,25 @@ pub(crate) struct SoftA64Task {
     identity: TaskLoadIdentity,
 }
 
+/// Errors that end the soft A64 run unconditionally (never dropped on a
+/// parked, requeued, switched, or idle stop and never wrapped as unserved).
+fn is_fatal_stop_error(error: &TrapError) -> bool {
+    !matches!(
+        error,
+        TrapError::EL0Fault { .. } | TrapError::NativeRootExit { .. }
+    )
+}
+
+/// Mirror HVF's `CARRICK_LAST_FATAL` record for a soft A64 EL1 fatal without
+/// aborting so `debug_soft_run` still writes `summary.carrier_error`.
+fn record_soft_el1_fatal(error: &str) {
+    if let Some((_, detail)) =
+        error.split_once(carrick_softcpu_aarch64_host::SOFT_A64_EL1_FATAL_PREFIX)
+    {
+        carrick_fatal::record_last_fatal("el1", format_args!("{detail}"));
+    }
+}
+
 /// What one armed entry of the loaded task stopped on: the engine's next
 /// syscall (`None`: a kick or another boundary the lane decides on), whose
 /// exit the zone settled it as, and any pending native-service ticket EL1
@@ -427,9 +446,22 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
-                    let exit = zone.settle_exit_for_stop(allow_vacated).map_err(|error| {
-                        TrapError::Hypervisor(format!("{error}; stop={next:?}"))
-                    })?;
+                    let exit = match zone.settle_exit_for_stop(allow_vacated) {
+                        Ok(exit) => exit,
+                        Err(error) => {
+                            return Err(match next {
+                                Err(fatal) if is_fatal_stop_error(&fatal) => {
+                                    TrapError::Hypervisor(format!("{fatal}; settle_exit={error}"))
+                                }
+                                other => TrapError::Hypervisor(format!("{error}; stop={other:?}")),
+                            });
+                        }
+                    };
+                    if next.as_ref().is_err_and(is_fatal_stop_error)
+                        && let Err(fatal) = next
+                    {
+                        return Err(fatal);
+                    }
                     (next, exit)
                 }
                 _ => (engine.next_syscall_armed(armed), SoftZoneExit::Root),
@@ -502,10 +534,20 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
             let next = zone
                 .run_idle(engine, |engine| engine.next_syscall_armed(armed))
                 .map_err(TrapError::Hypervisor)?;
-            let switched_current = if !matches!(next, Err(TrapError::NativeRootExit { .. })) {
-                zone.settle_idle_exit().map_err(TrapError::Hypervisor)?
-            } else {
-                None
+            let (next, switched_current) = match next {
+                Err(TrapError::NativeRootExit { .. }) => (next, None),
+                Err(fatal) if is_fatal_stop_error(&fatal) => match zone.settle_idle_exit() {
+                    Ok(_) => return Err(fatal),
+                    Err(error) => {
+                        return Err(TrapError::Hypervisor(format!(
+                            "{fatal}; settle_idle_exit={error}"
+                        )));
+                    }
+                },
+                other => {
+                    let switched_current = zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
+                    (other, switched_current)
+                }
             };
             (next, switched_current)
         };
@@ -1506,6 +1548,9 @@ impl SoftA64ExitService {
     ) -> Result<ServicedStop, TrapError> {
         use carrick_el1_abi::Lifecycle as _;
 
+        if let Err(error) = next {
+            return Err(error);
+        }
         let context = binding.fresh_context()?;
         let lifecycle = context.thread().control_lease().lifecycle();
         let siblings = !lifecycle.live_is_sole_uncontested() || lifecycle.exit_wait().is_some();
@@ -3626,6 +3671,16 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
     ) -> Result<ExecutionStop<RawSyscall, TrapError, SoftOperation>, TrapError> {
         let next = match stopped {
             Stopped::Loaded(stopped) => {
+                let SoftA64Stop {
+                    next,
+                    exit,
+                    service,
+                } = stopped;
+                if next.as_ref().is_err_and(is_fatal_stop_error)
+                    && let Err(error) = next
+                {
+                    return Err(error);
+                }
                 let seat = loaded
                     .ok_or_else(|| TrapError::Hypervisor("soft loaded stop lost custody".into()))?;
                 let binding = seat.binding;
@@ -3642,11 +3697,6 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                 )
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
 
-                let SoftA64Stop {
-                    next,
-                    exit,
-                    service,
-                } = stopped;
                 match exit {
                     SoftZoneExit::Parked { own } | SoftZoneExit::Requeued { own } => {
                         return Ok(ExecutionStop::Carrier(SoftOperation::Parked {
@@ -3674,6 +3724,11 @@ impl<X: PoolExecutor> IsaLeaf<SoftA64Seat<X>, SoftA64TaskBinding> for SoftA64Exi
                 next
             }
             Stopped::Idle(stopped) => {
+                if stopped.next.as_ref().is_err_and(is_fatal_stop_error)
+                    && let Err(error) = stopped.next
+                {
+                    return Err(error);
+                }
                 if stopped.switched_current.is_none() && stopped.next.is_ok() {
                     self.settle_non_syscall_el1_boundary(lane)?;
                 }
@@ -5038,6 +5093,9 @@ fn drive_root_pool<X: PoolExecutor>(
     }
     .map_err(|error| format!("the soft A64 root never settled: {error}"))
     .and_then(|settled| settled);
+    if let Err(ref error) = completion {
+        record_soft_el1_fatal(error);
+    }
     let shutdown = running.stop().map_or_else(
         || Err("the soft A64 executor pool had already stopped".to_owned()),
         |stopped| {
