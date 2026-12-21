@@ -2304,6 +2304,10 @@ impl std::fmt::Debug for FileSlotSubscriptions {
 }
 
 impl FileSlotSubscriptions {
+    fn is_empty(&self) -> bool {
+        self.listeners.lock().is_empty()
+    }
+
     /// Retire and notify every listener whose authority no longer resolves to
     /// its slot. Only the slot numbers in `changed` can have moved, so the
     /// listeners on every other number are provably still current and are
@@ -2429,6 +2433,11 @@ impl FileTableFunctionalGate {
             gate: Arc::clone(self),
             active: true,
         })
+    }
+
+    fn is_clean_and_accepting(&self) -> bool {
+        let state = self.state.lock();
+        state.accepting && !state.frozen && state.active_uses == 0 && state.active_mutations == 0
     }
 
     #[cfg(test)]
@@ -3548,6 +3557,35 @@ impl FileTable {
             .collect();
         self.revision.publish();
         slots
+    }
+
+    /// Drain open slots from an exclusively-held scratch table so it can be
+    /// reused without retiring its gate or reallocating its sub-structures
+    /// (#4250). Returns `None` if any auxiliary table state was populated or
+    /// any internal handle escaped, leaving the caller to call
+    /// [`Self::drain_functional_refs`] and drop it.
+    pub(crate) fn take_reusable_scratch_slots(&self) -> Option<Vec<(i32, FileSlot)>> {
+        if !self.functional_refs_active.load(Ordering::Acquire)
+            || !self.functional_gate.is_clean_and_accepting()
+            || Arc::strong_count(&self.functional_gate) != 1
+            || Arc::strong_count(&self.fd_ceiling) != 1
+            || Arc::strong_count(&self.epoll_wake_registry) != 1
+            || Arc::strong_count(&self.slot_subscriptions) != 1
+            || self.ipc.lock().is_some()
+            || !self.reserved_slots.lock().is_empty()
+            || !self.fd_open_paths.read().is_empty()
+            || !self.epoll_fds.read().is_empty()
+            || !self.epoll_wake_registry.lock().is_empty()
+            || !self.epoll_adoption.lock().is_empty()
+            || !self.slot_subscriptions.is_empty()
+            || *self.stdio_cloexec.lock() != [false; 3]
+            || *self.closed_stdio.lock() != [false; 3]
+        {
+            return None;
+        }
+        let slots: Vec<(i32, FileSlot)> = self.open_files.write().drain().collect();
+        *self.next_fd.lock() = 3;
+        Some(slots)
     }
 
     pub(super) fn retire_functional_refs(&self) -> bool {

@@ -129,6 +129,10 @@ pub struct SyscallDispatcher {
     pub(crate) exec_host_fs_fallback: bool,
     pub(crate) work_scope:
         parking_lot::RwLock<Option<carrick_observability::work_meter::WorkScope>>,
+    /// Reusable clean scratch [`crate::kernel::FileTable`] for native network
+    /// calls (#4250), avoiding per-call table allocation and id allocation.
+    pub(in crate::dispatch) scratch_net_table:
+        parking_lot::Mutex<Option<Arc<crate::kernel::FileTable>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -275,6 +279,7 @@ impl SyscallDispatcher {
             // `sandbox_exec_to_container`).
             exec_host_fs_fallback: true,
             work_scope: parking_lot::RwLock::new(None),
+            scratch_net_table: parking_lot::Mutex::new(None),
         }
     }
 
@@ -724,6 +729,7 @@ impl SyscallDispatcher {
             async_signal_wake_owner: self.async_signal_wake_owner,
             exec_host_fs_fallback: self.exec_host_fs_fallback,
             work_scope: parking_lot::RwLock::new(self.work_scope.read().clone()),
+            scratch_net_table: parking_lot::Mutex::new(None),
         };
         observe_install(true);
         drop(dispatch);
