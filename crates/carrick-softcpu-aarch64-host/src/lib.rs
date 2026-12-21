@@ -18,9 +18,9 @@ pub use carrick_guest_arch::host_shared_abi::HostSharedAtomicWidth;
 
 pub use facade::{
     GUEST_PAGE_BYTES, HandoffCensus, MappingGeometry, SOFT_ALIAS_GPA_BASE, SoftA64Kick,
-    SoftAarch64Engine, SoftAarch64Vcpu, SoftAarch64Vmm, SoftKickHandle, SoftNativeExecImage,
-    SoftRetainedExtent, SoftRetainedMetadata, SoftStage2, SoftVirtualClock, Stage2Abort,
-    Stage2AbortAccess, Stage2AbortReason, soft_carrier_capabilities,
+    SoftAarch64Engine, SoftAarch64Vcpu, SoftAarch64Vmm, SoftKickHandle, SoftLiveCpuObserver,
+    SoftLiveCpuSnapshot, SoftNativeExecImage, SoftRetainedExtent, SoftRetainedMetadata, SoftStage2,
+    SoftVirtualClock, Stage2Abort, Stage2AbortAccess, Stage2AbortReason, soft_carrier_capabilities,
     stamp_soft_boot_carrier_capabilities,
 };
 pub use memory::SoftMemory;

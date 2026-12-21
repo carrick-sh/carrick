@@ -4300,6 +4300,146 @@ impl RetainedMetadataExtent for SoftRetainedExtent {
     }
 }
 
+/// Lock-free snapshot of a soft AArch64 vCPU's live architectural state,
+/// published at every `run_controlled` boundary inside `with_inline_session`
+/// so stall reports expose the looping EL1/EL0 PC even when an inline run
+/// never exits to the host (#4280).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoftLiveCpuSnapshot {
+    pub seq: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub el: u8,
+    pub elr_el1: u64,
+    pub esr_el1: u64,
+    pub far_el1: u64,
+    pub lr: u64,
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    pub x0: u64,
+    pub x1: u64,
+    pub x8: u64,
+}
+
+impl std::fmt::Display for SoftLiveCpuSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "seq={} pc={:#x} el={} pstate={:#x} elr_el1={:#x} esr_el1={:#x} far_el1={:#x} lr={:#x} sp_el0={:#x} sp_el1={:#x} x0={:#x} x1={:#x} x8={}",
+            self.seq,
+            self.pc,
+            self.el,
+            self.pstate,
+            self.elr_el1,
+            self.esr_el1,
+            self.far_el1,
+            self.lr,
+            self.sp_el0,
+            self.sp_el1,
+            self.x0,
+            self.x1,
+            self.x8,
+        )
+    }
+}
+
+/// Seqlock-protected cell written by the single vCPU thread at each
+/// `run_controlled` boundary and read non-blocking by the stall reporter.
+#[derive(Default)]
+struct SoftLiveCpuState {
+    seq: AtomicU64,
+    pc: AtomicU64,
+    pstate: AtomicU64,
+    elr_el1: AtomicU64,
+    esr_el1: AtomicU64,
+    far_el1: AtomicU64,
+    lr: AtomicU64,
+    sp_el0: AtomicU64,
+    sp_el1: AtomicU64,
+    x0: AtomicU64,
+    x1: AtomicU64,
+    x8: AtomicU64,
+}
+
+impl SoftLiveCpuState {
+    #[inline]
+    fn record(&self, cpu: &CpuState) {
+        let gpr = |index: u8| {
+            Gpr::new(index).map_or(0, |reg| cpu.read_operand(OperandRegister::Gpr(reg)).0)
+        };
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.pc.store(cpu.pc.0, Ordering::Relaxed);
+        self.pstate.store(cpu.pstate.save().0, Ordering::Relaxed);
+        self.elr_el1.store(cpu.el1.elr.0, Ordering::Relaxed);
+        self.esr_el1.store(cpu.el1.esr.0, Ordering::Relaxed);
+        self.far_el1.store(cpu.el1.far.0, Ordering::Relaxed);
+        self.lr.store(gpr(30), Ordering::Relaxed);
+        self.sp_el0.store(cpu.sp_el0.0, Ordering::Relaxed);
+        self.sp_el1.store(cpu.sp_el1.0, Ordering::Relaxed);
+        self.x0.store(gpr(0), Ordering::Relaxed);
+        self.x1.store(gpr(1), Ordering::Relaxed);
+        self.x8.store(gpr(8), Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn snapshot(&self) -> Option<SoftLiveCpuSnapshot> {
+        for _ in 0..8 {
+            let before = self.seq.load(Ordering::Acquire);
+            if before == 0 {
+                return None;
+            }
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let pc = self.pc.load(Ordering::Relaxed);
+            let pstate = self.pstate.load(Ordering::Relaxed);
+            let elr_el1 = self.elr_el1.load(Ordering::Relaxed);
+            let esr_el1 = self.esr_el1.load(Ordering::Relaxed);
+            let far_el1 = self.far_el1.load(Ordering::Relaxed);
+            let lr = self.lr.load(Ordering::Relaxed);
+            let sp_el0 = self.sp_el0.load(Ordering::Relaxed);
+            let sp_el1 = self.sp_el1.load(Ordering::Relaxed);
+            let x0 = self.x0.load(Ordering::Relaxed);
+            let x1 = self.x1.load(Ordering::Relaxed);
+            let x8 = self.x8.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let after = self.seq.load(Ordering::Relaxed);
+            if before == after {
+                return Some(SoftLiveCpuSnapshot {
+                    seq: after,
+                    pc,
+                    pstate,
+                    el: ((pstate >> 2) & 0x3) as u8,
+                    elr_el1,
+                    esr_el1,
+                    far_el1,
+                    lr,
+                    sp_el0,
+                    sp_el1,
+                    x0,
+                    x1,
+                    x8,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Read-only handle to a soft vCPU's [`SoftLiveCpuState`], retained by the
+/// carrier's stall reporter so it can inspect the live guest PC without
+/// stopping the vCPU (#4280).
+#[derive(Clone)]
+pub struct SoftLiveCpuObserver(Arc<SoftLiveCpuState>);
+
+impl SoftLiveCpuObserver {
+    pub fn snapshot(&self) -> Option<SoftLiveCpuSnapshot> {
+        self.0.snapshot()
+    }
+}
+
 /// One soft vCPU's run seat: the requests its dispatcher services at block
 /// boundaries, the SGIs other seats made pending on it, and the wake a WFI
 /// parks on.
@@ -4312,6 +4452,8 @@ struct SoftRunSeat {
     sgis: AtomicU32,
     parked: Mutex<()>,
     wake: Condvar,
+    /// Latest architectural state sampled at `run_controlled` boundaries (#4280).
+    live_cpu: Arc<SoftLiveCpuState>,
     /// Hand-offs served by this seat, mirrored for cross-thread witness
     /// epoch binding (#3409).
     #[cfg(any(test, feature = "test-support"))]
@@ -4335,6 +4477,7 @@ impl SoftRunSeat {
             sgis: AtomicU32::new(0),
             parked: Mutex::new(()),
             wake: Condvar::new(),
+            live_cpu: Arc::new(SoftLiveCpuState::default()),
             #[cfg(any(test, feature = "test-support"))]
             handoffs: AtomicU64::new(0),
         }
@@ -4739,6 +4882,7 @@ where
                     }
                     self.absorb_sgis();
                     self.sample_counter();
+                    self.seat.live_cpu.record(&self.cpu);
                     let report = match session.run_controlled(
                         &mut self.cpu,
                         &mut self.monitor,
@@ -4755,11 +4899,15 @@ where
                             blocks,
                             work,
                         } => {
+                            self.seat.live_cpu.record(&self.cpu);
                             self.work.accumulate(work);
                             spent += blocks;
                             return InlineSessionStep::MarkCodePage(request);
                         }
-                        SessionRun::Finished(report) => report,
+                        SessionRun::Finished(report) => {
+                            self.seat.live_cpu.record(&self.cpu);
+                            report
+                        }
                     };
                     self.work.accumulate(report.work);
                     self.deliver_sgis(&stage2_owner);
@@ -5219,6 +5367,13 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         SoftVirtualClock {
             boot_count: self.boot_count,
         }
+    }
+
+    /// Read-only handle to this vCPU's live architectural state snapshot,
+    /// sampled at every `run_controlled` boundary (#4280).
+    #[must_use]
+    pub fn live_cpu_observer(&self) -> SoftLiveCpuObserver {
+        SoftLiveCpuObserver(Arc::clone(&self.seat.live_cpu))
     }
 
     /// How long until this vCPU's virtual counter reaches `count` (zero
@@ -11738,5 +11893,76 @@ mod tests {
             stage2.read(VirtualAddress(second), &mut buf).is_err(),
             "read after unmap_mapping must not hit stale cached window"
         );
+    }
+
+    #[test]
+    fn live_cpu_observer_records_el1_pc_and_exception_registers() {
+        use carrick_softcpu_aarch64::exception::Syndrome;
+        use carrick_softcpu_aarch64::state::{ExceptionLevel, InterruptMasks, Pstate, StackSelect};
+
+        let seat = SoftRunSeat::new(slot_mpidr(0));
+        let observer = SoftLiveCpuObserver(Arc::clone(&seat.live_cpu));
+        assert_eq!(observer.snapshot(), None);
+
+        let mut cpu = CpuState::default();
+        cpu.pc = ProgramCounter(0x2d_0414_a490);
+        cpu.pstate = Pstate {
+            el: ExceptionLevel::El1,
+            sp: StackSelect::El1,
+            nzcv: 0x6,
+            daif: InterruptMasks(0x2),
+            pan: true,
+            uao: false,
+            il: false,
+        };
+        cpu.el1.elr = ProgramCounter(0x40_01e8);
+        cpu.el1.esr = Syndrome(0x5600_0000);
+        cpu.el1.far = VirtualAddress(0x60_0000_0040);
+        cpu.sp_el0 = StackPointer(0xff_fffe_fdd0);
+        cpu.sp_el1 = StackPointer(0x2d_0420_1000);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(0).unwrap()), RegisterValue(8));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(1).unwrap()),
+            RegisterValue(0x60_0000_0040),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(8).unwrap()),
+            RegisterValue(63),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(30).unwrap()),
+            RegisterValue(0x2d_0414_a410),
+        );
+
+        seat.live_cpu.record(&cpu);
+        let snap = observer.snapshot().expect("snapshot after record");
+        assert_eq!(snap.seq, 2);
+        assert_eq!(snap.pc, 0x2d_0414_a490);
+        assert_eq!(snap.el, 1);
+        assert_eq!(snap.pstate, cpu.pstate.save().0);
+        assert_eq!(snap.elr_el1, 0x40_01e8);
+        assert_eq!(snap.esr_el1, 0x5600_0000);
+        assert_eq!(snap.far_el1, 0x60_0000_0040);
+        assert_eq!(snap.lr, 0x2d_0414_a410);
+        assert_eq!(snap.sp_el0, 0xff_fffe_fdd0);
+        assert_eq!(snap.sp_el1, 0x2d_0420_1000);
+        assert_eq!(snap.x0, 8);
+        assert_eq!(snap.x1, 0x60_0000_0040);
+        assert_eq!(snap.x8, 63);
+        let formatted = snap.to_string();
+        assert!(formatted.contains("pc=0x2d0414a490"), "{formatted}");
+        assert!(formatted.contains("el=1"), "{formatted}");
+        assert!(formatted.contains("elr_el1=0x4001e8"), "{formatted}");
+        assert!(formatted.contains("esr_el1=0x56000000"), "{formatted}");
+        assert!(formatted.contains("far_el1=0x6000000040"), "{formatted}");
+        assert!(formatted.contains("lr=0x2d0414a410"), "{formatted}");
+
+        cpu.pc = ProgramCounter(0x2d_0414_a500);
+        cpu.pstate.el = ExceptionLevel::El0;
+        seat.live_cpu.record(&cpu);
+        let next = observer.snapshot().expect("snapshot after second record");
+        assert_eq!(next.seq, 4);
+        assert_eq!(next.pc, 0x2d_0414_a500);
+        assert_eq!(next.el, 0);
     }
 }
