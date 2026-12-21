@@ -85,6 +85,9 @@ struct SoftRunSummary {
     /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
     /// unavailable (#4118).
     ipc_ring_waits: Option<IpcRingWaits>,
+    /// Where the run root's record and its seat's run-queue heads went;
+    /// `None` when the zone tables are unavailable (#4258 L7b.4).
+    root_residency: Option<RootResidency>,
     /// The authenticated terminal source, when the idle root-exit route settled.
     terminal_owner: Option<&'static str>,
     /// The root vCPU's soft-CPU work across the whole run; absent when the
@@ -118,6 +121,32 @@ impl IpcRingWaits {
                 .sum(),
         }
     }
+}
+
+/// The zone's counts of a ring-resident root (#4258 L7b.4): the first five
+/// are zero for the whole run of a resident root.
+#[derive(Debug, serde::Serialize)]
+struct RootResidency {
+    /// The leader's member moved onto another lane record.
+    leader_rehomes: u64,
+    /// A retained home was refused a host zone wait.
+    resident_host_parks: u64,
+    /// An `Unmanaged` thread birth was refused.
+    resident_unmanaged_births: u64,
+    /// A run-queue head the resident seat may not serve.
+    resident_head_refusals: u64,
+    /// A home retention or a retained home's load was refused.
+    retained_home_refusals: u64,
+    /// Run-queue heads the resident seat drained in place.
+    resident_head_drains: u64,
+    /// Threads an executor took off a run queue: to serve, and to load
+    /// another address space. The `HeadDemand::Load` producers.
+    service_adoptions: u64,
+    foreign_adoptions: u64,
+    /// Queued records a host claimant took off a run queue.
+    host_queue_takes: u64,
+    /// Host claims of parked records, by `Handback` value.
+    host_claims: Vec<u64>,
 }
 
 /// The soft CPU's own cost counters for the root vCPU
@@ -294,6 +323,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         ipc_custody_resumes: 0,
         ipc_handbacks: 0,
         ipc_ring_waits: None,
+        root_residency: None,
         terminal_owner: None,
         soft_cpu: None,
     };
@@ -344,6 +374,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                     .collect()
             });
             summary.ipc_ring_waits = el1_counters(&run.engine).map(IpcRingWaits::from_counters);
+            summary.root_residency = root_residency(&run.engine);
             summary.census_published = publish_census(&run.engine, census_scope.as_ref())?;
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
@@ -466,6 +497,42 @@ fn el1_counters(
     // aligned `EL1_COUNTERS_BASE` for as long as `engine` lives, and every
     // field of `Counters` is an atomic, valid for any bit pattern.
     Some(unsafe { &*ptr.cast::<Counters>() })
+}
+
+/// The zone's [`RootResidency`] counts, read through the engine's mapping of
+/// the zone tables. `None` when nothing is mapped there.
+fn root_residency(
+    engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
+        carrick_softcpu_aarch64_host::HostBlockRunner,
+    >,
+) -> Option<RootResidency> {
+    use carrick_el1_abi::{EL1_ZONE_BASE, ZoneTables};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let ptr = carrick_hal::GuestVmBackend::host_ptr(
+        engine.backend(),
+        EL1_ZONE_BASE,
+        size_of::<ZoneTables>(),
+    )?;
+    if ptr.align_offset(align_of::<ZoneTables>()) != 0 {
+        return None;
+    }
+    // SAFETY: the engine's stage 2 maps `size_of::<ZoneTables>()` bytes at
+    // the aligned `EL1_ZONE_BASE` for as long as `engine` lives, and only
+    // the tables' atomic counters are read.
+    let counters = unsafe { &(*ptr.cast::<ZoneTables>()).counters };
+    let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    Some(RootResidency {
+        leader_rehomes: count(&counters.leader_rehomes),
+        resident_host_parks: count(&counters.resident_host_parks),
+        resident_unmanaged_births: count(&counters.resident_unmanaged_births),
+        resident_head_refusals: count(&counters.resident_head_refusals),
+        retained_home_refusals: count(&counters.retained_home_refusals),
+        resident_head_drains: count(&counters.resident_head_drains),
+        service_adoptions: count(&counters.service_adoptions),
+        foreign_adoptions: count(&counters.foreign_adoptions),
+        host_queue_takes: count(&counters.host_queue_takes),
+        host_claims: counters.host_claims.iter().map(count).collect(),
+    })
 }
 
 fn summary_line(summary: &SoftRunSummary) -> String {
