@@ -6058,6 +6058,9 @@ mod switched_native_el0_tests {
     #[derive(Clone, Copy)]
     enum SoftSwitchedCase {
         NativeEl0Requeues,
+        /// #4324: the switched-in record is a forked child's, which runs in
+        /// its own address space.
+        ForkedChildEl0Requeues,
         NativeEl0FaultRefuses,
         NativeOffSlotRefusesWithoutClobber,
         HostEl0FaultHandsBack,
@@ -6188,10 +6191,24 @@ mod switched_native_el0_tests {
         let zone = carrick_kernel::el1_zone::zone().expect("zone tables");
         let slot = SlotId::new(SOFT_A64_SEAT_SLOT as u8);
         let passes = OwedPasses::new();
-        let make_identity = |tid: u64, serial: u64, generation_raw: u64| ThreadIdentity {
+        // A forked child runs in its own address space, published open as a
+        // fork publishes it.
+        let switched_mm = if matches!(case, SoftSwitchedCase::ForkedChildEl0Requeues) {
+            let child_mm = mm_raw + 0x4324;
+            let child_ttbr = (0x24 << 48) | 0x7432_4000;
+            let space = zone
+                .spaces
+                .publish_closed(child_mm, child_ttbr, child_ttbr)
+                .expect("publish the forked child's space");
+            zone.spaces.open(space);
+            child_mm
+        } else {
+            mm_raw
+        };
+        let make_identity = |tid: u64, serial: u64, generation_raw: u64, mm: u64| ThreadIdentity {
             tid,
             serial,
-            mm: mm_raw,
+            mm,
             file_table: 1,
             generation: generation_raw,
             affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
@@ -6208,6 +6225,7 @@ mod switched_native_el0_tests {
                         root_ctx.thread().key().tid.raw() as u64,
                         root_ctx.thread().key().serial.raw(),
                         generation.raw(),
+                        mm_raw,
                     ),
                 )
                 .expect("own home record");
@@ -6222,13 +6240,14 @@ mod switched_native_el0_tests {
                 501,
                 1501,
                 if switched_is_native { 0 } else { 1 },
+                switched_mm,
             ))
             .expect("switched record");
         if switched_is_native {
             assert!(zone.mark_native_owned(switched));
         }
         let peer = zone
-            .alloc_record(make_identity(502, 1502, 0))
+            .alloc_record(make_identity(502, 1502, 0, mm_raw))
             .expect("peer record");
         assert!(zone.mark_native_owned(peer));
 
@@ -6238,6 +6257,12 @@ mod switched_native_el0_tests {
             assert!(zone.requeue_preempted(slot, own_id, &passes).is_queued());
         }
         assert_eq!(zone.switch_in(slot, &passes), Some(switched));
+        if switched_mm != mm_raw {
+            assert!(
+                zone.install_space(slot, switched_mm).is_some(),
+                "EL1 installs the child's space before it runs it"
+            );
+        }
         if idle_path && !switched_is_native {
             lane.seat_mut()
                 .view()
@@ -6264,6 +6289,7 @@ mod switched_native_el0_tests {
         };
         let next = match case {
             SoftSwitchedCase::NativeEl0Requeues
+            | SoftSwitchedCase::ForkedChildEl0Requeues
             | SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber => Ok(None),
             SoftSwitchedCase::NativeEl0FaultRefuses | SoftSwitchedCase::HostEl0FaultHandsBack => {
                 Err(TrapError::el0_fault(
@@ -6307,6 +6333,21 @@ mod switched_native_el0_tests {
             let ingress = service
                 .publish_ingress(&mut lane, &binding, task, generation)
                 .expect("publish ingress");
+            // The seat's own settlement names the exit, as after a run; only
+            // the off-slot record is one it never would.
+            let exit = if target_record == switched {
+                lane.seat_mut()
+                    .view()
+                    .expect("seat view")
+                    .zone
+                    .expect("seat zone")
+                    .settle_exit_for_stop(false)
+            } else {
+                Ok(SoftZoneExit::Switched {
+                    current: target_record,
+                    own,
+                })
+            };
             let reject = |_: Arc<carrick_kernel::kernel::Thread>,
                           _: ExecutionGeneration|
              -> Result<(), TrapError> { unreachable!("no descendant") };
@@ -6318,7 +6359,8 @@ mod switched_native_el0_tests {
                 authority: ExecutionLeaseAuthoritySlot::from(Some(exec_lease)),
                 exec_replacement: None,
             };
-            crate::vcpu_loop::executor::service::dispatch(
+            let settled = exit.map_err(TrapError::Hypervisor);
+            settled.and_then(|exit| crate::vcpu_loop::executor::service::dispatch(
                 &mut service,
                 &mut lane,
                 StopSeat::Loaded(
@@ -6332,14 +6374,11 @@ mod switched_native_el0_tests {
                     },
                     SoftA64Stop {
                         next,
-                        exit: SoftZoneExit::Switched {
-                            current: target_record,
-                            own,
-                        },
+                        exit,
                         service: None,
                     },
                 ),
-            )
+            ))
             .map(|stopped| {
                 outcome_ok = matches!(
                     stopped,
@@ -6386,7 +6425,7 @@ mod switched_native_el0_tests {
         }
 
         match case {
-            SoftSwitchedCase::NativeEl0Requeues => {
+            SoftSwitchedCase::NativeEl0Requeues | SoftSwitchedCase::ForkedChildEl0Requeues => {
                 result.expect("switched ring-owned Ok(None) must requeue cleanly");
                 assert!(outcome_ok, "expected ZoneFutexWait/Idle outcome on requeue");
                 assert_eq!(slot_current_after, None);
@@ -6444,6 +6483,10 @@ mod switched_native_el0_tests {
         for (path, case) in [
             ("/soft-switched-el0", SoftSwitchedCase::NativeEl0Requeues),
             (
+                "/soft-switched-forked-el0",
+                SoftSwitchedCase::ForkedChildEl0Requeues,
+            ),
+            (
                 "/soft-switched-fault",
                 SoftSwitchedCase::NativeEl0FaultRefuses,
             ),
@@ -6464,6 +6507,10 @@ mod switched_native_el0_tests {
     fn serial_host_soft_a64_service_idle_stop_requeues_native_el0_and_refuses_fault_or_off_slot() {
         for (path, case) in [
             ("/soft-idle-el0", SoftSwitchedCase::NativeEl0Requeues),
+            (
+                "/soft-idle-forked-el0",
+                SoftSwitchedCase::ForkedChildEl0Requeues,
+            ),
             ("/soft-idle-fault", SoftSwitchedCase::NativeEl0FaultRefuses),
             (
                 "/soft-idle-offslot",
