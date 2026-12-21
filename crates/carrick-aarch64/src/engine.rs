@@ -3349,13 +3349,17 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         true
     }
 
-    fn el1_private_range_permits_read_or_absent_zero(&self, address: u64, length: usize) -> bool {
+    fn el1_private_range_permits_read_or_absent_zero(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<bool, carrick_el1_abi::PortalOwnerWait> {
         use carrick_mmu_core::aarch64::{HostBufferAccess, LeafAccess};
         if length == 0 {
-            return true;
+            return Ok(true);
         }
         let Some(end) = address.checked_add(length as u64) else {
-            return false;
+            return Ok(false);
         };
         let mut page = address & !0xfff;
         while page < end {
@@ -3371,22 +3375,26 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                             .copy_pristine_file(GuestVa::new(va), &mut probe[..chunk])
                             .unwrap_or(false)
                     });
-                    if self.fresh_zero_chunk(address, offset, length).is_none() && !pristine_file {
-                        return false;
+                    if !pristine_file {
+                        match self.fresh_zero_chunk(address, offset, length) {
+                            FreshZeroChunk::Zero(_) => {}
+                            FreshZeroChunk::Busy(wait) => return Err(wait),
+                            FreshZeroChunk::Unavailable => return Ok(false),
+                        }
                     }
                 }
-                HostBufferAccess::Denied => {
-                    if self.untouched_resident_fault_read(va).is_none() {
-                        return false;
-                    }
-                }
+                HostBufferAccess::Denied => match self.untouched_resident_fault_read(va) {
+                    UntouchedResidentRead::Zero | UntouchedResidentRead::Backing(_) => {}
+                    UntouchedResidentRead::Busy(wait) => return Err(wait),
+                    UntouchedResidentRead::Denied => return Ok(false),
+                },
             }
             let Some(next) = page.checked_add(0x1000) else {
-                return false;
+                return Ok(false);
             };
             page = next;
         }
-        true
+        Ok(true)
     }
 
     /// Fire `guest-internal-read-fault` for the page of `va` with its live
@@ -3491,72 +3499,103 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// shared/file-backed armed pages return `Backing(ipa)`. Fails closed on
     /// absent/zero, retired, `AP_PRIV_RO`, EL1-private, `no_access`, and
     /// disarmed pages.
-    fn untouched_resident_fault_read(&self, va: u64) -> Option<UntouchedResidentRead> {
+    fn untouched_resident_fault_read(&self, va: u64) -> UntouchedResidentRead {
         let page = va & !0xfff;
         if self
             .vm
             .protections()
             .is_some_and(|p| p.range_no_access(page, 0x1000))
         {
-            return None;
+            return UntouchedResidentRead::Denied;
         }
-        let (_, walk) = self.diagnostic_fault_page_tables(va)?;
-        let ipa = Self::unowned_invalid_retained_ipa(walk, va)?;
-        match self
-            .vm
-            .frame_cow_authority()?
+        let Some((_, walk)) = self.diagnostic_fault_page_tables(va) else {
+            return UntouchedResidentRead::Denied;
+        };
+        let Some(ipa) = Self::unowned_invalid_retained_ipa(walk, va) else {
+            return UntouchedResidentRead::Denied;
+        };
+        let Some(authority) = self.vm.frame_cow_authority() else {
+            return UntouchedResidentRead::Denied;
+        };
+        match authority
             .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Read)
-            .ok()?
         {
-            carrick_hal::ArmedFirstTouchAccess::Denied => None,
-            carrick_hal::ArmedFirstTouchAccess::PrivateZero => Some(UntouchedResidentRead::Zero),
-            carrick_hal::ArmedFirstTouchAccess::LiveBacking => {
-                Some(UntouchedResidentRead::Backing(ipa))
+            Ok(carrick_hal::ArmedFirstTouchAccess::Denied) | Err(_) => {
+                UntouchedResidentRead::Denied
+            }
+            Ok(carrick_hal::ArmedFirstTouchAccess::PrivateZero) => UntouchedResidentRead::Zero,
+            Ok(carrick_hal::ArmedFirstTouchAccess::LiveBacking) => {
+                UntouchedResidentRead::Backing(ipa)
+            }
+            Ok(carrick_hal::ArmedFirstTouchAccess::Busy(wait)) => {
+                UntouchedResidentRead::Busy(wait)
             }
         }
     }
 
-    fn unowned_resident_fault_write_permitted(&self, page: u64) -> bool {
+    fn unowned_resident_fault_write_permitted(&self, page: u64) -> carrick_hal::UntouchedPageAccess {
+        use carrick_hal::{ArmedFirstTouchAccess, UntouchedPageAccess};
         if self
             .vm
             .protections()
             .is_some_and(|p| p.range_no_access(page, 0x1000))
         {
-            return false;
+            return UntouchedPageAccess::Denied;
         }
         let Some((_, walk)) = self.diagnostic_fault_page_tables(page) else {
-            return false;
+            return UntouchedPageAccess::Denied;
         };
         if Self::unowned_invalid_retained_ipa(walk, page).is_none() {
-            return false;
+            return UntouchedPageAccess::Denied;
         }
-        self.vm.frame_cow_authority().is_some_and(|authority| {
-            authority
-                .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Write)
-                .unwrap_or(carrick_hal::ArmedFirstTouchAccess::Denied)
-                == carrick_hal::ArmedFirstTouchAccess::LiveBacking
-        })
+        let Some(authority) = self.vm.frame_cow_authority() else {
+            return UntouchedPageAccess::Denied;
+        };
+        match authority
+            .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Write)
+        {
+            Ok(ArmedFirstTouchAccess::LiveBacking) => UntouchedPageAccess::Permitted,
+            Ok(ArmedFirstTouchAccess::Busy(wait)) => UntouchedPageAccess::Busy(wait),
+            Ok(ArmedFirstTouchAccess::Denied | ArmedFirstTouchAccess::PrivateZero) | Err(_) => {
+                UntouchedPageAccess::Denied
+            }
+        }
     }
 
     /// The bytes of `[address + offset, ..)` up to the page end when that
     /// page reads as fresh zero to the host: its live leaf names no output
     /// and the exact-MM authority answers that it is an untouched, readable
     /// page of a delegated reservation. A host read needs no frame for it.
-    fn fresh_zero_chunk(&self, address: u64, offset: usize, total_len: usize) -> Option<usize> {
-        let va = address.checked_add(u64::try_from(offset).ok()?)?;
+    fn fresh_zero_chunk(&self, address: u64, offset: usize, total_len: usize) -> FreshZeroChunk {
+        let Some(offset_u64) = u64::try_from(offset).ok() else {
+            return FreshZeroChunk::Unavailable;
+        };
+        let Some(va) = address.checked_add(offset_u64) else {
+            return FreshZeroChunk::Unavailable;
+        };
         let page_left = (0x1000 - (va & 0xfff)) as usize;
-        let len = total_len.checked_sub(offset)?.min(page_left);
-        let (_, walk) = self.diagnostic_fault_page_tables(va)?;
+        let Some(rem) = total_len.checked_sub(offset) else {
+            return FreshZeroChunk::Unavailable;
+        };
+        let len = rem.min(page_left);
+        let Some((_, walk)) = self.diagnostic_fault_page_tables(va) else {
+            return FreshZeroChunk::Unavailable;
+        };
         if !host_buffer_leaf_has_no_live_output(carrick_mmu_core::aarch64::terminal_descriptor(
             walk,
         )) {
-            return None;
+            return FreshZeroChunk::Unavailable;
         }
-        self.vm
-            .frame_cow_authority()?
+        let Some(authority) = self.vm.frame_cow_authority() else {
+            return FreshZeroChunk::Unavailable;
+        };
+        match authority
             .host_untouched_page_permits(va & !0xfff, carrick_mmu_core::aarch64::LeafAccess::Read)
-            .ok()?
-            .then_some(len)
+        {
+            Ok(carrick_hal::UntouchedPageAccess::Permitted) => FreshZeroChunk::Zero(len),
+            Ok(carrick_hal::UntouchedPageAccess::Busy(wait)) => FreshZeroChunk::Busy(wait),
+            Ok(carrick_hal::UntouchedPageAccess::Denied) | Err(_) => FreshZeroChunk::Unavailable,
+        }
     }
 
     /// Host copyout does not take the EL0 translation fault that normally
@@ -3625,19 +3664,42 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             });
             let guest_grant = V::PROFILE.policies.cow_supply
                 == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant;
-            let unowned_armed_write = !prepared
+            let unowned_armed_write = if !prepared
                 && matches!(
                     access,
                     Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied)
+                ) {
+                match self.unowned_resident_fault_write_permitted(page) {
+                    carrick_hal::UntouchedPageAccess::Permitted => true,
+                    carrick_hal::UntouchedPageAccess::Denied => false,
+                    carrick_hal::UntouchedPageAccess::Busy(wait) => {
+                        return Err(MemoryError::OwnerWait(wait));
+                    }
+                }
+            } else {
+                false
+            };
+            // On a non-sparse, host-owned stage-1 backend (soft-a64), a fresh
+            // RW mmap reusing a previously munmap'd arena VA under owner_proposal
+            // skips `backed_terminal_spans`, leaving an `Unowned | SW_RETIRED`
+            // (or absent) leaf until first touch. Commit host first touch when
+            // the exact-MM root authorizes the write; unmapped holes stay closed.
+            let absent_arena_first_touch = !prepared
+                && checked
+                && matches!(
+                    access,
+                    Some(carrick_mmu_core::aarch64::HostBufferAccess::Absent)
                 )
-                && self.unowned_resident_fault_write_permitted(page);
+                && self.external_first_touch_capable()
+                && !self.first_touch_external_va(page, 4096)
+                && self.vm.frame_cow_authority().is_some();
             let refused = match access {
                 Some(carrick_mmu_core::aarch64::HostBufferAccess::Permitted) => false,
                 Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied) => {
                     (checked || prepared) && !unowned_armed_write
                 }
                 Some(carrick_mmu_core::aarch64::HostBufferAccess::Absent) => {
-                    checked && !self.first_touch_external_va(page, 4096)
+                    checked && !self.first_touch_external_va(page, 4096) && !absent_arena_first_touch
                 }
                 None => checked && guest_grant,
             };
@@ -3652,12 +3714,14 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 );
                 return Err(MemoryError::OutOfBounds { address, length });
             }
-            if self.first_touch_external_va(page, 4096)
+            if (self.first_touch_external_va(page, 4096) || absent_arena_first_touch)
                 && live.is_none_or(host_buffer_leaf_has_no_live_output)
                 && let Some(authority) = self.vm.frame_cow_authority()
             {
-                let permitted = !checked
-                    || authority
+                let permitted = if !checked {
+                    true
+                } else {
+                    match authority
                         .host_untouched_page_permits(
                             page,
                             carrick_mmu_core::aarch64::LeafAccess::Write,
@@ -3666,14 +3730,30 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                             MemoryError::HostMap(format!(
                                 "host high-VA write prevalidation: {error}"
                             ))
-                        })?;
+                        })? {
+                        carrick_hal::UntouchedPageAccess::Permitted => true,
+                        carrick_hal::UntouchedPageAccess::Denied => false,
+                        carrick_hal::UntouchedPageAccess::Busy(wait) => {
+                            return Err(MemoryError::OwnerWait(wait));
+                        }
+                    }
+                };
                 if !permitted {
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
                 let committed = authority
                     .commit_host_first_touch(page, &mut |page, prot| {
-                        <Self as GuestMemory>::protect_range(self, page, 4096, prot)
-                            .map_err(|error| error.to_string())
+                        let prev = if absent_arena_first_touch {
+                            self.pending_new_mapping.replace((page, 4096))
+                        } else {
+                            None
+                        };
+                        let res = <Self as GuestMemory>::protect_range(self, page, 4096, prot)
+                            .map_err(|error| error.to_string());
+                        if absent_arena_first_touch {
+                            self.pending_new_mapping = prev;
+                        }
+                        res
                     })
                     .map_err(|error| match error.downcast::<MemoryError>() {
                         Ok(error) => *error,
@@ -3829,10 +3909,16 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             match self.el1_private_leaf_access(va, LeafAccess::Read) {
                 HostBufferAccess::Permitted => {}
                 HostBufferAccess::Absent => {
-                    if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
-                        dst[copied..copied + zero].fill(0);
-                        copied += zero;
-                        continue;
+                    match self.fresh_zero_chunk(address, copied, length) {
+                        FreshZeroChunk::Zero(zero) => {
+                            dst[copied..copied + zero].fill(0);
+                            copied += zero;
+                            continue;
+                        }
+                        FreshZeroChunk::Busy(wait) => {
+                            return Err(suspend_legacy_read(wait, address, length, false));
+                        }
+                        FreshZeroChunk::Unavailable => {}
                     }
                     let deferred = match self.vm.deferred_anonymous_state() {
                         Some(state) => state
@@ -3855,12 +3941,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
                 HostBufferAccess::Denied => match self.untouched_resident_fault_read(va) {
-                    Some(UntouchedResidentRead::Zero) => {
+                    UntouchedResidentRead::Zero => {
                         dst[copied..copied + chunk_len].fill(0);
                         copied += chunk_len;
                         continue;
                     }
-                    Some(UntouchedResidentRead::Backing(ipa)) => {
+                    UntouchedResidentRead::Backing(ipa) => {
                         if let Err(error) = self.vm.translated_read_into(
                             va,
                             ipa.raw(),
@@ -3872,7 +3958,10 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         copied += chunk_len;
                         continue;
                     }
-                    None => {
+                    UntouchedResidentRead::Busy(wait) => {
+                        return Err(suspend_legacy_read(wait, address, length, false));
+                    }
+                    UntouchedResidentRead::Denied => {
                         self.trace_read_fault(va, length, 0);
                         return Err(MemoryError::OutOfBounds { address, length });
                     }
@@ -3881,24 +3970,35 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             let (va, ipa, chunk_len) = match self.syscall_buffer_read_chunk(address, copied, length)
             {
                 Ok(chunk) => chunk,
-                Err(error) => {
-                    let Some(zero) = self.fresh_zero_chunk(address, copied, length) else {
+                Err(error) => match self.fresh_zero_chunk(address, copied, length) {
+                    FreshZeroChunk::Zero(zero) => {
+                        dst[copied..copied + zero].fill(0);
+                        copied += zero;
+                        continue;
+                    }
+                    FreshZeroChunk::Busy(wait) => {
+                        return Err(suspend_legacy_read(wait, address, length, false));
+                    }
+                    FreshZeroChunk::Unavailable => {
                         self.trace_read_fault(va, length, 1);
                         return Err(error);
-                    };
-                    dst[copied..copied + zero].fill(0);
-                    copied += zero;
-                    continue;
-                }
+                    }
+                },
             };
             if let Err(error) =
                 self.vm
                     .translated_read_into(va, ipa.raw(), &mut dst[copied..copied + chunk_len])
             {
-                if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
-                    dst[copied..copied + zero].fill(0);
-                    copied += zero;
-                    continue;
+                match self.fresh_zero_chunk(address, copied, length) {
+                    FreshZeroChunk::Zero(zero) => {
+                        dst[copied..copied + zero].fill(0);
+                        copied += zero;
+                        continue;
+                    }
+                    FreshZeroChunk::Busy(wait) => {
+                        return Err(suspend_legacy_read(wait, address, length, false));
+                    }
+                    FreshZeroChunk::Unavailable => {}
                 }
                 let deferred = match self.vm.deferred_anonymous_state() {
                     Some(state) => state
@@ -3923,8 +4023,43 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
 
 /// Host-read answer for a `CARRICK_MINCORE_EXACT` first-touch-armed leaf.
 enum UntouchedResidentRead {
+    Denied,
     Zero,
     Backing(Gpa),
+    Busy(carrick_el1_abi::PortalOwnerWait),
+}
+
+/// Answer for a fresh-zero read check on an absent/retired leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreshZeroChunk {
+    Unavailable,
+    Zero(usize),
+    Busy(carrick_el1_abi::PortalOwnerWait),
+}
+
+/// Full-range legacy read continuation saved when a host-owned read hits a
+/// `Busy` delegated root, reusing `MemoryError::ReadSuspended` / `resume_read`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegacyReadContinuation {
+    address: u64,
+    length: usize,
+    prefix: bool,
+}
+
+fn suspend_legacy_read(
+    wait: carrick_el1_abi::PortalOwnerWait,
+    address: u64,
+    length: usize,
+    prefix: bool,
+) -> MemoryError {
+    MemoryError::ReadSuspended(Box::new(carrick_guest_mem::MemoryReadSuspension {
+        wait: carrick_guest_mem::MemoryReadWait::Owner(wait),
+        continuation: carrick_guest_mem::OwnedReadContinuation::new(LegacyReadContinuation {
+            address,
+            length,
+            prefix,
+        }),
+    }))
 }
 
 /// This observation grants no access: the exact-MM root must authenticate
@@ -4506,24 +4641,25 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 {
                     carrick_mmu_core::aarch64::HostBufferAccess::Permitted => {}
                     carrick_mmu_core::aarch64::HostBufferAccess::Absent => {
-                        return if self.fresh_zero_chunk(address, 0, size_of::<u32>())
-                            == Some(size_of::<u32>())
-                        {
-                            Ok(0)
-                        } else {
-                            Err(MemoryError::OutOfBounds {
-                                address,
-                                length: size_of::<u32>(),
-                            })
+                        return match self.fresh_zero_chunk(address, 0, size_of::<u32>()) {
+                            FreshZeroChunk::Zero(n) if n == size_of::<u32>() => Ok(0),
+                            FreshZeroChunk::Busy(wait) => Err(MemoryError::OwnerWait(wait)),
+                            FreshZeroChunk::Zero(_) | FreshZeroChunk::Unavailable => {
+                                Err(MemoryError::OutOfBounds {
+                                    address,
+                                    length: size_of::<u32>(),
+                                })
+                            }
                         };
                     }
                     carrick_mmu_core::aarch64::HostBufferAccess::Denied => {
                         return match self.untouched_resident_fault_read(address) {
-                            Some(UntouchedResidentRead::Zero) => Ok(0),
-                            Some(UntouchedResidentRead::Backing(ipa)) => {
+                            UntouchedResidentRead::Zero => Ok(0),
+                            UntouchedResidentRead::Backing(ipa) => {
                                 self.vm.translated_atomic_load_u32(address, ipa.raw())
                             }
-                            None => Err(MemoryError::OutOfBounds {
+                            UntouchedResidentRead::Busy(wait) => Err(MemoryError::OwnerWait(wait)),
+                            UntouchedResidentRead::Denied => Err(MemoryError::OutOfBounds {
                                 address,
                                 length: size_of::<u32>(),
                             }),
@@ -4538,15 +4674,11 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         address,
                         length: size_of::<u32>(),
                     }),
-                    Err(error) => {
-                        if self.fresh_zero_chunk(address, 0, size_of::<u32>())
-                            == Some(size_of::<u32>())
-                        {
-                            Ok(0)
-                        } else {
-                            Err(error)
-                        }
-                    }
+                    Err(error) => match self.fresh_zero_chunk(address, 0, size_of::<u32>()) {
+                        FreshZeroChunk::Zero(n) if n == size_of::<u32>() => Ok(0),
+                        FreshZeroChunk::Busy(wait) => Err(MemoryError::OwnerWait(wait)),
+                        FreshZeroChunk::Zero(_) | FreshZeroChunk::Unavailable => Err(error),
+                    },
                 }
             }
             other => other,
@@ -4711,6 +4843,13 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         &self,
         continuation: carrick_guest_mem::OwnedReadContinuation,
     ) -> Result<Vec<u8>, MemoryError> {
+        if let Some(legacy) = continuation.take::<LegacyReadContinuation>() {
+            return if legacy.prefix {
+                self.read_bytes_prefix(legacy.address, legacy.length)
+            } else {
+                self.read_bytes(legacy.address, legacy.length)
+            };
+        }
         let transfer = continuation
             .take::<crate::user_transfer::OwnedUserTransfer>()
             .ok_or_else(|| {
@@ -4775,7 +4914,24 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         if self.protections.owner().is_some() {
             return self.read_owner_bytes_prefix(address, length);
         }
-        carrick_guest_mem::read_bytes_prefix_paged(self, address, length)
+        match carrick_guest_mem::read_bytes_prefix_paged(self, address, length) {
+            Err(MemoryError::ReadSuspended(mut suspension)) => {
+                if suspension
+                    .continuation
+                    .take::<LegacyReadContinuation>()
+                    .is_some()
+                {
+                    suspension.continuation =
+                        carrick_guest_mem::OwnedReadContinuation::new(LegacyReadContinuation {
+                            address,
+                            length,
+                            prefix: true,
+                        });
+                }
+                Err(MemoryError::ReadSuspended(suspension))
+            }
+            other => other,
+        }
     }
 
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
@@ -4784,9 +4940,13 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         }
         // Pre-check permissions/absent-zero before allocating `length` bytes,
         // so an oversized read over an unmapped/denied page fails immediately.
-        if !self.el1_private_range_permits_read_or_absent_zero(address, length) {
-            self.trace_read_fault(address, length, 0);
-            return Err(MemoryError::OutOfBounds { address, length });
+        match self.el1_private_range_permits_read_or_absent_zero(address, length) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.trace_read_fault(address, length, 0);
+                return Err(MemoryError::OutOfBounds { address, length });
+            }
+            Err(wait) => return Err(suspend_legacy_read(wait, address, length, false)),
         }
         let mut out = vec![0u8; length];
         self.read_into_legacy_raw(address, &mut out)?;
@@ -4944,9 +5104,12 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                             cursor & !4095,
                             carrick_mmu_core::aarch64::LeafAccess::Write,
                         )
-                        .unwrap_or(false)
+                        .is_ok_and(carrick_hal::UntouchedPageAccess::is_permitted)
                 })
-            }) || backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
+            }) || backend_ok()
+                && self
+                    .unowned_resident_fault_write_permitted(cursor & !4095)
+                    .is_permitted())
             {
                 carrick_observability::probes::guest_internal_write_fault(
                     cursor,
@@ -6373,7 +6536,7 @@ impl<V: Aarch64Vmm> carrick_hal::core_read::CoreMemorySource for Aarch64EngineCo
     }
 
     fn core_untouched_zero(&self, page: GuestVa) -> bool {
-        self.fresh_zero_chunk(page.raw(), 0, 0x1000) == Some(0x1000)
+        self.fresh_zero_chunk(page.raw(), 0, 0x1000) == FreshZeroChunk::Zero(0x1000)
     }
 }
 
@@ -11869,9 +12032,15 @@ mod transfer_service_tests {
                 &self,
                 page: u64,
                 access: carrick_mmu_core::aarch64::LeafAccess,
-            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-                Ok(access == carrick_mmu_core::aarch64::LeafAccess::Read
-                    && self.untouched.lock().unwrap().contains(&page))
+            ) -> Result<carrick_hal::UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Ok(if access == carrick_mmu_core::aarch64::LeafAccess::Read
+                    && self.untouched.lock().unwrap().contains(&page)
+                {
+                    carrick_hal::UntouchedPageAccess::Permitted
+                } else {
+                    carrick_hal::UntouchedPageAccess::Denied
+                })
             }
             fn host_armed_first_touch_access(
                 &self,
@@ -12987,9 +13156,15 @@ mod transfer_service_tests {
                 &self,
                 page: u64,
                 access: carrick_mmu_core::aarch64::LeafAccess,
-            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-                Ok(access == carrick_mmu_core::aarch64::LeafAccess::Write
-                    && self.writable.lock().unwrap().contains(&page))
+            ) -> Result<carrick_hal::UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Ok(if access == carrick_mmu_core::aarch64::LeafAccess::Write
+                    && self.writable.lock().unwrap().contains(&page)
+                {
+                    carrick_hal::UntouchedPageAccess::Permitted
+                } else {
+                    carrick_hal::UntouchedPageAccess::Denied
+                })
             }
             fn commit_host_first_touch(
                 &self,
@@ -13186,18 +13361,18 @@ mod transfer_service_tests {
         write_desc(&mut root_bytes, 0, l0_idx, (root_pa + 0x1000) | DESC_TABLE_OR_PAGE);
         write_desc(&mut root_bytes, 0x1000, l1_idx, (root_pa + 0x2000) | DESC_TABLE_OR_PAGE);
         write_desc(&mut root_bytes, 0x2000, l2_idx, (root_pa + 0x3000) | DESC_TABLE_OR_PAGE);
-        // Both pages carry Unowned | SW_RETIRED (left by `munmap` -> `invalidate`).
+        // Both pages carry Unowned | 0b10 | SW_RETIRED (left by `munmap` -> `PtOp::Retire`).
         write_desc(
             &mut root_bytes,
             0x3000,
             ((reused_page >> 12) & 0x1ff) as usize,
-            reused_page | SW_RETIRED,
+            reused_page | 0b10 | SW_RETIRED,
         );
         write_desc(
             &mut root_bytes,
             0x3000,
             ((hole_page >> 12) & 0x1ff) as usize,
-            hole_page | SW_RETIRED,
+            hole_page | 0b10 | SW_RETIRED,
         );
 
         let mut backing = std::collections::BTreeMap::new();
@@ -13241,5 +13416,518 @@ mod transfer_service_tests {
         assert!(engine.guest_range_is_writable(reused_page, 64));
         engine.write_bytes_raw(reused_page, &[b'G'; 64]).unwrap();
         assert_eq!(engine.read_bytes_raw(reused_page, 64).unwrap(), vec![b'G'; 64]);
+    }
+
+    /// #4282 round 3 P0 witness on the production `Aarch64EngineCore` legacy
+    /// read/write/atomic paths: when the delegated root answers `Busy(wait)` for
+    /// exactly one probe, every entry point suspends with `ReadSuspended` (full
+    /// range, `prefix` preserved) or `OwnerWait(wait)` and returns the full
+    /// count on retry — never `EFAULT` or a short count.
+    #[test]
+    fn legacy_armed_page_busy_once_then_success_for_read_and_write() {
+        use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+        use carrick_guest_arch::carrier_capabilities::{CowSupply, ImplementedPolicies};
+        use carrick_guest_mem::MemoryReadWait;
+        use carrick_hal::{ArmedFirstTouchAccess, UntouchedPageAccess};
+        use carrick_mmu_core::aarch64::LeafAccess;
+        use std::num::NonZeroU64;
+        use std::sync::Mutex;
+
+        const DESC_TABLE_OR_PAGE: u64 = 0b11;
+        const DESC_AF: u64 = 1 << 10;
+        const DESC_AP_EL0: u64 = 1 << 6;
+        const SW_RETIRED: u64 = 1 << 55;
+        const SW_EL1_PRIVATE: u64 = 1 << 56;
+        const SW_EL1_MAY_WRITE: u64 = 1 << 57;
+
+        fn access_key(access: LeafAccess) -> u8 {
+            match access {
+                LeafAccess::Read => 1,
+                LeafAccess::Write => 2,
+                LeafAccess::Execute => 3,
+            }
+        }
+
+        struct BusyOnceVm {
+            root_pa: u64,
+            root_bytes: Vec<u8>,
+            backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
+            protections: Arc<MemoryProtections>,
+            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), ArmedFirstTouchAccess>>>,
+            untouched: Arc<Mutex<std::collections::BTreeSet<(u64, u8)>>>,
+            busy_armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            busy_untouched: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            wait: PortalOwnerWait,
+            reads: Arc<Mutex<Vec<(u64, u64, usize)>>>,
+        }
+        struct BusyOnceAuthority {
+            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), ArmedFirstTouchAccess>>>,
+            untouched: Arc<Mutex<std::collections::BTreeSet<(u64, u8)>>>,
+            busy_armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            busy_untouched: Arc<Mutex<std::collections::BTreeMap<(u64, u8), usize>>>,
+            wait: PortalOwnerWait,
+        }
+        impl carrick_hal::FrameCowAuthority for BusyOnceAuthority {
+            fn quiesce(
+                &self,
+            ) -> Result<
+                Box<dyn carrick_hal::FrameCowQuiesce>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn reserve(
+                &self,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<
+                carrick_hal::FrameInventoryReservation,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn apply(
+                &self,
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn mapping_is_live(
+                &self,
+                _: carrick_core_abi::MappingId,
+                _: carrick_hal::FrameId,
+                _: Gpa,
+                _: carrick_hal::FrameLength,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn frame_mapping_count(
+                &self,
+                _: carrick_hal::FrameId,
+            ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn host_untouched_page_permits(
+                &self,
+                page: u64,
+                access: LeafAccess,
+            ) -> Result<UntouchedPageAccess, Box<dyn std::error::Error + Send + Sync>> {
+                let key = (page, access_key(access));
+                let mut busy = self.busy_untouched.lock().unwrap();
+                if let Some(left) = busy.get_mut(&key)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Ok(UntouchedPageAccess::Busy(self.wait));
+                }
+                drop(busy);
+                Ok(if self.untouched.lock().unwrap().contains(&key) {
+                    UntouchedPageAccess::Permitted
+                } else {
+                    UntouchedPageAccess::Denied
+                })
+            }
+            fn host_armed_first_touch_access(
+                &self,
+                page: u64,
+                access: LeafAccess,
+            ) -> Result<ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>> {
+                let key = (page, access_key(access));
+                let mut busy = self.busy_armed.lock().unwrap();
+                if let Some(left) = busy.get_mut(&key)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Ok(ArmedFirstTouchAccess::Busy(self.wait));
+                }
+                drop(busy);
+                Ok(self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(ArmedFirstTouchAccess::Denied))
+            }
+            fn commit_host_first_touch(
+                &self,
+                address: u64,
+                protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                let page = address & !0xfff;
+                let armed_ok = self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&(page, access_key(LeafAccess::Write)))
+                    .copied()
+                    == Some(ArmedFirstTouchAccess::LiveBacking);
+                let untouched_ok = self
+                    .untouched
+                    .lock()
+                    .unwrap()
+                    .contains(&(page, access_key(LeafAccess::Write)));
+                if !armed_ok && !untouched_ok {
+                    return Ok(false);
+                }
+                protect(page, 3).map_err(std::io::Error::other)?;
+                let mut armed = self.armed.lock().unwrap();
+                armed.remove(&(page, access_key(LeafAccess::Read)));
+                armed.remove(&(page, access_key(LeafAccess::Write)));
+                let mut untouched = self.untouched.lock().unwrap();
+                untouched.remove(&(page, access_key(LeafAccess::Read)));
+                untouched.remove(&(page, access_key(LeafAccess::Write)));
+                Ok(true)
+            }
+        }
+        impl GuestVmBackend for BusyOnceVm {
+            fn host_ptr(&self, base: u64, len: usize) -> Option<*mut u8> {
+                (base == self.root_pa && len <= self.root_bytes.len())
+                    .then_some(self.root_bytes.as_ptr().cast_mut())
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("unexpected write_gpa")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for BusyOnceVm {
+            const PROFILE: carrick_hal::carrier::CarrierProfile =
+                carrick_hal::carrier::CarrierProfile {
+                    policies: ImplementedPolicies {
+                        cow_supply: CowSupply::GuestGrant,
+                        ..AARCH64_DEFAULT_PROFILE.policies
+                    },
+                    ..AARCH64_DEFAULT_PROFILE
+                };
+            type Vcpu = Cpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn backs_external_first_touch(&self) -> bool {
+                true
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                Some(LegacyProtectionRead::borrowed(&self.protections))
+            }
+            fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+                Some(Arc::new(BusyOnceAuthority {
+                    armed: Arc::clone(&self.armed),
+                    untouched: Arc::clone(&self.untouched),
+                    busy_armed: Arc::clone(&self.busy_armed),
+                    busy_untouched: Arc::clone(&self.busy_untouched),
+                    wait: self.wait,
+                }))
+            }
+            fn translated_read(
+                &self,
+                va: u64,
+                ipa: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, MemoryError> {
+                self.reads.lock().unwrap().push((va, ipa, len));
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let backing = self.backing.lock().unwrap();
+                let bytes = backing.get(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: len,
+                })?;
+                bytes
+                    .get(off..off + len)
+                    .map(|s| s.to_vec())
+                    .ok_or(MemoryError::OutOfBounds {
+                        address: va,
+                        length: len,
+                    })
+            }
+            fn translated_atomic_load_u32(&self, va: u64, ipa: u64) -> Result<u32, MemoryError> {
+                let mut buf = [0u8; 4];
+                self.translated_read_into(va, ipa, &mut buf)?;
+                Ok(u32::from_ne_bytes(buf))
+            }
+            fn translated_write(
+                &mut self,
+                va: u64,
+                ipa: u64,
+                bytes: &[u8],
+            ) -> Result<(), MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let mut backing = self.backing.lock().unwrap();
+                let dst = backing.get_mut(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: bytes.len(),
+                })?;
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
+                self.protections.set_no_access(address, len, no_access);
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                ReservationMm::new(2).unwrap(),
+                NonZeroU64::new(3).unwrap(),
+            )
+        };
+        let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 11) };
+
+        let root_pa = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let pt_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize;
+        let mut root_bytes = vec![0u8; pt_size];
+        let base_va = carrick_mem::memory::LINUX_MMAP_BASE;
+        let page0_rw = base_va; // valid RW
+        let page1_armed_zero = base_va + 0x1000; // Unowned invalid non-retired, PrivateZero
+        let page2_armed_live = base_va + 0x2000; // Unowned invalid non-retired, LiveBacking
+        let page3_armed_span_tail = base_va + 0x3000; // Unowned invalid non-retired, PrivateZero (after page2)
+        let page4_hole = base_va + 0x4000; // 0 (absent, unmapped)
+        let page5_retired_reused = base_va + 0x5000; // Unowned | SW_RETIRED, untouched RW
+
+        let l0_idx = ((base_va >> 39) & 0x1ff) as usize;
+        let l1_idx = ((base_va >> 30) & 0x1ff) as usize;
+        let l2_idx = ((base_va >> 21) & 0x1ff) as usize;
+        let write_desc = |buf: &mut [u8], table_off: usize, idx: usize, val: u64| {
+            let off = table_off + idx * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_desc(&mut root_bytes, 0, l0_idx, (root_pa + 0x1000) | DESC_TABLE_OR_PAGE);
+        write_desc(&mut root_bytes, 0x1000, l1_idx, (root_pa + 0x2000) | DESC_TABLE_OR_PAGE);
+        write_desc(&mut root_bytes, 0x2000, l2_idx, (root_pa + 0x3000) | DESC_TABLE_OR_PAGE);
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page0_rw >> 12) & 0x1ff) as usize,
+            page0_rw | DESC_TABLE_OR_PAGE | DESC_AF | DESC_AP_EL0 | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+        );
+        for p in [page1_armed_zero, page2_armed_live, page3_armed_span_tail] {
+            write_desc(
+                &mut root_bytes,
+                0x3000,
+                ((p >> 12) & 0x1ff) as usize,
+                p | 0b10 | DESC_AF | DESC_AP_EL0,
+            );
+        }
+        // page4_hole stays 0.
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page5_retired_reused >> 12) & 0x1ff) as usize,
+            page5_retired_reused | 0b10 | SW_RETIRED,
+        );
+
+        let mut backing = std::collections::BTreeMap::new();
+        backing.insert(page0_rw, vec![b'A'; 4096]);
+        backing.insert(page1_armed_zero, vec![b'S'; 4096]);
+        backing.insert(page2_armed_live, vec![b'M'; 4096]);
+        backing.insert(page3_armed_span_tail, vec![b'S'; 4096]);
+        backing.insert(page4_hole, vec![b'P'; 4096]);
+        backing.insert(page5_retired_reused, vec![0u8; 4096]);
+
+        let mut armed = std::collections::BTreeMap::new();
+        armed.insert((page1_armed_zero, access_key(LeafAccess::Read)), ArmedFirstTouchAccess::PrivateZero);
+        armed.insert((page1_armed_zero, access_key(LeafAccess::Write)), ArmedFirstTouchAccess::LiveBacking);
+        armed.insert((page2_armed_live, access_key(LeafAccess::Read)), ArmedFirstTouchAccess::LiveBacking);
+        armed.insert((page2_armed_live, access_key(LeafAccess::Write)), ArmedFirstTouchAccess::LiveBacking);
+        armed.insert((page3_armed_span_tail, access_key(LeafAccess::Read)), ArmedFirstTouchAccess::PrivateZero);
+
+        let mut untouched = std::collections::BTreeSet::new();
+        untouched.insert((page5_retired_reused, access_key(LeafAccess::Read)));
+        untouched.insert((page5_retired_reused, access_key(LeafAccess::Write)));
+
+        let busy_armed = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let busy_untouched = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let protections = Arc::new(MemoryProtections::default());
+        let mut engine = Aarch64EngineCore::from_injected_task_only_backend(
+            BusyOnceVm {
+                root_pa,
+                root_bytes,
+                backing: Mutex::new(backing),
+                protections: Arc::clone(&protections),
+                armed: Arc::new(Mutex::new(armed)),
+                untouched: Arc::new(Mutex::new(untouched)),
+                busy_armed: Arc::clone(&busy_armed),
+                busy_untouched: Arc::clone(&busy_untouched),
+                wait,
+                reads: Arc::clone(&reads),
+            },
+            Cpu {
+                regs: Vec::new(),
+                runs: 0,
+                ttbr0: root_pa,
+                fail_restore: false,
+                owner_wait: None,
+                owner_fork_wait: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_legacy(protections),
+            None,
+            0,
+            0,
+        );
+
+        // 1. Spanning prefix read [RW][armed PrivateZero]+3: Busy once on page 1,
+        //    resume returns full 4093 + 64 bytes with zeros on page 1 (never reading 'S').
+        let reads_before = reads.lock().unwrap().len();
+        busy_armed.lock().unwrap().insert((page1_armed_zero, access_key(LeafAccess::Read)), 1);
+        let Err(MemoryError::ReadSuspended(susp)) = engine.read_bytes_prefix(page0_rw + 3, 4093 + 64)
+        else {
+            panic!("expected ReadSuspended on Busy armed read");
+        };
+        assert_eq!(susp.wait, MemoryReadWait::Owner(wait));
+        let got = engine.resume_read(susp.continuation).unwrap();
+        let mut want = vec![b'A'; 4093];
+        want.extend(vec![0u8; 64]);
+        assert_eq!(got, want);
+        assert!(
+            reads.lock().unwrap()[reads_before..]
+                .iter()
+                .all(|&(va, _, _)| va < page1_armed_zero),
+            "PrivateZero must never read leftover descriptor PA"
+        );
+
+        // 2. Prefix read [armed PrivateZero][munmap]+3: Busy once on page 0 must
+        //    preserve prefix=true so resume returns exact short count 4093 (not EFAULT).
+        busy_armed
+            .lock()
+            .unwrap()
+            .insert((page3_armed_span_tail, access_key(LeafAccess::Read)), 1);
+        let Err(MemoryError::ReadSuspended(susp)) =
+            engine.read_bytes_prefix(page3_armed_span_tail + 3, 4093 + 64)
+        else {
+            panic!("expected ReadSuspended on Busy armed page0 before hole");
+        };
+        assert_eq!(susp.wait, MemoryReadWait::Owner(wait));
+        assert_eq!(engine.resume_read(susp.continuation).unwrap(), vec![0u8; 4093]);
+
+        // 3. atomic_load_user_u32 on armed page: Busy once -> OwnerWait, then 0.
+        busy_armed.lock().unwrap().insert((page1_armed_zero, access_key(LeafAccess::Read)), 1);
+        assert_eq!(
+            engine.atomic_load_user_u32(page1_armed_zero),
+            Err(MemoryError::OwnerWait(wait))
+        );
+        assert_eq!(engine.atomic_load_user_u32(page1_armed_zero).unwrap(), 0);
+
+        // 4. read_bytes_raw on untouched SW_RETIRED reused page: Busy once -> ReadSuspended, then zeros.
+        busy_untouched
+            .lock()
+            .unwrap()
+            .insert((page5_retired_reused, access_key(LeafAccess::Read)), 1);
+        let Err(MemoryError::ReadSuspended(susp)) = engine.read_bytes_raw(page5_retired_reused, 64)
+        else {
+            panic!("expected ReadSuspended on Busy untouched read");
+        };
+        assert_eq!(susp.wait, MemoryReadWait::Owner(wait));
+        assert_eq!(engine.resume_read(susp.continuation).unwrap(), vec![0u8; 64]);
+
+        // 5. write_bytes_raw on armed page: Busy once -> OwnerWait, then commits and writes full 64 bytes.
+        busy_armed.lock().unwrap().insert((page2_armed_live, access_key(LeafAccess::Write)), 1);
+        assert_eq!(
+            engine.write_bytes_raw(page2_armed_live, &[b'R'; 64]),
+            Err(MemoryError::OwnerWait(wait))
+        );
+        engine.write_bytes_raw(page2_armed_live, &[b'R'; 64]).unwrap();
+        assert_eq!(engine.read_bytes_raw(page2_armed_live, 64).unwrap(), vec![b'R'; 64]);
+
+        // 6. write_bytes_raw on untouched SW_RETIRED reused page: Busy once -> OwnerWait, then commits and writes full 64 bytes.
+        busy_untouched
+            .lock()
+            .unwrap()
+            .insert((page5_retired_reused, access_key(LeafAccess::Write)), 1);
+        assert_eq!(
+            engine.write_bytes_raw(page5_retired_reused, &[b'Z'; 64]),
+            Err(MemoryError::OwnerWait(wait))
+        );
+        engine.write_bytes_raw(page5_retired_reused, &[b'Z'; 64]).unwrap();
+        assert_eq!(engine.read_bytes_raw(page5_retired_reused, 64).unwrap(), vec![b'Z'; 64]);
     }
 }
