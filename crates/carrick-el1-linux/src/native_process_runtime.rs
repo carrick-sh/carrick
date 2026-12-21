@@ -2319,6 +2319,28 @@ enum SignalResume {
     ResumeFrame,
 }
 
+const JOB_CONTROL_SIGNAL_BITS: u64 = carrick_signal_core::policy::Signal::KILL.bit()
+    | carrick_signal_core::policy::Signal::CONT.bit()
+    | carrick_signal_core::policy::opposing_job_control_signals(
+        carrick_signal_core::policy::Signal::CONT,
+    )
+    .bits();
+
+fn is_job_control_signal(signal: carrick_signal_core::policy::Signal) -> bool {
+    signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0
+}
+
+fn sync_job_reach_for_signal<M, C: ProcessContext>(
+    resources: &NativeResources<'_, M, C>,
+    signal: carrick_signal_core::policy::Signal,
+) {
+    if is_job_control_signal(signal) {
+        let _ = resources
+            .signals()
+            .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+    }
+}
+
 /// Compute whether every live member of a group can be reached for a ring
 /// job-control stop (#4261). Unstamped zones and carriers allowing host thread
 /// births stay `JobReach::Deferred` (HVF stays on its host loop).
@@ -4341,7 +4363,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 carrick_signal_core::wait::clear_non_interrupting_for(key.task.id().raw());
                 let resources = row.native_mut().resources_mut();
                 resources.interrupted_child_waits.remove(&record);
-                resources.restart_blocks.remove(&record);
+                if !resources.restart_blocks.0.is_empty() {
+                    resources.restart_blocks.remove(&record);
+                }
                 resources.pending_signal_deliveries.remove(&record);
                 // A thread that died between the venue's reply and its retry:
                 // its sources stay in the carrier until the MM is torn down.
@@ -4353,7 +4377,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 resources.members.retain(|member| {
                     let keep = member.record != record && member.thread.id() != key.task.id();
                     if !keep {
-                        job_left_effects.merge(resources.signals.member_left(member.record));
+                        if resources.signals.job_control_active() {
+                            job_left_effects.merge(resources.signals.member_left(member.record));
+                        }
                         retired_records.push(member.record);
                     }
                     keep
@@ -4361,9 +4387,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 if !job_left_effects.is_empty() {
                     wakes.job_effects.push((process, job_left_effects));
                 }
-                let _ = resources
-                    .signals
-                    .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+                if !resources.members.is_empty() && resources.signals.job_control_active() {
+                    let _ = resources
+                        .signals
+                        .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+                }
                 let mut remaining = carrick_signal_core::SignalSet::EMPTY;
                 let signals = resources.signals.clone();
                 for retired_record in retired_records {
@@ -4929,11 +4957,12 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .resources()
                 .pending_signal_deliveries
                 .contains_key(&record)
-            || row
-                .native()
-                .resources()
-                .restart_blocks
-                .contains_key(&record)
+            || (!row.native().resources().restart_blocks.0.is_empty()
+                && row
+                    .native()
+                    .resources()
+                    .restart_blocks
+                    .contains_key(&record))
             || member.control.forwarded_wait_mask_armed()
             || member.control.host_exit_requested()
             || member.control.job_stop().wants_checkpoint()
@@ -5184,6 +5213,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             return Ok(None);
         }
         let is_init = row.metadata().namespace_pid == 1;
+        sync_job_reach_for_signal(row.native().resources(), signal);
         let (_outcome, job_effects) = match admitted.scope {
             MemberSignalScope::Thread => {
                 signals.enqueue_thread_with_effects(member.record, signal, admitted.info, is_init)
@@ -6465,10 +6495,12 @@ impl<'a, M, C: ProcessContext> NativeResources<'a, M, C> {
         &mut self.signals
     }
     pub fn sync_non_interrupting_signals(&self) {
-        let _ = self
-            .signals
-            .set_job_reach(compute_job_reach(self.zone, &self.members));
-        let non_interrupting = self.signals.non_interrupting_signals();
+        let non_interrupting = if self.signals.job_control_active() {
+            self.signals
+                .sync_reach_and_non_interrupting(compute_job_reach(self.zone, &self.members))
+        } else {
+            self.signals.non_interrupting_signals()
+        };
         let mask = carrick_el1_abi::BlockedMask(non_interrupting.bits());
         self.control.set_non_interrupting(mask);
         if let Some(tid) = self.control.visible_tid()
@@ -7890,18 +7922,25 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         if !self.control.has_in_zone_standard_signal() {
             return Ok(());
         }
+        let mut pending = self.control.take_in_zone_standard_signals();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let needs_job_reach = pending.bits() & JOB_CONTROL_SIGNAL_BITS != 0;
         let (signals, is_init) = {
             let graph = self.runtime.graph.lock();
             let row = graph
                 .owner
                 .task(self.key)
                 .map_err(|_| NativeProcessError::Stale)?;
-            (
-                row.native().resources().signals().clone(),
-                row.metadata().namespace_pid == 1,
-            )
+            let res = row.native().resources();
+            let signals = res.signals().clone();
+            let is_init = row.metadata().namespace_pid == 1;
+            if needs_job_reach {
+                let _ = signals.set_job_reach(compute_job_reach(res.zone, &res.members));
+            }
+            (signals, is_init)
         };
-        let mut pending = self.control.take_in_zone_standard_signals();
         let mut combined = JobEffects::NONE;
         while let Some(number) = pending.lowest() {
             let Some(signal) = carrick_signal_core::policy::Signal::from_number(number) else {
@@ -8174,10 +8213,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 0,
             )
         });
-        let target_is_init = graph
-            .owner
-            .task(target_key)
-            .is_ok_and(|row| row.metadata().namespace_pid == 1);
+        let target_is_init = graph.owner.task(target_key).is_ok_and(|row| {
+            sync_job_reach_for_signal(row.native().resources(), signal);
+            row.metadata().namespace_pid == 1
+        });
         let (_, job_effects) =
             signals.enqueue_thread_with_effects(signal_record, signal, Some(info), target_is_init);
         let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
@@ -12420,7 +12459,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 if let Ok(task_row) = graph.owner.task(self.key) {
                     let signals = task_row.native().resources().signals();
                     close_job_effects = match &operation {
-                        PendingCloseOperation::Exit { .. } => signals.begin_closing_exit(),
+                        PendingCloseOperation::Exit { .. } => {
+                            if signals.job_control_active() {
+                                signals.begin_closing_exit()
+                            } else {
+                                JobEffects::NONE
+                            }
+                        }
                         PendingCloseOperation::Exec(_) => signals.begin_closing_exec(self.record),
                     };
                 }
@@ -15532,23 +15577,29 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     && (member.record == self.record
                         || core::ptr::eq(member.control.control(), self.control));
                 if matches_caller {
-                    job_left_effects.merge(resources.signals.member_left(member.record));
+                    if resources.signals.job_control_active() {
+                        job_left_effects.merge(resources.signals.member_left(member.record));
+                    }
                     retired.push(member.record);
                     false
                 } else {
                     true
                 }
             });
-            let _ = resources
-                .signals
-                .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+            if !resources.members.is_empty() && resources.signals.job_control_active() {
+                let _ = resources
+                    .signals
+                    .set_job_reach(compute_job_reach(resources.zone, &resources.members));
+            }
             for record in &retired {
                 let resources = task.native_mut().resources_mut();
                 let now = live_cpu_now(resources.zone);
                 resources.retire_record_cpu(*record, now);
                 let _ = resources.signals.discard_thread_pending(*record);
                 resources.interrupted_child_waits.remove(record);
-                resources.restart_blocks.remove(record);
+                if !resources.restart_blocks.0.is_empty() {
+                    resources.restart_blocks.remove(record);
+                }
                 resources.pending_signal_deliveries.remove(record);
             }
             if tid == self.calling_tid
@@ -17110,10 +17161,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // and every member that could take it is kicked, whichever tid
             // was named. If one stops being eligible before its checkpoint
             // (blocks the signal, exits), another kicked member still takes it.
-            let target_is_init = graph
-                .owner
-                .task(target_key)
-                .is_ok_and(|row| row.metadata().namespace_pid == 1);
+            let target_is_init = graph.owner.task(target_key).is_ok_and(|row| {
+                sync_job_reach_for_signal(row.native().resources(), signal);
+                row.metadata().namespace_pid == 1
+            });
             if let Ok((_, effects)) =
                 target_signals.enqueue_with_effects(target_key, signal, Some(info), target_is_init)
                 && !effects.is_empty()
