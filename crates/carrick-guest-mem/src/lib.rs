@@ -90,6 +90,7 @@ impl ArmRingFirst {
 }
 
 mod prepared;
+pub use carrick_el1_abi::PortalOwnerWait;
 pub use prepared::{
     GuestWriteRange, LegacyProtectionRead, MemoryPrepareError, MemoryReadSuspension,
     MemoryReadWait, MemorySupplyRequest, OwnedMemoryWait, OwnedReadContinuation,
