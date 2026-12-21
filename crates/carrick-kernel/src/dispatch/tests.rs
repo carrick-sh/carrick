@@ -5535,6 +5535,20 @@ mod overlay_dispatch_tests {
                 queue,
                 None,
             );
+            // The zone and its routing reach this test's thread only. Seen by
+            // the tests running beside it, they put unrelated objects on this
+            // zone's queues and abort the whole test binary (#4331).
+            let bystander = std::thread::spawn(|| {
+                (
+                    crate::el1_zone::zone().is_some(),
+                    crate::el1_zone::shared_futex_enabled(),
+                )
+            });
+            assert_eq!(
+                bystander.join().unwrap(),
+                (false, false),
+                "(zone, shared-futex routing) as another test sees them"
+            );
             assert!(
                 matches!(
                     outcome,
