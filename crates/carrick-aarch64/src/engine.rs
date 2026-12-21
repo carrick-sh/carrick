@@ -12144,4 +12144,483 @@ mod transfer_service_tests {
             None
         );
     }
+
+    /// #4282 P0-1 red-first witness on the production `Aarch64EngineCore`
+    /// owner-mode path: a multi-page `read_bytes_prefix` that suspends on page
+    /// 2 (`OwnerWait`) must return a continuation spanning the full buffer, and
+    /// resuming it must yield page 0 + page 1 (never page 1 alone). Also runs
+    /// two concurrent suspended writers resumed out of order, and verifies that
+    /// a post-resume fault on page 3 returns the exact 2-page prefix instead of
+    /// `OutOfBounds`.
+    // Installs the shared ABI region pointer; must run on the serial host lane.
+    #[test]
+    fn serial_host_owner_mode_multipage_prefix_read_suspend_on_page2_keeps_prefix() {
+        use std::sync::{Mutex, mpsc};
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let region_ptr = region.as_mut_ptr() as usize;
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
+        carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
+
+        let nz = |n| core::num::NonZeroU64::new(n).unwrap();
+        let carrier = nz(17);
+        let mm = carrick_el1_abi::ReservationMm::new(88).unwrap();
+        let incarnation = nz(3);
+        let handle = unsafe { carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
+
+        struct ScriptedPin {
+            identity: carrick_el1_abi::PortalRetainedData,
+            bytes: Vec<u8>,
+        }
+        impl crate::user_transfer::TransferPin for ScriptedPin {
+            fn identity(&self) -> carrick_el1_abi::PortalRetainedData {
+                self.identity
+            }
+            fn copy(
+                &mut self,
+                request: carrick_el1_abi::PortalCopyRequest<'_>,
+                bytes: &mut [u8],
+            ) -> bool {
+                let off = (request.request().selected.ipa & 0xfff) as usize;
+                bytes.copy_from_slice(&self.bytes[off..off + bytes.len()]);
+                true
+            }
+            fn copy_out(
+                &mut self,
+                _: carrick_el1_abi::PortalCopyRequest<'_>,
+                _: &[u8],
+            ) -> bool {
+                false
+            }
+        }
+
+        struct ScriptedCustody {
+            carrier: core::num::NonZeroU64,
+            pages: Arc<Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>,
+        }
+        impl crate::user_transfer::TransferCustody for ScriptedCustody {
+            type Pin = Box<dyn crate::user_transfer::TransferPin>;
+            fn carrier(&self) -> core::num::NonZeroU64 {
+                self.carrier
+            }
+            fn prepare(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("no grant expected")
+            }
+            fn publish_executable(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_core_abi::PortalExecutablePublication,
+            ) -> bool {
+                false
+            }
+            fn refill_cow(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<bool, TrapError> {
+                Ok(false)
+            }
+            fn retain(
+                &self,
+                selected: carrick_el1_abi::PortalSelectedData,
+                _len: usize,
+                _intent: carrick_el1_abi::PortalTransferIntent,
+            ) -> Result<Option<Self::Pin>, TrapError> {
+                let page = selected.ipa & !0xfff;
+                let bytes = self
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .get(&page)
+                    .cloned()
+                    .expect("selected page backed");
+                Ok(Some(Box::new(ScriptedPin {
+                    identity: carrick_el1_abi::PortalRetainedData {
+                        record: core::num::NonZeroU64::new(page).unwrap(),
+                        vm_generation: core::num::NonZeroU64::new(1).unwrap(),
+                        owner: None,
+                    },
+                    bytes,
+                })))
+            }
+        }
+
+        struct ActiveCopy {
+            copy_ready: mpsc::Receiver<()>,
+            resume_copy: mpsc::Sender<()>,
+            handle: std::thread::JoinHandle<()>,
+        }
+        struct PortalCpu {
+            regs: Vec<(Reg, u64)>,
+            ttbr0: u64,
+            region_ptr: usize,
+            next_seq: u64,
+            suspend_once: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+            fault_pages: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+            active_copy: Option<ActiveCopy>,
+        }
+        impl Aarch64Vcpu for PortalCpu {
+            fn mailbox_slot(&self) -> Option<usize> {
+                Some(0)
+            }
+            fn get_reg(&self, r: Reg) -> Result<u64, TrapError> {
+                Ok(self
+                    .regs
+                    .iter()
+                    .find(|(reg, _)| *reg == r)
+                    .map_or(0, |(_, v)| *v))
+            }
+            fn set_reg(&mut self, r: Reg, v: u64) -> Result<(), TrapError> {
+                if let Some((_, slot)) = self.regs.iter_mut().find(|(reg, _)| *reg == r) {
+                    *slot = v;
+                } else {
+                    self.regs.push((r, v));
+                }
+                Ok(())
+            }
+            fn get_sys_reg(&self, _: SysReg) -> Result<u64, TrapError> {
+                Ok(self.ttbr0)
+            }
+            fn set_sys_reg(&mut self, _: SysReg, v: u64) -> Result<(), TrapError> {
+                self.ttbr0 = v;
+                Ok(())
+            }
+            fn get_vreg(&self, _: u32) -> Result<u128, TrapError> {
+                Ok(0)
+            }
+            fn set_vreg(&mut self, _: u32, _: u128) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn get_fpcr(&self) -> Result<u64, TrapError> {
+                Ok(0)
+            }
+            fn set_fpcr(&mut self, _: u64) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn get_fpsr(&self) -> Result<u64, TrapError> {
+                Ok(0)
+            }
+            fn set_fpsr(&mut self, _: u64) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn get_esr_el1(&self) -> Result<u64, TrapError> {
+                Ok(0)
+            }
+            fn get_far_el1(&self) -> Result<u64, TrapError> {
+                Ok(0)
+            }
+            fn snapshot(&self) -> Result<Aarch64VcpuSnapshot, TrapError> {
+                Ok(super::tests::sample())
+            }
+            fn restore(&mut self, _: &Aarch64VcpuSnapshot) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn kick(&self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn run(&mut self) -> Result<Aarch64Exit, TrapError> {
+                if let Some(active) = self.active_copy.take() {
+                    active.resume_copy.send(()).unwrap();
+                    active.handle.join().unwrap();
+                    return Ok(Aarch64Exit::MaintenanceDone);
+                }
+                let frame_va = self.get_reg(Reg::X(0))?;
+                let offset = frame_va
+                    .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
+                    .expect("frame in region");
+                let frame_ptr =
+                    (self.region_ptr + offset as usize) as *mut carrick_el1_abi::TrapFrame;
+                let mut frame = unsafe { frame_ptr.read_volatile() };
+                if frame.esr == carrick_el1_abi::MM_PORTAL_SELECT_ESR {
+                    let va = frame.x[4];
+                    let page = va & !0xfff;
+                    if self.suspend_once.lock().unwrap().remove(&page) {
+                        frame.x[0] = 11;
+                        frame.x[14] = 3;
+                        frame.x[16] = carrick_el1_abi::PortalWaitCause::Editor.encode();
+                        frame.x[17] = 19;
+                    } else if self.fault_pages.lock().unwrap().contains(&page) {
+                        frame.x[0] = 14;
+                    } else {
+                        self.next_seq += 1;
+                        frame.x[0] = 0;
+                        frame.x[8] = self.next_seq;
+                        frame.x[9] = 1;
+                        frame.x[10] = va;
+                        frame.x[15] = 0;
+                        frame.x[16] = 0;
+                    }
+                    unsafe { frame_ptr.write_volatile(frame) };
+                    return Ok(Aarch64Exit::MaintenanceDone);
+                }
+                assert_eq!(frame.esr, carrick_el1_abi::MM_PORTAL_SERVICE_ESR);
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let region_ptr = self.region_ptr;
+                let handle = std::thread::spawn(move || {
+                    let slots = unsafe {
+                        &*((region_ptr + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                            as *const carrick_el1_abi::MmPortalSlots)
+                    };
+                    let slot = slots.slot(0).expect("slot 0");
+                    let service = slot.claim().expect("claimed transfer");
+                    let copy_len = service.copy_len();
+                    let ok = service.copy_with(|| {
+                        ready_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    });
+                    assert!(ok, "copy_with must observe COPY_DONE");
+                    assert!(service.complete(copy_len, 0));
+                });
+                ready_rx.recv().unwrap();
+                self.active_copy = Some(ActiveCopy {
+                    copy_ready: ready_rx,
+                    resume_copy: resume_tx,
+                    handle,
+                });
+                Ok(Aarch64Exit::MaintenanceDone)
+            }
+        }
+        impl Drop for PortalCpu {
+            fn drop(&mut self) {
+                if let Some(active) = self.active_copy.take() {
+                    let _ = active.copy_ready;
+                    let _ = active.resume_copy.send(());
+                    let _ = active.handle.join();
+                }
+            }
+        }
+
+        struct PortalVm {
+            custody: Arc<ScriptedCustody>,
+        }
+        impl GuestVmBackend for PortalVm {
+            fn host_ptr(&self, _: u64, _: usize) -> Option<*mut u8> {
+                None
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("unexpected write_gpa")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for PortalVm {
+            type Vcpu = PortalCpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                None
+            }
+            fn owner_transfer_custody(
+                &self,
+            ) -> Option<Box<crate::user_transfer::ErasedPhysicalCustody>> {
+                struct SharedCustody(Arc<ScriptedCustody>);
+                impl crate::user_transfer::TransferCustody for SharedCustody {
+                    type Pin = Box<dyn crate::user_transfer::TransferPin>;
+                    fn carrier(&self) -> core::num::NonZeroU64 {
+                        self.0.carrier()
+                    }
+                    fn prepare(
+                        &self,
+                        target: crate::user_transfer::TransferTarget,
+                        window: carrick_el1_abi::PortalGrantWindow,
+                    ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                        self.0.prepare(target, window)
+                    }
+                    fn publish_executable(
+                        &self,
+                        target: crate::user_transfer::TransferTarget,
+                        request: carrick_core_abi::PortalExecutablePublication,
+                    ) -> bool {
+                        self.0.publish_executable(target, request)
+                    }
+                    fn refill_cow(
+                        &self,
+                        target: crate::user_transfer::TransferTarget,
+                        window: carrick_el1_abi::PortalGrantWindow,
+                    ) -> Result<bool, TrapError> {
+                        self.0.refill_cow(target, window)
+                    }
+                    fn retain(
+                        &self,
+                        selected: carrick_el1_abi::PortalSelectedData,
+                        len: usize,
+                        intent: carrick_el1_abi::PortalTransferIntent,
+                    ) -> Result<Option<Self::Pin>, TrapError> {
+                        self.0.retain(selected, len, intent)
+                    }
+                }
+                Some(Box::new(SharedCustody(Arc::clone(&self.custody))))
+            }
+            fn translated_read(&self, _: u64, _: u64, _: usize) -> Result<Vec<u8>, MemoryError> {
+                panic!("unused")
+            }
+            fn translated_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+                panic!("unused")
+            }
+            fn set_no_access(&mut self, _: u64, _: usize, _: bool) {}
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                panic!("unused")
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let buf1: u64 = 0x0040_0000;
+        let buf2: u64 = 0x0050_0000;
+        let buf3: u64 = 0x0060_0000;
+        let mut pages = std::collections::BTreeMap::new();
+        pages.insert(buf1, vec![b'A'; 4096]);
+        pages.insert(buf1 + 0x1000, vec![b'B'; 4096]);
+        pages.insert(buf2, vec![b'C'; 4096]);
+        pages.insert(buf2 + 0x1000, vec![b'D'; 4096]);
+        pages.insert(buf3, vec![b'E'; 4096]);
+        pages.insert(buf3 + 0x1000, vec![b'F'; 4096]);
+
+        let mut suspend_once = std::collections::BTreeSet::new();
+        suspend_once.insert(buf1 + 0x1000);
+        suspend_once.insert(buf2 + 0x1000);
+        suspend_once.insert(buf3 + 0x1000);
+        let mut fault_pages = std::collections::BTreeSet::new();
+        fault_pages.insert(buf3 + 0x2000);
+
+        let engine = Aarch64EngineCore::from_injected_task_only_backend(
+            PortalVm {
+                custody: Arc::new(ScriptedCustody {
+                    carrier,
+                    pages: Arc::new(Mutex::new(pages)),
+                }),
+            },
+            PortalCpu {
+                regs: Vec::new(),
+                ttbr0: 0x3000_0000,
+                region_ptr,
+                next_seq: 0,
+                suspend_once: Arc::new(Mutex::new(suspend_once)),
+                fault_pages: Arc::new(Mutex::new(fault_pages)),
+                active_copy: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_owner(handle),
+            None,
+            mm.raw(),
+            0,
+        );
+
+        // Two live writers both suspend on page 2 and are resumed out of order.
+        let s1 = match engine.read_bytes_prefix(buf1 + 3, 4093 + 64) {
+            Err(MemoryError::ReadSuspended(s)) => s,
+            other => panic!("writer 1 expected ReadSuspended, got {other:?}"),
+        };
+        let s2 = match engine.read_bytes_prefix(buf2 + 3, 4093 + 64) {
+            Err(MemoryError::ReadSuspended(s)) => s,
+            other => panic!("writer 2 expected ReadSuspended, got {other:?}"),
+        };
+        let mut want2 = vec![b'C'; 4093];
+        want2.extend(vec![b'D'; 64]);
+        let mut want1 = vec![b'A'; 4093];
+        want1.extend(vec![b'B'; 64]);
+        assert_eq!(engine.resume_read(s2.continuation).unwrap(), want2);
+        assert_eq!(engine.resume_read(s1.continuation).unwrap(), want1);
+
+        // Third writer suspends on page 2 and hits EFAULT on page 3 after resume:
+        // must return the exact 2-page readable prefix rather than EFAULT.
+        let s3 = match engine.read_bytes_prefix(buf3 + 3, 4093 + 4096 + 64) {
+            Err(MemoryError::ReadSuspended(s)) => s,
+            other => panic!("writer 3 expected ReadSuspended, got {other:?}"),
+        };
+        let mut want3 = vec![b'E'; 4093];
+        want3.extend(vec![b'F'; 4096]);
+        assert_eq!(engine.resume_read(s3.continuation).unwrap(), want3);
+    }
 }
