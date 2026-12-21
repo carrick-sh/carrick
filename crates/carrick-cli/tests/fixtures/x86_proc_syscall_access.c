@@ -1,6 +1,6 @@
-// Red-first witness for #4269 P0-1: /proc/<pid>/syscall enforces
-// ptrace-attach realcreds access (EACCES across uid boundary) and reports
-// mode 0400 owned by the target's euid:egid.
+// Witness for #4269 P0-1: /proc/<pid>/syscall enforces
+// PTRACE_MODE_ATTACH_FSCREDS access checking and reports mode 0400 owned by
+// the target's euid:egid.
 //
 // No libc: raw Linux x86_64 syscalls.
 // Prints `proc_syscall_access=ok\n` and exits 7 on success.
@@ -9,9 +9,12 @@
 //   91: child /proc/<ppid>/syscall was not EACCES
 //   92: child /proc/<ppid>/task/<ppid>/syscall was not EACCES
 //   93: statx on /proc/<ppid>/syscall failed or wrong mode/uid/gid
-//   94: statx or open/read on same-uid sibling /proc/<sib>/syscall failed
+//   94: statx or open/read on same-uid dumpable sibling /proc/<sib>/syscall failed
 //   95: /proc/self or /proc/thread-self or /proc/self/task/<tid>/syscall failed
 //   96: child or sibling setup/wait failed
+//   97: root without CAP_SYS_PTRACE check failed (expected read=-EPERM with DAC, open=-EACCES without DAC)
+//   98: same-uid non-dumpable sibling (PR_SET_DUMPABLE 0) failed (expected 0:0, open=-EACCES)
+//   99: setfsuid FSCREDS flip failed (expected read=-EPERM at fsuid=0, ok at fsuid=1000)
 
 typedef unsigned long u64;
 typedef unsigned int u32;
@@ -41,6 +44,9 @@ static i64 sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 #define NR_GETPPID 110
 #define NR_SETRESUID 117
 #define NR_SETRESGID 119
+#define NR_SETFSUID 122
+#define NR_CAPGET 125
+#define NR_CAPSET 126
 #define NR_PRCTL 157
 #define NR_GETTID 186
 #define NR_EXIT_GROUP 231
@@ -50,11 +56,27 @@ static i64 sc(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 
 #define AT_FDCWD ((u64)-100L)
 #define O_RDONLY 0
+#define EPERM 1
 #define EACCES 13
 #define PR_SET_DUMPABLE 4
 #define STATX_BASIC_STATS 0x7ffU
+#define LINUX_CAPABILITY_VERSION_3 0x20080522U
+#define CAP_DAC_OVERRIDE_BIT (1U << 1)
+#define CAP_DAC_READ_SEARCH_BIT (1U << 2)
+#define CAP_SYS_PTRACE_BIT (1U << 19)
 #define TEST_UID 1000U
 #define TEST_GID 1000U
+
+struct cap_header {
+    u32 version;
+    int pid;
+};
+
+struct cap_data {
+    u32 effective;
+    u32 permitted;
+    u32 inheritable;
+};
 
 static void write_str(const char *s) {
     u64 len = 0;
@@ -182,6 +204,59 @@ static int drop_to_user(void) {
     return 1;
 }
 
+static int drop_effective_caps(u32 mask) {
+    struct cap_header hdr;
+    struct cap_data data[2];
+    hdr.version = LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    for (int i = 0; i < 2; i++) {
+        data[i].effective = 0;
+        data[i].permitted = 0;
+        data[i].inheritable = 0;
+    }
+    i64 rc = sc(NR_CAPGET, (u64)&hdr, (u64)data, 0, 0, 0, 0);
+    if (rc != 0) {
+        write_kv("capget_rc=", rc);
+        return 0;
+    }
+    data[0].effective &= ~mask;
+    rc = sc(NR_CAPSET, (u64)&hdr, (u64)data, 0, 0, 0, 0);
+    if (rc != 0) {
+        write_kv("capset_rc=", rc);
+        return 0;
+    }
+    return 1;
+}
+
+static int expect_read_eperm(const char *path, const char *tag) {
+    i64 fd = sc(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) {
+        write_str(tag);
+        write_kv("_open=", fd);
+        return 0;
+    }
+    char buf[192];
+    i64 n = sc(NR_READ, (u64)fd, (u64)buf, sizeof(buf) - 1, 0, 0, 0);
+    (void)sc(NR_CLOSE, (u64)fd, 0, 0, 0, 0, 0);
+    if (n != -EPERM) {
+        write_str(tag);
+        write_kv("_read=", n);
+        return 0;
+    }
+    return 1;
+}
+
+static int expect_open_eacces(const char *path, const char *tag) {
+    i64 fd = sc(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0, 0, 0);
+    if (fd != -EACCES) {
+        write_str(tag);
+        write_kv("=", fd);
+        if (fd >= 0) (void)sc(NR_CLOSE, (u64)fd, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
 static int wait_child_exit_zero(i64 pid) {
     int status = 0;
     i64 w = sc(NR_WAIT4, (u64)pid, (u64)&status, 0, 0, 0, 0);
@@ -196,9 +271,183 @@ static int wait_child_exit_zero(i64 pid) {
     return 1;
 }
 
+static int wait_child_exact_exit(i64 pid, int *exit_code_out) {
+    int status = 0;
+    i64 w = sc(NR_WAIT4, (u64)pid, (u64)&status, 0, 0, 0, 0);
+    if (w != pid) {
+        write_kv("wait_rc=", w);
+        return 0;
+    }
+    if ((status & 0x7f) != 0) {
+        write_kv("child_sig_status=", (i64)status);
+        return 0;
+    }
+    *exit_code_out = (status >> 8) & 0xff;
+    return 1;
+}
+
+static int run_subchild(int (*body)(void)) {
+    i64 pid = sc(NR_FORK, 0, 0, 0, 0, 0, 0);
+    if (pid < 0) {
+        write_kv("fork=", pid);
+        return 90;
+    }
+    if (pid == 0) {
+        (void)sc(NR_EXIT, (u64)body(), 0, 0, 0, 0, 0);
+    }
+    int code = 96;
+    if (!wait_child_exact_exit(pid, &code)) {
+        return 96;
+    }
+    return code;
+}
+
+static int g_sib_pid = 0;
+
+static int wait_sib_read_syscall(const char *path, const char *tag) {
+    char buf[192];
+    i64 open_rc = 0;
+    for (int tries = 0; tries < 50000; tries++) {
+        int n = read_proc_once(path, buf, sizeof(buf), &open_rc);
+        if (n < 0) {
+            write_str(tag);
+            write_kv("_open=", open_rc);
+            return 0;
+        }
+        if (starts_with(buf, "0 ")) {
+            return 1;
+        }
+        if (!starts_with(buf, "running\n")) {
+            write_str(tag);
+            write_str("_unexpected=");
+            write_str(buf);
+            return 0;
+        }
+        (void)sc(NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+    }
+    write_str(tag);
+    write_str("_stayed_running\n");
+    return 0;
+}
+
+static int case_root_without_cap_sys_ptrace(void) {
+    if (!drop_effective_caps(CAP_SYS_PTRACE_BIT)) {
+        return 96;
+    }
+    char path[96];
+    build_pid_path(path, g_sib_pid, "syscall");
+    if (!expect_read_eperm(path, "root_nocap_sib_syscall")) {
+        return 97;
+    }
+    build_pid_task_path(path, g_sib_pid, g_sib_pid, "syscall");
+    if (!expect_read_eperm(path, "root_nocap_sib_task_syscall")) {
+        return 97;
+    }
+    // Dropping DAC override/read_search as well makes open() itself fail EACCES.
+    if (!drop_effective_caps(CAP_DAC_OVERRIDE_BIT | CAP_DAC_READ_SEARCH_BIT)) {
+        return 96;
+    }
+    build_pid_path(path, g_sib_pid, "syscall");
+    if (!expect_open_eacces(path, "root_nodac_sib_syscall_open")) {
+        return 97;
+    }
+    return 0;
+}
+
+static int case_fscreds_setfsuid(void) {
+    if (sc(NR_SETRESGID, TEST_GID, TEST_GID, TEST_GID, 0, 0, 0) != 0) {
+        write_str("fscreds setresgid failed\n");
+        return 96;
+    }
+    if (!drop_effective_caps(CAP_SYS_PTRACE_BIT)) {
+        return 96;
+    }
+    char path[96];
+    char task_path[96];
+    char buf[192];
+    i64 open_rc = 0;
+    build_pid_path(path, g_sib_pid, "syscall");
+    build_pid_task_path(task_path, g_sib_pid, g_sib_pid, "syscall");
+
+    // With ruid=euid=suid=fsuid=0, DAC override, and no CAP_SYS_PTRACE: read() is EPERM.
+    if (!expect_read_eperm(path, "fscreds_before")) {
+        return 99;
+    }
+
+    // Flip only fsuid to 1000 (ruid=euid=suid remain 0): FSCREDS must allow.
+    i64 prev = sc(NR_SETFSUID, TEST_UID, 0, 0, 0, 0, 0);
+    if (prev != 0) {
+        write_kv("setfsuid_to_1000_prev=", prev);
+        return 99;
+    }
+    i64 cur = sc(NR_SETFSUID, (u64)-1L, 0, 0, 0, 0, 0);
+    if (cur != (i64)TEST_UID) {
+        write_kv("setfsuid_query_1000=", cur);
+        return 99;
+    }
+    if (!wait_sib_read_syscall(path, "fscreds_1000_sib_syscall")) {
+        return 99;
+    }
+    if (read_proc_once(task_path, buf, sizeof(buf), &open_rc) < 0) {
+        write_kv("fscreds_1000_sib_task_open=", open_rc);
+        return 99;
+    }
+
+    // Flip fsuid back to 0: FSCREDS must deny read() with EPERM again.
+    prev = sc(NR_SETFSUID, 0, 0, 0, 0, 0, 0);
+    if (prev != (i64)TEST_UID) {
+        write_kv("setfsuid_to_0_prev=", prev);
+        return 99;
+    }
+    cur = sc(NR_SETFSUID, (u64)-1L, 0, 0, 0, 0, 0);
+    if (cur != 0) {
+        write_kv("setfsuid_query_0=", cur);
+        return 99;
+    }
+    if (!expect_read_eperm(path, "fscreds_after_reset")) {
+        return 99;
+    }
+    return 0;
+}
+
+static int case_same_uid_nondumpable(void) {
+    if (!drop_to_user()) {
+        write_str("nondump drop_to_user failed\n");
+        return 96;
+    }
+    char path[96];
+    // On Linux 6.12, PR_SET_DUMPABLE 0 changes /proc/<pid>/syscall ownership to 0:0 (mode 0400).
+    build_pid_path(path, g_sib_pid, "syscall");
+    if (!check_statx_0400(path, 0, 0, "nondump_sib_syscall")) {
+        return 98;
+    }
+    if (!expect_open_eacces(path, "nondump_sib_syscall_open")) {
+        return 98;
+    }
+    build_pid_task_path(path, g_sib_pid, g_sib_pid, "syscall");
+    if (!expect_open_eacces(path, "nondump_sib_task_syscall_open")) {
+        return 98;
+    }
+    return 0;
+}
+
+static int case_root_nocap_nondumpable(void) {
+    if (!drop_effective_caps(CAP_SYS_PTRACE_BIT)) {
+        return 96;
+    }
+    char path[96];
+    build_pid_path(path, g_sib_pid, "syscall");
+    if (!expect_read_eperm(path, "root_nocap_nondump_sib_syscall")) {
+        return 98;
+    }
+    return 0;
+}
+
 void _start(void) {
-    int b_ready[2], b_release[2];
+    int b_ready[2], b_dump0[2], b_dump0_ack[2], b_release[2];
     if (sc(NR_PIPE2, (u64)b_ready, 0, 0, 0, 0, 0) != 0 ||
+        sc(NR_PIPE2, (u64)b_dump0, 0, 0, 0, 0, 0) != 0 ||
+        sc(NR_PIPE2, (u64)b_dump0_ack, 0, 0, 0, 0, 0) != 0 ||
         sc(NR_PIPE2, (u64)b_release, 0, 0, 0, 0, 0) != 0) {
         write_str("pipe2 failed\n");
         (void)sc(NR_EXIT_GROUP, 90, 0, 0, 0, 0, 0);
@@ -206,7 +455,8 @@ void _start(void) {
 
     int parent_pid = (int)sc(NR_GETPID, 0, 0, 0, 0, 0, 0);
 
-    // Sibling B drops to uid/gid 1000, marks dumpable, signals ready, blocks in read.
+    // Sibling B drops to uid/gid 1000, marks dumpable=1, signals ready, blocks in read,
+    // then on command marks dumpable=0, acks, and blocks in read until release.
     i64 sib_pid = sc(NR_FORK, 0, 0, 0, 0, 0, 0);
     if (sib_pid < 0) {
         write_kv("sib_fork=", sib_pid);
@@ -221,27 +471,51 @@ void _start(void) {
         if (sc(NR_WRITE, (u64)b_ready[1], (u64)&r, 1, 0, 0, 0) != 1) {
             (void)sc(NR_EXIT, 2, 0, 0, 0, 0, 0);
         }
+        char z = 0;
+        if (sc(NR_READ, (u64)b_dump0[0], (u64)&z, 1, 0, 0, 0) != 1) {
+            (void)sc(NR_EXIT, 3, 0, 0, 0, 0, 0);
+        }
+        if (sc(NR_PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0, 0) != 0) {
+            write_str("sib prctl dumpable=0 failed\n");
+            (void)sc(NR_EXIT, 4, 0, 0, 0, 0, 0);
+        }
+        char ack = '0';
+        if (sc(NR_WRITE, (u64)b_dump0_ack[1], (u64)&ack, 1, 0, 0, 0) != 1) {
+            (void)sc(NR_EXIT, 5, 0, 0, 0, 0, 0);
+        }
         char d = 0;
         if (sc(NR_READ, (u64)b_release[0], (u64)&d, 1, 0, 0, 0) != 1) {
-            (void)sc(NR_EXIT, 3, 0, 0, 0, 0, 0);
+            (void)sc(NR_EXIT, 6, 0, 0, 0, 0, 0);
         }
         (void)sc(NR_EXIT, 0, 0, 0, 0, 0, 0);
     }
+    g_sib_pid = (int)sib_pid;
 
-    // Child A drops to uid/gid 1000 and tests parent (uid 0), sibling B (uid 1000), and self.
+    char r = 0;
+    if (sc(NR_READ, (u64)b_ready[0], (u64)&r, 1, 0, 0, 0) != 1) {
+        write_str("parent ready read failed\n");
+        (void)sc(NR_EXIT_GROUP, 96, 0, 0, 0, 0, 0);
+    }
+
+    int fail_code = 0;
+
+    // Witness 1: root without CAP_SYS_PTRACE reading uid-1000 sibling -> EACCES.
+    fail_code = run_subchild(case_root_without_cap_sys_ptrace);
+    if (fail_code != 0) {
+        goto done;
+    }
+
+    // Witness 3 (existing): uid-1000 child tests parent EACCES, statx 0400, same-uid
+    // dumpable sibling allowed, and self/thread-self variants.
     i64 child_pid = sc(NR_FORK, 0, 0, 0, 0, 0, 0);
     if (child_pid < 0) {
         write_kv("child_fork=", child_pid);
-        (void)sc(NR_EXIT_GROUP, 90, 0, 0, 0, 0, 0);
+        fail_code = 90;
+        goto done;
     }
     if (child_pid == 0) {
         if (!drop_to_user()) {
             write_str("child drop_to_user failed\n");
-            (void)sc(NR_EXIT, 96, 0, 0, 0, 0, 0);
-        }
-        char r = 0;
-        if (sc(NR_READ, (u64)b_ready[0], (u64)&r, 1, 0, 0, 0) != 1) {
-            write_str("child ready read failed\n");
             (void)sc(NR_EXIT, 96, 0, 0, 0, 0, 0);
         }
 
@@ -251,19 +525,13 @@ void _start(void) {
 
         // 1. Parent /proc/<ppid>/syscall must be EACCES.
         build_pid_path(path, parent_pid, "syscall");
-        i64 fd = sc(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0, 0, 0);
-        if (fd != -EACCES) {
-            write_kv("parent_syscall_open=", fd);
-            if (fd >= 0) (void)sc(NR_CLOSE, (u64)fd, 0, 0, 0, 0, 0);
+        if (!expect_open_eacces(path, "parent_syscall_open")) {
             (void)sc(NR_EXIT, 91, 0, 0, 0, 0, 0);
         }
 
         // 2. Parent /proc/<ppid>/task/<ppid>/syscall must be EACCES.
         build_pid_task_path(path, parent_pid, parent_pid, "syscall");
-        fd = sc(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0, 0, 0);
-        if (fd != -EACCES) {
-            write_kv("parent_task_syscall_open=", fd);
-            if (fd >= 0) (void)sc(NR_CLOSE, (u64)fd, 0, 0, 0, 0, 0);
+        if (!expect_open_eacces(path, "parent_task_syscall_open")) {
             (void)sc(NR_EXIT, 92, 0, 0, 0, 0, 0);
         }
 
@@ -278,31 +546,11 @@ void _start(void) {
         if (!check_statx_0400(path, TEST_UID, TEST_GID, "sib_syscall")) {
             (void)sc(NR_EXIT, 94, 0, 0, 0, 0, 0);
         }
-        int saw_read = 0;
-        for (int tries = 0; tries < 50000; tries++) {
-            int n = read_proc_once(path, buf, sizeof(buf), &open_rc);
-            if (n < 0) {
-                write_kv("sib_syscall_open=", open_rc);
-                (void)sc(NR_EXIT, 94, 0, 0, 0, 0, 0);
-            }
-            if (starts_with(buf, "0 ")) {
-                saw_read = 1;
-                break;
-            }
-            if (!starts_with(buf, "running\n")) {
-                write_str("sib_syscall_unexpected=");
-                write_str(buf);
-                (void)sc(NR_EXIT, 94, 0, 0, 0, 0, 0);
-            }
-            (void)sc(NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
-        }
-        if (!saw_read) {
-            write_str("sib_syscall_stayed_running\n");
+        if (!wait_sib_read_syscall(path, "sib_syscall")) {
             (void)sc(NR_EXIT, 94, 0, 0, 0, 0, 0);
         }
         build_pid_task_path(path, (int)sib_pid, (int)sib_pid, "syscall");
-        int n_sib_task = read_proc_once(path, buf, sizeof(buf), &open_rc);
-        if (n_sib_task < 0) {
+        if (read_proc_once(path, buf, sizeof(buf), &open_rc) < 0) {
             write_kv("sib_task_syscall_open=", open_rc);
             (void)sc(NR_EXIT, 94, 0, 0, 0, 0, 0);
         }
@@ -326,16 +574,56 @@ void _start(void) {
             (void)sc(NR_EXIT, 95, 0, 0, 0, 0, 0);
         }
 
-        char d = 'D';
-        (void)sc(NR_WRITE, (u64)b_release[1], (u64)&d, 1, 0, 0, 0);
         (void)sc(NR_EXIT, 0, 0, 0, 0, 0, 0);
     }
 
-    int ok_a = wait_child_exit_zero(child_pid);
-    char d = 'D';
-    (void)sc(NR_WRITE, (u64)b_release[1], (u64)&d, 1, 0, 0, 0);
+    if (!wait_child_exact_exit(child_pid, &fail_code)) {
+        fail_code = 96;
+        goto done;
+    }
+    if (fail_code != 0) {
+        goto done;
+    }
+
+    // Witness 4: setfsuid flips FSCREDS verdict without changing ruid/euid/suid.
+    fail_code = run_subchild(case_fscreds_setfsuid);
+    if (fail_code != 0) {
+        goto done;
+    }
+
+    // Switch sibling B to non-dumpable (PR_SET_DUMPABLE 0).
+    char z = 'Z';
+    if (sc(NR_WRITE, (u64)b_dump0[1], (u64)&z, 1, 0, 0, 0) != 1) {
+        write_str("parent dump0 write failed\n");
+        fail_code = 96;
+        goto done;
+    }
+    char ack = 0;
+    if (sc(NR_READ, (u64)b_dump0_ack[0], (u64)&ack, 1, 0, 0, 0) != 1) {
+        write_str("parent dump0 ack read failed\n");
+        fail_code = 96;
+        goto done;
+    }
+
+    // Witness 2: same-uid caller reading non-dumpable sibling -> 0:0, open EACCES;
+    // root without CAP_SYS_PTRACE (with DAC override) -> read EPERM.
+    fail_code = run_subchild(case_same_uid_nondumpable);
+    if (fail_code == 0) {
+        fail_code = run_subchild(case_root_nocap_nondumpable);
+    }
+
+done:
+    {
+        char z2 = 'Z';
+        (void)sc(NR_WRITE, (u64)b_dump0[1], (u64)&z2, 1, 0, 0, 0);
+        char d = 'D';
+        (void)sc(NR_WRITE, (u64)b_release[1], (u64)&d, 1, 0, 0, 0);
+    }
     int ok_b = wait_child_exit_zero(sib_pid);
-    if (!ok_a || !ok_b) {
+    if (fail_code != 0) {
+        (void)sc(NR_EXIT_GROUP, (u64)fail_code, 0, 0, 0, 0, 0);
+    }
+    if (!ok_b) {
         (void)sc(NR_EXIT_GROUP, 96, 0, 0, 0, 0, 0);
     }
     write_str("proc_syscall_access=ok\n");
