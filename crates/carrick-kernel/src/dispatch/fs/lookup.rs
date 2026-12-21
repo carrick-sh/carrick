@@ -459,11 +459,10 @@ impl<'a> FsView<'a> {
                     // a caller task (`open_needs_caller_task`, #3834).
                     super::open::OpenSink::Native(native) => {
                         if crate::vfs::may_be_synthetic_virtual_path(&resolved)
-                            && self
-                                .fs
-                                .vfs_mounts
-                                .resolve(&resolved)
-                                .is_none_or(|m| m.vfs.open_needs_caller_task(&m.full_path))
+                            && self.fs.vfs_mounts.resolve(&resolved).is_none_or(|m| {
+                                m.vfs.open_needs_caller_task(&m.full_path)
+                                    && !m.vfs.open_with_native_zone(&m.full_path)
+                            })
                         {
                             return Ok(PathLookup {
                                 resolved_path: resolved,

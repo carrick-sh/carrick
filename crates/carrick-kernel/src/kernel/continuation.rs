@@ -2238,6 +2238,11 @@ impl BlockedContinuation {
         }
     }
 
+    /// The syscall request that originated this blocked continuation, if any.
+    pub fn syscall_request(&self) -> Option<SyscallRequest> {
+        self.state().authority.syscall().map(SyscallFrame::request)
+    }
+
     pub(crate) fn state(&self) -> &ContinuationState {
         match self {
             Self::ZoneFutexWait(state)

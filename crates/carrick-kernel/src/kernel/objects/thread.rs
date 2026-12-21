@@ -589,6 +589,30 @@ fn cancel_continuation_slot(
     }
 }
 
+/// Extract typed `(sp, pc)` guest virtual addresses from a parked host CPU
+/// snapshot. On AArch64 while blocked in a syscall, `pc` may sit at EL1 while
+/// `elr_el1` (or `pending_resume_pc`) retains the EL0 return address.
+fn guest_cpu_sp_pc(
+    cpu: &GuestCpuState,
+    in_syscall: bool,
+) -> (carrick_guest_mem::GuestVa, carrick_guest_mem::GuestVa) {
+    use carrick_guest_mem::GuestVa;
+    match cpu {
+        GuestCpuState::X86_64V1(state) => (GuestVa::new(state.rsp()), GuestVa::new(state.rip())),
+        GuestCpuState::Aarch64V1(state) => {
+            let pc = if in_syscall {
+                state
+                    .pending_resume_pc
+                    .or((state.elr_el1 != 0).then_some(state.elr_el1))
+                    .unwrap_or(state.pc)
+            } else {
+                state.pending_resume_pc.unwrap_or(state.pc)
+            };
+            (GuestVa::new(state.sp_el0), GuestVa::new(pc))
+        }
+    }
+}
+
 impl ThreadExecutionRecord {
     const fn uninitialized() -> Self {
         Self {
@@ -1494,6 +1518,96 @@ impl Thread {
             _ => None,
         };
         zone.or(base)
+    }
+
+    /// Authoritative `/proc/<pid>/task/<tid>/syscall` observation for this
+    /// thread, keyed on `self.key` (tid + serial) and `RecordRef` incarnation.
+    /// Copies state out from under `self.execution` before probing any zone
+    /// wait queue so no execution lock is held across zone locking.
+    pub fn proc_syscall(
+        &self,
+        kernel: &crate::kernel::Kernel,
+        task: &Task,
+    ) -> Option<carrick_vfs::SyntheticProcSyscall> {
+        use carrick_abi::NativeNr;
+        use carrick_guest_mem::GuestVa;
+        use carrick_sched_core::ZoneSyscallObservation;
+        use carrick_vfs::SyntheticProcSyscall;
+
+        let (exec_state, cont_syscall, zone_record, cpu_sp_pc) = {
+            let execution = self.execution.lock();
+            let in_syscall = matches!(execution.state, ThreadExecutionState::Blocked { .. });
+            let cont_syscall = execution
+                .blocked_continuation
+                .as_ref()
+                .and_then(|continuation| continuation.syscall_request());
+            let zone_record = execution
+                .native_record_wait
+                .map(|wait| wait.0)
+                .or_else(|| {
+                    execution
+                        .blocked_continuation
+                        .as_ref()
+                        .and_then(|continuation| continuation.zone_wait())
+                        .map(|wait| wait.record)
+                })
+                .or_else(|| self.control_slot().zone_record());
+            let cpu_sp_pc = execution
+                .task_state
+                .as_ref()
+                .map(|state| guest_cpu_sp_pc(&state.cpu, in_syscall));
+            (execution.state, cont_syscall, zone_record, cpu_sp_pc)
+        };
+
+        if matches!(
+            exec_state,
+            ThreadExecutionState::Exited { .. } | ThreadExecutionState::Failed { .. }
+        ) {
+            return None;
+        }
+
+        if let Some(record) = zone_record {
+            match crate::el1_zone::thread_syscall_by_record(kernel, record, self.key) {
+                ZoneSyscallObservation::Parked(regs) => {
+                    return Some(SyntheticProcSyscall::Blocked {
+                        number: NativeNr(regs.number),
+                        args: regs.args,
+                        sp: GuestVa::new(regs.sp),
+                        pc: GuestVa::new(regs.pc),
+                    });
+                }
+                ZoneSyscallObservation::Running => return Some(SyntheticProcSyscall::Running),
+                ZoneSyscallObservation::ParkedUnavailable
+                | ZoneSyscallObservation::HostOwned { .. }
+                | ZoneSyscallObservation::NotFound => {}
+            }
+        }
+
+        if matches!(exec_state, ThreadExecutionState::Blocked { .. })
+            && let Some(request) = cont_syscall
+        {
+            let sp = request
+                .current_guest_sp
+                .map(GuestVa::new)
+                .or_else(|| cpu_sp_pc.map(|(sp, _)| sp))
+                .unwrap_or(GuestVa::new(0));
+            let pc = cpu_sp_pc.map(|(_, pc)| pc).unwrap_or(GuestVa::new(0));
+            return Some(SyntheticProcSyscall::Blocked {
+                number: request.native_number,
+                args: request.args.0,
+                sp,
+                pc,
+            });
+        }
+
+        let (sp, pc) = cpu_sp_pc.unwrap_or((GuestVa::new(0), GuestVa::new(0)));
+        if task.is_job_control_stopped()
+            || matches!(exec_state, ThreadExecutionState::Blocked { .. })
+        {
+            return Some(SyntheticProcSyscall::NotInSyscall { sp, pc });
+        }
+
+        Some(SyntheticProcSyscall::Running)
     }
 
     /// Decide one exact scheduler wake while holding only this thread's

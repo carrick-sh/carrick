@@ -825,6 +825,27 @@ pub struct SyntheticProcThread {
     pub cpus_allowed: carrick_hal::CpuAffinity,
 }
 
+/// One thread's `/proc/<pid>/task/<tid>/syscall` snapshot (proc(5)).
+///
+/// The syscall number is the guest ISA's native number (`NativeNr`, printed in
+/// decimal per proc(5) and Linux 6.12); the stack pointer and program counter
+/// are typed guest virtual addresses (`GuestVa`, printed in `0x`-prefixed
+/// lowercase hex).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticProcSyscall {
+    Running,
+    Blocked {
+        number: carrick_abi::NativeNr,
+        args: [u64; 6],
+        sp: carrick_guest_mem::GuestVa,
+        pc: carrick_guest_mem::GuestVa,
+    },
+    NotInSyscall {
+        sp: carrick_guest_mem::GuestVa,
+        pc: carrick_guest_mem::GuestVa,
+    },
+}
+
 /// One LIVE Linux process other than the reader, rendered by the in-process
 /// HVPatch `/proc` view — the sibling of [`SyntheticProcZombie`], covering the
 /// interval before a process exits.
@@ -922,6 +943,8 @@ pub struct OpenContext<'a> {
     pub processes: LazyField<'a, Option<Cow<'a, [SyntheticProcProcess]>>>,
     /// Exact record named by this open's `/proc/<pid>` component, if any.
     pub target_process: LazyField<'a, Option<SyntheticProcRecord>>,
+    /// Exact `/proc/.../syscall` snapshot for the thread named by this open, if any.
+    pub target_syscall: LazyField<'a, Option<SyntheticProcSyscall>>,
     pub threads: LazyField<'a, Option<Cow<'a, [SyntheticProcThread]>>>,
     pub zombies: LazyField<'a, Option<Cow<'a, [SyntheticProcZombie]>>>,
     pub sysvipc_shm: LazyField<'a, Option<Cow<'a, str>>>,
@@ -999,6 +1022,12 @@ impl<'a> OpenContext<'a> {
     /// means an exact lookup ran and proved the requested PID absent.
     pub fn target_process_lookup(&self) -> Option<Option<&SyntheticProcRecord>> {
         self.target_process.get().map(Option::as_ref)
+    }
+
+    /// `None` means this context has no lazy syscall snapshot provider;
+    /// `Some(None)` means the provider ran and proved the thread absent.
+    pub fn target_syscall_lookup(&self) -> Option<Option<&SyntheticProcSyscall>> {
+        self.target_syscall.get().map(Option::as_ref)
     }
 
     pub fn threads(&self) -> Option<&[SyntheticProcThread]> {
@@ -1180,6 +1209,14 @@ pub trait Vfs: Send + Sync {
     /// ring-owned (native) process's open refuses such a path before the
     /// mount acts, rather than open it under another task's identity.
     fn open_needs_caller_task(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// True for narrow `/proc` per-thread files (`syscall` and `stat`) that a
+    /// ring-owned (`OpenSink::Native`) open can serve directly from the
+    /// carrier's zone tables and kernel graph without exposing task-private
+    /// files like `/proc/self/status` (#3834).
+    fn open_with_native_zone(&self, _path: &str) -> bool {
         false
     }
 

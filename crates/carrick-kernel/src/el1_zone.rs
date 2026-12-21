@@ -1280,6 +1280,269 @@ fn thread_record_runs_in(
     }
 }
 
+/// Read `key`'s exact zone execution/syscall state from the ARM global zone
+/// or the x86 carrier-scoped zone. Contention (`Busy`) yields and re-probes
+/// while holding no locks, so `/proc/.../syscall` never returns an errno or
+/// partial line under lock contention.
+pub(crate) fn thread_syscall_by_record(
+    kernel: &crate::kernel::Kernel,
+    record: RecordRef,
+    key: crate::kernel::ThreadKey,
+) -> carrick_sched_core::ZoneSyscallObservation {
+    let tid = carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw();
+    let serial = Some(key.serial.raw());
+    if let Some(zone) = zone_tables() {
+        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
+            &HostLockWait,
+            || {
+                zone.record_syscall_observation(record, tid, serial, &HostLockWait, &|owned| {
+                    complete_object_wake(owned.zone(), owned);
+                })
+            },
+        );
+    }
+    if let Some(carrier) = kernel.carrier_zone() {
+        let wait = CarrierLockWait(carrier.as_ref());
+        return retry_zone_observation(&wait, || {
+            carrier
+                .zone()
+                .record_syscall_observation(record, tid, serial, &wait, &|owned| {
+                    complete_carrier_object_wake(carrier.as_ref(), owned);
+                })
+        });
+    }
+    carrick_sched_core::ZoneSyscallObservation::NotFound
+}
+
+/// Read `tid`'s exact zone execution/syscall state from the ARM global zone
+/// or the x86 carrier-scoped zone (preferring `owner`'s carrier zone when
+/// present). Contention yields and re-probes while holding no locks.
+pub(crate) fn thread_syscall_by_tid(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    tid: u64,
+    expected_serial: Option<u64>,
+) -> carrick_sched_core::ZoneSyscallObservation {
+    if let Some(zone) = zone_tables() {
+        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
+            &HostLockWait,
+            || {
+                zone.thread_syscall_by_tid(tid, expected_serial, &HostLockWait, &|owned| {
+                    complete_object_wake(owned.zone(), owned);
+                })
+            },
+        );
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone());
+    if let Some(carrier) = carrier {
+        let wait = CarrierLockWait(carrier.as_ref());
+        return retry_zone_observation(&wait, || {
+            carrier
+                .zone()
+                .thread_syscall_by_tid(tid, expected_serial, &wait, &|owned| {
+                    complete_carrier_object_wake(carrier.as_ref(), owned);
+                })
+        });
+    }
+    carrick_sched_core::ZoneSyscallObservation::NotFound
+}
+
+/// Read an authenticated zone record's exact syscall/execution state directly
+/// by `RecordRef`, preferring `owner`'s carrier zone on x86 and falling back to
+/// the process-global ARM zone.
+pub(crate) fn thread_syscall_by_zone_record(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    record: RecordRef,
+    tid: u64,
+    expected_serial: Option<u64>,
+) -> carrick_sched_core::ZoneSyscallObservation {
+    if let Some(zone) = zone_tables() {
+        return retry_zone_observation::<carrick_el1_abi::Aarch64ParkedContext>(
+            &HostLockWait,
+            || {
+                zone.record_syscall_observation(
+                    record,
+                    tid,
+                    expected_serial,
+                    &HostLockWait,
+                    &|owned| {
+                        complete_object_wake(owned.zone(), owned);
+                    },
+                )
+            },
+        );
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone());
+    if let Some(carrier) = carrier {
+        let wait = CarrierLockWait(carrier.as_ref());
+        return retry_zone_observation(&wait, || {
+            carrier.zone().record_syscall_observation(
+                record,
+                tid,
+                expected_serial,
+                &wait,
+                &|owned| {
+                    complete_carrier_object_wake(carrier.as_ref(), owned);
+                },
+            )
+        });
+    }
+    carrick_sched_core::ZoneSyscallObservation::NotFound
+}
+
+/// Resolve the authenticated live identity and guest-visible IDs of `record`.
+/// Uses `owner`'s carrier-scoped zone (or `kernel.carrier_zone()`) when bound;
+/// returns `None` if no carrier retains a supervisor metadata resolver.
+pub(crate) fn record_visible_match(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    record: RecordRef,
+) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
+    if zone_tables().is_some() {
+        return None;
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone())?;
+    carrier
+        .zone()
+        .record_namespace_match(record, |control_slot, lifecycle_page| {
+            carrier.record_namespace_ids(control_slot, lifecycle_page)
+        })
+}
+
+/// Find a live zone record matching `visible_tid` (optionally restricted to
+/// `required_mm`) using the carrier's supervisor metadata mapping.
+pub(crate) fn find_record_by_visible_tid(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    visible_tid: u32,
+    required_mm: Option<u64>,
+    prefer_leader: bool,
+) -> Option<carrick_sched_core::ZoneNamespaceMatch> {
+    if zone_tables().is_some() {
+        return None;
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone())?;
+    carrier.zone().find_record_by_namespace_member(
+        visible_tid,
+        required_mm,
+        prefer_leader,
+        |control_slot, lifecycle_page| carrier.record_namespace_ids(control_slot, lifecycle_page),
+    )
+}
+
+/// Collect the sorted, deduplicated guest-visible TIDs of all live zone
+/// records sharing `mm`.
+pub(crate) fn mm_visible_tids(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    mm: u64,
+) -> Vec<u32> {
+    let mut tids = Vec::new();
+    if zone_tables().is_none()
+        && let Some(carrier) = owner
+            .and_then(|owner| owner.carrier_zone())
+            .or_else(|| kernel.carrier_zone())
+    {
+        carrier.zone().for_each_mm_namespace_id(
+            mm,
+            |control_slot, lifecycle_page| {
+                carrier.record_namespace_ids(control_slot, lifecycle_page)
+            },
+            |matched| tids.push(matched.member.get()),
+        );
+    }
+    tids.sort_unstable();
+    tids.dedup();
+    tids
+}
+
+/// Resolve the Linux TID recorded on `record` in whichever zone owns it.
+pub(crate) fn record_tid(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    record: RecordRef,
+) -> Option<u32> {
+    if let Some(zone) = zone_tables() {
+        let rec = zone.live(record)?;
+        return u32::try_from(rec.identity().tid).ok().filter(|&id| id != 0);
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone())?;
+    let rec = carrier.zone().live(record)?;
+    u32::try_from(rec.identity().tid).ok().filter(|&id| id != 0)
+}
+
+/// Check whether two live zone TIDs belong to the same address space (used to
+/// validate `/proc/<pid>/task/<tid>/...` pairs for ring-owned processes).
+pub(crate) fn records_share_mm(
+    kernel: &crate::kernel::Kernel,
+    owner: Option<&crate::el1_ipc::HostIpc>,
+    pid: u64,
+    tid: u64,
+) -> bool {
+    if pid == tid {
+        return true;
+    }
+    fn mm_of<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        zone: &carrick_sched_core::ZoneTables<C>,
+        tid: u64,
+    ) -> Option<u64> {
+        for raw in 1..carrick_sched_core::ZONE_RECORDS as u32 {
+            let id = carrick_el1_abi::RecordId::from_raw(raw)?;
+            let rec = zone.record(id);
+            let claim = rec.claim();
+            if claim == carrick_el1_abi::Claim::Free
+                || matches!(claim, carrick_el1_abi::Claim::Retiring { .. })
+            {
+                continue;
+            }
+            let identity = rec.identity();
+            if identity.tid == tid && identity.serial != 0 {
+                return (identity.mm != 0).then_some(identity.mm);
+            }
+        }
+        None
+    }
+    if let Some(zone) = zone_tables() {
+        return mm_of(zone, pid).is_some_and(|mm| mm_of(zone, tid) == Some(mm));
+    }
+    let carrier = owner
+        .and_then(|owner| owner.carrier_zone())
+        .or_else(|| kernel.carrier_zone());
+    carrier.is_some_and(|carrier| {
+        mm_of(carrier.zone(), pid).is_some_and(|mm| mm_of(carrier.zone(), tid) == Some(mm))
+    })
+}
+
+fn retry_zone_observation<C: Copy + Send + Sync + zerocopy::FromZeros>(
+    wait: &impl LockWait<C>,
+    mut probe: impl FnMut() -> Result<
+        carrick_sched_core::ZoneSyscallObservation,
+        carrick_sched_core::ParkedSnapshotBusy,
+    >,
+) -> carrick_sched_core::ZoneSyscallObservation {
+    let mut attempt = 0u32;
+    loop {
+        match probe() {
+            Ok(observation) => return observation,
+            Err(carrick_sched_core::ParkedSnapshotBusy) => {
+                let _ = wait.wait(attempt);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// The kernel thread a record names.
 pub fn thread_key_of(record: RecordRef) -> Option<crate::kernel::ThreadKey> {
     let zone = zone().or_else(zone_tables)?;

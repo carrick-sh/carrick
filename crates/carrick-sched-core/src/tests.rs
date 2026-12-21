@@ -192,6 +192,45 @@ fn parked_census_refuses_a_busy_bucket_without_claiming_the_record() {
     assert!(zone.parked_futex_snapshot(reference).is_none());
 }
 
+#[test]
+fn parked_futex_snapshot_with_wait_reports_sp_pc_and_busy_then_success() {
+    let zone = zone();
+    let address = 0x7000;
+    let record = zone.alloc_record(identity(41)).unwrap();
+    let bucket = ZoneTables::bucket_of(MM, address);
+    let guard = zone.lock(bucket, &HostWait).unwrap();
+    // SAFETY: exclusively owned unpublished record before park publication.
+    unsafe {
+        let ctx = zone.record(record).ctx_mut();
+        ctx.x[8] = 98;
+        ctx.x[0] = address;
+        ctx.x[1] = 0x80;
+        ctx.x[2] = 0;
+        ctx.sp_el0 = 0x7fff_1230;
+        ctx.pc = 0x40_1000;
+    }
+    let seq = zone.next_seq(record);
+    zone.enqueue(&guard, record, seq, MM, address, u32::MAX, 0)
+        .unwrap();
+    zone.publish_park(record, seq);
+    let reference = zone.record_ref(record);
+
+    // Busy once while bucket lock is held, then success after unlock.
+    assert_eq!(
+        zone.parked_futex_snapshot_with_wait(reference, &BoundedSpin(0)),
+        Err(ParkedSnapshotBusy)
+    );
+    drop(guard);
+    let snap = zone
+        .parked_futex_snapshot_with_wait(reference, &BoundedSpin(0))
+        .expect("uncontended snapshot")
+        .expect("parked futex record");
+    assert_eq!(snap.registers.number, 98);
+    assert_eq!(snap.registers.args[0..3], [address, 0x80, 0]);
+    assert_eq!(snap.registers.sp, 0x7fff_1230);
+    assert_eq!(snap.registers.pc, 0x40_1000);
+}
+
 fn wake(zone: &ZoneTables, uaddr: u64, count: u32, waker: Waker) -> Vec<RecordId> {
     // An EL1 waker runs a thread of the process: its slot has the address
     // space installed.
@@ -4167,6 +4206,53 @@ mod ipc_wait {
         }
         guard.park(guard.snapshot(), record, token(tid)).unwrap();
         record
+    }
+
+    #[test]
+    fn parked_object_snapshot_with_wait_reports_sp_pc_and_busy_then_success() {
+        let zone = zone();
+        let key = key(7, 1);
+        zone.bind_object_wait(key, &HostWait, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let guard = zone
+            .object_wait(key, &HostWait, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        let record = zone.alloc_record(identity(77)).unwrap();
+        // SAFETY: newly allocated context before park publication.
+        unsafe {
+            let ctx = zone.record(record).ctx_mut();
+            ctx.x[8] = 63;
+            ctx.x[0] = 3;
+            ctx.x[1] = 0x5000;
+            ctx.x[2] = 1;
+            ctx.sp_el0 = 0x7fff_4560;
+            ctx.pc = 0x8040;
+        }
+        guard.park(guard.snapshot(), record, token(77)).unwrap();
+        let reference = zone.record_ref(record);
+
+        // Busy once while object-wait queue lock is held, then success after unlock.
+        assert_eq!(
+            zone.parked_object_snapshot_with_wait(reference, &BoundedSpin(0), &|owned| {
+                let _ = owned.into_parts();
+            }),
+            Err(ParkedSnapshotBusy)
+        );
+        drop(guard);
+        let regs = zone
+            .parked_object_snapshot_with_wait(reference, &BoundedSpin(0), &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("uncontended object snapshot")
+            .expect("parked object record");
+        assert_eq!(regs.number, 63);
+        assert_eq!(regs.args[0..3], [3, 0x5000, 1]);
+        assert_eq!(regs.sp, 0x7fff_4560);
+        assert_eq!(regs.pc, 0x8040);
     }
 
     fn notify(zone: &ZoneTables, key: ObjectWaitKey) -> (ObjectWakeReport, WakeEffects) {

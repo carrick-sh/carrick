@@ -86,6 +86,12 @@ pub struct KernelPodStorage {
     len: u64,
     physical: FrameGpa,
 }
+impl core::clone::Clone for KernelPodStorage {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl core::marker::Copy for KernelPodStorage {}
 impl KernelPodStorage {
     /// The global allocator admits exactly this ABI-declared aperture;
     /// physical bootstrap owns its private window at the matching offset.
@@ -758,6 +764,33 @@ pub fn held_cow_demand_for_test() -> (u64, u64) {
     editor_hold::held_cow()
 }
 
+/// Resolve a supervisor VA in retained CPL0 storage (root metadata, fork
+/// lifecycle reserve, or kernel pod storage) to its fixed guest-physical address.
+pub(super) fn supervisor_storage_physical(
+    kernel_pod_storage: &[KernelPodStorage],
+    has_lifecycle_reserve: bool,
+    address: KernelVa,
+    len: usize,
+    alignment: usize,
+) -> Option<FrameGpa> {
+    if len == 0 || alignment == 0 || !address.raw().is_multiple_of(alignment as u64) {
+        return None;
+    }
+    let end = address.raw().checked_add(u64::try_from(len).ok()?)?;
+    if address.raw() >= METADATA_VA && end <= METADATA_VA + META_LEN {
+        return Some(FrameGpa::new(META_GPA + address.raw() - METADATA_VA));
+    }
+    if has_lifecycle_reserve
+        && address.raw() >= FORK_LIFECYCLE_RESERVE_VA
+        && end <= FORK_LIFECYCLE_RESERVE_VA + FORK_LIFECYCLE_RESERVE_LEN
+    {
+        return Some(FrameGpa::new(
+            FORK_LIFECYCLE_RESERVE_GPA + address.raw() - FORK_LIFECYCLE_RESERVE_VA,
+        ));
+    }
+    kernel_pod_physical(kernel_pod_storage, address, len, alignment)
+}
+
 /// The carrier-scoped zone host IPC releases wake into (#2031). The zone
 /// and APIC routes live in guest RAM this sink retains; the host IPC owner
 /// delivers through it when no process-global zone serves.
@@ -765,6 +798,8 @@ struct CarrierZoneWakeSink<M: CarrierMemoryIo> {
     _ram: Arc<GuestRam>,
     zone: std::ptr::NonNull<X86Cpl0Zone>,
     routes: std::ptr::NonNull<PublishedApicIds>,
+    kernel_pod_storage: Vec<KernelPodStorage>,
+    has_lifecycle_reserve: bool,
     vm: Arc<M>,
     /// The first reschedule this carrier could not deliver since the host
     /// IPC owner last asked ([`carrick_sched_core::CarrierZoneWake::take_undelivered`]).
@@ -809,6 +844,47 @@ impl<M: CarrierMemoryIo> carrick_sched_core::CarrierZoneWake<carrick_sched_core:
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    fn record_namespace_ids(
+        &self,
+        control_slot: u64,
+        lifecycle_page: u64,
+    ) -> Option<carrick_sched_core::ZoneNamespaceIds> {
+        let control_gpa = supervisor_storage_physical(
+            &self.kernel_pod_storage,
+            self.has_lifecycle_reserve,
+            KernelVa::new(control_slot),
+            size_of::<ThreadControlSlot>(),
+            align_of::<ThreadControlSlot>(),
+        )?;
+        let control_ptr = self
+            ._ram
+            .host_ptr(control_gpa.raw(), size_of::<ThreadControlSlot>())?;
+        // SAFETY: `supervisor_storage_physical` verified alignment and bounds
+        // within retained supervisor storage inside `_ram`, and
+        // `ThreadControlSlot::visible_tid` performs only an acquire atomic load.
+        let member = unsafe { &*control_ptr.cast::<ThreadControlSlot>() }
+            .visible_tid()
+            .and_then(std::num::NonZeroU32::new)?;
+        let group = (lifecycle_page != 0)
+            .then(|| {
+                let page_gpa = supervisor_storage_physical(
+                    &self.kernel_pod_storage,
+                    self.has_lifecycle_reserve,
+                    KernelVa::new(lifecycle_page),
+                    size_of::<ThreadLifecyclePage>(),
+                    align_of::<ThreadLifecyclePage>(),
+                )?;
+                let page_ptr = self
+                    ._ram
+                    .host_ptr(page_gpa.raw(), size_of::<ThreadLifecyclePage>())?;
+                // SAFETY: as above; `root_identity` performs only an acquire atomic load.
+                unsafe { &*page_ptr.cast::<ThreadLifecyclePage>() }
+                    .root_identity()
+                    .map(|id| id.pid())
+            })
+            .flatten();
+        Some(carrick_sched_core::ZoneNamespaceIds { member, group })
+    }
 }
 
 impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
@@ -826,6 +902,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             _ram: Arc::clone(&self.ram),
             zone,
             routes,
+            kernel_pod_storage: self.kernel_pod_storage.clone(),
+            has_lifecycle_reserve: self.lifecycle_reserve_base.is_some(),
             vm: self._vm.clone_vm(),
             resched_fault: std::sync::Mutex::new(None),
         }))

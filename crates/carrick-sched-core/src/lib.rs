@@ -127,8 +127,31 @@ pub struct SavedSyscallRegisters {
     pub isa: carrick_guest_arch::GuestIsa,
     pub number: u64,
     pub args: [u64; 6],
+    pub sp: u64,
     pub pc: u64,
     pub lr: Option<u64>,
+}
+
+/// Contention encountered while reading a parked record's saved registers.
+/// Contention is transient ("not now"), never an absent thread or errno.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParkedSnapshotBusy;
+
+/// Point-in-time observation of one zone record's syscall/execution state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZoneSyscallObservation {
+    /// Record is `Claim::Parked` and its saved syscall registers were copied
+    /// under the owning wait queue's lock.
+    Parked(SavedSyscallRegisters),
+    /// Record is `Claim::Parked`, but carries no futex or object wait queue
+    /// whose lock authenticates a race-free register copy.
+    ParkedUnavailable,
+    /// Record is queued, held, or running in the zone.
+    Running,
+    /// Record is currently owned by the host (`Claim::Host` / `FirstEntryHost`).
+    HostOwned { serial: u64 },
+    /// No live zone record matched the requested identity.
+    NotFound,
 }
 
 /// Actual result of the compare that admitted the wait. The original address
@@ -230,6 +253,7 @@ impl CensusContext for ThreadCtx {
             args: [
                 self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5],
             ],
+            sp: self.sp_el0,
             pc: self.pc,
             lr: Some(self.x[30]),
         }
@@ -3819,6 +3843,25 @@ pub struct HostHandback {
     pub homeless: bool,
 }
 
+/// Namespace-scoped member and group identifiers read from a live zone
+/// record's retained supervisor `control_slot` and `lifecycle_page`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZoneNamespaceIds {
+    pub member: core::num::NonZeroU32,
+    pub group: Option<core::num::NonZeroU32>,
+}
+
+/// Authenticated live zone record matching a namespace member/group lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZoneNamespaceMatch {
+    pub reference: RecordRef,
+    pub tid: u64,
+    pub serial: u64,
+    pub mm: u64,
+    pub member: core::num::NonZeroU32,
+    pub group: Option<core::num::NonZeroU32>,
+}
+
 /// A carrier-scoped zone a host thread can wake into. A carrier whose zone
 /// lives in its own guest RAM (not the process-global tables) registers one
 /// with its host IPC owner, so host-side object releases (exit drains)
@@ -3833,6 +3876,16 @@ pub trait CarrierZoneWake<C: Copy + Send + Sync + zerocopy::FromZeros>: Send + S
     /// The wake's record stays queued, but a halted CPU only runs it if the
     /// interrupt arrives, so the owner of the release must surface this.
     fn take_undelivered(&self) -> Option<WakeUndelivered>;
+    /// Read the namespace `(member, group)` backed by a live zone record's
+    /// supervisor `control_slot` and `lifecycle_page`, if this carrier retains
+    /// direct host mappings for them.
+    fn record_namespace_ids(
+        &self,
+        _control_slot: u64,
+        _lifecycle_page: u64,
+    ) -> Option<ZoneNamespaceIds> {
+        None
+    }
 }
 
 /// A carrier reschedule the ISA mechanic could not deliver (for example a
@@ -9397,19 +9450,39 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     where
         C: CensusContext,
     {
-        let record = self.records.get(reference.id.raw() as usize)?;
+        self.parked_futex_snapshot_with_wait(reference, &BoundedSpin(1))
+            .ok()
+            .flatten()
+    }
+
+    /// Read the first futex entry and its saved registers under its bucket
+    /// lock, returning [`ParkedSnapshotBusy`] when the bucket lock is
+    /// contended so callers can re-probe instead of reporting absence.
+    pub fn parked_futex_snapshot_with_wait(
+        &self,
+        reference: RecordRef,
+        wait: &impl LockWait<C>,
+    ) -> Result<Option<ParkedFutexSnapshot>, ParkedSnapshotBusy>
+    where
+        C: CensusContext,
+    {
+        let Some(record) = self.records.get(reference.id.raw() as usize) else {
+            return Ok(None);
+        };
         let entry_id = record.first_entry.load(Ordering::Acquire);
         if entry_id == NIL || entry_id as usize >= ZONE_ENTRIES {
-            return None;
+            return Ok(None);
         }
         let entry = self.entry(entry_id);
         let bucket = entry.bucket.load(Ordering::Acquire) as usize;
         if bucket >= ZONE_BUCKETS {
-            return None;
+            return Ok(None);
         }
-        let _guard = self.lock(bucket, &BoundedSpin(1))?;
+        let Some(_guard) = self.lock(bucket, wait) else {
+            return Err(ParkedSnapshotBusy);
+        };
         let Claim::Parked { seq } = record.claim() else {
-            return None;
+            return Ok(None);
         };
         if record.incarnation() != reference.incarnation
             || record.first_entry.load(Ordering::Acquire) != entry_id
@@ -9417,7 +9490,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             || entry.seq.load(Ordering::Relaxed) != seq
             || entry.bucket.load(Ordering::Relaxed) as usize != bucket
         {
-            return None;
+            return Ok(None);
         }
         // SAFETY: the matching first entry remains linked under its bucket
         // lock. Guest wake/requeue needs that lock; a host transfer must unlink
@@ -9426,7 +9499,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // context writer until this guard drops. Copy only diagnostic
         // registers, without putting an ISA save area on the EL1 stack.
         let registers = unsafe { (&*record.ctx.get()).syscall_registers() };
-        Some(ParkedFutexSnapshot {
+        Ok(Some(ParkedFutexSnapshot {
             sequence: seq,
             mm: entry.mm.load(Ordering::Relaxed),
             scheduler_address: entry.uaddr.load(Ordering::Relaxed),
@@ -9434,7 +9507,228 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             deadline_ticks: record.deadline(),
             enrollment: self.futex_enrollments[entry_id as usize].load(),
             registers,
+        }))
+    }
+
+    /// Observe one authenticated zone record's syscall/execution state without
+    /// claiming or waking it. Returns [`ParkedSnapshotBusy`] when the
+    /// record is in a transient state or its wait-queue lock is contended.
+    pub fn record_syscall_observation(
+        &self,
+        reference: RecordRef,
+        expected_tid: u64,
+        expected_serial: Option<u64>,
+        wait: &impl LockWait<C>,
+        completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
+    ) -> Result<ZoneSyscallObservation, ParkedSnapshotBusy>
+    where
+        C: CensusContext,
+    {
+        let Some(rec) = self.records.get(reference.id.raw() as usize) else {
+            return Ok(ZoneSyscallObservation::NotFound);
+        };
+        let claim = rec.claim();
+        if claim == Claim::Free || rec.incarnation() != reference.incarnation {
+            return Ok(ZoneSyscallObservation::NotFound);
+        }
+        let identity = rec.identity();
+        if identity.tid != expected_tid
+            || identity.serial == 0
+            || expected_serial.is_some_and(|serial| identity.serial != serial)
+        {
+            return Ok(ZoneSyscallObservation::NotFound);
+        }
+        if rec.incarnation() != reference.incarnation {
+            return Ok(ZoneSyscallObservation::NotFound);
+        }
+        match claim {
+            Claim::Free | Claim::Retiring { .. } => Ok(ZoneSyscallObservation::NotFound),
+            Claim::Parked { .. } => {
+                if let Some(futex) = self.parked_futex_snapshot_with_wait(reference, wait)? {
+                    return Ok(ZoneSyscallObservation::Parked(futex.registers));
+                }
+                if let Some(regs) =
+                    self.parked_object_snapshot_with_wait(reference, wait, completion)?
+                {
+                    return Ok(ZoneSyscallObservation::Parked(regs));
+                }
+                if rec.incarnation() != reference.incarnation
+                    || !matches!(rec.claim(), Claim::Parked { .. })
+                {
+                    return Err(ParkedSnapshotBusy);
+                }
+                Ok(ZoneSyscallObservation::ParkedUnavailable)
+            }
+            Claim::Queued { .. }
+            | Claim::OnCpu { .. }
+            | Claim::OnCpuRequested { .. }
+            | Claim::Held { .. } => Ok(ZoneSyscallObservation::Running),
+            Claim::Host { .. } | Claim::FirstEntryHost { .. } => {
+                Ok(ZoneSyscallObservation::HostOwned {
+                    serial: identity.serial,
+                })
+            }
+            Claim::Transferring { .. } | Claim::Placing { .. } | Claim::Activating { .. } => {
+                Err(ParkedSnapshotBusy)
+            }
+        }
+    }
+
+    /// Resolve the authenticated live identity and namespace IDs of
+    /// `reference`, revalidating claim, incarnation, serial, and control slot
+    /// after reading the supervisor metadata.
+    pub fn record_namespace_match(
+        &self,
+        reference: RecordRef,
+        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
+    ) -> Option<ZoneNamespaceMatch> {
+        let rec = self.records.get(reference.id.raw() as usize)?;
+        let claim = rec.claim();
+        if claim == Claim::Free
+            || matches!(claim, Claim::Retiring { .. })
+            || rec.incarnation() != reference.incarnation
+        {
+            return None;
+        }
+        let identity = rec.identity();
+        if identity.serial == 0 || identity.control_slot == 0 {
+            return None;
+        }
+        let ids = namespace_ids(identity.control_slot, identity.lifecycle_page)?;
+        let post_claim = rec.claim();
+        if post_claim == Claim::Free
+            || matches!(post_claim, Claim::Retiring { .. })
+            || rec.incarnation() != reference.incarnation
+            || rec.identity().serial != identity.serial
+            || rec.identity().control_slot != identity.control_slot
+        {
+            return None;
+        }
+        Some(ZoneNamespaceMatch {
+            reference,
+            tid: identity.tid,
+            serial: identity.serial,
+            mm: identity.mm,
+            member: ids.member,
+            group: ids.group,
         })
+    }
+
+    /// Scan live zone records for namespace `member` (optionally constrained
+    /// to `required_mm`), authenticating each record across the supervisor
+    /// read. When `prefer_leader` is true, a record whose `member == group`
+    /// wins if multiple candidates existed.
+    pub fn find_record_by_namespace_member(
+        &self,
+        member: u32,
+        required_mm: Option<u64>,
+        prefer_leader: bool,
+        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
+    ) -> Option<ZoneNamespaceMatch> {
+        if member == 0 {
+            return None;
+        }
+        let mut fallback = None;
+        for raw in 1..ZONE_RECORDS as u32 {
+            let Some(id) = RecordId::from_raw(raw) else {
+                continue;
+            };
+            let rec = self.record(id);
+            let claim = rec.claim();
+            if claim == Claim::Free || matches!(claim, Claim::Retiring { .. }) {
+                continue;
+            }
+            let identity = rec.identity();
+            if identity.serial == 0
+                || identity.control_slot == 0
+                || required_mm.is_some_and(|mm| identity.mm != mm)
+            {
+                continue;
+            }
+            let reference = self.record_ref(id);
+            let Some(matched) = self.record_namespace_match(reference, &namespace_ids) else {
+                continue;
+            };
+            if matched.member.get() != member {
+                continue;
+            }
+            if !prefer_leader || matched.group == Some(matched.member) {
+                return Some(matched);
+            }
+            if fallback.is_none() {
+                fallback = Some(matched);
+            }
+        }
+        fallback
+    }
+
+    /// Call `visit` for every live zone record sharing `mm` whose supervisor
+    /// control slot yields namespace IDs.
+    pub fn for_each_mm_namespace_id(
+        &self,
+        mm: u64,
+        namespace_ids: impl Fn(u64, u64) -> Option<ZoneNamespaceIds>,
+        mut visit: impl FnMut(ZoneNamespaceMatch),
+    ) {
+        if mm == 0 {
+            return;
+        }
+        for raw in 1..ZONE_RECORDS as u32 {
+            let Some(id) = RecordId::from_raw(raw) else {
+                continue;
+            };
+            let rec = self.record(id);
+            let claim = rec.claim();
+            if claim == Claim::Free || matches!(claim, Claim::Retiring { .. }) {
+                continue;
+            }
+            let identity = rec.identity();
+            if identity.serial == 0 || identity.mm != mm || identity.control_slot == 0 {
+                continue;
+            }
+            let reference = self.record_ref(id);
+            if let Some(matched) = self.record_namespace_match(reference, &namespace_ids) {
+                visit(matched);
+            }
+        }
+    }
+
+    /// Scan live zone records for `tid` (and optional `expected_serial`) and
+    /// return its point-in-time syscall/execution state.
+    pub fn thread_syscall_by_tid(
+        &self,
+        tid: u64,
+        expected_serial: Option<u64>,
+        wait: &impl LockWait<C>,
+        completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
+    ) -> Result<ZoneSyscallObservation, ParkedSnapshotBusy>
+    where
+        C: CensusContext,
+    {
+        for raw in 1..ZONE_RECORDS as u32 {
+            let Some(id) = RecordId::from_raw(raw) else {
+                continue;
+            };
+            let rec = self.record(id);
+            let claim = rec.claim();
+            if claim == Claim::Free || matches!(claim, Claim::Retiring { .. }) {
+                continue;
+            }
+            let identity = rec.identity();
+            if identity.tid != tid
+                || identity.serial == 0
+                || expected_serial.is_some_and(|serial| identity.serial != serial)
+            {
+                continue;
+            }
+            let reference = self.record_ref(id);
+            let observed =
+                self.record_syscall_observation(reference, tid, expected_serial, wait, completion)?;
+            if observed != ZoneSyscallObservation::NotFound {
+                return Ok(observed);
+            }
+        }
+        Ok(ZoneSyscallObservation::NotFound)
     }
 
     /// A census of every live slot and every record in use, for a
