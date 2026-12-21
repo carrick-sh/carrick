@@ -1207,9 +1207,10 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     if B::is_absent_unowned(descriptor) {
         let span = 1u64 << SHIFTS[level];
         return match absent_inheritance::<B, P>(policy_provider, &scratch.mappings, va, span)? {
-            AbsentInheritance::Kept => Ok((descriptor, descriptor)),
+            AbsentInheritance::Kept | AbsentInheritance::Shared(_) => Ok((descriptor, descriptor)),
             AbsentInheritance::OwnFirstTouch => Ok((descriptor, 0)),
-            AbsentInheritance::Shared(protection) => {
+            // MUTANT M2: copy a shared mapping's absent word as it is again.
+            AbsentInheritance::Shared(protection) if false => {
                 match shared_absent_leaf::<B>(descriptor, span, protection) {
                     Some((leaf, ipa)) => {
                         scratch.custody(PortalForkCustody::Frame {
