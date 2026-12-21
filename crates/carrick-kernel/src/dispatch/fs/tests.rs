@@ -17790,3 +17790,114 @@ mod window_size_door {
         assert_eq!(mode, 0o640);
     }
 }
+
+#[test]
+fn host_read_and_pipe_owner_wait_retry_full_count() {
+    use carrick_el1_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+
+    struct BusyOnceWriteMem {
+        wait: PortalOwnerWait,
+        busy_page: u64,
+        busy_fired: Cell<bool>,
+        data: std::collections::BTreeMap<u64, u8>,
+    }
+    impl carrick_guest_mem::GuestMemory for BusyOnceWriteMem {
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            Err(MemoryError::OutOfBounds { address, length })
+        }
+        fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            let end = address + bytes.len() as u64;
+            if address <= self.busy_page + 0xfff
+                && end > self.busy_page
+                && !self.busy_fired.replace(true)
+            {
+                return Err(MemoryError::OwnerWait(self.wait));
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                self.data.insert(address + i as u64, b);
+            }
+            Ok(())
+        }
+    }
+    impl CurrentMmMemory for BusyOnceWriteMem {}
+
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            NonZeroU64::new(1).unwrap(),
+            ReservationMm::new(2).unwrap(),
+            NonZeroU64::new(3).unwrap(),
+        )
+    };
+    let wait = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Reservations, 7) };
+    let buf: u64 = 0x20_0000;
+    let payload: Vec<u8> = (0..64).map(|i| b'A' + (i % 26)).collect();
+
+    // 1. SYS_READ on regular host file: Busy once -> OwnerMemoryWait with offset rewound, then full 64 bytes.
+    let (mut dispatcher, fd, raw_fd) = host_file_fixture(&payload);
+    // Rewind from write position back to 0.
+    unsafe {
+        libc::lseek(raw_fd, 0, libc::SEEK_SET);
+    }
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let mut mem = BusyOnceWriteMem {
+        wait,
+        busy_page: buf,
+        busy_fired: Cell::new(false),
+        data: std::collections::BTreeMap::new(),
+    };
+    let req = SyscallRequest::new(63, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
+    let reporter = CompatReporter::default();
+    let first = dispatcher.dispatch(&root, req, &mut mem, &reporter).unwrap();
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "SYS_READ Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    assert_eq!(host_offset(raw_fd), 0, "SYS_READ Busy must rewind host fd offset");
+    let second = dispatcher.dispatch(&root, req, &mut mem, &reporter).unwrap();
+    assert_eq!(second, DispatchOutcome::Returned { value: 64 });
+    let got: Vec<u8> = (0..64).map(|i| mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload);
+
+    // 2. SYS_PREAD64 on regular host file: Busy once -> OwnerMemoryWait, then full 64 bytes.
+    let req_pread = SyscallRequest::new(67, SyscallArgs::from([fd as u64, buf, 64, 0, 0, 0]));
+    mem.busy_fired.set(false);
+    mem.data.clear();
+    let first = dispatcher
+        .dispatch(&root, req_pread, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "SYS_PREAD64 Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    let second = dispatcher
+        .dispatch(&root, req_pread, &mut mem, &reporter)
+        .unwrap();
+    assert_eq!(second, DispatchOutcome::Returned { value: 64 });
+    let got: Vec<u8> = (0..64).map(|i| mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload);
+
+    // 3. In-zone pipe read_pipe_unprepared: Busy once -> OwnerMemoryWait without draining pipe, then full 16 bytes.
+    let pipe: super::pipe::PipeRef = Arc::new(super::pipe::PipeInner::new_connected(1, 4096));
+    pipe.write_bytes(&payload[..16]).unwrap();
+    let mut pipe_mem = BusyOnceWriteMem {
+        wait,
+        busy_page: buf,
+        busy_fired: Cell::new(false),
+        data: std::collections::BTreeMap::new(),
+    };
+    let authority = super::WaitFdAuthority::internal(super::InternalWaitKind::HostReadiness);
+    let first = super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority.clone());
+    assert_eq!(
+        first,
+        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+        "read_pipe_unprepared Busy must return OwnerMemoryWait, got {first:?}"
+    );
+    let second = super::pipe::read_pipe_unprepared(&mut pipe_mem, buf, 16, &pipe, 0, authority);
+    assert_eq!(second, DispatchOutcome::Returned { value: 16 });
+    let got: Vec<u8> = (0..16).map(|i| pipe_mem.data[&(buf + i)]).collect();
+    assert_eq!(got, payload[..16]);
+}

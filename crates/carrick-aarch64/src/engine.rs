@@ -12917,4 +12917,329 @@ mod transfer_service_tests {
         want3.extend(vec![b'F'; 4096]);
         assert_eq!(engine.resume_read(s3.continuation).unwrap(), want3);
     }
+
+    /// Regression witness for `soft_run_threaded_hashing_owner_wait_and_output_suspended`
+    /// (exit 95 on `6a3ed10cfa`): after `munmap` retires a page inside
+    /// `LINUX_MMAP_BASE` (`Unowned | SW_RETIRED`), a fresh RW `mmap` reusing
+    /// that VA under `owner_proposal` skips `backed_terminal_spans`, leaving
+    /// `SW_RETIRED` until first touch. `guest_range_is_writable` passes, and
+    /// `write_bytes_raw` (e.g. `getrandom`) must commit host first touch and
+    /// succeed — while an unmapped `SW_RETIRED` hole stays closed.
+    #[test]
+    fn retired_arena_page_reused_by_rw_mapping_commits_host_first_touch() {
+        use carrick_guest_arch::carrier_capabilities::{CowSupply, ImplementedPolicies};
+        use std::sync::Mutex;
+        const DESC_TABLE_OR_PAGE: u64 = 0b11;
+        const SW_RETIRED: u64 = 1 << 55;
+
+        struct ExternalArenaVm {
+            root_pa: u64,
+            root_bytes: Vec<u8>,
+            backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
+            protections: Arc<MemoryProtections>,
+            untouched_writable: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+        }
+        struct ArenaAuthority {
+            writable: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+        }
+        impl carrick_hal::FrameCowAuthority for ArenaAuthority {
+            fn quiesce(
+                &self,
+            ) -> Result<
+                Box<dyn carrick_hal::FrameCowQuiesce>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn reserve(
+                &self,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<
+                carrick_hal::FrameInventoryReservation,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Err("unused".into())
+            }
+            fn apply(
+                &self,
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn mapping_is_live(
+                &self,
+                _: carrick_core_abi::MappingId,
+                _: carrick_hal::FrameId,
+                _: Gpa,
+                _: carrick_hal::FrameLength,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn frame_mapping_count(
+                &self,
+                _: carrick_hal::FrameId,
+            ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+                Err("unused".into())
+            }
+            fn host_untouched_page_permits(
+                &self,
+                page: u64,
+                access: carrick_mmu_core::aarch64::LeafAccess,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(access == carrick_mmu_core::aarch64::LeafAccess::Write
+                    && self.writable.lock().unwrap().contains(&page))
+            }
+            fn commit_host_first_touch(
+                &self,
+                address: u64,
+                protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                let page = address & !0xfff;
+                if !self.writable.lock().unwrap().contains(&page) {
+                    return Ok(false);
+                }
+                protect(page, 3).map_err(std::io::Error::other)?;
+                self.writable.lock().unwrap().remove(&page);
+                Ok(true)
+            }
+        }
+        impl GuestVmBackend for ExternalArenaVm {
+            fn host_ptr(&self, base: u64, len: usize) -> Option<*mut u8> {
+                (base == self.root_pa && len <= self.root_bytes.len())
+                    .then_some(self.root_bytes.as_ptr().cast_mut())
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("unexpected write_gpa")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for ExternalArenaVm {
+            const PROFILE: carrick_hal::carrier::CarrierProfile =
+                carrick_hal::carrier::CarrierProfile {
+                    policies: ImplementedPolicies {
+                        cow_supply: CowSupply::GuestGrant,
+                        ..AARCH64_DEFAULT_PROFILE.policies
+                    },
+                    ..AARCH64_DEFAULT_PROFILE
+                };
+            type Vcpu = Cpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn backs_external_first_touch(&self) -> bool {
+                true
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                Some(LegacyProtectionRead::borrowed(&self.protections))
+            }
+            fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+                Some(Arc::new(ArenaAuthority {
+                    writable: Arc::clone(&self.untouched_writable),
+                }))
+            }
+            fn translated_read(
+                &self,
+                va: u64,
+                ipa: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let backing = self.backing.lock().unwrap();
+                let bytes = backing.get(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: len,
+                })?;
+                bytes
+                    .get(off..off + len)
+                    .map(|s| s.to_vec())
+                    .ok_or(MemoryError::OutOfBounds {
+                        address: va,
+                        length: len,
+                    })
+            }
+            fn translated_atomic_load_u32(&self, va: u64, ipa: u64) -> Result<u32, MemoryError> {
+                let mut buf = [0u8; 4];
+                self.translated_read_into(va, ipa, &mut buf)?;
+                Ok(u32::from_ne_bytes(buf))
+            }
+            fn translated_write(
+                &mut self,
+                va: u64,
+                ipa: u64,
+                bytes: &[u8],
+            ) -> Result<(), MemoryError> {
+                let page = ipa & !0xfff;
+                let off = (ipa & 0xfff) as usize;
+                let mut backing = self.backing.lock().unwrap();
+                let dst = backing.get_mut(&page).ok_or(MemoryError::OutOfBounds {
+                    address: va,
+                    length: bytes.len(),
+                })?;
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
+                self.protections.set_no_access(address, len, no_access);
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let root_pa = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let pt_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize;
+        let mut root_bytes = vec![0u8; pt_size];
+        let reused_page = carrick_mem::memory::LINUX_MMAP_BASE;
+        let hole_page = reused_page + 0x1000;
+        let l0_idx = ((reused_page >> 39) & 0x1ff) as usize;
+        let l1_idx = ((reused_page >> 30) & 0x1ff) as usize;
+        let l2_idx = ((reused_page >> 21) & 0x1ff) as usize;
+        let write_desc = |buf: &mut [u8], table_off: usize, idx: usize, val: u64| {
+            let off = table_off + idx * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_desc(&mut root_bytes, 0, l0_idx, (root_pa + 0x1000) | DESC_TABLE_OR_PAGE);
+        write_desc(&mut root_bytes, 0x1000, l1_idx, (root_pa + 0x2000) | DESC_TABLE_OR_PAGE);
+        write_desc(&mut root_bytes, 0x2000, l2_idx, (root_pa + 0x3000) | DESC_TABLE_OR_PAGE);
+        // Both pages carry Unowned | SW_RETIRED (left by `munmap` -> `invalidate`).
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((reused_page >> 12) & 0x1ff) as usize,
+            reused_page | SW_RETIRED,
+        );
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((hole_page >> 12) & 0x1ff) as usize,
+            hole_page | SW_RETIRED,
+        );
+
+        let mut backing = std::collections::BTreeMap::new();
+        backing.insert(reused_page, vec![0u8; 4096]);
+        backing.insert(hole_page, vec![b'P'; 4096]);
+        let mut writable = std::collections::BTreeSet::new();
+        writable.insert(reused_page);
+
+        let protections = Arc::new(MemoryProtections::default());
+        let mut engine = Aarch64EngineCore::from_injected_task_only_backend(
+            ExternalArenaVm {
+                root_pa,
+                root_bytes,
+                backing: Mutex::new(backing),
+                protections: Arc::clone(&protections),
+                untouched_writable: Arc::new(Mutex::new(writable)),
+            },
+            Cpu {
+                regs: Vec::new(),
+                runs: 0,
+                ttbr0: root_pa,
+                fail_restore: false,
+                owner_wait: None,
+                owner_fork_wait: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_legacy(protections),
+            None,
+            0,
+            0,
+        );
+
+        // Unmapped SW_RETIRED hole must stay closed.
+        assert!(!engine.guest_range_is_writable(hole_page, 64));
+        assert!(matches!(
+            engine.write_bytes_raw(hole_page, &[b'X'; 64]),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+        // Fresh RW mapping reusing an SW_RETIRED arena page must prevalidate,
+        // commit host first touch (clearing SW_RETIRED), and accept the write.
+        assert!(engine.guest_range_is_writable(reused_page, 64));
+        engine.write_bytes_raw(reused_page, &[b'G'; 64]).unwrap();
+        assert_eq!(engine.read_bytes_raw(reused_page, 64).unwrap(), vec![b'G'; 64]);
+    }
 }
