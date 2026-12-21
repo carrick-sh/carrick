@@ -931,4 +931,180 @@ mod credential_authority_tests {
             carrick_abi::NsUid::new(42)
         );
     }
+
+    /// The graph's projection for `thread`, computed independently of the
+    /// production projection builder: the oracle the published copy must equal.
+    fn graph_projection(
+        task: &crate::kernel::Task,
+        thread: &crate::kernel::Thread,
+    ) -> carrick_sched_core::ZoneCredentials {
+        use crate::namespace::process::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_SYS_PTRACE};
+        let creds = thread.scheduling_credentials();
+        let caps = task.caps();
+        let mut cap_flags = 0;
+        if caps.has_effective(CAP_SYS_PTRACE) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE;
+        }
+        if caps.has_effective(CAP_DAC_OVERRIDE) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE;
+        }
+        if caps.has_effective(CAP_DAC_READ_SEARCH) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
+        }
+        carrick_sched_core::ZoneCredentials {
+            ruid: creds.ruid().raw(),
+            euid: creds.euid().raw(),
+            suid: creds.suid().raw(),
+            fsuid: creds.fsuid().raw(),
+            rgid: creds.rgid().raw(),
+            egid: creds.egid().raw(),
+            sgid: creds.sgid().raw(),
+            fsgid: creds.fsgid().raw(),
+            dumpable: task.dumpable() as u32,
+            cap_flags,
+        }
+    }
+
+    /// #4274 round 5: `capset` and `PR_SET_DUMPABLE` on one thread race
+    /// `setresuid` on a sibling. Both republish the sibling's slot. Every
+    /// snapshot a reader accepts must be one coherent value (one uid tuple,
+    /// never older than one it already accepted), and once both writers stop
+    /// the published copy must equal the kernel graph.
+    #[test]
+    fn concurrent_capset_dumpable_and_setresuid_publish_one_consistent_snapshot() {
+        use crate::kernel::DumpableMode;
+        use crate::namespace::process::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_SYS_PTRACE};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        const EPOCHS: u32 = 400;
+        const PER_EPOCH: u32 = 200;
+        const READERS: usize = 2;
+        let tracked =
+            (1u64 << CAP_SYS_PTRACE) | (1u64 << CAP_DAC_OVERRIDE) | (1u64 << CAP_DAC_READ_SEARCH);
+        let all_flags = carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE
+            | carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE
+            | carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
+
+        let (kernel, root) = bootstrap(8_700);
+        let plan = ClonePlan::from_flags(
+            LinuxCloneFlags::VM
+                | LinuxCloneFlags::SIGHAND
+                | LinuxCloneFlags::THREAD
+                | LinuxCloneFlags::FILES
+                | LinuxCloneFlags::FS,
+        )
+        .expect("thread clone plan");
+        let sibling = kernel
+            .clone_thread(&root, plan, ThreadId::synthetic_for_tests(8_701), None)
+            .expect("clone sibling");
+        let task = Arc::clone(root.task());
+        let root_thread = Arc::clone(root.thread());
+        let sibling_thread = Arc::clone(sibling.thread());
+
+        // Both writers run free within an epoch; the checker is the third
+        // party at each epoch boundary. Readers run free throughout.
+        let barrier = Barrier::new(3);
+        let done = AtomicBool::new(false);
+        let accepted = AtomicU64::new(0);
+        let violation: Mutex<Option<String>> = Mutex::new(None);
+        let record = |message: String| {
+            violation.lock().unwrap().get_or_insert(message);
+        };
+
+        std::thread::scope(|scope| {
+            // setresuid writer: the sibling's uid/gid tuple only ever rises.
+            scope.spawn(|| {
+                let mut context = sibling;
+                let mut uid = 0;
+                for _ in 0..EPOCHS {
+                    barrier.wait();
+                    for _ in 0..PER_EPOCH {
+                        uid += 1;
+                        context = kernel
+                            .update_credentials(&context, |credentials| {
+                                credentials.seed_identity(
+                                    carrick_abi::NsUid::new(uid),
+                                    carrick_abi::NsGid::new(uid),
+                                )
+                            })
+                            .expect("setresuid publication");
+                    }
+                    barrier.wait();
+                }
+            });
+            // capset + PR_SET_DUMPABLE writer on the root thread.
+            scope.spawn(|| {
+                for _ in 0..EPOCHS {
+                    barrier.wait();
+                    for step in 0..PER_EPOCH {
+                        task.with_caps(|caps| {
+                            if step % 2 == 0 {
+                                caps.effective &= !tracked;
+                            } else {
+                                caps.effective |= tracked;
+                            }
+                        });
+                        task.set_dumpable(if step % 3 == 0 {
+                            DumpableMode::Disable
+                        } else {
+                            DumpableMode::User
+                        });
+                    }
+                    barrier.wait();
+                }
+            });
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    let mut newest = 0u32;
+                    while !done.load(Ordering::Acquire) {
+                        let Ok(Some(c)) = sibling_thread.control_slot().credentials() else {
+                            continue;
+                        };
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                        let ids = [
+                            c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+                        ];
+                        if ids.iter().any(|id| *id != c.ruid) {
+                            record(format!("torn uid/gid tuple accepted: {c:?}"));
+                            return;
+                        }
+                        if c.ruid < newest {
+                            record(format!(
+                                "stale snapshot accepted: uid {} after {newest}",
+                                c.ruid
+                            ));
+                            return;
+                        }
+                        newest = c.ruid;
+                        if c.dumpable > 1 || (c.cap_flags != 0 && c.cap_flags != all_flags) {
+                            record(format!("impossible dumpable/caps accepted: {c:?}"));
+                            return;
+                        }
+                    }
+                });
+            }
+            for epoch in 0..EPOCHS {
+                barrier.wait();
+                barrier.wait();
+                for (name, thread) in [("sibling", &sibling_thread), ("root", &root_thread)] {
+                    let published = thread.control_slot().credentials();
+                    let graph = graph_projection(&task, thread);
+                    if published != Ok(Some(graph)) {
+                        record(format!(
+                            "epoch {epoch}: {name} published {published:?} != graph {graph:?}"
+                        ));
+                    }
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        let violation = violation.into_inner().unwrap();
+        assert!(violation.is_none(), "{}", violation.unwrap_or_default());
+        assert!(
+            accepted.load(Ordering::Relaxed) > 0,
+            "readers accepted no snapshot"
+        );
+    }
 }
