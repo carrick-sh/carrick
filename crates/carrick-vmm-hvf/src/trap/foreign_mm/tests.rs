@@ -14486,6 +14486,7 @@ fn transfer_partial_remap_keeps_dirty_neighbor_in_same_compound() {
                         deny_host_buffers: false,
                         fork_arm: true,
                         adopt_private: true,
+                        untouched: carrick_mmu_core::aarch64::UntouchedTag::Drop,
                     },
                     asid_scoped: true,
                     excluded_ipa: 0,

@@ -1190,7 +1190,7 @@ mod tests {
             DescriptorOp, DescriptorOutcome, DescriptorTxn, DescriptorTxnId, InlineJournal,
             PageSpan, TableGrants, TerminalEdit, execute_descriptor_txn,
         };
-        use carrick_mmu_core::aarch64::{PtOp, TerminalRule};
+        use carrick_mmu_core::aarch64::{PtOp, TerminalRule, UntouchedTag};
         let (arena, memory) = forked(true);
         for lane in 0..4 {
             arena.set_leaf(
@@ -1214,6 +1214,7 @@ mod tests {
                         deny_host_buffers: false,
                         fork_arm: true,
                         adopt_private: true,
+                        untouched: UntouchedTag::Drop,
                     },
                     asid_scoped: true,
                     excluded_ipa: 0,

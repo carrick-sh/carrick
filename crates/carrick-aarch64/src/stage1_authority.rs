@@ -17,7 +17,7 @@ use carrick_mmu_core::aarch64::descriptor_txn::{
 use carrick_mmu_core::aarch64::{
     GuestLaneRefusal, GuestTxnPrepareError, GuestTxnSettleError, HostArenaResolver,
     LiveDescriptorOwner, PageTableApplyOutcome, PageTableError, PageTableManager, PtOp,
-    TableArenaSource, TerminalRule, UserLeafAccess,
+    TableArenaSource, TerminalRule, UntouchedTag, UserLeafAccess,
 };
 
 /// Explicit sharing lifecycle for stage-1 page tables across process fork/execve boundaries.
@@ -198,6 +198,9 @@ impl Stage1ImagePool {
 #[derive(Clone)]
 pub struct Stage1Authority {
     inner: Arc<Mutex<Stage1AuthorityInner>>,
+    /// Host stores in flight into this address space, which its untouched
+    /// tags must not outrun. Locked before `inner`, never under it.
+    host_stores: Arc<carrick_guest_mem::HostStores>,
 }
 
 impl Default for Stage1Authority {
@@ -275,7 +278,12 @@ impl Stage1Authority {
                 txn_generation: 0,
                 guest_lane_pending: false,
             })),
+            host_stores: Arc::default(),
         }
+    }
+
+    pub(crate) fn host_stores(&self) -> Arc<carrick_guest_mem::HostStores> {
+        Arc::clone(&self.host_stores)
     }
 
     /// The exact physical backing bound to this table authority. A caller
@@ -1557,13 +1565,15 @@ fn publish_grown_arenas(
 /// guest transaction takes its pages straight to their final state. Imported
 /// page-granule private sources additionally acquire EL1-private authority
 /// from their admitted permissions before COW is armed; compound-only ranges
-/// keep their existing coarse-descriptor policy.
+/// keep their existing coarse-descriptor policy. `untouched` is what the
+/// caller knows about stores to the range.
 pub fn protection_terminal_rules(
     address: u64,
     len: usize,
     prot: u64,
     armed_cow: &[crate::vmm::ForkCowRange],
     new_mapping: bool,
+    untouched: UntouchedTag,
 ) -> Vec<(u64, usize, TerminalRule)> {
     use carrick_abi::{LINUX_PROT_EXEC, LINUX_PROT_READ, LINUX_PROT_WRITE};
     let exec = prot & LINUX_PROT_EXEC != 0;
@@ -1602,6 +1612,7 @@ pub fn protection_terminal_rules(
         deny_host_buffers,
         fork_arm,
         adopt_private,
+        untouched,
     };
     let arm_only = TerminalRule::pt(PtOp::ForkReadOnly);
     let mut plan = Vec::new();
@@ -1789,7 +1800,12 @@ impl<'a> Stage1Editor<'a> {
         armed_cow: &[crate::vmm::ForkCowRange],
     ) -> Result<PageTableApplyOutcome, PageTableError> {
         self.apply_terminal_rules(&protection_terminal_rules(
-            address, len, prot, armed_cow, false,
+            address,
+            len,
+            prot,
+            armed_cow,
+            false,
+            UntouchedTag::Drop,
         ))
     }
 
@@ -2282,6 +2298,7 @@ pub(crate) mod tests {
                             deny_host_buffers: false,
                             fork_arm: true,
                             adopt_private: range.granule == crate::vmm::CowGranule::Page,
+                            untouched: UntouchedTag::Keep,
                         },
                         None,
                     )
@@ -2294,7 +2311,14 @@ pub(crate) mod tests {
                 manager: &mut planned,
                 arena_source: &mut source,
             };
-            let plan = protection_terminal_rules(address, len, prot, armed_cow, *new_mapping);
+            let plan = protection_terminal_rules(
+                address,
+                len,
+                prot,
+                armed_cow,
+                *new_mapping,
+                UntouchedTag::Drop,
+            );
             editor.apply_terminal_rules(&plan).unwrap();
 
             let lo = armed_cow

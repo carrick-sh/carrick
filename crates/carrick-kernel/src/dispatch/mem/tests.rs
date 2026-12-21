@@ -464,6 +464,10 @@ pub struct Stage1MmapMemory {
     inner: CountingMmapMemory,
     page_tables: carrick_mmu_core::aarch64::PageTableManager,
     new_mapping: Option<(u64, usize)>,
+    host_stores: carrick_guest_mem::HostStores,
+    /// A sibling's copyout stores into the first page of every range right
+    /// after its old bytes are zeroed.
+    sibling_copyout: bool,
 }
 
 impl Stage1MmapMemory {
@@ -471,6 +475,8 @@ impl Stage1MmapMemory {
         Self {
             inner: CountingMmapMemory::new(base, len),
             new_mapping: None,
+            host_stores: carrick_guest_mem::HostStores::default(),
+            sibling_copyout: false,
             page_tables: carrick_mmu_core::aarch64::PageTableManager::new(
                 carrick_mem::memory::stage1_hvpatch_page_tables(),
                 carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
@@ -481,6 +487,37 @@ impl Stage1MmapMemory {
 
     pub(crate) fn terminal_descriptor(&self, address: u64) -> u64 {
         carrick_mmu_core::aarch64::terminal_descriptor(self.page_tables.debug_walk(address))
+    }
+
+    fn is_untouched(&self, address: u64) -> bool {
+        carrick_mmu_core::aarch64::terminal_descriptor_is_reservation_placeholder(
+            self.terminal_descriptor(address),
+        )
+    }
+
+    /// `PROT_NONE` with what the caller knows about stores to the range.
+    fn hide(
+        &mut self,
+        address: u64,
+        len: usize,
+        untouched: carrick_mmu_core::aarch64::UntouchedTag,
+    ) -> Result<(), MemoryError> {
+        self.page_tables
+            .apply_rule(
+                address,
+                len,
+                carrick_mmu_core::aarch64::TerminalRule::Pt {
+                    op: Some(carrick_mmu_core::aarch64::PtOp::Invalidate),
+                    reset_retired: self.new_mapping.take() == Some((address, len)),
+                    deny_host_buffers: true,
+                    fork_arm: false,
+                    adopt_private: false,
+                    untouched,
+                },
+                None,
+            )
+            .map(|_| ())
+            .map_err(|error| MemoryError::HostMap(format!("stage-1 protection: {error:?}")))
     }
 }
 
@@ -530,7 +567,42 @@ impl GuestMemory for Stage1MmapMemory {
     }
 
     fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
-        self.inner.zero_backing(address, len)
+        self.inner.zero_backing(address, len)?;
+        if self.sibling_copyout {
+            self.host_stores.open(address, 8);
+            self.inner.write_bytes_raw(address, b"copyout\0")?;
+            self.host_stores.close(address, 8);
+        }
+        Ok(())
+    }
+
+    fn claim_untouched(&mut self, address: u64, len: usize) -> carrick_guest_mem::UntouchedClaim {
+        self.host_stores.claim(address, len)
+    }
+
+    fn hide_untouched_private_range(
+        &mut self,
+        claim: carrick_guest_mem::UntouchedClaim,
+    ) -> Result<(), MemoryError> {
+        use carrick_mmu_core::aarch64::UntouchedTag;
+        let (address, len) = (claim.address(), claim.len());
+        let untouched = self.host_stores.settle(claim, |untouched| untouched);
+        self.hide(
+            address,
+            len,
+            if untouched {
+                UntouchedTag::Set
+            } else {
+                UntouchedTag::Drop
+            },
+        )
+    }
+
+    fn reprotect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
+        if prot == 0 {
+            return self.hide(address, len, carrick_mmu_core::aarch64::UntouchedTag::Keep);
+        }
+        self.protect_range(address, len, prot)
     }
 
     fn protect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
@@ -556,6 +628,105 @@ impl GuestMemory for Stage1MmapMemory {
 }
 
 impl CurrentMmMemory for Stage1MmapMemory {}
+
+/// #3415: the host calls a page untouched, which is what lets a fork child
+/// take its own zero page for it, exactly while no store can have reached
+/// it: from a private anonymous `mmap` or an `MADV_DONTNEED` to the first
+/// touch, whatever `mprotect` does in between.
+#[test]
+fn host_calls_a_page_untouched_only_until_its_first_store() {
+    const RW: u64 = LINUX_PROT_READ | LINUX_PROT_WRITE;
+    const PAGE: u64 = LINUX_PAGE_SIZE;
+    let dispatcher = SyscallDispatcher::new();
+    let registry =
+        crate::thread::ThreadRegistry::new(crate::thread::ThreadId::synthetic_for_tests(1000));
+    let reporter = CompatReporter::default();
+    let mut memory = Stage1MmapMemory::new(LINUX_MMAP_BASE, 64 * PAGE as usize);
+    let call = |memory: &mut Stage1MmapMemory, request: SyscallRequest| {
+        returned(threaded_memory_call(
+            &dispatcher,
+            memory,
+            &registry,
+            &reporter,
+            request,
+        ))
+    };
+    let dontneed = |memory: &mut Stage1MmapMemory, address: u64| {
+        let args = [address, PAGE, LINUX_MADV_DONTNEED, 0, 0, 0];
+        assert_eq!(call(memory, SyscallRequest::new(233, SyscallArgs(args))), 0);
+    };
+    let mmap = |memory: &mut Stage1MmapMemory, prot: u64, sharing: u64| {
+        let flags = sharing | LINUX_MAP_ANONYMOUS;
+        let args = [0, 4 * PAGE, prot, flags, u64::MAX, 0];
+        call(memory, SyscallRequest::new(222, SyscallArgs(args))) as u64
+    };
+    let mprotect = |memory: &mut Stage1MmapMemory, address: u64, len: u64, prot: u64| {
+        let args = [address, len, prot, 0, 0, 0];
+        assert_eq!(call(memory, SyscallRequest::new(226, SyscallArgs(args))), 0);
+    };
+
+    let private = mmap(&mut memory, RW, LINUX_MAP_PRIVATE);
+    let reserved = mmap(&mut memory, 0, LINUX_MAP_PRIVATE);
+    for base in [private, reserved] {
+        for page in 0..4 {
+            assert!(memory.is_untouched(base + page * PAGE), "{base:#x} {page}");
+        }
+    }
+    for prot in [RW, 0] {
+        let shared = mmap(&mut memory, prot, LINUX_MAP_SHARED);
+        for page in 0..4 {
+            assert!(
+                !memory.is_untouched(shared + page * PAGE),
+                "a shared page is its object's, prot={prot} {page}"
+            );
+        }
+    }
+
+    // The guest stores to the second page: its first touch publishes it.
+    let written = private + PAGE;
+    memory.protect_range(written, PAGE as usize, RW).unwrap();
+    dispatcher.mem_view().mark_range_resident(written, PAGE);
+    mprotect(&mut memory, private, 4 * PAGE, 0);
+    assert!(memory.is_untouched(private));
+    assert!(
+        !memory.is_untouched(written),
+        "a written page made PROT_NONE holds the parent's bytes"
+    );
+    assert!(memory.is_untouched(written + PAGE));
+
+    // Readable again and discarded, it is as fresh as its neighbours.
+    mprotect(&mut memory, written, PAGE, RW);
+    dontneed(&mut memory, written);
+    assert!(memory.is_untouched(written), "MADV_DONTNEED");
+
+    let remap = |memory: &mut Stage1MmapMemory, prot: u64| {
+        let flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED;
+        let args = [reserved, PAGE, prot, flags, u64::MAX, 0];
+        let fixed = call(memory, SyscallRequest::new(222, SyscallArgs(args)));
+        assert_eq!(fixed as u64, reserved);
+    };
+    remap(&mut memory, RW);
+    assert!(memory.is_untouched(reserved), "MAP_FIXED");
+    // With no access there is no first touch to arm: the page keeps the
+    // retired leaf of the mapping it replaced, which no child inherits.
+    remap(&mut memory, 0);
+    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_retired(
+        memory.terminal_descriptor(reserved)
+    ));
+
+    // A sibling's copyout lands once the old bytes are gone and before the
+    // page is hidden: what it stored is the mapping's.
+    memory.sibling_copyout = true;
+    mprotect(&mut memory, private, PAGE, RW);
+    memory.protect_range(private, PAGE as usize, RW).unwrap();
+    dispatcher.mem_view().mark_range_resident(private, PAGE);
+    dontneed(&mut memory, private);
+    assert_eq!(memory.read_bytes_raw(private, 7).unwrap(), b"copyout");
+    assert!(!memory.is_untouched(private), "MADV_DONTNEED and a copyout");
+    remap(&mut memory, RW);
+    assert_eq!(memory.read_bytes_raw(reserved, 7).unwrap(), b"copyout");
+    assert!(!memory.is_untouched(reserved), "MAP_FIXED and a copyout");
+}
 
 fn anonymous_mapping_retires_prepared_backing(flags: u64, prot: u64) {
     use carrick_mmu_core::aarch64::{
