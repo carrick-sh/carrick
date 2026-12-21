@@ -1284,6 +1284,8 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
                     signal_delivery: SignalDelivery::Full,
                     timer_delivery: TimerDelivery::Full,
                     job_control: JobControl::Served,
+                    host_thread_birth:
+                        carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
                     cow_supply: CowSupply::HostOnly,
                     private_file_venue: PrivateFileVenue::HostEager,
                 })
