@@ -3299,3 +3299,20 @@ fn soft_a64_proc_syscall_reports_futex_and_pipe_read_threads() {
          status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
 }
+
+/// #4269 P0-1: `/proc/<pid>/syscall` enforces ptrace-attach realcreds access
+/// (`EACCES` across uid boundaries, same-uid sibling allowed) and reports
+/// mode `0o400` owned by the target's `euid:egid`.
+#[test]
+fn soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400() {
+    let rootfs = fixture_rootfs("a64_proc_syscall_access.c", "proc_syscall_access");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/proc_syscall_access", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stdout.as_ref()),
+        (Some(7), "proc_syscall_access=ok\n"),
+        "soft_a64_proc_syscall_access_enforces_realcreds_and_mode_0400 failed: \
+         status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}
