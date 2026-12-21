@@ -222,6 +222,46 @@ fn write_stderr(mut bytes: &[u8]) {
     }
 }
 
+/// # Safety
+/// Caller must hold `FATAL_ACTIVE` exclusively.
+unsafe fn write_last_fatal_record(domain: &'static str, msg_bytes: &[u8]) {
+    let record = unsafe { &mut *CARRICK_LAST_FATAL.0.get() };
+    record.magic = CARRICK_FATAL_MAGIC;
+    let dom_bytes = domain.as_bytes();
+    let dom_len = dom_bytes.len().min(MAX_DOMAIN_LEN);
+    record.domain_len = dom_len;
+    record.domain[..dom_len].copy_from_slice(&dom_bytes[..dom_len]);
+    record.domain[dom_len..].fill(0);
+
+    let msg_len = msg_bytes.len().min(MAX_MESSAGE_LEN);
+    record.length = msg_len;
+    record.message[..msg_len].copy_from_slice(&msg_bytes[..msg_len]);
+    record.message[msg_len..].fill(0);
+}
+
+/// Record a fatal report in `CARRICK_LAST_FATAL` and write
+/// `carrick fatal [<domain>]: <msg>\n` to stderr without aborting.
+///
+/// Used by soft-CPU runners that propagate an EL1 fatal through
+/// `carrier_error` and structured test summaries rather than aborting inside
+/// `vcpu.run()`. Does nothing if an aborting [`fatal`] is already active.
+pub fn record_last_fatal(domain: &'static str, args: core::fmt::Arguments<'_>) {
+    if FATAL_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let mut msg_buf = [0u8; MAX_MESSAGE_LEN];
+    let mut line_buf = [0u8; MAX_LINE_LEN];
+    let (msg_len, line_len) = format_fatal_parts(domain, args, &mut msg_buf, &mut line_buf);
+
+    write_stderr(&line_buf[..line_len]);
+    // SAFETY: `FATAL_ACTIVE` serializes writers to `CARRICK_LAST_FATAL`.
+    unsafe { write_last_fatal_record(domain, &msg_buf[..msg_len]) };
+    FATAL_ACTIVE.store(false, Ordering::Release);
+}
+
 /// One fatal sink for carrier invariant violations.
 ///
 /// Formats into a fixed stack buffer without heap allocation, writes
@@ -247,17 +287,8 @@ pub fn fatal(domain: &'static str, args: core::fmt::Arguments<'_>) -> ! {
     let msg_bytes = &msg_buf[..msg_len];
     let msg_str = core::str::from_utf8(msg_bytes).unwrap_or_default();
 
-    let record = unsafe { &mut *CARRICK_LAST_FATAL.0.get() };
-    record.magic = CARRICK_FATAL_MAGIC;
-    let dom_bytes = domain.as_bytes();
-    let dom_len = dom_bytes.len().min(MAX_DOMAIN_LEN);
-    record.domain_len = dom_len;
-    record.domain[..dom_len].copy_from_slice(&dom_bytes[..dom_len]);
-    record.domain[dom_len..].fill(0);
-
-    record.length = msg_len;
-    record.message[..msg_len].copy_from_slice(msg_bytes);
-    record.message[msg_len..].fill(0);
+    // SAFETY: `FATAL_ACTIVE` is held exclusively and never released by `fatal`.
+    unsafe { write_last_fatal_record(domain, msg_bytes) };
 
     hold_for_debugger();
 
@@ -548,5 +579,14 @@ mod serial_host {
                 "CARRICK_FATAL_HOLD_SECS={value:?}"
             );
         }
+    }
+
+    #[test]
+    fn record_last_fatal_populates_static_record_without_aborting() {
+        let message = "el1::sched switch-in on a stale root: slot=0 mm=1 live=0x30000 expected=0x10000";
+        super::record_last_fatal("el1", format_args!("{message}"));
+        assert_eq!(super::CARRICK_LAST_FATAL.magic, super::CARRICK_FATAL_MAGIC);
+        assert_eq!(super::CARRICK_LAST_FATAL.domain_str(), "el1");
+        assert_eq!(super::CARRICK_LAST_FATAL.message_str(), message);
     }
 }

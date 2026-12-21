@@ -104,6 +104,9 @@ impl carrick_hal::carrier::CarrierBackend for SoftArmCarrier {
     }
 }
 
+/// Prefix attached by soft A64 when EL1 crosses `hvc #3` with `PANIC_SENTINEL`.
+pub const SOFT_A64_EL1_FATAL_PREFIX: &str = "soft A64 EL1 fatal: ";
+
 /// Default soft-CPU block slice per `run_controlled` poll; production runs
 /// keep an unbounded [`carrick_softmmu::SoftBlockBudget::Unbounded`] ceiling
 /// (matching soft-x86) while still polling SGIs, virtual timers, kicks, and
@@ -5274,7 +5277,7 @@ where
                             )
                         };
                         return Err(TrapError::Hypervisor(format!(
-                            "soft A64 EL1 fatal: {message}"
+                            "{SOFT_A64_EL1_FATAL_PREFIX}{message}"
                         )));
                     }
                     SessionOutcome::FetchFault(va) => {
