@@ -345,7 +345,7 @@ impl ResidentFacts {
     }
 }
 
-fn bus_fault_contains(ranges: &[(u64, u64)], address: u64) -> bool {
+pub(in crate::dispatch::mem) fn bus_fault_contains(ranges: &[(u64, u64)], address: u64) -> bool {
     ranges.iter().any(|&(start, len)| {
         start
             .checked_add(len)

@@ -6219,21 +6219,117 @@ fn delegated_host_read_of_an_untouched_page_is_fresh_zero() {
 
 #[test]
 fn host_owned_mincore_exact_page_permits_read_until_disarmed() {
+    use carrick_hal::ArmedFirstTouchAccess;
+    use carrick_mmu_core::aarch64::LeafAccess;
     let dispatcher = SyscallDispatcher::new();
     let base = LINUX_MMAP_BASE;
     let rw = LinuxProtFlags::READ | LinuxProtFlags::WRITE;
     dispatcher.seed_resident_fault_for_test(base, rw.bits());
-    assert!(
-        dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    // Must NOT widen absent-leaf fresh_zero_chunk authority.
+    assert!(!dispatcher.host_untouched_page_permits(base, LeafAccess::Read));
+    assert!(!dispatcher.host_untouched_page_permits(base, LeafAccess::Write));
+    // Private anonymous armed page reads as fresh zero (never touches leftover PA)
+    // and authorizes host copyout write (which commits host first touch).
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
+        ArmedFirstTouchAccess::PrivateZero
     );
-    assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Write)
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Write),
+        ArmedFirstTouchAccess::LiveBacking
     );
+    // SingleCarrierFirstTouchAuthority commits host-owned RW pages on copyout.
+    let authority = dispatcher.single_carrier_first_touch_authority();
+    let mut protected = None;
+    assert_eq!(
+        authority
+            .commit_host_first_touch(base, &mut |page, prot| {
+                protected = Some((page, prot));
+                Ok(())
+            })
+            .unwrap(),
+        true
+    );
+    assert_eq!(protected, Some((base, rw.bits())));
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(base, LeafAccess::Read),
+        ArmedFirstTouchAccess::Denied
+    );
+    // PROT_READ armed page permits zero read, denies copyout write and commit.
+    let ro_page = base + PAGE;
+    dispatcher.seed_resident_fault_for_test(ro_page, LinuxProtFlags::READ.bits());
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::PrivateZero
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Write),
+        ArmedFirstTouchAccess::Denied
+    );
+    assert_eq!(
+        authority
+            .commit_host_first_touch(ro_page, &mut |_, _| panic!("must not commit PROT_READ"))
+            .unwrap(),
+        false
+    );
+    // Shared armed page reads from live backing, never PrivateZero.
+    let shared_page = base + 2 * PAGE;
+    dispatcher.mem().lock().dynamic_maps.push(ProcMapsEntry {
+        start: shared_page,
+        end: shared_page + PAGE,
+        read: true,
+        write: true,
+        execute: false,
+        sharing: carrick_vfs::ProcMapSharing::Shared,
+        path: String::new(),
+    });
+    dispatcher.seed_resident_fault_for_test(shared_page, rw.bits());
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(shared_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::LiveBacking
+    );
+    // Deferred private file-backed armed page never returns PrivateZero.
+    let file_page = base + 3 * PAGE;
+    let dummy_file = std::fs::OpenOptions::new()
+        .read(true)
+        .open("/dev/null")
+        .unwrap();
+    use std::os::fd::AsFd as _;
+    dispatcher
+        .mem()
+        .lock()
+        .deferred_anonymous
+        .reserve_private_file(
+            GuestVa::new(file_page),
+            PAGE as usize,
+            dummy_file.as_fd(),
+            0,
+            carrick_guest_mem::PrivateFileSource::Mutable,
+        )
+        .unwrap();
+    dispatcher.seed_resident_fault_for_test(file_page, rw.bits());
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(file_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::LiveBacking
+    );
+    // bus_fault denies both read and write.
+    dispatcher.mem().lock().bus_fault_ranges.push((shared_page, PAGE));
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(shared_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::Denied
+    );
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(shared_page, LeafAccess::Write),
+        ArmedFirstTouchAccess::Denied
+    );
+    // Disarming denies access.
     dispatcher.mem().lock().resident_fault_ranges.disarm(
-        carrick_vfs::GuestMemoryRange::new(GuestVa::new(base), GuestVa::new(base + PAGE)).unwrap(),
+        carrick_vfs::GuestMemoryRange::new(GuestVa::new(ro_page), GuestVa::new(ro_page + PAGE))
+            .unwrap(),
     );
-    assert!(
-        !dispatcher.host_untouched_page_permits(base, carrick_mmu_core::aarch64::LeafAccess::Read)
+    assert_eq!(
+        dispatcher.host_armed_first_touch_access(ro_page, LeafAccess::Read),
+        ArmedFirstTouchAccess::Denied
     );
 }
 

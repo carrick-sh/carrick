@@ -3376,7 +3376,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     }
                 }
                 HostBufferAccess::Denied => {
-                    if self.untouched_resident_fault_read_ipa(va).is_none() {
+                    if self.untouched_resident_fault_read(va).is_none() {
                         return false;
                     }
                 }
@@ -3446,29 +3446,23 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         );
     }
 
-    /// Output IPA for an `Unowned`, non-retired invalid leaf whose backing is
-    /// only temporarily unmapped for `CARRICK_MINCORE_EXACT` first-touch
-    /// tracking. Fails closed on absent/zero leaves, `SW_RETIRED` leaves,
-    /// EL1-private leaves (`Prepared`/`Resident`/`Malformed`), `no_access`
-    /// ranges, and any page not authorized for `Read` by `frame_cow_authority`.
-    fn untouched_resident_fault_read_ipa(&self, va: u64) -> Option<Gpa> {
+    /// Retained output IPA for an `Unowned`, non-retired invalid leaf whose
+    /// AP is not kernel-only (`AP_PRIV_RO`), e.g. a `CARRICK_MINCORE_EXACT`
+    /// first-touch-armed page. Fails closed on absent/zero leaves,
+    /// `SW_RETIRED` leaves, valid leaves, `AP_PRIV_RO`, and EL1-private leaves
+    /// (`Prepared`/`Resident`/`Malformed`).
+    fn unowned_invalid_retained_ipa(walk: [u64; 4], va: u64) -> Option<Gpa> {
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, LeafAccess, el1_private_leaf_state,
-            terminal_descriptor_is_retired, terminal_entry,
+            El1PrivateLeafState, el1_private_leaf_state, terminal_descriptor_is_retired,
+            terminal_entry,
         };
-        let page = va & !0xfff;
-        if self
-            .vm
-            .protections()
-            .is_some_and(|p| p.range_no_access(page, 0x1000))
-        {
-            return None;
-        }
-        let (_, walk) = self.diagnostic_fault_page_tables(va)?;
+        const AP_MASK: u64 = 0b11 << 6;
+        const AP_PRIV_RO: u64 = 0b10 << 6;
         let (level, leaf) = terminal_entry(walk);
         if leaf & 1 != 0
             || el1_private_leaf_state(leaf) != El1PrivateLeafState::Unowned
             || terminal_descriptor_is_retired(leaf)
+            || (leaf & AP_MASK) == AP_PRIV_RO
         {
             return None;
         }
@@ -3482,20 +3476,66 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         if base_pa == 0 {
             return None;
         }
-        let allowed = self
-            .vm
-            .frame_cow_authority()?
-            .host_untouched_page_permits(page, LeafAccess::Read)
-            .ok()?;
-        if !allowed {
-            return None;
-        }
         let ipa = base_pa | (va & off_mask);
         Some(Gpa::new(if carrick_mem::memory::is_high_va(va) {
             va
         } else {
             ipa
         }))
+    }
+
+    /// Host-read resolution for an `Unowned`, non-retired invalid leaf whose
+    /// backing is temporarily unmapped for `CARRICK_MINCORE_EXACT` first-touch
+    /// tracking. Private anonymous pages return `Zero` without touching the
+    /// leftover descriptor PA (so post-fork shared frames can never be read);
+    /// shared/file-backed armed pages return `Backing(ipa)`. Fails closed on
+    /// absent/zero, retired, `AP_PRIV_RO`, EL1-private, `no_access`, and
+    /// disarmed pages.
+    fn untouched_resident_fault_read(&self, va: u64) -> Option<UntouchedResidentRead> {
+        let page = va & !0xfff;
+        if self
+            .vm
+            .protections()
+            .is_some_and(|p| p.range_no_access(page, 0x1000))
+        {
+            return None;
+        }
+        let (_, walk) = self.diagnostic_fault_page_tables(va)?;
+        let ipa = Self::unowned_invalid_retained_ipa(walk, va)?;
+        match self
+            .vm
+            .frame_cow_authority()?
+            .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Read)
+            .ok()?
+        {
+            carrick_hal::ArmedFirstTouchAccess::Denied => None,
+            carrick_hal::ArmedFirstTouchAccess::PrivateZero => Some(UntouchedResidentRead::Zero),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking => {
+                Some(UntouchedResidentRead::Backing(ipa))
+            }
+        }
+    }
+
+    fn unowned_resident_fault_write_permitted(&self, page: u64) -> bool {
+        if self
+            .vm
+            .protections()
+            .is_some_and(|p| p.range_no_access(page, 0x1000))
+        {
+            return false;
+        }
+        let Some((_, walk)) = self.diagnostic_fault_page_tables(page) else {
+            return false;
+        };
+        if Self::unowned_invalid_retained_ipa(walk, page).is_none() {
+            return false;
+        }
+        self.vm.frame_cow_authority().is_some_and(|authority| {
+            authority
+                .host_armed_first_touch_access(page, carrick_mmu_core::aarch64::LeafAccess::Write)
+                .unwrap_or(carrick_hal::ArmedFirstTouchAccess::Denied)
+                == carrick_hal::ArmedFirstTouchAccess::LiveBacking
+        })
     }
 
     /// The bytes of `[address + offset, ..)` up to the page end when that
@@ -3585,9 +3625,17 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             });
             let guest_grant = V::PROFILE.policies.cow_supply
                 == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant;
+            let unowned_armed_write = !prepared
+                && matches!(
+                    access,
+                    Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied)
+                )
+                && self.unowned_resident_fault_write_permitted(page);
             let refused = match access {
                 Some(carrick_mmu_core::aarch64::HostBufferAccess::Permitted) => false,
-                Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied) => checked || prepared,
+                Some(carrick_mmu_core::aarch64::HostBufferAccess::Denied) => {
+                    (checked || prepared) && !unowned_armed_write
+                }
                 Some(carrick_mmu_core::aarch64::HostBufferAccess::Absent) => {
                     checked && !self.first_touch_external_va(page, 4096)
                 }
@@ -3634,6 +3682,32 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         }
                     })?;
                 if !committed {
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+            }
+            if unowned_armed_write {
+                let authority = self.vm.frame_cow_authority().ok_or_else(|| {
+                    MemoryError::HostMap("armed host write lacks exact-MM authority".to_owned())
+                })?;
+                let committed = authority
+                    .commit_host_first_touch(page, &mut |page, prot| {
+                        <Self as GuestMemory>::protect_range(self, page, 4096, prot)
+                            .map_err(|error| error.to_string())
+                    })
+                    .map_err(|error| match error.downcast::<MemoryError>() {
+                        Ok(error) => *error,
+                        Err(error) => {
+                            MemoryError::HostMap(format!("armed host first touch: {error}"))
+                        }
+                    })?;
+                if !committed
+                    && descriptor(self).is_some_and(|leaf| {
+                        !carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
+                            leaf,
+                            carrick_mmu_core::aarch64::LeafAccess::Write,
+                        )
+                    })
+                {
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
             }
@@ -3781,20 +3855,29 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     return Err(MemoryError::OutOfBounds { address, length });
                 }
                 HostBufferAccess::Denied => {
-                    if let Some(ipa) = self.untouched_resident_fault_read_ipa(va) {
-                        if let Err(error) = self.vm.translated_read_into(
-                            va,
-                            ipa.raw(),
-                            &mut dst[copied..copied + chunk_len],
-                        ) {
-                            self.trace_read_fault(va, length, 2);
-                            return Err(error);
+                    match self.untouched_resident_fault_read(va) {
+                        Some(UntouchedResidentRead::Zero) => {
+                            dst[copied..copied + chunk_len].fill(0);
+                            copied += chunk_len;
+                            continue;
                         }
-                        copied += chunk_len;
-                        continue;
+                        Some(UntouchedResidentRead::Backing(ipa)) => {
+                            if let Err(error) = self.vm.translated_read_into(
+                                va,
+                                ipa.raw(),
+                                &mut dst[copied..copied + chunk_len],
+                            ) {
+                                self.trace_read_fault(va, length, 2);
+                                return Err(error);
+                            }
+                            copied += chunk_len;
+                            continue;
+                        }
+                        None => {
+                            self.trace_read_fault(va, length, 0);
+                            return Err(MemoryError::OutOfBounds { address, length });
+                        }
                     }
-                    self.trace_read_fault(va, length, 0);
-                    return Err(MemoryError::OutOfBounds { address, length });
                 }
             }
             let (va, ipa, chunk_len) = match self.syscall_buffer_read_chunk(address, copied, length)
@@ -3838,6 +3921,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         }
         Ok(())
     }
+}
+
+/// Host-read answer for a `CARRICK_MINCORE_EXACT` first-touch-armed leaf.
+enum UntouchedResidentRead {
+    Zero,
+    Backing(Gpa),
 }
 
 /// This observation grants no access: the exact-MM root must authenticate
@@ -4431,8 +4520,11 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         };
                     }
                     carrick_mmu_core::aarch64::HostBufferAccess::Denied => {
-                        return match self.untouched_resident_fault_read_ipa(address) {
-                            Some(ipa) => self.vm.translated_atomic_load_u32(address, ipa.raw()),
+                        return match self.untouched_resident_fault_read(address) {
+                            Some(UntouchedResidentRead::Zero) => Ok(0),
+                            Some(UntouchedResidentRead::Backing(ipa)) => {
+                                self.vm.translated_atomic_load_u32(address, ipa.raw())
+                            }
                             None => Err(MemoryError::OutOfBounds {
                                 address,
                                 length: size_of::<u32>(),
@@ -4840,15 +4932,16 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             let live = self
                 .diagnostic_fault_page_tables(cursor)
                 .map(|(_, walk)| carrick_mmu_core::aarch64::terminal_descriptor(walk));
+            let backend_ok = || {
+                self.vm.guest_range_is_writable(cursor, len)
+                    && !self
+                        .vm
+                        .protections()
+                        .is_some_and(|p| p.range_write_denied(cursor, len))
+            };
             if !prevalidate_host_write_page(
                 live,
-                || {
-                    self.vm.guest_range_is_writable(cursor, len)
-                        && !self
-                            .vm
-                            .protections()
-                            .is_some_and(|p| p.range_write_denied(cursor, len))
-                },
+                backend_ok,
                 || {
                     self.vm.frame_cow_authority().is_some_and(|authority| {
                         authority
@@ -4859,7 +4952,8 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                             .unwrap_or(false)
                     })
                 },
-            ) {
+            ) && !(backend_ok() && self.unowned_resident_fault_write_permitted(cursor & !4095))
+            {
                 carrick_observability::probes::guest_internal_write_fault(
                     cursor,
                     len as u64,
@@ -11718,9 +11812,20 @@ mod transfer_service_tests {
             backing: Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
             protections: Arc<MemoryProtections>,
             untouched_readable: Mutex<std::collections::BTreeSet<u64>>,
+            armed_access: Arc<Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>>,
             reads: Mutex<Vec<(u64, u64, usize)>>,
         }
-        struct StaticUntouched(Arc<Mutex<std::collections::BTreeSet<u64>>>);
+        fn access_key(access: carrick_mmu_core::aarch64::LeafAccess) -> u8 {
+            match access {
+                carrick_mmu_core::aarch64::LeafAccess::Read => 1,
+                carrick_mmu_core::aarch64::LeafAccess::Write => 2,
+                carrick_mmu_core::aarch64::LeafAccess::Execute => 3,
+            }
+        }
+        struct StaticUntouched {
+            untouched: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+            armed: Arc<Mutex<std::collections::BTreeMap<(u64, u8), carrick_hal::ArmedFirstTouchAccess>>>,
+        }
         impl carrick_hal::FrameCowAuthority for StaticUntouched {
             fn quiesce(
                 &self,
@@ -11768,7 +11873,43 @@ mod transfer_service_tests {
                 access: carrick_mmu_core::aarch64::LeafAccess,
             ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(access == carrick_mmu_core::aarch64::LeafAccess::Read
-                    && self.0.lock().unwrap().contains(&page))
+                    && self.untouched.lock().unwrap().contains(&page))
+            }
+            fn host_armed_first_touch_access(
+                &self,
+                page: u64,
+                access: carrick_mmu_core::aarch64::LeafAccess,
+            ) -> Result<carrick_hal::ArmedFirstTouchAccess, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Ok(self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&(page, access_key(access)))
+                    .copied()
+                    .unwrap_or(carrick_hal::ArmedFirstTouchAccess::Denied))
+            }
+            fn commit_host_first_touch(
+                &self,
+                address: u64,
+                protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+            ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+                let page = address & !0xfff;
+                let permitted = self
+                    .armed
+                    .lock()
+                    .unwrap()
+                    .get(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)))
+                    .copied()
+                    == Some(carrick_hal::ArmedFirstTouchAccess::LiveBacking);
+                if !permitted {
+                    return Ok(false);
+                }
+                protect(page, 3).map_err(std::io::Error::other)?;
+                let mut armed = self.armed.lock().unwrap();
+                armed.remove(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)));
+                armed.remove(&(page, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)));
+                Ok(true)
             }
         }
         impl GuestVmBackend for AbsentLeafVm {
@@ -11802,7 +11943,9 @@ mod transfer_service_tests {
             fn carrier_maintenance_root(
                 &self,
             ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
-                panic!("unused")
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
             }
             fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
                 panic!("unused")
@@ -11823,8 +11966,11 @@ mod transfer_service_tests {
                 Some(LegacyProtectionRead::borrowed(&self.protections))
             }
             fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
-                let allowed = self.untouched_readable.lock().unwrap().clone();
-                Some(Arc::new(StaticUntouched(Arc::new(Mutex::new(allowed)))))
+                let untouched = self.untouched_readable.lock().unwrap().clone();
+                Some(Arc::new(StaticUntouched {
+                    untouched: Arc::new(Mutex::new(untouched)),
+                    armed: Arc::clone(&self.armed_access),
+                }))
             }
             fn translated_read(
                 &self,
@@ -11943,6 +12089,8 @@ mod transfer_service_tests {
         let page4_zero_anon = base_va + 0x4000; // Absent 0 leaf, untouched root-owned anon
         let page5_prepared_rw = base_va + 0x5000; // Prepared RW pointing to distinct IPA
         let page6_mincore_untouched = base_va + 0x6000; // Unowned invalid non-retired (CARRICK_MINCORE_EXACT)
+        let page7_mincore_private_zero = base_va + 0x7000; // Private anon armed: zero without reading PA
+        let page8_mincore_priv_ro = base_va + 0x8000; // Unowned invalid with AP_PRIV_RO: always denied
         let prepared_ipa: u64 = 0x3_4000_0000;
 
         let l0_idx = ((base_va >> 39) & 0x1ff) as usize;
@@ -11997,11 +12145,26 @@ mod transfer_service_tests {
             prepared_ipa | DESC_AF | DESC_AP_EL0 | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
         );
         // Unowned invalid non-retired leaf with live backing PA (CARRICK_MINCORE_EXACT).
+        // `protect_range(0)` clears only VALID (bit 0), retaining the L3 type bit (bit 1).
         write_desc(
             &mut root_bytes,
             0x3000,
             ((page6_mincore_untouched >> 12) & 0x1ff) as usize,
-            page6_mincore_untouched | DESC_AF | DESC_AP_EL0,
+            page6_mincore_untouched | 0b10 | DESC_AF | DESC_AP_EL0,
+        );
+        // Private anonymous armed leaf with sentinel backing 'S' (must read zero without reading PA).
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page7_mincore_private_zero >> 12) & 0x1ff) as usize,
+            page7_mincore_private_zero | 0b10 | DESC_AF | DESC_AP_EL0,
+        );
+        // Unowned invalid leaf with AP_PRIV_RO (must never permit read or write even if armed).
+        write_desc(
+            &mut root_bytes,
+            0x3000,
+            ((page8_mincore_priv_ro >> 12) & 0x1ff) as usize,
+            page8_mincore_priv_ro | 0b10 | DESC_AF | DESC_AP_PRIV_RO,
         );
 
         let mut backing = std::collections::BTreeMap::new();
@@ -12014,11 +12177,37 @@ mod transfer_service_tests {
         backing.insert(page5_prepared_rw, vec![b'S'; 4096]);
         backing.insert(prepared_ipa, vec![b'Q'; 4096]);
         backing.insert(page6_mincore_untouched, vec![b'M'; 4096]);
+        backing.insert(page7_mincore_private_zero, vec![b'S'; 4096]);
+        backing.insert(page8_mincore_priv_ro, vec![b'P'; 4096]);
 
         let protections = Arc::new(MemoryProtections::default());
         let mut untouched_readable = std::collections::BTreeSet::new();
         untouched_readable.insert(page4_zero_anon);
-        untouched_readable.insert(page6_mincore_untouched);
+        let mut armed_access = std::collections::BTreeMap::new();
+        armed_access.insert(
+            (page6_mincore_untouched, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking,
+        );
+        armed_access.insert(
+            (page6_mincore_untouched, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking,
+        );
+        armed_access.insert(
+            (page7_mincore_private_zero, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            carrick_hal::ArmedFirstTouchAccess::PrivateZero,
+        );
+        armed_access.insert(
+            (page7_mincore_private_zero, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking,
+        );
+        armed_access.insert(
+            (page8_mincore_priv_ro, access_key(carrick_mmu_core::aarch64::LeafAccess::Read)),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking,
+        );
+        armed_access.insert(
+            (page8_mincore_priv_ro, access_key(carrick_mmu_core::aarch64::LeafAccess::Write)),
+            carrick_hal::ArmedFirstTouchAccess::LiveBacking,
+        );
 
         let mut engine = Aarch64EngineCore::from_injected_task_only_backend(
             AbsentLeafVm {
@@ -12027,6 +12216,7 @@ mod transfer_service_tests {
                 backing: Mutex::new(backing),
                 protections: Arc::clone(&protections),
                 untouched_readable: Mutex::new(untouched_readable),
+                armed_access: Arc::new(Mutex::new(armed_access)),
                 reads: Mutex::new(Vec::new()),
             },
             Cpu {
@@ -12145,22 +12335,65 @@ mod transfer_service_tests {
             Err(MemoryError::OutOfBounds { .. })
         ));
         engine.set_no_access(page6_mincore_untouched, 4096, false);
+        // AP_PRIV_RO unowned invalid leaf stays closed even if armed.
+        assert!(matches!(
+            engine.read_bytes_raw(page8_mincore_priv_ro, 64),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+        assert!(!engine.guest_range_is_writable(page8_mincore_priv_ro, 64));
+        assert!(matches!(
+            engine.write_bytes_raw(page8_mincore_priv_ro, &[b'W'; 64]),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+        // Private anonymous armed leaf reads zero without ever calling translated_read on its PA.
+        let reads_before = engine.vm.reads.lock().unwrap().len();
+        assert_eq!(
+            engine.read_bytes_raw(page7_mincore_private_zero, 64).unwrap(),
+            vec![0u8; 64]
+        );
+        assert_eq!(
+            engine.atomic_load_user_u32(page7_mincore_private_zero).unwrap(),
+            0
+        );
+        assert_eq!(
+            engine.vm.reads.lock().unwrap().len(),
+            reads_before,
+            "PrivateZero must never read the leftover descriptor PA"
+        );
+        // Host copyout (read(2)) into an untouched armed RW page is admitted and
+        // commits first touch before writing.
+        assert!(engine.guest_range_is_writable(page6_mincore_untouched, 64));
         engine
-            .vm
-            .untouched_readable
-            .lock()
-            .unwrap()
-            .remove(&page6_mincore_untouched);
+            .write_bytes_raw(page6_mincore_untouched, &[b'R'; 64])
+            .unwrap();
+        assert_eq!(
+            engine.read_bytes_raw(page6_mincore_untouched, 64).unwrap(),
+            vec![b'R'; 64]
+        );
+        // Disarmed page7 fails closed on both read and write.
+        engine.vm.armed_access.lock().unwrap().remove(&(
+            page7_mincore_private_zero,
+            access_key(carrick_mmu_core::aarch64::LeafAccess::Read),
+        ));
+        engine.vm.armed_access.lock().unwrap().remove(&(
+            page7_mincore_private_zero,
+            access_key(carrick_mmu_core::aarch64::LeafAccess::Write),
+        ));
         assert!(matches!(
-            engine.read_bytes_raw(page6_mincore_untouched, 64),
+            engine.read_bytes_raw(page7_mincore_private_zero, 64),
             Err(MemoryError::OutOfBounds { .. })
         ));
         assert!(matches!(
-            engine.read_bytes_prefix(page6_mincore_untouched, 64),
+            engine.read_bytes_prefix(page7_mincore_private_zero, 64),
             Err(MemoryError::OutOfBounds { .. })
         ));
         assert!(matches!(
-            engine.atomic_load_user_u32(page6_mincore_untouched),
+            engine.atomic_load_user_u32(page7_mincore_private_zero),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+        assert!(!engine.guest_range_is_writable(page7_mincore_private_zero, 64));
+        assert!(matches!(
+            engine.write_bytes_raw(page7_mincore_private_zero, &[b'W'; 64]),
             Err(MemoryError::OutOfBounds { .. })
         ));
 
