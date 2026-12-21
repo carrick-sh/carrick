@@ -10185,9 +10185,13 @@ mod tests {
                     ruid: 0,
                     euid: 0,
                     suid: 0,
+                    fsuid: 0,
                     rgid: 0,
                     egid: 0,
                     sgid: 0,
+                    fsgid: 0,
+                    dumpable: 1,
+                    cap_flags: 0,
                 }),
             },
         );
@@ -10365,9 +10369,13 @@ mod tests {
             ruid: 0,
             euid: 0,
             suid: 0,
+            fsuid: 0,
             rgid: 0,
             egid: 0,
             sgid: 0,
+            fsgid: 0,
+            dumpable: 1,
+            cap_flags: 0,
         };
         let ns = carrick_el1_abi::VisibleNamespace::unmapped();
         let vis = |id: u32| ZoneNamespaceIds {
@@ -10509,9 +10517,13 @@ mod tests {
                     ruid: 1000,
                     euid: 1000,
                     suid: 1000,
+                    fsuid: 1000,
                     rgid: 1000,
                     egid: 1000,
                     sgid: 1000,
+                    fsgid: 1000,
+                    dumpable: 1,
+                    cap_flags: 0,
                 }),
             },
         );
@@ -10733,9 +10745,13 @@ mod tests {
             ruid: 0,
             euid: 0,
             suid: 0,
+            fsuid: 0,
             rgid: 0,
             egid: 0,
             sgid: 0,
+            fsgid: 0,
+            dumpable: 1,
+            cap_flags: 0,
         };
         let vis = |member: u32, group: u32| ZoneNamespaceIds {
             namespace: root_ns,
@@ -11133,9 +11149,13 @@ mod tests {
             ruid: 0,
             euid: 0,
             suid: 0,
+            fsuid: 0,
             rgid: 0,
             egid: 0,
             sgid: 0,
+            fsgid: 0,
+            dumpable: 1,
+            cap_flags: 0,
         };
         let vis = |namespace: carrick_el1_abi::VisibleNamespace, id: u32| ZoneNamespaceIds {
             namespace,

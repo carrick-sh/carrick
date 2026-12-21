@@ -573,14 +573,7 @@ impl ForkReservation {
         let child_creds = child_resources.credentials();
         leader
             .control_slot()
-            .publish_credentials(carrick_sched_core::ZoneCredentials {
-                ruid: child_creds.ruid().raw(),
-                euid: child_creds.euid().raw(),
-                suid: child_creds.suid().raw(),
-                rgid: child_creds.rgid().raw(),
-                egid: child_creds.egid().raw(),
-                sgid: child_creds.sgid().raw(),
-            });
+            .publish_credentials(child.zone_credentials_for(&child_creds));
         check_failpoint(self.failpoint, KernelFailpoint::AfterObjects)?;
         check_failpoint(self.failpoint, KernelFailpoint::AfterBackendPrepare)?;
         let (start_wait, start_release) = ChildStartWait::pair();

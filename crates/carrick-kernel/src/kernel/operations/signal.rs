@@ -14,8 +14,8 @@ use crate::kernel::container::ContainerId;
 use crate::kernel::core::{Kernel, KernelContext, KernelDomain};
 use crate::kernel::ids::{LinuxSignal, LinuxTid, ProcessGroupId, TaskId};
 use crate::kernel::objects::{
-    DumpableMode, PtraceStopRefusal, PtraceStopSettlement, PtraceSynchronousFault, Task, TaskKey,
-    TaskLifecycle, TaskRef, ThreadKey,
+    PtraceStopRefusal, PtraceStopSettlement, PtraceSynchronousFault, Task, TaskKey, TaskLifecycle,
+    TaskRef, ThreadKey,
 };
 
 /// Result of resolving one Linux signal target against the authoritative
@@ -344,26 +344,20 @@ impl Kernel {
             return Err(carrick_abi::LINUX_EPERM);
         }
         // ptrace(2) "Ptrace access mode checking", `PTRACE_MODE_ATTACH_REALCREDS`:
-        // the caller's REAL uid/gid must equal the target's real, effective and
-        // saved ids, AND the target's dumpable attribute must be 1. Only
-        // `CAP_SYS_PTRACE` overrides either — the Docker default set lacks it
-        // even for root, so euid 0 is NOT a pass (probe `ptraceattach`).
-        let may_ptrace = context
+        // delegate to the single shared `carrick_abi::ptrace_may_access` check.
+        let caller = context
             .task()
-            .caps()
-            .has_effective(crate::namespace::process::CAP_SYS_PTRACE);
-        if !may_ptrace {
-            let caller = context.resources().credentials();
-            let target = tracee.process_credentials();
-            let ids_match = [target.ruid(), target.euid(), target.suid()]
-                .into_iter()
-                .all(|uid| uid == caller.ruid())
-                && [target.rgid(), target.egid(), target.sgid()]
-                    .into_iter()
-                    .all(|gid| gid == caller.rgid());
-            if !ids_match || tracee.dumpable() == DumpableMode::Disable {
-                return Err(carrick_abi::LINUX_EPERM);
-            }
+            .ptrace_caller_creds(&context.resources().credentials());
+        let target = tracee.ptrace_target_creds(&tracee.process_credentials());
+        if !carrick_abi::ptrace_may_access(
+            carrick_abi::PtraceAccessMode::ATTACH_REALCREDS,
+            caller,
+            Some(target),
+            false,
+        )
+        .is_allowed()
+        {
+            return Err(carrick_abi::LINUX_EPERM);
         }
         if !self.bind_ptrace_tracer(&tracee, tracer) {
             return Err(carrick_abi::LINUX_EPERM);
@@ -2006,7 +2000,7 @@ mod tests {
             )
             .expect("fork tracee");
         let tracee_id = tracee.task().key().id;
-        assert_eq!(tracee.task().dumpable(), DumpableMode::User);
+        assert_eq!(tracee.task().dumpable(), crate::kernel::DumpableMode::User);
         assert!(
             !tracer
                 .task()
@@ -2015,7 +2009,9 @@ mod tests {
             "the Docker default capability set lacks CAP_SYS_PTRACE even for root",
         );
 
-        tracee.task().set_dumpable(DumpableMode::Disable);
+        tracee
+            .task()
+            .set_dumpable(crate::kernel::DumpableMode::Disable);
         assert_eq!(
             kernel.attach_task_for_ptrace(&tracer, tracee_id),
             Err(carrick_abi::LINUX_EPERM),

@@ -595,15 +595,17 @@ pub struct ThreadControlSlot {
     affinity_host_alias: AtomicU64,
     affinity_guest_alias: AtomicU64,
     release_waiter: carrick_core::lifecycle::MemberReleaseWaiter,
-    /// Per-thread real, effective, and saved uid/gid triple published via a
-    /// lock-free seqlock in the alignment padding before `service` (`272..304`).
+    /// Per-thread real, effective, saved, and filesystem uid/gid tuple,
+    /// dumpable mode, and effective capability flags published via a lock-free
+    /// seqlock in the padding before `service` (`272..320`).
     credentials: PublishedCredentials,
     /// Exact native service custody survives execution-slot reuse.
     pub service: carrick_core_abi::service::ServiceCell,
 }
 
-/// Lock-free seqlock snapshot of a thread's real, effective, and saved uid/gid
-/// triple (`0` = unpublished, odd = write in progress, even > `0` = stable).
+/// Lock-free seqlock snapshot of a thread's credentials, dumpable attribute,
+/// and relevant effective capability flags (`0` = unpublished, odd = write in
+/// progress, even > `0` = stable).
 #[repr(C)]
 #[derive(::core::fmt::Debug)]
 pub struct PublishedCredentials {
@@ -611,9 +613,13 @@ pub struct PublishedCredentials {
     ruid: AtomicU32,
     euid: AtomicU32,
     suid: AtomicU32,
+    fsuid: AtomicU32,
     rgid: AtomicU32,
     egid: AtomicU32,
     sgid: AtomicU32,
+    fsgid: AtomicU32,
+    dumpable: AtomicU32,
+    cap_flags: AtomicU32,
 }
 
 impl PublishedCredentials {
@@ -623,9 +629,13 @@ impl PublishedCredentials {
             ruid: AtomicU32::new(0),
             euid: AtomicU32::new(0),
             suid: AtomicU32::new(0),
+            fsuid: AtomicU32::new(0),
             rgid: AtomicU32::new(0),
             egid: AtomicU32::new(0),
             sgid: AtomicU32::new(0),
+            fsgid: AtomicU32::new(0),
+            dumpable: AtomicU32::new(0),
+            cap_flags: AtomicU32::new(0),
         }
     }
 
@@ -639,9 +649,13 @@ impl PublishedCredentials {
         self.ruid.store(creds.ruid, Ordering::Relaxed);
         self.euid.store(creds.euid, Ordering::Relaxed);
         self.suid.store(creds.suid, Ordering::Relaxed);
+        self.fsuid.store(creds.fsuid, Ordering::Relaxed);
         self.rgid.store(creds.rgid, Ordering::Relaxed);
         self.egid.store(creds.egid, Ordering::Relaxed);
         self.sgid.store(creds.sgid, Ordering::Relaxed);
+        self.fsgid.store(creds.fsgid, Ordering::Relaxed);
+        self.dumpable.store(creds.dumpable, Ordering::Relaxed);
+        self.cap_flags.store(creds.cap_flags, Ordering::Relaxed);
         self.seq.store(even, Ordering::Release);
     }
 
@@ -660,9 +674,13 @@ impl PublishedCredentials {
             ruid: self.ruid.load(Ordering::Relaxed),
             euid: self.euid.load(Ordering::Relaxed),
             suid: self.suid.load(Ordering::Relaxed),
+            fsuid: self.fsuid.load(Ordering::Relaxed),
             rgid: self.rgid.load(Ordering::Relaxed),
             egid: self.egid.load(Ordering::Relaxed),
             sgid: self.sgid.load(Ordering::Relaxed),
+            fsgid: self.fsgid.load(Ordering::Relaxed),
+            dumpable: self.dumpable.load(Ordering::Relaxed),
+            cap_flags: self.cap_flags.load(Ordering::Relaxed),
         };
         fence(Ordering::Acquire);
         let seq2 = self.seq.load(Ordering::Relaxed);
@@ -3443,7 +3461,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_mm) == 1168);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, exit_reservation_wait_address) == 1176);
     assert!(core::mem::offset_of!(ThreadControlSlot, credentials) == 272);
-    assert!(core::mem::size_of::<PublishedCredentials>() == 32);
+    assert!(core::mem::size_of::<PublishedCredentials>() == 48);
     assert!(core::mem::align_of::<PublishedCredentials>() == 8);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, visible_namespace) == 1184);
 
@@ -3875,9 +3893,13 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PublishedCrede
                 ruid: _,
                 euid: _,
                 suid: _,
+                fsuid: _,
                 rgid: _,
                 egid: _,
                 sgid: _,
+                fsgid: _,
+                dumpable: _,
+                cap_flags: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -3901,6 +3923,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PublishedCrede
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fsuid,
+            base_offset + ::core::mem::offset_of!(Self, fsuid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.rgid,
             base_offset + ::core::mem::offset_of!(Self, rgid) as u64,
             sink,
@@ -3913,6 +3940,21 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PublishedCrede
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.sgid,
             base_offset + ::core::mem::offset_of!(Self, sgid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fsgid,
+            base_offset + ::core::mem::offset_of!(Self, fsgid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.dumpable,
+            base_offset + ::core::mem::offset_of!(Self, dumpable) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cap_flags,
+            base_offset + ::core::mem::offset_of!(Self, cap_flags) as u64,
             sink,
         );
     }
@@ -4943,9 +4985,13 @@ mod tests {
             ruid: 1000,
             euid: 1000,
             suid: 0,
+            fsuid: 1003,
             rgid: 1001,
             egid: 1002,
             sgid: 0,
+            fsgid: 1004,
+            dumpable: 0,
+            cap_flags: carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE,
         };
         creds.publish(first);
         assert_eq!(creds.try_read(), Ok(Some(first)));
@@ -5345,7 +5391,7 @@ mod layout_manifest {
             credentials,
             PublishedCredentials,
             272,
-            32,
+            48,
             8
         );
         field!(

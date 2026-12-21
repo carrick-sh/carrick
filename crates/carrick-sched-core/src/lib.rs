@@ -3843,16 +3843,28 @@ pub struct HostHandback {
     pub homeless: bool,
 }
 
-/// Real, effective, and saved uid/gid triple published from a live thread's
-/// control slot for ptrace-mode `/proc` access checks and file ownership.
+/// Effective `CAP_SYS_PTRACE` bit in [`ZoneCredentials::cap_flags`].
+pub const ZONE_CRED_CAP_SYS_PTRACE: u32 = 1 << 0;
+/// Effective `CAP_DAC_OVERRIDE` bit in [`ZoneCredentials::cap_flags`].
+pub const ZONE_CRED_CAP_DAC_OVERRIDE: u32 = 1 << 1;
+/// Effective `CAP_DAC_READ_SEARCH` bit in [`ZoneCredentials::cap_flags`].
+pub const ZONE_CRED_CAP_DAC_READ_SEARCH: u32 = 1 << 2;
+
+/// Real, effective, saved, and filesystem uid/gid tuple plus dumpable mode and
+/// relevant effective capability bits published from a live thread's control
+/// slot for ptrace-mode `/proc` access checks and file ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ZoneCredentials {
     pub ruid: u32,
     pub euid: u32,
     pub suid: u32,
+    pub fsuid: u32,
     pub rgid: u32,
     pub egid: u32,
     pub sgid: u32,
+    pub fsgid: u32,
+    pub dumpable: u32,
+    pub cap_flags: u32,
 }
 
 /// Namespace-scoped identity, member/group IDs, and credentials read from a

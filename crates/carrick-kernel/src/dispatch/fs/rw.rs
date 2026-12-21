@@ -1576,10 +1576,17 @@ impl<'a> FsView<'a> {
                     contents,
                     offset,
                     origin:
-                        carrick_vfs::SyntheticOrigin::Blob
-                        | carrick_vfs::SyntheticOrigin::ProcSyscall { .. },
+                        origin @ (carrick_vfs::SyntheticOrigin::Blob
+                        | carrick_vfs::SyntheticOrigin::ProcSyscall { .. }),
                     ..
                 } => {
+                    if let carrick_vfs::SyntheticOrigin::ProcSyscall {
+                        read_errno: Some(errno),
+                        ..
+                    } = *origin
+                    {
+                        return Ok(DispatchOutcome::errno(errno));
+                    }
                     let remaining: &[u8] = contents.get(*offset..).unwrap_or(&[]);
                     let read_len = remaining.len().min(length);
                     let outcome = deliver_read(memory, address, read_len, &remaining[..read_len])?;
@@ -1612,8 +1619,17 @@ impl<'a> FsView<'a> {
                 path,
                 contents,
                 offset,
+                origin,
                 ..
             } => {
+                if let carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    read_errno: Some(errno),
+                    ..
+                } = *origin
+                {
+                    drop(open);
+                    return Ok(DispatchOutcome::errno(errno));
+                }
                 // `/proc/<pid>/mem` for the guest's own process is a synthetic
                 // file whose reads translate the file offset as a GUEST VIRTUAL
                 // ADDRESS and return that process's memory there (debuggers +
@@ -2073,13 +2089,24 @@ impl<'a> FsView<'a> {
                 return Ok(DispatchOutcome::errno(LINUX_EBADF));
             }
             OpenDescription::File { .. } | OpenDescription::InMemoryFile { .. } => unreachable!(),
-            OpenDescription::SyntheticFile { contents, .. } => contents
-                .get(offset..)
-                .unwrap_or_default()
-                .iter()
-                .take(length)
-                .copied()
-                .collect(),
+            OpenDescription::SyntheticFile {
+                contents, origin, ..
+            } => {
+                if let carrick_vfs::SyntheticOrigin::ProcSyscall {
+                    read_errno: Some(errno),
+                    ..
+                } = *origin
+                {
+                    return Ok(DispatchOutcome::errno(errno));
+                }
+                contents
+                    .get(offset..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(length)
+                    .copied()
+                    .collect()
+            }
             OpenDescription::ProcExecutable { executable, .. } => {
                 retained_executable_bytes(executable, offset, length)?
             }
@@ -3494,8 +3521,18 @@ impl<'a> FsView<'a> {
                     read_len
                 }
                 OpenDescription::SyntheticFile {
-                    contents, offset, ..
+                    contents,
+                    offset,
+                    origin,
+                    ..
                 } => {
+                    if let carrick_vfs::SyntheticOrigin::ProcSyscall {
+                        read_errno: Some(errno),
+                        ..
+                    } = *origin
+                    {
+                        return Ok(DispatchOutcome::errno(errno));
+                    }
                     let read_len = read_from_contents_at(memory, contents, *offset, &iovecs)?;
                     *offset += read_len;
                     read_len
@@ -3769,7 +3806,16 @@ impl<'a> FsView<'a> {
                 OpenDescription::File { contents, .. } => {
                     read_from_file_contents_at(memory, contents, offset, &iovecs)?
                 }
-                OpenDescription::SyntheticFile { contents, .. } => {
+                OpenDescription::SyntheticFile {
+                    contents, origin, ..
+                } => {
+                    if let carrick_vfs::SyntheticOrigin::ProcSyscall {
+                        read_errno: Some(errno),
+                        ..
+                    } = *origin
+                    {
+                        return Ok(DispatchOutcome::errno(errno));
+                    }
                     read_from_contents_at(memory, contents, offset, &iovecs)?
                 }
                 OpenDescription::ProcExecutable { executable, .. } => {

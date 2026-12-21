@@ -8621,9 +8621,13 @@ mod tests {
             ruid: 1000,
             euid: 1000,
             suid: 1000,
+            fsuid: 1000,
             rgid: 1000,
             egid: 1000,
             sgid: 1000,
+            fsgid: 1000,
+            dumpable: 1,
+            cap_flags: 0,
         };
         // SAFETY: `storage` is zeroed, page-aligned, and large enough for both
         // `ThreadLifecyclePage` at 0 and `ThreadControlSlot` at `ctl_off`.

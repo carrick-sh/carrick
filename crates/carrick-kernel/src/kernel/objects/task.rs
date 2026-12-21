@@ -992,7 +992,78 @@ impl Task {
     /// Linux process share one set, which is why this is task state and not
     /// thread state.
     pub fn with_caps<R>(&self, f: impl FnOnce(&mut CapabilitySet) -> R) -> R {
-        f(&mut self.creds_ns.lock().caps)
+        let out = f(&mut self.creds_ns.lock().caps);
+        self.republish_all_thread_credentials();
+        out
+    }
+
+    /// Build the zone-published credential projection for `creds` on this task.
+    pub fn zone_credentials_for(&self, creds: &Credentials) -> carrick_sched_core::ZoneCredentials {
+        let caps = self.caps();
+        let mut cap_flags = 0u32;
+        if caps.has_effective(crate::namespace::process::CAP_SYS_PTRACE) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_SYS_PTRACE;
+        }
+        if caps.has_effective(crate::namespace::process::CAP_DAC_OVERRIDE) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_OVERRIDE;
+        }
+        if caps.has_effective(crate::namespace::process::CAP_DAC_READ_SEARCH) {
+            cap_flags |= carrick_sched_core::ZONE_CRED_CAP_DAC_READ_SEARCH;
+        }
+        carrick_sched_core::ZoneCredentials {
+            ruid: creds.ruid().raw(),
+            euid: creds.euid().raw(),
+            suid: creds.suid().raw(),
+            fsuid: creds.fsuid().raw(),
+            rgid: creds.rgid().raw(),
+            egid: creds.egid().raw(),
+            sgid: creds.sgid().raw(),
+            fsgid: creds.fsgid().raw(),
+            dumpable: self.dumpable() as u32,
+            cap_flags,
+        }
+    }
+
+    /// Build the caller credential view for [`carrick_abi::ptrace_may_access`].
+    pub(crate) fn ptrace_caller_creds(
+        &self,
+        creds: &Credentials,
+    ) -> carrick_abi::PtraceCallerCreds {
+        carrick_abi::PtraceCallerCreds {
+            ruid: creds.ruid(),
+            rgid: creds.rgid(),
+            fsuid: creds.fsuid(),
+            fsgid: creds.fsgid(),
+            has_cap_sys_ptrace: self
+                .caps()
+                .has_effective(crate::namespace::process::CAP_SYS_PTRACE),
+        }
+    }
+
+    /// Build the target credential view for [`carrick_abi::ptrace_may_access`].
+    pub(crate) fn ptrace_target_creds(
+        &self,
+        creds: &Credentials,
+    ) -> carrick_abi::PtraceTargetCreds {
+        carrick_abi::PtraceTargetCreds {
+            ruid: creds.ruid(),
+            euid: creds.euid(),
+            suid: creds.suid(),
+            rgid: creds.rgid(),
+            egid: creds.egid(),
+            sgid: creds.sgid(),
+            dumpable: carrick_abi::PtraceDumpable::from_raw(self.dumpable() as u32),
+        }
+    }
+
+    fn republish_all_thread_credentials(&self) {
+        let threads = self.threads();
+        for thread in threads {
+            let creds = thread.scheduling_credentials();
+            thread
+                .control_slot()
+                .publish_credentials(self.zone_credentials_for(&creds));
+        }
     }
 
     /// This process's user namespace, by value.
@@ -1015,10 +1086,13 @@ impl Task {
     /// no reader sees the new namespace with the old caps.
     pub fn unshare_user_ns(&self) -> crate::namespace::NsId {
         let id = crate::namespace::process::alloc_ns_id();
-        let mut guard = self.creds_ns.lock();
-        let parent = guard.user.id;
-        guard.user = UserNs::fresh(id, parent);
-        guard.caps = CapabilitySet::full();
+        {
+            let mut guard = self.creds_ns.lock();
+            let parent = guard.user.id;
+            guard.user = UserNs::fresh(id, parent);
+            guard.caps = CapabilitySet::full();
+        }
+        self.republish_all_thread_credentials();
         id
     }
 
@@ -1185,6 +1259,7 @@ impl Task {
     /// and exec resets it through [`Task::reset_dumpable_for_exec`].
     pub fn set_dumpable(&self, mode: DumpableMode) {
         self.dumpable.store(mode as i32, Ordering::Relaxed);
+        self.republish_all_thread_credentials();
     }
 
     /// exec restores the default (prctl(2): "the dumpable attribute is reset
