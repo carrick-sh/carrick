@@ -1,0 +1,4 @@
+test = "carrick_kernel::dispatch::carrier_loop::tests::first_registration_retains_only_the_registered_home"
+reason = "#4258 L7b.4 (PR #4332): the first registration is now switched in as well as retained."
+replaced_by = "carrick_kernel::dispatch::carrier_loop::tests::first_registration_switches_in_only_the_registered_home"
+pr = 4332

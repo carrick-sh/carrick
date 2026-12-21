@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::aarch64_process_tests::process_record_for_call_refreshes_resting_retained_home_and_fails_closed"
+reason = "#4258 L7b.4 (PR #4332): the generation refresh at entry is gone: the load switches the home in with its own generation. An entry that finds a home resting is now refused and counted."
+replaced_by = "carrick_el1_linux::aarch64_process_tests::resident_root_tests::an_unswitched_registered_home_is_never_entered_or_supplied"
+pr = 4332
