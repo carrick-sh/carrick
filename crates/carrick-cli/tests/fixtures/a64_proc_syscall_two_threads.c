@@ -200,42 +200,27 @@ static char *append_i64(char *p, i64 v) {
     return append_dec(p, (u64)v);
 }
 
-static void write_kv_i64(const char *k, i64 v) {
-    char buf[64];
-    char *p = append_str(buf, k);
-    p = append_i64(p, v);
-    *p++ = '\n';
-    *p = '\0';
-    write_str(buf);
-}
-
-static void probe_path(const char *label, const char *path) {
-    char buf[256];
+static char *append_probe(char *p, const char *tag, const char *path) {
+    char buf[128];
     i64 fd = sys4(NR_OPENAT, AT_FDCWD, (u64)path, O_RDONLY, 0);
-    write_str(label);
-    write_str(" ");
-    write_str(path);
-    write_str(" open=");
-    char num[32];
-    char *p = append_i64(num, fd);
-    *p = '\0';
-    write_str(num);
+    p = append_str(p, " ");
+    p = append_str(p, tag);
+    p = append_str(p, "=");
+    p = append_i64(p, fd);
     if (fd >= 0) {
         i64 n = sys3(NR_READ, (u64)fd, (u64)buf, (u64)(sizeof(buf) - 1));
         (void)sys1(NR_CLOSE, (u64)fd);
-        write_str(" read=");
-        p = append_i64(num, n);
-        *p = '\0';
-        write_str(num);
+        p = append_str(p, "/");
+        p = append_i64(p, n);
         if (n > 0) {
-            buf[n] = '\0';
-            write_str(" body=");
-            write_str(buf);
-            if (buf[n - 1] != '\n') write_str("\n");
-            return;
+            p = append_str(p, ":");
+            for (i64 i = 0; i < n && i < 24; i++) {
+                char c = buf[i];
+                *p++ = (c == '\n') ? '|' : c;
+            }
         }
     }
-    write_str("\n");
+    return p;
 }
 
 static int wait_blocked_syscall(
@@ -288,36 +273,38 @@ static int wait_blocked_syscall(
         }
         (void)sys1(NR_SCHED_YIELD, 0);
     }
-    write_str(label);
-    write_str(" last_stat=");
-    write_str(last_stat[0] ? last_stat : "(empty)\n");
-    write_str(label);
-    write_str(" last=");
-    write_str(last_buf);
-    if (last_buf[0] == '\0') write_str("(empty)\n");
-    write_kv_i64("diag_pid=", pid);
-    write_kv_i64("diag_tid=", tid);
-    write_kv_i64("diag_last_sn=", last_sn);
-    write_kv_i64("diag_last_n=", last_n);
-    probe_path("diag_stat", stat_path);
-    probe_path("diag_sys", syscall_path);
+    char line[512];
+    char *p = append_str(line, label);
+    p = append_str(p, " p=");
+    p = append_i64(p, pid);
+    p = append_str(p, " t=");
+    p = append_i64(p, tid);
+    p = append_str(p, " sn=");
+    p = append_i64(p, last_sn);
+    p = append_str(p, " n=");
+    p = append_i64(p, last_n);
+    p = append_probe(p, "st", stat_path);
+    p = append_probe(p, "sy", syscall_path);
     char alt[96];
-    char *p = append_str(alt, "/proc/self/task/");
-    p = append_dec(p, (u64)tid);
-    p = append_str(p, "/syscall");
+    char *ap = append_str(alt, "/proc/self/task/");
+    ap = append_dec(ap, (u64)tid);
+    ap = append_str(ap, "/syscall");
+    *ap = '\0';
+    p = append_probe(p, "sf", alt);
+    ap = append_str(alt, "/proc/");
+    ap = append_dec(ap, (u64)pid);
+    ap = append_str(ap, "/stat");
+    *ap = '\0';
+    p = append_probe(p, "ps", alt);
+    ap = append_str(alt, "/proc/");
+    ap = append_dec(ap, (u64)tid);
+    ap = append_str(ap, "/syscall");
+    *ap = '\0';
+    p = append_probe(p, "ts", alt);
+    p = append_probe(p, "ss", "/proc/self/syscall");
+    *p++ = '\n';
     *p = '\0';
-    probe_path("diag_self_task_sys", alt);
-    p = append_str(alt, "/proc/");
-    p = append_dec(p, (u64)pid);
-    p = append_str(p, "/stat");
-    *p = '\0';
-    probe_path("diag_pid_stat", alt);
-    p = append_str(alt, "/proc/");
-    p = append_dec(p, (u64)tid);
-    p = append_str(p, "/syscall");
-    *p = '\0';
-    probe_path("diag_tid_sys", alt);
-    probe_path("diag_self_sys", "/proc/self/syscall");
+    write_str(line);
     return 0;
 }
 
