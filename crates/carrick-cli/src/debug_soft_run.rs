@@ -388,7 +388,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 Some(fault) => {
                     summary.signal = Some(fault.signum);
                     summary.fault_addr = Some(format!("{:#x}", fault.fault_addr));
-                    summary.fault_pc = Some(format!("{:#x}", fault.elr));
+                    summary.fault_pc = fault.elr.map(|elr| format!("{elr:#x}"));
                     128 + fault.signum
                 }
                 None => {

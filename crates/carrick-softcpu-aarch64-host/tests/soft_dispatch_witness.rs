@@ -1655,8 +1655,8 @@ fn soft_single_process_store_after_mprotect_prot_read_faults_with_segv_accerr() 
             signum: 11, // SIGSEGV
             si_code: 2, // SEGV_ACCERR
             fault_addr: anon_va,
-            elr: CODE_VA + 4 * 4,
-            syndrome: 0x9200_004f,
+            elr: Some(CODE_VA + 4 * 4),
+            syndrome: Some(0x9200_004f),
         })
     );
 
@@ -1742,8 +1742,8 @@ fn soft_single_process_access_after_munmap_faults_with_segv_maperr() {
             signum: 11, // SIGSEGV
             si_code: 1, // SEGV_MAPERR
             fault_addr: anon_va,
-            elr: CODE_VA + 3 * 4,
-            syndrome: 0x9200_0007,
+            elr: Some(CODE_VA + 3 * 4),
+            syndrome: Some(0x9200_0007),
         })
     );
 }
@@ -2342,7 +2342,7 @@ fn soft_carrier_serves_rewritten_code_and_faults_after_prot_none() {
     let fault = run.terminating_fault.expect("PROT_NONE fetch must fault");
     assert_eq!(
         (fault.signum, fault.fault_addr, fault.elr),
-        (11, CODE_VA + 4, CODE_VA + 4)
+        (11, CODE_VA + 4, Some(CODE_VA + 4))
     );
 }
 
@@ -2393,7 +2393,7 @@ fn soft_carrier_faults_after_munmap_of_resident_code() {
     let fault = run.terminating_fault.expect("unmapped fetch must fault");
     assert_eq!(
         (fault.signum, fault.fault_addr, fault.elr),
-        (11, mapped + 4, mapped + 4)
+        (11, mapped + 4, Some(mapped + 4))
     );
 }
 
@@ -3519,8 +3519,8 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
             signum: 11,
             si_code: 1,
             fault_addr: HIGH_BASE + GUEST_PAGE_BYTES,
-            elr: CODE_VA + 7 * 4,
-            syndrome: 0x9200_0007,
+            elr: Some(CODE_VA + 7 * 4),
+            syndrome: Some(0x9200_0007),
         })
     );
     assert_eq!(
@@ -4092,7 +4092,7 @@ fn soft_single_process_munmap_elf_text_unmaps_and_faults_on_fetch() {
     assert_eq!(fault.signum, 11, "expected SIGSEGV");
     assert_eq!(fault.si_code, 1, "expected SEGV_MAPERR");
     assert_eq!(fault.fault_addr, CODE_VA + GUEST_PAGE_BYTES);
-    assert_eq!(fault.elr, CODE_VA + GUEST_PAGE_BYTES);
+    assert_eq!(fault.elr, Some(CODE_VA + GUEST_PAGE_BYTES));
 }
 
 #[test]
@@ -4179,11 +4179,11 @@ fn soft_single_process_exec_prot_none_faults_with_segv_accerr() {
         assert_eq!(fault.signum, 11, "{label}: expected SIGSEGV");
         assert_eq!(
             fault.si_code, expected_si_code,
-            "{label}: wrong si_code (syndrome={:#x})",
+            "{label}: wrong si_code (syndrome={:#x?})",
             fault.syndrome
         );
         assert_eq!(fault.fault_addr, va, "{label}: wrong fault_addr");
-        assert_eq!(fault.elr, va, "{label}: wrong elr");
+        assert_eq!(fault.elr, Some(va), "{label}: wrong elr");
     }
 }
 
@@ -4218,8 +4218,8 @@ fn soft_single_process_el0_udf_lowers_to_sigill() {
             signum: 4,  // SIGILL
             si_code: 1, // ILL_ILLOPC
             fault_addr: CODE_VA + 4,
-            elr: CODE_VA + 4,
-            syndrome: 0x0200_0000,
+            elr: Some(CODE_VA + 4),
+            syndrome: Some(0x0200_0000),
         })
     );
 }

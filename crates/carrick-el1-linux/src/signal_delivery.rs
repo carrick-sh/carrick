@@ -469,7 +469,21 @@ where
                     return None;
                 }
                 return if let policy::Delivery::Terminate { .. } = policy::default_delivery(sig) {
-                    Some(match process.exit_with_signal(sig) {
+                    // The fault that ends the run stays in this member's slot
+                    // for the host's record of the run; the member never runs
+                    // again to read it. An exit still owed withdraws it.
+                    let fault = info.filter(|_| process.last_selected_forced_fault());
+                    if let Some(fault) = &fault {
+                        slot.publish_synchronous_fault(sig, fault.si_code, fault.si_addr);
+                        slot.synchronous_fault_default();
+                    }
+                    let exited = process.exit_with_signal(sig);
+                    if fault.is_some()
+                        && matches!(exited, Ok(LifecycleOutcome::HostCustody) | Err(_))
+                    {
+                        slot.clear_synchronous_fault();
+                    }
+                    Some(match exited {
                         Ok(LifecycleOutcome::HostCustody) => process.user_return_host_custody(),
                         Ok(_) => SignalReturnRoute::Suspended,
                         Err(NativeFailure::GroupExitCustody) => machine.group_exit_custody(task),
