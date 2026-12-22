@@ -16,7 +16,7 @@ mod trap;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use cpu::{Arm64, Flushing, Root};
-pub use note::ElfNote;
+pub use note::note;
 pub use pte::Pte;
 pub use regs::{Extra, Regs};
 
