@@ -472,3 +472,50 @@ fn a_default_stop_parks_the_resident_root_on_its_own_record() {
     );
     assert_eq!(refusals(fixture), 0);
 }
+
+/// A fault whose default action the ring takes for the resident root ends the
+/// run there. The host never sees the exception, so the ring leaves what it
+/// was in the root's control slot, for the run's record.
+#[test]
+fn a_fatal_fault_of_the_resident_root_stays_in_its_control_slot() {
+    use carrick_signal_core::policy::{SigBlockMask, Signal};
+    const FAULT: u64 = 0x2100_0000_0000;
+    let fixture = slot_root();
+    super::publish_test_carrier_record(
+        fixture.zone,
+        carrick_core_abi::carrier_capabilities::ProcessFork::Native,
+    );
+    fixture.zone.spaces.set_idle_ttbr(0x30000);
+    resident_root(fixture);
+    super::super::aarch64_process::with_admitted_process(
+        BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        },
+        &fixture.task,
+        Aarch64EntryContext::saved(&Aarch64ParkedContext::ZERO),
+        fixture_ttbr0(fixture),
+        fixture.page,
+        fixture.control,
+        &mut fixture.process_service(),
+        |process| {
+            process
+                .force_sigsegv_info(
+                    SigBlockMask::blocking_all_of(carrick_signal_core::SignalSet::from_bits(0)),
+                    carrick_syscall_abi::LinuxSiginfo {
+                        si_code: 2,
+                        si_addr: FAULT,
+                        ..carrick_syscall_abi::LinuxSiginfo::empty()
+                    },
+                )
+                .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(fixture.control.synchronous_fault(), None);
+    let _ = user_return(fixture, &mut svc_frame(0x40_0000));
+    assert_eq!(
+        fixture.control.synchronous_fault(),
+        Some((Signal::SEGV, 2, FAULT, true))
+    );
+}
