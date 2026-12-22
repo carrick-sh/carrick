@@ -2534,6 +2534,49 @@ fn soft_run_l2a_last_member_publishes_nonzero_group_status() {
     assert_l2a_terminal("last_member", b"L", L2aTerminal::Exited(43));
 }
 
+/// Run the `passed` rows that `rows` selects from this binary, ten times over,
+/// while `load` host threads consume execution capacity. The load threads are
+/// test-only: they cannot change the guest-visible path or satisfy any row's
+/// assertion.
+fn assert_rows_hold_under_load(run_id: &str, rows: &[&str], passed: usize, load: usize) {
+    let spinning = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let workers: Vec<_> = (0..load)
+        .map(|_| {
+            let spinning = spinning.clone();
+            std::thread::spawn(move || {
+                while spinning.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    for population in 0..10 {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env("CARRICK_ALLOW_LOAD", "1")
+            .env(
+                "CARRICK_RUN_ID",
+                format!("{run_id}-{}-{population}", std::process::id()),
+            )
+            .timeout(Duration::from_secs(300))
+            .args(rows)
+            .args(["--nocapture", "--test-threads=1"])
+            .output()
+            .expect("run the rows under load");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.contains(&format!("test result: ok. {passed} passed;")),
+            "{rows:?} under load, population {population} ({}):\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+    spinning.store(false, std::sync::atomic::Ordering::Relaxed);
+    for worker in workers {
+        worker.join().expect("join deliberate load worker");
+    }
+}
+
 /// The hosted runtime recipe passes a name filter to libtest and has no
 /// ignored-test switch. An explicit filter selects this launcher, which
 /// runs the same ignored rows that a direct libtest invocation selects.
@@ -2543,42 +2586,19 @@ fn dispatch_l2a_ignored_witnesses() {
     if !std::env::args_os().any(|arg| arg == "dispatch_l2a_ignored_witnesses") {
         return;
     }
-    // Exercise each race ten times while a separate host thread consumes
-    // execution capacity. The load thread is test-only and cannot change the
-    // guest-visible path or satisfy any terminal assertion.
-    let load = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let load_flag = load.clone();
-    let worker = std::thread::spawn(move || {
-        while load_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
-    });
-    for population in 0..10 {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .env("CARRICK_ALLOW_LOAD", "1")
-            .env(
-                "CARRICK_RUN_ID",
-                format!("w3990-soft-a64-{}-{population}", std::process::id()),
-            )
-            .timeout(Duration::from_secs(300))
-            .args([
-                "soft_run_l2a_",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .output()
-            .expect("run L2a ignored witnesses under load");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 3 passed;"),
-            "L2a ignored witnesses under load, population {population} ({}):\n{stdout}\n{stderr}",
-            output.status
-        );
+    assert_rows_hold_under_load("w3990-soft-a64", &["soft_run_l2a_", "--ignored"], 3, 1);
+}
+
+/// #4258 L7b.4: the resident root's rows race its worker, its child and the
+/// host's stdin, so they are also run as a population, with every host CPU
+/// busy. An explicit filter selects this launcher.
+#[test]
+fn dispatch_root_resident_rows_under_load() {
+    if !std::env::args_os().any(|arg| arg == "dispatch_root_resident_rows_under_load") {
+        return;
     }
-    load.store(false, std::sync::atomic::Ordering::Relaxed);
-    worker.join().expect("join deliberate load worker");
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_rows_hold_under_load("l7b4-soft-a64", &["soft_run_root_resident_"], 9, cpus);
 }
 
 /// #4078 C3: `carrick debug soft-run` must stream guest stdout and stderr live
