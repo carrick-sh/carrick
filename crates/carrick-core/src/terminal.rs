@@ -2486,10 +2486,16 @@ mod tests {
 
         let foreign = sole(other, &[7], 7).unwrap();
         let foreign_receipts = receipts();
+        let early_receipts = receipts();
         let own_receipts = receipts();
         let Err(closing) = closing.settle_exec(&page, foreign_receipts, &foreign) else {
             panic!("another process's proof must not settle this exec");
         };
+        page.live.store(2, core::sync::atomic::Ordering::Release);
+        let Err(closing) = closing.settle_exec(&page, early_receipts, &alone) else {
+            panic!("a member still counted live must not settle this exec");
+        };
+        page.live.store(1, core::sync::atomic::Ordering::Release);
         assert!(closing.settle_exec(&page, own_receipts, &alone).is_ok());
     }
 

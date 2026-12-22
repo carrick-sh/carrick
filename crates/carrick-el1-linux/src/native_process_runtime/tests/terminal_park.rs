@@ -6061,6 +6061,19 @@ fn begin_leader_exec<C: super::ProcessContext + 'static>(
 fn resume_exec_owner<C: super::ProcessContext + 'static>(
     fixture: &'static super::NativeSignalFixture<C>,
 ) -> bool {
+    match try_resume_exec_owner(fixture) {
+        Ok(NativeResume::NoPending) => true,
+        Ok(NativeResume::Left(None)) => false,
+        _ => panic!("the exec owner neither finished nor parked"),
+    }
+}
+
+/// Resume the exec owner's record from its slot's queue. However the exec
+/// ends, no exit may be reported for its caller.
+#[cfg(test)]
+fn try_resume_exec_owner<C: super::ProcessContext + 'static>(
+    fixture: &'static super::NativeSignalFixture<C>,
+) -> Result<NativeResume, carrick_core_abi::NativeRunFailureCause> {
     assert_eq!(
         fixture
             .zone
@@ -6093,11 +6106,7 @@ fn resume_exec_owner<C: super::ProcessContext + 'static>(
         None,
         "a sibling's exit must not kill the exec's caller"
     );
-    match resumed {
-        Ok(NativeResume::NoPending) => true,
-        Ok(NativeResume::Left(None)) => false,
-        _ => panic!("the exec owner neither finished nor parked"),
-    }
+    resumed
 }
 
 /// One sibling's raw `exit(0)` through the production dispatch. Its lane runs
@@ -6284,6 +6293,90 @@ fn exec_is_woken_only_by_the_last_sibling_to_leave<C, B>(
     assert_eq!(
         fixture.task.mm.key.load(Ordering::Acquire),
         successor_mm.raw()
+    );
+}
+
+/// The registry and the process graph each hold a process's members. Once the
+/// last row is gone, a member the graph still holds is a broken invariant:
+/// nobody is left to retire it or to wake the exec. The run stops naming the
+/// exec, and the new program never starts beside that member.
+#[cfg(test)]
+fn exec_refuses_a_member_only_the_graph_holds<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use core::sync::atomic::Ordering;
+
+    for caller_kept in [true, false] {
+        let fixture: &'static super::NativeSignalFixture<C> =
+            Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+        let (task, control, slot, record) = spawn_born_sibling(fixture, make_words);
+        begin_leader_exec(fixture, make_words);
+        let predecessor_mm = fixture.task.mm.key.load(Ordering::Acquire);
+        sibling_raw_exit(
+            fixture,
+            make_words,
+            isa,
+            (task, control, slot),
+            Some(Box::new(move || assert!(!resume_exec_owner(fixture)))),
+        );
+        {
+            let mut graph = fixture.runtime.graph.lock();
+            let root = graph.root_key;
+            let members = &mut graph
+                .owner
+                .task_mut(root)
+                .unwrap()
+                .native_mut()
+                .resources_mut()
+                .members;
+            assert_eq!(members.len(), 1);
+            let mut stray = members[0].clone();
+            stray.record = record;
+            if !caller_kept {
+                members.clear();
+            }
+            members.push(stray);
+        }
+        let Err(failure) = try_resume_exec_owner(fixture) else {
+            panic!("the exec settled beside a member the graph still holds");
+        };
+        assert_eq!(
+            failure.reason,
+            carrick_core_abi::NativeRunFailureReason::ServiceQuarantinedExecAdoption
+        );
+        assert_eq!(
+            fixture.task.mm.key.load(Ordering::Acquire),
+            predecessor_mm,
+            "a refused exec must not install its new image"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_refuses_a_member_only_the_graph_holds_x86() {
+    exec_refuses_a_member_only_the_graph_holds::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_refuses_a_member_only_the_graph_holds_aarch64() {
+    exec_refuses_a_member_only_the_graph_holds::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
 }
 
