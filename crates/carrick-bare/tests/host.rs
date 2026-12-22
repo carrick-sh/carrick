@@ -526,15 +526,35 @@ fn passes_enforces_every_test_rule() {
     };
     let counts = |done, out0| Action::DoneCounts { done, out0 };
 
-    fail(Action::DoneWithWords, TESTS[0].name, 1, "stray guest warning");
+    fail(
+        Action::DoneWithWords,
+        TESTS[0].name,
+        1,
+        "stray guest warning",
+    );
     fail(Action::DoneWithCrash, TESTS[0].name, 1, "silent crash");
-    fail(Action::PassAfterKickAndRing, TESTS[0].name, 0, "rounds must be at least 1");
+    fail(
+        Action::PassAfterKickAndRing,
+        TESTS[0].name,
+        0,
+        "rounds must be at least 1",
+    );
     fail(counts([1, 1], 1), "no_such_test", 1, "unknown test");
 
     // CountRule::EachCpu: every CPU must report > 0 and >= rounds.
     let each = "copy_stops_at_a_hole";
-    fail(counts([1, 2], 0), each, 2, "cpu 0 finished only 1 of 2 rounds");
-    fail(counts([2, 1], 0), each, 2, "cpu 1 finished only 1 of 2 rounds");
+    fail(
+        counts([1, 2], 0),
+        each,
+        2,
+        "cpu 0 finished only 1 of 2 rounds",
+    );
+    fail(
+        counts([2, 1], 0),
+        each,
+        2,
+        "cpu 1 finished only 1 of 2 rounds",
+    );
     fail(counts([2, 0], 0), each, 2, "cpu 1 never ran");
     let end = passes::<FakeVm>(&elf, (script(counts([2, 2], 0), None), None), each, 2, 2);
     assert_eq!(end.done, [2, 2]);
@@ -545,7 +565,12 @@ fn passes_enforces_every_test_rule() {
         "wake_reaches_the_target",
         "idle_never_misses_a_wake",
     ] {
-        fail(counts([1, 1], 0), first, 2, "cpu 0 finished only 1 of 2 rounds");
+        fail(
+            counts([1, 1], 0),
+            first,
+            2,
+            "cpu 0 finished only 1 of 2 rounds",
+        );
         fail(counts([2, 0], 0), first, 2, "cpu 1 never ran");
         let end = passes::<FakeVm>(&elf, (script(counts([2, 1], 0), None), None), first, 2, 2);
         assert_eq!(end.done, [2, 1]);

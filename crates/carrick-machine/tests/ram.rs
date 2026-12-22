@@ -53,7 +53,8 @@ fn wrote_refuses_a_range_outside_ram() {
         (BASE - 1, 1),
         (BASE + 1, u64::MAX),
     ] {
-        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ram.wrote(Gpa(at), len)));
+        let hit =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ram.wrote(Gpa(at), len)));
         assert!(hit.is_err(), "wrote({at:#x}, {len:#x}) did not panic");
     }
 }
