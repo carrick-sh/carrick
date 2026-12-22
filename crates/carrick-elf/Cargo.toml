@@ -1,6 +1,6 @@
 [package]
 name = "carrick-elf"
-description = "Typed reader for 64-bit little-endian ELF headers, segments and notes"
+description = "What is in an ELF file"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
