@@ -24,6 +24,9 @@
 //! probe before and after the run would miss load that came and went during
 //! it, which is the normal case in a parallel test lane. Each phase is divided
 //! by its own `d`: over the whole run, `d` would mostly describe the sleeps.
+//!
+//! Only the work budget needs a counter, which some hosts lack (#4336). A run
+//! held to [`Checks::Wait`] is timed the same way and counts nothing.
 
 use carrick_portable::{HostProcessId, process_exit_fd};
 use perf_event::{Builder, Counter};
@@ -69,32 +72,38 @@ pub struct OverheadBudget {
     pub quiet_total_ms: f64,
 }
 
+/// Which of its budgets a run is held to.
+#[derive(Clone, Copy, Debug)]
+pub enum Checks {
+    /// The wait budget alone, on any host.
+    Wait,
+    /// The wait budget and every phase's instructions. A host that cannot count
+    /// them fails the run.
+    WaitAndWork,
+}
+
 /// Millions of instructions executed so far, or in one phase.
 #[derive(Clone, Copy, Debug)]
 pub struct Instructions {
     pub user_m: f64,
-    /// `None` where the host lets a process count its user mode only.
-    pub kernel_m: Option<f64>,
+    pub kernel_m: f64,
 }
 
 impl Instructions {
     fn since(self, earlier: Self) -> Self {
         Self {
             user_m: self.user_m - earlier.user_m,
-            kernel_m: self
-                .kernel_m
-                .zip(earlier.kernel_m)
-                .map(|(now, then)| now - then),
+            kernel_m: self.kernel_m - earlier.kernel_m,
         }
     }
 }
 
 /// When something happened, in milliseconds since the probe started, and what
-/// the timed process had executed by then.
+/// the timed process had executed by then, if the run counts that.
 #[derive(Clone, Copy, Debug)]
 pub struct Moment {
     pub at_ms: f64,
-    pub executed: Instructions,
+    pub executed: Option<Instructions>,
 }
 
 /// What one phase cost: the instructions it executed, its wall time beyond the
@@ -102,18 +111,17 @@ pub struct Moment {
 #[derive(Clone, Copy, Debug)]
 pub struct PhaseCost {
     pub phase: Phase,
-    pub executed: Instructions,
+    pub executed: Option<Instructions>,
     pub wall_ms: f64,
     pub dilation: f64,
 }
 
 impl PhaseCost {
     fn exceeded(&self) -> bool {
-        self.executed.user_m > self.phase.user_budget_m
-            || self
-                .executed
-                .kernel_m
-                .is_some_and(|kernel_m| kernel_m > self.phase.kernel_budget_m)
+        self.executed.is_some_and(|executed| {
+            executed.user_m > self.phase.user_budget_m
+                || executed.kernel_m > self.phase.kernel_budget_m
+        })
     }
 }
 
@@ -145,20 +153,23 @@ impl std::fmt::Display for OverheadReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let verdict = |exceeded| if exceeded { "OVER" } else { "ok" };
         for cost in &self.phases {
-            let kernel = cost.executed.kernel_m.map_or_else(
-                || "not countable here".to_owned(),
-                |kernel_m| format!("{kernel_m:.1} of {:.0} M", cost.phase.kernel_budget_m),
-            );
+            match cost.executed {
+                Some(executed) => write!(
+                    f,
+                    "  {} {} instructions: user {:.1} of {:.0} M, kernel {:.1} of {:.0} M",
+                    verdict(cost.exceeded()),
+                    cost.phase.name,
+                    executed.user_m,
+                    cost.phase.user_budget_m,
+                    executed.kernel_m,
+                    cost.phase.kernel_budget_m,
+                )?,
+                None => write!(f, "  {} instructions: not counted", cost.phase.name)?,
+            }
             writeln!(
                 f,
-                "  {} {} instructions: user {:.1} of {:.0} M, kernel {kernel}; \
-                 {:.1} ms beyond its sleeps, d={:.2}",
-                verdict(cost.exceeded()),
-                cost.phase.name,
-                cost.executed.user_m,
-                cost.phase.user_budget_m,
-                cost.wall_ms,
-                cost.dilation
+                "; {:.1} ms beyond its sleeps, d={:.2}",
+                cost.wall_ms, cost.dilation
             )?;
         }
         writeln!(
@@ -185,16 +196,20 @@ impl RunTiming {
         // Some virtual counters open, run and always read zero. This is not
         // asked of each phase: a harness thread that stamps a line late can
         // leave a short phase nothing.
-        assert!(
-            self.end.executed.user_m > 0.0,
-            "no user instructions counted: the counter does not work on this host"
-        );
+        if let Some(executed) = self.end.executed {
+            for (mode, counted_m) in [("user", executed.user_m), ("kernel", executed.kernel_m)] {
+                assert!(
+                    counted_m > 0.0,
+                    "no {mode} instructions counted: the counter does not work on this host"
+                );
+            }
+        }
         let mut start = Moment {
             at_ms: 0.0,
-            executed: Instructions {
+            executed: self.end.executed.map(|_| Instructions {
                 user_m: 0.0,
-                kernel_m: Some(0.0),
-            },
+                kernel_m: 0.0,
+            }),
         };
         let phases = budget
             .phases
@@ -209,7 +224,10 @@ impl RunTiming {
                 });
                 let cost = PhaseCost {
                     phase,
-                    executed: end.executed.since(start.executed),
+                    executed: end
+                        .executed
+                        .zip(start.executed)
+                        .map(|(now, then)| now.since(then)),
                     wall_ms: end.at_ms - start.at_ms - phase.designed_sleep_ms,
                     dilation: self.pace.dilation(start.at_ms, end.at_ms),
                 };
@@ -297,14 +315,14 @@ impl PaceProbe {
     }
 
     /// Drain `stdout` on its own thread, taking the [`Moment`] of the first line
-    /// that starts with each word.
+    /// that starts with each word. `counter` is the timed process's, if it has one.
     pub fn time_lines(
         &self,
-        counter: &Arc<Mutex<InstructionCounter>>,
+        counter: Option<&Arc<Mutex<InstructionCounter>>>,
         stdout: impl Read + Send + 'static,
     ) -> TimedLines {
         let start = self.start;
-        let counter = Arc::clone(counter);
+        let counter = counter.cloned();
         let markers = Arc::new(Mutex::new(Vec::<(String, Moment)>::new()));
         let seen = Arc::clone(&markers);
         let bytes = std::thread::spawn(move || {
@@ -316,7 +334,9 @@ impl PaceProbe {
                     return Ok(bytes);
                 }
                 let moment = Moment {
-                    executed: counter.lock().unwrap().read(),
+                    executed: counter
+                        .as_ref()
+                        .map(|counter| counter.lock().unwrap().read()),
                     at_ms: ms(start.elapsed()),
                 };
                 let line = String::from_utf8_lossy(&bytes[line_start..]);
@@ -345,36 +365,32 @@ pub struct TimedLines {
 /// clock or skips: a lane without a counter must say so, not pass.
 pub struct InstructionCounter {
     user: Counter,
-    kernel: Option<Counter>,
+    kernel: Counter,
 }
 
 impl InstructionCounter {
     /// Call on the thread that will spawn the process: a counter is inherited
     /// from the thread it was opened on, and stays off until `execve`.
     pub fn for_next_exec() -> Self {
-        let open = |count_user: bool| {
+        let open = |mode: &str, count_user: bool| {
             let mut builder = Builder::new();
             builder
                 .inherit(true)
                 .enable_on_exec(true)
                 .exclude_user(!count_user)
                 .exclude_kernel(count_user);
-            builder.build()
+            builder.build().unwrap_or_else(|error| {
+                panic!(
+                    "the overhead gate (#3642) cannot count {mode} instructions on this \
+                     host: {error}. It needs a hardware instruction counter and \
+                     permission to count the kernel (kernel.perf_event_paranoid <= 1)"
+                )
+            })
         };
-        let user = open(true).unwrap_or_else(|error| {
-            panic!(
-                "the overhead gate (#3642) cannot count instructions on this host: {error}. \
-                 It needs a hardware instruction counter and permission to count the \
-                 process's own user mode (kernel.perf_event_paranoid <= 2)"
-            )
-        });
-        let kernel = match open(false) {
-            Ok(counter) => Some(counter),
-            // Counting the kernel needs more permission than counting oneself.
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
-            Err(error) => panic!("count kernel instructions: {error}"),
-        };
-        Self { user, kernel }
+        Self {
+            user: open("user", true),
+            kernel: open("kernel", false),
+        }
     }
 
     pub fn read(&mut self) -> Instructions {
@@ -389,7 +405,7 @@ impl InstructionCounter {
         };
         Instructions {
             user_m: millions(&mut self.user),
-            kernel_m: self.kernel.as_mut().map(millions),
+            kernel_m: millions(&mut self.kernel),
         }
     }
 }
@@ -474,24 +490,27 @@ mod tests {
     /// The report of a run whose `a` line arrives at `a_ms` and which ends at
     /// `end_ms`.
     fn report(a_ms: f64, end_ms: f64, pace: HostPace) -> OverheadReport {
-        report_executing([(90.0, Some(30.0)), (99.0, Some(33.0))], a_ms, end_ms, pace)
+        report_executing(Some([(90.0, 30.0), (99.0, 33.0)]), a_ms, end_ms, pace)
     }
 
     /// As [`report`], having executed `(user, kernel)` million instructions by
-    /// the `a` line and by exit.
+    /// the `a` line and by exit, or having counted nothing.
     fn report_executing(
-        [by_a, by_end]: [(f64, Option<f64>); 2],
+        executed: Option<[(f64, f64); 2]>,
         a_ms: f64,
         end_ms: f64,
         pace: HostPace,
     ) -> OverheadReport {
-        let moment = |at_ms, (user_m, kernel_m)| Moment {
+        let moment = |at_ms, index: usize| Moment {
             at_ms,
-            executed: Instructions { user_m, kernel_m },
+            executed: executed.map(|by| Instructions {
+                user_m: by[index].0,
+                kernel_m: by[index].1,
+            }),
         };
         RunTiming {
-            end: moment(end_ms, by_end),
-            markers: vec![("a".to_owned(), moment(a_ms, by_a))],
+            end: moment(end_ms, 1),
+            markers: vec![("a".to_owned(), moment(a_ms, 0))],
             pace,
         }
         .report(&BUDGET)
@@ -500,7 +519,7 @@ mod tests {
     #[test]
     fn each_phase_is_held_to_its_own_instructions_at_any_load() {
         let over = |executed, d: f64| {
-            let run = report_executing(executed, 280.0, 1340.0, pace(2000.0, |_| d));
+            let run = report_executing(Some(executed), 280.0, 1340.0, pace(2000.0, |_| d));
             assert!(run.total_ms() <= run.budget_ms, "{run}");
             run.phases
                 .iter()
@@ -508,34 +527,35 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for d in [1.0, 5.0] {
-            assert_eq!(
-                over([(99.0, Some(39.0)), (108.0, Some(42.0))], d),
-                [false, false]
-            );
+            assert_eq!(over([(99.0, 39.0), (108.0, 42.0)], d), [false, false]);
             // Too many user instructions, then too many kernel ones.
-            assert_eq!(
-                over([(101.0, Some(39.0)), (110.0, Some(42.0))], d),
-                [true, false]
-            );
-            assert_eq!(
-                over([(99.0, Some(41.0)), (108.0, Some(44.0))], d),
-                [true, false]
-            );
+            assert_eq!(over([(101.0, 39.0), (110.0, 42.0)], d), [true, false]);
+            assert_eq!(over([(99.0, 41.0), (108.0, 44.0)], d), [true, false]);
             // The first phase's room is not the second's.
-            assert_eq!(
-                over([(50.0, Some(9.0)), (61.0, Some(12.0))], d),
-                [false, true]
-            );
-            // User mode is still checked where the kernel cannot be counted.
-            assert_eq!(over([(101.0, None), (110.0, None)], d), [true, false]);
+            assert_eq!(over([(50.0, 9.0), (61.0, 12.0)], d), [false, true]);
         }
     }
 
     #[test]
     #[should_panic(expected = "no user instructions counted")]
     fn a_counter_that_reads_zero_fails() {
-        let executed = [(0.0, Some(0.0)), (0.0, Some(0.0))];
+        let executed = Some([(0.0, 30.0), (0.0, 33.0)]);
         report_executing(executed, 280.0, 1340.0, pace(2000.0, |_| 1.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "no kernel instructions counted")]
+    fn a_kernel_counter_that_reads_zero_fails() {
+        let executed = Some([(90.0, 0.0), (99.0, 0.0)]);
+        report_executing(executed, 280.0, 1340.0, pace(2000.0, |_| 1.0));
+    }
+
+    #[test]
+    fn a_run_that_counts_nothing_is_held_to_its_wait() {
+        let passing = report_executing(None, 280.0, 1340.0, pace(2000.0, |_| 1.0));
+        assert!(!passing.exceeded(), "{passing}");
+        let slow = report_executing(None, 280.0, 1360.0, pace(2000.0, |_| 1.0));
+        assert!(slow.exceeded(), "{slow}");
     }
 
     #[test]
@@ -596,7 +616,7 @@ mod tests {
             pace_unit();
         }
         let before = counter.lock().unwrap().read();
-        assert_eq!(before.user_m, 0.0, "{before:?}");
+        assert_eq!((before.user_m, before.kernel_m), (0.0, 0.0), "{before:?}");
         let work = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done";
         let mut child = std::process::Command::new("sh")
             .args([
@@ -606,7 +626,7 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let lines = probe.time_lines(&counter, child.stdout.take().unwrap());
+        let lines = probe.time_lines(Some(&counter), child.stdout.take().unwrap());
         assert!(exits_within(&child, Duration::from_secs(60)));
         let end_ms = probe.elapsed_ms();
         assert_eq!(lines.bytes.join().unwrap().unwrap(), b"a 1\na 2\nb\nc\n");
@@ -618,9 +638,13 @@ mod tests {
         assert_eq!([a_name, b_name, c_name], ["a", "b", "c"]);
         assert!(b.at_ms - a.at_ms >= 199.0, "{markers:?}");
         // The loop runs in a subshell: 20,000 turns of an interpreter.
-        let slept = b.executed.since(a.executed);
-        let worked = c.executed.since(b.executed);
+        let between =
+            |from: &Moment, to: &Moment| to.executed.unwrap().since(from.executed.unwrap());
+        let slept = between(a, b);
+        let worked = between(b, c);
         assert!(worked.user_m > 5.0, "{worked:?}");
+        // Forking and reaping that subshell is the kernel's work.
+        assert!(worked.kernel_m > 0.0, "{worked:?}");
         assert!(slept.user_m < worked.user_m / 2.0, "{slept:?} {worked:?}");
         let d = probe.finish().dilation(0.0, end_ms);
         assert!(d.is_finite() && d >= 1.0, "{d}");

@@ -933,7 +933,7 @@ test-kvm *ARGS: (_kvm-host "test-kvm")
     left_out=()
     if [ "${CARRICK_KVM_COUNTER_TESTS:-}" = 0 ]; then
         for name in {{_kvm_counter_tests}}; do
-            echo "test-kvm: CARRICK_KVM_COUNTER_TESTS=0 leaves out $name (run by \`just test-kvm-counter\`)" >&2
+            echo "test-kvm: CARRICK_KVM_COUNTER_TESTS=0 leaves out $name (the Willow KVM lane runs it on every landing)" >&2
             left_out+=(--skip "$name")
         done
     fi
@@ -974,7 +974,8 @@ test-kvm *ARGS: (_kvm-host "test-kvm")
         exit 1
     fi
 
-# The KVM tests that need a hardware instruction counter, and only those (#4336).
+# The KVM tests that need a hardware instruction counter, and only those (#4336),
+# to run by hand. The Willow KVM lane runs them as part of `just test-kvm`.
 # A host that cannot count fails them. A name that matches no test fails here,
 # before anything runs, so a rename cannot empty the gate.
 test-kvm-counter: (_kvm-host "test-kvm-counter")
