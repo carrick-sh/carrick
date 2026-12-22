@@ -1793,6 +1793,10 @@ mod tests {
         struct TestCarrier {
             zone: &'static ZoneTables<ParkedContextWords>,
             rescheds: Mutex<Vec<SlotId>>,
+            /// Whether a reschedule reaches its CPU. When it does not, the
+            /// fault is latched for `take_undelivered`, as the x86 sink does.
+            delivers: bool,
+            undelivered: Mutex<Option<carrick_sched_core::WakeUndelivered>>,
         }
         impl CarrierZoneWake<ParkedContextWords> for TestCarrier {
             fn zone(&self) -> &ZoneTables<ParkedContextWords> {
@@ -1800,13 +1804,21 @@ mod tests {
             }
             fn resched(&self, slot: SlotId) {
                 self.rescheds.lock().push(slot);
+                if !self.delivers {
+                    *self.undelivered.lock() =
+                        Some(carrick_sched_core::WakeUndelivered("test reschedule"));
+                }
             }
             fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
-                None
+                self.undelivered.lock().take()
             }
         }
 
         fn carrier() -> std::sync::Arc<TestCarrier> {
+            carrier_that(true)
+        }
+
+        fn carrier_that(delivers: bool) -> std::sync::Arc<TestCarrier> {
             let layout = std::alloc::Layout::new::<ZoneTables<ParkedContextWords>>();
             // SAFETY: the shared zone ABI's empty state is all-zero; the
             // fixture leaks it for the 'static carrier binding.
@@ -1816,6 +1828,8 @@ mod tests {
             std::sync::Arc::new(TestCarrier {
                 zone,
                 rescheds: Mutex::new(Vec::new()),
+                delivers,
+                undelivered: Mutex::new(None),
             })
         }
 
@@ -1883,11 +1897,8 @@ mod tests {
             }
         }
 
-        /// The peer CPU idles in the guest: the drain places the parked
-        /// reader there and reschedules exactly that CPU.
-        #[test]
-        fn release_places_parked_reader_on_idle_guest_cpu() {
-            let carrier = carrier();
+        /// CPU 1, driven, published for `MM` and idling in the guest.
+        fn idle_guest_peer(carrier: &TestCarrier) -> SlotId {
             let peer = SlotId::new(1);
             carrier
                 .zone
@@ -1903,6 +1914,15 @@ mod tests {
             carrier.zone.occupancy.vacate_any(here);
             assert!(carrier.zone.occupancy.replace(here, 0, MM));
             carrier.zone.enter_guest(peer);
+            peer
+        }
+
+        /// The peer CPU idles in the guest: the drain places the parked
+        /// reader there and reschedules exactly that CPU.
+        #[test]
+        fn release_places_parked_reader_on_idle_guest_cpu() {
+            let carrier = carrier();
+            let peer = idle_guest_peer(&carrier);
             let owner = HostIpc::new(1 << 20).expect("region");
             owner
                 .bind_carrier_zone(carrier.clone())
@@ -1912,6 +1932,31 @@ mod tests {
             release_last_writer(&owner, object);
             assert_eq!(queued_on(&carrier, record), Some(peer));
             assert_eq!(*carrier.rescheds.lock(), [peer]);
+        }
+
+        /// The reader is placed on an idle CPU whose reschedule never
+        /// arrives. The release must not claim the wake was delivered: it
+        /// fails, and the record stays queued on that CPU (#2031, #4344).
+        #[test]
+        fn release_fails_when_the_reschedule_is_not_delivered() {
+            let carrier = carrier_that(false);
+            let peer = idle_guest_peer(&carrier);
+            let owner = HostIpc::new(1 << 20).expect("region");
+            owner
+                .bind_carrier_zone(carrier.clone())
+                .unwrap_or_else(|_| panic!("first binding"));
+            let object = owner.create_pipe(65536).expect("pipe");
+            let record = park_reader(&carrier, object);
+            let released = owner.release(
+                IpcBacking::Pipe {
+                    object,
+                    end: pipe::End::Writer,
+                }
+                .encode(),
+            );
+            assert!(matches!(released, Err(IpcError::Corrupt)), "{released:?}");
+            assert_eq!(*carrier.rescheds.lock(), [peer]);
+            assert_eq!(queued_on(&carrier, record), Some(peer));
         }
 
         /// No allowed slot has a driver yet. Held custody retains the woken
