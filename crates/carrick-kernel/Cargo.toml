@@ -1,0 +1,16 @@
+[package]
+name = "carrick-kernel"
+description = "Threads, processes, host requests and streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-arch.workspace = true
+carrick-mem.workspace = true
+carrick-sync.workspace = true
+carrick-wire.workspace = true
