@@ -1,0 +1,355 @@
+/*
+ * A child's exit interrupts its parent's pipe read and futex wait, as any
+ * signal does (#4362). One source for both ISAs, compared with a native run.
+ *
+ * Each case runs in its own forked process and prints its name when it
+ * passes; `root` then repeats the first one in the run's root, unless built
+ * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
+ * statuses 18..39 name the failed check.
+ *
+ *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
+ *   read-restart   SA_RESTART: the read restarts and takes the byte that the
+ *                  second child's handler writes.
+ *   futex-eintr    as read-eintr, for FUTEX_WAIT.
+ *   futex-restart  SA_RESTART: the wait restarts and finds the word changed.
+ *   race           ROUNDS children exit at once, so their exits also meet the
+ *                  parent on its way into the read. No read is lost.
+ *   default        SIGCHLD at SIG_DFL, SIG_IGN, or blocked with a handler:
+ *   ignored        the exit ends neither wait. A second thread first waits
+ *   blocked        for the child, so the signal was sent, and only then ends
+ *                  the parent's waits itself.
+ *   one            two threads read and both can take SIGCHLD: the handler
+ *                  runs once and at most one read is interrupted.
+ *
+ * A handler that finds the parent short of its wait forks the next child, so
+ * no case depends on when a child exits. The children's sleeps only let the
+ * parent reach its wait on the first try.
+ */
+
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned int u32;
+
+#if defined(__x86_64__)
+enum {
+    NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
+    NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
+    NR_FUTEX = 202, NR_EXIT_GROUP = 231, NR_PIPE2 = 293
+};
+static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+    i64 ret;
+    register u64 r10 __asm__("r10") = a3;
+    register u64 r8 __asm__("r8") = 0;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+__asm__(".global restorer\nrestorer:\n mov $15, %eax\n syscall\n ud2\n");
+#elif defined(__aarch64__)
+enum {
+    NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
+    NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
+    NR_FUTEX = 98, NR_EXIT_GROUP = 94, NR_PIPE2 = 59
+};
+static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+    register u64 x8 __asm__("x8") = nr;
+    register i64 x0 __asm__("x0") = (i64)a0;
+    register u64 x1 __asm__("x1") = a1;
+    register u64 x2 __asm__("x2") = a2;
+    register u64 x3 __asm__("x3") = a3;
+    register u64 x4 __asm__("x4") = 0;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "memory");
+    return x0;
+}
+__asm__(".global restorer\nrestorer:\n mov x8, #139\n svc #0\n brk #0\n");
+#endif
+extern void restorer(void);
+
+#define ROUNDS 32
+#define THREAD_FLAGS 0x50f00UL /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
+#define FUTEX_WAIT_PRIVATE 128
+#define FUTEX_WAKE_PRIVATE 129
+#define EINTR 4
+#define ECHILD 10
+#define EAGAIN 11
+#define SIGCHLD 17
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_DFL 0UL
+#define SIG_IGN 1UL
+#define SA_RESTORER 0x04000000UL
+#define SA_RESTART 0x10000000UL
+
+static volatile u32 handled;
+static volatile u32 finished;   /* the handler forks no further child */
+static volatile u32 stop_after; /* handler run that ends the wait itself */
+static volatile u32 word;
+static volatile u32 other_result;
+static volatile u32 other_done;
+static int in[2], other[2];
+static i64 child;
+__attribute__((aligned(16))) static unsigned char thread_stack[32768];
+
+static __attribute__((noreturn)) void die(u64 code) {
+    for (;;) {
+        sys(NR_EXIT_GROUP, code, 0, 0, 0);
+    }
+}
+static void check(int ok, u64 code) {
+    if (!ok) {
+        die(code);
+    }
+}
+static void say(const char *text) {
+    u64 len = 0;
+    while (text[len]) {
+        len++;
+    }
+    sys(NR_WRITE, 1, (u64)text, len, 0);
+}
+static void put(int fd) { check(sys(NR_WRITE, (u64)fd, (u64) "x", 1, 0) == 1, 20); }
+static i64 get(int fd) {
+    char byte;
+    return sys(NR_READ, (u64)fd, (u64)&byte, 1, 0);
+}
+static void spawn_child(u64 sleep_ns) {
+    i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
+    if (pid == 0) {
+        u64 time[2] = {0, sleep_ns};
+        if (sleep_ns) {
+            sys(NR_NANOSLEEP, (u64)time, 0, 0, 0);
+        }
+        die(0);
+    }
+    check(pid > 0, 21);
+    child = pid;
+}
+static void on_child(int signal) {
+    (void)signal;
+    u32 run = ++handled; /* one child at a time, so one handler at a time */
+    if (run == stop_after) {
+        __atomic_store_n(&word, 1, __ATOMIC_SEQ_CST);
+        put(in[1]);
+    } else if (stop_after ? run < stop_after : !finished) {
+        spawn_child(2000000);
+    }
+}
+static void handle(u64 handler, u64 flags) {
+    struct {
+        u64 handler, flags, restorer, mask;
+    } act = {handler, flags | SA_RESTORER, (u64)&restorer, 0};
+    check(sys(NR_SIGACTION, SIGCHLD, (u64)&act, 0, 8) == 0, 22);
+}
+static void mask(u64 how) {
+    u64 set = 1UL << (SIGCHLD - 1);
+    check(sys(NR_SIGPROCMASK, how, (u64)&set, 0, 8) == 0, 23);
+}
+static i64 wait_word(void) {
+    return sys(NR_FUTEX, (u64)&word, FUTEX_WAIT_PRIVATE, 0, 0);
+}
+static void reap(void) {
+    for (;;) {
+        i64 pid = sys(NR_WAIT4, (u64)-1, 0, 0, 0);
+        if (pid == -ECHILD) {
+            return;
+        }
+        check(pid > 0 || pid == -EINTR, 24);
+    }
+}
+
+static void read_eintr(void) {
+    handle((u64)&on_child, 0);
+    spawn_child(2000000);
+    i64 got = get(in[0]);
+    finished = 1;
+    check(got == -EINTR && handled > 0, 25);
+}
+static void read_restart(void) {
+    stop_after = 2;
+    handle((u64)&on_child, SA_RESTART);
+    spawn_child(2000000);
+    check(get(in[0]) == 1 && handled == 2, 26);
+}
+static void futex_eintr(void) {
+    handle((u64)&on_child, 0);
+    spawn_child(2000000);
+    i64 got = wait_word();
+    finished = 1;
+    check(got == -EINTR && handled > 0, 27);
+}
+static void futex_restart(void) {
+    stop_after = 2;
+    handle((u64)&on_child, SA_RESTART);
+    spawn_child(2000000);
+    check(wait_word() == -EAGAIN && handled == 2, 28);
+}
+static void race(void) {
+    handle((u64)&on_child, SA_RESTART);
+    for (u32 round = 1; round <= ROUNDS; round++) {
+        stop_after = round;
+        spawn_child(0);
+        check(get(in[0]) == 1 && handled == round, 29);
+        reap();
+    }
+}
+
+/* The second thread of the quiet cases and of `one`. */
+static volatile u32 reader;
+static __attribute__((noreturn, used)) void thread_entry(void) {
+    if (reader) {
+        i64 got = get(other[0]);
+        while (got == -EINTR) {
+            other_result++;
+            got = get(other[0]);
+        }
+        check(got == 1, 30);
+    } else {
+        /* The child is a zombie, or already gone if SIGCHLD is ignored: its
+         * exit signal has been sent. */
+        i64 pid = sys(NR_WAIT4, (u64)child, 0, 0, 0);
+        check(pid == child || pid == -ECHILD, 31);
+        put(in[1]);
+        /* The parent goes from the read to the futex. */
+        check(get(other[0]) == 1, 32);
+        __atomic_store_n(&word, 1, __ATOMIC_SEQ_CST);
+        sys(NR_FUTEX, (u64)&word, FUTEX_WAKE_PRIVATE, 1, 0);
+    }
+    __atomic_store_n(&other_done, 1, __ATOMIC_SEQ_CST);
+    sys(NR_FUTEX, (u64)&other_done, FUTEX_WAKE_PRIVATE, 1, 0);
+    for (;;) {
+        sys(NR_EXIT, 0, 0, 0, 0);
+    }
+}
+static void spawn_thread(void) {
+    u64 top = (u64)(thread_stack + sizeof(thread_stack));
+    i64 tid;
+#if defined(__x86_64__)
+    __asm__ volatile("syscall\n"
+                     "test %%eax, %%eax\n"
+                     "jnz 1f\n"
+                     "xor %%ebp, %%ebp\n"
+                     "call thread_entry\n"
+                     "1:\n"
+                     : "=a"(tid)
+                     : "a"((u64)NR_CLONE), "D"(THREAD_FLAGS), "S"(top), "d"(0UL)
+                     : "rcx", "r11", "r8", "r10", "memory");
+#else
+    register u64 x0 __asm__("x0") = THREAD_FLAGS;
+    register u64 x1 __asm__("x1") = top;
+    register u64 x2 __asm__("x2") = 0;
+    register u64 x3 __asm__("x3") = 0;
+    register u64 x4 __asm__("x4") = 0;
+    register u64 x8 __asm__("x8") = NR_CLONE;
+    __asm__ volatile("svc #0\n"
+                     "cbnz x0, 1f\n"
+                     "mov x29, #0\n"
+                     "bl thread_entry\n"
+                     "1:\n"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "memory", "x30");
+    tid = (i64)x0;
+#endif
+    check(tid > 0, 33);
+}
+static void join_thread(void) {
+    while (!__atomic_load_n(&other_done, __ATOMIC_SEQ_CST)) {
+        sys(NR_FUTEX, (u64)&other_done, FUTEX_WAIT_PRIVATE, 0, 0);
+    }
+}
+
+static void quiet(void) {
+    spawn_child(2000000);
+    spawn_thread();
+    check(get(in[0]) == 1, 34);
+    put(other[1]);
+    i64 got = wait_word();
+    check(got == 0 || got == -EAGAIN, 35);
+    join_thread();
+    check(handled == 0, 36);
+}
+static void quiet_default(void) { quiet(); }
+static void quiet_ignored(void) {
+    handle(SIG_IGN, 0);
+    quiet();
+}
+static void quiet_blocked(void) {
+    stop_after = 1;
+    handle((u64)&on_child, 0);
+    mask(SIG_BLOCK);
+    quiet();
+    mask(SIG_UNBLOCK);
+    check(handled == 1, 37);
+}
+static void on_child_release(int signal) {
+    (void)signal;
+    ++handled;
+    put(in[1]);
+    put(other[1]);
+}
+static void one(void) {
+    reader = 1;
+    handle((u64)&on_child_release, 0);
+    spawn_thread();
+    spawn_child(2000000);
+    u32 interrupted = 0;
+    i64 got = get(in[0]);
+    while (got == -EINTR) {
+        interrupted++;
+        got = get(in[0]);
+    }
+    check(got == 1, 38);
+    join_thread();
+    check(handled == 1 && interrupted + other_result <= 1, 39);
+}
+
+static void open_pipes(void) {
+    check(sys(NR_PIPE2, (u64)in, 0, 0, 0) == 0, 18);
+    check(sys(NR_PIPE2, (u64)other, 0, 0, 0) == 0, 18);
+}
+static void run(const char *name, void (*body)(void)) {
+    i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
+    if (pid == 0) {
+        open_pipes();
+        body();
+        reap();
+        die(0);
+    }
+    check(pid > 0, 21);
+    int status = 0;
+    check(sys(NR_WAIT4, (u64)pid, (u64)&status, 0, 0) == pid, 24);
+    if (status) {
+        die((u64)(status >> 8) & 0xff ? (u64)(status >> 8) & 0xff : 19);
+    }
+    say(name);
+}
+
+static __attribute__((noreturn, used)) void main_thread(void) {
+    run("read-eintr\n", read_eintr);
+    run("read-restart\n", read_restart);
+    run("futex-eintr\n", futex_eintr);
+    run("futex-restart\n", futex_restart);
+    run("race\n", race);
+    run("default\n", quiet_default);
+    run("ignored\n", quiet_ignored);
+    run("blocked\n", quiet_blocked);
+    run("one\n", one);
+#ifndef HOST_LOADED_ROOT
+    open_pipes();
+    read_eintr();
+    reap();
+    say("root\n");
+#endif
+    die(0);
+}
+
+#if defined(__x86_64__)
+__asm__(".global _start\n_start:\n xor %ebp, %ebp\n and $-16, %rsp\n call main_thread\n");
+#else
+__asm__(".global _start\n_start:\n mov x29, #0\n bl main_thread\n");
+#endif
