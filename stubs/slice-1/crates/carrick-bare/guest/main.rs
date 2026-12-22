@@ -1,0 +1,94 @@
+//! A guest with no kernel: only what each test needs. It names no CPU, apart from choosing the leaf
+//! here. The leaf's `programs` module supplies the machine code.
+#![cfg_attr(target_os = "none", no_std, no_main)]
+
+#[cfg(target_os = "none")]
+mod boot_guard;
+#[cfg(target_os = "none")]
+mod code;
+#[cfg(target_os = "none")]
+mod copies;
+#[cfg(target_os = "none")]
+mod forged;
+#[cfg(target_os = "none")]
+mod overflow;
+#[cfg(target_os = "none")]
+mod registers;
+#[cfg(target_os = "none")]
+mod smp;
+#[cfg(target_os = "none")]
+mod support;
+#[cfg(target_os = "none")]
+mod switch;
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+use carrick_cpu_arm64 as leaf;
+
+#[cfg(target_os = "none")]
+type Test = (&'static str, fn(&mut support::Cx));
+
+/// In the order of `carrick_bare::TESTS`, checked at build time below.
+#[cfg(target_os = "none")]
+const TESTS: &[Test] = &[
+    ("user_registers_survive_a_trap", registers::survive_a_trap),
+    ("kernel_switch_keeps_registers", switch::keeps_registers),
+    ("copy_stops_at_a_hole", copies::stop_at_a_hole),
+    (
+        "a_forged_frame_cannot_raise_privilege",
+        forged::cannot_raise_privilege,
+    ),
+    ("stack_overflow_is_caught", overflow::is_caught),
+    (
+        "user_access_before_any_space_is_refused",
+        boot_guard::user_access_refused,
+    ),
+    (
+        "null_write_before_any_space_faults",
+        boot_guard::null_write_faults,
+    ),
+    (
+        "concurrent_map_stack_loses_no_table",
+        boot_guard::concurrent_map_stack,
+    ),
+    ("wake_reaches_the_target", smp::wake_reaches_target),
+    ("idle_never_misses_a_wake", smp::idle_never_misses_wake),
+    ("flush_never_late", smp::flush_never_late),
+    (
+        "control_flush_without_flush",
+        smp::control_flush_without_flush,
+    ),
+    (
+        "space_switch_drops_old_mapping",
+        smp::space_switch_drops_old,
+    ),
+    ("rewritten_code_runs_new", code::rewritten_runs_new),
+    (
+        "control_code_without_publish",
+        code::control_without_publish,
+    ),
+];
+
+#[cfg(target_os = "none")]
+const _: () = {
+    assert!(TESTS.len() == carrick_bare::TESTS.len());
+    let mut i = 0;
+    while i < TESTS.len() {
+        let (a, b) = (TESTS[i].0.as_bytes(), carrick_bare::TESTS[i].as_bytes());
+        assert!(a.len() == b.len());
+        let mut j = 0;
+        while j < a.len() {
+            assert!(a[j] == b[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(link_section = ".note.carrick")]
+static NOTE: carrick_wire::ElfNote = leaf::note([carrick_wire::PersonalityName::new("bare"); 4]);
+
+/// The guest only runs in a machine of its own.
+#[cfg(not(target_os = "none"))]
+fn main() {}

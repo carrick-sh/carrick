@@ -39,7 +39,11 @@ impl<A: Shared> Ends<'_, A> {
     pub fn push(&self, value: u32) -> bool {
         let tail = self.tail.load(Relaxed);
         self.place(tail).store(value, Relaxed);
-        self.tail.store(tail.wrapping_add(1), Release);
+        let early = crate::wrong!(PushDecidesFirst) && self.head.load(Relaxed) == tail;
+        self.tail.store(tail.wrapping_add(1), crate::order!(Release, TailRelaxed));
+        if crate::wrong!(PushDecidesFirst) {
+            return early;
+        }
         A::fence();
         self.head.load(Relaxed) == tail
     }

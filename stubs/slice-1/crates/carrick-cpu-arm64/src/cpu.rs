@@ -151,6 +151,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    carrick_wire::plant(record.planted);
     assert!(
         record
             .ram_base

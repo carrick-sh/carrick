@@ -9,6 +9,11 @@ mod bytes;
 mod boot;
 mod command;
 mod end;
+mod mistake;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+#[cfg(carrick_planted)]
+pub use mistakes::MISTAKES;
 mod num;
 mod racy;
 mod record;
@@ -21,6 +26,7 @@ pub use boot::*;
 pub use bytes::*;
 pub use command::*;
 pub use end::*;
+pub use mistake::*;
 pub use num::*;
 pub use racy::*;
 pub use record::*;

@@ -6,7 +6,7 @@ use carrick_mem::{Memory, NoMemory, Pool, Ref, Space, Sys};
 use carrick_sync::{
     At, Clock, Current, Drain, DrainList, Level, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
 };
-use carrick_wire::{BootRecord, Count, MAX_CPUS, SlotTable, Ticks, index, must};
+use carrick_wire::{BootRecord, Count, MAX_CPUS, SlotTable, Ticks, TraceRing, index, must};
 use core::{
     cell::{Cell, UnsafeCell},
     marker::PhantomData,
@@ -29,6 +29,8 @@ pub struct Ground<S: Sys> {
     /// The one lock under every spinlock.
     pub lock: &'static SpinLock<S>,
     pub requests: &'static Requests<S>,
+    /// The first CPU's. The others' follow it, one for each CPU.
+    pub rings: NonNull<TraceRing>,
 }
 impl<S: Sys> Clone for Ground<S> {
     fn clone(&self) -> Self {
@@ -79,7 +81,7 @@ pub fn run_with<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>,
         let lock: &'static SpinLock<Real<A>> = (*home).lock.write(SpinLock::new());
         let table = place(record.slots).cast::<SlotTable>().as_ref();
         let requests: &'static Requests<_> = (*home).requests.write(Requests::new(table, &(*home).owners));
-        let ground = Ground { memory, lock, requests };
+        let ground = Ground { memory, lock, requests, rings: place(record.trace).cast() };
         (*home).ground.write(ground);
         mine(ground);
         // From here on this CPU can allocate.
@@ -168,6 +170,13 @@ fn ground<S: Sys>() -> Ground<S> {
     must(cpu, "this CPU has no record yet").ground
 }
 
+/// This CPU's. If the thread moves meanwhile, another CPU's count or entry goes in here too, and every sum is right.
+pub(crate) fn ring<S: Sys>() -> &'static TraceRing {
+    let (ground, cpu) = (ground::<S>(), S::A::cpu().id);
+    // SAFETY: the loader made one for each CPU, they stay there for ever, and all of it is atomic.
+    unsafe { ground.rings.add(index(cpu.0.into())).as_ref() }
+}
+
 /// The real machine: CPU `A`, its atomics, and this crate's scheduler.
 pub struct Real<A: Arch>(PhantomData<fn() -> A>);
 impl<A: Arch> Sys for Real<A> {
@@ -177,7 +186,8 @@ impl<A: Arch> Sys for Real<A> {
         ground::<Self>().memory
     }
     fn count(what: Count) {
-        todo!()
+        // Relaxed: nobody reads it before the machine has halted, or the thread itself does.
+        ring::<Self>().counts[what as usize].fetch_add(1, Relaxed);
     }
 }
 // SAFETY: 1.2 writes the bodies, and answers for them.

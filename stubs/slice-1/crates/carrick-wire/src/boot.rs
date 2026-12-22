@@ -35,7 +35,8 @@ pub struct BootRecord {
     pub protocol: u32,
     pub bytes: u32,
     pub cpus: u32,
-    pub _pad: u32,
+    /// What is planted in this machine. Always 0, but in a build with `--cfg carrick_planted`.
+    pub planted: u32,
     pub ram_base: u64,
     pub ram_len: u64,
     /// The first byte that the loader didn't use.

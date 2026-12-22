@@ -1,0 +1,264 @@
+//! Guest RAM and image files, on the host alone.
+use carrick_machine::{CreateError, GuestRam, ImageFile, Images, MapError, OutsideRam, most_ram};
+use carrick_wire::Gpa;
+use std::{
+    fs::File,
+    io,
+    io::Write,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+};
+
+const BASE: u64 = 4 << 30;
+const BLOCK: u64 = 2 << 20;
+
+#[test]
+fn ram_refuses_a_range_past_its_end() {
+    let ram = GuestRam::new(Gpa(BASE), 2 * BLOCK).unwrap();
+    let end = BASE + 2 * BLOCK;
+    for (at, len) in [(BASE, 2 * BLOCK), (end - 1, 1), (end, 0), (BASE, 0)] {
+        let bytes = ram.bytes(Gpa(at), len);
+        assert_eq!(bytes.map(|b| b.len() as u64), Ok(len), "{at:#x}+{len:#x}");
+    }
+    for (at, len) in [
+        (BASE, 2 * BLOCK + 1),
+        (end - 1, 2),
+        (end, 1),
+        (end + 1, 0),
+        (BASE - 1, 1),
+        (BASE - 1, 0),
+        (0, 1),
+        // A sum that wraps round must not come out small.
+        (BASE + 1, u64::MAX),
+        (u64::MAX, 2),
+    ] {
+        let bytes = ram.bytes(Gpa(at), len).map(|b| b.len());
+        assert_eq!(bytes, Err(OutsideRam), "{at:#x}+{len:#x}");
+    }
+}
+
+#[test]
+fn ram_is_whole_aligned_blocks() {
+    let ram = GuestRam::new(Gpa(BASE), 3 * BLOCK).unwrap();
+    let (host, len) = ram.mapping();
+    assert_eq!((host.as_ptr() as u64 % BLOCK, len), (0, 3 * BLOCK));
+    for (base, len) in [
+        (BASE, 0),
+        (BASE, BLOCK + 4096),
+        (BASE + 4096, BLOCK),
+        (u64::MAX - BLOCK + 1, BLOCK),
+    ] {
+        let refused = GuestRam::new(Gpa(base), len);
+        assert!(
+            matches!(refused, Err(CreateError::Host(why)) if why.kind() == io::ErrorKind::InvalidInput),
+            "{base:#x}+{len:#x}"
+        );
+    }
+}
+
+/// Is this page mapped in the calling process? A forked child may call it.
+fn mapped(at: NonNull<u8>) -> bool {
+    // SAFETY: without MS_INVALIDATE it changes nothing. It fails if the page isn't mapped.
+    unsafe { libc::msync(at.as_ptr().cast(), 1, libc::MS_ASYNC) == 0 }
+}
+
+#[test]
+fn a_forked_child_has_no_guest_ram() {
+    let ram = GuestRam::new(Gpa(BASE), BLOCK).unwrap();
+    let (host, _) = ram.mapping();
+    // SAFETY: the page is ours, and no reference to it exists.
+    unsafe { host.as_ptr().write_volatile(1) };
+    assert!(mapped(host));
+    // SAFETY: the child makes one system call and leaves, which is allowed after a fork from a
+    // process with several threads.
+    let child = unsafe {
+        match libc::fork() {
+            0 => libc::_exit(mapped(host) as i32),
+            child => child,
+        }
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "the child died: {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "the child has guest RAM");
+    assert!(mapped(host), "the parent lost it");
+}
+
+/// A file with no name, holding `len` bytes.
+fn file(len: usize) -> File {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
+    let path = std::env::temp_dir().join(format!("carrick-image-{}", name.join("-")));
+    let mut file = File::create_new(&path).unwrap();
+    file.write_all(&vec![7; len]).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file
+}
+
+#[test]
+fn an_image_is_mapped_whole() {
+    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let (host, len) = image.mapping();
+    assert_eq!(len, BLOCK);
+    // SAFETY: inside the mapping, which nothing writes.
+    let last = unsafe { host.as_ptr().add(len as usize - 1).read_volatile() };
+    assert_eq!(last, 7);
+    for len in [0, 4096] {
+        assert!(matches!(ImageFile::open(file(len)), Err(MapError::Host(_))));
+    }
+}
+
+/// HVF takes only memory that could be made writable, although nobody ever does.
+#[test]
+fn an_image_is_memory_that_hvf_accepts() {
+    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let (host, len) = image.mapping();
+    let protect = |how| {
+        // SAFETY: the mapping is ours, and nothing writes it meanwhile.
+        unsafe { libc::mprotect(host.as_ptr().cast(), len as usize, how) }
+    };
+    let why = || io::Error::last_os_error();
+    assert_eq!(protect(libc::PROT_READ | libc::PROT_WRITE), 0, "{}", why());
+    assert_eq!(protect(libc::PROT_READ), 0, "{}", why());
+}
+
+/// However many machines map an image, the host holds it once.
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_an_image_copies_nothing() {
+    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let (host, len) = image.mapping();
+    for at in (0..len as usize).step_by(4096) {
+        // SAFETY: inside the mapping, which nothing writes.
+        assert_eq!(unsafe { host.as_ptr().add(at).read_volatile() }, 7);
+    }
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let start = format!("{:x}-", host.as_ptr() as usize);
+    let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+    let mut kib = |name| {
+        lines
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    assert_eq!(kib("Rss:"), Some("2048 kB"), "all of it was read");
+    assert_eq!(kib("Anonymous:"), Some("0 kB"), "a private copy was made");
+}
+
+#[test]
+fn images_follow_ram_without_gaps() {
+    let images = Images::after(3 * BLOCK, 1 << 48).unwrap();
+    let end = BASE + 3 * BLOCK;
+    assert_eq!((images.base(), images.room()), (Gpa(end), 16 << 30));
+    let open = |blocks: u64| ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+    let add = |blocks, want| {
+        images.add(open(blocks), |at, image, before| {
+            assert_eq!((at, before), want);
+            assert_eq!(image.mapping().1, blocks * BLOCK);
+            Ok(())
+        })
+    };
+    assert_eq!(add(2, (Gpa(end), 0)).unwrap(), Gpa(end));
+    // One that the hypervisor refuses takes no room.
+    let refused = images.add(open(1), |_, _, _| Err(io::ErrorKind::Unsupported.into()));
+    assert!(matches!(refused, Err(MapError::Host(_))));
+    let next = Gpa(end + 2 * BLOCK);
+    assert_eq!(add(1, (next, 1)).unwrap(), next);
+}
+
+#[test]
+fn ram_and_images_stay_within_reach() {
+    let end = BASE + 2 * BLOCK;
+    let room = |reach| Images::after(2 * BLOCK, reach).map(|images| images.room());
+    for reach in [0, BASE, end, end + BLOCK - 1] {
+        assert!(matches!(room(reach), Err(CreateError::Lacks(_))));
+    }
+    assert_eq!(room(end + BLOCK).unwrap(), BLOCK);
+    assert_eq!(room(end + 3 * BLOCK - 1).unwrap(), 2 * BLOCK);
+    assert!(Images::after(u64::MAX, 1 << 48).is_err());
+    // The most RAM leaves room for exactly one block of images.
+    assert_eq!(most_ram(end + BLOCK), 2 * BLOCK);
+
+    let images = Images::after(2 * BLOCK, end + 3 * BLOCK).unwrap();
+    let add = |blocks: u64| {
+        let image = ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+        images.add(image, |_, _, _| Ok(()))
+    };
+    assert!(matches!(add(4), Err(MapError::NoRoom)));
+    assert_eq!(add(2).unwrap(), Gpa(end));
+    assert!(matches!(add(2), Err(MapError::NoRoom)));
+    assert_eq!(add(1).unwrap(), Gpa(end + 2 * BLOCK));
+    assert!(matches!(add(1), Err(MapError::NoRoom)));
+}
+
+#[cfg(unix)]
+#[test]
+fn ram_and_image_are_unmapped_on_drop() {
+    let image_file = file(BLOCK as usize);
+    // Run in a single-threaded child so no concurrent test can reuse the freed address before the
+    // check runs.
+    // SAFETY: the child only calls mmap, fstat, madvise, msync, munmap, and _exit.
+    let child = unsafe {
+        match libc::fork() {
+            0 => {
+                let Ok(ram) = GuestRam::new(Gpa(BASE), BLOCK) else {
+                    libc::_exit(4);
+                };
+                let (ram_host, _) = ram.mapping();
+                let Ok(image) = ImageFile::open(image_file) else {
+                    libc::_exit(5);
+                };
+                let (img_host, _) = image.mapping();
+                if !mapped(ram_host) || !mapped(img_host) {
+                    libc::_exit(1);
+                }
+                drop(ram);
+                if mapped(ram_host) {
+                    libc::_exit(2);
+                }
+                drop(image);
+                if mapped(img_host) {
+                    libc::_exit(3);
+                }
+                libc::_exit(0);
+            }
+            child => child,
+        }
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "the child died: {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "mapping survived drop");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ram_asks_for_large_pages() {
+    let Ok(thp) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
+        println!("skipping: kernel has no transparent huge pages");
+        return;
+    };
+    if thp.contains("[never]") {
+        println!(
+            "skipping: transparent huge pages are disabled ({})",
+            thp.trim()
+        );
+        return;
+    }
+    let ram = GuestRam::new(Gpa(BASE), BLOCK).unwrap();
+    let (host, _) = ram.mapping();
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let start = format!("{:x}-", host.as_ptr() as usize);
+    let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+    let flags = lines
+        .find_map(|line| line.strip_prefix("VmFlags:"))
+        .expect("VmFlags line for guest RAM");
+    assert!(
+        flags.split_whitespace().any(|flag| flag == "hg"),
+        "expected MADV_HUGEPAGE (hg) in VmFlags: {flags}"
+    );
+}

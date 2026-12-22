@@ -1,12 +1,13 @@
 //! A second personality, with three calls: write a line, exit, and start a program. It shows that
 //! nothing in the core belongs to Linux.
+#[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{Alerts, At, Drain, Ended, Top, Until};
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
-use std::fmt::Write;
+use core::fmt::Write;
 
 pub const TOY: PersonalityName = PersonalityName::new("toy");
 
@@ -21,12 +22,32 @@ pub trait ToyRegs: UserRegs {
     fn call(&self) -> [u64; 3];
     fn answer(&mut self, value: u64);
 }
+#[cfg(not(target_os = "none"))]
 impl ToyRegs for FakeRegs {
     fn call(&self) -> [u64; 3] {
         self.call
     }
     fn answer(&mut self, value: u64) {
         self.call[0] = value
+    }
+}
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+impl ToyRegs for carrick_cpu_x86::Regs {
+    fn call(&self) -> [u64; 3] {
+        [self.rax, self.rdi, self.rsi]
+    }
+    fn answer(&mut self, value: u64) {
+        self.rax = value
+    }
+}
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+impl ToyRegs for carrick_cpu_arm64::Regs {
+    fn call(&self) -> [u64; 3] {
+        [self.general[8], self.general[0], self.general[1]]
+    }
+    fn answer(&mut self, value: u64) {
+        self.general[0] = value
     }
 }
 

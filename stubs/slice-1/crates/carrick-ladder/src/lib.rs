@@ -1,9 +1,14 @@
 //! The test runner, and what tests need: a CPU made of host threads, and a second personality.
+#![cfg_attr(target_os = "none", no_std)]
 #![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
+#[cfg(not(target_os = "none"))]
 mod alone;
+#[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+pub mod one_each;
 pub mod toy;
+#[cfg(not(target_os = "none"))]
 pub use alone::*;
 
 /// The least that a pool can hold, for tests.

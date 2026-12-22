@@ -1,0 +1,142 @@
+//! Which crate may depend on which: the table in `DESIGN.md` section 2, against `cargo metadata`.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::Command,
+};
+
+/// A crate, which of ours it may use, and which from outside. Whoever needs another adds it here, so
+/// that a reviewer sees it.
+type Row = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+/// Nothing from outside, for guest code and whatever else must stay portable.
+const NONE: &[&str] = &[];
+const CORE: &[&str] = &[
+    "carrick-kernel",
+    "carrick-mem",
+    "carrick-sync",
+    "carrick-arch",
+    "carrick-wire",
+];
+const ENGINE: &[&str] = &["carrick-machine", "carrick-cpu-model", "carrick-wire"];
+#[rustfmt::skip]
+const TABLE: &[Row] = &[
+    ("carrick-wire", &[], NONE),
+    ("carrick-sync", &[], NONE),
+    ("carrick-arch", &["carrick-wire"], NONE),
+    ("carrick-mem", &["carrick-sync", "carrick-arch", "carrick-wire"], NONE),
+    ("carrick-kernel", &["carrick-mem", "carrick-sync", "carrick-arch", "carrick-wire"], NONE),
+    ("carrick-cpu-x86", &["carrick-arch", "carrick-wire"], NONE),
+    ("carrick-cpu-arm64", &["carrick-arch", "carrick-wire"], NONE),
+    ("carrick-files", CORE, NONE),
+    ("carrick-net", CORE, NONE),
+    ("carrick-linux-abi", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
+    ("carrick-guest-linux", &["carrick-linux-abi", "carrick-net", "carrick-files", "carrick-cpu-x86",
+        "carrick-cpu-arm64", "carrick-kernel", "carrick-mem", "carrick-sync", "carrick-arch",
+        "carrick-wire"], NONE),
+    ("carrick-machine", &["carrick-wire"], &["libc"]),
+    ("carrick-cpu-model", &[], NONE),
+    ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
+    ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
+    ("carrick-soft", ENGINE, NONE),
+    ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], NONE),
+    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], NONE),
+    ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
+        "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], NONE),
+    ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
+    ("carrick-oci", &["carrick-linux"], NONE),
+    ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
+    // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
+    // with its rows.
+    ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-cpu-x86",
+        "carrick-cpu-arm64", "carrick-wire"], NONE),
+    ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
+        "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
+];
+/// The runner may use anything.
+const ANYTHING: &str = "carrick-ladder";
+
+/// What each crate of the workspace links on any target, by name. Tests may use anything, so
+/// dev-dependencies don't count.
+fn links() -> BTreeMap<String, BTreeSet<String>> {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+        // Read now, not at build time: a shared target directory may hold another checkout's test.
+        .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"))
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse it");
+    let list = |v: &serde_json::Value| v.as_array().expect("a list").clone();
+    let name = |v: &serde_json::Value| v["name"].as_str().expect("a name").to_owned();
+    list(&all["packages"])
+        .iter()
+        .map(|p| {
+            let used = list(&p["dependencies"])
+                .into_iter()
+                .filter(|d| d["kind"] != "dev");
+            (name(p), used.map(|d| name(&d)).collect())
+        })
+        .collect()
+}
+
+/// Everything that breaks the table.
+fn broken(links: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (krate, used) in links.iter().filter(|(krate, _)| *krate != ANYTHING) {
+        let Some((_, may, outside)) = TABLE.iter().find(|row| row.0 == krate) else {
+            wrong.push(format!("{krate} isn't in the table"));
+            continue;
+        };
+        for u in used {
+            if !may.contains(&u.as_str()) && !outside.contains(&u.as_str()) {
+                wrong.push(format!("{krate} may not use {u}"));
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn layers() {
+    let links = links();
+    assert!(
+        links.len() >= 7,
+        "cargo metadata left crates out: {links:?}"
+    );
+    assert_eq!(broken(&links), Vec::<String>::new());
+}
+
+#[test]
+fn layers_catches_each_mistake() {
+    let one = |krate: &str, uses: &str| {
+        broken(&BTreeMap::from([(
+            krate.to_owned(),
+            BTreeSet::from([uses.to_owned()]),
+        )]))
+    };
+    assert_eq!(
+        one("carrick-sync", "carrick-wire"),
+        ["carrick-sync may not use carrick-wire"]
+    );
+    assert_eq!(one("carrick-mem", "libc"), ["carrick-mem may not use libc"]);
+    assert_eq!(
+        one("carrick-kvm", "carrick-ladder"),
+        ["carrick-kvm may not use carrick-ladder"]
+    );
+    assert_eq!(
+        one("carrick-new", "libc"),
+        ["carrick-new isn't in the table"]
+    );
+    assert_eq!(
+        one("carrick-machine", "kvm-ioctls"),
+        ["carrick-machine may not use kvm-ioctls"]
+    );
+    assert_eq!(one("carrick-kvm", "kvm-ioctls"), [""; 0]);
+}

@@ -82,7 +82,7 @@ impl KernelFile {
             protocol: PROTOCOL,
             bytes: size_of::<BootRecord>() as u32,
             cpus: start.cpus.get(),
-            _pad: 0,
+            planted: carrick_wire::planted(),
             ram_base: ram.base().0,
             ram_len: ram.len(),
             free_base: free.0,
