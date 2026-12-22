@@ -6,6 +6,15 @@
 //!
 //! macOS gives a process one machine at a time, and none unless the program is signed with
 //! `hv.entitlements`.
+//!
+//! CPU threads stay on macOS's default scheduling policy. Always-on time-constraint threads delayed
+//! another program's 1 ms sleep to 3.66–3.70 ms median and 20.8–22.1 ms p99 when 8 guest CPUs
+//! computed on an M4 (10 cores, macOS 27.0.1, #4400 run `697140df47`), and an idle wait stays
+//! inside `hv_vcpu_run`, so the host cannot toggle the policy around it. With default threads in
+//! that run, guest 1 ms alarms arrived late by:
+//!
+//! - idle between alarms: 433.8–501.4 µs median, 4.7–5.8 ms p99, 10.4–10.6 ms max
+//! - busy between alarms: 0.04 µs median, 14.0–15.3 ms p99, 32.2–86.8 ms max
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![deny(clippy::todo)]
 
