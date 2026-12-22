@@ -2499,17 +2499,18 @@ fn soft_zone_host_sigterm_odd_window_on_syscall_return_recovers_via_interrupt_ho
 /// `ret = None` right at loop entry), then forces the measured odd `zone_record`
 /// window on the second `PreEntry` (direct EL0 resume with `ret = None`).
 ///
-/// `entering_loaded` must mark `pending_host_work`, the guest's next
-/// `FUTEX_WAKE_PRIVATE` must decline via `owed_return_work` / `has_owed_return_work`
-/// (`futex_fwd` delta == 1, `InterruptHostWork` delta == 0), the immediately
+/// `entering_loaded` must mark `pending_host_kick` (not owed return work), so
+/// the guest's next `FUTEX_WAKE_PRIVATE` completes in ring (`ring_completed == 2`
+/// across `rt_sigaction` and `futex`) and leaves via the kick boundary
+/// (`futex_fwd` delta == 0, `InterruptHostWork` delta == 0); the immediately
 /// following `PreEntry` must publish `SIGTERM` with `pending_host_work` cleared
 /// (never doubled over the rest of the run), and the handler must run once
 /// (`stdout == b"ART"`, `exit_code == 0`).
 ///
-/// Killed by M1 (drop `mark_pending_host_work` -> futex loop exhausts budget),
-/// M2 (double/unsettled `pending_host_work` -> extra post-recovery work or
-/// leaked bit), and M4 (drop `has_owed_return_work` decline in `dispatch.rs` ->
-/// `recovery_futex_fwd == 0 != 1`).
+/// Killed by M1 (drop `mark_pending_host_kick` -> futex loop exhausts budget)
+/// and M2 (double/unsettled `pending_host_work` -> extra post-recovery work or
+/// leaked bit). `has_owed_return_work` decline in `dispatch.rs` is checked by
+/// M4 against `soft_root_wait4_under_pending_host_work_reruns_in_ring`.
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
@@ -2758,16 +2759,21 @@ fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
     assert!(!boundary.pending_after_publish);
     assert!(!boundary.pending_host_work_at_boundary);
     assert_eq!(
-        recovery_futex_fwd, 1,
-        "direct-EL0 odd window must recover via exactly one FUTEX_WAKE_PRIVATE forward: pre={pre:?} boundary={boundary:?}"
+        recovery_futex_fwd, 0,
+        "direct-EL0 odd window under mark_pending_host_kick must complete FUTEX_WAKE_PRIVATE in ring instead of forwarding: pre={pre:?} boundary={boundary:?}"
     );
     assert_eq!(
         recovery_irq_host_work, 0,
         "direct-EL0 odd window must not use InterruptHostWork bounce: pre={pre:?} boundary={boundary:?}"
     );
     assert_eq!(
+        run.reply_census.ring_completed, 2,
+        "rt_sigaction and FUTEX_WAKE_PRIVATE must both complete in ring: {:?}",
+        run.reply_census
+    );
+    assert_eq!(
         post_futex_fwd, 0,
-        "no additional FUTEX_WAKE_PRIVATE forward may occur after futex-forward recovery: boundary={boundary:?} final={final_sample:?}"
+        "no additional FUTEX_WAKE_PRIVATE forward may occur after recovery: boundary={boundary:?} final={final_sample:?}"
     );
     // The recovery PreEntry returns from the forwarded FUTEX_WAKE_PRIVATE
     // (`pending_syscall_return().is_some()`), so `soft_native_signal_checkpoint`
@@ -2931,9 +2937,12 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
         Vec::new(),
         "rt_sigreturn must never be refused with counted ENOSYS"
     );
-    assert!(
-        run.reply_census.ring_completed >= 5,
-        "rt_sigaction, getpid, kill, handler gettid, and rewound rt_sigreturn must all settle via ring_completed: {:?}",
+    // Rewound `rt_sigreturn` settles via `ServedBoundary::RerunAfterWork`
+    // (no fake completion), so only `rt_sigaction`, `getpid`, `kill`, and
+    // handler `gettid` bump `ring_completed`.
+    assert_eq!(
+        run.reply_census.ring_completed, 4,
+        "rt_sigaction, getpid, kill, and handler gettid must settle via ring_completed (not rewound rt_sigreturn): {:?}",
         run.reply_census
     );
     assert_eq!(run.stdout, b"H");

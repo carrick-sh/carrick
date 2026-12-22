@@ -14,8 +14,8 @@
 #       `pending_host_work` bounce in `carrick-mem/src/memory.rs` (killed by
 #       Witness B via pure-EL0-spin block-budget exhaustion).
 #   M4: drop `has_owed_return_work()` in `carrick-personality-linux/src/dispatch.rs`
-#       (rebuilds `carrick-el1-image`; killed by Witness C because direct-EL0
-#       `FUTEX_WAKE_PRIVATE` no longer forwards, `recovery_futex_fwd == 0 != 1`).
+#       (rebuilds `carrick-el1-image`; killed by `soft_root_wait4_under_pending_host_work_reruns_in_ring`
+#       because `wait4` forwards to the host instead of rerunning under owed work).
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host).
 # Refuses a dirty tree on the mutated files and restores them (and clean EL1) on exit.
@@ -221,7 +221,10 @@ replace \
 expect_kill "M3-bounce" "$W_BOUNCE"
 git checkout -- "$memory_rs"
 
-# M4: drop has_owed_return_work() forward gate in dispatch.rs (rebuilds EL1 ELF)
+W_WAIT4=soft_root_wait4_under_pending_host_work_reruns_in_ring
+# M4: drop has_owed_return_work() decline gate in dispatch.rs (rebuilds EL1 ELF).
+# Witness C now runs under mark_pending_host_kick, so exercise the owed-work
+# path with the wait4 rerun witness.
 replace \
     'Some(state) if state.has_pending_host_work() => state.has_owed_return_work(),' \
     'Some(state) if state.has_pending_host_work() => false,' \
@@ -230,7 +233,7 @@ el1_rebuilt=1
 if cargo build --release -p carrick-el1-image > "$logs/m4-el1-build.log" 2>&1; then
     CARRICK_A64_ELF=$(find_el1_elf)
     export CARRICK_A64_ELF
-    expect_kill "M4-futex" "$W_FUTEX"
+    expect_kill "M4-wait4" "$W_WAIT4"
 else
     echo "M4 EL1 build failed (see $logs/m4-el1-build.log)"
     tail -30 "$logs/m4-el1-build.log"
