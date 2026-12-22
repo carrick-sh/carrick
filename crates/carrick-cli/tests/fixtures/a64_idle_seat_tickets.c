@@ -5,10 +5,10 @@
  *
  * The seat is idle only while the root is off it, blocked on the host. Since
  * #3948 L7b.4 the root waits for a guest object on its own seat, so the root
- * blocks in `read(0)` on the real stdin pipe:
+ * blocks in a host read of the real stdin pipe:
  *   1. The harness writes one byte once the run's report shows the root's
- *      host wait. The root takes it, releases the worker and blocks in
- *      `read(0)` again; nobody writes that second byte.
+ *      host wait. The root takes it, releases the worker and blocks in the
+ *      same read again; nobody writes that second byte.
  *   2. The worker first sees the second read in
  *      `/proc/self/task/<root>/syscall`. On the idle seat it then asks
  *      getrandom for entropy and clones LEAVES threads one after another,
@@ -16,7 +16,7 @@
  *   3. The worker's exit_group(0) ends the run and the root's read.
  * No timing sleeps.
  *
- * Failure codes (never an expected status): 71..73 the worker could not
+ * Failure codes (never an expected status): 70 dup, 71..73 the worker could not
  * observe the root's read, 81 the release read, 82 the release wake, 83
  * getrandom, 84 a leaf's clone, 85 a leaf's join, 86 the worker's clone, 87
  * the worker's release wait, 95 the root's second read returned.
@@ -124,7 +124,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
             exit_group(87);
         }
     }
-    int unseen = observe_root_in_stdin_read();
+    int unseen = observe_root_in_host_read();
     if (unseen != 0) {
         exit_group(70 + unseen);
     }
@@ -165,16 +165,19 @@ static i64 spawn_worker(void) {
 
 void _start(void) {
     char byte = 0;
+    if (open_host_input() != 0) {
+        exit_group(70);
+    }
     if (spawn_worker() < 0) {
         exit_group(86);
     }
-    if (sys3(63, 0, (u64)&byte, 1) != 1 || byte != 'K') {
+    if (sys3(63, HOST_INPUT, (u64)&byte, 1) != 1 || byte != 'K') {
         exit_group(81);
     }
     __atomic_store_n(&released, 1, __ATOMIC_RELEASE);
     if (sys3(98, (u64)&released, 1, 1) < 0) { /* FUTEX_WAKE */
         exit_group(82);
     }
-    (void)sys3(63, 0, (u64)&byte, 1);
+    (void)sys3(63, HOST_INPUT, (u64)&byte, 1);
     exit_group(95);
 }
