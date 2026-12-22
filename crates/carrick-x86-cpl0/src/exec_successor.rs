@@ -343,6 +343,8 @@ mod tests {
         cancel_crossings: Cell<u32>,
         settles: Cell<u32>,
         parked: Cell<u32>,
+        /// The process root CR3 names; `None` on the maintenance root.
+        live: Cell<Option<RootGpa>>,
         admitted: Cell<Option<Mm>>,
         retired_context: Cell<Option<Mm>>,
         bind: Cell<Option<(u64, u64)>>,
@@ -381,11 +383,17 @@ mod tests {
             _: ReservationMm,
             _: carrick_el1_abi::ExecCommitEffects,
         ) -> Result<(), NativeProcessError> {
+            assert_eq!(
+                self.live.get(),
+                None,
+                "the carrier settles only on the maintenance root"
+            );
             self.settles.set(self.settles.get() + 1);
             Ok(())
         }
         fn park_on_maintenance_root(&self) -> bool {
             self.parked.set(self.parked.get() + 1);
+            self.live.set(None);
             true
         }
         fn admit_context(&self, address: Mm) -> bool {
@@ -473,6 +481,7 @@ mod tests {
                 cancel_crossings: Cell::new(0),
                 settles: Cell::new(0),
                 parked: Cell::new(0),
+                live: Cell::new(Some(RootGpa::page_aligned(FrameGpa::new(0x6000)).unwrap())),
                 admitted: Cell::new(None),
                 retired_context: Cell::new(None),
                 space_retired: Cell::new(0),
@@ -615,6 +624,10 @@ mod tests {
         assert!(!fixture.zone().spaces.is_open(PREDECESSOR));
         assert_eq!(exec.machine.settles.get(), 1);
         assert_eq!(exec.machine.parked.get(), 1);
+        // The commit is complete only once this CPU runs the successor's
+        // space: a SIGKILL that raced the exec exits right after it, and an
+        // exit retires the space its CPU is on (#4358).
+        assert_eq!(exec.machine.live.get(), Some(adopted.address.root));
         assert_eq!(exec.machine.admitted.get(), Some(adopted.address));
         assert_eq!(exec.machine.retired_context.get(), Some(predecessor));
         // The predecessor's entry retired in ring: the drain crossed once,
