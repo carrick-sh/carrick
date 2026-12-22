@@ -3678,6 +3678,8 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "REFUSED shared_prot_none child mprotect_rw got=-38",
         "REFUSED shared_fixed_none child mprotect_rw got=-38",
         "REFUSED shared_hinted_none child mprotect_rw got=-38",
+        "REFUSED shared_data_none child mprotect_rw got=-38",
+        "REFUSED shared_fixed_data_none child mprotect_rw got=-38",
         "CASE prot_none_untouched OK",
         "CASE prot_none_rw_untouched OK",
         "REFUSED prot_none_data child mprotect_rw got=-38",
