@@ -45,13 +45,27 @@ pub struct BootRecord {
     pub counter_hz: u64,
     /// Where the [`SlotTable`](crate::SlotTable) is.
     pub slots: u64,
+    /// The first of the [`TraceRing`](crate::TraceRing)s, one for each CPU.
     pub trace: u64,
+    /// The first of the [`CrashRecord`](crate::CrashRecord)s, one for each CPU.
     pub crash: u64,
     /// From the backend to the CPU leaf, such as the interrupt controller's addresses.
     pub platform: [u64; 4],
     pub seed: [u8; 32],
 }
-const _: () = assert!(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
+    assert!(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
+    assert!(offset_of!(BootRecord, cpus) == 8);
+    assert!(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
+    assert!(offset_of!(BootRecord, free_base) == 32);
+    assert!(offset_of!(BootRecord, images_base) == 40);
+    assert!(offset_of!(BootRecord, images_len) == 48);
+    assert!(offset_of!(BootRecord, counter_hz) == 56 && offset_of!(BootRecord, slots) == 64);
+    assert!(offset_of!(BootRecord, trace) == 72 && offset_of!(BootRecord, crash) == 80);
+    assert!(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
+};
 
 /// An ELF note in the kernel file, with owner "carrick". The leaf writes it, the loader reads it.
 #[repr(C)]
@@ -65,7 +79,13 @@ pub struct KernelNote {
     /// What the first instruction expects to find.
     pub registers: [RegisterValue; 12],
 }
-const _: () = assert!(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
+    assert!(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
+    assert!(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
+    assert!(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
+};
 
 /// A register's number means something only to a leaf and to the adapters for the same CPU.
 /// Zero is an unused place.

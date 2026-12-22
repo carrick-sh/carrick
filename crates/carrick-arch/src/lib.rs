@@ -5,8 +5,8 @@
 #![no_std]
 
 use core::{
-    ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicU32},
+    ptr::{NonNull, null_mut},
+    sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
 pub use carrick_wire::{CpuId, Gpa, HaltCode};
@@ -14,7 +14,11 @@ pub use carrick_wire::{CpuId, Gpa, HaltCode};
 pub const PAGE: usize = 4096;
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
-pub trait Arch: Sized + 'static {
+///
+/// # Safety
+/// The kernel's memory depends on the answers. Above all, `cpu` is this CPU's own head, `window` is
+/// where the frame really is, and once `Flush::wait` returns, no CPU can reach an old page.
+pub unsafe trait Arch: Sized + 'static {
     /// What user code can see, saved at every entry. It can't describe kernel mode.
     type Regs: UserRegs;
     /// Vector state and thread pointers, saved only when the thread changes.
@@ -37,16 +41,33 @@ pub trait Arch: Sized + 'static {
     /// nobody reads it before the next thing to run here says so.
     unsafe fn switch(from: *mut SavedSp, to: SavedSp);
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
-
-    /// Turns a zeroed frame into the root of a new space, with the kernel's own part filled in.
+    /// How many kernel stacks there is room to map.
+    const STACKS: usize;
+    /// Maps a kernel stack, with nothing below it, so that running over its end faults. It stays
+    /// mapped for as long as the machine runs, so no CPU ever flushes a kernel address. `table` is
+    /// for one more page table, and comes back if none was needed.
     ///
     /// # Safety
-    /// Nobody else uses `table`, and it lives as long as the root.
+    /// `place` is below `STACKS`, and was never used before. `table` is zeroed. Nobody else uses
+    /// any of these frames, ever again.
+    unsafe fn map_stack(
+        place: usize,
+        pages: [Frame; KernelStack::PAGES],
+        table: Frame,
+    ) -> (KernelStack, Option<Frame>);
+
+    /// Turns a frame into the root of a new space, with the kernel's own part filled in.
+    ///
+    /// # Safety
+    /// `table` is zeroed, nobody else uses it, and it lives as long as the root.
     unsafe fn new_root(table: Frame) -> Self::Root;
+    /// Only `carrick-mem` calls it, and notes in [`CpuHead::space`] what is active.
+    ///
     /// # Safety
     /// `root` and every table under it live until this CPU activates something else.
     unsafe fn activate(root: &Self::Root);
-    /// No user mappings at all, so nobody needs to interrupt this CPU for a flush.
+    /// No user mappings at all, so nobody needs to interrupt this CPU for a flush. Only
+    /// `carrick-mem` calls it, as above.
     fn activate_kernel();
     /// Starts to drop every CPU's cached translations of `range`.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
@@ -146,16 +167,44 @@ pub trait Flush {
     fn wait(self);
 }
 
-/// The part of each CPU's own data that neutral code may see.
+/// The part of each CPU's own data that neutral code may see. The leaf never looks at the last two.
 #[repr(C)]
 pub struct CpuHead {
     pub id: CpuId,
     /// Only this CPU clears it, with one swap.
     pub pending: AtomicU32,
-    /// The kernel's own record of this CPU. The leaf never looks at it.
-    pub kernel: AtomicPtr<()>,
+    kernel: AtomicPtr<()>,
+    space: AtomicPtr<()>,
 }
 impl CpuHead {
+    pub const fn new(id: CpuId) -> CpuHead {
+        CpuHead {
+            id,
+            pending: AtomicU32::new(0),
+            kernel: AtomicPtr::new(null_mut()),
+            space: AtomicPtr::new(null_mut()),
+        }
+    }
+    /// The kernel's own record of this CPU. Null until it is set.
+    pub fn kernel(&self) -> *mut () {
+        self.kernel.load(Relaxed)
+    }
+    /// # Safety
+    /// This is the CPU that runs. `to` is its record, of the type that `carrick-kernel` expects. It
+    /// never moves, and is never freed.
+    pub unsafe fn set_kernel(&self, to: *mut ()) {
+        self.kernel.store(to, Relaxed)
+    }
+    /// The address space whose user mappings are active here, to be compared and never followed.
+    /// Null if there is none.
+    pub fn space(&self) -> *const () {
+        self.space.load(Relaxed)
+    }
+    /// # Safety
+    /// This is the CPU that runs, and `to` is what it has just activated.
+    pub unsafe fn set_space(&self, to: *const ()) {
+        self.space.store(to.cast_mut(), Relaxed)
+    }
     pub const ALARM: u32 = 1;
     /// Another CPU has something for us.
     pub const WAKE: u32 = 2;
@@ -214,11 +263,25 @@ pub struct Refused;
 #[derive(Clone, Copy, Debug)]
 pub struct SavedSp(pub usize);
 
-/// Memory for one thread's kernel stack.
+/// Memory for one thread's kernel stack. Whoever has it decides which thread runs on it.
 #[derive(Debug)]
 pub struct KernelStack {
-    pub lowest: NonNull<u8>,
-    pub len: usize,
+    lowest: NonNull<u8>,
+}
+impl KernelStack {
+    pub const PAGES: usize = 4;
+    pub const LEN: usize = Self::PAGES * PAGE;
+    /// # Safety
+    /// The `LEN` bytes from `lowest` are mapped, writable and aligned to a page, and nobody else
+    /// ever uses them.
+    pub const unsafe fn new(lowest: NonNull<u8>) -> KernelStack {
+        KernelStack { lowest }
+    }
+    pub const fn lowest(&self) -> NonNull<u8> {
+        self.lowest
+    }
 }
 // SAFETY: it is plain memory, with one owner.
 unsafe impl Send for KernelStack {}
+// SAFETY: a shared one only tells where it is.
+unsafe impl Sync for KernelStack {}

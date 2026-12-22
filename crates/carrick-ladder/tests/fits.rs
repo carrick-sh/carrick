@@ -137,8 +137,9 @@ mod x86 {
             todo!()
         }
     }
+    // SAFETY: nothing calls it.
     #[rustfmt::skip]
-    impl Arch for X86 {
+    unsafe impl Arch for X86 {
         type Regs = Regs;
         type Extra = Extra;
         type Pte = Pte;
@@ -149,6 +150,8 @@ mod x86 {
         fn load_extra(_: &Extra) { todo!() }
         unsafe fn switch(_: *mut SavedSp, _: SavedSp) { todo!() }
         fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp { todo!() }
+        const STACKS: usize = 1 << 16;
+        unsafe fn map_stack(_: usize, _: [Frame; KernelStack::PAGES], _: Frame) -> (KernelStack, Option<Frame>) { todo!() }
         unsafe fn new_root(_: Frame) -> Root { todo!("copy the kernel half of the table") }
         unsafe fn activate(_: &Root) { todo!("CR3") }
         fn activate_kernel() { todo!() }
@@ -213,8 +216,9 @@ mod arm64 {
             todo!()
         }
     }
+    // SAFETY: nothing calls it.
     #[rustfmt::skip]
-    impl Arch for Arm64 {
+    unsafe impl Arch for Arm64 {
         type Regs = Regs;
         type Extra = Extra;
         type Pte = Pte;
@@ -225,6 +229,8 @@ mod arm64 {
         fn load_extra(_: &Extra) { todo!() }
         unsafe fn switch(_: *mut SavedSp, _: SavedSp) { todo!() }
         fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp { todo!() }
+        const STACKS: usize = 1 << 16;
+        unsafe fn map_stack(_: usize, _: [Frame; KernelStack::PAGES], _: Frame) -> (KernelStack, Option<Frame>) { todo!() }
         unsafe fn new_root(_: Frame) -> Root { todo!("an id; the kernel has a table of its own") }
         unsafe fn activate(_: &Root) { todo!("TTBR0_EL1, with the id") }
         fn activate_kernel() { todo!() }
@@ -245,7 +251,7 @@ mod arm64 {
 
 /// What the kernel file's binary supplies, and each leaf calls on every CPU.
 fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
-    run::<Real<A>>(record, cpu, |_: &mut Kinds<Real<A>>| {})
+    run::<Real<A>>(record, cpu, |_: &mut Kinds<Real<A>>, _| Ok(()))
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Which thread runs, and what each CPU keeps for itself.
 use crate::{HostPort, Kinds};
 use carrick_arch::{Arch, CpuId, SavedSp};
-use carrick_mem::{Memory, Ref, Space, Sys};
-use carrick_sync::{At, Drain, DrainList, Level, MaySleep, Platform, RawLock, SpinLock, Timers};
+use carrick_mem::{Memory, NoMemory, Ref, Space, Sys};
+use carrick_sync::{
+    At, Drain, DrainList, Level, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
+};
 use carrick_wire::BootRecord;
 use core::{
     cell::{Cell, UnsafeCell},
@@ -12,20 +14,26 @@ use core::{
 
 /// One machine's kernel. CPU 0 builds it, and it lives as long as the machine.
 pub struct Kernel<S: Sys> {
-    pub memory: Memory<S>,
-    pub timers: Timers<S>,
+    memory: Memory<S>,
     lock: SpinLock<S>,
     kinds: Kinds<S>,
 }
 
-/// What the CPU leaf calls on every CPU at once. `kinds` adds the kernel file's personalities.
-pub fn run<S: Sys>(record: &'static BootRecord, cpu: CpuId, kinds: fn(&mut Kinds<S>)) -> ! {
+/// What the CPU leaf calls on every CPU at once. `kinds` adds the kernel file's personalities, once
+/// there is memory for them.
+pub fn run<S: Sys>(
+    record: &'static BootRecord,
+    cpu: CpuId,
+    kinds: fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), NoMemory>,
+) -> ! {
     todo!()
 }
 
 /// What this CPU keeps, and no other CPU touches.
 pub struct ThisCpu<S: Sys> {
     pub host: HostPort<S>,
+    /// For the threads that went to sleep here, and the objects that enrolled here.
+    timers: Timers<S>,
     drain_list: DrainList,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
@@ -43,6 +51,10 @@ impl<S: Sys> ThisCpu<S> {
 pub struct Real<A: Arch>(PhantomData<fn() -> A>);
 impl<A: Arch> Sys for Real<A> {
     type A = A;
+    /// [`Kernel`]'s, found through this CPU.
+    fn memory() -> &'static Memory<Self> {
+        todo!()
+    }
 }
 // SAFETY: 1.2 writes the bodies, and answers for them.
 unsafe impl<A: Arch> Platform for Real<A> {
@@ -51,16 +63,26 @@ unsafe impl<A: Arch> Platform for Real<A> {
     type Cell<T> = UnsafeCell<T>;
     type Lock = KernelLock<A>;
     type Seat = Seat;
-    fn switch_away<H: MaySleep>(seat: &Seat, at: &mut At<'_, H>, park: impl FnOnce() -> bool) {
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &Seat,
+        at: &mut At<'_, H>,
+        park: impl FnOnce() -> bool,
+    ) {
         todo!()
     }
-    fn queue<H: Level>(seat: &Seat, at: &mut At<'_, H>) {
+    unsafe fn queue(seat: &Seat, at: &mut At<'_, Drain>) {
         todo!()
     }
     fn nudge(seat: &Seat) {
         todo!()
     }
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        todo!()
+    }
+    fn clock() -> &'static Timers<Self> {
+        todo!()
+    }
+    fn try_again(tries: u32) -> bool {
         todo!()
     }
 }
@@ -79,7 +101,7 @@ impl<A: Arch> RawLock for KernelLock<A> {
     fn new() -> Self {
         KernelLock(PhantomData)
     }
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         todo!()
     }
 }

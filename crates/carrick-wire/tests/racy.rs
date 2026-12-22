@@ -1,7 +1,11 @@
 //! `Racy`, first over bytes that nobody else changes, then over some that another thread does.
 use carrick_wire::Racy;
 use std::{
-    cell::UnsafeCell, panic::catch_unwind, ptr::NonNull, sync::atomic::Ordering::SeqCst, thread,
+    cell::UnsafeCell,
+    panic::catch_unwind,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    thread,
 };
 
 /// Aligned like a word, so that an offset is also a misalignment.
@@ -52,10 +56,14 @@ fn a_word_is_aligned_and_inside() {
     let mut bytes = Aligned([0; 64]);
     let racy = Racy::of(&mut bytes.0[..14]);
     for at in 0..20 {
-        assert_eq!(racy.word(at).is_some(), matches!(at, 0 | 4 | 8), "{at}");
+        assert_eq!(
+            racy.view::<AtomicU32>(at).is_some(),
+            matches!(at, 0 | 4 | 8),
+            "{at}"
+        );
     }
-    assert!(racy.word(usize::MAX).is_none());
-    racy.word(4).unwrap().store(u32::MAX, SeqCst);
+    assert!(racy.view::<AtomicU32>(usize::MAX).is_none());
+    racy.view::<AtomicU32>(4).unwrap().store(u32::MAX, SeqCst);
     assert_eq!(bytes.0[..10], [0, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
 }
 

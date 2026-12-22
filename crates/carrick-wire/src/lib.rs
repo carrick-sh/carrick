@@ -5,12 +5,16 @@
 #![expect(unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod boot;
+mod command;
 mod end;
 mod racy;
+mod record;
 mod slot;
 pub mod x86;
 
 pub use boot::*;
+pub use command::*;
 pub use end::*;
 pub use racy::*;
+pub use record::*;
 pub use slot::*;
