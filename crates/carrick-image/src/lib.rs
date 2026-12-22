@@ -110,7 +110,8 @@ mod entries;
 mod held_dir;
 
 pub use entries::{
-    BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, Reclaimed, UnreadableEntries,
+    BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, Reclaimed, RemovedImage,
+    UnreadableEntries,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,14 +785,17 @@ impl ImageStore {
     /// Remove an image identified by a reference (`name:tag`), by image id (the
     /// `IMAGE ID` from `carrick images`, full or prefix), or by the whole
     /// [`BrokenEntry::id`] of an entry that cannot be listed as an image. An id
-    /// may carry the `sha256:` the Docker API gives it. Returns the removed
-    /// image's display id/ref, or `None` if nothing matched.
-    pub fn remove_image_by_spec(&self, spec: &str) -> std::io::Result<Option<String>> {
+    /// may carry the `sha256:` the Docker API gives it. `None` if
+    /// nothing matched.
+    pub fn remove_image_by_spec(&self, spec: &str) -> std::io::Result<Option<RemovedImage>> {
         // 1. As a reference.
         if let Ok(image) = ImageReference::parse(spec)
             && self.remove_image(&image)?
         {
-            return Ok(Some(image.canonical()));
+            return Ok(Some(RemovedImage {
+                name: image.canonical(),
+                also: Vec::new(),
+            }));
         }
         // 2. As an image id (prefix of the short manifest digest).
         let id = spec.strip_prefix("sha256:").unwrap_or(spec);
@@ -802,14 +806,17 @@ impl ImageStore {
             .filter(|i| !id.is_empty() && i.id.starts_with(id))
             .collect();
         if let Some(first) = matches.first() {
-            let id = first.id.clone();
+            let name = first.id.clone();
             for info in matches {
                 std::fs::remove_dir_all(&info.image_dir)?;
             }
-            return Ok(Some(id));
+            return Ok(Some(RemovedImage {
+                name,
+                also: Vec::new(),
+            }));
         }
         // 3. As the id of a broken entry.
-        Ok(self.remove_broken_entry(id)?.then(|| id.to_string()))
+        self.remove_broken_entry(id)
     }
 
     /// Tag a stored image under a new reference (`docker tag`): copy the
@@ -1690,7 +1697,7 @@ mod tests {
 
         // Only the whole id removes a broken entry.
         let prefix = &torn.id[..11];
-        assert_eq!(store.remove_image_by_spec(prefix).unwrap(), None);
+        assert!(store.remove_image_by_spec(prefix).unwrap().is_none());
         for id in [torn.id.clone(), format!("sha256:{}", unnamed.id)] {
             assert!(store.remove_image_by_spec(&id).unwrap().is_some(), "{id}");
         }
@@ -1765,7 +1772,9 @@ mod tests {
             let removed = store.remove_image_by_spec(&id);
             let after = (tree(outside.path()), tree(&library.join("good")));
             assert_eq!(after, before, "{what}: {removed:?}");
-            assert_eq!(removed.unwrap(), Some(id), "{what}");
+            let removed = removed.unwrap().unwrap();
+            assert_eq!(removed.name, id, "{what}");
+            assert!(removed.also.is_empty(), "{what}: {:?}", removed.also);
             assert!(!link.is_symlink(), "{what}");
 
             // What blocks cleanup now is only what is broken without the link.
@@ -1804,6 +1813,35 @@ mod tests {
             assert!(store.gc_blobs().is_err());
             assert_eq!(blob_names(&store), ["0a", "0b"]);
         }
+    }
+
+    /// Damaged entries that leave the store with a link are named. An entry
+    /// that another path still leads to is not one of them.
+    #[test]
+    fn removing_a_link_names_the_damaged_entries_that_go_with_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        let library = tmp.path().join("images/docker.io/library");
+        std::fs::create_dir_all(library.join("kept/1")).unwrap();
+        std::fs::write(library.join("kept/1/carrick-image.json"), b"{").unwrap();
+        for tag in ["1", "2"] {
+            std::fs::create_dir(outside.path().join(tag)).unwrap();
+            std::fs::write(outside.path().join(tag).join("config.json"), b"{}").unwrap();
+        }
+        std::os::unix::fs::symlink(library.join("kept"), outside.path().join("kept")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), library.join("disk")).unwrap();
+        let before = tree(outside.path());
+
+        let other = broken_id(&store, &library.join("disk/2"));
+        let id = broken_id(&store, &library.join("disk/1"));
+        let removed = store.remove_image_by_spec(&id).unwrap().unwrap();
+        let also: Vec<&str> = removed.also.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(also, [other], "{removed:?}");
+        assert_eq!(tree(outside.path()), before);
+        let left = store.list_images().broken;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].dir, library.join("kept/1"));
     }
 
     /// A pull stores its layers before its summary. Cleanup must not delete a
@@ -1900,8 +1938,8 @@ mod tests {
         );
         // By short image id (prefix of the 12-hex digest).
         assert_eq!(
-            store.remove_image_by_spec("abcdef").unwrap().as_deref(),
-            Some("abcdef012345")
+            store.remove_image_by_spec("abcdef").unwrap().unwrap().name,
+            "abcdef012345"
         );
         assert!(store.list_images().images.is_empty());
 
@@ -1913,13 +1951,17 @@ mod tests {
             &[("sha256:2222", 50)],
         );
         assert_eq!(
-            store.remove_image_by_spec("alpine:3").unwrap().as_deref(),
-            Some("docker.io/library/alpine:3")
+            store
+                .remove_image_by_spec("alpine:3")
+                .unwrap()
+                .unwrap()
+                .name,
+            "docker.io/library/alpine:3"
         );
         assert!(store.list_images().images.is_empty());
 
         // Unknown.
-        assert_eq!(store.remove_image_by_spec("nope:latest").unwrap(), None);
+        assert!(store.remove_image_by_spec("nope:latest").unwrap().is_none());
     }
 
     /// gzip a single-file tar, the layer-blob shape a docker-archive carries.

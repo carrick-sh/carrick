@@ -1068,3 +1068,39 @@ fn a_damaged_image_stops_layer_cleanup_until_it_is_removed() {
         .success()
         .stderr(contains(torn_path).not());
 }
+
+/// Removing a link that hides several damaged entries says which ones went.
+#[test]
+fn rmi_names_the_damaged_images_that_go_with_a_link() {
+    let home = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let library = home.path().join("images/docker.io/library");
+    std::fs::create_dir_all(&library).unwrap();
+    for tag in ["1", "2"] {
+        std::fs::create_dir(disk.path().join(tag)).unwrap();
+        std::fs::write(disk.path().join(tag).join("config.json"), b"{}").unwrap();
+    }
+    std::os::unix::fs::symlink(disk.path(), library.join("disk")).unwrap();
+    let carrick = |args: &[&str]| {
+        let mut command = command();
+        command.env("CARRICK_HOME", home.path()).args(args);
+        command.assert().success()
+    };
+    let listed = carrick(&["images"]);
+    let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
+    let first = library.join("disk/1");
+    let id = stderr
+        .lines()
+        .find(|line| line.contains(first.to_str().unwrap()))
+        .and_then(|line| line.trim().split(':').next())
+        .unwrap()
+        .to_owned();
+    carrick(&["rmi", &id]).stdout(
+        contains(format!("Untagged: {id}\n"))
+            .and(contains(library.join("disk/2").to_str().unwrap()))
+            .and(contains("behind the same link")),
+    );
+    assert!(disk.path().join("1/config.json").exists());
+    assert!(disk.path().join("2/config.json").exists());
+    carrick(&["images"]).stderr(contains("cannot be listed").not());
+}

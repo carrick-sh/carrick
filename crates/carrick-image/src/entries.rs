@@ -66,6 +66,15 @@ impl fmt::Display for BrokenEntry {
     }
 }
 
+/// What [`ImageStore::remove_image_by_spec`] removed.
+#[derive(Debug)]
+pub struct RemovedImage {
+    /// The reference or the id it was removed by.
+    pub name: String,
+    /// Other damaged entries that were behind the link that was removed.
+    pub also: Vec<BrokenEntry>,
+}
+
 /// Everything in the store: the images, and the entries that could not be
 /// listed as one.
 #[derive(Debug)]
@@ -330,30 +339,51 @@ fn remove_entry_files(parent: &HeldDir, name: ChildName<'_>, dir: &HeldDir) -> s
     }
 }
 
+/// What the store would lose with a link, besides the entry being removed.
+struct Behind {
+    /// Entries whose digests are known: cleanup would delete their layers.
+    images: Vec<PathBuf>,
+    damaged: Vec<BrokenEntry>,
+}
+
+/// Where `dir` really is. The last name may be a link that leads nowhere.
+fn real_place(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| {
+        let parent = dir.parent().and_then(|parent| parent.canonicalize().ok());
+        match (parent, dir.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => dir.to_path_buf(),
+        }
+    })
+}
+
 impl ImageListing {
-    /// An image, other than `removed`, that the store would lose with `link`:
-    /// its digests are known, and no path without `link` leads to it.
-    fn image_only_behind(&self, link: &Path, removed: &BrokenEntry) -> Option<&Path> {
-        let unnamed = self
-            .broken
-            .iter()
-            .filter(|entry| matches!(entry.fault, EntryFault::Name { .. }))
-            .map(|entry| entry.dir.as_path());
-        let (behind, elsewhere): (Vec<&Path>, Vec<&Path>) = self
+    /// The entries, other than `removed`, that no path without `link` leads to.
+    fn only_behind(self, link: &Path, removed: &Path) -> Behind {
+        let kept: HashSet<PathBuf> = self
             .images
             .iter()
             .map(|info| info.image_dir.as_path())
-            .chain(unnamed)
-            .filter(|dir| *dir != removed.dir)
-            .partition(|dir| dir.starts_with(link));
-        let kept: HashSet<PathBuf> = elsewhere
-            .iter()
-            .filter_map(|dir| dir.canonicalize().ok())
+            .chain(self.broken.iter().map(|entry| entry.dir.as_path()))
+            .filter(|dir| !dir.starts_with(link))
+            .map(real_place)
             .collect();
-        behind.into_iter().find(|dir| {
-            dir.canonicalize()
-                .map_or(true, |real| !kept.contains(&real))
-        })
+        let lost = |dir: &Path| {
+            dir.starts_with(link) && dir != removed && !kept.contains(&real_place(dir))
+        };
+        let (unnamed, damaged): (Vec<_>, Vec<_>) = self
+            .broken
+            .into_iter()
+            .filter(|entry| lost(&entry.dir))
+            .partition(|entry| matches!(entry.fault, EntryFault::Name { .. }));
+        let images = self.images.into_iter().map(|info| info.image_dir);
+        Behind {
+            images: images
+                .filter(|dir| lost(dir))
+                .chain(unnamed.into_iter().map(|entry| entry.dir))
+                .collect(),
+            damaged,
+        }
     }
 }
 
@@ -434,34 +464,44 @@ impl ImageStore {
     }
 
     /// Remove the entry that [`BrokenEntry::id`] names, and only it: another
-    /// image's directory may sit inside. If the entry is a link, or is reached
-    /// through one, that link is what the store holds, so it is removed and
-    /// nothing it leads to is. `false` if there is no such entry.
-    pub(crate) fn remove_broken_entry(&self, id: &str) -> std::io::Result<bool> {
+    /// image's directory may sit inside. `None` if there is no such entry.
+    ///
+    /// If the entry is a link, or is reached through one, that link is what the
+    /// store holds, so it is removed and nothing it leads to is. The other
+    /// damaged entries that leave the store with it are returned.
+    pub(crate) fn remove_broken_entry(&self, id: &str) -> std::io::Result<Option<RemovedImage>> {
         let listing = self.list_images();
         let Some(entry) = listing.broken.iter().find(|entry| entry.id == id) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let place = entry
-            .dir
+        let entry_dir = entry.dir.clone();
+        let place = entry_dir
             .strip_prefix(self.root())
             .map_err(std::io::Error::other)?;
-        match held_dir::resolve(self.root(), place)? {
+        let also = match held_dir::resolve(self.root(), place)? {
             Resolved::Link { parent, name, path } => {
-                if let Some(image) = listing.image_only_behind(&path, entry) {
+                let behind = listing.only_behind(&path, &entry_dir);
+                if let Some(image) = behind.images.first() {
                     return Err(std::io::Error::other(format!(
                         "{} is a link that also leads to the image in {}, so it was not removed; \
                          delete {} yourself",
                         path.display(),
                         image.display(),
-                        entry.dir.display()
+                        entry_dir.display()
                     )));
                 }
                 parent.remove_file(name)?;
+                behind.damaged
             }
-            Resolved::Dir { parent, name, dir } => remove_entry_files(&parent, name, &dir)?,
-        }
-        Ok(true)
+            Resolved::Dir { parent, name, dir } => {
+                remove_entry_files(&parent, name, &dir)?;
+                Vec::new()
+            }
+        };
+        Ok(Some(RemovedImage {
+            name: id.to_owned(),
+            also,
+        }))
     }
 
     fn scan(&self) -> Vec<ScannedEntry> {
