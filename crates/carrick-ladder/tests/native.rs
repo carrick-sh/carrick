@@ -39,8 +39,9 @@ fn the_programs_are_built_from_their_source() {
                 .expect("run rustfmt on program source");
             assert!(
                 fmt.status.success(),
-                "{} is not rustfmt-clean:\n{}",
+                "{} is not rustfmt-clean:\n{}{}",
                 src.display(),
+                String::from_utf8_lossy(&fmt.stdout),
                 String::from_utf8_lossy(&fmt.stderr)
             );
             for arch in TargetArch::ALL {
@@ -133,19 +134,15 @@ fn native_linux_agrees_with_the_record() {
             },
             programs::{self, TargetArch},
         };
-        use std::{fs, os::unix::fs::PermissionsExt};
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
-        let work = unique_temp_dir("native");
         eprintln!("native linux kernel={kernel} arch={}", arch.name());
 
         let mut missing = Vec::new();
         for spec in programs::LINUX {
             let bytes = programs::committed_bytes(spec, arch).expect("read committed program");
-            let exe = work.join(spec.name);
-            fs::write(&exe, &bytes).expect("write temp executable");
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+            let exe = programs::committed_path(spec, arch);
 
             let run = run_three_times(&exe)
                 .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", spec.name));
@@ -238,7 +235,6 @@ fn native_linux_agrees_with_the_record() {
             }
         }
 
-        let _ = fs::remove_dir_all(&work);
         assert!(
             missing.is_empty(),
             "missing real arm64 native records (printed above): {missing:?}"
@@ -324,21 +320,13 @@ fn a_record_for_another_program_is_refused() {
 #[test]
 fn run_once_times_out_on_a_hung_program() {
     use carrick_ladder::native::run_once_with_timeout;
-    use std::{fs, io::ErrorKind, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{io::ErrorKind, path::Path, time::Duration};
 
-    let dir = std::env::temp_dir().join(format!("carrick-ladder-timeout-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let script = dir.join("hang.sh");
-    fs::write(&script, "#!/bin/sh\nwhile :; do :; done\n").expect("write script");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
-
-    let err = run_once_with_timeout(&script, Duration::from_millis(150))
-        .expect_err("hung script must time out");
+    let err = run_once_with_timeout(Path::new("/usr/bin/yes"), Duration::from_millis(150))
+        .expect_err("hung program must time out");
     assert_eq!(err.kind(), ErrorKind::TimedOut);
     assert!(
         err.to_string().contains("exit"),
         "timeout error must name what did not finish: {err}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
