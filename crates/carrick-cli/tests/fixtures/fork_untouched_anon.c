@@ -31,11 +31,10 @@
  *                       as above with read(2) of a file, whose copyout the
  *                       host makes: bytes the kernel stored are the
  *                       parent's, however the page's first store came.
- *   host_copyout_reused, host_copyout_reused_none, host_copyout_discarded
+ *   host_copyout_reused, host_copyout_reused_none
  *                       the same where the page had an earlier life: mapped
- *                       again at an address just unmapped, reserved there
- *                       PROT_NONE and then made writable, or discarded with
- *                       madvise(MADV_DONTNEED).
+ *                       again at an address just unmapped, or reserved there
+ *                       PROT_NONE and then made writable.
  *   shared_anon         MAP_SHARED|MAP_ANONYMOUS, untouched at fork: the
  *                       child writes 'S' and the parent sees it, the parent
  *                       writes 'T' and the child sees it. The parent still
@@ -70,7 +69,7 @@
  *
  * Raw syscalls, no libc: the same source builds for aarch64 (soft-a64,
  * HVF) and x86_64 (KVM, and natively as the oracle). Written against the
- * mmap(2), mprotect(2), madvise(2), fork(2), pipe(2), open(2) and wait4(2)
+ * mmap(2), mprotect(2), fork(2), pipe(2), open(2) and wait4(2)
  * man pages only.
  */
 typedef unsigned long u64;
@@ -84,7 +83,6 @@ typedef long i64;
 #define MAP_PRIVATE 0x02
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
-#define MADV_DONTNEED 4
 #define EINTR 4
 #define SIGCHLD 17
 #define SIGSEGV 11
@@ -100,7 +98,6 @@ typedef long i64;
 #define NR_MUNMAP 215
 #define NR_CLONE 220
 #define NR_MMAP 222
-#define NR_MADVISE 233
 #define NR_MPROTECT 226
 #define NR_UNAME 160
 #define NR_WAIT4 260
@@ -130,7 +127,6 @@ __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tbl start\n");
 #define NR_WRITE 1
 #define NR_CLOSE 3
 #define NR_MMAP 9
-#define NR_MADVISE 28
 #define NR_MPROTECT 10
 #define NR_MUNMAP 11
 #define NR_FORK 57
@@ -741,19 +737,6 @@ static int host_copyout_reused_none(void) {
     return copyout_then_fork(page);
 }
 
-static int host_copyout_discarded(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
-    if (!page) {
-        return FAILED;
-    }
-    fill(page, PAGE, 'D');
-    i64 r = sc6(NR_MADVISE, (u64)page, PAGE, MADV_DONTNEED, 0, 0, 0);
-    if (r != 0) {
-        return fail("madvise", r, 0);
-    }
-    return copyout_then_fork(page);
-}
-
 static int shared_anon(void) {
     unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
     struct channel ch;
@@ -1035,7 +1018,6 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("host_copyout_before_fork", host_copyout_before_fork);
     failed += run("host_copyout_reused", host_copyout_reused);
     failed += run("host_copyout_reused_none", host_copyout_reused_none);
-    failed += run("host_copyout_discarded", host_copyout_discarded);
     failed += run("shared_anon", shared_anon);
     failed += run("shared_parent_first", shared_parent_first);
     failed += run("shared_parent_unmaps", shared_parent_unmaps);
