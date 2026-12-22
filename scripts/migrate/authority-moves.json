@@ -363,12 +363,12 @@
     },
     {
       "from": "carrick_image::ImageStore::blob_disk_usage",
-      "to": "carrick_image::entries::read_image_dir",
+      "to": "carrick_image::entries::ImageStore::pool_blobs",
       "issue": 4351
     },
     {
       "from": "carrick_image::ImageStore::list_images",
-      "to": "carrick_image::entries::ImageStore::pool_blobs",
+      "to": "carrick_image::entries::read_image_dir",
       "issue": 4351
     },
     {
@@ -652,7 +652,19 @@
       "issue": 3964
     },
     {
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "owner": "carrick_image::entries::read_image_dir",
+      "issue": 4368
+    },
+    {
+      "owner": "carrick_image::held_dir::HeldDir::open",
+      "issue": 4368
+    },
+    {
+      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "issue": 4368
+    },
+    {
+      "owner": "carrick_image::held_dir::HeldDir::unlink",
       "issue": 4368
     }
   ],

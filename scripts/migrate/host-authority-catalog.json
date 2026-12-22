@@ -78,6 +78,18 @@
       "operation": "libc::waitpid"
     },
     {
+      "catalog_id": "HA-CATALOG-FS-OPENAT",
+      "operation": "rustix::fs::openat"
+    },
+    {
+      "catalog_id": "HA-CATALOG-FS-STATAT",
+      "operation": "rustix::fs::statat"
+    },
+    {
+      "catalog_id": "HA-CATALOG-FS-UNLINKAT",
+      "operation": "rustix::fs::unlinkat"
+    },
+    {
       "catalog_id": "HA-CATALOG-FS-FILE-CREATE",
       "operation": "std::fs::File::create"
     },
