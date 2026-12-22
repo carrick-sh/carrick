@@ -15,8 +15,13 @@ mod vm;
 pub use cpu::KvmCpu;
 pub use vm::{Kvm, KvmOptions};
 
-/// Three calls that `kvm-ioctls` doesn't offer on x86-64, or not on this kind of descriptor. The
-/// numbers follow from the KVM API's documentation.
+/// Three calls that `kvm-ioctls` 0.25.1 doesn't offer on x86-64, or not on this kind of descriptor:
+/// - `GET_TSC_KHZ` (`0xaea3`): `kvm-ioctls` 0.25.1 `src/kvm_ioctls.rs:226`
+///   (`ioctl_io_nr!(KVM_GET_TSC_KHZ, KVMIO, 0xa3)`).
+/// - `SET_SIGNAL_MASK` (`0x4004_ae8b`): gVisor (Apache-2.0) `gvisor.dev/gvisor/pkg/sentry/platform/kvm`
+///   (`KVM_SET_SIGNAL_MASK = 0x4004ae8b`).
+/// - `SET_DEVICE_ATTR` (`0x4018_aee1`): `kvm-ioctls` 0.25.1 `src/kvm_ioctls.rs:277`
+///   (`ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr)`).
 mod request {
     pub const GET_TSC_KHZ: u32 = 0xaea3;
     pub const SET_SIGNAL_MASK: u32 = 0x4004_ae8b;

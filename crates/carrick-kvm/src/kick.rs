@@ -13,48 +13,35 @@ use std::{
     io,
     mem::{MaybeUninit, zeroed},
     ptr::null_mut,
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
 };
 
 pub struct Kick {
     signal: i32,
-    wanted: AtomicBool,
-    /// Whoever holds this knows that the thread, if there is one, is alive. A signal sent later
-    /// might reach a new thread that got the same number, and end the process.
-    thread: Mutex<Option<libc::pthread_t>>,
+    inner: carrick_machine::Kick<libc::pthread_t>,
 }
 impl Kick {
     pub fn new(signal: i32) -> io::Result<Kick> {
-        // These two can't be blocked.
-        if [libc::SIGKILL, libc::SIGSTOP].contains(&signal) {
+        // Real-time signals (> 31) can fail with EAGAIN when RLIMIT_SIGPENDING is full, losing a
+        // kick. SIGKILL and SIGSTOP can't be blocked.
+        if !(1..=31).contains(&signal) || [libc::SIGKILL, libc::SIGSTOP].contains(&signal) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         only(signal)?;
         Ok(Kick {
             signal,
-            wanted: AtomicBool::new(false),
-            thread: Mutex::default(),
+            inner: carrick_machine::Kick::new(),
         })
     }
-    fn thread(&self) -> MutexGuard<'_, Option<libc::pthread_t>> {
-        self.thread
-            .lock()
-            .expect("nothing panics while it holds this")
-    }
     pub fn send(&self) {
-        self.wanted.store(true, SeqCst);
-        // Without a thread there is nothing to interrupt, and the flag waits for `run`.
-        if let Some(thread) = *self.thread() {
-            // SAFETY: it lives, because it takes the lock before it ends.
+        self.inner.send(|thread| {
+            // SAFETY: `carrick_machine::Kick` holds the lock until the thread stops listening or
+            // runs its exit guard before `pthread_t` can be reused.
             let rc = unsafe { libc::pthread_kill(thread, self.signal) };
             debug_assert_eq!(rc, 0);
-        }
+        });
     }
     pub fn wanted(&self) -> bool {
-        self.wanted.swap(false, SeqCst)
+        self.inner.wanted()
     }
     /// The calling thread runs this CPU from now on.
     pub fn listen(&self, cpu: &VcpuFd) -> io::Result<libc::sigset_t> {
@@ -79,7 +66,7 @@ impl Kick {
             return Err(why);
         }
         // SAFETY: always allowed.
-        *self.thread() = Some(unsafe { libc::pthread_self() });
+        self.inner.listen(unsafe { libc::pthread_self() });
         Ok(before)
     }
     /// Takes the signal off this thread's queue, if it is there.
@@ -94,7 +81,7 @@ impl Kick {
     }
     /// Gives the thread back as it was.
     pub fn stop_listening(&self, before: &libc::sigset_t) {
-        *self.thread() = None;
+        self.inner.stop_listening();
         self.take_signal();
         restore(before);
     }

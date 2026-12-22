@@ -21,6 +21,7 @@ enum Event {
     Bound,
     Ran,
     Told(Next),
+    Kicked,
     Dropped,
 }
 type Bind = fn(CpuId) -> Result<(), CpuError>;
@@ -41,6 +42,7 @@ struct FakeCpu {
 impl Backend for Fake {
     type Cpu = FakeCpu;
     type Options = ();
+    const ELF_MACHINE: u32 = 62;
     fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Fake, HostFacts), CreateError> {
         unreachable!()
     }
@@ -62,8 +64,8 @@ impl Backend for Fake {
     fn interrupt(&self, _: CpuId) {
         unreachable!()
     }
-    fn kick(&self, _: CpuId) {
-        unreachable!()
+    fn kick(&self, cpu: CpuId) {
+        self.saw(Event::Kicked, cpu);
     }
 }
 impl Cpu for FakeCpu {
@@ -216,9 +218,24 @@ fn a_panic_does_not_leave_the_others_waiting() {
         |_| Ok(()),
         |cpu, _| {
             assert_ne!(cpu, LAST);
-            Next::Leave
+            Next::Again
         },
     );
     assert_eq!(while_running.panicked, [LAST]);
-    assert_eq!(while_running.places(Event::Dropped).len(), 4);
+    let mut kicked: Vec<u32> = while_running
+        .seen
+        .iter()
+        .filter(|(ev, _, _)| *ev == Event::Kicked)
+        .map(|(_, cpu, _)| cpu.0)
+        .collect();
+    kicked.sort_unstable();
+    assert_eq!(kicked, [0, 1, 2], "panic must kick every peer");
+    let last_ran = while_running.places(Event::Ran).into_iter().max().unwrap();
+    let dropped = while_running.places(Event::Dropped);
+    assert_eq!(dropped.len(), 4);
+    assert!(
+        dropped.iter().all(|&at| at > last_ran),
+        "a CPU was dropped while another was still running: {:?}",
+        while_running.seen
+    );
 }

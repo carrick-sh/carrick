@@ -96,7 +96,7 @@ fn read(ram: &GuestRam, at: u64, len: usize) -> Vec<u8> {
     out
 }
 fn parse_error(file: &[u8]) -> Option<BadKernel> {
-    KernelFile::parse(file).err()
+    KernelFile::parse(file, MACHINE).err()
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn a_kernel_lands_where_it_says() {
         (RAM + 0x3000, data.clone(), 0x1001),
         (RAM, text.clone(), text.len() as u64),
     ]);
-    let file = KernelFile::parse(&file).unwrap();
+    let file = KernelFile::parse(&file, MACHINE).unwrap();
     assert_eq!(file.note().personalities[0], PersonalityName::new("toy"));
     let entry = file.load(&ram, record()).unwrap();
 
@@ -160,7 +160,7 @@ fn another_machine_is_refused_with_both_numbers() {
 fn a_kernel_that_does_not_fit_is_refused() {
     let ram = GuestRam::new(Gpa(RAM), BLOCK).unwrap();
     let load = |at, len| {
-        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)])).unwrap();
+        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)]), MACHINE).unwrap();
         file.load(&ram, record()).map(|entry| entry.record)
     };
     // The record needs the page after it.
@@ -181,9 +181,12 @@ fn a_kernel_that_does_not_fit_is_refused() {
 fn a_damaged_file_is_refused_and_never_panics() {
     let ram = GuestRam::new(Gpa(RAM), BLOCK).unwrap();
     let good = kernel(&[(RAM, vec![1; 40], 50)]);
-    assert!(KernelFile::parse(&good).is_ok());
+    assert!(KernelFile::parse(&good, MACHINE).is_ok());
     for len in 0..good.len() {
-        assert!(KernelFile::parse(&good[..len]).is_err(), "cut at {len}");
+        assert!(
+            KernelFile::parse(&good[..len], MACHINE).is_err(),
+            "cut at {len}"
+        );
     }
     assert_eq!(parse_error(&elf(MACHINE, &[])), Some(BadKernel::NoNote));
     assert_eq!(
@@ -196,9 +199,64 @@ fn a_damaged_file_is_refused_and_never_panics() {
         for (value, len) in [(0, 1), (1, 1), (0x7f, 1), (0xff, 1), (0xff, 8)] {
             let mut bad = good.clone();
             bad[at..].iter_mut().take(len).for_each(|b| *b = value);
-            if let Ok(file) = KernelFile::parse(&bad) {
+            if let Ok(file) = KernelFile::parse(&bad, MACHINE) {
                 let _ = file.load(&ram, record());
             }
         }
     }
+}
+
+#[test]
+fn overlapping_segments_past_file_length_are_refused() {
+    let payload = vec![1u8; 4096];
+    let file = kernel(&[(RAM, payload.clone(), payload.len() as u64)]);
+    // Duplicate the LOAD header so all copies point at the same 4096 bytes.
+    let phoff = u64::from_le_bytes(file[32..40].try_into().unwrap()) as usize;
+    let load_ph = &file[phoff + 56..phoff + 112];
+    let count = file.len() / 4096 + 2;
+    let mut big = file[..phoff + 56].to_vec();
+    for _ in 0..count {
+        big.extend_from_slice(load_ph);
+    }
+    big.extend_from_slice(&file[phoff + 112..]);
+    let total_ph = 1 + count as u16;
+    big[56..58].copy_from_slice(&total_ph.to_le_bytes());
+    let shift = (count - 1) as u64 * 56;
+    for i in 0..total_ph as usize {
+        let off = phoff + i * 56 + 8;
+        let old = u64::from_le_bytes(big[off..off + 8].try_into().unwrap());
+        big[off..off + 8].copy_from_slice(&(old + shift).to_le_bytes());
+    }
+    assert_eq!(parse_error(&big), Some(BadKernel::NotElf));
+    assert!(KernelFile::parse(&file, MACHINE).is_ok());
+}
+
+#[test]
+fn wrong_note_size_and_elf32_are_refused() {
+    let mut short = bytes(&note());
+    short.pop();
+    assert_eq!(
+        parse_error(&elf(MACHINE, &[notes(&short)])),
+        Some(BadKernel::NoNote)
+    );
+    let mut long = bytes(&note());
+    long.push(0);
+    assert_eq!(
+        parse_error(&elf(MACHINE, &[notes(&long)])),
+        Some(BadKernel::NoNote)
+    );
+
+    let mut elf32 = kernel(&[(RAM, vec![1; 16], 16)]);
+    elf32[4] = 1; // ELFCLASS32
+    assert_eq!(parse_error(&elf32), Some(BadKernel::NotElf));
+
+    let other_arch = if MACHINE == 62 { 183 } else { 62 };
+    let cross = elf(
+        other_arch,
+        &[notes(&bytes(&KernelNote {
+            machine: other_arch,
+            ..note()
+        }))],
+    );
+    assert!(KernelFile::parse(&cross, other_arch).is_ok());
 }

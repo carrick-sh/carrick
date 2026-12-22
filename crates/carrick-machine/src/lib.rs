@@ -5,10 +5,12 @@
 //! interrupts or kicks. Everything else is bytes in RAM.
 #![deny(clippy::todo)]
 
+mod kick;
 mod loader;
 mod ram;
 mod roster;
 
+pub use kick::Kick;
 pub use loader::*;
 pub use ram::*;
 pub use roster::*;
@@ -21,6 +23,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     type Cpu: Cpu;
     /// What only this backend needs.
     type Options;
+    /// The ELF `e_machine` number that this backend's guests use (e.g. 62 for x86-64, 183 for arm64).
+    const ELF_MACHINE: u32;
 
     fn create(
         cfg: &VmConfig,
@@ -33,7 +37,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;
     /// Makes a CPU on the thread that will run it.
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<Self::Cpu, CpuError>;
-    /// Wakes the CPU if it is idle. Several may merge.
+    /// Wakes the CPU if it is idle. Several may merge. An interrupt sent before a CPU's first run
+    /// is dropped (both KVM and HVF drop it before the controller is enabled / CPU runs).
     fn interrupt(&self, cpu: CpuId);
     /// The current or next `run` returns `Kicked`. If a kick is pending at entry, it returns
     /// before any guest instruction. Several may merge, and none is lost.

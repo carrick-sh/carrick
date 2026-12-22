@@ -1,0 +1,92 @@
+//! Getting a CPU out of its run loop from another thread, shared across hypervisor adapters.
+//!
+//! ```text
+//! kicker: wanted = true, then lock entry and interrupt the target
+//! CPU:    take the signal (if any), then read `wanted`
+//! ```
+//!
+//! Keeping the target behind an `Arc` and clearing it from a thread-local `Drop` guard ensures
+//! that even if a CPU handle is leaked (`std::mem::forget`), a later kick cannot reach a recycled
+//! thread id or CPU handle.
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+};
+
+trait Clear {
+    fn id(&self) -> usize;
+    fn clear(&self);
+}
+impl<T> Clear for Arc<Mutex<Option<T>>> {
+    fn id(&self) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+    fn clear(&self) {
+        *self.lock().expect("nothing panics while it holds this") = None;
+    }
+}
+
+struct ClearOnExit(Vec<Box<dyn Clear>>);
+impl Drop for ClearOnExit {
+    fn drop(&mut self) {
+        for slot in self.0.drain(..) {
+            slot.clear();
+        }
+    }
+}
+thread_local! {
+    static REGISTERED: RefCell<ClearOnExit> = const { RefCell::new(ClearOnExit(Vec::new())) };
+}
+
+/// Shared kick state for one CPU. An adapter supplies only the call that interrupts `T`
+/// (e.g. `pthread_kill` for KVM, `hv_vcpus_exit` for HVF).
+pub struct Kick<T: Copy + Send + 'static> {
+    wanted: AtomicBool,
+    entry: Arc<Mutex<Option<T>>>,
+}
+impl<T: Copy + Send + 'static> Default for Kick<T> {
+    fn default() -> Self {
+        Kick::new()
+    }
+}
+impl<T: Copy + Send + 'static> Kick<T> {
+    pub fn new() -> Kick<T> {
+        Kick {
+            wanted: AtomicBool::new(false),
+            entry: Arc::default(),
+        }
+    }
+    fn entry(&self) -> MutexGuard<'_, Option<T>> {
+        self.entry
+            .lock()
+            .expect("nothing panics while it holds this")
+    }
+    /// Marks this CPU kicked and, if a thread is listening, calls `interrupt` while holding the
+    /// entry lock so the target cannot finish exiting mid-call.
+    pub fn send(&self, interrupt: impl FnOnce(T)) {
+        self.wanted.store(true, SeqCst);
+        if let Some(target) = *self.entry() {
+            interrupt(target);
+        }
+    }
+    /// Takes the pending kick flag, if set.
+    pub fn wanted(&self) -> bool {
+        self.wanted.swap(false, SeqCst)
+    }
+    /// Registers the calling thread's target `T`. A thread-local guard clears it at thread exit
+    /// even if the caller never runs [`Kick::stop_listening`].
+    pub fn listen(&self, target: T) {
+        let slot: Box<dyn Clear> = Box::new(self.entry.clone());
+        REGISTERED.with(|reg| reg.borrow_mut().0.push(slot));
+        *self.entry() = Some(target);
+    }
+    /// Clears the target and unregisters the thread-exit guard.
+    pub fn stop_listening(&self) {
+        *self.entry() = None;
+        let id = Arc::as_ptr(&self.entry) as usize;
+        let _ = REGISTERED.try_with(|reg| reg.borrow_mut().0.retain(|slot| slot.id() != id));
+    }
+}
