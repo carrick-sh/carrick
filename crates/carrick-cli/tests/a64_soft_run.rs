@@ -3345,3 +3345,17 @@ fn soft_run_group_stop_threads_matches_native() {
         "the soft root did not run in the shared executor pool: {record}"
     );
 }
+
+/// madvise(2): a private anonymous page reads zero after `MADV_DONTNEED`.
+/// One process, no fork.
+#[test]
+fn soft_run_madvise_dontneed_reads_zero() {
+    let rootfs = fixture_rootfs("a64_madvise_dontneed_zero.c", "dontneed_zero");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/dontneed_zero", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, String::from_utf8_lossy(&out).as_ref()),
+        (Some(0), "FIRST_BYTE 0x00\n"),
+        "stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}
