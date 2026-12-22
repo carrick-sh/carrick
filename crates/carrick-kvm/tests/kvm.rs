@@ -30,8 +30,8 @@ const STUCK: Duration = Duration::from_secs(20);
 
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
-    ".globl guest, halt_with_registers, spin, ring, idle, on_host, use_image",
-    ".globl read_clock, read_cpuid, report_steal",
+    ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
+    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp",
     ".balign 4096",
     "guest:",
     "halt_with_registers:",
@@ -120,10 +120,25 @@ global_asm!(
     "wrmsr",
     "3: inc qword ptr [rdi]",
     "jmp 3b",
+    // Reads an unadvertised KVM PV MSR (KVM_FEATURE_CLOCKSOURCE2); must #GP when enforced.
+    "read_hidden_msr:",
+    "lgdt [rdi + 0x806]",
+    "lidt [rdi + 0x816]",
+    "lea rsp, [rdi + 0x1000]",
+    "mov ecx, 0x4b564d01",
+    "rdmsr",
+    "out 0x14, eax",
+    "on_gp:",
+    "mov qword ptr [rdi], 1",
+    "add rsp, 8",
+    "add qword ptr [rsp], 2",
+    "iretq",
+    "guest_end:",
     ".balign 4096",
 );
 unsafe extern "C" {
     static guest: u8;
+    static guest_end: u8;
     static halt_with_registers: u8;
     static spin: u8;
     static ring: u8;
@@ -133,6 +148,8 @@ unsafe extern "C" {
     static read_clock: u8;
     static read_cpuid: u8;
     static report_steal: u8;
+    static read_hidden_msr: u8;
+    static on_gp: u8;
 }
 macro_rules! at {
     // SAFETY: only its address is taken.
@@ -186,6 +203,10 @@ impl Machine {
             cpus: config(cpus).cpus,
         };
         // SAFETY: the page of code above.
+        assert!(
+            (&raw const guest_end as usize) - (&raw const guest as usize) <= 4096,
+            "guest stubs exceeded one page"
+        );
         let code = unsafe { std::slice::from_raw_parts(&raw const guest, 4096) };
         m.bytes(CODE, 4096).copy_from(code);
         m.set(ROOT, ROOT + 0x1000 + 3);
@@ -193,7 +214,8 @@ impl Machine {
         for i in 0..512 {
             m.set(ROOT + 0x2000 + i * 8, (CODE + i * BLOCK) | 0x83);
         }
-        // The tables for `idle`: no, code and data segments, and one gate at 0x40.
+        // The tables for `idle` and `read_hidden_msr`: no, code and data segments, and gates at
+        // 13 (#GP) and 0x40 (host interrupt).
         for (i, segment) in [0, 0x00af_9b00_0000_ffff, 0x00cf_9300_0000_ffff]
             .into_iter()
             .enumerate()
@@ -204,10 +226,11 @@ impl Machine {
             m.set(table, last << 48);
             m.set(table + 8, start);
         }
-        let to = at!(on_host);
-        let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
-        m.set(IDT + 0x400, low);
-        m.set(IDT + 0x408, to >> 32);
+        for (vector, to) in [(13u64, at!(on_gp)), (0x40, at!(on_host))] {
+            let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
+            m.set(IDT + vector * 16, low);
+            m.set(IDT + vector * 16 + 8, to >> 32);
+        }
         m
     }
     fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
@@ -650,9 +673,25 @@ fn what_cannot_work_is_refused_at_once() {
     let m = Machine::new(1);
     assert!(m.facts.max_ram >= 32 << 30);
 
-    // Out-of-range CPU ids must not panic.
-    m.kvm.kick(CpuId(99));
-    m.kvm.interrupt(CpuId(99));
+    // Out-of-range CPU ids must panic before touching anything.
+    for (name, call) in [
+        (
+            "kick",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.kvm.kick(CpuId(99)))),
+        ),
+        (
+            "interrupt",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.kvm.interrupt(CpuId(99)))),
+        ),
+    ] {
+        let err = call.unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("CPU 99"), "{name}: {msg}");
+    }
     let (_, mut bigger) = Roster::new(CpuCount::new(2).unwrap());
     let bad_seat = bigger.pop().unwrap();
     assert!(matches!(
@@ -719,4 +758,128 @@ fn kicking_while_cpu_exits_never_kills_process() {
         stop.store(true, SeqCst);
         kicker.join().unwrap();
     }
+}
+
+#[test]
+fn two_cpus_cannot_share_one_thread() {
+    let before = blocked_and_waiting();
+    let m = Machine::new(2);
+    let (_, mut seats) = Roster::new(m.cpus);
+    let second = seats.pop().unwrap();
+    let first = seats.pop().unwrap();
+    let cpu0 = m.kvm.bind(first, &m.entry(at!(spin))).unwrap();
+    let Err(CpuError(why)) = m.kvm.bind(second, &m.entry(at!(spin))) else {
+        panic!("second CPU was allowed on the same thread");
+    };
+    assert_eq!(why.kind(), ErrorKind::AlreadyExists, "{why}");
+    assert!(
+        blocked_and_waiting()[0].contains(&SIGNAL),
+        "refused bind unblocked CPU 0's kick signal"
+    );
+    // Dropping CPU 0 restores the thread's original signal mask.
+    drop(cpu0);
+    m.kvm.kick(CpuId(0));
+    assert_eq!(blocked_and_waiting(), before);
+}
+
+#[test]
+fn a_guest_cannot_read_hidden_kvm_registers() {
+    let kvm = kvm_ioctls::Kvm::new().unwrap();
+    if kvm.check_extension_raw(kvm_bindings::KVM_CAP_ENFORCE_PV_FEATURE_CPUID.into()) <= 0 {
+        return println!("this host lacks KVM_CAP_ENFORCE_PV_FEATURE_CPUID");
+    }
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(read_hidden_msr));
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    assert_eq!(
+        m.get(DATA),
+        1,
+        "hidden KVM MSR 0x4b564d01 did not raise #GP"
+    );
+}
+
+#[test]
+fn the_vcpu_closes_before_the_vm_drops() {
+    if std::env::var_os("CARRICK_DROP_ORDER_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CARRICK_DROP_ORDER_CHILD", "1")
+            .args([
+                "--exact",
+                "the_vcpu_closes_before_the_vm_drops",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    struct CheckBell {
+        ram: Arc<AtomicU64>,
+        saw_vcpu: Arc<AtomicBool>,
+        ram_mapped: Arc<AtomicBool>,
+    }
+    impl Bell for CheckBell {
+        fn ring(&self, _: CpuId) {}
+    }
+    impl Drop for CheckBell {
+        fn drop(&mut self) {
+            let vcpu = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .any(|target| target.to_string_lossy().contains("kvm-vcpu"));
+            self.saw_vcpu.store(vcpu, SeqCst);
+            let at = self.ram.load(SeqCst) as *mut libc::c_void;
+            // SAFETY: without MS_INVALIDATE it changes nothing, and fails once unmapped.
+            let mapped = unsafe { libc::msync(at, 1, libc::MS_ASYNC) };
+            self.ram_mapped.store(mapped == 0, SeqCst);
+        }
+    }
+    let saw_vcpu = Arc::new(AtomicBool::new(false));
+    let ram_mapped = Arc::new(AtomicBool::new(false));
+    let ram_at = Arc::new(AtomicU64::new(0));
+    let bell: Arc<dyn Bell> = Arc::new(CheckBell {
+        ram: ram_at.clone(),
+        saw_vcpu: saw_vcpu.clone(),
+        ram_mapped: ram_mapped.clone(),
+    });
+    let own = KvmOptions {
+        kick_signal: SIGNAL,
+    };
+    let (kvm, _) = Kvm::create(&config(1), own, bell).unwrap();
+    ram_at.store(kvm.ram().mapping().0.as_ptr() as u64, SeqCst);
+    let kvm = Arc::new(kvm);
+    let (roster, mut seats) = Roster::new(config(1).cpus);
+    let register = |register, value| RegisterValue {
+        register,
+        _pad: 0,
+        value,
+    };
+    let entry = EntryState {
+        pc: RAM_BASE.0,
+        record: DATA,
+        registers: vec![
+            register(0x20, 0x8005_0033),
+            register(0x23, ROOT),
+            register(0x24, 0x20),
+            register(0xc000_0080, 0x500),
+        ],
+    };
+    let cpu = kvm.bind(seats.pop().unwrap(), &entry).unwrap();
+    let _ = roster;
+    // Drop the test's Arc<Kvm> so `cpu` holds the last reference.
+    drop(kvm);
+    drop(cpu);
+    assert!(
+        !saw_vcpu.load(SeqCst),
+        "kvm-vcpu was still open when Kvm dropped"
+    );
+    assert!(
+        !ram_mapped.load(SeqCst),
+        "GuestRam was still mapped when Bell dropped"
+    );
 }
