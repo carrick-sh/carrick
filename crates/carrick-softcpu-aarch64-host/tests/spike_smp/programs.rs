@@ -360,12 +360,15 @@ program!(
     "cmp x3, x2",
     "b.ls 1b"
 );
-// Returns stale calls, calls.
+// Returns stale calls, calls, and the first stale one: the version it had read,
+// shifted by 32, how far behind that the code was, by 8, and how many versions
+// passed during the call.
 program!(
     CALL_LATEST,
     spk_latest,
     spk_latest_e,
     "mov x17, x30",
+    "mov x8, #0",
     "mov x13, x0",
     "mov x14, #0",
     "mov x15, #0",
@@ -380,13 +383,21 @@ program!(
     "cmp x12, #62",
     "b.hi 2f",
     "cmp x11, x12",
-    "cinc x14, x14, hi",
+    "b.ls 2f",
+    "add x14, x14, #1",
+    "cbnz x8, 2f",
+    "neg x11, x11",
+    "and x11, x11, #63",
+    "sub x12, x12, #1",
+    "orr x8, x12, x11, lsl #8",
+    "orr x8, x8, x9, lsl #32",
     "2: add x15, x15, #1",
     "str x15, [x1, #8]",
     "cmp x9, x2",
     "b.lo 1b",
     "mov x0, x14",
     "mov x1, x15",
+    "mov x2, x8",
     "mov x30, x17"
 );
 
@@ -419,11 +430,12 @@ program!(
 
 /// The branch at `at` and its 64 targets, each returning its own number.
 pub fn write_targets(ram: &Ram, at: u64) {
-    ram.put32(at, 0x1400_0000 | 16);
-    for k in 0..64u64 {
-        ram.put32(at + 64 + 8 * k, 0x5280_0000 | (k as u32) << 5); // movz w0, #k
-        ram.put32(at + 68 + 8 * k, 0xd65f_03c0); // ret
+    let mut words = vec![0x1400_0000 | 16];
+    words.resize(16, 0);
+    for k in 0..64 {
+        words.extend([0x5280_0000 | k << 5, 0xd65f_03c0]); // movz w0, #k; ret
     }
+    ram.load(at, &words);
 }
 
 // x0 = X, x1 = Y, x2 = results, x3 = my flag, x4 = peer's flag, x5 = slots.

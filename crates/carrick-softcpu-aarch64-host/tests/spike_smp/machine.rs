@@ -120,7 +120,8 @@ impl Ram {
         self.load(STUB, &[0xd400_0042]); // hvc #2
     }
 
-    fn load(&self, at: u64, words: &[u32]) {
+    /// Writes code, and does what the host's own CPUs need to run it.
+    pub fn load(&self, at: u64, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
             self.put32(at + 4 * i as u64, *w);
         }

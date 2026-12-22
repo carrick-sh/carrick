@@ -345,12 +345,37 @@ fn rewrite(r: &dyn Runner, runners: usize, n: u64) -> (u64, String) {
     let out = r.team(&work);
     let [stale, calls] = [0, 1].map(|i| out[1..].iter().map(|cpu| cpu[i]).sum::<u64>());
     let us = t.elapsed().as_micros() as f64 / n as f64;
+    let first = out[1..].iter().map(|cpu| cpu[2]).find(|&first| first != 0);
+    let first = first.map_or(String::new(), |f| {
+        let [version, behind, passed] = [f >> 32, f >> 8 & 0xff, f & 0xff];
+        format!(" first: version={version} code-behind={behind} passed-meanwhile={passed}")
+    });
     (
         stale,
         format!(
-            "rewrites={n} calls={calls} stale={stale} us/rewrite={us:.2} {}",
+            "rewrites={n} calls={calls} stale={stale}{first} us/rewrite={us:.2} {}",
             r.stops()
         ),
+    )
+}
+
+/// Which chip the native rows ran on: whether it runs stale code may depend on
+/// that. Linux lets a program read both registers.
+#[cfg(target_os = "linux")]
+fn chip() -> String {
+    let (midr, ctr): (u64, u64);
+    // SAFETY: reads two identification registers.
+    unsafe {
+        std::arch::asm!("mrs {}, midr_el1", "mrs {}, ctr_el0", out(reg) midr, out(reg) ctr);
+    }
+    let (maker, part) = (midr >> 24 & 0xff, midr >> 4 & 0xfff);
+    let (variant, revision) = (midr >> 20 & 15, midr & 15);
+    let clean = |bit: u32| ctr >> bit & 1 == 1;
+    let [no_clean, no_invalidate] = [28, 29].map(clean);
+    format!(
+        "maker={maker:#x} part={part:#x} r{variant}p{revision} ctr={ctr:#x} \
+         needs-clean={} needs-invalidate={}",
+        !no_clean, !no_invalidate
     )
 }
 
@@ -384,6 +409,8 @@ fn spike_6_rewritten_code_is_never_stale() {
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6b_a_page_becoming_code_is_never_stale() {
     let _alone = alone();
+    #[cfg(target_os = "linux")]
+    row("chip", "", "native", chip());
     let engine = |marks, late_tag, flush| {
         let today = Today {
             marks,
