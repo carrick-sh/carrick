@@ -1,6 +1,7 @@
 //! Every CPU exists before the first one runs, and none goes away until all have stopped.
-use crate::{Backend, CpuCount, CpuError, CpuId, EntryState, Stop};
+use crate::{Backend, Cpu, CpuCount, CpuError, CpuId, EntryState, Stop};
 use std::{
+    io,
     marker::PhantomData,
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
@@ -67,10 +68,12 @@ impl Roster {
     }
     /// Each CPU's thread calls it once, when its CPU has stopped for good. Waits for every CPU.
     pub fn all_left(&self, _: Sealed) {
-        let mut now = self.now();
-        now.left += 1;
+        self.leave();
+        self.wait(self.now(), |now| now.left < self.cpus.get());
+    }
+    fn leave(&self) {
+        self.now().left += 1;
         self.changed.notify_all();
-        self.wait(now, |now| now.left < self.cpus.get());
     }
 }
 
@@ -118,7 +121,8 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything.
+/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller, and the
+/// other CPUs don't wait for this one.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -126,5 +130,39 @@ pub fn run_cpu<B: Backend>(
     entry: &EntryState,
     on_stop: &dyn Fn(CpuId, Stop) -> Next,
 ) {
-    todo!()
+    let id = seat.id();
+    let mut place = Place {
+        roster: &roster,
+        id,
+        running: false,
+    };
+    let mut cpu = match vm.bind(seat, entry) {
+        Ok(cpu) => cpu,
+        Err(why) => return roster.abort(id, why),
+    };
+    let Ok(sealed) = roster.all_bound() else {
+        return;
+    };
+    place.running = true;
+    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
+    roster.all_left(sealed);
+}
+/// Tells the others if this thread panics.
+struct Place<'a> {
+    roster: &'a Roster,
+    id: CpuId,
+    running: bool,
+}
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if self.running {
+            self.roster.leave();
+        } else {
+            let why = io::Error::other("its thread panicked");
+            self.roster.abort(self.id, CpuError(why));
+        }
+    }
 }

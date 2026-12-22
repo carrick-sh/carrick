@@ -169,26 +169,6 @@ mod hvf {
     }
 }
 
-/// `run_cpu`, from `machine.md` section 1. A writes it; this shows that the pieces meet.
-fn cpu_thread<B: Backend>(
-    vm: Arc<B>,
-    roster: Arc<Roster>,
-    seat: Seat,
-    entry: &EntryState,
-    on_stop: &dyn Fn(CpuId, Stop) -> Next,
-) {
-    let id = seat.id();
-    let mut cpu = match vm.bind(seat, entry) {
-        Ok(cpu) => cpu,
-        Err(why) => return roster.abort(id, why),
-    };
-    let Ok(sealed) = roster.all_bound() else {
-        return;
-    };
-    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
-    roster.all_left(sealed);
-}
-
 mod x86 {
     use super::*;
 
@@ -359,8 +339,8 @@ fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
 #[test]
 fn every_leaf_fits() {
     type Thread<B> = fn(Arc<B>, Arc<Roster>, Seat, &EntryState, &dyn Fn(CpuId, Stop) -> Next);
-    let _: Thread<kvm::Kvm> = cpu_thread;
-    let _: Thread<hvf::Hvf> = cpu_thread;
+    let _: Thread<kvm::Kvm> = run_cpu;
+    let _: Thread<hvf::Hvf> = run_cpu;
     let _: [fn(&'static BootRecord, CpuId) -> !; 2] =
         [kernel_main::<x86::X86>, kernel_main::<arm64::Arm64>];
 }
