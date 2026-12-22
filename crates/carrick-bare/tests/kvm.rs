@@ -174,6 +174,19 @@ fn control_flush_without_flush() {
 }
 
 #[test]
+fn a_cpu_flushes_its_own_range() {
+    passes::<Kvm>(&guest(), opts(), "a_cpu_flushes_its_own_range", 1, 200);
+}
+
+#[test]
+fn control_own_range_not_flushed() {
+    let end = run::<Kvm>(&guest(), opts(), "control_own_range_not_flushed", 1, 200);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.crashes.is_empty(), "{end}");
+    assert!(end.words.contains("stale translation"), "{end}");
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
     let elf = guest();
     for cpus in [1, 2, 4] {

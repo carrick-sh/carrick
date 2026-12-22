@@ -222,6 +222,7 @@ planted! {
     WokenNeverQueued: threads_queue_after_the_outer_lock;
     TickLooksAtOne: clock_says_what_is_next;
     TimerMiddleToBack: timers_in_any_order;
+    EqualTimerGoesFirst: equal_timers_in_the_order_they_came;
     LooksThenClears: signal;
 
     UnlockRelaxed: spinlock;

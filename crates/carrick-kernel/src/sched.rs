@@ -5,7 +5,7 @@ use carrick_mem::{Memory, NoMemory, Ref, Space, Sys};
 use carrick_sync::{
     At, Drain, DrainList, Level, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
 };
-use carrick_wire::BootRecord;
+use carrick_wire::{BootRecord, Count};
 use core::{
     cell::{Cell, UnsafeCell},
     marker::PhantomData,
@@ -53,6 +53,9 @@ impl<A: Arch> Sys for Real<A> {
     type A = A;
     /// [`Kernel`]'s, found through this CPU.
     fn memory() -> &'static Memory<Self> {
+        todo!()
+    }
+    fn count(what: Count) {
         todo!()
     }
 }

@@ -162,4 +162,12 @@ pub const TESTS: &[TestSpec] = &[
         name: "x86_flush_waits_out_masked_section",
         rule: TestRule::Done(CountRule::EachCpu),
     },
+    TestSpec {
+        name: "a_cpu_flushes_its_own_range",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_own_range_not_flushed",
+        rule: TestRule::Fatal,
+    },
 ];

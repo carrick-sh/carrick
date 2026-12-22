@@ -1,6 +1,6 @@
 //! A machine for the model. Each loom thread is a CPU with one kernel thread on it: when that sleeps,
 //! its CPU is idle.
-use crate::{At, Clock, Drain, DrainList, Errand, Instant, Keep, MaySleep, Platform, State, *};
+use crate::{At, Clock, Drain, DrainList, Errand, Keep, MaySleep, Platform, State, Ticks, *};
 use loom::{
     cell::UnsafeCell,
     sync::{
@@ -289,7 +289,7 @@ impl<const ONE: bool> World<ONE> {
     pub fn new() -> Arc<Self> {
         let w = Arc::new(World {
             word: [(); 3].map(|_| Word::new(Seat::new())),
-            clocks: [(); 2].map(|_| Gate::new(Clock::new(Instant(0)))),
+            clocks: [(); 2].map(|_| Gate::new(Clock::new(Ticks(0)))),
         });
         CLOCKS.set((&raw const w.clocks).cast());
         w
@@ -300,7 +300,7 @@ impl<const ONE: bool> World<ONE> {
     }
     /// The first CPU's clock reaches 5. Only `clock_of_another_cpu` uses the second.
     pub fn tick(&self) {
-        self.clocks[0].tick(&mut top(), Instant(5));
+        self.clocks[0].tick(&mut top(), Ticks(5));
     }
     pub fn clock(&self, cpu: usize) -> &Timers<Loom<ONE>> {
         &self.clocks[cpu]

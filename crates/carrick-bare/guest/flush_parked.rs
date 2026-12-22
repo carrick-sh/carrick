@@ -81,7 +81,7 @@ mod imp {
                 } else {
                     programs::flush_local_only(VaRange {
                         start: user(WINDOW),
-                        pages: 1,
+                        pages: Pages(1),
                     });
                 }
                 space.map(WINDOW, frame, READ_ONLY);
@@ -213,7 +213,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         }
         let range = VaRange {
             start: user(WAIT_VA_SECOND),
-            pages: 1,
+            pages: Pages(1),
         };
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];
