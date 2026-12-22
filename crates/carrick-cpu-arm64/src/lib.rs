@@ -9,6 +9,8 @@
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod cpu;
 mod note;
+#[cfg(all(target_os = "none", target_arch = "aarch64", feature = "programs"))]
+pub mod programs;
 mod pte;
 mod regs;
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
