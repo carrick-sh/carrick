@@ -193,10 +193,10 @@ pub struct Images {
 impl Images {
     /// They never get more room than this.
     pub const MOST: u64 = 16 << 30;
-    /// `reach` is the first guest address that this host's hardware can't form. A Mac may stop at
-    /// 36 bits.
-    pub fn after(ram: &GuestRam, reach: u64) -> Result<Images, CreateError> {
-        let base = ram.base.0 + ram.len;
+    /// Ask this before reserving `ram` bytes. `reach` is the first guest address that this host's
+    /// hardware can't form. A Mac may stop at 36 bits.
+    pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {
+        let base = RAM_BASE.0.saturating_add(ram);
         let left = reach.saturating_sub(base).min(Images::MOST);
         let room = left - left % BLOCK;
         if room == 0 {
