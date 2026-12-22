@@ -1,88 +1,98 @@
-# The wait primitive, checked (#4403)
+# carrick-sync
 
-A spike. It asks whether the one way to wait in `docs/design/core.md` 3 is correct
-in every order of events, and what it costs. It is an experiment, not a finished crate.
+Lock order, and the one way to wait. Everything in the kernel sleeps and wakes through this crate.
+The idea is in `docs/design/DESIGN.md` 4.4 and `core.md` 3: whoever changes a state hands the
+result to whoever waits for it, in the same lock hold.
 
-## Invariants
+This page says what must always hold, and how it is checked. It is an experiment, and passing these
+checks isn't a proof.
 
-Each is an assertion that runs in every model execution, and in the real-thread stress.
+## What must hold for a thread
 
 | | Invariant |
 |---|---|
 | **I1** | A wait is ended by exactly one claim. Nothing changes a word that is already `Woken` except its alert bits. |
-| **I2** | When a gate's lock opens, no enrolled, unclaimed waiter could go. (In a FIFO gate: the first one couldn't.) |
+| **I2** | When a gate's lock opens, nobody in its queue could go. (In a FIFO gate: the first one couldn't.) |
 | **I3** | The result names the winner: a value if and only if a gate won; `TimedOut` only at or after this wait's own deadline; `Killed` or `Attention` only with that alert posted and accepted. |
 | **I4** | Nothing is lost or made up: every `take` is returned by exactly one wait. |
 | **I5** | A sleeping thread is queued to run exactly once, and only after its registers are saved. |
-| **I6** | Outside a wait, a thread is enrolled nowhere: on no gate and no clock. |
+| **I6** | Outside a wait, a thread is in no queue: of no gate and no clock. |
 | **I7** | No thread sleeps while an alert it accepts is posted. |
-| **I8** | A committed wait ends only with the answer, even for a killed thread. |
-| **I9** | A requeue moves only live waiters, and they keep their deadline. The wake counts add up to the waiters that returned 0. |
+| **I8** | A wait for something prompt ends only with its result, even for a killed thread. |
+| **I9** | A requeue moves only live waiters, and they keep their deadline. The wake counts add up to the waiters that returned a result. |
 | **I10** | Nobody overtakes the first live waiter of a FIFO gate. |
 | **I11** | From "this process has stopped" until it is continued, none of its threads runs user code, and a kill still ends them. |
-| **I12** | Nobody touches a waiter's node after its wait has returned. |
+| **I12** | Nobody touches a waiter's place in a queue after its wait has returned. |
+| **I13** | Whoever sees an alert sees what its poster did before posting it. A thread in user mode is interrupted for it. |
 
-A lost wake-up is a thread that sleeps for ever. The model checker reports that by itself, as a deadlock.
+## What must hold for an object
 
-## Running it
+An object waits through a `Node`, one of its own fields. When it is granted, the node's *errand* goes
+on the drain list of the CPU that granted it, and that CPU calls `granted` at its next drain point.
 
-```
-cargo test --test model                 # 25 scenarios twice, 24 planted bugs, about a minute
-MODEL_FULL=1 cargo test --test model    # no limit on switches: hours, and one process per scenario
-cargo test --release --test threads     # real threads, 15 seconds
-cargo run --release --example measure   # against std, about a minute, on a quiet machine
-cc -o facts native/facts.c && ./facts   # what Linux does, black box
-```
+A node is in one of five states. Its own small lock guards them:
 
-To see one failure as an order of events, name the scenario, the bug, late queueing, and the
-number of forced switches (`all` for no limit):
-
-```
-MODEL=next_wait:11:false:4 cargo test --test model -- --ignored --exact child --nocapture
-```
-
-## What has been explored
-
-An order is one complete run: who goes when, and which value each relaxed load returns. The quick
-suite limits the large scenarios. These are the largest runs done so far, on 2026-12-22, all
-without a failure:
-
-| Scenario | Orders | Limit on forced switches |
-|---|---:|---|
-| `requeue_timed_out` | 16,380,126 | none |
-| `requeue_deadline` | 7,813,046 | none |
-| `requeue_same_gate` | 3,236,628 | none |
-| `signal` | 2,283,969 | none |
-| `fifo_quits` | 2,017,295 | none |
-| 15 others | up to 828,034 each | none |
-| `stop_continue`, `stop_kill` | 5,533,688 and 5,554,660 | 5 |
-| `stop_race` | 4,776,826 | 4 |
-| `wake_all` | 3,476,153 | 6 |
-| `exec_exit_group` | 2,626,194 | 6 |
-
-No planted bug needed more than 4. Queueing after the lock opens was run at the quick limits only.
-
-## Why loom
-
-It runs the real code, and explores weak memory as well as thread order. `carrick-model` steps
-through whole operations one after another, so it can't see a missing `Release`. `shuttle` picks
-schedules at random and treats every atomic as sequentially consistent. Loom is MIT licensed.
-It doesn't explore load buffering, so a pass isn't a proof for every C11 execution.
-
-## Where the code differs from the design
-
-| | Design | Here | Shown by |
+| State | In a queue | Has a result | Errand on a list |
 |---|---|---|---|
-| Deadlines | Silent on cancelling a timer | The clock is a gate. The waiter leaves it before it returns | `timer_claims_late` |
-| `wait_any` | Returns if an alert is already posted | Tries each gate once first, as `ppoll` does | `any_refused_blind`, `native/facts.c` |
-| `requeue` | Locks both gates | Locks one if they are the same. Checks, wakes and moves in one hold | `locks_one_gate_twice` |
-| Results of `wait_any` | `(index, got)`, which can't be typed for different gates | The index. Each `Watch` keeps its own result | the compiler |
-| The word | Holds a 16-bit index of the winner | Holds only gate, clock or alert. The node that won has the result | — |
-| Queueing granted threads | Inside the gate's lock | Either way | `late::*`, `measure wake` |
+| `Free` | | | |
+| `Waiting` | yes | | |
+| `Granted` | | yes | yes |
+| `Withdrawn` | | | yes: left behind |
+| `Again` | yes | | yes: left behind |
 
-The design explains saved registers by the run queue's lock. That lock belongs to whoever claimed
-the thread. What carries the registers to the claimer is the word: `park` must release, and
-`claim` and `post` must acquire. No scenario needs more than relaxed ordering anywhere else.
+| Step | From → to | Also |
+|---|---|---|
+| `enrol` | `Free` → `Waiting` | the node takes a count on its owner |
+| | `Withdrawn` → `Again` | |
+| a grant | `Waiting` → `Granted` | puts the errand on this CPU's list |
+| | `Again` → `Granted` | it is on a list already, perhaps another CPU's |
+| `withdraw` | `Waiting` → `Free` | gives the count back |
+| | `Granted` → `Withdrawn` | returns the result |
+| | `Again` → `Withdrawn` | |
+| | `Free`, `Withdrawn`: no change | |
+| the errand runs | `Granted` → `Free` | calls `granted`, then gives the count back |
+| | `Withdrawn` → `Free` | gives the count back |
+| | `Again` → `Waiting` | |
 
-`veto` in `wait_unless` runs before the wait is armed. If it changes the state and a kill then
-refuses the wait, the change stays. The stop count in `stop_then` depends on knowing that.
+Every other step stops the kernel. `Withdrawn` and `Again` exist because the errand may be on another
+CPU's list, which nobody else may touch.
+
+| | Invariant |
+|---|---|
+| **O1** | Each result reaches the object once: through `granted` or from `withdraw`, never both and never neither. |
+| **O2** | A node that isn't `Free` holds exactly one count on its owner. So the owner outlives its place in the queue, and its errand. |
+| **O3** | An errand is on at most one list, and one that is on a list runs once. |
+| **O4** | An errand never touches its gate. Once a node has left the queue, the gate may go away. A gate that goes away with a node in its queue stops the kernel. |
+| **O5** | `granted` runs with no lock held. |
+| **O6** | I2, I4 and I10 hold for objects and threads together, in one queue. |
+| **O7** | A CPU's list is empty before it sleeps, switches or enters user mode. The kernel sees to that. `DrainList::run` returns only when nothing is left, including what the errands themselves added. |
+| **O8** | When every CPU is idle, their `enrolled` counts add up to the nodes in queues. |
+
+**Two calls of `granted` may overlap.** Once an object has enrolled again, another CPU may grant it and
+call `granted` while the first call is still finishing. So it enrols last.
+
+## How it is checked
+
+- **The model** (`src/model`) runs this crate under [loom](https://github.com/tokio-rs/loom), which
+  tries the orders in which threads can run, and the values that a relaxed load may return. The
+  invariants are assertions in every run, and a lost wake-up shows as a deadlock. Each scenario runs
+  twice: with a lock for each gate, and with one lock under them all.
+- **Planted mistakes** (`src/mistake.rs`) show that the scenarios can fail. They exist only in this
+  crate's own unit tests, under `cfg(test)`.
+- **The storm** (`tests/storm.rs`) runs the crate as it ships on real threads, under load. Miri runs
+  it too, for the unsafe code.
+
+```
+cargo test -p carrick-sync                          # all of it, cut short where it is large
+MODEL_FULL=1 cargo test -p carrick-sync <scenario>  # no limit on forced switches: up to hours
+```
+
+To see one failure as an order of events, name the scenario, `one` or `many` locks, the mistake (or
+`-`), and the number of forced switches (or `all`):
+
+```
+MODEL=next_wait:many:TimerClaimsLate:4 cargo test -p carrick-sync --lib -- --ignored --exact model::child --nocapture
+```
+
+Loom doesn't explore load buffering, so a pass isn't a proof for every C11 execution. It is MIT
+licensed.
