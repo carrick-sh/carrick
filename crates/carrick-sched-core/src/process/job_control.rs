@@ -267,16 +267,18 @@ impl JobEffects {
     };
 
     pub const fn is_empty(self) -> bool {
-        !self.wake_job_channel
-            && !self.reach_members
-            && !self.owner_doorbell
-            && !self.signal_host_wait
-            && !self.sync_non_interrupting
-            && !self.clear_wanted_words
-            && self.notify_parent.is_none()
-            && !self.stale_stop_ticket
-            && !self.birth_while_stopped
-            && !self.stop_deferred_unreachable
+        // Every signal asks this and the answer is nearly always yes, so it is
+        // one branch, not one for each field.
+        !(self.wake_job_channel
+            | self.reach_members
+            | self.owner_doorbell
+            | self.signal_host_wait
+            | self.sync_non_interrupting
+            | self.clear_wanted_words
+            | self.notify_parent.is_some()
+            | self.stale_stop_ticket
+            | self.birth_while_stopped
+            | self.stop_deferred_unreachable)
     }
 
     pub fn merge(&mut self, other: Self) {
