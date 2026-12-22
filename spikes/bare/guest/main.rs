@@ -528,7 +528,8 @@ impl Test {
     /// Keep reading every page of a hole that the host takes away, refills and
     /// puts back. The host writes a number in each page before it publishes
     /// that number, so a lower one came from memory that was already gone.
-    /// `polite` waits for the host's word first, as a real kernel would.
+    /// `polite` waits for the host's word first, as a real kernel would. If it
+    /// doesn't, KVM may show it a page the host has emptied and not yet filled.
     fn watch(&mut self, base: u64, len: u64, polite: bool) {
         let c = self.c;
         while !stopped() {
@@ -539,8 +540,10 @@ impl Test {
             }
             for page in (base..base + len).step_by(4096) {
                 let value = word(page).load(Acquire);
-                if value != 0 && value < newest {
-                    add(&c.out[0]);
+                match value {
+                    0 if newest != 0 && !polite => add(&c.out[2]),
+                    _ if value < newest => add(&c.out[0]),
+                    _ => {}
                 }
                 add(&c.out[1]);
             }

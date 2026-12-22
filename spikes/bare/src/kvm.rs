@@ -376,7 +376,8 @@ pub fn explain(_: &[u64]) -> String {
 pub const GIVE_BACKS: &[&str] = &["dontneed(2MiB-host-pages)", "dontneed(4KiB-host-pages)"];
 /// The one that surely works.
 pub const SURE: usize = 0;
-/// KVM hears of every change to the host's memory: no such mistake to make.
+/// KVM hears of every change to the host's memory, so the control can only
+/// forget to fill the new memory.
 pub const CONTROL_TAKE: Option<usize> = None;
 pub fn put(_: &Vm, _: u64, _: u64, _: usize) {}
 pub fn take(vm: &Vm, offset: u64, len: u64, _how: usize) {

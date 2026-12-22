@@ -534,18 +534,21 @@ fn give_back(b: &Bench, offset: u64, len: u64, how: usize) {
 /// Give memory back again and again while other CPUs work right beside it.
 /// Each caller has its own block and its own guest CPU reading that block.
 /// `polite`: that CPU waits for the host's answer before it touches the block.
-fn live(b: &Bench, how: usize, len: u64, callers: usize, workers: usize, polite: bool) {
+fn live(b: &Bench, control: bool, len: u64, callers: usize, workers: usize, polite: bool) {
     let guest = if polite { "waits-for-the-answer" } else { "never-stops-touching" };
-    let control = if how == host::SURE { "" } else { "CONTROL-" };
+    // The control replaces the host's memory behind the hypervisor's back.
+    let how = host::CONTROL_TAKE.filter(|_| control).unwrap_or(host::SURE);
+    let fill = !control || how != host::SURE;
     let name = format!(
-        "give-back-live {control}{} size={}KiB callers={callers} guest={guest}",
+        "give-back-live {}{} size={}KiB callers={callers} guest={guest}",
+        if control { "CONTROL-" } else { "" },
         host::GIVE_BACKS[how],
         len >> 10
     );
     b.limit(&name, 30);
     host::fresh(&b.vm, host::SURE);
     let (mut calls, mut refills) = (Vec::new(), Vec::new());
-    let (mut stale, mut looks, mut wrong, mut unmapped) = (0, 0, 0, 0);
+    let (mut stale, mut looks, mut empty, mut wrong, mut unmapped) = (0, 0, 0, 0, 0);
     // The other CPUs' work: how much, how long, and each piece's time; first
     // while nothing happens, then while memory comes and goes.
     let mut work = [(0, 0.0, Vec::new()), (0, 0.0, Vec::new())];
@@ -566,7 +569,7 @@ fn live(b: &Bench, how: usize, len: u64, callers: usize, workers: usize, polite:
                 let start = now();
                 host::take(&b.vm, block(c), len, how);
                 let taken = now() - start;
-                for page in (0..len).step_by(4096) {
+                for page in (0..len).step_by(4096).filter(|_| fill) {
                     // SAFETY: inside the flat mapping, page aligned; the guest
                     // reads this word with an atomic load.
                     unsafe { b.vm.flat.add((block(c) + page) as usize).cast::<u64>().write_volatile(g) }
@@ -604,11 +607,12 @@ fn live(b: &Bench, how: usize, len: u64, callers: usize, workers: usize, polite:
         wrong += sum(callers..all, 0);
         stale += sum(0..callers, 0);
         looks += sum(0..callers, 1);
+        empty += sum(0..callers, 2);
         unmapped += b.ctl.iter().map(|c| c.unmapped.load(SeqCst)).sum::<u64>() - before;
     }
     let [(calm, calm_for, calm_each), (during, during_for, during_each)] = work;
     println!(
-        "ROW {name} call[{}] refill-by-host[{}] STALE reads={stale} of {looks} waited-for-the-host={unmapped} \
+        "ROW {name} call[{}] refill-by-host[{}] STALE reads={stale} of {looks} empty={empty} waited-for-the-host={unmapped} \
          others={workers}: LOST words={wrong} speed={:.1}% 512-accesses calm[{}] during[{}] {}",
         spread(b, calls),
         spread(b, refills),
@@ -835,9 +839,7 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
     }
     if want("live") {
         let (one, two, large) = (16 << 10, BLOCK, HOLE_AT);
-        if let Some(how) = host::CONTROL_TAKE {
-            live(b, how, two, 1, 3, true);
-        }
+        live(b, true, two, 1, 3, true);
         for (len, callers, workers, polite) in [
             (one, 1, 3, true),
             (two, 1, 3, true),
@@ -847,7 +849,7 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
             (two, 1, 3, false),
             (two, 4, 4, false),
         ] {
-            live(b, host::SURE, len, callers, workers, polite);
+            live(b, false, len, callers, workers, polite);
         }
     }
     if want("memory") {
