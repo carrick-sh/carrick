@@ -1219,20 +1219,8 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
             span,
         )? {
             AbsentInheritance::Kept => Ok((descriptor, descriptor)),
-            AbsentInheritance::Shared(protection) => {
-                match shared_absent_leaf::<B>(descriptor, span, protection) {
-                    Some((leaf, ipa)) => {
-                        scratch.custody(PortalForkCustody::Frame {
-                            va,
-                            ipa,
-                            len: span,
-                            shared: true,
-                        })?;
-                        Ok((descriptor, leaf))
-                    }
-                    None => Ok((descriptor, descriptor)),
-                }
-            }
+            // MUTANT M2: copy a shared mapping's absent word as it is.
+            AbsentInheritance::Shared(_) => Ok((descriptor, descriptor)),
             // A page lies wholly inside one mapping or none.
             AbsentInheritance::Mixed if level == 3 => Err(ForkError::Core),
             AbsentInheritance::Mixed => {
