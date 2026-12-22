@@ -3,7 +3,7 @@
 //!
 //! Four things cross the VM boundary, and none carries data: the guest rings or halts, the host
 //! interrupts or kicks. Everything else is bytes in RAM.
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#![deny(clippy::todo)]
 
 mod loader;
 mod ram;
@@ -71,6 +71,9 @@ pub struct HostFacts {
     pub counter_hz: NonZeroU64,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,
+    /// Where [`Images`] go, for the boot record.
+    pub images_base: Gpa,
+    pub images_len: u64,
     /// For the CPU leaf, through [`BootRecord::platform`](carrick_wire::BootRecord::platform).
     pub platform: [u64; 4],
 }

@@ -1,25 +1,79 @@
 //! Every CPU exists before the first one runs, and none goes away until all have stopped.
-use crate::{Backend, CpuCount, CpuError, CpuId, EntryState, Stop};
-use std::{marker::PhantomData, sync::Arc};
+use crate::{Backend, Cpu, CpuCount, CpuError, CpuId, EntryState, Stop};
+use std::{
+    io,
+    marker::PhantomData,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+};
 
+/// ```text
+/// starting --the last CPU is bound--> running --the last CPU has left--> over
+///     \-----a CPU can't be made----> aborted
+/// ```
 pub struct Roster {
     cpus: CpuCount,
+    now: Mutex<Count>,
+    changed: Condvar,
+}
+#[derive(Default)]
+struct Count {
+    bound: u32,
+    left: u32,
+    /// The first CPU that couldn't be made. It never counts as bound, so `bound` stays short.
+    failed: Option<(CpuId, CpuError)>,
+    aborted: bool,
 }
 impl Roster {
     /// Give each seat to one thread.
     pub fn new(n: CpuCount) -> (Arc<Roster>, Vec<Seat>) {
-        todo!()
+        let roster = Roster {
+            cpus: n,
+            now: Mutex::default(),
+            changed: Condvar::new(),
+        };
+        let seats = (0..n.get()).map(|id| Seat { id: CpuId(id) }).collect();
+        (Arc::new(roster), seats)
     }
-    /// Waits for every CPU. Fails if any of them did.
+    fn now(&self) -> MutexGuard<'_, Count> {
+        self.now.lock().expect("nothing panics while it holds this")
+    }
+    fn wait(&self, now: MutexGuard<'_, Count>, more: impl Fn(&Count) -> bool) -> bool {
+        let now = self.changed.wait_while(now, |now| more(now));
+        now.expect("as above").aborted
+    }
+    /// Each CPU's thread calls it once, when its CPU is bound. Waits for every CPU. Fails if any of
+    /// them did.
     pub fn all_bound(&self) -> Result<Sealed, StartAborted> {
-        todo!()
+        let mut now = self.now();
+        now.bound += 1;
+        self.changed.notify_all();
+        let all = self.cpus.get();
+        match self.wait(now, |now| now.bound < all && !now.aborted) {
+            false => Ok(Sealed(())),
+            true => Err(StartAborted),
+        }
     }
+    /// This CPU couldn't be made, so none will run.
     pub fn abort(&self, id: CpuId, why: CpuError) {
-        todo!()
+        let mut now = self.now();
+        if !now.aborted {
+            now.failed = Some((id, why));
+            now.aborted = true;
+        }
+        self.changed.notify_all();
     }
-    /// Waits until every CPU has stopped for good.
-    pub fn all_left(&self, s: Sealed) {
-        todo!()
+    /// The first CPU that couldn't be made, and why. It answers once.
+    pub fn failure(&self) -> Option<(CpuId, CpuError)> {
+        self.now().failed.take()
+    }
+    /// Each CPU's thread calls it once, when its CPU has stopped for good. Waits for every CPU.
+    pub fn all_left(&self, _: Sealed) {
+        self.leave();
+        self.wait(self.now(), |now| now.left < self.cpus.get());
+    }
+    fn leave(&self) {
+        self.now().left += 1;
+        self.changed.notify_all();
     }
 }
 
@@ -56,7 +110,7 @@ impl Seated {
 #[derive(Debug)]
 pub struct Sealed(());
 
-/// Another CPU couldn't be made. [`Roster::abort`] has the reason.
+/// Another CPU couldn't be made. [`Roster::failure`] has the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartAborted;
 
@@ -67,7 +121,8 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything.
+/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller, and the
+/// other CPUs don't wait for this one.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -75,5 +130,39 @@ pub fn run_cpu<B: Backend>(
     entry: &EntryState,
     on_stop: &dyn Fn(CpuId, Stop) -> Next,
 ) {
-    todo!()
+    let id = seat.id();
+    let mut place = Place {
+        roster: &roster,
+        id,
+        running: false,
+    };
+    let mut cpu = match vm.bind(seat, entry) {
+        Ok(cpu) => cpu,
+        Err(why) => return roster.abort(id, why),
+    };
+    let Ok(sealed) = roster.all_bound() else {
+        return;
+    };
+    place.running = true;
+    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
+    roster.all_left(sealed);
+}
+/// Tells the others if this thread panics.
+struct Place<'a> {
+    roster: &'a Roster,
+    id: CpuId,
+    running: bool,
+}
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if self.running {
+            self.roster.leave();
+        } else {
+            let why = io::Error::other("its thread panicked");
+            self.roster.abort(self.id, CpuError(why));
+        }
+    }
 }

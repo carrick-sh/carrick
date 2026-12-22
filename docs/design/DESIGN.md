@@ -57,7 +57,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire |
-| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model |
+| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire |
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
 | `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
@@ -99,7 +99,7 @@ The signatures leave out one thing. Above `carrick-arch`, types carry one parame
 
 ```rust
 /// Bytes that somebody else may be changing. No method returns a reference to plain bytes.
-/// Copies are volatile or in assembly, because an ordinary copy would still be a data race in Rust.
+/// Copies are atomic or in assembly, because an ordinary or volatile copy would still be a data race in Rust.
 pub struct Racy<'a> { at: NonNull<u8>, len: usize, life: PhantomData<&'a Cell<u8>> }
 impl Racy<'_> {
     pub fn copy_to(&self, out: &mut [u8]);  pub fn copy_from(&self, src: &[u8]);

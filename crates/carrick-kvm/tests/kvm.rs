@@ -1,0 +1,653 @@
+//! The adapter, against the host's KVM. The guest is a few instructions for each test, and writes
+//! its numbers out, so it also checks the ones in `carrick_wire::x86`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use carrick_kvm::{Kvm, KvmCpu, KvmOptions};
+use carrick_machine::*;
+use carrick_wire::x86::{FLUSHES_PARKED, StealTime};
+use std::{
+    arch::{
+        global_asm,
+        x86_64::{_mm_lfence, _rdtsc},
+    },
+    fs::File,
+    io::{ErrorKind, Write},
+    mem::{MaybeUninit, zeroed},
+    ptr::null_mut,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
+        mpsc::channel,
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+
+const BLOCK: u64 = 2 << 20;
+const RAM: u64 = 2 * BLOCK;
+const SIGNAL: i32 = libc::SIGUSR1;
+/// Nothing here takes this long unless it is stuck.
+const STUCK: Duration = Duration::from_secs(20);
+
+// Every program starts with RDI at the data page and RSI as its CPU's number.
+global_asm!(
+    ".globl guest, halt_with_registers, spin, ring, idle, on_host, use_image",
+    ".globl read_clock, read_cpuid, report_steal",
+    ".balign 4096",
+    "guest:",
+    "halt_with_registers:",
+    "mov ecx, 3",
+    "2: out 0x10, al",
+    "dec ecx",
+    "jnz 2b",
+    "mov rbx, 0x1122334455667788",
+    "mov eax, 0x01020304",
+    "out 0x14, eax",
+    "ud2",
+    //
+    "spin:",
+    "inc qword ptr [rdi + rsi * 8]",
+    "jmp spin",
+    //
+    "ring:",
+    "inc qword ptr [rdi + rsi * 8]",
+    "out 0x10, al",
+    "jmp ring",
+    // Sleeps, and counts the host's interrupts.
+    "idle:",
+    "lgdt [rdi + 0x806]",
+    "lidt [rdi + 0x816]",
+    "lea rax, [rsi + 1]",
+    "shl rax, 8",
+    "lea rsp, [rdi + rax + 0x900]",
+    "mov ecx, 0x1b", // x2APIC on
+    "rdmsr",
+    "or eax, 0xc00",
+    "wrmsr",
+    "xor edx, edx",
+    "mov ecx, 0x80f", // and enabled, with 0xff for spurious interrupts
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov qword ptr [rdi + rsi * 8 + 0x200], 1",
+    "2: sti",
+    "hlt",
+    "jmp 2b",
+    "on_host:",
+    "inc qword ptr [rdi + rsi * 8]",
+    "mov ecx, 0x80b", // end of interrupt
+    "xor eax, eax",
+    "xor edx, edx",
+    "wrmsr",
+    "iretq",
+    // Reads, runs and then writes the image whose address is in the first word.
+    "use_image:",
+    "mov rbx, [rdi]",
+    "lea rsp, [rdi + 0x1000]",
+    "mov rax, [rbx + 0x1000]",
+    "mov [rdi + 8], rax",
+    "call rbx",
+    "mov [rdi + 16], rax",
+    "mov qword ptr [rbx + 0x1000], 99",
+    "mov qword ptr [rdi + 24], 1",
+    "out 0x14, eax",
+    //
+    "read_clock:",
+    "lfence",
+    "rdtsc",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rdi], rax",
+    "out 0x14, eax",
+    // For each (function, index) from the first word on, until a function of all ones.
+    "read_cpuid:",
+    "mov eax, [rdi]",
+    "cmp eax, -1",
+    "je 2f",
+    "mov ecx, [rdi + 4]",
+    "cpuid",
+    "mov [rdi + 8], eax",
+    "mov [rdi + 12], ebx",
+    "mov [rdi + 16], ecx",
+    "mov [rdi + 20], edx",
+    "add rdi, 24",
+    "jmp read_cpuid",
+    "2: out 0x14, eax",
+    // KVM's record goes to byte 64 of the data page.
+    "report_steal:",
+    "lea rax, [rdi + 65]",
+    "mov rdx, rax",
+    "shr rdx, 32",
+    "mov ecx, 0x4b564d03",
+    "wrmsr",
+    "3: inc qword ptr [rdi]",
+    "jmp 3b",
+    ".balign 4096",
+);
+unsafe extern "C" {
+    static guest: u8;
+    static halt_with_registers: u8;
+    static spin: u8;
+    static ring: u8;
+    static idle: u8;
+    static on_host: u8;
+    static use_image: u8;
+    static read_clock: u8;
+    static read_cpuid: u8;
+    static report_steal: u8;
+}
+macro_rules! at {
+    // SAFETY: only its address is taken.
+    ($program:ident) => {
+        CODE + (&raw const $program as u64) - (&raw const guest as u64)
+    };
+}
+
+// One page each.
+const CODE: u64 = RAM_BASE.0;
+const ROOT: u64 = CODE + 0x1000;
+const DATA: u64 = CODE + 0x4000;
+const IDT: u64 = CODE + 0x6000;
+
+#[derive(Default)]
+struct Rings(Mutex<Vec<(CpuId, ThreadId)>>, AtomicU64);
+impl Bell for Rings {
+    fn ring(&self, cpu: CpuId) {
+        if self.1.fetch_add(1, SeqCst) < 100 {
+            let here = thread::current().id();
+            self.0.lock().unwrap().push((cpu, here));
+        }
+    }
+}
+
+struct Machine {
+    kvm: Arc<Kvm>,
+    facts: HostFacts,
+    rings: Arc<Rings>,
+    cpus: CpuCount,
+}
+fn config(cpus: u32) -> VmConfig {
+    let cpus = CpuCount::new(cpus).unwrap();
+    VmConfig { cpus, ram: RAM }
+}
+fn create(cfg: &VmConfig, kick_signal: i32) -> Result<(Kvm, HostFacts), CreateError> {
+    Kvm::create(cfg, KvmOptions { kick_signal }, Arc::new(Rings::default()))
+}
+impl Machine {
+    /// With the programs loaded, and the first GiB from RAM's start mapped where it is.
+    fn new(cpus: u32) -> Machine {
+        let rings = Arc::new(Rings::default());
+        let own = KvmOptions {
+            kick_signal: SIGNAL,
+        };
+        let (kvm, facts) = Kvm::create(&config(cpus), own, rings.clone()).unwrap();
+        let m = Machine {
+            kvm: Arc::new(kvm),
+            facts,
+            rings,
+            cpus: config(cpus).cpus,
+        };
+        // SAFETY: the page of code above.
+        let code = unsafe { std::slice::from_raw_parts(&raw const guest, 4096) };
+        m.bytes(CODE, 4096).copy_from(code);
+        m.set(ROOT, ROOT + 0x1000 + 3);
+        m.set(ROOT + 0x1000 + (CODE >> 30) * 8, ROOT + 0x2000 + 3);
+        for i in 0..512 {
+            m.set(ROOT + 0x2000 + i * 8, (CODE + i * BLOCK) | 0x83);
+        }
+        // The tables for `idle`: no, code and data segments, and one gate at 0x40.
+        for (i, segment) in [0, 0x00af_9b00_0000_ffff, 0x00cf_9300_0000_ffff]
+            .into_iter()
+            .enumerate()
+        {
+            m.set(DATA + 0x820 + i as u64 * 8, segment);
+        }
+        for (table, start, last) in [(DATA + 0x800, DATA + 0x820, 23), (DATA + 0x810, IDT, 0xfff)] {
+            m.set(table, last << 48);
+            m.set(table + 8, start);
+        }
+        let to = at!(on_host);
+        let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
+        m.set(IDT + 0x400, low);
+        m.set(IDT + 0x408, to >> 32);
+        m
+    }
+    fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
+        self.kvm.ram().bytes(Gpa(at), len).unwrap()
+    }
+    fn set(&self, at: u64, word: u64) {
+        self.bytes(at, 8).copy_from(&word.to_le_bytes());
+    }
+    fn get(&self, at: u64) -> u64 {
+        let mut word = [0; 8];
+        self.bytes(at, 8).copy_to(&mut word);
+        u64::from_le_bytes(word)
+    }
+    fn entry(&self, program: u64) -> EntryState {
+        let register = |register, value| RegisterValue {
+            register,
+            _pad: 0,
+            value,
+        };
+        EntryState {
+            pc: program,
+            record: DATA,
+            registers: vec![
+                register(0x20, 0x8005_0033), // CR0: paging, write protection, protected mode
+                register(0x23, ROOT),
+                register(0x24, 0x20), // CR4: the long form of page tables
+                register(0xc000_0080, 0x500), // EFER: 64-bit mode
+            ],
+        }
+    }
+    /// For a machine with one CPU, on this thread.
+    fn bind(&self, program: u64) -> (KvmCpu, Sealed) {
+        let (roster, mut seats) = Roster::new(self.cpus);
+        let entry = self.entry(program);
+        let cpu = self.kvm.bind(seats.pop().unwrap(), &entry).unwrap();
+        (cpu, roster.all_bound().unwrap())
+    }
+    /// Runs every CPU on a thread of its own while `f` runs here. Each kick is counted, and the
+    /// last one ends it. Also returns how often each stopped.
+    fn while_running(&self, program: u64, f: impl FnOnce(&[AtomicU64])) {
+        let (roster, seats) = Roster::new(self.cpus);
+        let stops: Arc<Vec<AtomicU64>> = Arc::new(seats.iter().map(|_| 0.into()).collect());
+        let over = Arc::new(AtomicBool::new(false));
+        let entry = self.entry(program);
+        let (done, news) = channel::<()>();
+        for seat in seats {
+            let (vm, roster, entry) = (self.kvm.clone(), roster.clone(), entry.clone());
+            let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
+            thread::spawn(move || {
+                let _done = done;
+                run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                    assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+                    stops[id.0 as usize].fetch_add(1, SeqCst);
+                    if over.load(SeqCst) {
+                        Next::Leave
+                    } else {
+                        Next::Again
+                    }
+                });
+            });
+        }
+        drop(done);
+        f(&stops);
+        over.store(true, SeqCst);
+        (0..self.cpus.get()).for_each(|cpu| self.kvm.kick(CpuId(cpu)));
+        let end = news.recv_timeout(STUCK);
+        assert_eq!(end, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+}
+/// Looks until it is so. It fails if that never happens.
+fn until(what: &str, so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !so() {
+        assert!(start.elapsed() < STUCK, "{what}");
+        std::hint::spin_loop();
+    }
+}
+/// A different short time on each call, so that rounds don't fall into step with the guest.
+fn pause(round: u64) {
+    let ticks = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50;
+    let start = now();
+    while now() - start < ticks {}
+}
+fn now() -> u64 {
+    // SAFETY: always there on x86-64.
+    unsafe {
+        _mm_lfence();
+        _rdtsc()
+    }
+}
+
+#[test]
+fn the_guest_rings_and_stops() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(halt_with_registers));
+    let stop = cpu.run(&all);
+    assert!(
+        matches!(stop, Stop::Halted(HaltCode(0x0102_0304))),
+        "{stop:?}"
+    );
+    let here = thread::current().id();
+    assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
+    let RegisterFile(registers) = cpu.registers().unwrap();
+    let value = |n| registers.iter().find(|r| r.register == n).unwrap().value;
+    // RAX, RCX, RBX, RSI, RDI, CR3 and EFER.
+    let some = [1, 2, 4, 7, 8, 0x23, 0xc000_0080].map(value);
+    let want = [0x0102_0304, 0, 0x1122_3344_5566_7788, 0, DATA, ROOT, 0x500];
+    assert_eq!(some, want);
+    let page = at!(halt_with_registers)..at!(spin);
+    assert!(page.contains(&value(17)), "RIP {:#x}", value(17));
+}
+
+#[test]
+fn a_kick_before_entry_runs_nothing() {
+    let m = Machine::new(1);
+    m.kvm.kick(CpuId(0));
+    let (mut cpu, all) = m.bind(at!(spin));
+    assert!(matches!(cpu.run(&all), Stop::Kicked), "before `bind`");
+    for _ in 0..3 {
+        // Two merge, and none is left over.
+        m.kvm.kick(CpuId(0));
+        m.kvm.kick(CpuId(0));
+        assert!(matches!(cpu.run(&all), Stop::Kicked), "before `run`");
+        assert_eq!(m.get(DATA), 0, "the guest ran");
+    }
+    // Without a kick it does run, and stays in until the next one.
+    thread::scope(|s| {
+        s.spawn(|| {
+            until("the guest never ran", || m.get(DATA) > 1000);
+            m.kvm.kick(CpuId(0));
+        });
+        assert!(matches!(cpu.run(&all), Stop::Kicked));
+    });
+    assert!(m.get(DATA) > 1000);
+}
+
+/// Kicks every CPU at odd moments, and waits for each kick to arrive before the next.
+fn no_kick_is_lost(program: u64) {
+    let m = Machine::new(4);
+    m.while_running(program, |stops| {
+        for round in 1..=2000 {
+            for (cpu, stops) in stops.iter().enumerate() {
+                pause(round * 4 + cpu as u64);
+                let before = stops.load(SeqCst);
+                m.kvm.kick(CpuId(cpu as u32));
+                until("a kick was lost", || stops.load(SeqCst) > before);
+            }
+        }
+    });
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_works() {
+    no_kick_is_lost(at!(spin));
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_rings() {
+    no_kick_is_lost(at!(ring));
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_sleeps() {
+    no_kick_is_lost(at!(idle));
+}
+
+#[test]
+fn an_interrupt_wakes_a_sleeping_cpu() {
+    let m = Machine::new(4);
+    // Too early: nobody is there to take it, and that is no error.
+    m.kvm.interrupt(CpuId(0));
+    m.while_running(at!(idle), |stops| {
+        let word = |cpu: usize| DATA + cpu as u64 * 8;
+        for cpu in 0..stops.len() {
+            until("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
+        }
+        for round in 1..=2000 {
+            for cpu in 0..stops.len() {
+                pause(round * 4 + cpu as u64);
+                let before = m.get(word(cpu));
+                m.kvm.interrupt(CpuId(cpu as u32));
+                until("an interrupt was lost", || m.get(word(cpu)) > before);
+            }
+        }
+        let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
+        assert_eq!(all, 0, "it left for the host");
+    });
+}
+
+fn handlers() -> Vec<(usize, i32)> {
+    let one = |signal| {
+        let mut now = MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: only reads the current one. The C library refuses the two signals that it keeps.
+        unsafe {
+            libc::sigaction(signal, std::ptr::null(), now.as_mut_ptr());
+            let now = now.assume_init();
+            (now.sa_sigaction, now.sa_flags)
+        }
+    };
+    (1..=64).map(one).collect()
+}
+/// What this thread blocks, and what is waiting for it.
+fn blocked_and_waiting() -> [Vec<i32>; 2] {
+    // SAFETY: only reads.
+    unsafe {
+        let mut sets: [libc::sigset_t; 2] = zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut sets[0]);
+        libc::sigpending(&mut sets[1]);
+        sets.map(|set| {
+            (1..=64)
+                .filter(|&s| libc::sigismember(&set, s) == 1)
+                .collect()
+        })
+    }
+}
+
+/// The library must not take over a signal, nor change the thread that it was lent. This is the
+/// only test here that installs a handler, because all of them share one table.
+#[test]
+fn no_signal_handler_is_installed() {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn count(_: i32) {
+        SEEN.fetch_add(1, SeqCst);
+    }
+    let (theirs, blocked) = (libc::SIGUSR2, libc::SIGWINCH);
+    // SAFETY: the handler only counts.
+    unsafe {
+        let mut action: libc::sigaction = zeroed();
+        action.sa_sigaction = count as extern "C" fn(i32) as usize;
+        libc::sigaction(theirs, &action, null_mut());
+        // The embedder also has a signal blocked and waiting. It must not get into `KVM_RUN`.
+        let mut set = zeroed();
+        libc::sigaddset(&mut set, blocked);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, null_mut());
+        libc::raise(blocked);
+    }
+    let before = (handlers(), blocked_and_waiting());
+    assert_eq!(before.1, [[blocked], [blocked]]);
+
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(spin));
+    // SAFETY: always allowed.
+    let me = unsafe { libc::pthread_self() };
+    thread::scope(|s| {
+        s.spawn(|| {
+            for n in 1..=100 {
+                let before = m.get(DATA);
+                until("the guest", || m.get(DATA) > before);
+                // SAFETY: that thread waits for this one.
+                unsafe { libc::pthread_kill(me, theirs) };
+                until("the embedder's handler", || SEEN.load(SeqCst) >= n);
+            }
+            m.kvm.kick(CpuId(0));
+        });
+        assert!(matches!(cpu.run(&all), Stop::Kicked));
+    });
+    // Its own signals got through while the guest ran, and didn't look like a kick.
+    assert_eq!(SEEN.load(SeqCst), 100);
+    assert_eq!(handlers(), before.0);
+    // A kick that nobody took must not reach the thread once the CPU is gone. It would end this
+    // process, and so would one sent now.
+    m.kvm.kick(CpuId(0));
+    drop(cpu);
+    m.kvm.kick(CpuId(0));
+    assert_eq!((handlers(), blocked_and_waiting()), before);
+}
+
+/// 2 MiB with a function at the start, which returns 0x1234, and `word` at 0x1000.
+fn image(word: u64) -> (ImageFile, File) {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
+    let path = std::env::temp_dir().join(format!("carrick-kvm-{}", name.join("-")));
+    let mut bytes = vec![0; BLOCK as usize];
+    bytes[..6].copy_from_slice(&[0xb8, 0x34, 0x12, 0, 0, 0xc3]);
+    bytes[0x1000..0x1008].copy_from_slice(&word.to_le_bytes());
+    let mut file = File::create_new(&path).unwrap();
+    file.write_all(&bytes).unwrap();
+    let files = [(); 2].map(|_| File::open(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let [mapped, kept] = files;
+    (ImageFile::open(mapped).unwrap(), kept)
+}
+
+#[test]
+fn an_image_can_be_read_and_run_but_not_written() {
+    let m = Machine::new(1);
+    let (first, _) = image(1);
+    let (second, file) = image(0x5555_6666_7777_8888);
+    assert_eq!(m.kvm.map_image(first).unwrap(), m.facts.images_base);
+    let at = m.kvm.map_image(second).unwrap();
+    assert_eq!(at.0, m.facts.images_base.0 + BLOCK);
+
+    m.set(DATA, at.0);
+    let (mut cpu, all) = m.bind(at!(use_image));
+    let Stop::Broken(BackendFault(why)) = cpu.run(&all) else {
+        panic!("the write was let through")
+    };
+    let place = format!("{:#x}", at.0 + 0x1000);
+    assert!(why.contains("wrote") && why.contains(&place), "{why}");
+    assert_eq!(m.get(DATA + 8), 0x5555_6666_7777_8888, "read");
+    assert_eq!(m.get(DATA + 16), 0x1234, "run");
+    assert_eq!(m.get(DATA + 24), 0, "it went on after the write");
+    let mut now = [0; 8];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut now, 0x1000).unwrap();
+    assert_eq!(u64::from_le_bytes(now), 0x5555_6666_7777_8888, "the file");
+}
+
+#[test]
+fn guest_and_host_read_one_clock() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(read_clock));
+    let before = now();
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    let after = now();
+    let guest_time = m.get(DATA);
+    assert!((before..after).contains(&guest_time));
+
+    let (start, ticks) = (Instant::now(), now());
+    thread::sleep(Duration::from_millis(100));
+    let (ticks, time) = (now() - ticks, start.elapsed());
+    let ratio = ticks as f64 / time.as_secs_f64() / m.facts.counter_hz.get() as f64;
+    assert!((0.99..1.01).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn the_guest_sees_the_pinned_cpu() {
+    let m = Machine::new(1);
+    let asked: [(u32, u32); 8] = [
+        (0, 0),
+        (1, 0),
+        (7, 0),
+        (7, 1),
+        (0x14, 0),
+        (0x4000_0000, 0),
+        (0x4000_0001, 0),
+        (0x8000_0001, 0),
+    ];
+    let place = |i: usize| DATA + i as u64 * 24;
+    for (i, (function, index)) in asked.into_iter().enumerate() {
+        m.set(place(i), function as u64 | (index as u64) << 32);
+    }
+    m.set(place(asked.len()), u64::MAX);
+    let (mut cpu, all) = m.bind(at!(read_cpuid));
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    let got: [[u32; 4]; 8] = std::array::from_fn(|i| {
+        let (ab, cd) = (m.get(place(i) + 8), m.get(place(i) + 16));
+        [ab as u32, (ab >> 32) as u32, cd as u32, (cd >> 32) as u32]
+    });
+    assert_eq!(got[0], [0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]);
+    // All but AES and PCLMULQDQ, which not every host has, and OSXSAVE, which is off so far. The
+    // bit for "there is a hypervisor" is off.
+    assert_eq!(got[1][2] & !(1 << 1 | 1 << 25), 0x35f8_3201 & !(1 << 27));
+    assert_eq!(got[2], [0, 0x0010_01a8, 0, 0]);
+    assert_eq!((got[3], got[4]), ([0; 4], [0; 4]));
+    assert_eq!(got[5], [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d]);
+    let flushes = m.facts.platform[0] == FLUSHES_PARKED;
+    assert_eq!(got[6], [if flushes { 0x220 } else { 0 }, 0, 0, 0]);
+    assert_eq!(got[7], [0, 0, 0x21, 0x2010_0800]);
+}
+
+/// Puts the calling thread on one core.
+fn pin() {
+    // SAFETY: plain masks of this thread.
+    unsafe {
+        let size = size_of::<libc::cpu_set_t>();
+        let (mut may, mut one): (libc::cpu_set_t, libc::cpu_set_t) = (zeroed(), zeroed());
+        assert_eq!(libc::sched_getaffinity(0, size, &mut may), 0);
+        let mut cores = 0..libc::CPU_SETSIZE as usize;
+        libc::CPU_SET(
+            cores.rfind(|&c| libc::CPU_ISSET(c, &may)).unwrap(),
+            &mut one,
+        );
+        assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
+    }
+}
+
+#[test]
+fn kvm_says_when_it_has_parked_a_cpu() {
+    let m = Machine::new(1);
+    assert_eq!(m.facts.platform[1..], [0; 3]);
+    if m.facts.platform[0] & FLUSHES_PARKED == 0 {
+        return println!("this host's KVM doesn't flush a parked CPU, and we say so");
+    }
+    let (host, _) = m.kvm.ram().mapping();
+    // SAFETY: inside RAM, aligned to 64 bytes, and made of atomics.
+    let record: &StealTime = unsafe { host.add((DATA - CODE) as usize + 64).cast().as_ref() };
+    let over = AtomicBool::new(false);
+    thread::scope(|s| {
+        // The CPU shares its core with a thread that never sleeps.
+        s.spawn(|| {
+            pin();
+            while !over.load(SeqCst) {
+                std::hint::spin_loop();
+            }
+        });
+        s.spawn(|| {
+            pin();
+            let (mut cpu, all) = m.bind(at!(report_steal));
+            assert!(matches!(cpu.run(&all), Stop::Kicked));
+        });
+        let parked = || record.parked.load(SeqCst);
+        let (one, ask) = (StealTime::PARKED, StealTime::PARKED | StealTime::FLUSH);
+        let mut asked = 0;
+        let start = Instant::now();
+        while asked < 20 && start.elapsed() < STUCK {
+            let change = record.parked.compare_exchange(one, ask, SeqCst, SeqCst);
+            if change.is_ok() {
+                asked += 1;
+                until("KVM never took our mark back", || parked() != ask);
+            }
+        }
+        over.store(true, SeqCst);
+        m.kvm.kick(CpuId(0));
+        assert_eq!(asked, 20, "the CPU was never parked");
+    });
+    assert!(record.steal.load(SeqCst) > 0);
+}
+
+#[test]
+fn what_cannot_work_is_refused_at_once() {
+    let error = |cfg: &VmConfig, signal| create(cfg, signal).err();
+    let one = config(1);
+    for signal in [0, 65, libc::SIGKILL, libc::SIGSTOP] {
+        let Some(CreateError::Host(why)) = error(&one, signal) else {
+            panic!("signal {signal} was accepted")
+        };
+        assert_eq!(why.kind(), ErrorKind::InvalidInput);
+    }
+    let huge = VmConfig {
+        ram: 1 << 52,
+        ..one
+    };
+    let why = error(&huge, SIGNAL);
+    assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
+    let m = Machine::new(1);
+    assert!(m.facts.max_ram >= 32 << 30);
+
+    // A register that only another CPU's leaf knows.
+    let mut entry = m.entry(at!(spin));
+    entry.registers[0].register = 0x7777;
+    let (_, mut seats) = Roster::new(m.cpus);
+    let Err(CpuError(why)) = m.kvm.bind(seats.pop().unwrap(), &entry) else {
+        panic!("it was accepted")
+    };
+    assert!(why.to_string().contains("0x7777"), "{why}");
+}
