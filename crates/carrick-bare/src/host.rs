@@ -9,9 +9,9 @@ use std::{
     fmt,
     mem::offset_of,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*},
-        mpsc::channel,
+        mpsc::{RecvTimeoutError, channel},
     },
     thread,
     time::Duration,
@@ -42,6 +42,9 @@ impl fmt::Display for End {
         }
         for crash in &self.crashes {
             write!(f, "; {crash}")?;
+        }
+        if self.out.iter().any(|&v| v != 0) {
+            write!(f, "; out={:x?}", self.out)?;
         }
         Ok(())
     }
@@ -136,17 +139,40 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
 
     let (roster, seats) = Roster::new(cpus);
     let over = Arc::new(AtomicBool::new(false));
+    let last: Arc<Vec<Mutex<String>>> = Arc::new(
+        (0..cpus.get())
+            .map(|_| Mutex::new("not bound yet".to_owned()))
+            .collect(),
+    );
     let (tell, news) = channel();
     let threads: Vec<_> = seats
         .into_iter()
         .map(|seat| {
             let (vm, roster, entry) = (vm.clone(), roster.clone(), entry.clone());
-            let (over, tell) = (over.clone(), tell.clone());
+            let (over, tell, last) = (over.clone(), tell.clone(), last.clone());
             thread::spawn(move || {
+                let seat_id = seat.id().0 as usize;
+                let set_state = |state: String| {
+                    *last[seat_id]
+                        .lock()
+                        .expect("nothing panics while it holds this") = state;
+                };
+                set_state("running".to_owned());
                 run_cpu(vm, roster, seat, &entry, &|id, stop| match stop {
-                    Stop::Kicked if !over.load(SeqCst) => Next::Again,
-                    Stop::Kicked => Next::Leave,
+                    Stop::Kicked if !over.load(SeqCst) => {
+                        set_state("kicked (re-entering)".to_owned());
+                        Next::Again
+                    }
+                    Stop::Kicked => {
+                        set_state("kicked (leaving)".to_owned());
+                        Next::Leave
+                    }
                     stop => {
+                        set_state(match &stop {
+                            Stop::Halted(code) => format!("halted({})", code.0),
+                            Stop::Broken(why) => format!("broken({})", why.0),
+                            Stop::Kicked => unreachable!(),
+                        });
                         let _ = tell.send((id, stop));
                         Next::Leave
                     }
@@ -189,11 +215,33 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
         .try_iter()
         .find(|(_, stop)| matches!(stop, Stop::Broken(_)));
     let failed = roster.failure();
+    let states = || {
+        (0..cpus.get())
+            .map(|cpu| {
+                let state = last[cpu as usize]
+                    .lock()
+                    .expect("nothing panics while it holds this");
+                format!("cpu {cpu}: {state}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match (first, broken) {
         (Ok((_, Stop::Halted(halt))), None) => End { halt, ..end },
+        (Err(RecvTimeoutError::Timeout), broken) => panic!(
+            "{test} on {} CPUs: timed out after {STUCK:?}; last state per CPU: [{}]; broken={broken:x?}, bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
+        ),
+        (Err(RecvTimeoutError::Disconnected), broken) => panic!(
+            "{test} on {} CPUs: every CPU stopped without halting; last state per CPU: [{}]; broken={broken:x?}, bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
+        ),
         (first, broken) => panic!(
-            "{test} on {} CPUs: first={first:x?}, broken={broken:x?}, bind_failure={failed:?}, {end}",
-            cpus.get()
+            "{test} on {} CPUs: first={first:x?}, last state per CPU: [{}], broken={broken:x?}, bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
         ),
     }
 }

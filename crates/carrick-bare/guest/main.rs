@@ -5,6 +5,8 @@
 #[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
+mod flush_parked;
+#[cfg(target_os = "none")]
 mod registers;
 #[cfg(target_os = "none")]
 mod support;
@@ -22,6 +24,10 @@ const TESTS: &[fn(&mut support::Cx)] = &[
     registers::survive_a_trap,
     switch::keeps_registers,
     copies::stop_at_a_hole,
+    flush_parked::flushed,
+    flush_parked::control_not_flushed,
+    flush_parked::unparked_flushed,
+    flush_parked::control_unparked_not_flushed,
 ];
 
 #[cfg(target_os = "none")]

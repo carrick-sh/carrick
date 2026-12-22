@@ -32,4 +32,8 @@ pub const TESTS: &[&str] = &[
     "user_registers_survive_a_trap",
     "kernel_switch_keeps_registers",
     "copy_stops_at_a_hole",
+    "a_parked_cpu_is_flushed",
+    "control_parked_cpu_not_flushed",
+    "flush_never_late",
+    "control_flush_tell_nobody",
 ];

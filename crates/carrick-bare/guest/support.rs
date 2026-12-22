@@ -140,6 +140,32 @@ impl Space {
         let page = Entry::Page(frame, rights);
         self.entry(user(at)).store(Pte::encode(page), Release);
     }
+    #[cfg(target_arch = "x86_64")]
+    pub fn unmap(&self, at: u64) {
+        self.entry(user(at))
+            .store(Pte::encode(Entry::Absent), SeqCst);
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn flush_page(&self, at: u64) {
+        A::flush(
+            &self.root,
+            VaRange {
+                start: user(at),
+                pages: 1,
+            },
+        )
+        .wait();
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn table(&self) -> Frame {
+        self.table
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn from_table(table: Frame) -> Space {
+        // SAFETY: CPU 0 built this table before publishing its frame number.
+        let root = unsafe { A::new_root(table) };
+        Space { root, table }
+    }
     /// Puts code at `at`, `times` over, where programs may run it and not write it. Returns the
     /// address after it, where more can follow.
     pub fn map_code(&self, at: u64, code: &[u8], times: u64) -> u64 {

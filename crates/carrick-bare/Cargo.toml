@@ -26,3 +26,7 @@ carrick-cpu-arm64 = { workspace = true, features = ["programs"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 carrick-cpu-x86 = { workspace = true, features = ["programs"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+carrick-kvm.workspace = true
+libc = "0.2"
