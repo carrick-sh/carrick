@@ -1,7 +1,13 @@
 //! Guest RAM and image files, on the host alone.
 use carrick_machine::{CreateError, GuestRam, ImageFile, MapError, OutsideRam};
 use carrick_wire::Gpa;
-use std::{fs::File, io, io::Write, ptr::NonNull};
+use std::{
+    fs::File,
+    io,
+    io::Write,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+};
 
 const BASE: u64 = 4 << 30;
 const BLOCK: u64 = 2 << 20;
@@ -82,7 +88,9 @@ fn a_forked_child_has_no_guest_ram() {
 
 /// A file with no name, holding `len` bytes.
 fn file(len: usize) -> File {
-    let path = std::env::temp_dir().join(format!("carrick-image-{}-{len}", std::process::id()));
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
+    let path = std::env::temp_dir().join(format!("carrick-image-{}", name.join("-")));
     let mut file = File::create_new(&path).unwrap();
     file.write_all(&vec![7; len]).unwrap();
     let file = File::open(&path).unwrap();
@@ -101,4 +109,40 @@ fn an_image_is_mapped_whole() {
     for len in [0, 4096] {
         assert!(matches!(ImageFile::open(file(len)), Err(MapError::Host(_))));
     }
+}
+
+/// HVF takes only memory that could be made writable, although nobody ever does.
+#[test]
+fn an_image_is_memory_that_hvf_accepts() {
+    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let (host, len) = image.mapping();
+    let protect = |how| {
+        // SAFETY: the mapping is ours, and nothing writes it meanwhile.
+        unsafe { libc::mprotect(host.as_ptr().cast(), len as usize, how) }
+    };
+    let why = || io::Error::last_os_error();
+    assert_eq!(protect(libc::PROT_READ | libc::PROT_WRITE), 0, "{}", why());
+    assert_eq!(protect(libc::PROT_READ), 0, "{}", why());
+}
+
+/// However many machines map an image, the host holds it once.
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_an_image_copies_nothing() {
+    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let (host, len) = image.mapping();
+    for at in (0..len as usize).step_by(4096) {
+        // SAFETY: inside the mapping, which nothing writes.
+        assert_eq!(unsafe { host.as_ptr().add(at).read_volatile() }, 7);
+    }
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let start = format!("{:x}-", host.as_ptr() as usize);
+    let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+    let mut kib = |name| {
+        lines
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    assert_eq!(kib("Rss:"), Some("2048 kB"), "all of it was read");
+    assert_eq!(kib("Anonymous:"), Some("0 kB"), "a private copy was made");
 }
