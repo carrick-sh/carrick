@@ -54,6 +54,10 @@
  *                       writable after the fork is still one object.
  *   shared_fixed_none, shared_hinted_none
  *                       the same with MAP_FIXED, and at a hinted address.
+ *   shared_data_none, shared_fixed_data_none
+ *                       shared_prot_none and shared_fixed_none where the
+ *                       parent wrote the page before it made it PROT_NONE:
+ *                       the child reads the parent's bytes.
  *   prot_none_untouched a PROT_NONE private mapping (a reservation, as
  *                       allocators make one) neither process touched: each
  *                       makes it writable after the fork, reads zero and
@@ -922,9 +926,9 @@ static int shared_parent_unmaps(void) {
     return failed | reap(pid, &ch);
 }
 
-/* Each process makes the shared, inaccessible `page` writable after the
- * fork. */
-static int shared_made_writable(unsigned char *page) {
+/* Each process makes the shared, inaccessible `page`, which holds `held`,
+ * writable after the fork. */
+static int shared_made_writable(unsigned char *page, unsigned char held) {
     struct channel ch;
     if (!page || open_channel(&ch)) {
         return FAILED;
@@ -939,10 +943,14 @@ static int shared_made_writable(unsigned char *page) {
         if (r != 0) {
             refused("mprotect_rw", r);
         }
+        i64 at = first_other(page, PAGE, held);
+        if (at >= 0) {
+            fail("bytes_before_fork", at, -1);
+        }
         fill(page, PAGE, 'S');
         send(ch.c2p[1], 's');
         expect(ch.p2c[0], 't', "wait_parent_write");
-        i64 at = first_other(page, PAGE, 'T');
+        at = first_other(page, PAGE, 'T');
         if (at >= 0) {
             fail("sees_parent_write", at, -1);
         }
@@ -968,16 +976,37 @@ static int shared_made_writable(unsigned char *page) {
 }
 
 static int shared_prot_none(void) {
-    return shared_made_writable(map(PAGE, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS));
+    return shared_made_writable(map(PAGE, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS), 0);
 }
 
 static int shared_hinted_none(void) {
     unsigned char *page = map_shared_hinted(PROT_NONE);
-    return page ? shared_made_writable(page) : REFUSED;
+    return page ? shared_made_writable(page, 0) : REFUSED;
 }
 
 static int shared_fixed_none(void) {
-    return shared_made_writable(map_shared_fixed(PROT_NONE));
+    return shared_made_writable(map_shared_fixed(PROT_NONE), 0);
+}
+
+/* The parent writes the shared `page`, then hides it. */
+static int shared_written_none(unsigned char *page) {
+    if (!page) {
+        return FAILED;
+    }
+    fill(page, PAGE, 'D');
+    i64 r = sys_mprotect(page, PAGE, PROT_NONE);
+    if (r != 0) {
+        return refused("mprotect_none", r);
+    }
+    return shared_made_writable(page, 'D');
+}
+
+static int shared_data_none(void) {
+    return shared_written_none(map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS));
+}
+
+static int shared_fixed_data_none(void) {
+    return shared_written_none(map_shared_fixed(PROT_READ | PROT_WRITE));
 }
 
 /* The parent wrote 'D' over the page. */
@@ -1182,6 +1211,8 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("shared_prot_none", shared_prot_none);
     failed += run("shared_fixed_none", shared_fixed_none);
     failed += run("shared_hinted_none", shared_hinted_none);
+    failed += run("shared_data_none", shared_data_none);
+    failed += run("shared_fixed_data_none", shared_fixed_data_none);
     failed += run("prot_none_untouched", prot_none_untouched);
     failed += run("prot_none_rw_untouched", prot_none_rw_untouched);
     failed += run("prot_none_data", prot_none_data);
