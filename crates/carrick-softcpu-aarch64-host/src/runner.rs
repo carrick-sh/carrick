@@ -203,8 +203,24 @@ pub struct SoftFaultTermination {
     pub signum: i32,
     pub si_code: i32,
     pub fault_addr: u64,
-    pub elr: u64,
-    pub syndrome: u64,
+    /// The faulting PC, when the host took the exception itself.
+    pub elr: Option<u64>,
+    /// The exception's syndrome, when the host took it itself.
+    pub syndrome: Option<u64>,
+}
+
+impl SoftFaultTermination {
+    /// The fault whose default action the ring's signal owner took for the
+    /// thread of `control`, taken off the slot the owner left it in.
+    pub fn settled_in_ring(control: &carrick_el1_abi::ThreadControlSlot) -> Option<Self> {
+        take_settled_native_fault_verdict(control).map(|(signum, si_code, fault_addr)| Self {
+            signum,
+            si_code,
+            fault_addr,
+            elr: None,
+            syndrome: None,
+        })
+    }
 }
 
 /// Namespace IDs attached to the launched soft root task.
@@ -2654,10 +2670,7 @@ where
         .map_err(|e| format!("settle pending native synchronous fault: {e}"))?
     {
         pre_ctx.thread().control_slot().clear_synchronous_fault();
-        let elr = engine
-            .vcpu()
-            .get_reg(carrick_hal::Reg::ElrEl1)
-            .unwrap_or_default();
+        let elr = engine.vcpu().get_reg(carrick_hal::Reg::ElrEl1).ok();
         return Ok(Some(SoftRootEnd {
             signum,
             fault: Some(SoftFaultTermination {
@@ -2665,7 +2678,7 @@ where
                 si_code,
                 fault_addr: si_addr,
                 elr,
-                syndrome: 0,
+                syndrome: None,
             }),
         }));
     }
@@ -2776,15 +2789,11 @@ where
     // synchronous fault to default termination and forwarded back
     // through `Action::Forward`, retire immediately instead of
     // re-running first-touch resolution or re-publishing.
-    if let Some((signum, si_code, si_addr)) =
-        take_settled_native_fault_verdict(pre_ctx.thread().control_slot())
-    {
+    if let Some(settled) = SoftFaultTermination::settled_in_ring(pre_ctx.thread().control_slot()) {
         return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
-            signum,
-            si_code,
-            fault_addr: si_addr,
-            elr,
-            syndrome,
+            elr: Some(elr),
+            syndrome: Some(syndrome),
+            ..settled
         }));
     }
     let access = carrick_aarch64::esr::el0_fault_access(syndrome);
@@ -2853,8 +2862,8 @@ where
                         signum: term_signum,
                         si_code,
                         fault_addr,
-                        elr,
-                        syndrome,
+                        elr: Some(elr),
+                        syndrome: Some(syndrome),
                     }));
                 }
                 Ok(SynchronousFaultDelivery::DeliveryFault) => {
@@ -2862,8 +2871,8 @@ where
                         signum: carrick_abi::LINUX_SIGSEGV,
                         si_code,
                         fault_addr,
-                        elr,
-                        syndrome,
+                        elr: Some(elr),
+                        syndrome: Some(syndrome),
                     }));
                 }
                 Err(wait) => {

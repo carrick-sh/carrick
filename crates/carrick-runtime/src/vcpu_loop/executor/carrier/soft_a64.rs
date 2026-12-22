@@ -1896,6 +1896,11 @@ impl SoftA64ExitService {
         status: carrick_sched_core::process::TerminationStatus,
     ) -> Result<ExecutorExit, TrapError> {
         let terminal = self.root_terminal(status)?;
+        // The fault behind a signal death, when it was the root's own.
+        let fault =
+            lane.seat().carrier()?.root_context().and_then(|root| {
+                SoftFaultTermination::settled_in_ring(root.thread().control_slot())
+            });
         // The `NativeRootExit` crossing never re-enters EL1's guest stack:
         // switch the vCPU back to the carrier maintenance root and retire the
         // ring-installed space word on slot 0, mirroring `IdleRootExit::settle`
@@ -1920,6 +1925,7 @@ impl SoftA64ExitService {
         self.report(|report| {
             report.terminal_owner =
                 Some(carrick_softcpu_aarch64_host::SoftTerminalOwner::LoadedRootExit);
+            report.terminating_fault = fault;
         })?;
         lane.publish_exit(terminal)?;
         Ok(ExecutorExit::Exited)
