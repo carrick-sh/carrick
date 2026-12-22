@@ -20,6 +20,9 @@ pub struct HvfCpu {
     /// Why it last stopped. The hypervisor's own memory, for as long as the CPU.
     exit: *const hv_vcpu_exit_t,
     seat: Seated,
+    /// True once `Kick::listen` succeeded for this CPU, so a refused bind never unregisters an
+    /// existing listener on `Drop`.
+    listening: bool,
 }
 impl HvfCpu {
     pub(crate) fn new(vm: Arc<Hvf>, seat: Seat, entry: &EntryState) -> io::Result<HvfCpu> {
@@ -34,14 +37,21 @@ impl HvfCpu {
         // SAFETY: the CPU belongs to this thread, and the seat keeps it here.
         check(unsafe { hv_vcpu_create(&mut cpu, &mut exit, null_mut()) })?;
         let seat = seat.sit();
-        let cpu = HvfCpu {
+        let mut cpu = HvfCpu {
             vm,
             cpu,
             exit,
             seat,
+            listening: false,
         };
         cpu.set_registers(entry)?;
-        cpu.vm.kicks[place].listen(cpu.cpu);
+        cpu.vm.kicks[place].listen(cpu.cpu).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this thread already listens for another CPU",
+            )
+        })?;
+        cpu.listening = true;
         Ok(cpu)
     }
     fn exit_reason(&self) -> u32 {
@@ -184,7 +194,9 @@ impl Cpu for HvfCpu {
 }
 impl Drop for HvfCpu {
     fn drop(&mut self) {
-        self.vm.kicks[self.place()].stop_listening();
+        if self.listening {
+            self.vm.kicks[self.place()].stop_listening();
+        }
         // SAFETY: this thread's own CPU, and nobody can kick it any more.
         let gone = check(unsafe { hv_vcpu_destroy(self.cpu) });
         debug_assert!(gone.is_ok(), "{gone:?}");
@@ -352,5 +364,42 @@ mod tests {
         assert_eq!(count(), 2);
         assert_eq!(run(), hv_exit_reason_t::EXCEPTION as u32);
         assert_eq!(count(), 3);
+    }
+
+    /// A refused duplicate bind on the same seat must not unregister the live CPU's kick handle.
+    #[test]
+    fn failed_second_bind_keeps_first_listener() {
+        let _alone = alone();
+        let cpus = CpuCount::new(2).unwrap();
+        let cfg = VmConfig { cpus, ram: 4 << 20 };
+        let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
+        let hvf = Arc::new(hvf);
+        // `hvc #1`
+        hvf.ram()
+            .bytes(RAM_BASE, 4)
+            .unwrap()
+            .copy_from(&0xd400_0022u32.to_le_bytes());
+        hvf.ram().wrote(RAM_BASE, 4);
+        let entry = EntryState {
+            pc: RAM_BASE.0,
+            record: 0,
+            registers: vec![],
+        };
+        let (_, mut seats) = Roster::new(cpus);
+        let (_, mut dup_seats) = Roster::new(CpuCount::new(1).unwrap());
+        let cpu0 = hvf.bind(seats.remove(0), &entry).unwrap();
+        // Both another seat and a duplicate of seat 0 fail on the same thread (either from
+        // `hv_vcpu_create` returning `HV_BUSY` or from `Kick::listen` returning `AlreadyExists`).
+        assert!(hvf.bind(seats.remove(0), &entry).is_err());
+        assert!(hvf.bind(dup_seats.remove(0), &entry).is_err());
+        // `cpu0` must still be registered for `hv_vcpus_exit`.
+        hvf.kick(CpuId(0));
+        // SAFETY: `cpu0` belongs to this thread and is not running.
+        check(unsafe { hv_vcpu_run(cpu0.cpu) }).unwrap();
+        assert_eq!(
+            cpu0.exit_reason(),
+            hv_exit_reason_t::CANCELED as u32,
+            "failed duplicate bind unregistered cpu 0's kick listener"
+        );
     }
 }

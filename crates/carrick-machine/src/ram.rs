@@ -73,9 +73,29 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip as usize), len as usize) })
     }
-    /// Call it after every write, because a soft CPU may have translated what was there. Hardware
-    /// has nothing to be told; the soft engine (1.7) adds who is.
-    pub fn wrote(&self, _at: Gpa, _len: u64) {}
+    /// Call it after every write that may carry code: on arm64 macOS it invalidates the host
+    /// instruction cache so CPUs do not fetch stale bytes, and the soft engine (1.7) learns what
+    /// changed. x86-64 hardware keeps the caches coherent itself.
+    pub fn wrote(&self, at: Gpa, len: u64) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            unsafe extern "C" {
+                fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+            }
+            if let Some(skip) = at.0.checked_sub(self.base.0)
+                && len <= self.len.saturating_sub(skip)
+                && len > 0
+            {
+                // SAFETY: bounds checked above against this mapping.
+                unsafe {
+                    let start = self.host.add(skip as usize);
+                    sys_icache_invalidate(start.as_ptr().cast(), len as usize);
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = (at, len);
+    }
 }
 impl Drop for GuestRam {
     fn drop(&mut self) {

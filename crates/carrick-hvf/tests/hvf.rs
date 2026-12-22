@@ -70,8 +70,8 @@ global_asm!(
     "str x2, [x0, x1, lsl #3]",
     "hvc #0",
     "b Lring",
-    // Sleeps, and counts the host's interrupts. CPU 0 sets up what all of them share: 16 interrupts
-    // from 64 on, one for each time that they are raised.
+    // Sleeps, and counts the host's interrupts. CPU 0 sets up what all of them share: 64 interrupts
+    // from 64 on (SPIs 64..127), one for each CPU slot in `MAX_CPUS`.
     "Lidle:",
     "adr x3, Lvectors",
     "msr vbar_el1, x3",
@@ -82,24 +82,34 @@ global_asm!(
     "str w3, [x2]",
     "2: ldr w3, [x2]",
     "tbnz w3, #31, 2b",
-    "mov w3, #-1", // group 1
+    "mov w3, #-1", // group 1 (SPIs 64..127)
     "str w3, [x2, #0x88]",
-    "mov w3, #0xaaaaaaaa", // edges
+    "str w3, [x2, #0x8c]",
+    "mov w3, #0xaaaaaaaa", // edges (SPIs 64..127)
     "str w3, [x2, #0xc10]",
-    "mov w3, #0x80808080", // priority
-    "str w3, [x2, #0x440]",
-    "str w3, [x2, #0x444]",
-    "str w3, [x2, #0x448]",
-    "str w3, [x2, #0x44c]",
+    "str w3, [x2, #0xc14]",
+    "str w3, [x2, #0xc18]",
+    "str w3, [x2, #0xc1c]",
+    "mov w3, #0x80808080", // priority (SPIs 64..127)
+    "add x5, x2, #0x440",
+    "mov x6, #16",
+    "20: str w3, [x5], #4",
+    "subs x6, x6, #1",
+    "b.ne 20b",
     "dsb sy",
     "mov x3, #1",
     "stlr x3, [x4]",
     "3: ldar x3, [x4]",
     "cbz x3, 3b",
+    // MPIDR affinity for CPU x1: Aff1 = id / 16, Aff0 = id % 16.
+    "lsr x12, x1, #4",
+    "lsl x12, x12, #8",
+    "and x13, x1, #0xf",
+    "orr x12, x12, x13",
     "mov x5, #0x0a000000", // find this CPU's redistributor, and wake it
     "4: ldr x3, [x5, #8]",
     "lsr x3, x3, #32",
-    "cmp x3, x1",
+    "cmp x3, x12",
     "b.eq 5f",
     "add x5, x5, #0x20000",
     "b 4b",
@@ -118,9 +128,12 @@ global_asm!(
     "isb",
     "add x5, x2, #0x6000", // this CPU's interrupt comes here
     "add x5, x5, #0x200",
-    "str x1, [x5, x1, lsl #3]",
-    "lsl x3, x3, x1",
-    "str w3, [x2, #0x108]",
+    "str x12, [x5, x1, lsl #3]",
+    "lsr x6, x1, #5",
+    "add x6, x2, x6, lsl #2",
+    "and x7, x1, #31",
+    "lsl w3, w3, w7",
+    "str w3, [x6, #0x108]",
     "dsb sy",
     "add x5, x0, #0x200",
     "mov x3, #1",
@@ -387,10 +400,10 @@ fn a_kick_before_entry_runs_nothing() {
 }
 
 /// Kicks every CPU at odd moments, and waits for each kick to arrive before the next.
-fn no_kick_is_lost(program: Program) {
-    let m = Machine::new(4);
+fn no_kick_is_lost(program: Program, cpus: u32, rounds: u64) {
+    let m = Machine::new(cpus);
     m.while_running(program, |stops| {
-        for round in 1..=2000 {
+        for round in 1..=rounds {
             for (cpu, stops) in stops.iter().enumerate() {
                 pause(round * 4 + cpu as u64);
                 let before = stops.load(SeqCst);
@@ -402,21 +415,24 @@ fn no_kick_is_lost(program: Program) {
 }
 #[test]
 fn no_kick_is_lost_while_the_guest_works() {
-    no_kick_is_lost(Program::Spin);
+    no_kick_is_lost(Program::Spin, 4, 2000);
 }
 #[test]
 fn no_kick_is_lost_while_the_guest_rings() {
-    no_kick_is_lost(Program::Ring);
+    no_kick_is_lost(Program::Ring, 4, 2000);
 }
 #[test]
 fn no_kick_is_lost_while_the_guest_sleeps() {
-    no_kick_is_lost(Program::Idle);
+    no_kick_is_lost(Program::Idle, 4, 2000);
+}
+#[test]
+fn no_kick_is_lost_on_more_than_sixteen_cpus() {
+    no_kick_is_lost(Program::Idle, 20, 100);
 }
 
-#[test]
-fn an_interrupt_wakes_a_sleeping_cpu() {
-    let m = Machine::new(4);
-    // Too early: dropped before the first run, and no error.
+fn interrupt_wakes_sleeping_cpus(cpus: u32, rounds: u64) {
+    let m = Machine::new(cpus);
+    // Too early: dropped before the guest turns its controller on, and no error.
     m.hvf.interrupt(CpuId(0));
     m.while_running(Program::Idle, |stops| {
         let word = |cpu: usize| DATA + cpu as u64 * 8;
@@ -424,7 +440,7 @@ fn an_interrupt_wakes_a_sleeping_cpu() {
             until("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
         }
         let mut seen: Vec<u64> = (0..stops.len()).map(|cpu| m.get(word(cpu))).collect();
-        for round in 1..=2000 {
+        for round in 1..=rounds {
             for cpu in 0..stops.len() {
                 pause(round * 4 + cpu as u64);
                 m.hvf.interrupt(CpuId(cpu as u32));
@@ -444,6 +460,15 @@ fn an_interrupt_wakes_a_sleeping_cpu() {
         let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
         assert_eq!(all, 0, "it left for the host");
     });
+}
+#[test]
+fn an_interrupt_wakes_a_sleeping_cpu() {
+    interrupt_wakes_sleeping_cpus(4, 2000);
+}
+/// From CPU 16 on, `MPIDR_EL1` uses its second affinity level (`Aff1 = id / 16`).
+#[test]
+fn an_interrupt_wakes_more_than_sixteen_cpus() {
+    interrupt_wakes_sleeping_cpus(20, 200);
 }
 
 /// 2 MiB with a function at the start, which puts 0x1234 into X2, and `word` at 0x1000.
@@ -585,6 +610,26 @@ fn what_cannot_work_is_refused_at_once() {
         panic!("it was accepted")
     };
     assert!(why.to_string().contains("0x7777"), "{why}");
+
+    // Out-of-range CPU ids must panic before touching anything.
+    for (name, call) in [
+        (
+            "kick",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.hvf.kick(CpuId(99)))),
+        ),
+        (
+            "interrupt",
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.hvf.interrupt(CpuId(99)))),
+        ),
+    ] {
+        let err = call.unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("CPU 99"), "{name}: {msg}");
+    }
     drop(m);
 
     let _alone = alone();
@@ -594,6 +639,29 @@ fn what_cannot_work_is_refused_at_once() {
     };
     let why = create(&huge).err();
     assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
+}
+
+#[test]
+fn two_cpus_cannot_share_one_thread() {
+    let m = Machine::new(2);
+    let (_, mut seats) = Roster::new(m.cpus);
+    let second = seats.pop().unwrap();
+    let first = seats.pop().unwrap();
+    let cpu0 = m.hvf.bind(first, &m.entry(Program::Halt.start())).unwrap();
+    let Err(CpuError(why)) = m.hvf.bind(second, &m.entry(Program::Halt.start())) else {
+        panic!("second CPU was allowed on the same thread");
+    };
+    // HVF itself may refuse the second `hv_vcpu_create` (`HV_BUSY`, `Other`) before `Kick::listen`
+    // returns `AlreadyExists`; either way the second bind must be refused.
+    assert!(
+        why.kind() == std::io::ErrorKind::AlreadyExists
+            || why.to_string().contains(&format!(
+                "{:#x}",
+                applevisor_sys::hv_error_t::HV_BUSY as applevisor_sys::hv_return_t
+            )),
+        "{why}"
+    );
+    drop(cpu0);
 }
 
 #[test]

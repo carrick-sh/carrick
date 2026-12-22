@@ -75,22 +75,36 @@ impl Backend for Hvf {
         HvfCpu::new(self.clone(), seat, entry).map_err(CpuError)
     }
     fn interrupt(&self, cpu: CpuId) {
-        // SAFETY: any thread may call it. An interrupt sent before a CPU's first run is dropped
-        // (measured 0 taken on M4, matching `Backend::interrupt`).
-        let raised = check(unsafe { hv_gic_set_spi(HOST_INTERRUPT + cpu.0, true) });
+        let place = self.check_cpu(cpu);
+        // SAFETY: any thread may call it. An interrupt sent before the guest enables its
+        // controller is dropped (measured 0 taken on M4, matching `Backend::interrupt`).
+        let raised = check(unsafe { hv_gic_set_spi(HOST_INTERRUPT + place as u32, true) });
         debug_assert!(raised.is_ok(), "{raised:?}");
     }
     fn kick(&self, cpu: CpuId) {
+        let place = self.check_cpu(cpu);
         // Capture the return value while `Kick` holds the lock, then check after releasing it so a
         // failure never poisons the lock.
         let mut sent = 0;
-        self.kicks[cpu.0 as usize].send(|handle| {
+        self.kicks[place].send(|handle| {
             // SAFETY: holding the lock keeps `Drop` from calling `hv_vcpu_destroy` while
             // `hv_vcpus_exit` runs, and the thread-exit guard clears leaked handles.
             sent = unsafe { hv_vcpus_exit(&handle, 1) };
         });
         let sent = check(sent);
         debug_assert!(sent.is_ok(), "{sent:?}");
+    }
+}
+impl Hvf {
+    fn check_cpu(&self, cpu: CpuId) -> usize {
+        let place = cpu.0 as usize;
+        assert!(
+            place < self.kicks.len(),
+            "CPU {} does not exist (machine has {} CPUs)",
+            cpu.0,
+            self.kicks.len()
+        );
+        place
     }
 }
 

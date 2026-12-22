@@ -66,8 +66,6 @@ impl KernelFile {
         for s in &self.segments {
             ram.bytes(s.at, s.len)?;
             write(ram, s.at, &s.bytes)?;
-            #[cfg(target_os = "macos")]
-            forget_old_code(ram, s);
             end = end.max(s.at.0 + s.len);
         }
         // RAM is whole pages, so where the record fits, its page does.
@@ -92,20 +90,6 @@ impl KernelFile {
                 .filter(|r| r.register != 0)
                 .collect(),
         })
-    }
-}
-/// A Mac's CPUs may still have what was there before in their instruction caches, and the guest can't
-/// say otherwise before its first instruction. x86-64 hardware sees to that itself.
-#[cfg(target_os = "macos")]
-fn forget_old_code(ram: &GuestRam, written: &Segment) {
-    unsafe extern "C" {
-        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
-    }
-    let (host, _) = ram.mapping();
-    // SAFETY: we have just written these bytes, so they are inside RAM.
-    unsafe {
-        let start = host.add((written.at.0 - ram.base().0) as usize);
-        sys_icache_invalidate(start.as_ptr().cast(), written.bytes.len());
     }
 }
 fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) -> Result<(), OutsideRam> {
