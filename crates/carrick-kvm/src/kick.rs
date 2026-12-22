@@ -66,7 +66,13 @@ impl Kick {
             return Err(why);
         }
         // SAFETY: always allowed.
-        self.inner.listen(unsafe { libc::pthread_self() });
+        if self.inner.listen(unsafe { libc::pthread_self() }).is_err() {
+            restore(&before);
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this thread already runs a CPU",
+            ));
+        }
         Ok(before)
     }
     /// Takes the signal off this thread's queue, if it is there.

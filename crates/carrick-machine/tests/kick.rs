@@ -1,5 +1,5 @@
 //! The shared `Kick<T>` state, independent of any hypervisor.
-use carrick_machine::Kick;
+use carrick_machine::{AlreadyListening, Kick};
 use std::{
     sync::{
         Arc,
@@ -19,7 +19,7 @@ fn kick_before_listen_is_kept_and_stop_clears_target() {
     assert!(kick.wanted());
     assert!(!kick.wanted());
 
-    kick.listen(0x42);
+    kick.listen(0x42).unwrap();
     let mut got = None;
     kick.send(|target| got = Some(target));
     assert_eq!(got, Some(0x42));
@@ -38,7 +38,7 @@ fn thread_exit_clears_target_even_without_stop_listening() {
     let kick = Arc::new(Kick::<u64>::new());
     let k = kick.clone();
     thread::spawn(move || {
-        k.listen(0x99);
+        k.listen(0x99).unwrap();
     })
     .join()
     .unwrap();
@@ -73,7 +73,7 @@ fn send_waits_for_stop_and_never_interrupts_an_exited_target() {
         });
         let (k, e) = (kick.clone(), exited.clone());
         thread::spawn(move || {
-            k.listen(1);
+            k.listen(1).unwrap();
             k.stop_listening();
             e.store(true, SeqCst);
         })
@@ -83,4 +83,20 @@ fn send_waits_for_stop_and_never_interrupts_an_exited_target() {
         kicker.join().unwrap();
         assert!(!saw_exited.load(SeqCst), "send ran after stop_listening");
     }
+}
+
+#[test]
+fn listen_refuses_a_second_target_on_one_thread() {
+    let first = Kick::<u64>::new();
+    let second = Kick::<u64>::new();
+    first.listen(1).unwrap();
+    assert_eq!(second.listen(2), Err(AlreadyListening));
+    let mut got = None;
+    second.send(|target| got = Some(target));
+    assert_eq!(got, None, "refused listen must not register a target");
+    first.send(|target| got = Some(target));
+    assert_eq!(got, Some(1));
+    first.stop_listening();
+    second.listen(2).unwrap();
+    second.stop_listening();
 }
