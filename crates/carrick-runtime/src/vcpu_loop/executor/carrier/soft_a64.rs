@@ -32,7 +32,7 @@ use carrick_hal::threaded::GuestCpuState;
 use carrick_hal::{ArmedKick, RawSyscall, SyscallTrap, TrapError};
 use carrick_kernel::dispatch::SyscallRequest;
 use carrick_kernel::dispatch::carrier_loop::{
-    SingleCarrierHandbackWait, StoppedSlotLoaded, ZoneStopCause,
+    ResidentSlotLoaded, SingleCarrierHandbackWait, ZoneStopCause,
 };
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
@@ -282,7 +282,7 @@ pub(crate) struct SoftA64Seat<X: PoolExecutor = HostBlockRunner> {
     /// the slot under this thread, not the carrier's root.
     loaded_thread: Option<Arc<carrick_kernel::kernel::Thread>>,
     /// The loaded task's process was already over when the slot was published
-    /// for it ([`StoppedSlotLoaded::Terminal`]): the lane retires it and never
+    /// for it ([`ResidentSlotLoaded::Terminal`]): the lane retires it and never
     /// enters it (#4258 edge 1).
     terminal_loaded: bool,
     /// EL1 left its idle loop with the ring-resident loaded thread parked in
@@ -984,7 +984,7 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
                 lease.ptrace_traced(),
             )
             .map_err(TrapError::Hypervisor)?;
-        seat.terminal_loaded = loaded == StoppedSlotLoaded::Terminal;
+        seat.terminal_loaded = loaded == ResidentSlotLoaded::Terminal;
         *self.image_slot()? = Some(state.cpu.clone());
         seat.loaded = Some(self.task());
         seat.loaded_thread = Some(thread);
