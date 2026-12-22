@@ -17,7 +17,7 @@ use std::sync::{Barrier, Mutex, OnceLock, RwLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest.bin"));
+static GUEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest.bin"));
 
 pub enum Exit {
     Call(u64),
@@ -25,6 +25,8 @@ pub enum Exit {
     /// The guest touched flat memory that the host has taken away for now.
     #[allow(dead_code)] // KVM waits inside the kernel instead
     Unmapped,
+    /// The guest wrote to read-only memory; the write is skipped.
+    Refused,
     Broken(String),
 }
 
@@ -47,9 +49,18 @@ pub fn remap(at: *mut u8, len: u64) {
     assert_eq!(got, at.cast());
 }
 
+/// What a block of guest memory is for.
+pub enum Holds {
+    Data,
+    Code,
+    /// The mapped file: kernel code the guest's own tables would let it write,
+    /// so that only the hypervisor stands in the way.
+    Image,
+}
+
 /// The guest's page tables: everything identity-mapped in 2 MiB blocks except
 /// the flush test's window, whose one page entry starts empty.
-pub fn tables(low: *mut u8, flat_len: u64, table: fn(u64) -> u64, leaf: fn(u64, bool) -> u64) {
+pub fn tables(low: *mut u8, flat_len: u64, table: fn(u64) -> u64, leaf: fn(u64, Holds) -> u64) {
     let at = |page: u64, i: u64| {
         // SAFETY: inside the table area of the low region.
         unsafe { low.add((TABLES - LOW + page * 4096 + i * 8) as usize).cast::<u64>() }
@@ -58,13 +69,17 @@ pub fn tables(low: *mut u8, flat_len: u64, table: fn(u64) -> u64, leaf: fn(u64, 
     let next = |page: u64| table(TABLES + page * 4096);
     set(0, 1, next(1));
     for i in 0..LOW_SIZE / BLOCK {
-        set(1, i, leaf(LOW + i * BLOCK, i == 0));
+        set(1, i, leaf(LOW + i * BLOCK, if i == 0 { Holds::Code } else { Holds::Data }));
+    }
+    set(0, IMAGE >> 30, next(3));
+    for i in 0..IMAGE_LEN / BLOCK {
+        set(3, i, leaf(IMAGE + i * BLOCK, Holds::Image));
     }
     set(0, 2, next(2));
     set(2, 0, next(4)); // the window's own table: WINDOW_PTE is its entry 0
     for i in 0..flat_len / BLOCK {
         set(0, FLAT >> 30 | i >> 9, next(5 + (i >> 9)));
-        set(5 + (i >> 9), i & 511, leaf(FLAT + i * BLOCK, false));
+        set(5 + (i >> 9), i & 511, leaf(FLAT + i * BLOCK, Holds::Data));
     }
 }
 
@@ -79,6 +94,7 @@ pub struct Ctl {
     pub exits: AtomicU64,
     /// Those that found their memory taken away, waited, and tried again.
     pub unmapped: AtomicU64,
+    pub refused: AtomicU64,
     /// After a kick, stay outside the hypervisor for up to this many ticks.
     pub linger: AtomicU64,
     thread: OnceLock<Thread>,
@@ -191,6 +207,7 @@ impl Bench {
             ctl.exits.fetch_add(1, SeqCst);
             match exit {
                 Exit::Kicked | Exit::Call(CALL_NOP) => {}
+                Exit::Refused => _ = ctl.refused.fetch_add(1, SeqCst),
                 Exit::Unmapped => {
                     ctl.unmapped.fetch_add(1, SeqCst);
                     drop(self.remapping.read().unwrap());
@@ -223,7 +240,7 @@ fn main() {
         return rows::neighbour(number("--neighbour", 1000));
     }
     let cpus = number("--cpus", 8) as usize;
-    let vm = Vm::new(cpus, IMAGE, number("--gib", 8) << 30);
+    let vm = Vm::new(cpus, GUEST, number("--gib", 8) << 30);
     let bench: &'static Bench = Box::leak(Box::new(Bench {
         vm,
         cpus,

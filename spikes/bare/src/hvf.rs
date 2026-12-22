@@ -1,7 +1,7 @@
 //! Hypervisor.framework, arm64, macOS 15 or later: one VM, its in-kernel
 //! interrupt controller, and one host thread per CPU.
 #![allow(deprecated)] // libc's mach clock calls, to avoid one more crate
-use crate::{Exit, abi::*, map_anonymous, remap, tables};
+use crate::{Exit, Holds, abi::*, map_anonymous, remap, tables};
 use applevisor_sys::*;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -101,9 +101,17 @@ impl Vm {
             ok(hv_gic_config_set_msi_interrupt_range(config, MSI_FIRST as u32, 32));
             ok(hv_gic_create(config));
             std::ptr::copy_nonoverlapping(image.as_ptr(), low, image.len());
-            // Blocks: accessed, shareable. The image's code is read-only and
-            // executable; the rest is writable from both levels, never executable.
-            tables(low, flat_len, |pa| pa | 3, |pa, code| pa | 0x701 | if code { 0xc0 } else { 0x40 | 3 << 53 });
+            // Blocks: accessed, shareable. Data is writable from both levels,
+            // code from neither, and the mapped file from the kernel only.
+            let leaf = |pa, holds| {
+                pa | 0x701
+                    | match holds {
+                        Holds::Data => 0x40 | 3 << 53,
+                        Holds::Code => 0xc0,
+                        Holds::Image => 1 << 54,
+                    }
+            };
+            tables(low, flat_len, |pa| pa | 3, leaf);
             // The first GiB is the interrupt controller: device memory.
             low.add((TABLES - LOW) as usize).cast::<u64>().write(0x405 | 3 << 53);
             sys_icache_invalidate(low.cast(), image.len());
@@ -163,6 +171,12 @@ impl Vm {
     pub fn set(&self, setting: usize) {
         SETTING.store(setting, SeqCst);
     }
+    /// Show the guest a host file at `IMAGE`, to read and to run.
+    pub fn map_image(&self, file: *mut u8) -> Result<(), String> {
+        // SAFETY: the mapping lives as long as the process.
+        let rc = unsafe { hv_vm_map(file.cast(), IMAGE, IMAGE_LEN as usize, HV_MEMORY_READ | HV_MEMORY_EXEC) };
+        if rc == 0 { Ok(()) } else { Err(format!("hv_vm_map said {rc:#x}")) }
+    }
     pub fn wait_bell(&self) {
         unreachable!("HVF has no in-kernel doorbell")
     }
@@ -218,6 +232,15 @@ impl Cpu {
                 ok(unsafe { hv_vcpu_get_reg(self.0, hv_reg_t::X0, &mut code) });
                 Exit::Call(code)
             }
+            (hv_exit_reason_t::EXCEPTION, 0x24) if exit.exception.physical_address >> 30 == IMAGE >> 30 => {
+                let mut pc = 0;
+                // SAFETY: the owning thread; step over the refused write.
+                unsafe {
+                    ok(hv_vcpu_get_reg(self.0, hv_reg_t::PC, &mut pc));
+                    ok(hv_vcpu_set_reg(self.0, hv_reg_t::PC, pc + 4));
+                }
+                Exit::Refused
+            }
             // A data access to flat memory that isn't mapped at this moment.
             (hv_exit_reason_t::EXCEPTION, 0x24) if exit.exception.physical_address >= FLAT => Exit::Unmapped,
             _ => {
@@ -234,8 +257,10 @@ pub fn now() -> u64 {
     // SAFETY: always allowed.
     unsafe { libc::mach_absolute_time() }
 }
-/// HVF has no half-made kick to get wrong.
-pub const NAIVE_KICK: Option<fn(bool)> = None;
+/// Ways to kick a CPU, and the broken ones the control must catch.
+pub const KICKS: &[&str] = &["hv_vcpus_exit"];
+pub const BROKEN_KICKS: &[&str] = &[];
+pub fn set_kick(_: usize) {}
 
 pub fn describe() -> String {
     let text = |name: &std::ffi::CStr| {

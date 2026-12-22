@@ -6,7 +6,7 @@ use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use vmm_sys_util::eventfd::EventFd;
 
 const HOST_VECTOR: u32 = 0x40;
@@ -48,14 +48,27 @@ pub struct Vm {
 unsafe impl Sync for Vm {}
 unsafe impl Send for Vm {}
 
-pub struct Cpu(VcpuFd);
+/// The CPU, and how it expects to be kicked.
+pub struct Cpu(VcpuFd, usize);
 
-/// Control: the kick's signal handler forgets to set `immediate_exit`.
-static NAIVE: AtomicBool = AtomicBool::new(false);
+/// Ways to kick a CPU. With a handler: SIGUSR1's sets `immediate_exit` for its
+/// own thread. Without one: the thread blocks SIGUSR2, KVM unblocks it only
+/// inside KVM_RUN, and the thread takes it off the queue afterwards.
+pub const KICKS: &[&str] = &["signal-handler", "masked-signal"];
+/// Controls, numbered after those: a handler that doesn't set the flag, and a
+/// signal taken only before the next run, after its reason was read.
+pub const BROKEN_KICKS: &[&str] = &["handler-without-flag", "masked-signal-taken-late"];
+static KICK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_kick(how: usize) {
+    KICK.store(how, SeqCst);
+}
+const MASKED: usize = 1;
+const NAIVE: usize = 2;
+const LATE: usize = 3;
 thread_local!(static IMMEDIATE: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) });
 extern "C" fn on_kick(_: i32) {
     let flag = IMMEDIATE.with(Cell::get);
-    if !flag.is_null() && !NAIVE.load(SeqCst) {
+    if !flag.is_null() && KICK.load(SeqCst) != NAIVE {
         // SAFETY: this thread's own mapped kvm_run.
         unsafe { flag.write_volatile(1) }
     }
@@ -185,12 +198,12 @@ impl Vm {
         IMMEDIATE.with(|p| p.set(unsafe { &raw mut (*run).immediate_exit }));
         // SAFETY: always allowed.
         self.threads[id].store(unsafe { libc::pthread_self() }, SeqCst);
-        Cpu(cpu)
+        Cpu(cpu, 0)
     }
 
     pub fn kick(&self, id: usize) {
         // SAFETY: CPU threads live as long as the process.
-        unsafe { libc::pthread_kill(self.threads[id].load(SeqCst), libc::SIGUSR1) };
+        unsafe { libc::pthread_kill(self.threads[id].load(SeqCst), signal(KICK.load(SeqCst))) };
     }
 
     pub fn raise(&self, id: usize, how: usize) {
@@ -209,6 +222,18 @@ impl Vm {
         let mut cap = kvm_enable_cap { cap: KVM_CAP_HALT_POLL, ..Default::default() };
         cap.args[0] = [0, 200_000][setting];
         self.vm.enable_cap(&cap).unwrap();
+    }
+    /// Show the guest a host file at `IMAGE`, to read and to run.
+    pub fn map_image(&self, file: *mut u8) -> Result<(), String> {
+        let region = kvm_userspace_memory_region {
+            slot: 2,
+            flags: KVM_MEM_READONLY,
+            guest_phys_addr: IMAGE,
+            memory_size: IMAGE_LEN,
+            userspace_addr: file as u64,
+        };
+        // SAFETY: the mapping lives as long as the process.
+        unsafe { self.vm.set_user_memory_region(region) }.map_err(|e| e.to_string())
     }
     pub fn wait_bell(&self) {
         self.bell.read().unwrap();
@@ -242,14 +267,52 @@ fn stat(fd: i32, name: &str) -> u64 {
     panic!("KVM has no counter {name}")
 }
 
+fn signal(kick: usize) -> i32 {
+    if matches!(kick, MASKED | LATE) { libc::SIGUSR2 } else { libc::SIGUSR1 }
+}
+/// Take a waiting SIGUSR2 off this thread's queue.
+fn take_signal() {
+    let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain local data.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigaddset(&mut set, libc::SIGUSR2);
+        while libc::sigtimedwait(&set, std::ptr::null_mut(), &now) == libc::SIGUSR2 {}
+    }
+}
+
 impl Cpu {
+    /// Block SIGUSR2 in this thread, and have KVM_RUN alone let it through.
+    fn mask(&mut self) {
+        // SAFETY: KVM copies the eight-byte mask during the call.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigaddset(&mut set, libc::SIGUSR2);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()), 0);
+            let nothing_blocked = [8u32, 0, 0]; // struct kvm_signal_mask: length, then the set
+            assert_eq!(libc::ioctl(self.0.as_raw_fd(), 0x4004_ae8b, &nothing_blocked), 0);
+        }
+    }
     pub fn run(&mut self) -> Exit {
+        let kick = KICK.load(SeqCst);
+        if kick != self.1 {
+            self.1 = kick;
+            self.mask();
+        }
+        if kick == LATE {
+            take_signal();
+        }
         match self.0.run() {
+            Ok(VcpuExit::MmioWrite(at, _)) if at >> 30 == IMAGE >> 30 => Exit::Refused,
             Ok(VcpuExit::IoOut(0x10, data)) => Exit::Call(data[0] as u64),
             Ok(other) => Exit::Broken(format!("{other:?}")),
             Err(e) if e.errno() == libc::EINTR => {
                 // Clear before the caller reads what the kick was for.
-                self.0.set_kvm_immediate_exit(0);
+                match kick {
+                    LATE => {}
+                    MASKED => take_signal(),
+                    _ => self.0.set_kvm_immediate_exit(0),
+                }
                 Exit::Kicked
             }
             Err(e) => Exit::Broken(e.to_string()),
@@ -265,7 +328,6 @@ pub fn now() -> u64 {
     }
 }
 
-pub const NAIVE_KICK: Option<fn(bool)> = Some(|naive| NAIVE.store(naive, SeqCst));
 pub fn schedule_me(_: &Vm, _: usize) {}
 
 /// Pin CPU 1's thread and the calling one to the same core, and CPU 0's to

@@ -103,6 +103,7 @@ pub extern "C" fn start(id: u64) -> ! {
             CMD_RUN_CODE => t.run_code(a[0]),
             CMD_WATCH => t.watch(a[0], a[1], a[2] != 0),
             CMD_WORK => t.work(a[0]),
+            CMD_IMAGE => t.image(a[0]),
             _ => on_fault(998, 0, 0, 0),
         }
     }
@@ -467,7 +468,7 @@ impl Test {
         let (s, peer) = (shared(), &shared().cpu[1]);
         (0..16).for_each(|k| arch::map_code(word(WINDOW_PTE + 128 + k * 8), CODE));
         for g in 1..=n {
-            word(CODE).store(arch::function_returning(g & 0xffff), SeqCst);
+            word(CODE).store(function_returning(g & 0xffff), SeqCst);
             match how {
                 0 => {}
                 1 => arch::publish_code(CODE),
@@ -488,6 +489,27 @@ impl Test {
             self.run_all(g);
             self.c.flushed.store(g, Release);
         }
+    }
+    /// Read and run every page of a file the host mapped here, then try to
+    /// write to it. Code that just appeared must be published like new code.
+    fn image(&mut self, len: u64) {
+        for block in (IMAGE..IMAGE + len).step_by(BLOCK as usize) {
+            let from = now();
+            for page in (block..block + BLOCK).step_by(4096) {
+                if word(page).load(Relaxed) != page - IMAGE + 1 {
+                    add(&self.c.out[0]);
+                }
+                arch::publish_code(page + IMAGE_CODE);
+                // SAFETY: every page of the file holds a whole function here.
+                let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(page + IMAGE_CODE) };
+                if f() as u64 != (page - IMAGE) / 4096 & 0xffff {
+                    add(&self.c.out[1]);
+                }
+            }
+            self.sample(now() - from);
+        }
+        word(IMAGE).store(!0, SeqCst); // the host must refuse this
+        self.c.out[2].store((word(IMAGE).load(SeqCst) != 1) as u64, Release);
     }
     fn run_all(&mut self, g: u64) {
         arch::forget_fetched_code();

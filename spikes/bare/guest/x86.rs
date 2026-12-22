@@ -240,9 +240,6 @@ pub fn flush_ids(_: u64) {}
 pub fn map_code(entry: &AtomicU64, frame: u64) {
     entry.store(frame | 0x61, SeqCst); // read-only, executable
 }
-pub fn function_returning(value: u64) -> u64 {
-    0xb8 | value << 8 | 0xc3 << 40 // mov eax, value; ret
-}
 pub fn publish_code(_: u64) {} // caches are coherent with stores
 pub fn publish_all_code() {}
 pub fn forget_fetched_code() {

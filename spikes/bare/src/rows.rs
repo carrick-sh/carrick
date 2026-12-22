@@ -53,6 +53,8 @@ struct Wake {
     how: usize,
     /// The guest leaves interrupts on between its check and its idle.
     broken_idle: bool,
+    /// How the host kicks a CPU: `KICKS`, then `BROKEN_KICKS`.
+    kick: usize,
     /// Skip one interrupt, and one kick, in this many.
     drop_one_in: u64,
 }
@@ -165,6 +167,8 @@ fn poke(b: &Bench, cpu: usize, n: u64, w: Wake) -> Pokes {
 }
 
 fn wake(b: &Bench, name: &str, cpus: usize, total: u64, w: Wake) {
+    host::set_kick(w.kick);
+    let kick = host::KICKS.iter().chain(host::BROKEN_KICKS).nth(w.kick).unwrap();
     b.limit(name, 60 + total / 10_000);
     b.reset();
     // Hold each kicked CPU outside the hypervisor for a moment, as real work
@@ -190,7 +194,7 @@ fn wake(b: &Bench, name: &str, cpus: usize, total: u64, w: Wake) {
     b.stop(0..cpus);
     b.ctl.iter().for_each(|c| c.linger.store(0, SeqCst));
     println!(
-        "ROW {name} cpus={cpus} raise={} raised={} kicked={} dropped_on_purpose={} LOST irqs={} wakes={} kicks={} \
+        "ROW {name} cpus={cpus} raise={} kick={kick} raised={} kicked={} dropped_on_purpose={} LOST irqs={} wakes={} kicks={} \
          found-cpu[busy,going-idle,idle]={landed:?} wake[{}] kick[{}] {} in={:.1}s {}",
         host::RAISES[w.how],
         all.raised,
@@ -470,6 +474,51 @@ fn code(b: &Bench, cpus: usize, how: u64, n: u64) {
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// Map a host file straight into the guest, then read it and run it there.
+fn image(b: &Bench) {
+    b.limit("image-file", 30);
+    b.reset();
+    let path = std::env::temp_dir().join(format!("bare-image-{}", std::process::id()));
+    let mut words = vec![0u64; IMAGE_LEN as usize / 8];
+    for (i, page) in words.chunks_mut(512).enumerate() {
+        page[0] = i as u64 * 4096 + 1;
+        page[IMAGE_CODE as usize / 8] = function_returning(i as u64 & 0xffff);
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // SAFETY: a new read-only mapping of a file nobody else can open.
+    let at = unsafe {
+        use std::os::fd::AsRawFd;
+        libc::mmap(std::ptr::null_mut(), IMAGE_LEN as usize, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+    };
+    assert_ne!(at, libc::MAP_FAILED);
+    if let Err(why) = b.vm.map_image(at.cast()) {
+        return println!("ROW image-file REFUSED: {why}");
+    }
+    let meter = Meter::new(b);
+    for pass in ["first", "second"] {
+        b.reset();
+        let refused = b.ctl[0].refused.load(SeqCst);
+        b.start(0, CMD_IMAGE, &[IMAGE_LEN]);
+        b.join(0..1);
+        let out = |i: usize| b.slot(0).out[i].load(SeqCst);
+        println!(
+            "ROW image-file pass={pass} pages={} WRONG words={} runs={} writes-refused={} file-changed={} \
+             read-and-run-2MiB[{}] {} {}",
+            IMAGE_LEN / 4096,
+            out(0),
+            out(1),
+            b.ctl[0].refused.load(SeqCst) - refused,
+            out(2) != 0,
+            spread(b, b.samples(0)),
+            meter.per(b, 1),
+            load()
+        );
+    }
+}
+
 /// Two CPUs' worth of tags: what the first and second owner of a block write.
 const FIRST: u64 = 0x1111_0000_0000_0000;
 const SECOND: u64 = 0x2222_0000_0000_0000;
@@ -713,10 +762,8 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
     if want("control") {
         wake(b, "wake CONTROL-drop-some", 4, 40_000, Wake { drop_one_in: 2000, ..Wake::default() });
         wake(b, "wake CONTROL-irqs-on-before-idle", 4, 200_000, Wake { broken_idle: true, ..Wake::default() });
-        if let Some(naive) = host::NAIVE_KICK {
-            naive(true);
-            wake(b, "wake CONTROL-naive-kick", 4, 200_000, Wake::default());
-            naive(false);
+        for kick in (0..host::BROKEN_KICKS.len()).map(|i| host::KICKS.len() + i) {
+            wake(b, "wake CONTROL-broken-kick", 4, 200_000, Wake { kick, ..Wake::default() });
         }
     }
     for (setting, name) in host::SETTINGS.iter().enumerate().filter(|(i, _)| one_setting.is_none_or(|s| s == *i)) {
@@ -731,7 +778,9 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
             for how in 0..host::RAISES.len() {
                 wake(b, "wake", 4, some(1_000_000), Wake { how, ..Wake::default() });
             }
-            wake(b, "wake", b.cpus, some(1_000_000), Wake::default());
+            for kick in 0..host::KICKS.len() {
+                wake(b, "wake", b.cpus, some(1_000_000), Wake { kick, ..Wake::default() });
+            }
         }
         if want("request") {
             for &(bell, park, idle) in host::REQUESTS {
@@ -774,6 +823,9 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
             neighbours(b, setting, Some(true));
         }
         neighbours(b, 0, None);
+    }
+    if want("image") {
+        image(b);
     }
     if want("live") {
         let (one, two, large) = (16 << 10, BLOCK, HOLE_AT);

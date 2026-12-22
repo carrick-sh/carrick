@@ -274,9 +274,6 @@ pub fn map_code(entry: &AtomicU64, frame: u64) {
     entry.store(frame | 0x783 | 1 << 54, SeqCst); // read-only, runs at EL1
     barrier();
 }
-pub fn function_returning(value: u64) -> u64 {
-    0x5280_0000 | value << 5 | 0xd65f_03c0 << 32 // mov w0, #value; ret
-}
 /// The architecture's sequence for new code, by one address.
 pub fn publish_code(at: u64) {
     // SAFETY: cache maintenance on mapped memory.

@@ -9,7 +9,7 @@ if [ "$(uname)" = Darwin ]; then
     codesign --sign - --force --entitlements hv.entitlements $bare || exit 1
 fi
 failed=
-for group in ${ROWS:-facts exits flush request ring alarm control wake memory}; do
+for group in ${ROWS:-facts exits flush request ring alarm image parked live neighbours control wake memory}; do
     $bare --only $group "$@" || failed="$failed $group"
 done
 echo "ROW finished failed-groups=[$failed]"

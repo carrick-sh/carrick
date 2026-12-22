@@ -50,6 +50,13 @@ pub const CMD_CODE: u64 = 13; // rounds, how to publish, CPUs
 pub const CMD_RUN_CODE: u64 = 14; // rounds
 pub const CMD_WATCH: u64 = 15; // base, len, wait for the host's word
 pub const CMD_WORK: u64 = 16; // bytes in each hole
+pub const CMD_IMAGE: u64 = 17; // len
+
+/// A host file mapped straight into the guest, read-only. Each 4 KiB page
+/// starts with its own offset, and holds a function returning its number.
+pub const IMAGE: u64 = 0x1_0000_0000;
+pub const IMAGE_LEN: u64 = 64 << 20;
+pub const IMAGE_CODE: u64 = 64; // where in each page
 
 /// The live give-back test: the start of the flat memory is four stretches,
 /// each with a hole in its second half that the host takes and puts back.
@@ -88,6 +95,15 @@ pub const AT_KERNEL_ON: u64 = 1;
 pub const AT_KERNEL_OFF: u64 = 2; // interrupts off for a section at a time
 pub const AT_KERNEL_POLL: u64 = 3; // interrupts off, polling the word
 pub const AT_IDLE: u64 = 4;
+
+/// A whole function, as one word of machine code.
+pub fn function_returning(value: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        0x5280_0000 | value << 5 | 0xd65f_03c0 << 32 // mov w0, #value; ret
+    } else {
+        0xb8 | value << 8 | 0xc3 << 40 // mov eax, value; ret
+    }
+}
 
 #[repr(C, align(128))]
 pub struct Line(pub AtomicU64);
