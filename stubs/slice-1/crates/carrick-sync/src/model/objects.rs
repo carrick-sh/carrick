@@ -1,0 +1,855 @@
+//! Objects that wait. The README has the invariants (O1 to O8) and the steps of a node.
+use super::{
+    platform::*,
+    scenarios, stops,
+    threads::{Event, FOREVER, Pass, Peeks, Tokens, add, left},
+};
+use crate::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering::SeqCst},
+};
+
+scenarios! {
+    object_granted_once = granted_once(), None;
+    object_withdrawn_while_granted = withdrawn_while_granted(), None;
+    object_withdrawn_from_another_cpus_list = withdrawn_from_another_cpus_list(), None;
+    object_withdrawn_and_dropped = withdrawn_and_dropped(), None;
+    object_enrols_again_from_granted = enrols_again_from_granted(), None;
+    object_kept_alive_while_enrolled = kept_alive_while_enrolled(), None;
+    object_dropped_during_a_grant = dropped_during_a_grant(), None;
+    object_enrols_as_it_becomes_ready = enrols_as_it_becomes_ready(), None;
+    object_beside_a_thread = beside_a_thread(), None;
+    object_first_in_line = first_in_line(), None;
+    gate_dropped_after_the_grant = gate_dropped_after_the_grant(), None;
+    object_moves_between_gates = moves_between_gates(), None;
+    object_timer = timer(), None;
+    object_timer_set_again_as_it_fires = timer_set_again(), None;
+    clock_says_what_is_next = clock_says_what_is_next(), None;
+    clock_never_goes_back = clock_never_goes_back(), None;
+    objects_in_a_row = in_a_row(), None;
+    object_before_idle = before_idle(), None;
+    object_on_three_cpus = on_three_cpus(), None;
+    object_idle_check = idle_check(), None;
+    object_checked_at_any_moment = checked_at_any_moment(), None;
+    object_lets_an_earlier_waiter_go = object_lets_an_earlier_waiter_go(), None;
+    again_at_another_gate = again_at_another_gate(), Some(4);
+    again_then_freed = again_then_freed(), Some(4);
+    object_and_killed_thread_in_line = object_and_killed_thread_in_line(), Some(3);
+    withdrawn_twice = withdrawn_twice(), None;
+    object_and_thread_two_grants_withdraw = object_and_thread_two_grants_withdraw(), Some(3);
+}
+stops! {
+    gate_dropped_with_an_object_enrolled = gate_dropped(),
+        "O4: a gate went away while something waited for it";
+    object_enrolled_twice = enrolled_twice(), "O2: a node was enrolled twice";
+    object_withdrawn_from_the_wrong_gate = wrong_gate(),
+        "O4: a node waits at another address than this gate's";
+    gate_moved_with_a_node_in_it = gate_moved(false),
+        "O4: a node waits at another address than this gate's";
+    gate_moved_and_then_withdrawn_from = gate_moved(true),
+        "O4: a node waits at another address than this gate's";
+    gate_replaced_with_a_node_in_it = gate_replaced(true),
+        "O4: a node isn't in this gate's queue";
+    gate_replaced_and_checked = gate_replaced(false),
+        "O4: a node isn't in this gate's queue";
+    object_requeued = requeued(false), "an object can't be moved to another gate";
+    object_requeued_reversed = requeued(true), "an object can't be moved to another gate";
+}
+
+type Bag = Tokens<false>;
+/// Takes one token at a time, `turns` times, and says what became of them.
+struct Taker<const ONE: bool> {
+    bag: G<Bag, ONE>,
+    node: Node<Bag, ObjectL, Loom<ONE>>,
+    turns: AtomicU32,
+    log: Arc<Log>,
+}
+#[derive(Default)]
+struct Log {
+    got: AtomicU32,
+    calls: AtomicU32,
+}
+impl<const ONE: bool> Taker<ONE> {
+    fn new(bag: &G<Bag, ONE>, turns: u32) -> (Ref<Self>, Arc<Log>) {
+        let log = Arc::new(Log::default());
+        let taker = Taker {
+            bag: bag.clone(),
+            node: Node::new(),
+            turns: AtomicU32::new(turns),
+            log: log.clone(),
+        };
+        (Ref::new(taker), log)
+    }
+    fn enrol<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
+        this.bag.enrol(at, this, |t: &Self| &t.node, 1)
+    }
+    fn withdraw(&self) -> Option<u32> {
+        self.bag.withdraw(&mut top(), &self.node)
+    }
+}
+impl<const ONE: bool> Observer<Bag> for Taker<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: u32) {
+        no_lock_is_held("O5: `granted` runs");
+        this.log.got.fetch_add(got, SeqCst);
+        this.log.calls.fetch_add(1, SeqCst);
+        if this.turns.fetch_sub(1, SeqCst) > 1 {
+            Self::enrol(this, at)
+        }
+    }
+}
+impl Log {
+    fn got(&self) -> u32 {
+        self.got.load(SeqCst)
+    }
+    fn calls(&self) -> u32 {
+        self.calls.load(SeqCst)
+    }
+}
+
+/// O1, O3: two changes on two CPUs, and an object that wants one.
+fn granted_once<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    add(&bag);
+    join(t);
+    assert_eq!(
+        (log.calls(), log.got(), left(&bag)),
+        (1, 1, 1),
+        "O1: not granted once"
+    );
+}
+/// O1: a withdraw at any moment around the grant, and around the errand. One of them has the result.
+fn withdrawn_while_granted<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    let back = taker.withdraw();
+    join(t);
+    assert!(
+        log.calls() == 0 || back.is_none(),
+        "O1: a result was handed over twice"
+    );
+    let all = back.unwrap_or(0) + log.got() + left(&bag);
+    assert_eq!(all, 1, "O1: a token was lost or made up");
+    assert_eq!(taker.withdraw(), None, "O1: a result came out of nothing");
+}
+/// O3: withdrawn while the errand is on another CPU's list, then enrolled and granted again before it
+/// has run.
+fn withdrawn_from_another_cpus_list<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    if let Some(back) = taker.withdraw() {
+        assert_eq!(back, 1);
+        Taker::enrol(&taker, &mut top());
+        add(&bag);
+        join(t);
+        assert_eq!(
+            (log.calls(), log.got(), left(&bag)),
+            (1, 1, 0),
+            "O1: the second grant"
+        );
+    } else {
+        join(t);
+        assert_eq!(log.got() + left(&bag), 1, "O1: a token was lost or made up");
+    }
+}
+/// O2: after a withdraw, the caller lets go of the object. Its errand may still be on a list.
+fn withdrawn_and_dropped<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    let back = taker.withdraw();
+    drop(taker);
+    drain();
+    join(t);
+    assert_eq!(back.unwrap_or(0) + log.got() + left(&bag), 1);
+}
+/// O1: it waits again from inside `granted`. The two calls may overlap.
+fn enrols_again_from_granted<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 2);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    add(&bag);
+    join(t);
+    assert_eq!(
+        (log.calls(), log.got(), left(&bag)),
+        (2, 2, 0),
+        "O1: a grant was lost"
+    );
+}
+/// O2: nobody but the node holds the object.
+fn kept_alive_while_enrolled<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 2);
+    Taker::enrol(&taker, &mut top());
+    drop(taker);
+    drain();
+    let t = go!([bag] add(&bag));
+    add(&bag);
+    join(t);
+    assert_eq!(log.calls(), 2);
+}
+/// O2: the last other reference goes at any moment around the grant.
+fn dropped_during_a_grant<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    drop(taker);
+    drain();
+    join(t);
+    assert_eq!(log.calls(), 1);
+}
+/// O6: it enrols just as the token comes.
+fn enrols_as_it_becomes_ready<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    let t = go!([bag] add(&bag));
+    Taker::enrol(&taker, &mut top());
+    join(t);
+    assert_eq!(
+        (log.calls(), left(&bag)),
+        (1, 0),
+        "O6: a ready gate was missed"
+    );
+}
+/// O6: an object and a thread wait for one gate. Each gets one token.
+fn beside_a_thread<const ONE: bool>() {
+    let (w, bag) = (World::<ONE>::new(), gate(Tokens(0)));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let sleeper = go!([w, bag] bag.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    let t = go!([bag] add(&bag));
+    add(&bag);
+    assert_eq!(join(sleeper), 1);
+    join(t);
+    assert_eq!((log.calls(), left(&bag)), (1, 0));
+}
+
+/// Wants two at once, in a FIFO gate.
+struct Big<const ONE: bool> {
+    node: Node<Tokens<true>, ObjectL, Loom<ONE>>,
+    log: Arc<Log>,
+}
+impl<const ONE: bool> Observer<Tokens<true>> for Big<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, got: u32) {
+        this.log.got.fetch_add(got, SeqCst);
+    }
+}
+/// O6: the object is first in line, and gives up. The thread behind it goes.
+fn first_in_line<const ONE: bool>() {
+    let (w, bag) = (World::<ONE>::new(), gate(Tokens::<true>(0)));
+    let log = Arc::new(Log::default());
+    let big = Ref::new(Big::<ONE> {
+        node: Node::new(),
+        log: log.clone(),
+    });
+    bag.enrol(&mut top(), &big, |b: &Big<ONE>| &b.node, 2);
+    let small = go!([w, bag] bag.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    let t = go!([bag] add(&bag));
+    let back = bag.withdraw(&mut top(), &big.node);
+    assert_eq!(back, None, "it was one short");
+    assert_eq!(join(small), 1);
+    join(t);
+    assert_eq!((log.got(), left(&bag)), (0, 0));
+}
+
+/// Waits for up to two events in turn, with one node. It doesn't keep their gates.
+struct Loner<const ONE: bool> {
+    node: Node<Event, ObjectL, Loom<ONE>>,
+    next: Option<G<Event, ONE>>,
+    log: Arc<Log>,
+}
+impl<const ONE: bool> Loner<ONE> {
+    fn new(next: Option<G<Event, ONE>>) -> (Ref<Self>, Arc<Log>) {
+        let log = Arc::new(Log::default());
+        (
+            Ref::new(Loner {
+                node: Node::new(),
+                next,
+                log: log.clone(),
+            }),
+            log,
+        )
+    }
+}
+impl<const ONE: bool> Observer<Event> for Loner<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: u32) {
+        this.log.got.fetch_add(got, SeqCst);
+        if this.log.calls.fetch_add(1, SeqCst) == 0
+            && let Some(next) = &this.next
+        {
+            next.enrol(at, this, |l: &Self| &l.node, ())
+        }
+    }
+}
+fn open<const ONE: bool>(g: &G<Event, ONE>, n: u32) {
+    g.with(&mut top(), |e, _| e.0 = Some(n))
+}
+/// O4: after the withdraw nobody waits for the gate, so it goes. The errand is still on a list.
+fn gate_dropped_after_the_grant<const ONE: bool>() {
+    let g = gate(Event(None));
+    let (loner, log) = Loner::<ONE>::new(None);
+    g.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
+    let granter = g.clone();
+    let t = loom::thread::spawn(move || {
+        cpu(|| {
+            open(&granter, 1);
+            drop(granter)
+        })
+    });
+    let back = g.withdraw(&mut top(), &loner.node);
+    drop(g);
+    join(t);
+    assert!(back.is_none() || log.calls() == 0);
+}
+/// One node, two gates, one after the other.
+fn moves_between_gates<const ONE: bool>() {
+    let (a, b) = (gate(Event(None)), gate(Event(None)));
+    let (loner, log) = Loner::<ONE>::new(Some(b.clone()));
+    a.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
+    let t = go!([a] open(&a, 1));
+    open(&b, 2);
+    join(t);
+    assert_eq!((log.calls(), log.got()), (2, 3));
+}
+
+/// A timer that isn't a wait. It keeps its owner until it fires, or is cancelled.
+struct Alarm<const ONE: bool> {
+    node: Node<Clock, TimerL, Loom<ONE>>,
+    log: Arc<Log>,
+}
+impl<const ONE: bool> Observer<Clock> for Alarm<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
+        this.log.calls.fetch_add(1, SeqCst);
+    }
+}
+/// O1: cancelled as it fires, then set again for later.
+fn timer<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let log = Arc::new(Log::default());
+    let alarm = Ref::new(Alarm::<ONE> {
+        node: Node::new(),
+        log: log.clone(),
+    });
+    let set = |t| {
+        w.clock(0)
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(t))
+    };
+    set(5);
+    let t = go!([w] w.tick());
+    let cancelled = w.clock(0).withdraw(&mut top(), &alarm.node).is_some();
+    set(9);
+    join(t);
+    let early = log.calls();
+    assert!(
+        early <= 1 && !(cancelled && early == 1),
+        "O1: it fired, and was cancelled"
+    );
+    w.clock(0).tick(&mut top(), Instant(9));
+    drain();
+    assert_eq!(log.calls(), early + 1, "O1: the second timer");
+}
+
+/// As a personality would write a timer: what it is set to is under a lock of its own.
+struct Timer<const ONE: bool> {
+    node: Node<Clock, TimerL, Loom<ONE>>,
+    set: Locked<Setting, MembersL, Loom<ONE>>,
+    /// The hardware's.
+    now: AtomicU32,
+}
+#[derive(Default)]
+struct Setting {
+    when: Option<u32>,
+    fired: std::vec::Vec<u32>,
+}
+impl Law for Setting {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<const ONE: bool> Observer<Clock> for Timer<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
+        this.set.with(at, |s, _| {
+            let now = this.now.load(SeqCst);
+            if s.when.is_some_and(|w| now >= w) || wrong!(TrustsALateCall) {
+                s.fired.extend(s.when.take())
+            }
+        })
+    }
+}
+/// It is set to 9 just as it fires for 5. The call for 5 may come after that, though the withdraw
+/// returned nothing.
+fn timer_set_again<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let timer = Ref::new(Timer::<ONE> {
+        node: Node::new(),
+        set: Locked::new(Setting::default()),
+        now: AtomicU32::new(0),
+    });
+    let set = |when| {
+        timer.set.with(&mut top(), |s, at| {
+            let _ = w.clock(0).withdraw(at, &timer.node);
+            s.when = Some(when);
+            let when = Instant(when as u64);
+            w.clock(0).enrol(at, &timer, |t: &Timer<ONE>| &t.node, when)
+        })
+    };
+    let time = |timer: &Timer<ONE>, w: &World<ONE>, now| {
+        timer.now.store(now, SeqCst);
+        w.clock(0).tick(&mut top(), Instant(now as u64));
+        drain()
+    };
+    set(5);
+    let t = go!([w, timer] time(&timer, &w, 5));
+    set(9);
+    join(t);
+    let early = timer.set.with(&mut top(), |s, _| s.fired.clone());
+    assert!(early.is_empty() || early == [5], "it fired at 5 for 9");
+    time(&timer, &w, 9);
+    let last = timer.set.with(&mut top(), |s, _| s.fired.pop());
+    assert_eq!(last, Some(9));
+}
+
+/// The alarm is set for the earliest deadline that is left, not for the oldest wait.
+fn clock_says_what_is_next<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let _alarms = [9, 5].map(|t| {
+        let alarm = Ref::new(Alarm::<ONE> {
+            node: Node::new(),
+            log: Arc::default(),
+        });
+        w.clock(0)
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(t));
+        alarm
+    });
+    let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Instant(now)));
+    assert_eq!(next, [Some(Instant(5)), Some(Instant(9)), None]);
+}
+/// A clock never goes back: a timer set for a time already passed fires immediately.
+fn clock_never_goes_back<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let log = Arc::new(Log::default());
+    let alarm = Ref::new(Alarm::<ONE> {
+        node: Node::new(),
+        log: log.clone(),
+    });
+    w.clock(0).tick(&mut top(), Instant(5));
+    w.clock(0).tick(&mut top(), Instant(3));
+    w.clock(0)
+        .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(4));
+    drain();
+    assert_eq!(log.calls(), 1, "the clock went backwards");
+}
+
+/// Passes on what it gets.
+struct Link<const ONE: bool> {
+    from: G<Bag, ONE>,
+    to: G<Bag, ONE>,
+    node: Node<Bag, ObjectL, Loom<ONE>>,
+}
+impl<const ONE: bool> Observer<Bag> for Link<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: u32) {
+        this.to.with(at, |t, _| t.0 += got);
+        this.from.enrol(at, this, |l: &Self| &l.node, 1);
+    }
+}
+impl<const ONE: bool> Link<ONE> {
+    fn new(from: &G<Bag, ONE>, to: &G<Bag, ONE>) -> Ref<Self> {
+        let link = Ref::new(Link {
+            from: from.clone(),
+            to: to.clone(),
+            node: Node::new(),
+        });
+        from.enrol(&mut top(), &link, |l: &Self| &l.node, 1);
+        link
+    }
+    fn end(&self) {
+        assert_eq!(self.from.withdraw(&mut top(), &self.node), None);
+    }
+}
+/// O3: several errands on one list, and each waits again while the list runs.
+fn in_a_row<const ONE: bool>() {
+    let (a, b) = (gate(Tokens(0)), gate(Tokens(0)));
+    let links = [Link::<ONE>::new(&a, &b), Link::new(&a, &b)];
+    let t = go!([a] a.with(&mut top(), |t, _| t.0 += 2));
+    a.with(&mut top(), |t, _| t.0 += 1);
+    join(t);
+    assert_eq!((left(&a), left(&b)), (0, 3), "O3: an errand was lost");
+    links.iter().for_each(|l| l.end());
+}
+/// O7: a CPU's clock ticks while it is idle. That grants an object, whose errand grants another,
+/// which wakes a thread. All of it is done before the CPU is idle again.
+fn before_idle<const ONE: bool>() {
+    let (w, a, b, c) = (
+        World::<ONE>::new(),
+        gate(Tokens(0)),
+        gate(Tokens(0)),
+        gate(Tokens(0)),
+    );
+    let links = [Link::<ONE>::new(&a, &b), Link::new(&b, &c)];
+    let sleeper = go!([w, c] c.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    let idle = go!([a] {
+        // The interrupt.
+        add(&a);
+        // Then it runs its list once, and sleeps. `cpu` would do so too, but only at the very end.
+        drain();
+        loom::thread::yield_now()
+    });
+    assert_eq!(join(sleeper), 1);
+    join(idle);
+    links.iter().for_each(|l| l.end());
+}
+
+/// Two CPUs grant it, while a third withdraws it and enrols it again. It waits twice by itself.
+fn on_three_cpus<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 2);
+    Taker::enrol(&taker, &mut top());
+    let t = [0, 1].map(|_| go!([bag] add(&bag)));
+    let first = taker.withdraw();
+    if first.is_some() {
+        Taker::enrol(&taker, &mut top())
+    }
+    let _ = t.map(join);
+    let last = taker.withdraw();
+    assert_eq!(last, None, "O1: everything was drained");
+    let all = first.unwrap_or(0) + log.got() + left(&bag);
+    assert_eq!(all, 2, "O1: a token was lost or made up");
+    // It was free at the first withdraw, or else it waited to the end.
+    assert_eq!(log.calls(), log.got());
+}
+
+/// O4: the object still waits for it. Nothing keeps a gate for an object, so the kernel stops.
+fn gate_dropped<const ONE: bool>() {
+    let g = gate(Event(None));
+    let (loner, _) = Loner::<ONE>::new(None);
+    g.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
+    drop(g)
+}
+/// O4: safe code can move a gate that it owns. The queue moves with it, so a grant still works (and
+/// the queue check alone keeps `withdraw`/`check` memory-safe). As a rule, we still stop because
+/// the node's saved address no longer matches.
+fn gate_moved<const ONE: bool>(withdraw: bool) {
+    let g = Grave::new(Gate::<Bag, ObjectL, Loom<ONE>>::new(Tokens(0)));
+    let nodes = [(); 2].map(|_| Ref::new(Still::<ONE>(Node::new())));
+    for n in &nodes {
+        g.enrol(&mut top(), n, |s: &Still<ONE>| &s.0, 1)
+    }
+    let g = g.moved();
+    g.with(&mut top(), |t, _| t.0 = 1);
+    let mut out = std::string::String::new();
+    let first = g.check(&mut top(), &nodes[0].0, &mut out);
+    assert_eq!(first, Waits::Overlooked, "it has its token");
+    if withdraw {
+        let _ = g.withdraw(&mut top(), &nodes[1].0);
+    } else {
+        let _ = g.check(&mut top(), &nodes[1].0, &mut out);
+    }
+    // Reached only when a planted mistake skips the address check.
+    g.with(&mut top(), |t, _| t.0 = 1);
+    drain();
+}
+/// O4: safe code can replace or swap a gate at the same address. The node's saved address still
+/// matches, so both `withdraw` and `check` must look for the node in this gate's own queue.
+fn gate_replaced<const ONE: bool>(withdraw: bool) {
+    let mut g = Gate::<Bag, ObjectL, Loom<ONE>>::new(Tokens(0));
+    let nodes = [(); 3].map(|_| Ref::new(Still::<ONE>(Node::new())));
+    for n in &nodes {
+        g.enrol(&mut top(), n, |s: &Still<ONE>| &s.0, 1)
+    }
+    let other = Ref::new(Still::<ONE>(Node::new()));
+    let replacement = Gate::new(Tokens(0));
+    replacement.enrol(&mut top(), &other, |s: &Still<ONE>| &s.0, 1);
+    let old = std::mem::replace(&mut g, replacement);
+    let mut out = std::string::String::new();
+    if withdraw {
+        let _ = g.withdraw(&mut top(), &nodes[1].0);
+    } else {
+        let _ = g.check(&mut top(), &nodes[1].0, &mut out);
+    }
+    // Reached only when a planted mistake skips the queue check.
+    g.with(&mut top(), |t, _| t.0 = 1);
+    old.with(&mut top(), |t, _| t.0 = 3);
+    drain();
+}
+/// It does nothing with what it gets.
+struct Still<const ONE: bool>(Node<Bag, ObjectL, Loom<ONE>>);
+impl<const ONE: bool> Observer<Bag> for Still<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, _: &mut At<'_, Drain>, _: u32) {}
+}
+fn enrolled_twice<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, _) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    Taker::enrol(&taker, &mut top());
+}
+fn wrong_gate<const ONE: bool>() {
+    let (a, b) = (gate(Event(None)), gate(Event(None)));
+    let (loner, _) = Loner::<ONE>::new(None);
+    a.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
+    b.withdraw(&mut top(), &loner.node);
+}
+fn requeued<const ONE: bool>(reversed: bool) {
+    let (a, b) = if reversed {
+        let b = gate(Tokens(0));
+        let a = gate(Tokens(0));
+        (a, b)
+    } else {
+        (gate(Tokens(0)), gate(Tokens(0)))
+    };
+    let (_taker, _) = Taker::<ONE>::new(&a, 1);
+    Taker::enrol(&_taker, &mut top());
+    // SAFETY: both outlive the call.
+    let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
+        unsafe { (&*std::ptr::from_ref(&**a), &*std::ptr::from_ref(&**b)) };
+    let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |n| Some(*n), |_| ());
+}
+
+/// Waits for what its gate can't see.
+struct Blind<const ONE: bool> {
+    node: Node<Peeks, ObjectL, Loom<ONE>>,
+}
+impl<const ONE: bool> Observer<Peeks> for Blind<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {}
+}
+/// Asking is safe while another CPU grants it, though the answer may be old by then.
+fn checked_at_any_moment<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    let mut out = std::string::String::new();
+    let waits = bag.check(&mut top(), &taker.node, &mut out);
+    let said = match waits {
+        Waits::Rightly => "tokens (1)",
+        Waits::Overlooked => "nothing: it was granted, and it never ran",
+        Waits::No => "",
+    };
+    assert_eq!(out, said);
+    join(t);
+    assert_eq!(log.calls(), 1);
+}
+/// O8, and what the idle check says of each stage.
+fn idle_check<const ONE: bool>() {
+    let flag = Arc::new(AtomicU32::new(0));
+    let g = gate::<_, ONE>(Peeks(flag.clone()));
+    let blind = Ref::new(Blind::<ONE> { node: Node::new() });
+    let check = || {
+        let mut out = std::string::String::new();
+        let waits = g.check(&mut top(), &blind.node, &mut out);
+        (waits, out, enrolled_here())
+    };
+    assert_eq!(check(), (Waits::No, "".into(), 0));
+    g.enrol(&mut top(), &blind, |b: &Blind<ONE>| &b.node, "at it");
+    assert_eq!(check(), (Waits::Rightly, "a peek (\"at it\")".into(), 1));
+    flag.store(1, SeqCst);
+    let text = "a peek (\"at it\"), which is there";
+    assert_eq!(check(), (Waits::Overlooked, text.into(), 1));
+    g.with(&mut top(), |_, _| ());
+    let text = "nothing: it was granted, and it never ran";
+    assert_eq!(check(), (Waits::Overlooked, text.into(), 0));
+    assert!(g.withdraw(&mut top(), &blind.node).is_some());
+    assert_eq!(check(), (Waits::No, "".into(), 0));
+    drain();
+    assert_eq!(check(), (Waits::No, "".into(), 0));
+}
+
+struct Put<const ONE: bool> {
+    node: Node<Pass, ObjectL, Loom<ONE>>,
+}
+impl<const ONE: bool> Observer<Pass> for Put<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {}
+}
+/// `two_passes`, but the second waiter is an object. What it takes lets the thread before it go.
+fn object_lets_an_earlier_waiter_go<const ONE: bool>() {
+    let (w, g) = (
+        World::<ONE>::new(),
+        gate(Pass {
+            full: true,
+            flag: false,
+        }),
+    );
+    let writer = go!([w, g] g.wait(&mut top(), &w.me(0), false, FOREVER).unwrap());
+    while !mistake::story()
+        .iter()
+        .any(|(who, did)| *did == "parks" && *who == "ThreadId(1)")
+    {
+        loom::thread::yield_now()
+    }
+    let reader = Ref::new(Put::<ONE> { node: Node::new() });
+    g.enrol(&mut top(), &reader, |p: &Put<ONE>| &p.node, true);
+    g.with(&mut top(), |s, _| s.flag = true);
+    join(writer);
+}
+
+struct Hop<const ONE: bool> {
+    node: Node<Event, ObjectL, Loom<ONE>>,
+    got: Arc<AtomicU32>,
+    calls: Arc<AtomicU32>,
+}
+impl<const ONE: bool> Observer<Event> for Hop<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, got: u32) {
+        no_lock_is_held("`granted` runs");
+        this.got.fetch_add(got, SeqCst);
+        this.calls.fetch_add(1, SeqCst);
+    }
+}
+fn hop<const ONE: bool>() -> (Ref<Hop<ONE>>, Arc<AtomicU32>, Arc<AtomicU32>) {
+    let (got, calls) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    (
+        Ref::new(Hop {
+            node: Node::new(),
+            got: got.clone(),
+            calls: calls.clone(),
+        }),
+        got,
+        calls,
+    )
+}
+/// Its errand is on one CPU's list. It is withdrawn, joins another gate, and a third CPU grants it
+/// there.
+fn again_at_another_gate<const ONE: bool>() {
+    let (a, b) = (gate(Event(None)), gate(Event(None)));
+    let (h, got, calls) = hop::<ONE>();
+    a.enrol(&mut top(), &h, |h: &Hop<ONE>| &h.node, ());
+    let t = go!([a] a.with(&mut top(), |e, _| e.0 = Some(1)));
+    let u = go!([b] b.with(&mut top(), |e, _| e.0 = Some(2)));
+    let back = a.withdraw(&mut top(), &h.node);
+    // After a withdraw the node waits for nothing, whatever it returned.
+    b.enrol(&mut top(), &h, |h: &Hop<ONE>| &h.node, ());
+    join(t);
+    join(u);
+    let _ = b.withdraw(&mut top(), &h.node);
+    let (n, c) = (got.load(SeqCst), calls.load(SeqCst));
+    match back {
+        Some(1) => assert_eq!((n, c), (2, 1), "O1: the second gate's result"),
+        None => assert!(matches!((n, c), (2, 1) | (3, 2)), "O1: {n} in {c}"),
+        _ => panic!(),
+    }
+}
+/// As above, but nobody else keeps the object: the errand on the first CPU's list frees it,
+/// perhaps while the third CPU is still granting.
+fn again_then_freed<const ONE: bool>() {
+    let (a, b) = (gate(Event(None)), gate(Event(None)));
+    let (h, _, calls) = hop::<ONE>();
+    a.enrol(&mut top(), &h, |h: &Hop<ONE>| &h.node, ());
+    let t = go!([a] a.with(&mut top(), |e, _| e.0 = Some(1)));
+    let back = a.withdraw(&mut top(), &h.node);
+    b.enrol(&mut top(), &h, |h: &Hop<ONE>| &h.node, ());
+    drop(h);
+    drain();
+    let u = go!([b] b.with(&mut top(), |e, _| e.0 = Some(2)));
+    join(t);
+    join(u);
+    // The late call for the first gate is allowed only if nothing came back.
+    let c = calls.load(SeqCst);
+    assert!(
+        if back.is_some() {
+            c == 1
+        } else {
+            c == 1 || c == 2
+        },
+        "{c}"
+    );
+}
+struct Wants<const ONE: bool> {
+    node: Node<Tokens<true>, ObjectL, Loom<ONE>>,
+    got: Arc<AtomicU32>,
+}
+impl<const ONE: bool> Observer<Tokens<true>> for Wants<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, got: u32) {
+        this.got.fetch_add(got, SeqCst);
+    }
+}
+/// First in line: a thread that wants two and is killed. Behind it an object that wants one.
+fn object_and_killed_thread_in_line<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<true>(0)));
+    let got = Arc::new(AtomicU32::new(0));
+    let o = Ref::new(Wants::<ONE> {
+        node: Node::new(),
+        got: got.clone(),
+    });
+    let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).is_ok());
+    let k = go!([w] w.kill(0));
+    g.enrol(&mut top(), &o, |o: &Wants<ONE>| &o.node, 1);
+    add(&g);
+    assert!(!join(big));
+    join(k);
+    assert_eq!(
+        (got.load(SeqCst), left(&g)),
+        (1, 0),
+        "O6: the object behind was forgotten"
+    );
+}
+struct One<const ONE: bool> {
+    node: Node<Tokens<false>, ObjectL, Loom<ONE>>,
+    got: Arc<AtomicU32>,
+}
+impl<const ONE: bool> Observer<Tokens<false>> for One<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, got: u32) {
+        this.got.fetch_add(got, SeqCst);
+    }
+}
+/// `Again` to `Withdrawn`: its errand is on another CPU's list through two withdraws. Then a third
+/// wait.
+fn withdrawn_twice<const ONE: bool>() {
+    let g = gate(Tokens::<false>(0));
+    let got = Arc::new(AtomicU32::new(0));
+    let o = Ref::new(One::<ONE> {
+        node: Node::new(),
+        got: got.clone(),
+    });
+    let enrol = || g.enrol(&mut top(), &o, |o: &One<ONE>| &o.node, 1);
+    enrol();
+    let t = go!([g] add(&g));
+    let mut back = g.withdraw(&mut top(), &o.node).unwrap_or(0);
+    enrol();
+    back += g.withdraw(&mut top(), &o.node).unwrap_or(0);
+    enrol();
+    add(&g);
+    join(t);
+    drain();
+    if let Some(n) = g.withdraw(&mut top(), &o.node) {
+        back += n;
+    }
+    assert_eq!(
+        back + got.load(SeqCst) + left(&g),
+        2,
+        "O1: a token was lost or made up"
+    );
+}
+/// A thread and an object on one gate, two grants, and the object is withdrawn meanwhile.
+fn object_and_thread_two_grants_withdraw<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let got = Arc::new(AtomicU32::new(0));
+    let o = Ref::new(One::<ONE> {
+        node: Node::new(),
+        got: got.clone(),
+    });
+    g.enrol(&mut top(), &o, |o: &One<ONE>| &o.node, 1);
+    let t = go!([w, g] g.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    let a = go!([g] g.with(&mut top(), |s, _| s.0 += 2));
+    let back = g.withdraw(&mut top(), &o.node).unwrap_or(0);
+    assert_eq!(join(t), 1, "the thread was overlooked");
+    join(a);
+    assert_eq!(1 + back + got.load(SeqCst) + left(&g), 2, "I4");
+}

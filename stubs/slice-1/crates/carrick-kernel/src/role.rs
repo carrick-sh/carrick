@@ -1,0 +1,86 @@
+//! What a personality supplies. Each thread and each process carries its own object, so two kinds
+//! run side by side, and there is no "which kind" to ask.
+use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
+use carrick_arch::{Access, UserFault, UserVa};
+use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys};
+use carrick_sync::{Alerts, At, Top};
+use carrick_wire::{End, PersonalityName, StartError};
+
+pub trait ThreadRole<S: Sys>: Send + Sync {
+    /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
+    fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16);
+    /// Fix it, or arrange for the program to hear of it.
+    fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble);
+    /// These alerts were posted, and have been cleared. Look at your own state.
+    fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts);
+    fn ending(&self, cx: &mut Exiting<'_, S>);
+}
+
+pub trait ProcessRole<S: Sys>: Send + Sync {
+    /// Runs once, on the last thread out.
+    fn ending(&self, cx: &mut LastOut<'_, S>, end: End);
+    /// A polite request, from the embedder or from a process of another kind.
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask);
+    /// How good a victim it is when memory runs out. 0 is the last to go.
+    fn oom_weight(&self) -> u8;
+    /// Checks the personality's own laws while every CPU is idle.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
+    fn describe(&self, out: &mut StallReport);
+}
+
+pub trait Personality<S: Sys>: Send + Sync {
+    fn name(&self) -> PersonalityName;
+    /// It lives as long as the machine, so its pools and tables do too.
+    fn admit(&'static self, at: &mut At<'_, Top>, what: &Launch<S>)
+    -> Result<Roles<S>, StartError>;
+    /// Runs on the new process's first thread, which then enters user mode.
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
+}
+
+/// The personalities in one kernel file.
+pub struct Kinds<S: Sys> {
+    kinds: Array<&'static dyn Personality<S>, S>,
+}
+impl<S: Sys> Kinds<S> {
+    pub(crate) fn new() -> Kinds<S> {
+        Kinds { kinds: Array::new() }
+    }
+    /// Keeps it for ever.
+    pub fn add<P: Personality<S> + 'static>(
+        &mut self,
+        at: &mut At<'_, Top>,
+        p: P,
+    ) -> Result<(), NoMemory> {
+        self.kinds.reserve(at, 1)?;
+        let p: &'static dyn Personality<S> = S::memory().keep(at, p)?;
+        self.kinds.push(p).or(Err(NoMemory))
+    }
+}
+
+pub struct Launch<S: Sys> {
+    pub personality: PersonalityName,
+    /// Only the personality reads it.
+    pub payload: Bytes<S>,
+    pub stdio: [Option<Ref<Stream<S>>>; 3],
+}
+/// A new process, and its first thread.
+pub struct Roles<S: Sys> {
+    pub process: Ref<dyn ProcessRole<S>>,
+    pub thread: Ref<dyn ThreadRole<S>>,
+}
+
+/// A fault that the core couldn't resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Nothing is mapped there, or the mapping doesn't allow it.
+    Memory {
+        va: UserVa,
+        access: Access,
+    },
+    Cpu(UserFault),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Interrupt,
+    Finish,
+}

@@ -1,0 +1,1059 @@
+//! Threads that wait. The first 25 come from the prototype (#4403).
+use super::{platform::*, scenarios};
+use crate::{mistake::did, *};
+use loom::sync::atomic::AtomicU32;
+use std::{
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicU32 as Plain,
+            Ordering::{Relaxed, SeqCst},
+        },
+    },
+};
+
+scenarios! {
+    timeout = timeout(), None;
+    next_wait = next_wait(), None;
+    kill = kill(), Some(4);
+    signal = signal(), Some(4);
+    stop_continue = stop_then(false, false), Some(3);
+    stop_kill = stop_then(true, false), Some(3);
+    stop_race = stop_then(false, true), Some(3);
+    wake_one = wake_one(), None;
+    wake_all = wake_all(), Some(3);
+    futex = futex(FOREVER), None;
+    futex_deadline = futex(SOON), None;
+    requeue_timed_out = requeue_timed_out(false), Some(4);
+    requeue_timed_out_reversed = requeue_timed_out(true), Some(4);
+    requeue_deadline = requeue_deadline(false), Some(4);
+    requeue_deadline_reversed = requeue_deadline(true), Some(4);
+    requeue_same_gate = requeue_same_gate(), Some(4);
+    requeues_cross = requeues_cross(false), Some(3);
+    requeues_cross_reversed = requeues_cross(true), Some(3);
+    requeue_addresses_flip = requeue_addresses_flip(), Some(3);
+    any = any(), None;
+    any_kill = any_kill(), None;
+    any_ready_and_signalled = any_ready_and_signalled(), None;
+    watch_used_again = watch_used_again(), None;
+    watch_used_again_other_wins = watch_used_again_other_wins(), None;
+    reply = reply(), None;
+    prompt = prompt(), Some(4);
+    fifo_quits = fifo_quits(), Some(4);
+    first_in_line_is_served_first = first_in_line_is_served_first(), Some(3);
+    served_in_order = served_in_order(), Some(3);
+    two_passes = two_passes(), None;
+    exec_exit = exec(false), None;
+    exec_exit_group = exec(true), Some(3);
+
+    user_mode = user_mode(), None;
+    alert_carries = alert_carries(), None;
+    refused_alert_carries = refused_alert_carries(false), None;
+    refused_any_alert_carries = refused_alert_carries(true), None;
+    alert_that_wakes_carries = alert_that_wakes_carries(), None;
+    kill_seen_by_alive_carries = kill_seen_by_alive_carries(), None;
+    attention_alone_carries = attention_alone_carries(), None;
+    kill_comes_first = kill_comes_first(), None;
+    two_posts_and_a_grant = two_posts_and_a_grant(), Some(3);
+    post_and_grant_under_outer = post_and_grant_under_outer(), Some(3);
+    any_requeue_kill_timer = any_requeue_kill_timer(false), Some(2);
+    any_requeue_kill_timer_reversed = any_requeue_kill_timer(true), Some(2);
+    clock_of_another_cpu = clock_of_another_cpu(), None;
+    thread_timer_moves_cpu = thread_timer_moves_cpu(), Some(3);
+    any_after_a_requeue = any_after_a_requeue(false), Some(3);
+    any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
+    idle_check = idle_check(), None;
+}
+
+// ---- things to wait for -------------------------------------------------------------------------
+
+/// A count. With `FIFO`, a waiter for two isn't overtaken by a waiter for one.
+pub struct Tokens<const FIFO: bool>(pub u32);
+impl<const FIFO: bool> State for Tokens<FIFO> {
+    type Want = u32;
+    type Got = u32;
+    const NAME: &'static str = "tokens";
+    const FIFO: bool = FIFO;
+    fn ready(&self, n: &u32) -> bool {
+        self.0 >= *n
+    }
+    fn take(&mut self, n: &u32) -> u32 {
+        self.0 -= n;
+        *n
+    }
+}
+
+/// Set once. Everybody goes.
+pub struct Event(pub Option<u32>);
+impl State for Event {
+    type Want = ();
+    type Got = u32;
+    const NAME: &'static str = "an event";
+    fn ready(&self, _: &()) -> bool {
+        self.0.is_some()
+    }
+    fn take(&mut self, _: &()) -> u32 {
+        self.0.unwrap()
+    }
+}
+impl Prompt for Event {}
+
+/// One futex hash bucket. A wake is a budget that lasts for one lock hold.
+#[derive(Default)]
+struct Bucket {
+    key: u32,
+    budget: u32,
+    woken: u32,
+    /// The end of a test: everybody goes.
+    open: bool,
+}
+impl State for Bucket {
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "a futex";
+    fn ready(&self, key: &u32) -> bool {
+        self.open || self.budget > 0 && self.key == *key
+    }
+    fn take(&mut self, _: &u32) {
+        self.budget -= !self.open as u32;
+        self.woken += 1;
+    }
+}
+impl Bucket {
+    fn arm(&mut self, key: u32, budget: u32) {
+        *self = Bucket {
+            key,
+            budget,
+            ..Bucket::default()
+        }
+    }
+    fn done(&mut self) -> u32 {
+        self.budget = 0;
+        self.woken
+    }
+}
+type Futex<const ONE: bool> = G<Bucket, ONE>;
+fn wake<const ONE: bool>(f: &Futex<ONE>, key: u32, n: u32) -> u32 {
+    f.pulse(&mut top(), |b| b.arm(key, n), Bucket::done)
+}
+fn gate_pair<const ONE: bool>(reversed: bool) -> (Futex<ONE>, Futex<ONE>) {
+    if reversed {
+        let g = gate(Bucket::default());
+        let f = gate(Bucket::default());
+        (f, g)
+    } else {
+        let f = gate(Bucket::default());
+        let g = gate(Bucket::default());
+        (f, g)
+    }
+}
+fn requeue<const ONE: bool>(from: &Futex<ONE>, a: u32, to: &Futex<ONE>, b: u32, n: u32) -> u32 {
+    // SAFETY: the scenario keeps both until every thread has stopped, which is all that is needed.
+    let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
+        unsafe { (&*std::ptr::from_ref(&***from), &*std::ptr::from_ref(&***to)) };
+    let pick = |k: &u32| (*k == a).then_some(b);
+    let r = from.pulse_and_requeue(to, &mut top(), n, |_| Ok::<_, ()>(()), pick, |_| ());
+    r.unwrap().1
+}
+
+/// One slot: a writer waits for it to be empty, a reader for the flag.
+pub struct Pass {
+    pub full: bool,
+    pub flag: bool,
+}
+impl State for Pass {
+    type Want = bool;
+    type Got = ();
+    const NAME: &'static str = "a pass";
+    fn ready(&self, reader: &bool) -> bool {
+        if *reader {
+            self.full && self.flag
+        } else {
+            !self.full
+        }
+    }
+    fn take(&mut self, reader: &bool) {
+        self.full = !*reader
+    }
+}
+
+/// The threads of a process (`core.md` 7.1), as far as exec needs them.
+struct Members {
+    count: u32,
+    ending: bool,
+}
+impl State for Members {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "the members";
+    fn ready(&self, _: &()) -> bool {
+        self.count == 1 && !self.ending
+    }
+    fn take(&mut self, _: &()) {}
+}
+
+/// Stop state of a process, and what its parent waits for (`core.md` 8, S10).
+#[derive(Default)]
+struct Job {
+    members: u32,
+    stopped: u32,
+    stop: bool,
+    killed: bool,
+    reported: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JobWant {
+    /// A stopped thread waits to go on.
+    Go,
+    /// The parent waits for "it stopped" (false) or "it ended" (true).
+    News,
+}
+impl State for Job {
+    type Want = JobWant;
+    type Got = bool;
+    const NAME: &'static str = "a job";
+    fn ready(&self, w: &JobWant) -> bool {
+        let all_stopped = self.stop && !self.killed && self.stopped == self.members;
+        match w {
+            JobWant::Go => !self.stop,
+            JobWant::News => self.members == 0 || all_stopped && !self.reported,
+        }
+    }
+    fn take(&mut self, w: &JobWant) -> bool {
+        match w {
+            JobWant::Go => self.stopped -= 1,
+            JobWant::News => self.reported = self.members != 0,
+        }
+        self.members == 0
+    }
+}
+
+pub const FOREVER: Until = Until {
+    deadline: None,
+    accept: Alerts::NONE,
+};
+pub const SOON: Until = Until {
+    deadline: Some(Instant(5)),
+    accept: Alerts::NONE,
+};
+const SIG: Alert = Alert::new(1);
+const LISTEN: Until = Until {
+    deadline: None,
+    accept: Alerts::NONE.with(SIG),
+};
+
+impl<const ONE: bool> World<ONE> {
+    pub fn kill(&self, i: usize) {
+        self.word[i].kill(&mut top())
+    }
+    fn signal(&self, i: usize) {
+        self.word[i].post(&mut top(), SIG)
+    }
+}
+/// One more token.
+pub fn add<const FIFO: bool, const ONE: bool>(g: &G<Tokens<FIFO>, ONE>) {
+    g.with(&mut top(), |s, _| s.0 += 1)
+}
+pub fn left<const FIFO: bool, const ONE: bool>(g: &G<Tokens<FIFO>, ONE>) -> u32 {
+    g.with(&mut top(), |s, _| s.0)
+}
+
+// ---- from the prototype -------------------------------------------------------------------------
+
+/// A grant against a deadline. The token is either returned or still there.
+fn timeout<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] g.wait(&mut top(), &w.me(0), 1, SOON));
+    let c = go!([w] w.tick());
+    add(&g);
+    let got = match join(t) {
+        Ok(n) => n,
+        Err(Ended::TimedOut) => 0,
+        Err(e) => panic!("{e:?}"),
+    };
+    join(c);
+    assert_eq!(got + left(&g), 1, "I4: a token was lost or made up");
+}
+/// The same, and then a second wait that has no deadline.
+fn next_wait<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] {
+        let _ = g.wait(&mut top(), &w.me(0), 1, SOON);
+        g.wait(&mut top(), &w.me(0), 1, FOREVER)
+    });
+    let c = go!([w] w.tick());
+    add(&g);
+    add(&g);
+    assert_eq!(join(t).unwrap(), 1);
+    join(c);
+}
+/// A grant against a kill. After the kill no wait succeeds by sleeping.
+fn kill<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] {
+        let mut got = 0;
+        loop {
+            match g.wait(&mut top(), &w.me(0), 1, FOREVER) {
+                Ok(n) => got += n,
+                Err(Ended::Killed(_)) => break got,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    });
+    let k = go!([w] w.kill(0));
+    add(&g);
+    let got = join(t);
+    join(k);
+    assert_eq!(got + left(&g), 1, "I4: a token was lost or made up");
+}
+/// S3: a signal with a handler, and one that turns out to be nothing. The handler must run.
+fn signal<const ONE: bool>() {
+    let (w, pipe) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let pending = gate::<_, ONE>(Tokens::<false>(0));
+    let t = go!([w, pipe, pending] loop {
+        match pipe.wait(&mut top(), &w.me(0), 1, LISTEN) {
+            Err(Ended::Attention(_)) => {
+                let look = || pending.try_now(&mut top(), &1).is_some();
+                let early = wrong!(LooksThenClears) && look();
+                w.word[0].take_attention();
+                if early || !wrong!(LooksThenClears) && look() {
+                    break; // EINTR, and the handler runs
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+    let nothing = go!([w] w.signal(0));
+    add(&pending);
+    w.signal(0);
+    join(t);
+    join(nothing);
+}
+/// S10: a process of two threads is stopped, then continued or killed, while its parent waits.
+/// One thread reads a pipe. The other exits, perhaps during the stop.
+fn stop_then<const ONE: bool>(kill: bool, race: bool) {
+    let (w, pipe) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let job = gate::<_, ONE>(Job {
+        members: 2,
+        ..Job::default()
+    });
+    let took = Arc::new(Plain::new(0));
+    let reader = go!([w, pipe, job, took] {
+        let me = w.me(0);
+        let mut read = false;
+        // Returns false if the thread must die.
+        let attend = || {
+            let stop = |j: &mut Job, _: &mut At<ObjectL>| {
+                if !j.stop {
+                    return Err(());
+                }
+                j.stopped += 1;
+                Ok(())
+            };
+            !matches!(job.wait_unless(&mut top(), &me, JobWant::Go, FOREVER, stop), Ok(Err(_)))
+        };
+        let lives = loop {
+            let on = match pipe.wait(&mut top(), &me, 1, LISTEN) {
+                Ok(_) => {
+                    took.store(1, SeqCst);
+                    read = true;
+                    true
+                }
+                Err(Ended::Attention(_)) => {
+                    w.word[0].take_attention();
+                    attend()
+                }
+                Err(_) => false,
+            };
+            // The way back to user mode.
+            let on = on && loop {
+                if w.word[0].alive().is_err() {
+                    break false;
+                }
+                if w.word[0].take_attention() == Alerts::NONE {
+                    break true;
+                }
+                if !attend() {
+                    break false;
+                }
+            };
+            if !on || read {
+                break on;
+            }
+        };
+        job.with(&mut top(), |j, _| {
+            assert!(!lives || !j.reported, "I11: user code ran in a stopped process");
+            j.members -= 1
+        });
+        lives
+    });
+    let other = go!([pipe, job] {
+        if race {
+            add(&pipe)
+        }
+        job.with(&mut top(), |j, _| j.members -= 1)
+    });
+    job.with(&mut top(), |j, _| j.stop = true);
+    w.signal(0);
+    let ended = job
+        .wait(&mut top(), &w.me(2), JobWant::News, FOREVER)
+        .unwrap();
+    if !ended {
+        let before = took.load(SeqCst);
+        if !race {
+            add(&pipe)
+        }
+        if kill {
+            job.with(&mut top(), |j, _| j.killed = true);
+            w.kill(0);
+        } else {
+            job.with(&mut top(), |j, _| (j.stop, j.reported) = (false, false));
+        }
+        assert!(
+            job.wait(&mut top(), &w.me(2), JobWant::News, FOREVER)
+                .unwrap()
+        );
+        assert!(
+            !kill || took.load(SeqCst) == before,
+            "I11: a stopped process took input"
+        );
+    }
+    assert_eq!(join(reader), !kill || ended);
+    join(other);
+}
+/// Two waiters, two single wakes.
+fn wake_one<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = [0, 1].map(|i| go!([w, g] g.wait(&mut top(), &w.me(i), 1, FOREVER)));
+    add(&g);
+    add(&g);
+    let _ = t.map(|t| assert_eq!(join(t).unwrap(), 1));
+}
+/// Two waiters, one event. One of them waits again at once, and another thread wakes it.
+fn wake_all<const ONE: bool>() {
+    let (w, g, h) = (World::<ONE>::new(), gate(Event(None)), gate(Event(None)));
+    let t = [0, 1].map(|i| {
+        go!([w, g, h] {
+            assert_eq!(g.wait(&mut top(), &w.me(i), (), FOREVER).unwrap(), 1);
+            assert!(i == 1 || h.wait(&mut top(), &w.me(i), (), FOREVER).unwrap() == 2);
+        })
+    });
+    let again = go!([h] h.with(&mut top(), |s, _| s.0 = Some(2)));
+    g.with(&mut top(), |s, _| s.0 = Some(1));
+    let _ = t.map(join);
+    join(again);
+}
+/// Change the word, wake one; against a check of the word, and a deadline. The counts are exact.
+fn futex<const ONE: bool>(until: Until) {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let word = Arc::new(AtomicU32::new(0));
+    let t = go!([w, f, word] {
+        let same = |_: &mut Bucket, _: &mut At<ObjectL>| {
+            if word.load(Relaxed) == 0 { Ok(()) } else { Err("EAGAIN") }
+        };
+        matches!(f.wait_unless(&mut top(), &w.me(0), 9, until, same), Ok(Ok(())))
+    });
+    let c = go!([w] if until.deadline.is_some() { w.tick() });
+    word.store(1, Relaxed);
+    let woken = wake(&f, 9, 1);
+    let slept_ok = join(t);
+    join(c);
+    assert_eq!(woken, slept_ok as u32, "I9: the wake count is wrong");
+}
+/// S5: move one of two waiters, one of whose deadlines may have fired, then wake one there.
+fn requeue_timed_out<const ONE: bool>(reversed: bool) {
+    let w = World::<ONE>::new();
+    let (f, g) = gate_pair(reversed);
+    let t = [SOON, FOREVER].map(|until| {
+        let i = until.deadline.is_none() as usize;
+        go!([w, f, g](f.wait(&mut top(), &w.me(i), 1, until).is_ok() as u32, g).0)
+    });
+    w.tick();
+    let expired = did("the clock claims a thread");
+    let moved = requeue(&f, 1, &g, 2, 1);
+    let woken = wake(&g, 2, 1);
+    assert!(
+        !expired || woken == moved,
+        "I9: a waiter that had timed out was moved"
+    );
+    f.with(&mut top(), |b, _| b.open = true);
+    let ok: u32 = t.map(join).iter().sum();
+    let rest = f.with(&mut top(), |b, _| b.woken);
+    assert_eq!(woken + rest, ok, "I9: the wake counts don't add up");
+}
+/// The deadline fires at any moment around a move. It still applies.
+fn requeue_deadline<const ONE: bool>(reversed: bool) {
+    let w = World::<ONE>::new();
+    let (f, g) = gate_pair(reversed);
+    let t = go!([w, f, g](f.wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32, g).0);
+    let c = go!([w] w.tick());
+    requeue(&f, 1, &g, 2, 1);
+    let woken = wake(&g, 2, 1) + wake(&f, 1, 1);
+    assert_eq!(woken, join(t), "I9: the wake counts don't add up");
+    join(c);
+}
+/// Both words in one bucket.
+fn requeue_same_gate<const ONE: bool>() {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let t = go!([w, f] f.wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32);
+    let c = go!([w] w.tick());
+    let moved = requeue(&f, 1, &f, 2, 1);
+    let woken = wake(&f, 2, 1);
+    assert!(woken <= moved);
+    assert_eq!(woken, join(t), "I9: the wake counts don't add up");
+    join(c);
+}
+/// Two sources, each with one token, and a thread that takes one at a time from either.
+fn any<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let (a, b) = (gate(Tokens::<false>(0)), gate(Tokens::<false>(0)));
+    let t = go!([w, a, b] for _ in 0..2 {
+        let me = w.me(0);
+        let (x, y) = (pin!(Watch::new(&**a, &me, 1)), pin!(Watch::new(&**b, &me, 1)));
+        let i = wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], FOREVER).unwrap();
+        let got = [x.as_ref().got(), y.as_ref().got()];
+        assert_eq!(got, [(i == 0).then_some(1), (i == 1).then_some(1)]);
+    });
+    let u = go!([a] add(&a));
+    add(&b);
+    join(t);
+    join(u);
+}
+/// One source, a deadline and a kill, through `wait_any`.
+fn any_kill<const ONE: bool>() {
+    let (w, a) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, a] {
+        let me = w.me(0);
+        let x = pin!(Watch::new(&**a, &me, 1));
+        let r = wait_any(&mut top(), &me, &[x.as_ref()], SOON);
+        assert_eq!(x.as_ref().got().is_some(), r.is_ok());
+        r.is_ok() as u32
+    });
+    let c = go!([w] { w.tick(); w.kill(0) });
+    add(&a);
+    let got = join(t);
+    join(c);
+    assert_eq!(got + left(&a), 1, "I4: a token was lost or made up");
+}
+/// `ppoll` with a ready descriptor and a signal already pending returns the descriptor.
+fn any_ready_and_signalled<const ONE: bool>() {
+    let (w, a) = (World::<ONE>::new(), gate(Event(Some(1))));
+    w.signal(0);
+    let me = w.me(0);
+    let x = pin!(Watch::new(&**a, &me, ()));
+    let r = wait_any(&mut top(), &me, &[x.as_ref()], LISTEN);
+    assert!(
+        matches!(r, Ok(0)),
+        "a pending signal hid a ready descriptor"
+    );
+}
+/// A host reply that may come before the wait, or after the waiter was killed and let go.
+fn reply<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    // Loom's own `Arc` checks who uses the gate last.
+    let call = loom::sync::Arc::new(Gate::<_, ObjectL, Loom<ONE>>::new(Event(None)));
+    let t = go!([w, call] {
+        let r = call.wait(&mut top(), &w.me(0), (), FOREVER);
+        assert!(matches!(r, Ok(7) | Err(Ended::Killed(_))));
+        drop(call)
+    });
+    let k = go!([w] w.kill(0));
+    call.with(&mut top(), |s, _| s.0 = Some(7));
+    drop(call);
+    join(t);
+    join(k);
+}
+/// A killed thread waits for what is prompt, and then dies.
+fn prompt<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let (call, never) = (gate(Event(None)), gate(Event(None)));
+    let t = go!([w, call, never] {
+        assert_eq!(call.wait_prompt(&mut top(), &w.me(0), ()), 7);
+        let r = never.wait(&mut top(), &w.me(0), (), FOREVER);
+        assert!(matches!(r, Err(Ended::Killed(_))));
+    });
+    let k = go!([w] w.kill(0));
+    call.with(&mut top(), |s, _| s.0 = Some(7));
+    join(t);
+    join(k);
+}
+/// The first in a FIFO queue wants two, gets tired, and leaves. The one behind it wants one.
+fn fifo_quits<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<true>(0)));
+    let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, SOON));
+    let small = go!([w, g] g.wait(&mut top(), &w.me(1), 1, FOREVER));
+    add(&g);
+    w.tick();
+    assert!(matches!(join(big), Err(Ended::TimedOut)));
+    assert_eq!(join(small).unwrap(), 1);
+}
+/// The second waiter's take lets the first one go.
+fn two_passes<const ONE: bool>() {
+    let (w, g) = (
+        World::<ONE>::new(),
+        gate(Pass {
+            full: true,
+            flag: false,
+        }),
+    );
+    let t = [false, true]
+        .map(|reader| go!([w, g] g.wait(&mut top(), &w.me(reader as usize), reader, FOREVER)));
+    g.with(&mut top(), |s, _| s.flag = true);
+    let _ = t.map(|t| join(t).unwrap());
+}
+/// S2: one thread execs. One sibling sleeps in a pipe. Another exits, or ends the process.
+fn exec<const ONE: bool>(ends: bool) {
+    let (w, pipe) = (World::<ONE>::new(), gate(Event(None)));
+    let m = gate::<_, ONE>(Members {
+        count: 3,
+        ending: false,
+    });
+    let leave = |m: &G<Members, ONE>| m.with(&mut top(), |m, _| m.count -= 1);
+    let sleeper = go!([w, pipe, m] {
+        let r = pipe.wait(&mut top(), &w.me(1), (), FOREVER);
+        assert!(matches!(r, Err(Ended::Killed(_))));
+        leave(&m)
+    });
+    let other = go!([w, m] {
+        if ends {
+            m.with(&mut top(), |m, _| m.ending = true);
+            w.kill(0);
+            w.kill(1);
+        }
+        leave(&m)
+    });
+    w.kill(1);
+    match m.wait(&mut top(), &w.me(0), (), FOREVER) {
+        Ok(()) => assert!(!ends),
+        Err(e) => assert!(ends && matches!(e, Ended::Killed(_))),
+    }
+    join(sleeper);
+    join(other);
+}
+
+// ---- new ----------------------------------------------------------------------------------------
+
+/// I13: a thread in user mode, which only an interrupt can fetch, is told something.
+fn user_mode<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let t = go!([w] {
+        let seat = w.word[0].seat();
+        let _ = seat.thread.set(loom::thread::current());
+        // It looks with interrupts off. One that comes after that ends user mode at once.
+        while w.word[0].take_attention() == Alerts::NONE {
+            while !seat.interrupted.swap(false, SeqCst) {
+                loom::thread::park()
+            }
+        }
+        while w.word[0].alive().is_ok() {
+            while !seat.interrupted.swap(false, SeqCst) {
+                loom::thread::park()
+            }
+        }
+    });
+    w.signal(0);
+    w.kill(0);
+    join(t)
+}
+/// I13: what the poster did before shows, even without a lock around it.
+fn alert_carries<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Event(None)));
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, g, news] {
+        // Either in the wait, or before it.
+        let _ = g.wait(&mut top(), &w.me(0), (), LISTEN);
+        assert!(w.word[0].take_attention().has(SIG));
+        assert_eq!(news.load(Relaxed), 1, "I13: the alert came without its news");
+    });
+    news.store(1, Relaxed);
+    w.signal(0);
+    join(t)
+}
+/// A thread joins one CPU's clock, and wakes on another CPU.
+fn clock_of_another_cpu<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] {
+        w.word[0].seat().moves_to.set(1);
+        let first = g.wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32;
+        first + g.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap()
+    });
+    let c = go!([w] w.tick());
+    add(&g);
+    add(&g);
+    let got = join(t);
+    join(c);
+    assert_eq!(got + left(&g), 2, "I4: a token was lost or made up");
+}
+/// A watch whose waiter was moved to another gate is used again, on its own gate.
+fn any_after_a_requeue<const ONE: bool>(reversed: bool) {
+    let w = World::<ONE>::new();
+    let (f, g) = gate_pair(reversed);
+    let t = go!([w, f, g] {
+        let me = w.me(0);
+        let x = pin!(Watch::new(&**f, &me, 1));
+        let first = wait_any(&mut top(), &me, &[x.as_ref()], SOON).is_ok();
+        wait_any(&mut top(), &me, &[x.as_ref()], FOREVER).unwrap();
+        drop(g);
+        first as u32 + 1
+    });
+    let c = go!([w] w.tick());
+    requeue(&f, 1, &g, 2, 1);
+    let woken = wake(&g, 2, 1);
+    f.with(&mut top(), |b, _| b.open = true);
+    let ok = join(t);
+    join(c);
+    let rest = f.with(&mut top(), |b, _| b.woken);
+    assert_eq!(ok, woken + rest, "I9: the wake counts don't add up");
+}
+
+/// Its `ready` looks at something that isn't its own, which is just what it may not do.
+pub struct Peeks(pub Arc<Plain>);
+impl State for Peeks {
+    type Want = &'static str;
+    type Got = ();
+    const NAME: &'static str = "a peek";
+    fn ready(&self, _: &&'static str) -> bool {
+        self.0.load(SeqCst) == 1
+    }
+    fn take(&mut self, _: &&'static str) {}
+}
+/// Asks about a thread once it sleeps, and nobody else runs.
+fn idle_check<const ONE: bool>() {
+    let (w, flag) = (World::<ONE>::new(), Arc::new(Plain::new(0)));
+    let (peek, tokens) = (gate(Peeks(flag.clone())), gate(Tokens::<false>(0)));
+    let t = go!([w, peek, tokens] {
+        let me = w.me(0);
+        let (x, y) = (pin!(Watch::new(&**peek, &me, "at it")), pin!(Watch::new(&**tokens, &me, 2)));
+        let _ = wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], SOON);
+    });
+    while !did_anyone("parks") {
+        loom::thread::yield_now()
+    }
+    // Acquires what the thread did before it slept, as the last CPU to go idle does.
+    w.word[0].take_attention();
+    let check = || {
+        let mut out = std::string::String::new();
+        // SAFETY: the only other thread sleeps.
+        let waits = unsafe { w.word[0].check(&mut top().lend(), &mut out) };
+        (waits, out)
+    };
+    let text = "the clock (Instant(5)), or tokens (2), or a peek (\"at it\")";
+    assert_eq!(check(), (Waits::Rightly, text.into()));
+    flag.store(1, SeqCst);
+    let text = "the clock (Instant(5)), or tokens (2), or a peek (\"at it\"), which is there";
+    assert_eq!(check(), (Waits::Overlooked, text.into()));
+    flag.store(0, SeqCst);
+    // SAFETY: as above.
+    let other = unsafe { w.word[1].check(&mut top().lend(), &mut std::string::String::new()) };
+    assert_eq!(other, Waits::No);
+    w.tick();
+    join(t);
+}
+fn did_anyone(what: &str) -> bool {
+    mistake::story().iter().any(|(_, did)| *did == what)
+}
+fn until_parked(n: usize) {
+    let me = std::format!("ThreadId({n})");
+    while !mistake::story()
+        .iter()
+        .any(|(who, did)| *did == "parks" && *who == me)
+    {
+        loom::thread::yield_now()
+    }
+}
+
+/// The caller only wants to know which gate won, and never fetches the result. Then it waits
+/// again with a deadline.
+fn watch_used_again<const ONE: bool>() {
+    let (w, a) = (World::<ONE>::new(), gate(Tokens::<false>(1)));
+    let me = w.me(0);
+    let x = pin!(Watch::new(&**a, &me, 1));
+    assert_eq!(wait_any(&mut top(), &me, &[x.as_ref()], SOON).unwrap(), 0);
+    w.tick();
+    // Nothing is there now, and the time is over.
+    let r = wait_any(&mut top(), &me, &[x.as_ref()], SOON);
+    assert!(matches!(r, Err(Ended::TimedOut)), "{r:?}");
+}
+/// Same, with several gates: the other gate wins on the second wait.
+fn watch_used_again_other_wins<const ONE: bool>() {
+    let (w, a, b) = (
+        World::<ONE>::new(),
+        gate(Tokens::<false>(1)),
+        gate(Tokens::<false>(0)),
+    );
+    let me = w.me(0);
+    let (x, y) = (
+        pin!(Watch::new(&**a, &me, 1)),
+        pin!(Watch::new(&**b, &me, 1)),
+    );
+    let set = [x.as_ref() as std::pin::Pin<&dyn Watched<_>>, y.as_ref()];
+    assert_eq!(wait_any(&mut top(), &me, &set, FOREVER).unwrap(), 0);
+    add(&b);
+    assert_eq!(wait_any(&mut top(), &me, &set, FOREVER).unwrap(), 1);
+}
+/// I13: an alert that refuses a wait must carry what its poster did before.
+fn refused_alert_carries<const ONE: bool>(any: bool) {
+    let (w, g) = (World::<ONE>::new(), gate(Event(None)));
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, g, news] {
+        let me = w.me(0);
+        let r = if any {
+            let x = pin!(Watch::new(&**g, &me, ()));
+            wait_any(&mut top(), &me, &[x.as_ref()], LISTEN).map(|_| ())
+        } else {
+            g.wait(&mut top(), &me, (), LISTEN).map(|_| ())
+        };
+        let Err(Ended::Attention(a)) = r else {
+            panic!()
+        };
+        assert!(a.alerts().has(SIG));
+        assert_eq!(news.load(Relaxed), 1, "I13: the alert came without its news");
+    });
+    news.store(1, Relaxed);
+    w.word[0].post(&mut top(), SIG);
+    join(t)
+}
+/// The same when the thread slept or was claimed while arming, for `disarm`.
+fn alert_that_wakes_carries<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Event(None)));
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, g, news] {
+        let r = g.wait(&mut top(), &w.me(0), (), LISTEN);
+        assert!(r.is_err());
+        if did("arms") && !did("can't park, already claimed") && did("parks") {
+            assert_eq!(
+                news.load(Relaxed),
+                1,
+                "I13: woken by an alert without its news"
+            );
+        }
+        if did("can't park, already claimed") {
+            assert_eq!(
+                news.load(Relaxed),
+                1,
+                "I13: claimed while arming, without its news"
+            );
+        }
+    });
+    news.store(1, Relaxed);
+    w.word[0].post(&mut top(), SIG);
+    join(t)
+}
+fn kill_seen_by_alive_carries<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, news] {
+        if w.word[0].alive().is_err() {
+            assert_eq!(news.load(Relaxed), 1, "I13: the kill came without its news");
+        }
+    });
+    news.store(1, Relaxed);
+    w.kill(0);
+    join(t)
+}
+/// On the way back to user mode a thread takes its alerts without having waited.
+fn attention_alone_carries<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, news] {
+        if w.word[0].take_attention().has(SIG) {
+            assert_eq!(news.load(Relaxed), 1, "I13: the alert came without its news");
+        }
+    });
+    news.store(1, Relaxed);
+    w.word[0].post(&mut top(), SIG);
+    join(t)
+}
+/// Both are posted. The thread hears of the kill.
+fn kill_comes_first<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Event(None)));
+    w.word[0].post(&mut top(), SIG);
+    w.kill(0);
+    let r = g.wait(&mut top(), &w.me(0), (), LISTEN);
+    assert!(matches!(r, Err(Ended::Killed(_))), "{r:?}");
+}
+/// I10 for two waiters who both queue: the first wants two, the second one. One token is for
+/// nobody.
+fn first_in_line_is_served_first<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<true>(0)));
+    let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).unwrap());
+    until_parked(1);
+    let small = go!([w, g] g.wait(&mut top(), &w.me(1), 1, FOREVER).unwrap());
+    until_parked(2);
+    add(&g);
+    assert_eq!(left(&g), 1, "I10: the second in line overtook the first");
+    add(&g);
+    assert_eq!(join(big), 2);
+    add(&g);
+    join(small);
+}
+/// Two waiters in a FIFO gate. Whoever queued first is served first.
+fn served_in_order<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<true>(0)));
+    let order = Arc::new(Plain::new(0));
+    let first = go!([w, g, order] {
+        g.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap();
+        order.fetch_add(1, SeqCst)
+    });
+    until_parked(1);
+    let second = go!([w, g, order] {
+        g.wait(&mut top(), &w.me(1), 1, FOREVER).unwrap();
+        order.fetch_add(1, SeqCst)
+    });
+    until_parked(2);
+    add(&g);
+    assert_eq!(join(first), 0, "the second in line was served first");
+    add(&g);
+    join(second);
+}
+/// Two CPUs move waiters in opposite directions.
+fn requeues_cross<const ONE: bool>(reversed: bool) {
+    let (a, b) = gate_pair::<ONE>(reversed);
+    let t = go!([a, b] {
+        requeue(&a, 1, &b, 2, 1);
+    });
+    requeue(&b, 2, &a, 1, 1);
+    join(t);
+}
+/// Two gates created in one order whose addresses alternate across replays. Under loom `hold_pair`
+/// must keep the same order across replays rather than following addresses.
+fn requeue_addresses_flip<const ONE: bool>() {
+    use std::{boxed::Box, mem::MaybeUninit, sync::atomic::AtomicBool};
+    static FLIP: AtomicBool = AtomicBool::new(false);
+    let f_at = FLIP.fetch_xor(true, Relaxed) as usize;
+    struct Pair<const ONE: bool> {
+        slots: [MaybeUninit<Gate<Bucket, ObjectL, Loom<ONE>>>; 2],
+        f_at: usize,
+    }
+    impl<const ONE: bool> Pair<ONE> {
+        fn f(&self) -> &Gate<Bucket, ObjectL, Loom<ONE>> {
+            // SAFETY: both slots are initialized before `Pair` is shared.
+            unsafe { self.slots[self.f_at].assume_init_ref() }
+        }
+        fn g(&self) -> &Gate<Bucket, ObjectL, Loom<ONE>> {
+            // SAFETY: both slots are initialized before `Pair` is shared.
+            unsafe { self.slots[1 - self.f_at].assume_init_ref() }
+        }
+    }
+    impl<const ONE: bool> Drop for Pair<ONE> {
+        fn drop(&mut self) {
+            // SAFETY: both slots are initialized below and dropped once here.
+            unsafe {
+                self.slots[0].assume_init_drop();
+                self.slots[1].assume_init_drop();
+            }
+        }
+    }
+    let mut pair = Box::new(Pair::<ONE> {
+        slots: [const { MaybeUninit::uninit() }; 2],
+        f_at,
+    });
+    // Always create `f` before `g` so `f`'s creation key stays smaller on every replay.
+    pair.slots[f_at].write(Gate::new(Bucket::default()));
+    pair.slots[1 - f_at].write(Gate::new(Bucket::default()));
+    let pair: Arc<Pair<ONE>> = Arc::from(pair);
+    let w = World::<ONE>::new();
+    let t = go!([w, pair] pair.f().wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32);
+    let c = go!([w] w.tick());
+    // SAFETY: `pair` stays alive until after `join(t)` and `join(c)`.
+    let (f, g): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) = unsafe {
+        (
+            &*std::ptr::from_ref(pair.f()),
+            &*std::ptr::from_ref(pair.g()),
+        )
+    };
+    let pick = |k: &u32| (*k == 1).then_some(2);
+    let _ = f.pulse_and_requeue(g, &mut top(), 1, |_| Ok::<_, ()>(()), pick, |_| ());
+    let woken = g.pulse(&mut top(), |b| b.arm(2, 1), Bucket::done)
+        + f.pulse(&mut top(), |b| b.arm(1, 1), Bucket::done);
+    assert_eq!(woken, join(t), "I9: the wake counts don't add up");
+    join(c);
+}
+/// Two alerts, one accepted, and a token. The wait ends once.
+fn two_posts_and_a_grant<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let other = Alert::new(2);
+    let t = go!([w, g] match g.wait(&mut top(), &w.me(0), 1, LISTEN) {
+        Ok(n) => n,
+        Err(Ended::Attention(a)) => {
+            assert!(a.alerts().has(SIG));
+            0
+        }
+        Err(e) => panic!("{e:?}"),
+    });
+    let p = go!([w] {
+        w.word[0].post(&mut top(), other);
+        w.word[0].post(&mut top(), SIG)
+    });
+    add(&g);
+    let got = join(t);
+    join(p);
+    assert_eq!(got + left(&g), 1);
+}
+struct Nothing;
+impl Law for Nothing {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// One CPU, under an outer lock, both grants and posts to the same sleeper, while another kills it.
+fn post_and_grant_under_outer<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let outer = Arc::new(Locked::<Nothing, FamilyL, Loom<ONE>>::new(Nothing));
+    let t = go!([w, g] g.wait(&mut top(), &w.me(0), 1, LISTEN).unwrap_or_default());
+    let k = go!([w] w.kill(0));
+    outer.with(&mut top(), |_, at| {
+        w.word[0].post(at, SIG);
+        g.with(at, |s, at| {
+            s.0 += 1;
+            w.word[0].post(at, SIG)
+        });
+    });
+    let got = join(t);
+    join(k);
+    assert_eq!(got + left(&g), 1, "I4");
+}
+/// Everything that can end a wait, at once, for a thread in two queues that a third gate may adopt.
+fn any_requeue_kill_timer<const ONE: bool>(reversed: bool) {
+    let w = World::<ONE>::new();
+    let (f, g) = gate_pair(reversed);
+    let h = gate(Tokens::<false>(0));
+    let t = go!([w, f, g, h] {
+        let me = w.me(0);
+        let (x, y) = (pin!(Watch::new(&**f, &me, 1)), pin!(Watch::new(&**h, &me, 1)));
+        let r = wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], SOON);
+        drop(g);
+        (
+            r.is_ok() && x.as_ref().got().is_some(),
+            y.as_ref().got().unwrap_or(0),
+        )
+    });
+    let c = go!([w] {
+        w.tick();
+        w.kill(0)
+    });
+    requeue(&f, 1, &g, 2, 1);
+    add(&h);
+    let woken = wake(&g, 2, 1);
+    let (x, y) = join(t);
+    join(c);
+    assert_eq!((woken, y + left(&h)), (x as u32, 1));
+}
+/// A thread moves between CPUs across two timed waits and leaves each clock it joined.
+fn thread_timer_moves_cpu<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] {
+        w.word[0].seat().moves_to.set(1);
+        let a = g.wait(&mut top(), &w.me(0), 1, SOON).is_ok();
+        w.word[0].seat().moves_to.set(0);
+        let b = g.wait(&mut top(), &w.me(0), 1, SOON).is_ok();
+        a as u32 + b as u32
+    });
+    let c = go!([w] {
+        w.tick();
+        w.clock(1).tick(&mut top(), Instant(5));
+    });
+    add(&g);
+    let got = join(t);
+    join(c);
+    assert_eq!(got + left(&g), 1);
+}

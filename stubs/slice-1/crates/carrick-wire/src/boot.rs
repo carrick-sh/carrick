@@ -1,0 +1,141 @@
+//! What each side tells the other before the first instruction runs.
+
+/// Compared for equality: the kernel and the monitor ship together. Raise it with any layout here.
+pub const PROTOCOL: u32 = 1;
+/// The most CPUs a machine can have.
+pub const MAX_CPUS: usize = 64;
+/// The first guest address that no kernel sees. RAM and images end below it.
+pub const REACH: u64 = 512 << 30;
+
+/// One of the machine's CPUs, counted from 0.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CpuId(pub u32);
+
+/// An address in the guest's physical memory.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Gpa(pub u64);
+
+/// Why the guest stopped the machine.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaltCode(pub u32);
+impl HaltCode {
+    /// The machine was asked to stop, and has.
+    pub const DONE: HaltCode = HaltCode(0);
+    /// The kernel contradicted itself. The crash record says how.
+    pub const FATAL: HaltCode = HaltCode(1);
+}
+
+/// Written by the monitor into RAM before any CPU runs. Its address is each CPU's first argument,
+/// and the CPU's number is the second.
+record! {
+pub struct BootRecord {
+    pub protocol: u32,
+    pub bytes: u32,
+    pub cpus: u32,
+    pub _pad: u32,
+    pub ram_base: u64,
+    pub ram_len: u64,
+    /// The first byte that the loader didn't use.
+    pub free_base: u64,
+    /// Guest addresses kept for mapped images.
+    pub images_base: u64,
+    pub images_len: u64,
+    pub counter_hz: u64,
+    /// Where the [`SlotTable`](crate::SlotTable) is.
+    pub slots: u64,
+    /// The first of the [`TraceRing`](crate::TraceRing)s, one for each CPU.
+    pub trace: u64,
+    /// The first of the [`CrashRecord`](crate::CrashRecord)s, one for each CPU.
+    pub crash: u64,
+    /// From the backend to the CPU leaf, such as the interrupt controller's addresses.
+    pub platform: [u64; 4],
+    pub seed: [u8; 32],
+}
+}
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
+    assert!(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
+    assert!(offset_of!(BootRecord, cpus) == 8);
+    assert!(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
+    assert!(offset_of!(BootRecord, free_base) == 32);
+    assert!(offset_of!(BootRecord, images_base) == 40);
+    assert!(offset_of!(BootRecord, images_len) == 48);
+    assert!(offset_of!(BootRecord, counter_hz) == 56 && offset_of!(BootRecord, slots) == 64);
+    assert!(offset_of!(BootRecord, trace) == 72 && offset_of!(BootRecord, crash) == 80);
+    assert!(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
+};
+
+/// An ELF note in the kernel file, with owner "carrick". The leaf writes it, the loader reads it.
+record! {
+pub struct KernelNote {
+    pub protocol: u32,
+    /// The ELF machine number, checked again.
+    pub machine: u32,
+    /// Unused places have an empty name.
+    pub personalities: [PersonalityName; 4],
+    /// What the first instruction expects to find.
+    pub registers: [RegisterValue; 12],
+}
+}
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
+    assert!(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
+    assert!(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
+    assert!(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
+};
+
+/// The note with the header that an ELF file wants before it. A kernel file has one, in the section
+/// `.note.carrick`.
+#[repr(C, packed(4))]
+pub struct ElfNote {
+    owner_len: u32,
+    len: u32,
+    kind: u32,
+    owner: [u8; 8],
+    note: KernelNote,
+}
+impl ElfNote {
+    pub const fn new(note: KernelNote) -> ElfNote {
+        ElfNote {
+            owner_len: 8,
+            len: size_of::<KernelNote>() as u32,
+            kind: 1,
+            owner: *b"carrick\0",
+            note,
+        }
+    }
+}
+const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
+
+/// A register's number means something only to a leaf and to the adapters for the same CPU.
+/// Zero is an unused place.
+record! {
+pub struct RegisterValue {
+    pub register: u32,
+    pub _pad: u32,
+    pub value: u64,
+}
+}
+
+/// What a launch asks for, and what a kernel file says it has. Up to 16 bytes, padded with zeros.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonalityName([u8; 16]);
+// SAFETY: it is its only field.
+unsafe impl crate::Record for PersonalityName {}
+impl PersonalityName {
+    /// For constants: a name that doesn't fit fails to build.
+    pub const fn new(name: &str) -> PersonalityName {
+        let mut bytes = [0; 16];
+        bytes
+            .split_at_mut(name.len())
+            .0
+            .copy_from_slice(name.as_bytes());
+        PersonalityName(bytes)
+    }
+}

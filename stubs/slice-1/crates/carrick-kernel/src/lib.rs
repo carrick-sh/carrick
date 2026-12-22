@@ -1,0 +1,30 @@
+//! The kernel's core: threads, processes, requests to the host, and streams.
+//!
+//! It serves every personality through the traits in `role`, and never asks which one it has.
+#![no_std]
+#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+
+mod audit;
+mod control;
+mod drain;
+mod host;
+mod idle;
+mod job;
+mod panic;
+mod process;
+mod role;
+mod sched;
+mod stream;
+mod thread;
+mod trace;
+
+pub use audit::*;
+pub use drain::*;
+pub use host::*;
+pub use idle::*;
+pub use panic::*;
+pub use process::*;
+pub use role::*;
+pub use sched::*;
+pub use stream::*;
+pub use thread::*;
