@@ -3554,9 +3554,9 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "CASE parent_first OK",
         "CASE mixed_pages OK",
         "CASE copyout_before_fork OK",
-        "REFUSED host_copyout_before_fork parent child_signal got=11",
-        "REFUSED host_copyout_reused parent child_signal got=11",
-        "REFUSED host_copyout_reused_none parent child_signal got=11",
+        "CASE host_copyout_before_fork OK",
+        "CASE host_copyout_reused OK",
+        "CASE host_copyout_reused_none OK",
         "CASE shared_anon OK",
         "CASE shared_parent_first OK",
         "CASE shared_parent_unmaps OK",
@@ -3565,14 +3565,20 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "CASE prot_none_rw_untouched OK",
         "REFUSED prot_none_data child mprotect_rw got=-38",
         "REFUSED prot_none_image_data child mprotect_rw got=-38",
+        "REFUSED prot_none_toggled child mprotect_rw got=-38",
+        "REFUSED prot_none_copyout child mprotect_rw got=-38",
+        "REFUSED prot_none_arena child mprotect_rw got=-38",
+        "CASE prot_none_child_data OK",
         "FORK_UNTOUCHED_OK",
         "",
     ]
     .join("\n");
+    // First, so that a truncated log still says what went wrong.
     let failed: Vec<_> = stderr.lines().filter(|l| l.starts_with("FAIL")).collect();
+    let unexpected: Vec<_> = stdout.lines().filter(|l| !expected.contains(l)).collect();
     assert!(
         status == Some(0) && stdout == expected,
-        "fork_untouched_anon: status={status:?} failed={failed:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+        "fork_untouched_anon: status={status:?} failed={failed:?} unexpected={unexpected:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         executor_entries(&record) > 0,
