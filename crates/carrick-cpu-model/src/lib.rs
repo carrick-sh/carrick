@@ -63,6 +63,7 @@ const NEEDED: &[(u32, Reg, u32, &str)] = &[
     (1, D, 24, "FXSR"),
     (1, D, 25, "SSE"),
     (1, D, 26, "SSE2"),
+    (7, B, 0, "FSGSBASE"),
     (7, B, 3, "BMI1"),
     (7, B, 5, "AVX2"),
     (7, B, 7, "SMEP"),
@@ -72,6 +73,7 @@ const NEEDED: &[(u32, Reg, u32, &str)] = &[
     (0x8000_0001, C, 5, "LZCNT"),
     (0x8000_0001, D, 11, "SYSCALL"),
     (0x8000_0001, D, 20, "NX"),
+    (0x8000_0001, D, 26, "1 GiB pages"),
     (0x8000_0001, D, 29, "LM"),
 ];
 /// Shown if the host has them: PCLMULQDQ and AES.
