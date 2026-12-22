@@ -32,8 +32,9 @@ pub use owner::*;
 
 mod user_write;
 pub use user_write::{
-    CopyoutPreparation, CopyoutRequest, OwedSettlement, OwnedOperationYield, UserWriteError,
-    UserWriteRequest, UserWriteTarget, UserWriteVenue, VenueRefusal,
+    CopyoutDelivery, CopyoutRequest, HELD_OUTPUT_MAX, HeldOutput, HeldWrite, OwedSettlement,
+    OwnedOperationYield, Supply, UserAccess, UserWriteError, UserWriteRequest, UserWriteTarget,
+    UserWriteVenue, VenueRefusal,
 };
 
 pub use crate::mm::frames::{GrantTarget, grant_target};

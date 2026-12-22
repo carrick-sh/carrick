@@ -7,9 +7,9 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use carrick_core::mm::fork::{ForkCensus, ForkScratch, census_table};
-use carrick_core::mm::transaction::{ClosedChildSpace, OwnerVenue};
+use carrick_core::mm::transaction::{ClosedChildSpace, HeldWrite, OwnerVenue, Supply, UserAccess};
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-use carrick_core::mm::transaction::{SelectionVenues, UserWriteRequest, UserWriteVenue};
+use carrick_core::mm::transaction::{SelectionVenues, UserWriteVenue};
 use carrick_el1_abi::{
     BornInZoneSource, CurrentTask, ForkStockExchange, ForkStockLoan, ForkStockRequest,
     ForkStockSettlement, PortalForkCustody, PortalOperation, ReservationMm, ThreadControlSlot,
@@ -1725,7 +1725,7 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
 /// ARM mechanics for the shared exact-MM native user-write continuation.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 struct NativeWriteVenue<'a, X> {
-    allow_backing: bool,
+    supply: Supply,
     service: &'a Aarch64NativeProcessService<'a, X>,
     prepared: carrick_el1::fault::HardwarePreparedResolver,
     cow: crate::cow_resolver::HardwareCowResolver,
@@ -1782,7 +1782,7 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
 
     fn settle_completions(
         &mut self,
-        _: &UserWriteRequest<'_>,
+        _: carrick_core_abi::El1MmHandle,
     ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<Self::Error>> {
         // Host settlement runs at the next exact-MM exclusion; provisioning
         // adds an unmapped inventory extent and does not inspect old mappings.
@@ -1811,11 +1811,11 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
             .map_err(NativeProcessError::from_cow_supply)
         {
             // A native child's page (#2976): the native fault service
-            // supplies it, as it does the child's own write. A copy that may
-            // not prepare asks for preparation; preparation publishes the
-            // selection, and the caller retains its operation while that
-            // service serves it, exactly as `supply_backing` does.
-            Err(NativeProcessError::NeedsSupply) if self.allow_backing => {
+            // supplies it, as it does the child's own write. A write whose
+            // caller runs that service publishes the selection here, and the
+            // caller retains its operation while the service serves it,
+            // exactly as `supply_backing` does.
+            Err(NativeProcessError::NeedsSupply) if self.supply == Supply::Selects => {
                 self.publish_deferred_selection(slot, window, carrick_el1_abi::NativeDemand::Cow)
             }
             result => result.map_err(carrick_core::mm::transaction::VenueRefusal::Failed),
@@ -1844,7 +1844,7 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         &mut self,
         window: carrick_el1_abi::PortalGrantWindow,
     ) -> Option<Result<(), carrick_core::mm::transaction::VenueRefusal<Self::Error>>> {
-        if !self.allow_backing {
+        if self.supply == Supply::Refuses {
             return None;
         }
         let Some(slot) = self.service.fault_lane() else {
@@ -1853,21 +1853,13 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         Some(self.publish_deferred_selection(slot, window, carrick_el1_abi::NativeDemand::Backing))
     }
 
-    fn copy(
-        &mut self,
-        fence: &carrick_core::mm::transfer::ValidatedChunk<'_, Aarch64ParkedContext>,
-        bytes: &[u8],
-    ) -> bool {
+    fn copy(&mut self, held: &carrick_core::mm::transaction::HeldOutput<'_>, bytes: &[u8]) -> bool {
         let mut copy = crate::lifecycle::LinuxUserCopy(crate::file::ValidatedCopy {
             task: self.service.task,
             validator: &crate::file::HardwareValidator,
         });
-        carrick_personality_linux::lifecycle::UserCopy::copy_out(
-            &mut copy,
-            UserVa::new(fence.selected().va.raw()),
-            bytes,
-        )
-        .is_done()
+        carrick_personality_linux::lifecycle::UserCopy::copy_out(&mut copy, held.address(), bytes)
+            .is_done()
     }
 }
 
@@ -1908,8 +1900,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
         mm: &Mm,
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
-        bytes: Option<&[u8]>,
-        access: carrick_guest_arch::Access,
+        access: UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
         if self.task.mm.key.load(Ordering::Acquire) != mm.mm.raw().get() {
             return Err(NativeProcessError::Stale);
@@ -1942,7 +1933,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                 ))
             };
             let mut venue = NativeWriteVenue {
-                allow_backing: bytes.is_none(),
+                supply: access.supply(),
                 service: self,
                 prepared: carrick_el1::fault::HardwarePreparedResolver,
                 cow: crate::cow_resolver::HardwareCowResolver {
@@ -1951,50 +1942,28 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                     publication: None,
                 },
             };
-            let result = if let Some(bytes) = bytes {
-                owner.write_user_bytes(
-                    UserWriteRequest {
-                        handle,
-                        address,
-                        bytes,
-                        slot: self.slot,
-                    },
-                    &*live,
-                    &mut venue,
-                )
-            } else if access == carrick_guest_arch::Access::Read {
-                owner.prepare_user_read(
-                    carrick_core::mm::transaction::UserWriteTarget {
-                        handle,
-                        address,
-                        len,
-                        slot: self.slot,
-                    },
-                    &*live,
-                    &mut venue,
-                )
-            } else {
-                owner.prepare_user_write(
-                    carrick_core::mm::transaction::UserWriteTarget {
-                        handle,
-                        address,
-                        len,
-                        slot: self.slot,
-                    },
-                    &*live,
-                    &mut venue,
-                )
+            let kind = match &access {
+                UserAccess::PrepareRead => "prepare-read",
+                UserAccess::Write(HeldWrite::Prepare, _) => "prepare-write",
+                UserAccess::Write(HeldWrite::Bytes(_), _) => "write",
+                UserAccess::Write(HeldWrite::Source(_), _) => "write-from-source",
             };
+            let target = carrick_core::mm::transaction::UserWriteTarget {
+                handle,
+                address,
+                len,
+                slot: self.slot,
+            };
+            let result = owner.access_user(target, access, &*live, &mut venue);
             result.map_err(|raw| {
                 let error = NativeProcessError::from_user_write(raw);
                 // #2976: several owner refusals collapse to `Fault`; name the
                 // raw one, on the failure path only.
                 if matches!(error, NativeProcessError::Fault) {
                     crate::native_diagnostic::emit(format_args!(
-                        "user-target-fault address={:#x}+{:#x} access={access:?} copy={} raw={raw:?}",
+                        "user-target-fault address={:#x}+{:#x} access={kind} raw={raw:?}",
                         address.raw(),
                         len.raw(),
-                        bytes.is_some(),
                     ));
                 }
                 error
@@ -2002,50 +1971,67 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {
+            let (bytes, direction) = match &access {
+                UserAccess::PrepareRead => (None, carrick_guest_arch::Access::Read),
+                UserAccess::Write(HeldWrite::Bytes(bytes), _) => {
+                    (Some(*bytes), carrick_guest_arch::Access::Write)
+                }
+                UserAccess::Write(..) => (None, carrick_guest_arch::Access::Write),
+            };
             #[cfg(test)]
-            if let Some(result) = TEST_OWNER_ACCESS.with(|hook| {
+            let hooked = TEST_OWNER_ACCESS.with(|hook| {
                 hook.borrow()
                     .as_ref()
-                    .and_then(|access_user| access_user(mm, address, len, bytes, access))
-            }) {
-                return result;
-            }
-            let mut copy = crate::lifecycle::LinuxUserCopy(crate::file::ValidatedCopy {
-                task: self.task,
-                validator: &crate::file::HardwareValidator,
+                    .and_then(|access_user| access_user(mm, address, len, bytes, direction))
             });
-            if let Some(bytes) = bytes {
-                if !carrick_personality_linux::lifecycle::UserCopy::copy_out(
-                    &mut copy, address, bytes,
-                )
-                .is_done()
-                {
-                    return Err(NativeProcessError::Fault);
+            #[cfg(not(test))]
+            let hooked: Option<Result<(), NativeProcessError>> = None;
+            match (hooked, bytes) {
+                (Some(result), _) => result?,
+                (None, Some(bytes)) => {
+                    let mut copy = crate::lifecycle::LinuxUserCopy(crate::file::ValidatedCopy {
+                        task: self.task,
+                        validator: &crate::file::HardwareValidator,
+                    });
+                    if !carrick_personality_linux::lifecycle::UserCopy::copy_out(
+                        &mut copy, address, bytes,
+                    )
+                    .is_done()
+                    {
+                        return Err(NativeProcessError::Fault);
+                    }
+                    #[cfg(test)]
+                    super::native_process_runtime::host_test_support::record_return_copyout(
+                        address,
+                        bytes.len(),
+                    );
                 }
-                #[cfg(test)]
-                super::native_process_runtime::host_test_support::record_return_copyout(
-                    address,
-                    bytes.len(),
-                );
-            } else {
-                let validator = &crate::file::HardwareValidator;
-                let available = match access {
-                    carrick_guest_arch::Access::Read => {
-                        crate::file::MemoryValidator::readable_bytes(
+                (None, None) => {
+                    let validator = &crate::file::HardwareValidator;
+                    let available = match direction {
+                        carrick_guest_arch::Access::Read => {
+                            crate::file::MemoryValidator::readable_bytes(
+                                validator,
+                                address.raw(),
+                                len.raw() as usize,
+                            )
+                        }
+                        _ => crate::file::MemoryValidator::writable_bytes(
                             validator,
                             address.raw(),
                             len.raw() as usize,
-                        )
+                        ),
+                    };
+                    if available != len.raw() as usize {
+                        return Err(NativeProcessError::Fault);
                     }
-                    _ => crate::file::MemoryValidator::writable_bytes(
-                        validator,
-                        address.raw(),
-                        len.raw() as usize,
-                    ),
-                };
-                if available != len.raw() as usize {
-                    return Err(NativeProcessError::Fault);
                 }
+            }
+            if let UserAccess::Write(HeldWrite::Source(source), _) = access {
+                // SAFETY: a host fixture has no other editor of its memory.
+                source(&unsafe {
+                    carrick_core::mm::transaction::HeldOutput::under_editor(address, len)
+                });
             }
             Ok(())
         }
@@ -3368,21 +3354,20 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             mm,
             address,
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
-            Some(bytes),
-            carrick_guest_arch::Access::Write,
+            UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
         )
     }
-    fn prepare_owned_write(
+    fn write_owned_output(
         &mut self,
         mm: &Self::Mm,
         request: carrick_core::mm::transaction::CopyoutRequest,
+        write: HeldWrite<'_>,
     ) -> Result<(), NativeProcessError> {
         self.access_user_target(
             mm,
             request.address,
             request.len,
-            None,
-            carrick_guest_arch::Access::Write,
+            UserAccess::Write(write, Supply::Selects),
         )
     }
     fn prepare_owned_read(
@@ -3390,13 +3375,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         mm: &Self::Mm,
         request: carrick_core::user_copy::GuestCopyRequest,
     ) -> Result<(), NativeProcessError> {
-        self.access_user_target(
-            mm,
-            request.address,
-            request.len,
-            None,
-            carrick_guest_arch::Access::Read,
-        )
+        self.access_user_target(mm, request.address, request.len, UserAccess::PrepareRead)
     }
     fn copyout_fault(
         &self,

@@ -125,6 +125,19 @@ impl TransferContinuation {
     pub fn is_complete(&self) -> bool {
         self.offset == self.len
     }
+    /// Move past a page selected at this position.
+    pub(crate) fn advance(&mut self, selected: &SelectedChunk) -> Result<(), TransferError> {
+        if !selected.matches(self) {
+            return Err(TransferError::Stale);
+        }
+        self.offset += selected.len;
+        Ok(())
+    }
+    /// Start over: the hold that selected the earlier pages ended before the
+    /// whole window was held, and no byte moved.
+    pub(crate) fn rewind(&mut self) {
+        self.offset = 0;
+    }
 }
 
 /// EL1-selected data, not metadata storage. Host enriches this with its exact
@@ -158,14 +171,7 @@ impl<Context: Copy + Send + Sync + zerocopy::FromZeros> ValidatedChunk<'_, Conte
         self.selected
     }
     pub fn complete(self, continuation: &mut TransferContinuation) -> Result<(), TransferError> {
-        if continuation.handle != self.selected.handle
-            || continuation.sequence != self.selected.sequence
-            || continuation.offset != self.selected.offset
-        {
-            return Err(TransferError::Stale);
-        }
-        continuation.offset += self.selected.len;
-        Ok(())
+        continuation.advance(&self.selected)
     }
 }
 

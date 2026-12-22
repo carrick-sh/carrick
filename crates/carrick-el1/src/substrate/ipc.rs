@@ -36,6 +36,16 @@ pub fn to_sched_token(token: IpcOpToken) -> Result<OperationToken, IpcOpToken> {
 /// Move a scheduler token back into the IPC authority's form. `None` for a
 /// token no IPC operation could have produced (it is not ours).
 pub fn from_sched_token(token: OperationToken) -> Option<IpcOpToken> {
+    ipc_form(&token)
+}
+
+/// Read the operation `token` names while its owner keeps the token: a held
+/// delivery runs the operation's transfer before it hands custody back.
+pub fn with_ipc_token<R>(token: &OperationToken, read: impl FnOnce(&IpcOpToken) -> R) -> Option<R> {
+    ipc_form(token).map(|token| read(&token))
+}
+
+fn ipc_form(token: &OperationToken) -> Option<IpcOpToken> {
     if token.kind() != OperationKind::Adapter {
         return None;
     }

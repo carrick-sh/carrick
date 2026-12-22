@@ -1418,9 +1418,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         {
             return Err(NativeProcessError::Fault);
         }
-        let mut prepared_offset = None;
         while output.offset < output.data.len() {
-            let previous_prepared_offset = prepared_offset.take();
             let (address, bytes) = output.data.unit(output.offset)?;
             let count = bytes.len();
             if matches!(output.data, CopyoutData::Poll(_) | CopyoutData::Spans(_))
@@ -1428,94 +1426,48 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             {
                 return Err(NativeProcessError::Fault);
             }
-            match self.copy_owner_frame(address, bytes) {
-                Ok(()) => output.offset += count,
-                Err(NativeProcessError::OwnerWait(wait)) => {
-                    return self.begin_service_inner(
-                        ServiceOperation::CarrierWork {
-                            entry: OwnerEntry::Syscall,
-                            demand: carrick_core_abi::service::CarrierDemand::Work,
-                        },
-                        None,
-                        Some(wait),
-                        ServicePayload::Copyout(output),
-                        ServiceCompletion::Inline,
-                    );
+            let written = self.write_owner_output(
+                carrick_core::mm::transaction::CopyoutRequest {
+                    address,
+                    len: carrick_guest_arch::GuestLen::new(count as u64),
+                },
+                carrick_core::mm::transaction::HeldWrite::Bytes(bytes),
+            );
+            let wait = match written {
+                Ok(()) => {
+                    output.offset += count;
+                    continue;
                 }
-                Err(NativeProcessError::Busy) => {
+                Err(NativeProcessError::OwnerWait(wait)) => Some(wait),
+                Err(NativeProcessError::Busy) => None,
+                Err(NativeProcessError::SupplySelected) => {
+                    let (fault, sequence) = self
+                        .service
+                        .copyout_fault(address)
+                        .ok_or(NativeProcessError::Unsupported)?;
                     return self.begin_service_inner(
-                        ServiceOperation::CarrierWork {
-                            entry: OwnerEntry::Syscall,
-                            demand: carrick_core_abi::service::CarrierDemand::Work,
-                        },
-                        None,
+                        ServiceOperation::Fault(fault),
+                        Some(sequence),
                         None,
                         ServicePayload::Copyout(output),
-                        ServiceCompletion::Inline,
+                        ServiceCompletion::RetrySyscall,
                     );
-                }
-                Err(NativeProcessError::NeedsSupply) => {
-                    if previous_prepared_offset == Some(output.offset) {
-                        return Err(NativeProcessError::Unsupported);
-                    }
-                    let preparation =
-                        self.prepare_owner_output(carrick_core::mm::transaction::CopyoutRequest {
-                            address,
-                            len: carrick_guest_arch::GuestLen::new(count as u64),
-                        });
-                    match preparation {
-                        Ok(()) => {
-                            prepared_offset = Some(output.offset);
-                            continue;
-                        }
-                        Err(NativeProcessError::OwnerWait(wait)) => {
-                            return self.begin_service_inner(
-                                ServiceOperation::CarrierWork {
-                                    entry: OwnerEntry::Syscall,
-                                    demand: carrick_core_abi::service::CarrierDemand::Work,
-                                },
-                                None,
-                                Some(wait),
-                                ServicePayload::Copyout(output),
-                                ServiceCompletion::Inline,
-                            );
-                        }
-                        Err(NativeProcessError::Busy) => {
-                            return self.begin_service_inner(
-                                ServiceOperation::CarrierWork {
-                                    entry: OwnerEntry::Syscall,
-                                    demand: carrick_core_abi::service::CarrierDemand::Work,
-                                },
-                                None,
-                                None,
-                                ServicePayload::Copyout(output),
-                                ServiceCompletion::Inline,
-                            );
-                        }
-                        Err(NativeProcessError::SupplySelected) => {
-                            let (fault, sequence) = self
-                                .service
-                                .copyout_fault(address)
-                                .ok_or(NativeProcessError::Unsupported)?;
-                            return self.begin_service_inner(
-                                ServiceOperation::Fault(fault),
-                                Some(sequence),
-                                None,
-                                ServicePayload::Copyout(output),
-                                ServiceCompletion::RetrySyscall,
-                            );
-                        }
-                        Err(NativeProcessError::Fault) if output.prefix_on_fault => {
-                            return Ok(entropy_copy_fault(output.offset));
-                        }
-                        Err(error) => return Err(error),
-                    }
                 }
                 Err(NativeProcessError::Fault) if output.prefix_on_fault => {
                     return Ok(entropy_copy_fault(output.offset));
                 }
                 Err(error) => return Err(error),
-            }
+            };
+            return self.begin_service_inner(
+                ServiceOperation::CarrierWork {
+                    entry: OwnerEntry::Syscall,
+                    demand: carrick_core_abi::service::CarrierDemand::Work,
+                },
+                None,
+                wait,
+                ServicePayload::Copyout(output),
+                ServiceCompletion::Inline,
+            );
         }
         if let Some(effect) = output.effect.as_mut() {
             effect.commit().unwrap_or_else(|_| {
@@ -1958,12 +1910,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // prepared for the access its rerun needs: a page made only
         // readable would refuse the same write again.
         let prepared = if request.access == carrick_guest_arch::Access::Write {
-            self.service.prepare_owned_write(
+            self.service.write_owned_output(
                 &mm,
                 carrick_core::mm::transaction::CopyoutRequest {
                     address: request.address,
                     len: request.len,
                 },
+                carrick_core::mm::transaction::HeldWrite::Prepare,
             )
         } else {
             self.service.prepare_owned_read(&mm, request)
@@ -2692,10 +2645,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             };
             let count = (4096 - (next as usize & 4095)).min(capacity - prepared);
             let target = UserVa::new(next);
-            match self.prepare_owner_output(carrick_core::mm::transaction::CopyoutRequest {
-                address: target,
-                len: carrick_guest_arch::GuestLen::new(count as u64),
-            }) {
+            match self.write_owner_output(
+                carrick_core::mm::transaction::CopyoutRequest {
+                    address: target,
+                    len: carrick_guest_arch::GuestLen::new(count as u64),
+                },
+                carrick_core::mm::transaction::HeldWrite::Prepare,
+            ) {
                 Ok(()) => prepared += count,
                 Err(NativeProcessError::Fault) => break,
                 Err(NativeProcessError::Busy) => {

@@ -18512,10 +18512,7 @@ fn prepare_poll_argument(
     len: carrick_guest_arch::GuestLen,
     address: UserVa,
 ) -> Result<(), NativeProcessError> {
-    use carrick_core::mm::transaction::{
-        SelectionVenues, UserWriteRequest, UserWriteTarget, UserWriteVenue,
-    };
-    use carrick_core::mm::transfer::ValidatedChunk;
+    use carrick_core::mm::transaction::{SelectionVenues, UserWriteTarget, UserWriteVenue};
     use carrick_el1::fault::NoopCowResolver;
     struct Supply {
         prepared: native_fault_supply_tests::SelectionWords<'static>,
@@ -18539,9 +18536,9 @@ fn prepare_poll_argument(
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
-            panic!("read preparation has no output")
+            Ok(())
         }
         fn supply_cow(
             &mut self,
@@ -18565,7 +18562,7 @@ fn prepare_poll_argument(
             );
             Some(Ok(()))
         }
-        fn copy(&mut self, _: &ValidatedChunk<'_, Aarch64ParkedContext>, _: &[u8]) -> bool {
+        fn copy(&mut self, _: &carrick_core::mm::transaction::HeldOutput<'_>, _: &[u8]) -> bool {
             panic!("preparation must not copy user output")
         }
     }

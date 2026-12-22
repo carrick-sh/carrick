@@ -303,6 +303,13 @@ pub enum LeaderExitVenue {
     Host,
 }
 
+/// One transfer into a destination its owner holds, for the operation the
+/// owner keeps custody of meanwhile.
+pub type OwnedCopyoutSource<'s> = dyn FnMut(
+        &carrick_sched_core::object_wait::OperationToken,
+        &carrick_core::mm::transaction::HeldOutput<'_>,
+    ) + 's;
+
 pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_core::ThreadCtx> {
     /// Who retires this process's non-last leader's raw `exit`.
     fn leader_exit_venue(&self) -> LeaderExitVenue {
@@ -471,12 +478,16 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
     ) -> carrick_core::mm::transaction::OwnedOperationYield {
         carrick_core::mm::transaction::OwnedOperationYield::Unrouted(operation)
     }
-    fn prepare_owned_copyout(
+    /// Run `source` once while this thread's MM holds `request`'s pages
+    /// writable. Any other answer means the source did not run; the caller
+    /// keeps its operation at the same byte (#4374).
+    fn deliver_owned_copyout(
         &mut self,
         _request: carrick_core::mm::transaction::CopyoutRequest,
         operation: carrick_sched_core::object_wait::OperationToken,
-    ) -> carrick_core::mm::transaction::CopyoutPreparation {
-        carrick_core::mm::transaction::CopyoutPreparation::Unrouted(operation)
+        _source: &mut OwnedCopyoutSource<'_>,
+    ) -> carrick_core::mm::transaction::CopyoutDelivery {
+        carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation)
     }
     /// Retain constructor custody with output; drop rolls it back on cancellation.
     fn complete_constructor_output(

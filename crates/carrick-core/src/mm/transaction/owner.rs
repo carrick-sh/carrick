@@ -751,9 +751,37 @@ impl<
         Ok(root.generation().raw())
     }
 
-    // These are independently borrowed production owner venues, not portal state.
+    /// Select the continuation's next page under a hold of its own. The page
+    /// can be taken back as soon as this returns, so its user must
+    /// [`Self::revalidate`] it. That is for a host copy, which pins physical
+    /// custody in between; a guest copy uses [`Self::write_user`], whose hold
+    /// covers both.
     pub fn select<W: LiveDescriptorWords + ?Sized, R: PreparedPageResolver, C: CowResolver>(
         &self,
+        continuation: &TransferContinuation,
+        words: &W,
+        venues: SelectionVenues<'_, R, C>,
+    ) -> Result<TransferStep, MmError> {
+        if continuation.is_complete() {
+            return Ok(TransferStep::Complete);
+        }
+        let editor = match self.editor_for(continuation.handle, venues.slot) {
+            Err(MmError::Busy) => return Ok(TransferStep::Suspended),
+            result => result?,
+        };
+        self.select_held(&editor, continuation, words, venues)
+    }
+
+    // These are independently borrowed production owner venues, not portal state.
+    /// [`Self::select`] under the caller's hold: the page stays as selected
+    /// until `editor` is released.
+    pub(crate) fn select_held<
+        W: LiveDescriptorWords + ?Sized,
+        R: PreparedPageResolver,
+        C: CowResolver,
+    >(
+        &self,
+        editor: &SpaceEditor<'_, Context>,
         continuation: &TransferContinuation,
         words: &W,
         venues: SelectionVenues<'_, R, C>,
@@ -767,16 +795,15 @@ impl<
         if continuation.is_complete() {
             return Ok(TransferStep::Complete);
         }
+        let mm = continuation.handle.mm().raw();
+        if editor.key() != mm {
+            return Err(MmError::Stale);
+        }
+        let index = editor.index();
         let retry = self.observe_wait(
             continuation.handle,
             carrick_core_abi::PortalWaitCause::Reservations,
         )?;
-        let mm = continuation.handle.mm().raw();
-        let index = self.spaces.find(mm).ok_or(MmError::Stale)?;
-        let _editor = match self.editor_for(continuation.handle, slot) {
-            Err(MmError::Busy) => return Ok(TransferStep::Suspended),
-            result => result?,
-        };
         let gate =
             self.observe_wait(continuation.handle, carrick_core_abi::PortalWaitCause::Gate)?;
         let Some(grant) = self.spaces.grant(index, mm) else {

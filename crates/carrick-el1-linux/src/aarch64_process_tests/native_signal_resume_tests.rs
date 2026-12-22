@@ -1272,7 +1272,6 @@ impl ReleaseSignal {
 #[test]
 fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv() {
     use carrick_core::mm::transaction::{SelectionVenues, UserWriteRequest, UserWriteVenue};
-    use carrick_core::mm::transfer::ValidatedChunk;
     use carrick_el1::fault::{NoopCowResolver, NoopPreparedResolver};
     use carrick_el1_abi::{
         FrameGrantResidencyTable, PortalGrantWindow, ReservationNodeFlags, ReservationProtection,
@@ -1289,6 +1288,8 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
         cow: NoopCowResolver,
         residency: Box<FrameGrantResidencyTable>,
         stack_ipa_base: u64,
+        /// The IPA the live tables give an address now.
+        ipa: Box<dyn Fn(u64) -> u64>,
         bytes: Vec<u8>,
     }
     impl UserWriteVenue<Aarch64ParkedContext> for StackWriteVenue {
@@ -1305,7 +1306,7 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<NativeProcessError>> {
             Ok(())
         }
@@ -1315,9 +1316,13 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<NativeProcessError>> {
             panic!("private stack pages must not request COW supply")
         }
-        fn copy(&mut self, fence: &ValidatedChunk<'_, Aarch64ParkedContext>, src: &[u8]) -> bool {
-            let chunk = fence.selected();
-            let offset = (chunk.ipa - self.stack_ipa_base) as usize;
+        fn copy(
+            &mut self,
+            held: &carrick_core::mm::transaction::HeldOutput<'_>,
+            src: &[u8],
+        ) -> bool {
+            let ipa = (self.ipa)(held.address().raw());
+            let offset = (ipa - self.stack_ipa_base) as usize;
             self.bytes[offset..offset + src.len()].copy_from_slice(src);
             true
         }
@@ -1779,14 +1784,18 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
             mmap_cycles.load(Ordering::Acquire) > 0
         });
 
+        let live_words = &*Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+        let root = fixture.tables.base;
         let venue = core::cell::RefCell::new(StackWriteVenue {
             prepared: NoopPreparedResolver,
             cow: NoopCowResolver,
             residency: crate::mm_portal::test_support::residency(),
             stack_ipa_base: crate::mm_portal::test_support::IPA,
+            ipa: Box::new(move |va| {
+                crate::mm_portal::test_support::fork_translate(live_words, root, va)
+            }),
             bytes: vec![0; stack_len as usize],
         });
-        let live_words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
         crate::aarch64_process::TEST_OWNER_ACCESS.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |_, address, _, bytes, _| {
                 let bytes = bytes?;

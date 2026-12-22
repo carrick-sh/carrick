@@ -17,6 +17,24 @@ pub const IPA: u64 = 0x9000_0000;
 pub const ROOT: u64 = 0x8000_0000;
 pub const RW: u64 = 3 | (1 << 6) | (1 << 10) | (1 << 54);
 
+/// The IPA the live tables give `va` now.
+pub fn fork_translate<W: carrick_mmu_core::aarch64::descriptor_txn::LiveDescriptorWords>(
+    words: &W,
+    root: u64,
+    va: u64,
+) -> u64 {
+    let mut table = root;
+    for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
+        let descriptor = words.load(table + ((va >> shift) & 511) * 8).unwrap();
+        if level == 3 || descriptor & 3 != 3 {
+            let span = 1u64 << shift;
+            return (descriptor & 0x0000_ffff_ffff_f000 & !(span - 1)) + (va & (span - 1));
+        }
+        table = descriptor & 0x0000_ffff_ffff_f000;
+    }
+    unreachable!()
+}
+
 pub struct Region {
     pub ptr: NonNull<u8>,
     pub bank: Option<std::sync::Arc<Bank>>,

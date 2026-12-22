@@ -555,6 +555,53 @@ impl MemoryValidator for HardwareValidator {
     }
 }
 
+/// One transfer into a held destination, for the operation the owner keeps
+/// custody of meanwhile.
+pub type CopyoutSource<'s> =
+    dyn FnMut(&carrick_sched_core::object_wait::OperationToken, &mut HeldCopy<'_>) + 's;
+
+/// The output copier of a transfer that runs inside its destination's hold:
+/// the same guarded copy the refused attempt used. It takes no input, and it
+/// refuses output past the hold, which bounds how long the hold lasts.
+pub struct HeldCopy<'h> {
+    held: &'h carrick_core::mm::transaction::HeldOutput<'h>,
+    copy: &'h mut dyn FnMut(u64, &[u8]) -> bool,
+    refused: Option<carrick_core::mm::transaction::CopyoutRequest>,
+}
+
+impl<'h> HeldCopy<'h> {
+    pub fn new(
+        held: &'h carrick_core::mm::transaction::HeldOutput<'h>,
+        copy: &'h mut dyn FnMut(u64, &[u8]) -> bool,
+    ) -> Self {
+        Self {
+            held,
+            copy,
+            refused: None,
+        }
+    }
+}
+
+impl UserCopy for HeldCopy<'_> {
+    fn copy_in(&mut self, _dst: &mut [u8], _src: u64) -> bool {
+        false
+    }
+    fn copy_out(&mut self, address: u64, bytes: &[u8]) -> bool {
+        let output = carrick_core::mm::transaction::CopyoutRequest {
+            address: carrick_guest_arch::UserVa::new(address),
+            len: carrick_guest_arch::GuestLen::new(bytes.len() as u64),
+        };
+        if self.held.holds(output) && (self.copy)(address, bytes) {
+            return true;
+        }
+        self.refused = Some(output);
+        false
+    }
+    fn take_copyout_refusal(&mut self) -> Option<carrick_core::mm::transaction::CopyoutRequest> {
+        self.refused.take()
+    }
+}
+
 /// How a file operation moves bytes between a user buffer and the object's
 /// cache. EL1 checks stage-1 permissions and copies with fixup-guarded
 /// unprivileged accesses; the host copies through the guest address space.
@@ -575,12 +622,17 @@ pub trait UserCopy {
     ) -> carrick_core::mm::transaction::OwnedOperationYield {
         carrick_core::mm::transaction::OwnedOperationYield::Unrouted(operation)
     }
-    fn prepare_copyout(
+    /// Deliver a refused output through the memory's owner, which calls
+    /// `source` once while it holds `request`'s pages writable. The source
+    /// runs the operation's own transfer, so the object gives up only the
+    /// bytes that land.
+    fn deliver_copyout(
         &mut self,
         _request: carrick_core::mm::transaction::CopyoutRequest,
         operation: carrick_sched_core::object_wait::OperationToken,
-    ) -> carrick_core::mm::transaction::CopyoutPreparation {
-        carrick_core::mm::transaction::CopyoutPreparation::Unrouted(operation)
+        _source: &mut CopyoutSource<'_>,
+    ) -> carrick_core::mm::transaction::CopyoutDelivery {
+        carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation)
     }
 
     /// Consume a typed owner refusal from the last output attempt. No byte

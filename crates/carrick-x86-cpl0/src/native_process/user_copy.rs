@@ -1,18 +1,14 @@
 //! Native process user-copy mechanics.
 use super::*;
 use carrick_core::mm::transaction::{
-    SelectionVenues, UserWriteError, UserWriteRequest, UserWriteVenue, VenueRefusal,
+    CopyoutRequest, HeldWrite, SelectionVenues, Supply, UserAccess, UserWriteError,
+    UserWriteTarget, UserWriteVenue, VenueRefusal,
 };
 use carrick_el1_abi::KernelFaultVenues;
 
 /// Physical crossings and ISA byte access for the shared native-write protocol.
 struct NativeWriteVenue<'a> {
-    /// Only a preparation may select a page for the fault service: its
-    /// caller begins that service with the selection. A copy that selected
-    /// one would leave it published with no service to take it, and the
-    /// CPU's next selection (the caller's own preparation, or a later COW
-    /// fault) would find the slot taken.
-    allow_backing: bool,
+    supply: Supply,
     task: &'a CurrentTask,
     address: UserVa,
     slot: SlotId,
@@ -71,17 +67,9 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
     }
     fn settle_completions(
         &mut self,
-        request: &UserWriteRequest<'_>,
+        handle: carrick_el1_abi::El1MmHandle,
     ) -> Result<(), VenueRefusal<Self::Error>> {
-        self.settle_cow_grants(request.handle)
-    }
-    /// A preparation resolves the same COW grants as a write (#2716): it
-    /// rings the same settlement before it returns.
-    fn settle_preparation(
-        &mut self,
-        target: &carrick_core::mm::transaction::UserWriteTarget,
-    ) -> Result<(), VenueRefusal<Self::Error>> {
-        self.settle_cow_grants(target.handle)
+        self.settle_cow_grants(handle)
     }
     fn supply_cow(
         &mut self,
@@ -107,7 +95,7 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
         &mut self,
         window: carrick_el1_abi::PortalGrantWindow,
     ) -> Option<Result<(), VenueRefusal<Self::Error>>> {
-        if !self.allow_backing {
+        if self.supply == Supply::Refuses {
             return None;
         }
         Some((|| {
@@ -151,21 +139,16 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
             },
         )
     }
-    fn copy(
-        &mut self,
-        fence: &carrick_core::mm::transfer::ValidatedChunk<'_, ParkedContextWords>,
-        bytes: &[u8],
-    ) -> bool {
-        let selected = fence.selected();
-        // SAFETY: the shared exact-MM fence retains this user-write span;
+    fn copy(&mut self, held: &carrick_core::mm::transaction::HeldOutput<'_>, bytes: &[u8]) -> bool {
+        // SAFETY: the shared exact-MM hold retains this user-write span;
         // the protocol supplies exactly its bounded source bytes.
         unsafe {
             carrick_el1::isa::x86::user_access::copy(
                 self.task,
-                selected.va.raw() as *mut u8,
+                held.address().raw() as *mut u8,
                 bytes.as_ptr(),
                 bytes.len(),
-                selected.va.raw(),
+                held.address().raw(),
                 true,
             )
         }
@@ -183,9 +166,42 @@ impl Service {
             mm,
             address,
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
-            Some(bytes),
-            carrick_guest_arch::Access::Write,
+            UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
         )
+    }
+
+    /// An owned answer's write, for the caller that retains the answer.
+    pub(super) fn write_owned(
+        &mut self,
+        mm: &Mm,
+        request: CopyoutRequest,
+        write: HeldWrite<'_>,
+        supply: Supply,
+    ) -> Result<(), NativeProcessError> {
+        #[cfg(feature = "test-support")]
+        let answer = if let HeldWrite::Bytes(bytes) = write {
+            if crate::test_support::take_owned_copy_busy(true) {
+                return Err(NativeProcessError::Busy);
+            }
+            Some((bytes, crate::test_support::begin_owned_copy()))
+        } else {
+            None
+        };
+        let written = self.access_user_target(
+            mm,
+            request.address,
+            request.len,
+            UserAccess::Write(write, supply),
+        );
+        #[cfg(feature = "test-support")]
+        if let Some((bytes, rerun)) = answer {
+            if written.is_ok() {
+                crate::test_support::hold_armed_owned_publication(bytes);
+            } else {
+                crate::test_support::abort_owned_copy(rerun);
+            }
+        }
+        written
     }
 
     pub(super) fn access_user_target(
@@ -193,8 +209,7 @@ impl Service {
         mm: &Mm,
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
-        bytes: Option<&[u8]>,
-        access: carrick_guest_arch::Access,
+        access: UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
         // Reading the live root is a CPU fact, not owner contention.
         let live = carrick_el1::isa::x86::hardware_live_root()
@@ -225,7 +240,7 @@ impl Service {
         let prepared =
             unsafe { carrick_el1::fault::X86PreparedResolver::under_editor(mm.mm.raw(), &words) };
         let mut venue = NativeWriteVenue {
-            allow_backing: bytes.is_none(),
+            supply: access.supply(),
             task: self.task,
             address,
             slot: self.slot,
@@ -241,40 +256,13 @@ impl Service {
         };
         #[cfg(feature = "test-support")]
         let held = crate::test_support::hold_editor_for_early_release(self.task);
-        let result = if let Some(bytes) = bytes {
-            owner.write_user_bytes(
-                UserWriteRequest {
-                    handle,
-                    address,
-                    bytes,
-                    slot: self.slot,
-                },
-                &words,
-                &mut venue,
-            )
-        } else if access == carrick_guest_arch::Access::Read {
-            owner.prepare_user_read(
-                carrick_core::mm::transaction::UserWriteTarget {
-                    handle,
-                    address,
-                    len,
-                    slot: self.slot,
-                },
-                &words,
-                &mut venue,
-            )
-        } else {
-            owner.prepare_user_write(
-                carrick_core::mm::transaction::UserWriteTarget {
-                    handle,
-                    address,
-                    len,
-                    slot: self.slot,
-                },
-                &words,
-                &mut venue,
-            )
+        let target = UserWriteTarget {
+            handle,
+            address,
+            len,
+            slot: self.slot,
         };
+        let result = owner.access_user(target, access, &words, &mut venue);
         #[cfg(feature = "test-support")]
         crate::test_support::release_editor_before_park(
             held,

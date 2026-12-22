@@ -23,11 +23,11 @@
 //!   host's harvest reports them again).
 //!
 //! With a native owner, a refused copy-out never leaves the ring: the items
-//! are put back, the owner prepares the buffer (a first touch is supplied,
-//! or waited for) and the call harvests again; a buffer the owner faults is
-//! EFAULT, its reports still queued, as on Linux. A pwait mask is armed
-//! before the preparation, so a suspended preparation keeps it like a parked
-//! wait does. A full operation arena is "not now": the call parks on the
+//! are put back, and the call harvests again while the owner holds the
+//! buffer's pages (a first touch is supplied, or waited for, before that
+//! hold); a buffer the owner faults is EFAULT, its reports still queued, as
+//! on Linux. A pwait mask is armed before the delivery, so a suspended
+//! delivery keeps it like a parked wait does. A full operation arena is "not now": the call parks on the
 //! arena's slot release and reruns, keeping what it accepted at entry (its
 //! armed mask, and its timeout's absolute expiry, retained by the native
 //! owner); a signal the mask does not block ends that wait with EINTR.
@@ -54,22 +54,23 @@
 use super::epoll_harvest::{Harvest, harvest};
 use super::{
     EL1_WAIT, Finish, IpcExecution, IpcRegion, IpcServed, IpcVenue, Parked, UserCopy,
-    argument_word, finish, from_sched_token, leave, linux, mm_key, notify_operation_release,
-    park_key, park_result, release_pin, retain_native_operation, set_result, snapshot, task_key,
-    to_sched_token,
+    argument_word, finish, leave, linux, mm_key, notify_operation_release, owned_token, park_key,
+    park_result, release_pin, retain_native_operation, returned_token, set_result, snapshot,
+    task_key,
 };
 use crate::dispatch::GuestDispatchFrame;
-use carrick_core::mm::transaction::{CopyoutPreparation, CopyoutRequest, OwnedOperationYield};
+use carrick_core::mm::transaction::{CopyoutDelivery, CopyoutRequest, OwnedOperationYield};
 use carrick_core_abi::wait::AcceptedWait;
 use carrick_el1_abi::IpcLeave;
-use carrick_el1_abi::ipc::epoll::{EpollHarvest, EpollItemRef, EpollReport};
+use carrick_el1_abi::ipc::epoll::{EpollItemRef, EpollReport};
 use carrick_el1_abi::ipc::fd::{Error as FdError, Fd, TableId};
 use carrick_el1_abi::ipc::pipe::WaitFor;
 use carrick_el1_abi::ipc::{
     BackingToken, IpcBacking, IpcCounterDeadline, IpcHandback, IpcObjectHandle, IpcOpKind,
     IpcOpToken, IpcOperation, IpcUserVa, OfdPin, RawIpcObject, RawOfdPin,
 };
-use carrick_guest_arch::CounterTick;
+use carrick_guest_arch::{CounterTick, GuestLen, UserVa};
+use carrick_sched_core::object_wait::{ObjectStateSnapshot, ObjectWaitKey};
 
 /// `epoll_pwait` on AArch64 (`epoll_wait` is not in its table).
 pub const SYS_EPOLL_PWAIT: usize = 22;
@@ -122,7 +123,7 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
     let record = sched.zone().slot(sched.slot()).current();
     finish(sched, token, &venue.region);
     // A continuation keeps the accepted mask in the control slot, whether it
-    // parked on readiness or on the owner's events-buffer preparation. In
+    // parked on readiness or on the owner's events-buffer supply. In
     // particular, lost readiness must re-park under that same snapshot.
     let served = serve_with(sched, frame, venue, user, Some(wait), &mut false, interrupt);
     let parked = record.is_some_and(|id| sched.zone().record(id).has_object_operation());
@@ -161,7 +162,7 @@ pub(super) fn serve<E: IpcExecution, M: UserCopy>(
     };
     let served = serve_with(sched, frame, venue, user, wait, &mut armed, interrupt);
     // A call that ends here restores the mask it armed. One that parked, or
-    // whose preparation suspended, handed it to its continuation, which
+    // whose delivery suspended, handed it to its continuation, which
     // resumes through `resume` (or reruns, after an operation-slot wait) and
     // never reads the mask argument again.
     if armed {
@@ -197,14 +198,13 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
         }
         Some(u64::from_le_bytes(bytes))
     };
-    let event_bytes = if frame.arm_scheduler() {
-        EVENT_BYTES
+    let layout = if frame.arm_scheduler() {
+        EventLayout::Aarch64
     } else {
-        12
+        EventLayout::X8664
     };
-    let data_offset = event_bytes - 8;
     let maxevents = i64::from(argument_word(frame, 2) as i32);
-    if maxevents <= 0 || maxevents > i32::MAX as i64 / event_bytes as i64 {
+    if maxevents <= 0 || maxevents > i32::MAX as i64 / layout.bytes() as i64 {
         return returned(frame, linux::EINVAL);
     }
     let wait = match wait {
@@ -257,14 +257,13 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
         },
     };
     let region = &venue.region;
-    let (mut op, mut object) = match pin_epoll(sched, frame, venue, wait) {
-        Ok(pinned) => pinned,
+    let mut op = IpcOperation::EMPTY;
+    let mut object = match pin_epoll(sched, frame, venue, wait, &mut op) {
+        Ok(object) => object,
         Err(served) => return served,
     };
     let buf = argument_word(frame, 1);
     let limit = usize::try_from(maxevents).map_or(BATCH, |n| n.min(BATCH));
-    // The owner prepared the events buffer for the last refused copy-out.
-    let mut prepared = false;
     loop {
         // Before the harvest: an item queued after it moves this snapshot.
         let wait = match wait {
@@ -276,103 +275,72 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
         } else {
             snapshot(sched, object, WaitFor::Readable)
         };
-        let mut reports = [EpollReport::default(); BATCH];
-        let mut taken = [EpollItemRef::default(); BATCH];
-        let (harvest, lock_wait) = match harvest(
-            sched,
-            region,
-            object,
-            op,
-            &mut reports[..limit],
-            &mut taken[..limit],
-        ) {
-            Harvest::Ready(harvest) => (harvest, None),
-            Harvest::WaitForRelease(operation, key, observed) => {
-                op = operation;
-                (EpollHarvest::default(), Some((key, observed)))
+        let mut report = report(sched, region, object, &op, user, buf, limit, layout);
+        if let Report::CopyRefused(events) = report {
+            if user.take_copyout_refusal().is_none() {
+                // No native owner retains this caller's memory: the
+                // host-owned lane resolves the fault and reports them.
+                release_pin(sched, OfdPin::from_raw(op.pin), region);
+                return leave(sched, IpcLeave::EpollCopyOut, IpcServed::Forward);
             }
-            Harvest::Refused => {
+            if wait == Wait::Poll {
+                // A resumed operation keeps a reached deadline: it harvests once.
+                op.deadline = IpcCounterDeadline::at(sched.now());
+            }
+            // The accepted mask covers the delivery and any wait for its
+            // operation slot: a suspended delivery resumes through
+            // `resume`, and a slot wait reruns, and neither reads the
+            // mask argument again.
+            if let Some(mask) = sigmask
+                && !*armed
+            {
+                if !user.arm_wait_sigmask(mask) {
+                    release_pin(sched, OfdPin::from_raw(op.pin), region);
+                    return leave(sched, IpcLeave::EpollSigmask, IpcServed::Forward);
+                }
+                *armed = true;
+            }
+            let token = match admit_wait(sched, frame, venue, user, &op, armed, interrupt) {
+                Admitted::Operation(token) => token,
+                Admitted::Parked(served) => return served,
+                Admitted::Rerun => {
+                    object = match pin_epoll(sched, frame, venue, wait, &mut op) {
+                        Ok(object) => object,
+                        Err(served) => return served,
+                    };
+                    continue;
+                }
+            };
+            match deliver(
+                sched, frame, region, object, &mut op, user, token, buf, events, layout,
+            ) {
+                Output::Reported(delivered) => report = delivered,
+                Output::Rerun => continue,
+                Output::Done(served) => return served,
+                Output::Retained(served) => {
+                    *armed = false;
+                    return served;
+                }
+            }
+        }
+        let lock_wait = match report {
+            Report::Events(events) => {
+                release_pin(sched, OfdPin::from_raw(op.pin), region);
+                return returned(frame, events as i64);
+            }
+            Report::Empty => None,
+            Report::WaitForRelease(key, observed) => Some((key, observed)),
+            Report::HostItems => {
+                release_pin(sched, OfdPin::from_raw(op.pin), region);
+                return leave(sched, IpcLeave::EpollHostItems, IpcServed::Forward);
+            }
+            Report::Busy => {
                 release_pin(sched, OfdPin::from_raw(op.pin), region);
                 return leave(sched, IpcLeave::ObjectBusy, IpcServed::Forward);
             }
+            // The delivery above settled it.
+            Report::CopyRefused(_) => invalid(),
         };
-        let taken = &taken[..harvest.reported];
-        if harvest.host_items != 0 {
-            // Only the host harvests a mixed set: put the zone reports back.
-            let _ = region.epoll_restore(object, taken, &Finish);
-            release_pin(sched, OfdPin::from_raw(op.pin), region);
-            return leave(sched, IpcLeave::EpollHostItems, IpcServed::Forward);
-        }
-        if harvest.reported > 0 {
-            let mut bytes = [0u8; BATCH * EVENT_BYTES];
-            for (event, report) in bytes
-                .chunks_exact_mut(event_bytes)
-                .zip(&reports[..harvest.reported])
-            {
-                let canonical = carrick_abi::LinuxEpollEvent::new(report.events, report.data);
-                if data_offset == 8 {
-                    event.copy_from_slice(&canonical.encode_aarch64());
-                } else {
-                    event.copy_from_slice(&carrick_abi::LinuxX8664EpollEvent::encode_event(
-                        canonical,
-                    ));
-                }
-            }
-            if !user.copy_out(buf, &bytes[..harvest.reported * event_bytes]) {
-                // Not delivered: queue the items again, so a later harvest
-                // reports them exactly once (Linux re-queues on a failed copy).
-                let _ = region.epoll_restore(object, taken, &Finish);
-                let Some(request) = user.take_copyout_refusal() else {
-                    // No native owner retains this caller's memory: the
-                    // host-owned lane resolves the fault and reports them.
-                    release_pin(sched, OfdPin::from_raw(op.pin), region);
-                    return leave(sched, IpcLeave::EpollCopyOut, IpcServed::Forward);
-                };
-                if wait == Wait::Poll {
-                    // A resumed operation keeps a reached deadline: it harvests once.
-                    op.deadline = IpcCounterDeadline::at(sched.now());
-                }
-                // The accepted mask covers the preparation and any wait for
-                // its operation slot: a suspended preparation resumes through
-                // `resume`, and a slot wait reruns, and neither reads the
-                // mask argument again.
-                if let Some(mask) = sigmask
-                    && !*armed
-                {
-                    if !user.arm_wait_sigmask(mask) {
-                        release_pin(sched, OfdPin::from_raw(op.pin), region);
-                        return leave(sched, IpcLeave::EpollSigmask, IpcServed::Forward);
-                    }
-                    *armed = true;
-                }
-                let token = match admit_wait(sched, frame, venue, user, op, armed, interrupt) {
-                    Admitted::Operation(token) => token,
-                    Admitted::Parked(served) => return served,
-                    Admitted::Rerun => {
-                        (op, object) = match pin_epoll(sched, frame, venue, wait) {
-                            Ok(pinned) => pinned,
-                            Err(served) => return served,
-                        };
-                        prepared = false;
-                        continue;
-                    }
-                };
-                match prepare_output(sched, frame, region, user, token, request, prepared) {
-                    Output::Rerun(back, ready) => {
-                        op = back;
-                        prepared = ready;
-                        continue;
-                    }
-                    Output::Done(served) => return served,
-                    Output::Retained(served) => {
-                        *armed = false;
-                        return served;
-                    }
-                }
-            }
-            release_pin(sched, OfdPin::from_raw(op.pin), region);
-            return returned(frame, harvest.reported as i64);
-        }
         let (key, observed, deadline) = if let Some((key, observed)) = lock_wait {
             // The lock is short-lived and precedes any readiness decision.
             // Its wake re-enters the call with the original absolute expiry.
@@ -411,12 +379,12 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
             *armed = true;
         }
         let token = if region.epoll_needs_host_release(object) {
-            match admit_wait(sched, frame, venue, user, op, armed, interrupt) {
+            match admit_wait(sched, frame, venue, user, &op, armed, interrupt) {
                 Admitted::Operation(token) => token,
                 Admitted::Parked(served) => return served,
                 Admitted::Rerun => {
-                    (op, object) = match pin_epoll(sched, frame, venue, wait) {
-                        Ok(pinned) => pinned,
+                    object = match pin_epoll(sched, frame, venue, wait, &mut op) {
+                        Ok(object) => object,
                         Err(served) => return served,
                     };
                     continue;
@@ -437,7 +405,7 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
             frame,
             region,
             token,
-            op,
+            &op,
             key,
             observed,
             deadline,
@@ -450,11 +418,8 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
             // Readiness moved before the park: retire the record (the pin
             // stays with `op`) and harvest again, still under the mask.
             Parked::Retry(token) => {
-                match region.finish_operation(token, || {
-                    notify_operation_release(region, sched.zone(), sched.slot())
-                }) {
-                    Ok(back) => op = back,
-                    Err(_) => return leave(sched, IpcLeave::StaleOperation, IpcServed::Forward),
+                if !retire(sched, region, token, &mut op) {
+                    return leave(sched, IpcLeave::StaleOperation, IpcServed::Forward);
                 }
             }
             Parked::Refused(token) => {
@@ -467,13 +432,15 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
 }
 
 /// Pin the call's epoll description for one pass (`Err`: how the call was
-/// served instead). The operation carries the pin and a finite deadline.
+/// served instead). `op` becomes the call's operation: it carries the pin and
+/// a finite deadline.
 fn pin_epoll<E: IpcExecution>(
     sched: &mut E,
     frame: &mut E::Frame,
     venue: &IpcVenue<'_>,
     wait: Wait,
-) -> Result<(IpcOperation, IpcObjectHandle), IpcServed> {
+    op: &mut IpcOperation,
+) -> Result<IpcObjectHandle, IpcServed> {
     let task = sched.task();
     let region = &venue.region;
     let Some(table) = venue.tables.table_of(task) else {
@@ -530,11 +497,11 @@ fn pin_epoll<E: IpcExecution>(
             operation(pin.into_raw(), RawIpcObject::default()),
         ));
     };
-    let mut op = operation(pin.into_raw(), object.to_raw());
+    *op = operation(pin.into_raw(), object.to_raw());
     if let Wait::Until(deadline) = wait {
         op.deadline = IpcCounterDeadline::at(deadline);
     }
-    Ok((op, object))
+    Ok(object)
 }
 
 /// A temporary mask this call armed is restored when it leaves without a
@@ -573,7 +540,7 @@ fn admit_wait<E: IpcExecution, M: UserCopy>(
     frame: &mut E::Frame,
     venue: &IpcVenue<'_>,
     user: &mut M,
-    op: IpcOperation,
+    op: &IpcOperation,
     armed: &mut bool,
     interrupt: &mut dyn FnMut() -> bool,
 ) -> Admitted {
@@ -589,7 +556,7 @@ fn admit_wait<E: IpcExecution, M: UserCopy>(
             |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, E::Context>| {
                 crate::sched::object_wait::deliver_completion(zone, slot, owned)
             };
-        match super::admit_operation_wait(region, zone, op, &completion).result {
+        match super::admit_operation_wait(region, zone, *op, &completion).result {
             Ok(token) => return Admitted::Operation(token),
             // SAFETY: the enrollment's key and its observation (sampled
             // before the failed arena probe) go straight to this lane's
@@ -637,14 +604,121 @@ fn admit_wait<E: IpcExecution, M: UserCopy>(
     }
 }
 
-/// How an events buffer the ring's copy refused was settled.
-// The owned operation record travels by value between two frames of one
-// entry (208 bytes since a splice pins two ends, #1790).
-#[allow(clippy::large_enum_variant)]
+/// The caller's `struct epoll_event`: packed on x86-64, padded on AArch64.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EventLayout {
+    Aarch64,
+    X8664,
+}
+
+impl EventLayout {
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Aarch64 => EVENT_BYTES,
+            Self::X8664 => 12,
+        }
+    }
+    fn encode(self, event: carrick_abi::LinuxEpollEvent, out: &mut [u8]) {
+        match self {
+            Self::Aarch64 => out.copy_from_slice(&event.encode_aarch64()),
+            Self::X8664 => {
+                out.copy_from_slice(&carrick_abi::LinuxX8664EpollEvent::encode_event(event));
+            }
+        }
+    }
+}
+
+/// What one harvest reported to the caller's buffer.
+enum Report {
+    /// This many events are in the buffer.
+    Events(usize),
+    /// Nothing was ready.
+    Empty,
+    /// The carrier holds a lock the harvest needs; this is its release.
+    WaitForRelease(ObjectWaitKey, ObjectStateSnapshot),
+    /// The set holds host items, which only the host harvests.
+    HostItems,
+    /// The object could not be locked.
+    Busy,
+    /// The buffer refused this many events. Each is queued again, so a later
+    /// harvest reports it exactly once (Linux re-queues on a failed copy).
+    CopyRefused(usize),
+}
+
+/// Harvest up to `limit` ready items and copy them to `buf`, or leave every
+/// one of them queued.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn report<E: IpcExecution, U: UserCopy>(
+    sched: &E,
+    region: &IpcRegion<'_>,
+    object: IpcObjectHandle,
+    op: &IpcOperation,
+    user: &mut U,
+    buf: u64,
+    limit: usize,
+    layout: EventLayout,
+) -> Report {
+    let limit = limit.min(BATCH);
+    let mut reports = [EpollReport::default(); BATCH];
+    let mut taken = [EpollItemRef::default(); BATCH];
+    let harvest = match harvest(
+        sched,
+        region,
+        object,
+        op,
+        &mut reports[..limit],
+        &mut taken[..limit],
+    ) {
+        Harvest::Ready(harvest) => harvest,
+        Harvest::WaitForRelease(key, observed) => return Report::WaitForRelease(key, observed),
+        Harvest::Refused => return Report::Busy,
+    };
+    let taken = &taken[..harvest.reported];
+    if harvest.host_items != 0 {
+        // Only the host harvests a mixed set: put the zone reports back.
+        let _ = region.epoll_restore(object, taken, &Finish);
+        return Report::HostItems;
+    }
+    if harvest.reported == 0 {
+        return Report::Empty;
+    }
+    if copy_events(user, buf, &reports[..harvest.reported], layout) {
+        return Report::Events(harvest.reported);
+    }
+    let _ = region.epoll_restore(object, taken, &Finish);
+    Report::CopyRefused(harvest.reported)
+}
+
+/// Copy a harvest's events to the caller. Out of line: the encoded bytes are
+/// never on the stack beneath the harvest itself.
+#[inline(never)]
+fn copy_events<U: UserCopy>(
+    user: &mut U,
+    buf: u64,
+    reports: &[EpollReport],
+    layout: EventLayout,
+) -> bool {
+    let mut bytes = [0u8; BATCH * EVENT_BYTES];
+    for (event, report) in bytes.chunks_exact_mut(layout.bytes()).zip(reports) {
+        layout.encode(
+            carrick_abi::LinuxEpollEvent::new(report.events, report.data),
+            event,
+        );
+    }
+    bytes
+        .get(..reports.len() * layout.bytes())
+        .is_some_and(|bytes| user.copy_out(buf, bytes))
+}
+
+/// How an events buffer the ring's direct copy refused was settled.
 enum Output {
-    /// Harvest again with this operation (its pin kept); `true` when the
-    /// owner prepared the buffer, so the next copy must succeed.
-    Rerun(IpcOperation, bool),
+    /// The harvest ran with the buffer held. The operation left the arena
+    /// and keeps its pin.
+    Reported(Report),
+    /// Nothing ran and nothing is left to wait for: harvest again, with the
+    /// operation as [`Output::Reported`] leaves it.
+    Rerun,
     /// The call ended.
     Done(IpcServed),
     /// The call's operation is retained (parked on the owner, or suspended
@@ -652,72 +726,112 @@ enum Output {
     Retained(IpcServed),
 }
 
-/// Settle a refused events copy-out through the native owner's exact-MM
-/// output preparation, the one the ring pipe read uses (`run`): a first
-/// touch is supplied (or waited for) and the call harvests again; only a
-/// buffer the owner faults is EFAULT. The harvested items are already
-/// queued again, and the call is retained as its `EpollWait` operation
-/// while the owner prepares, so a suspended call resumes through
-/// [`resume`] and harvests afresh.
-fn prepare_output<E: IpcExecution, M: UserCopy>(
+/// Report through the native owner's held write, the one the ring pipe read
+/// uses (`run`): the whole harvest runs while the buffer's pages are held
+/// writable, so a sibling's fork cannot take them back before the events are
+/// in them (#4374). A first touch is supplied or waited for, and only a
+/// buffer the owner faults is EFAULT. The items the direct copy could not
+/// deliver are queued again by then, and the call is retained as its
+/// `EpollWait` operation, so a suspended call resumes through [`resume`].
+#[allow(clippy::too_many_arguments)]
+fn deliver<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
     region: &IpcRegion<'_>,
+    object: IpcObjectHandle,
+    op: &mut IpcOperation,
     user: &mut M,
     token: IpcOpToken,
-    request: CopyoutRequest,
-    prepared: bool,
+    buf: u64,
+    events: usize,
+    layout: EventLayout,
 ) -> Output {
-    let operation = to_sched_token(token).unwrap_or_else(|_| invalid());
-    // One preparation may retry the hardware copy once. A refusal right
-    // after the owner reported the buffer ready has no errno authority.
-    let preparation = if prepared {
-        CopyoutPreparation::Unrouted(operation)
-    } else {
-        user.prepare_copyout(request, operation)
+    let window = CopyoutRequest {
+        address: UserVa::new(buf),
+        len: GuestLen::new((events * layout.bytes()) as u64),
     };
-    let ipc_token = |operation| from_sched_token(operation).unwrap_or_else(invalid);
-    let rerun = |sched: &mut E, token, ready| match region.finish_operation(token, || {
-        notify_operation_release(region, sched.zone(), sched.slot())
-    }) {
-        Ok(op) => Output::Rerun(op, ready),
-        Err(_) => invalid(),
+    let mut reported = None;
+    let delivery = user.deliver_copyout(window, owned_token(token), &mut |_, held| {
+        reported = Some(report(
+            &*sched, region, object, op, held, buf, events, layout,
+        ));
+    });
+    let mut rerun = |sched: &mut E, token| {
+        if !retire(sched, region, token, op) {
+            invalid::<()>();
+        }
     };
-    match preparation {
-        CopyoutPreparation::Ready(operation) => rerun(sched, ipc_token(operation), true),
-        CopyoutPreparation::Fault(operation) => {
-            finish(sched, ipc_token(operation), region);
+    match delivery {
+        CopyoutDelivery::Delivered(operation) => {
+            let token = returned_token(operation);
+            match reported.unwrap_or_else(invalid) {
+                // The owner lent these pages writable and the copy still
+                // refused them: no contention explains that.
+                Report::CopyRefused(_) => {
+                    retain_native_operation(sched, token);
+                    invalid()
+                }
+                report => {
+                    rerun(sched, token);
+                    Output::Reported(report)
+                }
+            }
+        }
+        CopyoutDelivery::Fault(operation) => {
+            finish(sched, returned_token(operation), region);
             Output::Done(returned(
                 frame,
                 carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
             ))
         }
-        CopyoutPreparation::Wait { operation, wait } => {
+        CopyoutDelivery::Wait { operation, wait } => {
             if wait.handle().mm().raw() != mm_key(sched.task()).0 {
                 invalid::<()>();
             }
             match park_result(sched.park_owner(frame, wait, operation)) {
                 Parked::Done(served) => Output::Retained(served),
-                Parked::Retry(token) => rerun(sched, token, false),
+                Parked::Retry(token) => {
+                    rerun(sched, token);
+                    Output::Rerun
+                }
                 Parked::Refused(_) => invalid(),
             }
         }
         // Contention is not now: yield the same operation through its
         // carrier-work owner; it resumes and harvests again.
-        CopyoutPreparation::Busy(operation) => match user.yield_owned_operation(operation) {
-            OwnedOperationYield::Ready(operation) => rerun(sched, ipc_token(operation), false),
+        CopyoutDelivery::Busy(operation) => match user.yield_owned_operation(operation) {
+            OwnedOperationYield::Ready(operation) => {
+                rerun(sched, returned_token(operation));
+                Output::Rerun
+            }
             OwnedOperationYield::Suspended => Output::Retained(IpcServed::Idle),
             OwnedOperationYield::Complete(result) => Output::Done(returned(frame, result)),
             OwnedOperationYield::Unrouted(_) => invalid(),
         },
-        CopyoutPreparation::Unrouted(operation) => {
+        CopyoutDelivery::Unrouted(operation) => {
             // Stale or quarantined execution keeps terminal custody.
-            retain_native_operation(sched, ipc_token(operation));
+            retain_native_operation(sched, returned_token(operation));
             invalid()
         }
-        CopyoutPreparation::Complete(result) => Output::Done(returned(frame, result)),
-        CopyoutPreparation::Suspended => Output::Retained(IpcServed::Idle),
+        CopyoutDelivery::Suspended => Output::Retained(IpcServed::Idle),
     }
+}
+
+/// Take a record out of the arena; its pin stays with `op`. Out of line: the
+/// record travels by value through the arena, not through a wait's frame.
+#[inline(never)]
+fn retire<E: IpcExecution>(
+    sched: &E,
+    region: &IpcRegion<'_>,
+    token: IpcOpToken,
+    op: &mut IpcOperation,
+) -> bool {
+    region
+        .finish_operation(token, || {
+            notify_operation_release(region, sched.zone(), sched.slot())
+        })
+        .map(|back| *op = back)
+        .is_ok()
 }
 
 /// A broken custody invariant: fail the run.
@@ -740,7 +854,7 @@ fn restart<E: IpcExecution>(
 ) -> IpcServed {
     match venue.region.begin_operation(op) {
         Ok(token) => {
-            let served = super::handback(sched, frame, token, op, IpcHandback::Restart, 0, venue);
+            let served = super::handback(sched, frame, token, &op, IpcHandback::Restart, 0, venue);
             leave(sched, IpcLeave::Restart, served)
         }
         Err(_) => {

@@ -19,19 +19,19 @@ fn no_cow() -> &'static carrick_el1_abi::CowGrantPool {
 #[test]
 fn permission_transition_rounds_preserve_separate_signal_stack_owner_writes() {
     use carrick_core::mm::transaction::{SelectionVenues, UserWriteRequest, UserWriteVenue};
-    use carrick_core::mm::transfer::ValidatedChunk;
     use carrick_el1_abi::{Aarch64ParkedContext, PortalGrantWindow};
     use carrick_mmu_core::aarch64::{GuestLeafPublication, GuestPermissionEdit, LeafAccess};
     use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerMmu};
 
-    struct StackCopy {
+    struct StackCopy<'a> {
+        tables: &'a Tables,
         prepared: NoopPreparedResolver,
         cow: NoopCowResolver,
         residency: Box<FrameGrantResidencyTable>,
         bytes: Vec<u8>,
         copies: usize,
     }
-    impl UserWriteVenue<Aarch64ParkedContext> for StackCopy {
+    impl UserWriteVenue<Aarch64ParkedContext> for StackCopy<'_> {
         type Prepared = NoopPreparedResolver;
         type Cow = NoopCowResolver;
         type Error = ();
@@ -45,7 +45,7 @@ fn permission_transition_rounds_preserve_separate_signal_stack_owner_writes() {
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             Ok(())
         }
@@ -55,10 +55,15 @@ fn permission_transition_rounds_preserve_separate_signal_stack_owner_writes() {
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             panic!("permission edits must not allocate frames")
         }
-        fn copy(&mut self, fence: &ValidatedChunk<'_, Aarch64ParkedContext>, bytes: &[u8]) -> bool {
-            let chunk = fence.selected();
-            assert_eq!(chunk.ipa, IPA + chunk.va.raw() - VA);
-            let offset = (chunk.ipa - IPA) as usize;
+        fn copy(
+            &mut self,
+            held: &carrick_core::mm::transaction::HeldOutput<'_>,
+            bytes: &[u8],
+        ) -> bool {
+            let va = held.address().raw();
+            let ipa = fork_translate(&self.tables.live(&CallerInvalidatesAsid), ROOT, va);
+            assert_eq!(ipa, IPA + va - VA);
+            let offset = (ipa - IPA) as usize;
             self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
             self.copies += 1;
             true
@@ -121,6 +126,7 @@ fn permission_transition_rounds_preserve_separate_signal_stack_owner_writes() {
         .unwrap();
     }
     let mut copy = StackCopy {
+        tables: &tables,
         prepared: NoopPreparedResolver,
         cow: NoopCowResolver,
         residency: residency(),
@@ -136,7 +142,7 @@ fn permission_transition_rounds_preserve_separate_signal_stack_owner_writes() {
     }
     let words = tables.live(&CallerInvalidatesAsid);
     let handle = portal.admitted_handle(mm, 0).unwrap();
-    let verify = |copy: &StackCopy, expected: &[u64]| {
+    let verify = |copy: &StackCopy<'_>, expected: &[u64]| {
         for (page, value) in expected.iter().enumerate() {
             let translation = Aarch64Mmu::translate(
                 &words,
@@ -4386,23 +4392,6 @@ fn owner_fork_untouched_private_file_reads_source_and_child_write_stays_private(
     );
 }
 
-fn fork_translate<W: carrick_mmu_core::aarch64::descriptor_txn::LiveDescriptorWords>(
-    words: &W,
-    root: u64,
-    va: u64,
-) -> u64 {
-    let mut table = root;
-    for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
-        let descriptor = words.load(table + ((va >> shift) & 511) * 8).unwrap();
-        if level == 3 || descriptor & 3 != 3 {
-            let span = 1u64 << shift;
-            return (descriptor & 0x0000_ffff_ffff_f000 & !(span - 1)) + (va & (span - 1));
-        }
-        table = descriptor & 0x0000_ffff_ffff_f000;
-    }
-    unreachable!()
-}
-
 #[test]
 fn owner_fork_resident_child_cow_copies_with_production_classifier() {
     fork_child_write_preparation(false);
@@ -4869,7 +4858,6 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
     let residency = residency();
     if prepare_first {
         use carrick_core::mm::transaction::{SelectionVenues, UserWriteRequest, UserWriteVenue};
-        use carrick_core::mm::transfer::ValidatedChunk;
         use carrick_el1::fault::{CowResolver, NoopPreparedResolver};
         struct OwnedOutput<'a, W> {
             words: &'a W,
@@ -4947,7 +4935,7 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
             }
             fn settle_completions(
                 &mut self,
-                _: &UserWriteRequest<'_>,
+                _: carrick_el1_abi::El1MmHandle,
             ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
                 Ok(())
             }
@@ -4959,12 +4947,13 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
             }
             fn copy(
                 &mut self,
-                fence: &ValidatedChunk<'_, carrick_el1_abi::Aarch64ParkedContext>,
+                held: &carrick_core::mm::transaction::HeldOutput<'_>,
                 bytes: &[u8],
             ) -> bool {
-                let selected = fence.selected();
-                assert_eq!(selected.handle().mm().raw(), 78);
-                assert_eq!(selected.ipa, self.cow.replacement_ipa);
+                assert_eq!(
+                    fork_translate(self.cow.words, self.cow.root, held.address().raw()),
+                    self.cow.replacement_ipa
+                );
                 self.cow.replacement.borrow_mut()[..bytes.len()].copy_from_slice(bytes);
                 self.copied += bytes.len();
                 true
@@ -9156,7 +9145,6 @@ mod native_child_tid_cow {
         use carrick_core::mm::transaction::{
             SelectionVenues, UserWriteError, UserWriteRequest, UserWriteVenue,
         };
-        use carrick_core::mm::transfer::ValidatedChunk;
         use carrick_el1_abi::{Aarch64ParkedContext, PortalGrantWindow};
 
         struct TypedCow<'a> {
@@ -9228,9 +9216,9 @@ mod native_child_tid_cow {
             }
             fn settle_completions(
                 &mut self,
-                request: &UserWriteRequest<'_>,
+                handle: carrick_el1_abi::El1MmHandle,
             ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
-                assert_eq!(request.handle.mm().raw(), MM);
+                assert_eq!(handle.mm().raw(), MM);
                 self.settled += 1;
                 Ok(())
             }
@@ -9269,13 +9257,14 @@ mod native_child_tid_cow {
             }
             fn copy(
                 &mut self,
-                fence: &ValidatedChunk<'_, Aarch64ParkedContext>,
+                held: &carrick_core::mm::transaction::HeldOutput<'_>,
                 bytes: &[u8],
             ) -> bool {
-                let selected = fence.selected();
-                assert_eq!(selected.handle().mm().raw(), MM);
-                assert_eq!(selected.va.raw(), VA);
-                assert_eq!(selected.ipa, GRANT);
+                assert_eq!(held.address().raw(), VA);
+                assert_eq!(
+                    super::fork_translate(&self.cow.arena.words(), ROOT, VA),
+                    GRANT
+                );
                 assert_eq!(bytes.len(), 4);
                 let index = self.spaces.find(MM).unwrap();
                 assert!(
@@ -9387,7 +9376,7 @@ fn readonly_copyin_preparation_selects_once_then_accepts_resident_input() {
 
 fn copy_preparation_selects_backing(read: bool) {
     use carrick_core::mm::transaction::{
-        SelectionVenues, UserWriteError, UserWriteRequest, UserWriteTarget, UserWriteVenue,
+        SelectionVenues, UserWriteError, UserWriteTarget, UserWriteVenue,
     };
     struct SupplyVenue<'a> {
         prepared: NoopPreparedResolver,
@@ -9409,7 +9398,7 @@ fn copy_preparation_selects_backing(read: bool) {
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             Ok(())
         }
@@ -9429,14 +9418,7 @@ fn copy_preparation_selects_backing(read: bool) {
             );
             Some(Err(().into()))
         }
-        fn copy(
-            &mut self,
-            _: &carrick_core::mm::transfer::ValidatedChunk<
-                '_,
-                carrick_el1_abi::Aarch64ParkedContext,
-            >,
-            _: &[u8],
-        ) -> bool {
+        fn copy(&mut self, _: &carrick_core::mm::transaction::HeldOutput<'_>, _: &[u8]) -> bool {
             panic!("preparation cannot publish guest output")
         }
     }
@@ -9513,8 +9495,8 @@ fn copy_preparation_selects_backing(read: bool) {
 #[test]
 fn owed_page_transfer_settles_before_supply() {
     use carrick_core::mm::transaction::{
-        OwedSettlement, SelectionVenues, UserWriteError, UserWriteRequest, UserWriteTarget,
-        UserWriteVenue, VenueRefusal,
+        OwedSettlement, SelectionVenues, UserWriteError, UserWriteTarget, UserWriteVenue,
+        VenueRefusal,
     };
     use carrick_el1::memory::reservations::Decision;
     use carrick_el1_abi::{
@@ -9560,7 +9542,7 @@ fn owed_page_transfer_settles_before_supply() {
             }
         }
 
-        fn settle_completions(&mut self, _: &UserWriteRequest<'_>) -> Result<(), VenueRefusal<()>> {
+        fn settle_completions(&mut self, _: El1MmHandle) -> Result<(), VenueRefusal<()>> {
             Ok(())
         }
 
@@ -9586,11 +9568,7 @@ fn owed_page_transfer_settles_before_supply() {
             Some(Err(().into()))
         }
 
-        fn copy(
-            &mut self,
-            _: &carrick_core::mm::transfer::ValidatedChunk<'_, Aarch64ParkedContext>,
-            _: &[u8],
-        ) -> bool {
+        fn copy(&mut self, _: &carrick_core::mm::transaction::HeldOutput<'_>, _: &[u8]) -> bool {
             panic!("preparation cannot publish guest output");
         }
     }
@@ -9872,9 +9850,9 @@ fn owner_munmap_then_mmap_null_places_outside_owed_return_in_ring() {
 }
 
 #[test]
-fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
+fn copyin_mapping_change_cannot_split_a_held_preparation_and_a_held_root_wakes_it_once() {
     use carrick_core::mm::transaction::{
-        SelectionVenues, UserWriteError, UserWriteRequest, UserWriteTarget, UserWriteVenue,
+        SelectionVenues, UserWriteError, UserWriteTarget, UserWriteVenue,
     };
     use carrick_el1_abi::{Aarch64ParkedContext, PortalGrantWindow, PortalWaitCause};
     use carrick_sched_core::object_wait::{OperationToken, OwnedObjectWakeEffects};
@@ -9906,13 +9884,7 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
-        ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
-            panic!("read preparation has no output completion")
-        }
-        fn settle_preparation(
-            &mut self,
-            _: &UserWriteTarget,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             if self.selections == 1 {
                 (self.change)();
@@ -9925,11 +9897,7 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             panic!("resident readable input needs no supply")
         }
-        fn copy(
-            &mut self,
-            _: &carrick_core::mm::transfer::ValidatedChunk<'_, Aarch64ParkedContext>,
-            _: &[u8],
-        ) -> bool {
+        fn copy(&mut self, _: &carrick_core::mm::transaction::HeldOutput<'_>, _: &[u8]) -> bool {
             panic!("read preparation cannot copy output")
         }
     }
@@ -9948,8 +9916,8 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
         .unwrap();
     let observe = || source.observe(SpaceWaitCause::Reservations).revision();
     let mut change = || {
-        // A real reservation publication advances the mapping generation
-        // between SELECT and REVALIDATE, while leaving the input readable.
+        // A real reservation publication, at the first moment the
+        // preparation lets another thread in: after its hold.
         portal
             .root(mm, 1)
             .unwrap()
@@ -9979,61 +9947,22 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
         len: carrick_guest_arch::GuestLen::new(8),
         slot: carrick_guest_arch::SlotId::new(0),
     };
+    // The page was found readable and finished under one hold, so the change
+    // that follows it has nothing left to invalidate: no wait, no second
+    // selection.
     let result = portal.prepare_user_read(target, &words, &mut venue);
-    let Err(UserWriteError::Owner(MmError::Wait(wait))) = result else {
-        panic!("mapping change must retain selected owner notification, got {result:?}");
-    };
-    assert_eq!(wait.handle(), handle);
-    assert_eq!(wait.cause(), PortalWaitCause::Reservations);
+    assert_eq!(result, Ok(()));
+    assert_eq!(venue.selections, 1);
     let revision = venue.sampled_revision.unwrap();
-    assert_eq!(wait.revision(), revision);
-    assert_eq!(venue.selections, 1, "no local retry loop");
     assert!(source.observe(SpaceWaitCause::Reservations).revision() > revision);
     let slots = region.portal_slots();
     assert!(slots.bind_carrier(handle.carrier()));
-    let enrollment = slots.authenticate_wait(zone, wait).unwrap();
-    let record = zone
-        .alloc_record(ThreadIdentity {
-            tid: 101,
-            serial: 1001,
-            mm: mm.raw(),
-            file_table: 1,
-            generation: 1,
-            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-            affinity: 0,
-            lifecycle_page: 0,
-            control_slot: 0,
-        })
-        .unwrap();
     let delivered = core::cell::RefCell::new(Vec::new());
     let complete = |owned: OwnedObjectWakeEffects<'_, Aarch64ParkedContext>| {
         let _ = owned.deliver_handbacks(&mut |r| delivered.borrow_mut().push(r));
     };
-    // Delay queue admission, so the changed pre-selection observation must
-    // retain its owned operation until admission releases and probes it once.
-    let queue = zone
-        .object_wait_with_completion(
-            source.key(SpaceWaitCause::Reservations),
-            &BoundedSpin(0),
-            &complete,
-        )
-        .unwrap();
-    enrollment
-        .park_host(record, OperationToken::new(701, 11).unwrap(), &complete)
-        .unwrap();
-    assert!(delivered.borrow().is_empty());
-    drop(queue);
-    assert_eq!(*delivered.borrow(), [zone.record_ref(record)]);
-    let operation = unsafe { zone.record(record).take_object_operation() }.unwrap();
-    assert_eq!(operation.index(), 701);
-    assert_eq!(portal.prepare_user_read(target, &words, &mut venue), Ok(()));
-    assert_eq!(venue.selections, 2, "one wake and one redispatch");
-    assert_eq!(delivered.borrow().len(), 1, "no duplicate wake");
-    zone.free_record(record);
-
-    // This time the real owner publication happens after queue enrollment.
-    // The held reservation root is the producer, rather than queue admission.
-    delivered.borrow_mut().clear();
+    // The owner publication happens after queue enrollment: the held
+    // reservation root is the producer, rather than queue admission.
     let mut held = portal.root(mm, 1).unwrap();
     let revision = source.observe(SpaceWaitCause::Reservations).revision();
     let result = portal.prepare_user_read(target, &words, &mut venue);
@@ -10043,7 +9972,7 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
     assert_eq!(wait.handle(), handle);
     assert_eq!(wait.cause(), PortalWaitCause::Reservations);
     assert_eq!(wait.revision(), revision);
-    assert_eq!(venue.selections, 2, "root refusal precedes selection");
+    assert_eq!(venue.selections, 1, "root refusal precedes selection");
     let record = zone
         .alloc_record(ThreadIdentity {
             tid: 102,
@@ -10090,7 +10019,7 @@ fn copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once() {
     );
     assert_eq!(portal.prepare_user_read(target, &words, &mut venue), Ok(()));
     assert_eq!(
-        venue.selections, 3,
+        venue.selections, 2,
         "release permits one successful redispatch"
     );
     assert_eq!(
