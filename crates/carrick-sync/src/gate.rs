@@ -2,11 +2,11 @@
 //! its result in the same lock hold.
 use crate::{
     Alerts, At, Current, Drain, Ended, Law, Level, Locked, MaySleep, MayWaitForever, Platform,
-    TimerL, Top, Word,
+    Spin, TimerL, Top, Waits, Word, level::NodeL,
 };
 use core::{
     cell::Cell,
-    fmt::Debug,
+    fmt::{self, Debug},
     marker::{PhantomData, PhantomPinned},
     ops::Deref,
     pin::Pin,
@@ -39,23 +39,23 @@ pub struct Until {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(pub u64);
 
-pub struct Gate<T: State, L: Level, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
+pub struct Gate<T: State, L: Spin, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
 
-struct Waiting<T: State, L: Level, P: Platform> {
+struct Waiting<T: State, L: Spin, P: Platform> {
     state: T,
     first: *const Node<T, L, P>,
     last: *const Node<T, L, P>,
 }
 // SAFETY: it points at nodes that are reached only under the gate's lock.
-unsafe impl<T: State, L: Level, P: Platform> Send for Waiting<T, L, P> {}
-impl<T: State, L: Level, P: Platform> Law for Waiting<T, L, P> {
+unsafe impl<T: State, L: Spin, P: Platform> Send for Waiting<T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Law for Waiting<T, L, P> {
     /// Nobody is left waiting for something that is already true.
     fn settle<H: Level>(&mut self, at: &mut At<'_, H>) {
         todo!()
     }
 }
 
-impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn new(state: T) -> Self {
         todo!()
     }
@@ -135,9 +135,14 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
         todo!()
     }
 
-    /// An object joins the queue. Until it is granted or withdrawn, the node keeps `owner` alive.
-    /// Nothing keeps the gate alive: dropping one with a node in it stops the kernel. `node` finds
-    /// the node inside the owner, and must be on no other gate.
+    /// An object joins the queue. The node keeps `owner` alive until it is withdrawn, or
+    /// [`Observer::granted`] has returned. `node` finds it inside the owner. It must be waiting for
+    /// nothing, here or at another gate.
+    ///
+    /// Nothing keeps the gate alive, so its owner must withdraw the node first. The kernel stops if
+    /// a gate is dropped with a node in it. It also stops if one was moved, at the next `withdraw`
+    /// or `check` of a node that was in it. Once the node is granted, the gate may go: nothing
+    /// looks for it again.
     pub fn enrol<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -149,8 +154,20 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
         todo!()
     }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
-    /// been called yet, the result comes back here instead.
+    /// been called yet, the result comes back here instead. One step decides which of the two gets
+    /// it.
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
+        let inner = at.take::<L>();
+        todo!()
+    }
+    /// For the idle check. Is anybody at fault that this node waits here? Says in `out` what it
+    /// waits for. The answer is only about this moment, unless every CPU is idle.
+    pub fn check<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        node: &Node<T, L, P>,
+        out: &mut dyn fmt::Write,
+    ) -> Waits {
         let inner = at.take::<L>();
         todo!()
     }
@@ -163,14 +180,18 @@ pub trait Observer<T: State>: Send + Sync + Sized + 'static {
     /// Runs once for each grant, at this CPU's next drain point, holding no lock. It may take any
     /// spinlock, and may enrol again. It can't sleep, wait or allocate. An object that waits twice
     /// for one type of state needs a `Got` that says which.
+    ///
+    /// Two calls for one object may overlap: once it has enrolled again, another CPU may grant it
+    /// and make the next call before this one has returned. So enrol last.
     fn granted(this: &Self::Ref, at: &mut At<'_, Drain>, got: T::Got);
 }
-/// A counted pointer, which a node can hold on to.
+/// A counted pointer, which a node can hold on to. One CPU may take a count, and another give it
+/// back.
 ///
 /// # Safety
 /// The object neither moves nor goes away while a clone exists. `into_raw` keeps its count, until
 /// `from_raw` takes it back.
-pub unsafe trait Keep<O>: Clone + Deref<Target = O> {
+pub unsafe trait Keep<O>: Clone + Send + Deref<Target = O> {
     fn into_raw(self) -> NonNull<O>;
     /// # Safety
     /// `raw` came from `into_raw`, and this is its only use.
@@ -178,44 +199,52 @@ pub unsafe trait Keep<O>: Clone + Deref<Target = O> {
 }
 
 /// A place in a gate's queue. An object that waits has one as a field for each thing it waits for.
-pub struct Node<T: State, L: Level, P: Platform> {
+pub struct Node<T: State, L: Spin, P: Platform> {
     errand: Errand,
+    /// To be compared, and never followed: the gate may have moved, or be gone.
     home: P::Ptr<Gate<T, L, P>>,
-    inner: P::Cell<Inner<T, L, P>>,
+    place: P::Cell<Place<T, L, P>>,
+    /// Decides between `granted` and `withdraw`. It has a lock of its own, because the gate may be
+    /// gone by then.
+    got: Locked<Option<T::Got>, NodeL, P>,
     _pin: PhantomPinned,
 }
-struct Inner<T: State, L: Level, P: Platform> {
+struct Place<T: State, L: Spin, P: Platform> {
     prev: *const Node<T, L, P>,
     next: *const Node<T, L, P>,
     want: Option<T::Want>,
-    got: Option<T::Got>,
 }
-// SAFETY: `inner` is reached only under the lock of the gate that `home` names.
-unsafe impl<T: State, L: Level, P: Platform> Send for Node<T, L, P> {}
+// SAFETY: `place` is reached only under the lock of the gate that has the node in its queue.
+unsafe impl<T: State, L: Spin, P: Platform> Send for Node<T, L, P> {}
 // SAFETY: as above.
-unsafe impl<T: State, L: Level, P: Platform> Sync for Node<T, L, P> {}
-impl<T: State, L: Level, P: Platform> Node<T, L, P> {
+unsafe impl<T: State, L: Spin, P: Platform> Sync for Node<T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     pub fn new() -> Self {
         todo!()
     }
 }
-impl<T: State, L: Level, P: Platform> Default for Node<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Default for Node<T, L, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// What one CPU does at its next drain point: granted objects, and objects whose last reference
-/// went. Each is linked through itself, so adding one never allocates.
+/// What one CPU has to do for others, soon. Nobody else touches it.
+///
+/// Threads that it has woken are queued when it opens its last spinlock. Granted objects, and objects
+/// whose last reference went, run at its next drain point. Each is linked through itself, so adding
+/// one never allocates.
 pub struct DrainList {
     first: Cell<Option<NonNull<Errand>>>,
     last: Cell<Option<NonNull<Errand>>>,
+    enrolled: Cell<isize>,
 }
 impl DrainList {
     pub const fn new() -> Self {
         DrainList {
             first: Cell::new(None),
             last: Cell::new(None),
+            enrolled: Cell::new(0),
         }
     }
     /// # Safety
@@ -223,9 +252,18 @@ impl DrainList {
     pub unsafe fn push(&self, errand: NonNull<Errand>) {
         todo!()
     }
-    /// Runs until the list is empty. False if it was empty already.
+    /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
+    /// already.
     pub fn run(&self, at: &mut At<'_, Drain>) -> bool {
         todo!()
+    }
+    pub fn is_empty(&self) -> bool {
+        todo!()
+    }
+    /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
+    /// sum over all CPUs is how many nodes wait.
+    pub fn enrolled(&self) -> isize {
+        self.enrolled.get()
     }
 }
 impl Default for DrainList {
@@ -235,11 +273,17 @@ impl Default for DrainList {
 }
 /// The link, and what to do with whatever holds it.
 pub struct Errand {
+    /// Belongs to the list that the errand is on.
     pub next: Cell<Option<NonNull<Errand>>>,
+    /// Called once for each `push`, on the CPU whose list it was, with no lock held. The errand is
+    /// off the list by then, so `run` may free it, or let another CPU push it again.
+    ///
+    /// # Safety
+    /// It gets the pointer that was given to [`DrainList::push`], and nobody else calls it.
     pub run: unsafe fn(NonNull<Errand>, &mut At<'_, Drain>),
 }
 
-/// The clock is a gate too: a timer claims its thread under the clock's lock.
+/// Each CPU's clock is a gate too: a timer claims its thread under the clock's lock.
 pub struct Clock {
     now: Instant,
 }
@@ -259,19 +303,23 @@ impl State for Clock {
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Timers<P> {
-    /// Everything that is due by `now` is granted.
-    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Instant) {
+    /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
+    /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
+    /// one has.
+    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Instant) -> Option<Instant> {
+        let inner = at.take::<TimerL>();
         todo!()
     }
 }
 
-/// One of several things that a thread waits for. It keeps its own result.
-pub struct Watch<'g, T: State, L: Level, P: Platform> {
+/// One of several things that a thread waits for. It keeps its own result, and stays on the thread
+/// that made it.
+pub struct Watch<'g, T: State, L: Spin, P: Platform> {
     gate: &'g Gate<T, L, P>,
     node: Node<T, L, P>,
-    word: PhantomData<&'g Word<P>>,
+    word: PhantomData<(&'g Word<P>, *mut ())>,
 }
-impl<'g, T: State, L: Level, P: Platform> Watch<'g, T, L, P> {
+impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, me: &Current<'g, P>, want: T::Want) -> Self {
         todo!()
     }
@@ -281,8 +329,8 @@ impl<'g, T: State, L: Level, P: Platform> Watch<'g, T, L, P> {
 }
 /// A [`Watch`] with its type forgotten.
 pub trait Watched<P: Platform>: sealed::Sealed {}
-impl<T: State, L: Level, P: Platform> Watched<P> for Watch<'_, T, L, P> {}
-impl<T: State, L: Level, P: Platform> sealed::Sealed for Watch<'_, T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Watched<P> for Watch<'_, T, L, P> {}
+impl<T: State, L: Spin, P: Platform> sealed::Sealed for Watch<'_, T, L, P> {}
 mod sealed {
     pub trait Sealed {}
 }

@@ -1,6 +1,6 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
-use crate::{At, Level, Platform, Timers};
-use core::marker::PhantomData;
+use crate::{At, Drain, Level, Platform};
+use core::{fmt, marker::PhantomData};
 
 /// One thing a thread can be told, whatever it is doing. The personality gives it its meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,18 @@ pub enum Ended {
     TimedOut,
 }
 
+/// What the idle check finds out about a waiter.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// It isn't waiting.
+    No,
+    /// Nothing that it waits for has come.
+    Rightly,
+    /// It should have gone on, and nobody saw to it.
+    Overlooked,
+}
+
 /// What `carrick-sync` keeps for each thread.
 pub struct Word<P: Platform> {
     word: P::U64,
@@ -67,7 +79,7 @@ impl<P: Platform> Word<P> {
         &self.seat
     }
     /// Ends the thread's wait if it accepts this, and otherwise interrupts its CPU. The caller has
-    /// nothing left to do.
+    /// nothing left to do. Whoever sees the alert sees what the caller did before.
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, alert: Alert) {
         todo!()
     }
@@ -82,21 +94,27 @@ impl<P: Platform> Word<P> {
     pub fn take_attention(&self) -> Alerts {
         todo!()
     }
+    /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
+    /// thread's gates can't move or go away, so this may follow its word to them.
+    ///
+    /// # Safety
+    /// Every CPU is idle, and stays so. The caller has seen what each did before.
+    pub unsafe fn check(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
+        todo!()
+    }
 }
 
 /// Proof that this thread is the one running. It can't leave the thread.
 pub struct Current<'a, P: Platform> {
     word: &'a Word<P>,
-    timers: &'a Timers<P>,
     here: PhantomData<*mut ()>,
 }
 impl<'a, P: Platform> Current<'a, P> {
     /// # Safety
     /// `word` belongs to the thread that calls this.
-    pub unsafe fn new(word: &'a Word<P>, timers: &'a Timers<P>) -> Self {
+    pub unsafe fn new(word: &'a Word<P>) -> Self {
         Current {
             word,
-            timers,
             here: PhantomData,
         }
     }

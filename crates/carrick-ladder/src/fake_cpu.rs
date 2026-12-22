@@ -1,7 +1,7 @@
 //! A CPU made of host threads, so that neutral crates run as ordinary tests.
 use carrick_arch::*;
-use carrick_mem::Sys;
-use carrick_sync::{At, DrainList, Level, MaySleep, Platform, RawLock, SpinLock};
+use carrick_mem::{Memory, Sys};
+use carrick_sync::{At, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers};
 use std::{
     cell::UnsafeCell,
     ptr::NonNull,
@@ -12,6 +12,9 @@ use std::{
 pub struct Fake;
 impl Sys for Fake {
     type A = FakeCpu;
+    fn memory() -> &'static Memory<Fake> {
+        todo!()
+    }
 }
 // SAFETY: each lock is a real spinlock. The other bodies answer for themselves when they come.
 unsafe impl Platform for Fake {
@@ -20,16 +23,26 @@ unsafe impl Platform for Fake {
     type Cell<T> = UnsafeCell<T>;
     type Lock = FakeLock;
     type Seat = FakeSeat;
-    fn switch_away<H: MaySleep>(seat: &FakeSeat, at: &mut At<'_, H>, park: impl FnOnce() -> bool) {
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &FakeSeat,
+        at: &mut At<'_, H>,
+        park: impl FnOnce() -> bool,
+    ) {
         todo!()
     }
-    fn queue<H: Level>(seat: &FakeSeat, at: &mut At<'_, H>) {
+    unsafe fn queue(seat: &FakeSeat, at: &mut At<'_, Drain>) {
         todo!()
     }
     fn nudge(seat: &FakeSeat) {
         todo!()
     }
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        todo!()
+    }
+    fn clock() -> &'static Timers<Fake> {
+        todo!()
+    }
+    fn try_again(tries: u32) -> bool {
         todo!()
     }
 }
@@ -40,15 +53,17 @@ impl RawLock for FakeLock {
     fn new() -> Self {
         FakeLock(SpinLock::new())
     }
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.0.hold_with(|_| std::thread::yield_now(), f)
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe { self.0.hold_with(|_| std::thread::yield_now(), f) }
     }
 }
 /// The host thread behind a kernel thread.
 pub struct FakeSeat(std::thread::Thread);
 
 pub struct FakeCpu;
-impl Arch for FakeCpu {
+// SAFETY: the bodies answer for themselves when they come.
+unsafe impl Arch for FakeCpu {
     type Regs = FakeRegs;
     type Extra = ();
     type Pte = FakePte;
@@ -65,6 +80,14 @@ impl Arch for FakeCpu {
         todo!()
     }
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp {
+        todo!()
+    }
+    const STACKS: usize = 1024;
+    unsafe fn map_stack(
+        place: usize,
+        pages: [Frame; KernelStack::PAGES],
+        table: Frame,
+    ) -> (KernelStack, Option<Frame>) {
         todo!()
     }
     unsafe fn new_root(table: Frame) -> FakeRoot {

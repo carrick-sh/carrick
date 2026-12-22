@@ -1,11 +1,12 @@
 //! Page tables: a cache of the page maps. Only [`Tables`] writes an entry (PAGE).
-use crate::{PageRef, Ref, Space, Sys};
-use carrick_arch::{Arch, Rights, UserVa, VaRange};
-use carrick_sync::{At, Law, Level};
+use crate::{Counted, PageRef, Ref, Space, Sys};
+use carrick_arch::{Rights, UserVa, VaRange};
+use carrick_sync::{At, Law, Level, MaySleep};
 use core::marker::PhantomData;
 
 pub(crate) struct Tables<S: Sys> {
-    root: <S::A as Arch>::Root,
+    /// Every table under the root. They are freed only with the space.
+    tables: PhantomData<Counted<S>>,
 }
 impl<S: Sys> Tables<S> {
     /// Absent to present, or more rights for the same page. Never from one page to another.
@@ -30,8 +31,9 @@ pub struct Shootdown<S: Sys> {
     pages: PhantomData<PageRef<S>>,
 }
 impl<S: Sys> Shootdown<S> {
-    /// Flushes, waits for every CPU, and then lets go of the pages.
-    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
+    /// Flushes, waits for every CPU, and then lets go of the pages. Nobody waits for that while
+    /// holding a spinlock.
+    pub fn release<H: MaySleep>(self, at: &mut At<'_, H>) {
         todo!()
     }
 }

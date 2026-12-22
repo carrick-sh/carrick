@@ -1,27 +1,53 @@
 //! Address spaces, and the objects they map.
-use crate::{Memory, NoMemory, PageRef, Ref, Sys, tables::Tables};
-use carrick_arch::{Access, Frame, Rights, UserVa, VaRange};
+use crate::{NoMemory, PageRef, Pooled, Ref, Sys, tables::Tables};
+use carrick_arch::{Access, Arch, Frame, Rights, UserVa, VaRange};
 use carrick_sync::{
-    At, Current, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State, TablesL,
-    Top,
+    At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
+    TablesL, Top,
 };
-use core::marker::PhantomData;
+use core::{marker::PhantomData, ptr::null};
 
 pub struct Space<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
     tables: Locked<Tables<S>, TablesL, S>,
-    memory: &'static Memory<S>,
+    /// The root of `tables`, which never changes. A CPU that switches to it needs no lock.
+    root: <S::A as Arch>::Root,
 }
 struct Layout<S: Sys> {
     mappings: PhantomData<NewMapping<S>>,
 }
 
-impl<S: Sys> Space<S> {
-    pub fn new(
-        at: &mut At<'_, Top>,
-        memory: &'static Memory<S>,
-    ) -> Result<Ref<Space<S>>, NoMemory> {
+impl<S: Sys> Pooled for Space<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
         todo!()
+    }
+}
+impl<S: Sys> Space<S> {
+    pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
+        todo!()
+    }
+    /// From now on this CPU's user addresses mean this space. It notes that in
+    /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks
+    /// to see whether the CPU's own copy would reach the right one.
+    ///
+    /// # Safety
+    /// This CPU keeps a `Ref` to the space until it activates another, or calls `deactivate`.
+    pub unsafe fn activate(&self) {
+        // SAFETY: the caller keeps the space, and with it every table.
+        unsafe {
+            S::A::activate(&self.root);
+            S::A::cpu().set_space((&raw const *self).cast());
+        }
+    }
+    /// This CPU has no user addresses now, so nobody needs to interrupt it for a flush.
+    pub fn deactivate() {
+        S::A::activate_kernel();
+        // SAFETY: that was just now, on this CPU.
+        unsafe { S::A::cpu().set_space(null()) }
+    }
+    /// Is it the one that this CPU's user addresses mean?
+    pub(crate) fn is_active(&self) -> bool {
+        S::A::cpu().space() == (&raw const *self).cast()
     }
     pub fn map(
         &self,
@@ -112,6 +138,11 @@ pub enum Mapped<S: Sys> {
 pub struct MemObject<S: Sys> {
     pages: Gate<PageMap<S>, PagesL, S>,
     back: Back,
+}
+impl<S: Sys> Pooled for MemObject<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        todo!()
+    }
 }
 /// What an absent page of the object holds.
 #[derive(Clone, Copy, Debug)]

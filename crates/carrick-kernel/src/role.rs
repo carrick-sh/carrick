@@ -4,7 +4,7 @@ use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
 use carrick_arch::{Access, UserFault, UserVa};
 use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{End, PersonalityName};
+use carrick_wire::{End, PersonalityName, StartError};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
@@ -30,25 +30,34 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
 
 pub trait Personality<S: Sys>: Send + Sync {
     fn name(&self) -> PersonalityName;
-    fn admit(&self, at: &mut At<'_, Top>, what: &Launch<S>) -> Result<Roles<S>, StartError>;
+    /// It lives as long as the machine, so its pools and tables do too.
+    fn admit(&'static self, at: &mut At<'_, Top>, what: &Launch<S>)
+    -> Result<Roles<S>, StartError>;
     /// Runs on the new process's first thread, which then enters user mode.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
 }
 
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
-    kinds: Array<Ref<dyn Personality<S>>>,
+    kinds: Array<&'static dyn Personality<S>, S>,
 }
 impl<S: Sys> Kinds<S> {
-    pub fn add<P: Personality<S> + 'static>(&mut self, p: P) {
-        todo!()
+    /// Keeps it for ever.
+    pub fn add<P: Personality<S> + 'static>(
+        &mut self,
+        at: &mut At<'_, Top>,
+        p: P,
+    ) -> Result<(), NoMemory> {
+        self.kinds.reserve(at, 1)?;
+        let p: &'static dyn Personality<S> = S::memory().keep(at, p)?;
+        self.kinds.push(p).or(Err(NoMemory))
     }
 }
 
 pub struct Launch<S: Sys> {
     pub personality: PersonalityName,
     /// Only the personality reads it.
-    pub payload: Bytes,
+    pub payload: Bytes<S>,
     pub stdio: [Option<Ref<Stream<S>>>; 3],
 }
 /// A new process, and its first thread.
@@ -71,19 +80,4 @@ pub enum Trouble {
 pub enum Ask {
     Interrupt,
     Finish,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartError {
-    NoMemory,
-    /// This kernel has no such personality.
-    NoPersonality,
-    /// The payload makes no sense, or isn't a program for this CPU.
-    BadProgram,
-    /// It was killed before it had loaded.
-    Killed,
-}
-impl From<NoMemory> for StartError {
-    fn from(_: NoMemory) -> Self {
-        StartError::NoMemory
-    }
 }

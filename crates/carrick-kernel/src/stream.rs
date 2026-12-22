@@ -1,8 +1,10 @@
 //! The guest end of a host byte stream. The host moves the bytes; whether there are any to read is
 //! known here.
-use crate::{Cx, OwnedSlot};
-use carrick_mem::{AccessError, Counted, Ref, Sys, Transfer};
-use carrick_sync::{At, Drain, Ended, Gate, Node, ObjectL, Observer, State};
+use crate::OwnedSlot;
+use carrick_mem::{AccessError, Counted, Pooled, Ref, Sys, Transfer};
+use carrick_sync::{
+    At, Current, Drain, Ended, Gate, MayWaitForever, Node, ObjectL, Observer, State, Until,
+};
 use carrick_wire::{HostError, Span, StreamId};
 use core::marker::PhantomData;
 
@@ -14,18 +16,34 @@ pub struct Stream<S: Sys> {
     sending: Node<Outgoing<S>, ObjectL, S>,
     receiving: Node<Incoming<S>, ObjectL, S>,
 }
+impl<S: Sys> Pooled for Stream<S> {
+    /// The host closes its end once it has taken what is queued.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        todo!()
+    }
+}
+/// A copy borrows the thread's space from its [`Cx`](crate::Cx), so these take the token and the
+/// thread, and never the whole of it. A file's position may be locked meanwhile.
 impl<S: Sys> Stream<S> {
     /// Waits for room, and returns once some bytes are in the stream's own buffer. The host may
     /// not have them yet.
-    pub fn write(
+    pub fn write<H: MayWaitForever>(
         &self,
-        cx: &mut Cx<'_, S>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         from: &mut Transfer<'_, S>,
+        until: Until,
     ) -> Result<usize, StreamEnd> {
         todo!()
     }
     /// Waits for bytes. 0 is the end of the stream.
-    pub fn read(&self, cx: &mut Cx<'_, S>, to: &mut Transfer<'_, S>) -> Result<usize, StreamEnd> {
+    pub fn read<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        to: &mut Transfer<'_, S>,
+        until: Until,
+    ) -> Result<usize, StreamEnd> {
         todo!()
     }
 }
