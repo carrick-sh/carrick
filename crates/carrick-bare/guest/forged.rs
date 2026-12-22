@@ -89,5 +89,6 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
     for round in 0..cx.rounds() {
         run_flags(cx.chance.next());
         cx.shared.out[0].store((round + 1) as u64, Relaxed);
+        cx.shared.done.store(round + 1, Release);
     }
 }

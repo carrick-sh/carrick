@@ -87,6 +87,9 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
         words(cx);
         assert!(programs::kernel_is_kept_out(), "round {round}");
         cx.shared.out[0].store((round + 1) as u64, Relaxed);
+        if cx.cpu == FIRST {
+            cx.shared.done.store(round + 1, Release);
+        }
     }
 }
 

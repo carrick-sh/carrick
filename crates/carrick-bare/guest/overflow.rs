@@ -19,6 +19,7 @@ pub fn is_caught(cx: &mut Cx) {
         return;
     }
     cx.shared.out[0].store(cx.rounds() as u64, Relaxed);
+    cx.shared.done.store(cx.rounds(), Release);
     let mut stack = new_stack(STACK_PLACE);
     cx.shared.out[1].store(stack.lowest().as_ptr() as u64, Release);
     set_crash_thread(cx.cpu, THREAD_MARK);

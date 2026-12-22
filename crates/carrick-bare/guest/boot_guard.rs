@@ -38,6 +38,7 @@ pub fn user_access_refused(cx: &mut Cx) {
         assert_eq!(left, buf.len(), "round {round}: copy_user touched RAM");
         if cx.cpu == FIRST {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
+            cx.shared.done.store(round + 1, Release);
         }
     }
 }
@@ -48,6 +49,7 @@ pub fn null_write_faults(cx: &mut Cx) {
         return;
     }
     cx.shared.out[0].store(cx.rounds() as u64, Relaxed);
+    cx.shared.done.store(cx.rounds(), Release);
     set_crash_thread(cx.cpu, NULL_THREAD_MARK);
     let addr = core::hint::black_box(0usize);
     // SAFETY: deliberately triggers a kernel fault to prove address 0 is unmapped at boot.
@@ -121,6 +123,7 @@ pub fn concurrent_map_stack(cx: &mut Cx) {
                 "round {round}: expected exactly 1 table winner"
             );
             cx.shared.out[0].store(target as u64, Relaxed);
+            cx.shared.done.store(target, Release);
             PHASE.store(target * 2, Release);
         } else {
             while PHASE.load(Acquire) != target * 2 {

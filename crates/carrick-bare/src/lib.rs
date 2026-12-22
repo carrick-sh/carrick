@@ -1,5 +1,7 @@
 //! What the host and the bare guest agree on.
 #![no_std]
+#![deny(clippy::todo)]
+use carrick_wire::Atomics;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 /// In the first free page of RAM. The host asks for one test, and the guest halts when it's over:
@@ -12,10 +14,15 @@ pub struct Shared {
     pub rounds: AtomicU32,
     /// What it wants to report.
     pub out: [AtomicU64; 8],
+    /// How many rounds the test completed. The host checks that this reached `rounds`.
+    pub done: AtomicU32,
     /// Why it failed, if it halts with anything else.
     pub words_len: AtomicU32,
-    pub words: [AtomicU8; 500],
+    pub words: [AtomicU8; 496],
 }
+const _: () = assert!(size_of::<Shared>() == 8 + 64 + 8 + 496);
+// SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
+unsafe impl Atomics for Shared {}
 
 /// Every test, in the guest's order.
 pub const TESTS: &[&str] = &[

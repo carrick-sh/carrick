@@ -22,6 +22,7 @@ pub fn wake_reaches_target(cx: &mut Cx) {
                 "round {round}: woke empty"
             );
             cx.shared.out[0].store(round, Relaxed);
+            cx.shared.done.store(round as u32, Release);
         }
         WAKE_ROUND.store(rounds + 1, Release);
     } else {
@@ -56,6 +57,7 @@ pub fn idle_never_misses_wake(cx: &mut Cx) {
             A::cpu().pending.swap(0, SeqCst);
             A::idle();
             cx.shared.out[0].store(round, Relaxed);
+            cx.shared.done.store(round as u32, Release);
         }
         IDLE_DONE.store(1, Release);
     } else {
@@ -123,6 +125,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             while FLUSH_ACK.load(Acquire) < cx.cpus - 1 {
                 core::hint::spin_loop();
             }
+            cx.shared.done.store(round as u32, Release);
         }
     } else {
         let table = loop {
@@ -179,6 +182,7 @@ pub fn space_switch_drops_old(cx: &mut Cx) {
         );
         if cx.cpu == FIRST {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
+            cx.shared.done.store(round + 1, Release);
         }
     }
 }

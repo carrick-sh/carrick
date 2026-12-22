@@ -56,6 +56,9 @@ pub fn keeps_registers(cx: &mut Cx) {
         PARKED[id].store(left.0 as u64, Release);
         let done = DONE.fetch_add(1, Relaxed) + 1;
         cx.shared.out[0].fetch_max(done, Relaxed);
+        if let Ok(done) = u32::try_from(done) {
+            cx.shared.done.fetch_max(done, Release);
+        }
         // Somebody is always about to be interrupted.
         A::wake(CpuId(cx.chance.below(cx.cpus as u64) as u32));
         A::cpu().pending.swap(0, SeqCst);
