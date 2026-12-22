@@ -3480,13 +3480,10 @@ fn child_futex<'a>(
             carrick_sched_core::Claim::Parked { .. }
         ));
         assert!(deadline > crate::sched::ThreadCpu::now(&cpu));
-        // Settle gettid's completed return boundary before rebinding the
-        // task, just as the carrier does. Otherwise CurrentTask::set turns
-        // that unconsumed boundary into pending work and defers FUTEX_WAKE.
-        assert_eq!(
-            fixture.task.linux.take_served_boundary(),
-            Some(carrick_personality_linux::abi::entry::ServedBoundary::Completed),
-        );
+        // The ring completed the sibling's gettid (#4340). A boundary left
+        // here would become pending work when CurrentTask::set rebinds the
+        // task, and defer FUTEX_WAKE.
+        assert_eq!(fixture.task.linux.take_served_boundary(), None);
         // The sibling has executed gettid while the exec leader is parked.
         // Model the stopped carrier boundary using the same public entry
         // points as reconcile_zone_exit and executor slot reuse.

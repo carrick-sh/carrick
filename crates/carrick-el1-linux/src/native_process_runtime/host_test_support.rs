@@ -15901,7 +15901,7 @@ fn sigprocmask_set_owner_wait_redispatches_before_effects() {
     );
     assert_eq!(
         route,
-        carrick_personality_linux::dispatch::CompletionRoute::WithWork
+        carrick_personality_linux::dispatch::CompletionRoute::Served
     );
     assert_eq!(frame.x[0], 0);
     assert_eq!(fixture.control.blocked().0, !0x0004_0100_u64);

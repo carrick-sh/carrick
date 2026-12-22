@@ -3882,18 +3882,14 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
         |_| core::ptr::null_mut(),
     )
     .unwrap();
-    // Native ARM process syscalls with a scalar return (`rt_sigaction` -> 0)
-    // publish `ServedBoundary::Completed` via `WithWork` so the host observes
-    // the completed return without rewinding `elr` or forwarding to the host.
+    // With the owed work settled, the ring's answer completes the rerun
+    // (#4340): no boundary, no rewind and no forward.
     assert_eq!(
         sigact_rerun,
-        carrick_personality_linux::dispatch::CompletionRoute::WithWork
+        carrick_personality_linux::dispatch::CompletionRoute::Served
     );
     assert_eq!(sigact_frame.elr, 0x40_8008);
-    assert_eq!(
-        env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed)
-    );
+    assert_eq!(env.fixture.task.linux.take_served_boundary(), None);
     assert_eq!(sigact_frame.x[0], 0);
     assert_eq!(
         u64::from_le_bytes(old_action.as_bytes()[..8].try_into().unwrap()),
@@ -3902,6 +3898,73 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     );
     assert_eq!(counters.served[134].load(Ordering::Relaxed), 1);
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
+}
+
+/// #4340: the ring's answer completes the call of a thread the ring runs. A
+/// crossing would park it on a service that carries no result, and enter the
+/// process twice for one call. `arm_root_setup_enters_production_process_venue`
+/// pins the other side: a host-loaded root keeps its return boundary.
+#[test]
+fn arm_ring_thread_return_completes_in_ring() {
+    const GETPPID: u64 = 173;
+    let mut env = new_live_position_fixture();
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let current = env
+        .fixture
+        .zone
+        .slot(env.fixture.slot)
+        .current()
+        .expect("the ring runs the thread");
+    assert!(env.fixture.zone.record(current).is_native_owned());
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: 0x40_8008,
+        slot: u64::from(env.fixture.slot.raw()),
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    frame.x[8] = GETPPID;
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        route,
+        carrick_personality_linux::dispatch::CompletionRoute::Served
+    );
+    assert_eq!(env.fixture.task.linux.take_served_boundary(), None);
+    assert_eq!(counters.served[GETPPID as usize].load(Ordering::Relaxed), 1);
+    assert_eq!(frame.x[0], 0, "the root has no parent in its namespace");
 }
 
 /// #2941 on the ARM EL1 production entry: a ring member's raw `exit` (93)
@@ -4256,7 +4319,8 @@ fn arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_o
         task_slice,
         || false,
     );
-    assert_eq!(rerun_action, carrick_el1_abi::Action::ServedWithWork);
+    assert_eq!(rerun_action, carrick_el1_abi::Action::Served);
+    assert_eq!(env.fixture.task.linux.take_served_boundary(), None);
     assert_eq!(frame.elr, AFTER_SVC_PC);
     assert_eq!(
         frame.x[0], ENOSYS_RET,
