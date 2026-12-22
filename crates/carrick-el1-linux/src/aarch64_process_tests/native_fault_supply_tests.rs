@@ -5782,12 +5782,14 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                             &mut handoff,
                         )
                         .idle_entry(&mut exec_frame, 0),
-                        carrick_el1_abi::Action::Idle
+                        carrick_el1_abi::Action::Served,
+                        "the exec leader enters its new program"
                     );
                     assert!(
                         service.crossing.exec_adopted.load(Ordering::Acquire),
                         "exec leader must adopt successor after cancelled fault waiter retires"
                     );
+                    assert_eq!(service.crossing.exec_settled.load(Ordering::Acquire), 1);
                     assert!(
                         fixture
                             .zone
