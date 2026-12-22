@@ -9,10 +9,17 @@ use core::{
 /// Bytes that somebody else may be changing. No method returns a reference to plain bytes, so
 /// nothing can be checked in place and then used. Copy it out once, and look at the copy.
 ///
-/// Copies are atomic or in assembly, because an ordinary or volatile copy would still be a data
-/// race in Rust. Eight bytes that are aligned here arrive together. There is no order between any
-/// two of them: whoever needs one takes a [`view`](Racy::view) of a number, and reads it first or
-/// writes it last.
+/// Copies use relaxed atomics, avoiding plain non-atomic data races. Eight bytes that are aligned
+/// here arrive together. There is no order between any two of them: whoever needs one takes a
+/// [`view`](Racy::view) of a number, and reads it first or writes it last.
+///
+/// # Known limit (#4421)
+/// By Rust's rules, two unsynchronized atomic accesses of different sizes to the same bytes (such
+/// as an `AtomicU32` write overlapping an `AtomicU64` copy, or two unaligned overlapping copies)
+/// are undefined behaviour unless all are reads. Miri rejects that pair (`must use the same access
+/// size`), though single-size tests pass under Miri. On current compilers and hardware these
+/// accesses compile to plain moves with no known harmful case; replacing them with assembly copies
+/// is tracked in #4421.
 #[derive(Clone, Copy)]
 pub struct Racy<'a> {
     at: NonNull<u8>,

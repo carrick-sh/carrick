@@ -55,8 +55,11 @@ pub const FLUSHES_PARKED: u64 = 1;
 
 /// KVM's record of one CPU, which the leaf puts in RAM and KVM keeps up to date.
 ///
-/// To start, write the record's guest address plus one to [`StealTime::REGISTER`]. The layout and
-/// that number are from the KVM documentation, "KVM-specific MSRs".
+/// Before starting: check [`FLUSHES_PARKED`] in [`BootRecord::platform`](crate::BootRecord::platform),
+/// zero the record, and write its guest-physical address plus one to [`StealTime::REGISTER`]. To
+/// read `steal`, read `version` before and after until both reads are equal and even.
+///
+/// The layout and register number are from the KVM documentation, "KVM-specific MSRs".
 #[repr(C, align(64))]
 pub struct StealTime {
     /// How long this CPU could have run but didn't, in nanoseconds.
@@ -78,4 +81,22 @@ impl StealTime {
     /// feature but not this bit. #4400 measured it on bare metal: 0 of 3,000 flushes came late with
     /// it, and 1,497 without.
     pub const FLUSH: u8 = 2;
+    /// True if KVM will flush this CPU before it runs again; otherwise interrupt it.
+    ///
+    /// Change the page table first. The `SeqCst` compare-and-exchange compiles to a locked
+    /// instruction on x86-64, which keeps the page-table store visible before reading `parked`.
+    /// Only the caller that changes `PARKED` to `PARKED | FLUSH` skips the interrupt, so we do not
+    /// assume whether KVM clears `parked` before or after flushing when another CPU already set
+    /// `FLUSH` (matching `spike/4400-bare`).
+    pub fn flush_if_parked(&self) -> bool {
+        let asked = Self::PARKED | Self::FLUSH;
+        self.parked
+            .compare_exchange(
+                Self::PARKED,
+                asked,
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
 }

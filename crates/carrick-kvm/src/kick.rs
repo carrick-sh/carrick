@@ -10,33 +10,49 @@
 use crate::{ioctl, request};
 use kvm_ioctls::VcpuFd;
 use std::{
+    cell::RefCell,
     io,
     mem::{MaybeUninit, zeroed},
     ptr::null_mut,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
 };
 
+struct ClearOnExit(Vec<Arc<Mutex<Option<libc::pthread_t>>>>);
+impl Drop for ClearOnExit {
+    fn drop(&mut self) {
+        for slot in self.0.drain(..) {
+            *slot.lock().expect("nothing panics while it holds this") = None;
+        }
+    }
+}
+thread_local! {
+    /// Clears a leaked `KvmCpu`'s thread id before POSIX can reuse the `pthread_t`.
+    static REGISTERED: RefCell<ClearOnExit> = const { RefCell::new(ClearOnExit(Vec::new())) };
+}
+
 pub struct Kick {
     signal: i32,
     wanted: AtomicBool,
-    /// Whoever holds this knows that the thread, if there is one, is alive. A signal sent later
-    /// might reach a new thread that got the same number, and end the process.
-    thread: Mutex<Option<libc::pthread_t>>,
+    /// Held behind an `Arc` so a thread-local guard clears it when the thread exits, even if
+    /// `KvmCpu` is leaked. Whoever holds the lock knows that the thread, if there is one, is alive.
+    /// A signal sent later might reach a new thread that got the same number, and end the process.
+    thread: Arc<Mutex<Option<libc::pthread_t>>>,
 }
 impl Kick {
     pub fn new(signal: i32) -> io::Result<Kick> {
-        // These two can't be blocked.
-        if [libc::SIGKILL, libc::SIGSTOP].contains(&signal) {
+        // Real-time signals (> 31) can fail with EAGAIN when RLIMIT_SIGPENDING is full, losing a
+        // kick. SIGKILL and SIGSTOP can't be blocked.
+        if !(1..=31).contains(&signal) || [libc::SIGKILL, libc::SIGSTOP].contains(&signal) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         only(signal)?;
         Ok(Kick {
             signal,
             wanted: AtomicBool::new(false),
-            thread: Mutex::default(),
+            thread: Arc::default(),
         })
     }
     fn thread(&self) -> MutexGuard<'_, Option<libc::pthread_t>> {
@@ -78,6 +94,9 @@ impl Kick {
             restore(&before);
             return Err(why);
         }
+        // Register before publishing the thread id so even a leak clears it at thread exit.
+        let slot = self.thread.clone();
+        REGISTERED.with(|reg| reg.borrow_mut().0.push(slot));
         // SAFETY: always allowed.
         *self.thread() = Some(unsafe { libc::pthread_self() });
         Ok(before)
@@ -95,6 +114,11 @@ impl Kick {
     /// Gives the thread back as it was.
     pub fn stop_listening(&self, before: &libc::sigset_t) {
         *self.thread() = None;
+        let _ = REGISTERED.try_with(|reg| {
+            reg.borrow_mut()
+                .0
+                .retain(|slot| !Arc::ptr_eq(slot, &self.thread));
+        });
         self.take_signal();
         restore(before);
     }

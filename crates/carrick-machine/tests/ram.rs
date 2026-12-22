@@ -192,3 +192,62 @@ fn ram_and_images_stay_within_reach() {
     assert_eq!(add(1).unwrap(), Gpa(end + 2 * BLOCK));
     assert!(matches!(add(1), Err(MapError::NoRoom)));
 }
+
+#[cfg(unix)]
+#[test]
+fn ram_and_image_are_unmapped_on_drop() {
+    let image_file = file(BLOCK as usize);
+    // Run in a single-threaded child so no concurrent test can reuse the freed address before the
+    // check runs.
+    // SAFETY: the child only calls mmap, fstat, madvise, msync, munmap, and _exit.
+    let child = unsafe {
+        match libc::fork() {
+            0 => {
+                let Ok(ram) = GuestRam::new(Gpa(BASE), BLOCK) else {
+                    libc::_exit(4);
+                };
+                let (ram_host, _) = ram.mapping();
+                let Ok(image) = ImageFile::open(image_file) else {
+                    libc::_exit(5);
+                };
+                let (img_host, _) = image.mapping();
+                if !mapped(ram_host) || !mapped(img_host) {
+                    libc::_exit(1);
+                }
+                drop(ram);
+                if mapped(ram_host) {
+                    libc::_exit(2);
+                }
+                drop(image);
+                if mapped(img_host) {
+                    libc::_exit(3);
+                }
+                libc::_exit(0);
+            }
+            child => child,
+        }
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "the child died: {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "mapping survived drop");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ram_asks_for_large_pages() {
+    let ram = GuestRam::new(Gpa(BASE), BLOCK).unwrap();
+    let (host, _) = ram.mapping();
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let start = format!("{:x}-", host.as_ptr() as usize);
+    let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+    let flags = lines
+        .find_map(|line| line.strip_prefix("VmFlags:"))
+        .expect("VmFlags line for guest RAM");
+    assert!(
+        flags.split_whitespace().any(|flag| flag == "hg"),
+        "expected MADV_HUGEPAGE (hg) in VmFlags: {flags}"
+    );
+}
