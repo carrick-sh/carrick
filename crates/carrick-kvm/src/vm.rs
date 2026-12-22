@@ -148,9 +148,12 @@ impl Backend for Kvm {
         KvmCpu::new(self.clone(), seat, entry).map_err(CpuError)
     }
     fn interrupt(&self, cpu: CpuId) {
-        if cpu.0 as usize >= self.kicks.len() {
-            return;
-        }
+        assert!(
+            (cpu.0 as usize) < self.kicks.len(),
+            "CPU {} does not exist (machine has {} CPUs)",
+            cpu.0,
+            self.kicks.len()
+        );
         let message = kvm_msi {
             // To one APIC, by its id. The architecture's own format for a message.
             address_lo: 0xfee0_0000 | cpu.0 << 12,
@@ -164,9 +167,14 @@ impl Backend for Kvm {
         debug_assert!(sent.as_ref().err().is_none_or(early), "{sent:?}");
     }
     fn kick(&self, cpu: CpuId) {
-        if let Some(kick) = self.kicks.get(cpu.0 as usize) {
-            kick.send();
-        }
+        let kick = self.kicks.get(cpu.0 as usize).unwrap_or_else(|| {
+            panic!(
+                "CPU {} does not exist (machine has {} CPUs)",
+                cpu.0,
+                self.kicks.len()
+            )
+        });
+        kick.send();
     }
 }
 const _: () = assert!(MAX_CPUS < 255, "an APIC's id has eight bits in a message");

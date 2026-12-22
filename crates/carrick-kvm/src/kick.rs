@@ -10,36 +10,14 @@
 use crate::{ioctl, request};
 use kvm_ioctls::VcpuFd;
 use std::{
-    cell::RefCell,
     io,
     mem::{MaybeUninit, zeroed},
     ptr::null_mut,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
 };
-
-struct ClearOnExit(Vec<Arc<Mutex<Option<libc::pthread_t>>>>);
-impl Drop for ClearOnExit {
-    fn drop(&mut self) {
-        for slot in self.0.drain(..) {
-            *slot.lock().expect("nothing panics while it holds this") = None;
-        }
-    }
-}
-thread_local! {
-    /// Clears a leaked `KvmCpu`'s thread id before POSIX can reuse the `pthread_t`.
-    static REGISTERED: RefCell<ClearOnExit> = const { RefCell::new(ClearOnExit(Vec::new())) };
-}
 
 pub struct Kick {
     signal: i32,
-    wanted: AtomicBool,
-    /// Held behind an `Arc` so a thread-local guard clears it when the thread exits, even if
-    /// `KvmCpu` is leaked. Whoever holds the lock knows that the thread, if there is one, is alive.
-    /// A signal sent later might reach a new thread that got the same number, and end the process.
-    thread: Arc<Mutex<Option<libc::pthread_t>>>,
+    inner: carrick_machine::Kick<libc::pthread_t>,
 }
 impl Kick {
     pub fn new(signal: i32) -> io::Result<Kick> {
@@ -51,26 +29,19 @@ impl Kick {
         only(signal)?;
         Ok(Kick {
             signal,
-            wanted: AtomicBool::new(false),
-            thread: Arc::default(),
+            inner: carrick_machine::Kick::new(),
         })
     }
-    fn thread(&self) -> MutexGuard<'_, Option<libc::pthread_t>> {
-        self.thread
-            .lock()
-            .expect("nothing panics while it holds this")
-    }
     pub fn send(&self) {
-        self.wanted.store(true, SeqCst);
-        // Without a thread there is nothing to interrupt, and the flag waits for `run`.
-        if let Some(thread) = *self.thread() {
-            // SAFETY: it lives, because it takes the lock before it ends.
+        self.inner.send(|thread| {
+            // SAFETY: `carrick_machine::Kick` holds the lock until the thread stops listening or
+            // runs its exit guard before `pthread_t` can be reused.
             let rc = unsafe { libc::pthread_kill(thread, self.signal) };
             debug_assert_eq!(rc, 0);
-        }
+        });
     }
     pub fn wanted(&self) -> bool {
-        self.wanted.swap(false, SeqCst)
+        self.inner.wanted()
     }
     /// The calling thread runs this CPU from now on.
     pub fn listen(&self, cpu: &VcpuFd) -> io::Result<libc::sigset_t> {
@@ -94,11 +65,14 @@ impl Kick {
             restore(&before);
             return Err(why);
         }
-        // Register before publishing the thread id so even a leak clears it at thread exit.
-        let slot = self.thread.clone();
-        REGISTERED.with(|reg| reg.borrow_mut().0.push(slot));
         // SAFETY: always allowed.
-        *self.thread() = Some(unsafe { libc::pthread_self() });
+        if self.inner.listen(unsafe { libc::pthread_self() }).is_err() {
+            restore(&before);
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this thread already runs a CPU",
+            ));
+        }
         Ok(before)
     }
     /// Takes the signal off this thread's queue, if it is there.
@@ -113,12 +87,7 @@ impl Kick {
     }
     /// Gives the thread back as it was.
     pub fn stop_listening(&self, before: &libc::sigset_t) {
-        *self.thread() = None;
-        let _ = REGISTERED.try_with(|reg| {
-            reg.borrow_mut()
-                .0
-                .retain(|slot| !Arc::ptr_eq(slot, &self.thread));
-        });
+        self.inner.stop_listening();
         self.take_signal();
         restore(before);
     }
