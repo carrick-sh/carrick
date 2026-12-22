@@ -2319,7 +2319,7 @@ impl Personality for LinuxPersonality {
                     process.thread_group_owner(),
                 ) == carrick_el1_linux::dispatch::UnclaimedNativeSyscall::CountedEnosys
             {
-                if task.linux.has_pending_host_work() {
+                if task.linux.has_owed_return_work() {
                     // The same rule as the shared crossing refusal: an
                     // effect-free decline under owed work reruns after the
                     // work boundary, and only the rerun may be refused.
@@ -2327,7 +2327,7 @@ impl Personality for LinuxPersonality {
                         frame,
                         carrick_guest_arch::NativeOrdinal::new(call.native.raw()),
                     );
-                    task.linux.record_completed_with_work();
+                    task.linux.record_rerun_work(call.args[0]);
                     route = CompletionRoute::WithWork;
                 } else {
                     frame.rax = carrick_el1_linux::dispatch::count_unclaimed_native_refusal(

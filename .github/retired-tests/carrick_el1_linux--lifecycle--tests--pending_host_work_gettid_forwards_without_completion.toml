@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::lifecycle::tests::pending_host_work_gettid_forwards_without_completion"
+reason = "#4412: gettid is ring-owned, so under owed host work it now reruns in ring until the ring answers instead of forwarding to the host."
+replaced_by = "carrick_el1_linux::lifecycle::tests::pending_host_work_gettid_reruns_until_the_ring_answers"
+pr = 4413

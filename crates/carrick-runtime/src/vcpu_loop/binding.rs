@@ -5808,6 +5808,9 @@ where
         if let Some(park) = self.state.pending_ipc_park.take() {
             return self.ipc_park(engine, control, frame, park);
         }
+        if core::mem::take(&mut self.state.pending_rerun_after_work) {
+            return Ok(executor::ExecutorExit::Syscall);
+        }
         self.route_outcome(engine, control, frame, outcome)
     }
 

@@ -3641,8 +3641,8 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     );
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed),
-        "must publish Completed so carrier settles work without host-dispatching rt_sigreturn"
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: HANDLER_ARG0 }),
+        "must publish RerunAfterWork so carrier settles work without host-dispatching or restarting rt_sigreturn"
     );
     assert_eq!(counters.forwarded[139].load(Ordering::Relaxed), 0);
     assert_eq!(counters.refused[139].load(Ordering::Relaxed), 0);
@@ -3688,8 +3688,8 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     );
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed),
-        "idempotent AtSyscall rerun must still publish Completed, never ForwardOriginal"
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: HANDLER_ARG0 }),
+        "idempotent AtSyscall rerun must still publish RerunAfterWork, never ForwardOriginal"
     );
 
     // Negative witness: a frame with a corrupt syscall position word must be
@@ -3838,7 +3838,9 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     assert_eq!(sigact_frame.elr, 0x40_8004);
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed)
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork {
+            x0: sigact_frame.x[0]
+        })
     );
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
     assert_eq!(counters.served[134].load(Ordering::Relaxed), 0);
@@ -3980,7 +3982,15 @@ fn arm_ring_thread_return_completes_in_ring() {
 fn arm_exit_and_wait_with_pending_host_work_rewind_for_ring_rerun() {
     const SVC_PC: u64 = 0x0000_0055_0002_9410;
     const OPERAND0: u64 = 0x8000_0000_0000_0029;
-    for nr in [93_u64, 94, 260, 95] {
+    // Also cover `wait4(-4, ...)` whose first argument equals `-EINTR`: the
+    // boundary must report `RerunAfterWork { x0: -4 }`, never `Completed`.
+    for (nr, operand0) in [
+        (93_u64, OPERAND0),
+        (94, OPERAND0),
+        (260, OPERAND0),
+        (260, (-4_i64) as u64),
+        (95, OPERAND0),
+    ] {
         let env = new_live_position_fixture();
         let task_slice = core::slice::from_ref(&env.fixture.task);
         let mut env = env;
@@ -4000,7 +4010,7 @@ fn arm_exit_and_wait_with_pending_host_work_rewind_for_ring_rerun() {
             ),
             ..Default::default()
         };
-        frame.x[0] = OPERAND0;
+        frame.x[0] = operand0;
         frame.x[8] = nr;
         let mut saved = Box::new(Aarch64ParkedContext::ZERO);
         crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
@@ -4046,13 +4056,13 @@ fn arm_exit_and_wait_with_pending_host_work_rewind_for_ring_rerun() {
             "nr={nr}"
         );
         assert_eq!(
-            frame.x[0], OPERAND0,
+            frame.x[0], operand0,
             "nr={nr}: the declined call keeps its first operand for the rerun"
         );
         assert_eq!(
             env.fixture.task.linux.take_served_boundary(),
-            Some(carrick_el1_abi::ServedBoundary::Completed),
-            "nr={nr}: Completed, never a ForwardOriginal host replay"
+            Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: operand0 }),
+            "nr={nr}: RerunAfterWork, never Completed or a ForwardOriginal host replay"
         );
         // `ExitDispatchHostWork` censuses raw `exit` declines only
         // (`LifecycleWorkCounters::declined`); the other calls have no bucket.
@@ -4174,8 +4184,8 @@ fn arm_clone_with_pending_host_work_rewinds_for_ring_rerun() {
     assert_eq!(frame.x[1], CHILD_STACK);
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed),
-        "Completed, never a ForwardOriginal host replay of clone(220)"
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: CLONE_FLAGS }),
+        "RerunAfterWork, never Completed or ForwardOriginal host replay of clone(220)"
     );
     assert_eq!(
         counters.lifecycle_declines
@@ -4289,7 +4299,7 @@ fn arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_o
     );
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed)
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: ARG0 })
     );
     assert_eq!(
         counters.refused[0].load(Ordering::Relaxed),
@@ -4446,8 +4456,8 @@ fn arm_thread_clone_with_pending_host_work_rewinds_for_ring_rerun() {
     );
     assert_eq!(
         env.fixture.task.linux.take_served_boundary(),
-        Some(carrick_el1_abi::ServedBoundary::Completed),
-        "must publish Completed, never ForwardOriginal host replay of clone"
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: CLONE_FLAGS }),
+        "must publish RerunAfterWork, never Completed or ForwardOriginal host replay of clone"
     );
     assert_eq!(
         counters.lifecycle_declines

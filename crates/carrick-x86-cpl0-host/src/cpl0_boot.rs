@@ -6855,6 +6855,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(())
     }
 
+    /// Mark an asynchronous host boundary kick on this lease's physical slot
+    /// so the guest returns at its next boundary without claiming unsettled
+    /// return work.
+    pub fn mark_pending_host_kick(&self) -> Result<(), TrapError> {
+        let Some(slot) = self.physical_slot() else {
+            return Ok(());
+        };
+        let custody = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("CPL0 physical custody poisoned"))?;
+        custody.task(slot).linux.mark_pending_host_kick();
+        Ok(())
+    }
+
     pub fn fixture_run_until_native_kick(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,

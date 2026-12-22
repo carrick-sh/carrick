@@ -258,6 +258,12 @@ pub(super) fn settle_served_state(
     match boundary {
         None => (state, false),
         Some(carrick_el1_abi::ServedBoundary::Completed) => (state, true),
+        // EL1 already rewound ELR onto `svc #0` with `x0` restored, so
+        // `continuation.resume_pc` is the syscall instruction itself: keep it
+        // (`completed = true`) instead of subtracting 4 a second time.
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0 }) => {
+            (with_original_arg0(state, x0), true)
+        }
         Some(
             carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
             | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
@@ -4182,6 +4188,16 @@ mod ipc_tests {
         let (state, completed) = settle_served_state(syscall_state(226, 0x5000), None);
         assert!(!completed);
         assert_eq!(x0_x1(&state).0, 0x5000, "a forwarded call keeps its frame");
+        let neg_four = (-4_i64) as u64;
+        let (state, completed) = settle_served_state(
+            syscall_state(260, 0xdead),
+            Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: neg_four }),
+        );
+        assert!(
+            completed,
+            "EL1 already rewound ELR onto svc #0; keep resume_pc without subtracting 4 again"
+        );
+        assert_eq!(x0_x1(&state).0, neg_four);
     }
 
     /// Build a live `HostTrap` CPU snapshot standing in the EL1 syscall vector

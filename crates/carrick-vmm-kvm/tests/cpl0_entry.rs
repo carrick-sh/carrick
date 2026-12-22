@@ -2708,7 +2708,9 @@ fn forwarded_call_completes_before_pending_kick_work_exit() {
         .windows(native_robust_list.len())
         .position(|bytes| bytes == native_robust_list)
         .expect("native syscall in fixture");
-    code[offset + 1..offset + 5].copy_from_slice(&8_u32.to_le_bytes()); // lseek forwards
+    // `openat` (x86 257, canonical 56) has no ring owner: under owed work it
+    // forwards directly instead of rerunning for a ring owner like `lseek` (8).
+    code[offset + 1..offset + 5].copy_from_slice(&257_u32.to_le_bytes());
     let peer = program(&[(0xbeef, 24)]);
     let mut carrier =
         Cpl0Carrier::boot(physical_inventory(), &image(), [&code, &peer]).expect("real KVM image");

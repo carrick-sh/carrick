@@ -176,11 +176,11 @@ expect_kill() {
     esac
 }
 
-# M1: drop mark_pending_host_work in entering_loaded (bounce + futex edges; async covered by 3380 script too)
+# M1: drop mark_pending_host_kick in entering_loaded (bounce + futex edges; async covered by 3380 script too)
 soft_mark_block='        if ingress.entry_action(&self.external_signals)
             == HostSignalEntryAction::MarkPendingHostWorkAndEnter
         {
-            carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+            carrick_el1_abi::mark_pending_host_kick(SOFT_A64_SEAT_SLOT);
         }
 '
 replace "$soft_mark_block" '' "$soft_a64"

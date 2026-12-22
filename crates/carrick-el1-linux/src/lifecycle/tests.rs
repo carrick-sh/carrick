@@ -1432,7 +1432,7 @@ fn pending_host_work_gettid_reruns_until_the_ring_answers() {
             );
             assert_eq!(
                 w.task().linux.take_served_boundary(),
-                Some(carrick_el1_abi::ServedBoundary::Completed)
+                Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0: 0xfeed })
             );
             assert!(w.task().linux.take_host_work_doorbell().is_some());
         }

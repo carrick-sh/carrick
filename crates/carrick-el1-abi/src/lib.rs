@@ -5913,6 +5913,24 @@ pub fn mark_pending_host_work_for_task(tid: El1TaskId) {
     }
 }
 
+/// Mark an asynchronous host boundary kick pending for any vCPU slot running
+/// the given task identity (tid), without claiming unsettled return work.
+pub fn mark_pending_host_kick_for_task(tid: El1TaskId) {
+    let ptr = get_el1_region_host_ptr();
+    if ptr == 0 {
+        return;
+    }
+    for slot in 0..EL1_STACK_SLOTS as usize {
+        let offset = EL1_CURRENT_TASKS_OFFSET as usize + slot * core::mem::size_of::<CurrentTask>();
+        let current_task = unsafe { &*((ptr + offset) as *const CurrentTask) };
+        if current_task.execution.task.load(Ordering::Relaxed) == tid.raw() {
+            current_task.linux.mark_pending_host_kick();
+            HOST_WORK_PUBLICATIONS[HostWorkPublishReason::ExactTask as usize]
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Mark return-to-user work pending for any vCPU slot running a task whose `file_table`
 /// matches one of the given tables. Slots with no task (`task_id == 0`) are never marked.
 pub fn mark_pending_host_work_for_file_tables(tables: &[u64]) {

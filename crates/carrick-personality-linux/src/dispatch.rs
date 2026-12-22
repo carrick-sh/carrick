@@ -358,6 +358,13 @@ pub trait PendingFamilies<'a, C: EntryContext + 'a = carrick_sched_core::ThreadC
             task.record_forward_work(original_argument0);
         }
     }
+    fn publish_rerun_work(&self, original_argument0: u64) {
+        if let Some(task) = self.task_state() {
+            // The frame is already rewound onto its syscall instruction with
+            // `original_argument0` restored: resume without restart or return.
+            task.record_rerun_work(original_argument0);
+        }
+    }
     fn publish_work(&self, commit: bool) {
         if let Some(task) = self.task_state() {
             if commit {
@@ -1779,7 +1786,7 @@ enum CompletionAuthority<'a, C: EntryContext> {
 /// eight-crossing set.
 ///
 /// `FamilyFallback`: the call has a ring owner. Under owed host work its
-/// decline only means "not now", so [`finish`] settles the work and reruns
+/// decline only means "not now", so `finish` settles the work and reruns
 /// the call in ring. The host may hold none of the state the call names: a
 /// signal (#4078), an exit (#2941), a clone (#4142) and a wait were each
 /// answered wrongly by a host replay.
@@ -1994,12 +2001,12 @@ fn rerun_declined_for_work<'a, C: EntryContext + 'a>(
     pending: &mut dyn PendingFamilies<'a, C>,
 ) -> bool {
     if !effect_free_decline
-        || !pending.host_work()
+        || !pending.owed_return_work()
         || !pending.rerun_after_owed_work(original_argument0)
     {
         return false;
     }
-    pending.publish_work(false);
+    pending.publish_rerun_work(original_argument0);
     true
 }
 
@@ -2964,8 +2971,8 @@ mod ring_first_tests {
                     assert_eq!(venue.reruns, 1, "x86 rewinds onto its SYSCALL");
                     assert_eq!(
                         boundary,
-                        Some(crate::abi::entry::ServedBoundary::Completed),
-                        "the x86 work port settles and replays nothing"
+                        Some(crate::abi::entry::ServedBoundary::RerunAfterWork { x0: 0 }),
+                        "the x86 work port settles and reruns without reporting Completed"
                     );
                 }
                 HostCrossingSet::Aarch64 => {
@@ -3012,7 +3019,7 @@ mod ring_first_tests {
         assert_eq!(venue.reruns, 1, "x86 rewinds onto its SYSCALL");
         assert_eq!(
             venue.state.take_served_boundary(),
-            Some(crate::abi::entry::ServedBoundary::Completed)
+            Some(crate::abi::entry::ServedBoundary::RerunAfterWork { x0: 0 })
         );
         // The boundary took the doorbell: the rerun reaches the ring owner.
         assert!(venue.state.take_host_work_doorbell().is_some());
@@ -3488,15 +3495,20 @@ mod ring_first_tests {
                     0,
                     "canonical={canonical} set={set:?}: ring signal call must never forward to host"
                 );
-                assert_eq!(
-                    venue.state.take_served_boundary(),
-                    Some(crate::abi::entry::ServedBoundary::Completed),
-                    "canonical={canonical} set={set:?}: must publish Completed, never ForwardOriginal"
-                );
                 if set == HostCrossingSet::X86 && canonical == 139 {
+                    assert_eq!(
+                        venue.state.take_served_boundary(),
+                        Some(crate::abi::entry::ServedBoundary::Completed),
+                        "canonical={canonical} set={set:?}: x86 rt_sigreturn ran and completed"
+                    );
                     assert_eq!(venue.reruns, 0);
                     assert_eq!(venue.signal_restore_calls, 1);
                 } else {
+                    assert_eq!(
+                        venue.state.take_served_boundary(),
+                        Some(crate::abi::entry::ServedBoundary::RerunAfterWork { x0: ARG0 }),
+                        "canonical={canonical} set={set:?}: must publish RerunAfterWork, never Completed"
+                    );
                     assert_eq!(
                         venue.reruns, 1,
                         "canonical={canonical} set={set:?}: must rewind to rerun in ring"
@@ -3640,6 +3652,12 @@ mod ring_first_tests {
                 }
                 self.allow_rerun
             }
+            fn may_serve_descriptor(&self) -> bool {
+                true
+            }
+            fn may_serve_poll(&self) -> bool {
+                true
+            }
             fn original_argument0(&self) -> u64 {
                 ARG0
             }
@@ -3727,8 +3745,8 @@ mod ring_first_tests {
                 );
                 assert_eq!(
                     call.state.take_served_boundary(),
-                    Some(crate::abi::entry::ServedBoundary::Completed),
-                    "canonical={canonical} set={set:?}: Completed, never a host replay"
+                    Some(crate::abi::entry::ServedBoundary::RerunAfterWork { x0: ARG0 }),
+                    "canonical={canonical} set={set:?}: RerunAfterWork, never Completed or host replay"
                 );
                 assert!(
                     call.state.has_pending_host_work(),
@@ -3736,40 +3754,97 @@ mod ring_first_tests {
                 );
 
                 // Refusal: a venue that cannot rewind keeps the old route and
-                // never claims Completed for a call it did not run.
+                // never claims RerunAfterWork or Completed for a call it did not run.
                 let mut stuck = venue(set, native, false);
                 let route = dispatch(canonical, u64::MAX, &mut stuck);
                 assert_eq!(stuck.reruns, 0);
-                assert_ne!(
+                assert!(!matches!(
                     stuck.state.take_served_boundary(),
-                    Some(crate::abi::entry::ServedBoundary::Completed),
-                    "canonical={canonical} set={set:?}: no rewind, no Completed claim"
-                );
+                    Some(
+                        crate::abi::entry::ServedBoundary::Completed
+                            | crate::abi::entry::ServedBoundary::RerunAfterWork { .. }
+                    )
+                ));
                 assert_ne!(route, CompletionRoute::Served);
             }
         }
 
-        // Every other call with a ring owner, by number, so a call added
-        // later is covered too. No owner is attached here, so each one is
-        // declined; the host may see only the calls named below.
+        // Every other call with a ring owner, chosen by `service_owner` across
+        // both canonical numbers (0..512) and x86's private numbers, with the
+        // descriptor and poll venues enabled. No owner is attached here, so
+        // each one is declined; the host may see only the calls named below,
+        // and every other ring-owned call must rerun once with no refusal.
         let mut hosted = alloc::vec::Vec::new();
+        let mut served = alloc::vec::Vec::new();
+        let mut missing_wiring = alloc::vec::Vec::new();
         for set in [HostCrossingSet::Aarch64, HostCrossingSet::X86] {
-            for canonical in 0..512_u64 {
-                let family = match set {
-                    HostCrossingSet::Aarch64 => route_aarch64(canonical, u64::MAX),
-                    HostCrossingSet::X86 => route_x86(canonical, u64::MAX),
+            let private = if set == HostCrossingSet::X86 {
+                carrick_syscall_abi::CARRICK_PRIVATE_X86_TIME
+                    ..carrick_syscall_abi::CARRICK_PRIVATE_X86_DUP2 + 1
+            } else {
+                0..0
+            };
+            for canonical in (0..512_u64).chain(private) {
+                let owner = service_owner(CanonicalNr::new(canonical), u64::MAX);
+                let ServiceOwner::Ring(family) = owner else {
+                    continue;
                 };
-                if family == Family::Unported {
+                let isa = match set {
+                    HostCrossingSet::Aarch64 => carrick_guest_arch::GuestIsa::Aarch64,
+                    HostCrossingSet::X86 => carrick_guest_arch::GuestIsa::X86_64,
+                };
+                let wired =
+                    owner.family_for_venue(isa, CanonicalNr::new(canonical), u64::MAX, true, true);
+                if wired == Family::Unported {
+                    missing_wiring.push((set, canonical, family));
                     continue;
                 }
                 let mut call = venue(set, canonical, true);
-                match dispatch(canonical, u64::MAX, &mut call) {
+                let route = dispatch(canonical, u64::MAX, &mut call);
+                match route {
                     // Handed to the service that owns it, not to a host task.
-                    CompletionRoute::NativeService => {}
-                    route if call.forwarded.load(Ordering::Relaxed) != 0 => {
-                        hosted.push((set, family, route));
+                    CompletionRoute::NativeService => {
+                        assert_eq!(
+                            call.forwarded.load(Ordering::Relaxed),
+                            1,
+                            "{set:?} canonical={canonical} {family:?}: NativeService records one handoff"
+                        );
+                        assert_eq!(call.refused.load(Ordering::Relaxed), 0);
                     }
-                    route => assert_ne!(route, CompletionRoute::Forward, "{set:?} {family:?}"),
+                    _ if call.forwarded.load(Ordering::Relaxed) != 0 => {
+                        hosted.push((set, canonical, family, route));
+                    }
+                    CompletionRoute::WithWork if call.served.load(Ordering::Relaxed) != 0 => {
+                        assert_eq!(call.reruns, 0);
+                        assert_eq!(call.refused.load(Ordering::Relaxed), 0);
+                        assert_eq!(
+                            call.state.take_served_boundary(),
+                            Some(crate::abi::entry::ServedBoundary::Completed),
+                            "{set:?} canonical={canonical} {family:?}: served call must report Completed"
+                        );
+                        served.push((set, canonical, family));
+                    }
+                    CompletionRoute::WithWork => {
+                        assert_eq!(
+                            call.reruns, 1,
+                            "{set:?} canonical={canonical} {family:?}: must rerun once"
+                        );
+                        assert_eq!(
+                            call.refused.load(Ordering::Relaxed),
+                            0,
+                            "{set:?} canonical={canonical} {family:?}: must not be refused"
+                        );
+                        assert_eq!(
+                            call.state.take_served_boundary(),
+                            Some(crate::abi::entry::ServedBoundary::RerunAfterWork { x0: ARG0 }),
+                            "{set:?} canonical={canonical} {family:?}: must publish RerunAfterWork"
+                        );
+                    }
+                    other => panic!(
+                        "{set:?} canonical={canonical} {family:?}: unexpected route {other:?} (reruns={} refused={})",
+                        call.reruns,
+                        call.refused.load(Ordering::Relaxed)
+                    ),
                 }
             }
         }
@@ -3780,14 +3855,63 @@ mod ring_first_tests {
         assert_eq!(
             hosted,
             [
-                (Aarch64, Family::Sysinfo(Getcwd), CompletionRoute::WithWork),
-                (Aarch64, Family::ClockGettime, CompletionRoute::WithWork),
-                (Aarch64, Family::ClockGetres, CompletionRoute::WithWork),
-                (Aarch64, Family::Times, CompletionRoute::WithWork),
-                (Aarch64, Family::RealtimeAlias, CompletionRoute::WithWork),
-                (X86, Family::Sysinfo(Getcwd), CompletionRoute::Forward),
+                (
+                    Aarch64,
+                    17,
+                    Family::Sysinfo(Getcwd),
+                    CompletionRoute::WithWork
+                ),
+                (
+                    Aarch64,
+                    113,
+                    Family::ClockGettime,
+                    CompletionRoute::WithWork
+                ),
+                (Aarch64, 114, Family::ClockGetres, CompletionRoute::WithWork),
+                (Aarch64, 153, Family::Times, CompletionRoute::WithWork),
+                (
+                    Aarch64,
+                    169,
+                    Family::RealtimeAlias,
+                    CompletionRoute::WithWork
+                ),
+                (X86, 17, Family::Sysinfo(Getcwd), CompletionRoute::Forward),
             ],
             "ring-owned calls sent to the host under owed work"
+        );
+        // `sched_yield` has no host replay: it completes in ring even under
+        // owed work and settles the work on its return boundary.
+        assert_eq!(
+            served,
+            [
+                (Aarch64, 124, Family::Sched(crate::sched::SchedCall::Yield)),
+                (X86, 124, Family::Sched(crate::sched::SchedCall::Yield)),
+            ],
+            "ring-owned calls served directly under owed work"
+        );
+        // The 8 ARM SysV IPC wiring gaps (`ISA_WIRING_GAP_CEILING`) plus
+        // `CARRICK_PRIVATE_X86_POLL`, which `family_for_venue` leaves unrouted.
+        use crate::ipc::IpcCall::{
+            MsgCtl, MsgGet, MsgRcv, Msgsnd, SemCtl, SemGet, SemOp, SemTimedOp,
+        };
+        assert_eq!(
+            missing_wiring,
+            [
+                (Aarch64, 186, Family::Ipc(MsgGet)),
+                (Aarch64, 187, Family::Ipc(MsgCtl)),
+                (Aarch64, 188, Family::Ipc(MsgRcv)),
+                (Aarch64, 189, Family::Ipc(Msgsnd)),
+                (Aarch64, 190, Family::Ipc(SemGet)),
+                (Aarch64, 191, Family::Ipc(SemCtl)),
+                (Aarch64, 192, Family::Ipc(SemTimedOp)),
+                (Aarch64, 193, Family::Ipc(SemOp)),
+                (
+                    X86,
+                    carrick_syscall_abi::CARRICK_PRIVATE_X86_POLL,
+                    Family::Poll
+                ),
+            ],
+            "ring-owned calls missing ISA wiring"
         );
     }
 
@@ -3854,6 +3978,12 @@ mod ring_first_tests {
                     self.reruns += 1;
                 }
                 self.allow_rerun
+            }
+            fn may_serve_descriptor(&self) -> bool {
+                true
+            }
+            fn may_serve_poll(&self) -> bool {
+                true
             }
             fn original_argument0(&self) -> u64 {
                 THREAD_CLONE_FLAGS
@@ -3945,8 +4075,10 @@ mod ring_first_tests {
             assert_eq!(clone.result, UNTOUCHED);
             assert_eq!(
                 clone.state.take_served_boundary(),
-                Some(crate::abi::entry::ServedBoundary::Completed),
-                "set={set:?} strict={strict}: Completed, never ForwardOriginal host replay"
+                Some(crate::abi::entry::ServedBoundary::RerunAfterWork {
+                    x0: THREAD_CLONE_FLAGS
+                }),
+                "set={set:?} strict={strict}: RerunAfterWork, never Completed or ForwardOriginal"
             );
             assert!(clone.state.has_pending_host_work());
 

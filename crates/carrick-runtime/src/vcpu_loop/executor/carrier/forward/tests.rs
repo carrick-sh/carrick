@@ -1737,6 +1737,22 @@ fn serial_host_settle_el1_syscall_boundary_completes_served_member_without_stran
         El1SyscallBoundary::Forward(expected_replay),
         "ReplayOriginal must restore orig_arg0 before forwarding"
     );
+
+    // 5. RerunAfterWork preserves wait4(-4) as a rerun boundary, never Completed(-4).
+    let neg_four = (-4_i64) as u64;
+    current_task.linux.record_rerun_work(neg_four);
+    let wait4_neg_four = carrick_hal::RawSyscall {
+        current_guest_sp: Some(0x7fff_2000),
+        number: carrick_abi::CanonicalNr(260),
+        native_number: carrick_abi::NativeNr(260),
+        args: [neg_four, 0, 0, 0, 0, 0],
+        guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+    };
+    assert_eq!(
+        settle_el1_syscall_boundary(SLOT, &dispatcher, wait4_neg_four),
+        El1SyscallBoundary::RerunAfterWork { x0: neg_four },
+        "wait4(-4) rerun must never report Completed(-4)"
+    );
 }
 
 /// #4174: red-first production-entry witnesses proving that non-blocking

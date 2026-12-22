@@ -1683,6 +1683,18 @@ impl SoftA64ExitService {
                 self.report(|report| report.reply_census.ring_completed += 1)?;
                 value
             }
+            super::forward::El1SyscallBoundary::RerunAfterWork { x0 } => {
+                drop(dispatcher);
+                let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+                return crate::vcpu_loop::zone::requeue_served_native_forward(
+                    engine,
+                    zone_tables,
+                    slot,
+                    current,
+                    x0 as i64,
+                )
+                .map_err(|error| TrapError::Hypervisor(error.to_string()));
+            }
             super::forward::El1SyscallBoundary::Forward(raw) => {
                 let SoftSeatView {
                     engine,
@@ -3533,6 +3545,13 @@ impl SoftA64ExitService {
                     lane.seat_mut().complete_forward(task, frame, value)?;
                     return lane.loaded_syscall_boundary();
                 }
+                super::forward::El1SyscallBoundary::RerunAfterWork { x0 } => {
+                    drop(dispatcher);
+                    lane.seat_mut()
+                        .engine_mut()?
+                        .complete_native_signal_return(x0 as i64, false)?;
+                    return lane.loaded_syscall_boundary();
+                }
                 super::forward::El1SyscallBoundary::Forward(raw) => raw,
             };
         let frame = SoftA64ForwardFrame::of(&raw);
@@ -4303,8 +4322,9 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
         ingress.entry_action(&self.external_signals) == HostSignalEntryAction::RepublishBeforeEntry
     }
 
-    /// A host signal the ingress could not publish yet is owed to EL1's next
-    /// boundary: the pending host-work bit makes the entry leave there.
+    /// A host signal the ingress could not publish yet needs the guest to
+    /// come back at its next boundary: raise the preemption kick so calls
+    /// keep running instead of looping on an owed-work decline.
     fn entering_loaded(
         &mut self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -4313,7 +4333,7 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
         if ingress.entry_action(&self.external_signals)
             == HostSignalEntryAction::MarkPendingHostWorkAndEnter
         {
-            carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+            carrick_el1_abi::mark_pending_host_kick(SOFT_A64_SEAT_SLOT);
         }
         // A queued signal of the native signal owner enters EL1's
         // checkpoint, as the single-process loop enters it.

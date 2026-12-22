@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::dispatch::ring_first_tests::exit_calls_under_owed_work_rerun_in_ring_on_either_isa"
+reason = "#4412: extended the exit owed-work rerun witness to also cover wait4/waitid and sweep every service_owner Ring call across canonical and x86 private numbers."
+replaced_by = "carrick_personality_linux::dispatch::ring_first_tests::exit_and_wait_calls_under_owed_work_rerun_in_ring"
+pr = 4413

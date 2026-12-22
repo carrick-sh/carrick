@@ -1618,7 +1618,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             ingress.host_signal.as_ref(),
         ) == HostSignalEntryAction::MarkPendingHostWorkAndEnter
         {
-            lane.seat().mark_pending_host_work()?;
+            lane.seat().mark_pending_host_kick()?;
         }
         #[cfg(feature = "carrier-pool-test-control")]
         {

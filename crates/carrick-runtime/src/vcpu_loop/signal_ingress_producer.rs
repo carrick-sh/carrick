@@ -28,7 +28,7 @@ pub(crate) fn publish_loaded_ingress(
             && producer.entry_action(None, context.thread().registry_id(), host_signal)
                 == HostSignalEntryAction::MarkPendingHostWorkAndEnter
         {
-            carrick_el1_abi::mark_pending_host_work_for_task(
+            carrick_el1_abi::mark_pending_host_kick_for_task(
                 carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()),
             );
         }

@@ -7727,8 +7727,10 @@ fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_th
 /// had no authenticated ring-owner target (for example, before initial native
 /// admission or while `bind_zone_record`'s seqlock was odd) leaves
 /// `PROC_PENDING` unconsumed when the lane enters the guest. The lane must
-/// mark `pending_host_work` before entering so the guest returns at its next
-/// ring syscall boundary and consumes the signal instead of spinning forever.
+/// mark `pending_host_kick` (not owed return work) before entering so the
+/// in-flight syscall (`rt_sigaction`) finishes and installs its handler, then
+/// the guest returns at its next boundary and consumes the signal instead of
+/// spinning forever.
 ///
 /// `serial_host`: `PROC_PENDING` is process-global.
 #[test]
@@ -7766,11 +7768,67 @@ fn serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reach
         calls.load(Ordering::Acquire) >= 2,
         "the guest must return at a work boundary to publish the pending signal"
     );
-    // SIGTERM was published before `rt_sigaction` installed a handler, so
-    // delivering it at the first ring-admission boundary takes SIG_DFL (128+15).
+    // `entering_loaded` raises `mark_pending_host_kick` (not owed work), so
+    // `rt_sigaction` finishes and installs the handler before the kick returns
+    // to the host boundary, where SIGTERM is published and delivered (`T\n`).
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
-        (128 + libc::SIGTERM, &[][..])
+        (0, &b"T\n"[..])
+    );
+}
+
+/// #4412 / #4413 finding 1(a): on a single x86 CPU (`ROOT_AFFINITY_LOADED`),
+/// the root waits for a forked child that writes to a host file (stdout) and
+/// exits. While the child runs on CPU 0, `loaded_ring_owner_control` returns
+/// `None`, so a pending host SIGTERM hits `MarkPendingHostWorkAndEnter`.
+/// Raising `pending_host_work` instead of `pending_host_kick` makes the
+/// child's `write(1, ...)` (and on main, its `exit_group(0)`) rerun forever
+/// while the root stays parked. With `mark_pending_host_kick` and
+/// `has_owed_return_work()` gates, the child finishes and exits 0, the root
+/// reaps it, and SIGTERM is delivered to the root once it returns.
+///
+/// `serial_host`: `PROC_PENDING` is process-global.
+#[test]
+fn serial_host_single_cpu_child_write_and_exit_finish_under_pending_host_sigterm() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let elf = native_exit_fixture("x86_child_write_host_sigterm.S");
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let hook_calls = std::sync::Arc::clone(&calls);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = try_run_pool_fixture_with_loaded_pre_entry_hook(
+            &elf,
+            128,
+            64,
+            ROOT_AFFINITY_LOADED,
+            move |_, _| {
+                // Entries 1-4 run the root through fork setup (`FORK_STOCK_PORT` /
+                // `ROOT_FORK_SEED_PORT`); entry 5 runs `fork()` and the child's
+                // first `write(1, "C", 1)` (`NATIVE_SERVICE_PORT`). Entry 6
+                // resumes the child on CPU 0 while the root stays parked in
+                // `wait4`, so `loaded_ring_owner_control` is `None` right before
+                // the child's second `write(1, "C", 1)` and `exit_group(0)`.
+                if hook_calls.fetch_add(1, Ordering::AcqRel) + 1 == 6 {
+                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                }
+            },
+        );
+        let _ = tx.send(result);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("child writing to a host file and exiting must not hang under pending host SIGTERM")
+        .expect("single-cpu child write under host SIGTERM");
+    assert!(
+        calls.load(Ordering::Acquire) >= 6,
+        "the hook never published SIGTERM while the child ran"
+    );
+    let stdout = String::from_utf8_lossy(&outcome.run.stdout);
+    assert_eq!(outcome.run.exit_code, 0, "stdout={stdout:?}");
+    assert!(
+        stdout.starts_with("CC") && stdout.contains("P\n"),
+        "expected child writes and parent reap marker, got stdout={stdout:?}"
     );
 }
 

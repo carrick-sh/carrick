@@ -4,6 +4,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub const SERVED_WAKES_OWED: u32 = 1;
 pub const SERVED_COMMIT_OWED: u32 = 2;
 pub const SERVED_FORWARD_WORK: u32 = 3;
+/// The call was declined before completing and already rewound onto its
+/// syscall instruction with its original first argument restored; resume
+/// without restart eligibility or a published syscall return.
+pub const SERVED_RERUN_WORK: u32 = 4;
 
 /// The doorbell retains the terminal publisher's slot until host settlement.
 /// One LinuxTaskState belongs to one slot, so concurrent publications OR the
@@ -149,10 +153,13 @@ impl LinuxTaskState {
             SERVED_COMMIT_OWED => Some(ServedBoundary::ReplayOriginal {
                 x0: self.orig_arg0.load(Ordering::Relaxed),
             }),
+            SERVED_RERUN_WORK => Some(ServedBoundary::RerunAfterWork {
+                x0: self.orig_arg0.load(Ordering::Relaxed),
+            }),
             _ => Some(ServedBoundary::Completed),
         }
     }
-    /// A wake cannot downgrade a previously owed metadata commit.
+    /// A wake cannot downgrade a previously owed metadata commit or rerun.
     pub fn record_completed_with_work(&self) {
         self.served_with_work
             .fetch_max(SERVED_WAKES_OWED, Ordering::AcqRel);
@@ -162,6 +169,13 @@ impl LinuxTaskState {
         self.orig_arg0.store(original_argument0, Ordering::Relaxed);
         self.served_with_work
             .store(SERVED_FORWARD_WORK, Ordering::Release);
+    }
+    /// The call was rewound onto its syscall instruction with `original_argument0`
+    /// restored so the guest reruns it after carrier work settles.
+    pub fn record_rerun_work(&self, original_argument0: u64) {
+        self.orig_arg0.store(original_argument0, Ordering::Relaxed);
+        self.served_with_work
+            .store(SERVED_RERUN_WORK, Ordering::Release);
     }
     /// A family made an effect and still owes its metadata commit.
     pub fn record_commit_owed(&self, orig_arg0: u64) {
@@ -232,6 +246,10 @@ pub enum ServedBoundary {
     /// No family made an effect. Retry the original instruction after carrier
     /// work settles; unlike ReplayOriginal, no metadata commit is owed.
     ForwardOriginal { x0: u64 },
+    /// No family made an effect, and the frame is already rewound onto its
+    /// syscall instruction with `x0` restored. Settle carrier work and resume
+    /// there without restart eligibility or publishing a syscall return.
+    RerunAfterWork { x0: u64 },
 }
 
 /// Ordinal in the Linux personality's AArch64-shaped dispatch namespace.
@@ -400,6 +418,19 @@ mod host_work_tests {
         doorbell.settled();
         assert!(!state.has_pending_host_work());
         assert!(!state.has_owed_return_work());
+    }
+
+    #[test]
+    fn rerun_boundary_survives_a_later_wake_without_becoming_completed() {
+        let state = LinuxTaskState::new();
+        let arg0 = (-4_i64) as u64;
+        state.record_rerun_work(arg0);
+        state.record_completed_with_work();
+        assert_eq!(
+            state.take_served_boundary(),
+            Some(ServedBoundary::RerunAfterWork { x0: arg0 })
+        );
+        assert_eq!(state.take_served_boundary(), None);
     }
 }
 

@@ -7933,6 +7933,29 @@ pub(crate) mod tests {
         }
         state.retire_syscall().unwrap();
 
+        // Test 3: wait4(-4, ...) declined and rewound for owed work must
+        // resume with no restart (`restart_eligible == false`) and leave no
+        // completion token (no fake EINTR return published to observers).
+        let neg_four = (-4_i64) as u64;
+        current_task.linux.record_rerun_work(neg_four);
+        let frame_wait4 = carrick_hal::RawSyscall {
+            current_guest_sp: Some(0x80_000),
+            number: carrick_abi::CanonicalNr(260),
+            args: [neg_four, 0, 0, 0, 0, 0],
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+            native_number: carrick_abi::NativeNr(260),
+        };
+        let _ = state
+            .service_threaded_syscall(&kernel, &mut engine, frame_wait4, None)
+            .expect("service wait4(-4) rerun boundary");
+        assert!(core::mem::take(&mut state.pending_rerun_after_work));
+        assert!(
+            state.syscall_completion.is_idle(),
+            "RerunAfterWork must not mint a completion token or publish a fake return"
+        );
+        assert_eq!(engine.native_signal_returns, vec![(-4, false)]);
+        assert!(engine.completed_syscalls.is_empty());
+
         drop(published);
         drop(region);
     }

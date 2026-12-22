@@ -50,7 +50,7 @@ replace() {
 soft_mark_block='        if ingress.entry_action(&self.external_signals)
             == HostSignalEntryAction::MarkPendingHostWorkAndEnter
         {
-            carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+            carrick_el1_abi::mark_pending_host_kick(SOFT_A64_SEAT_SLOT);
         }
 '
 

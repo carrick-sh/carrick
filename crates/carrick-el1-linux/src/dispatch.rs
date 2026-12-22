@@ -1313,13 +1313,16 @@ pub(super) fn native_service_operation(
     if action == Action::ServedWithWork {
         let entry = match state.served_word() {
             carrick_el1_abi::SERVED_WAKES_OWED => OwnerEntry::Syscall,
-            carrick_el1_abi::SERVED_FORWARD_WORK => OwnerEntry::Exception,
+            carrick_el1_abi::SERVED_FORWARD_WORK | carrick_el1_abi::SERVED_RERUN_WORK => {
+                OwnerEntry::Exception
+            }
             // Metadata commits require their own operation, never a replay
             // that could repeat an already visible effect.
             _ => return None,
         };
         match state.take_served_boundary()? {
-            carrick_el1_abi::ServedBoundary::Completed => {}
+            carrick_el1_abi::ServedBoundary::Completed
+            | carrick_el1_abi::ServedBoundary::RerunAfterWork { .. } => {}
             carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 } => {
                 frame.x[0] = x0;
                 carrick_guest_arch::SyscallReturnFrame::rewind_to_syscall(frame)?;

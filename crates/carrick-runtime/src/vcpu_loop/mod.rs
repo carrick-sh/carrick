@@ -1139,6 +1139,10 @@ pub(crate) struct ThreadRuntimeState<E: ThreadedEngine> {
     pub(super) owner_read_progress: carrick_kernel::dispatch::OwnerReadProgress,
     pub(super) continuation_restart: Option<carrick_kernel::kernel::continuation::RestartDecision>,
     pub(super) native_restart_eligible: Option<bool>,
+    /// The last EL1 exit was `ServedBoundary::RerunAfterWork`: already resumed
+    /// onto its syscall instruction without restart eligibility or a published
+    /// syscall return.
+    pub(super) pending_rerun_after_work: bool,
     /// Consecutive identical (FAR, ESR) COW faults "successfully" resolved.
     /// A resolution that does not change the faulting translation refaults
     /// forever inside one quantum, starving this executor's command channel
@@ -1253,6 +1257,7 @@ where
             owner_read_progress: carrick_kernel::dispatch::OwnerReadProgress::new(),
             continuation_restart: None,
             native_restart_eligible: None,
+            pending_rerun_after_work: false,
             cow_refault_watch: None,
             reserved_signal: None,
             this_tid,
@@ -1811,6 +1816,16 @@ where
         let served_with_work = served_boundary.is_some();
         if served_with_work {
             CENSUS_EL1_BOUNDARY.with(|flag| flag.set(true));
+        }
+        if let Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0 }) = served_boundary {
+            // EL1 already rewound ELR onto `svc #0` with `x0` restored.
+            // Publish any pending host signal, resume with no restart (so an
+            // argument like `wait4(-4)` is never misread as `EINTR`), and do
+            // not publish a syscall return that never happened.
+            self.publish_external_ingress(kernel)?;
+            engine.complete_native_signal_return(x0 as i64, false)?;
+            self.pending_rerun_after_work = true;
+            return Ok(DispatchOutcome::Returned { value: x0 as i64 });
         }
 
         let (syscall, prepared_outcome) = if let Some(outcome) = ipc_prepared {
@@ -3751,6 +3766,7 @@ pub(crate) mod tests {
         pub(crate) native_owner_cancellations: usize,
         pub(crate) cancel_native_owner_wait_observer: Option<Box<dyn FnMut() + Send>>,
         pub(crate) completed_syscalls: Vec<i64>,
+        pub(crate) native_signal_returns: Vec<(i64, bool)>,
         pub(crate) written_registers: Vec<(carrick_hal::Reg, u64)>,
         pub(crate) completion_events: Option<Arc<Mutex<Vec<&'static str>>>>,
         pub(crate) execve_installs: usize,
@@ -4431,6 +4447,14 @@ pub(crate) mod tests {
     }
 
     impl ThreadedEngine for CrashCaptureTestEngine {
+        fn complete_native_signal_return(
+            &mut self,
+            value: i64,
+            restart_eligible: bool,
+        ) -> Result<(), TrapError> {
+            self.native_signal_returns.push((value, restart_eligible));
+            Ok(())
+        }
         fn cancel_native_fault_wait(&mut self) -> Result<(), TrapError> {
             if let Some(carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu)) = &self.snapshot_cpu {
                 assert!(cpu.syscall_continuation.is_none());

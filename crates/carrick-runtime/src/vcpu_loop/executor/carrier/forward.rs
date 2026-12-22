@@ -1013,6 +1013,10 @@ pub(crate) enum El1SyscallBoundary {
     /// EL1 already completed the syscall in-ring (`ServedBoundary::Completed`)
     /// and placed the guest return value in `x0` (`raw.args[0]`).
     Completed(i64),
+    /// EL1 declined the syscall before completing and already rewound onto
+    /// `svc #0` with `x0` restored: settle work and resume without restart or
+    /// a published syscall return.
+    RerunAfterWork { x0: u64 },
     /// The host must serve this syscall (with `args[0]` restored from EL1's
     /// saved `orig_arg0` when EL1 returned `ReplayOriginal`/`ForwardOriginal`).
     Forward(carrick_hal::RawSyscall),
@@ -1027,6 +1031,9 @@ pub(crate) fn settle_el1_syscall_boundary(
     match carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, dispatcher) {
         Some(carrick_el1_abi::ServedBoundary::Completed) => {
             El1SyscallBoundary::Completed(raw.args[0] as i64)
+        }
+        Some(carrick_el1_abi::ServedBoundary::RerunAfterWork { x0 }) => {
+            El1SyscallBoundary::RerunAfterWork { x0 }
         }
         Some(
             carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
@@ -1218,6 +1225,11 @@ pub(crate) fn serve_member_forward(
     };
     let raw = match settle_el1_syscall_boundary(slot, dispatcher, raw) {
         El1SyscallBoundary::Completed(value) => return Ok(Ok(value)),
+        El1SyscallBoundary::RerunAfterWork { .. } => {
+            return Err(TrapError::Hypervisor(
+                "member boundary must settle rerun before host forward".into(),
+            ));
+        }
         El1SyscallBoundary::Forward(raw) => raw,
     };
     let request = SyscallRequest::from_raw(raw);

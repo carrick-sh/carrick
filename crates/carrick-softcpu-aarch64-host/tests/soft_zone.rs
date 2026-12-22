@@ -3236,7 +3236,7 @@ fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
     use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
         RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
     };
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     const NR_FACCESSAT: u16 = 48;
     const NR_CLONE: u16 = 220;
@@ -3284,8 +3284,15 @@ fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
     let el1_counters = Arc::new(Mutex::new(None));
     let el1_counters_in_setup = Arc::clone(&el1_counters);
     let el1_counters_in_hook = Arc::clone(&el1_counters);
-    let armed = Arc::new(AtomicBool::new(false));
-    let armed_in_hook = Arc::clone(&armed);
+    // Two marks mirror the older owed-work witnesses above: the first mark on
+    // returning from `faccessat` is consumed by `EL0_SIGNAL_HOOK`'s bounce, so
+    // only the second mark on the direct EL0 entry meets `wait4`.
+    let arm_phase = Arc::new(AtomicUsize::new(0));
+    let arm_phase_in_hook = Arc::clone(&arm_phase);
+    let wait4_rerun_seen = Arc::new(AtomicBool::new(false));
+    let wait4_rerun_in_hook = Arc::clone(&wait4_rerun_seen);
+    let irq_at_phase2 = Arc::new(AtomicU64::new(0));
+    let irq_at_phase2_in_hook = Arc::clone(&irq_at_phase2);
     let (run, _metrics) = run_soft_a64_root(
         &config,
         RootLaunch::for_test(
@@ -3301,30 +3308,55 @@ fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
         )
         .with_signal_hook(move |site, _ctx, publish| {
             publish()?;
-            let host_call_served = || {
-                el1_counters_in_hook
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|retained| {
-                        retained.el1_counters().forwarded[usize::from(NR_FACCESSAT)]
-                            .load(Ordering::Acquire)
-                            != 0
-                    })
+            if site != SoftSignalPublishSite::PreEntry {
+                return Ok(());
+            }
+            let sample = el1_counters_in_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|retained| {
+                    let c = retained.el1_counters();
+                    (
+                        c.forwarded[usize::from(NR_FACCESSAT)].load(Ordering::Acquire),
+                        c.served[usize::from(NR_WAIT4)].load(Ordering::Acquire),
+                        c.forwarded[usize::from(NR_WAIT4)].load(Ordering::Acquire),
+                        c.exit_reasons[carrick_el1_abi::El1ExitReason::InterruptHostWork as usize]
+                            .load(Ordering::Acquire),
+                    )
+                });
+            let Some((faccessat_fwd, wait4_served, wait4_fwd, irq_host_work)) = sample else {
+                return Ok(());
             };
-            if site == SoftSignalPublishSite::PreEntry
-                && host_call_served()
-                && !armed_in_hook.swap(true, Ordering::AcqRel)
-            {
-                carrick_el1_abi::mark_pending_host_work(0);
+            if faccessat_fwd == 0 {
+                return Ok(());
+            }
+            match arm_phase_in_hook.load(Ordering::Acquire) {
+                0 => {
+                    arm_phase_in_hook.store(1, Ordering::Release);
+                    carrick_el1_abi::mark_pending_host_work(0);
+                }
+                1 => {
+                    irq_at_phase2_in_hook.store(irq_host_work, Ordering::Release);
+                    arm_phase_in_hook.store(2, Ordering::Release);
+                    carrick_el1_abi::mark_pending_host_work(0);
+                }
+                2 => {
+                    arm_phase_in_hook.store(3, Ordering::Release);
+                    let prev_irq = irq_at_phase2_in_hook.load(Ordering::Acquire);
+                    if wait4_served == 0 && wait4_fwd == 0 && irq_host_work == prev_irq {
+                        wait4_rerun_in_hook.store(true, Ordering::Release);
+                    }
+                }
+                _ => {}
             }
             Ok(())
         }),
     )
     .expect("a wait under owed host work must complete cleanly");
     assert!(
-        armed.load(Ordering::Acquire),
-        "the entry before wait4 owed host work"
+        arm_phase.load(Ordering::Acquire) >= 3,
+        "witness must mark pending_host_work on two consecutive entries before wait4 and observe the rerun boundary"
     );
     let retained = el1_counters.lock().unwrap();
     let counters = retained
@@ -3332,8 +3364,10 @@ fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
         .expect("retained EL1 counters")
         .el1_counters();
     let forwarded = counters.forwarded[usize::from(NR_WAIT4)].load(Ordering::Acquire);
+    let served = counters.served[usize::from(NR_WAIT4)].load(Ordering::Acquire);
+    let rerun_seen = wait4_rerun_seen.load(Ordering::Acquire);
     println!(
-        "wait4 under pending_host_work: exit={} fault={:?} census={:?} forwarded={forwarded} counted_enosys={:?}",
+        "wait4 under pending_host_work: exit={} fault={:?} census={:?} served={served} forwarded={forwarded} rerun_seen={rerun_seen} counted_enosys={:?}",
         run.exit_code, run.terminating_fault, run.reply_census, run.counted_enosys
     );
     assert_eq!(run.terminating_fault, None);
@@ -3342,9 +3376,133 @@ fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
         forwarded, 0,
         "the host must not answer a wait for a ring child"
     );
+    assert!(
+        rerun_seen,
+        "wait4 must be declined before serving and rewound for a rerun (not bounced after serving or forwarded)"
+    );
     assert_eq!(
         run.exit_code,
         i32::from(CHILD_STATUS),
         "the root reaps its child"
+    );
+}
+
+/// `wait4(-4, ...)` under owed host work must report `RerunAfterWork` instead
+/// of `Completed`, so the carrier never mistakes `x0 == -4` for `-EINTR` and
+/// never steps the PC back onto the instruction before `svc #0`.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_wait4_neg_four_under_pending_host_work_does_not_step_back() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+    const NR_FACCESSAT: u16 = 48;
+    const NR_WAIT4: u16 = 260;
+    const WNOHANG: u16 = 1;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut code = Vec::new();
+    // faccessat(0, NULL, 0): EFAULT from the host.
+    code.extend((0..4).map(|argument| movz(argument, 0, 0)));
+    code.push(movz(8, NR_FACCESSAT, 0));
+    code.push(A64_SVC_0);
+    // x20 starts at 0; if the carrier erroneously restarts `svc #0` by
+    // subtracting 4 from ELR (already at `svc #0`), `add x20, x20, #1` runs
+    // twice and the process exits 2 instead of 1.
+    code.push(movz(20, 0, 0));
+    code.push(0x9280_0060); // mov x0, #-4 (matches -EINTR)
+    code.push(movz(1, 0, 0));
+    code.push(movz(2, WNOHANG, 0));
+    code.push(movz(3, 0, 0));
+    code.push(movz(8, NR_WAIT4, 0));
+    code.push(add_imm(20, 20, 1));
+    code.push(A64_SVC_0);
+    code.push(mov(0, 20));
+    exit_with_x0(&mut code);
+
+    let elf = build_elf(&code, &[]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/wait4-neg-four-owed-work");
+    config.el1_elf_override = Some(&el1);
+
+    let el1_counters = Arc::new(Mutex::new(None));
+    let el1_counters_in_setup = Arc::clone(&el1_counters);
+    let el1_counters_in_hook = Arc::clone(&el1_counters);
+    let arm_phase = Arc::new(AtomicUsize::new(0));
+    let arm_phase_in_hook = Arc::clone(&arm_phase);
+    let rerun_seen = Arc::new(AtomicBool::new(false));
+    let rerun_in_hook = Arc::clone(&rerun_seen);
+    let irq_at_phase2 = Arc::new(AtomicU64::new(0));
+    let irq_at_phase2_in_hook = Arc::clone(&irq_at_phase2);
+    let (run, _metrics) = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *el1_counters_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, _ctx, publish| {
+            publish()?;
+            if site != SoftSignalPublishSite::PreEntry {
+                return Ok(());
+            }
+            let sample = el1_counters_in_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|retained| {
+                    let c = retained.el1_counters();
+                    (
+                        c.forwarded[usize::from(NR_FACCESSAT)].load(Ordering::Acquire),
+                        c.served[usize::from(NR_WAIT4)].load(Ordering::Acquire),
+                        c.forwarded[usize::from(NR_WAIT4)].load(Ordering::Acquire),
+                        c.exit_reasons[carrick_el1_abi::El1ExitReason::InterruptHostWork as usize]
+                            .load(Ordering::Acquire),
+                    )
+                });
+            let Some((faccessat_fwd, wait4_served, wait4_fwd, irq_host_work)) = sample else {
+                return Ok(());
+            };
+            if faccessat_fwd == 0 {
+                return Ok(());
+            }
+            match arm_phase_in_hook.load(Ordering::Acquire) {
+                0 => {
+                    arm_phase_in_hook.store(1, Ordering::Release);
+                    carrick_el1_abi::mark_pending_host_work(0);
+                }
+                1 => {
+                    irq_at_phase2_in_hook.store(irq_host_work, Ordering::Release);
+                    arm_phase_in_hook.store(2, Ordering::Release);
+                    carrick_el1_abi::mark_pending_host_work(0);
+                }
+                2 => {
+                    arm_phase_in_hook.store(3, Ordering::Release);
+                    let prev_irq = irq_at_phase2_in_hook.load(Ordering::Acquire);
+                    if wait4_served == 0 && wait4_fwd == 0 && irq_host_work == prev_irq {
+                        rerun_in_hook.store(true, Ordering::Release);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }),
+    )
+    .expect("wait4(-4) under owed host work must not step back before svc #0");
+    assert!(arm_phase.load(Ordering::Acquire) >= 3);
+    assert!(rerun_seen.load(Ordering::Acquire));
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert_eq!(
+        run.exit_code, 1,
+        "add x20, x20, #1 before svc #0 must execute exactly once"
     );
 }
