@@ -261,14 +261,14 @@ fn spike_4_a_peer_store_breaks_an_open_reservation() {
     let n = rounds(20_000);
     let pte = r.ram().pte_at(WINDOW);
     let (a, b) = (Ram::leaf(FRAME), Ram::leaf(FRAME + PAGE));
-    let out = r.one(&p::RECYCLE, vec![WINDOW, pte, a, b, n]);
-    row(
-        "held:recycled-page",
-        "idle",
-        r.name(),
-        format!("windows={n} stxr_ok={}", out[0]),
-    );
-    assert_eq!((bad, out[0]), (0, 0));
+    // Mapping the same frame again is the control: the same window can pass.
+    let [moved, same] = [("held:recycled-page", b), ("held:same-page", a)].map(|(name, to)| {
+        let ok = r.one(&p::RECYCLE, vec![WINDOW, pte, a, to, n])[0];
+        row(name, "idle", r.name(), format!("windows={n} stxr_ok={ok}"));
+        ok
+    });
+    assert_eq!((bad, moved), (0, 0));
+    assert!(same != 0, "a window that never passes proves nothing");
 }
 
 /// CPU 0 unmaps a page, poisons its frame through another mapping, then maps
