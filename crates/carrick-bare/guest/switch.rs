@@ -29,14 +29,15 @@ fn own() -> *mut Own {
     OWN[A::cpu().id.0 as usize].0.get()
 }
 
-/// Threads keep every register over a switch, whichever CPU runs them next, and so does the state
-/// that is saved beside them. One round is one switch to a thread.
+/// Threads keep every callee-saved register over a switch, whichever CPU runs them next, and
+/// `load_extra`/`save_extra` round-trip vector state on the thread's own stack (`Arch::switch`
+/// leaves vector state to the caller). One round is one switch to a thread.
 pub fn keeps_registers(cx: &mut Cx) {
     if cx.cpu == FIRST {
-        for id in 0..THREADS {
+        for (id, slot) in PARKED.iter().enumerate() {
             let mut stack = new_stack(id);
             let saved = A::prepare_stack(&mut stack, thread, id);
-            PARKED[id].store(saved.0 as u64, Release);
+            slot.store(saved.0 as u64, Release);
         }
     }
     while DONE.load(Relaxed) < cx.rounds() as u64 {
@@ -54,9 +55,8 @@ pub fn keeps_registers(cx: &mut Cx) {
         // Nobody is on its stack any more, so anybody may run it.
         PARKED[id].store(left.0 as u64, Release);
         let done = DONE.fetch_add(1, Relaxed) + 1;
-        if let Ok(done) = u32::try_from(done) {
-            cx.shared.done.fetch_max(done, Release);
-        }
+        cx.shared.out[0].fetch_max(done, Relaxed);
+        cx.bump_done();
         // Somebody is always about to be interrupted.
         A::wake(CpuId(cx.chance.below(cx.cpus as u64) as u32));
         A::cpu().pending.swap(0, SeqCst);

@@ -1,4 +1,4 @@
-//! Does the interface fit the leaves that come next? Each has the fields that `spike/4400-bare`
+//! Does the interface fit the two leaves that come next? Each has the fields that `spike/4400-bare`
 //! needed, and no bodies. Whoever lands the real crate deletes its part.
 #![expect(dead_code, reason = "nothing reads the fields yet")]
 use carrick_arch::*;

@@ -3,7 +3,7 @@
    starts at the next boundary, and none of it runs. */
 RAM = 0x100000000;
 DIRECT = 0xffff000000000000;
-CODE = 4M; /* as CODE_BLOCKS in src/map.rs */
+CODE = 4M; /* as CODE_BLOCKS in src/lib.rs */
 ENTRY(start)
 PHDRS {
   code PT_LOAD FLAGS(5);
