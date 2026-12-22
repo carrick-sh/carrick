@@ -220,7 +220,7 @@ pub fn schedule(slot: SlotId) -> ! {
                             }
                             Some(
                                 carrick_el1_linux::signal_delivery::SignalReturnRoute::Suspended,
-                            ) => Ok(Some(NativeResume::Left(entry.take_root_exit()))),
+                            ) => Ok(Some(NativeResume::Left(None))),
                             Some(_) => {
                                 Err(NativeFailure::Quarantined.run_failure_reason().at_caller())
                             }
@@ -259,14 +259,11 @@ pub fn schedule(slot: SlotId) -> ! {
                         // SAFETY: switch_in_full still gives this slot the
                         // exact record; its exec commit rewrote the context.
                         match unsafe { runtime.record_binding(record) } {
-                            // A committed exec replaced the record's image:
-                            // enter the successor's saved entry state on
-                            // its own address space. The predecessor's
+                            // A committed exec replaced the record's image and
+                            // left this CPU on its address space: enter the
+                            // successor's saved entry state. The predecessor's
                             // syscall has no return word.
                             Some(replaced) if replaced.address != state.address => {
-                                if x86::X86Backend.install_context(replaced.address).is_err() {
-                                    fatal_boot!();
-                                }
                                 words = replaced.words;
                                 state = replaced;
                             }

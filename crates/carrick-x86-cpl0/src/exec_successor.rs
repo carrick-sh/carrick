@@ -39,15 +39,19 @@ pub(crate) type Mm = AddressContext<RootGpa>;
 pub(crate) trait X86ExecMachine {
     fn cross_adopt(&self, record: u64) -> Result<(), NativeProcessError>;
     fn cross_cancel(&self, record: u64) -> Result<(), NativeProcessError>;
+    /// False: the carrier refused the settlement, or did not answer it.
     fn cross_settle(
         &self,
         predecessor: ReservationMm,
         successor: ReservationMm,
         effects: carrick_el1_abi::ExecCommitEffects,
-    ) -> Result<(), NativeProcessError>;
+    ) -> bool;
     /// CR3 onto the carrier's maintenance root, so no process root is live
     /// while the slot's occupancy changes. False: the carrier has none.
     fn park_on_maintenance_root(&self) -> bool;
+    /// CR3 and this CPU's live context onto the successor's root. A CPU that
+    /// can't take it has no space left to exit on: fatal, never refused.
+    fn install_context(&self, address: Mm);
     /// The live-context census a first syscall capture authenticates against.
     fn admit_context(&self, address: Mm) -> bool;
     fn retire_context(&self, address: Mm) -> bool;
@@ -211,7 +215,10 @@ where
     /// Move the executing slot from the predecessor's space to the adopted
     /// successor's. The consuming adoption was the point of no return, so a
     /// refusal here is terminal (`Quarantined`). CR3 stays on the maintenance
-    /// root across the switch; the settling crossing loads the successor's.
+    /// root across the switch, where the settling crossing must run, and takes
+    /// the successor's root whatever the settle answers: the graph already
+    /// names it, so the exit of a killed or refused exec retires the space its
+    /// CPU is on (#4358).
     pub(crate) fn finish(
         &self,
         predecessor: carrick_el1_linux::native_process_runtime::NativeExecPredecessor,
@@ -277,8 +284,11 @@ where
             self.worker(),
             &mut MachineSpaceRetired(&self.machine),
         );
-        self.machine
-            .cross_settle(predecessor_mm, successor_mm, effects)
+        let settled = self
+            .machine
+            .cross_settle(predecessor_mm, successor_mm, effects);
+        self.machine.install_context(successor);
+        settled.then_some(()).ok_or(NativeProcessError::Quarantined)
     }
 }
 
@@ -383,22 +393,22 @@ mod tests {
             _: ReservationMm,
             _: ReservationMm,
             _: carrick_el1_abi::ExecCommitEffects,
-        ) -> Result<(), NativeProcessError> {
+        ) -> bool {
             assert_eq!(
                 self.live.get(),
                 None,
                 "the carrier settles only on the maintenance root"
             );
             self.settles.set(self.settles.get() + 1);
-            if self.refuse_settle.get() {
-                return Err(NativeProcessError::Quarantined);
-            }
-            Ok(())
+            !self.refuse_settle.get()
         }
         fn park_on_maintenance_root(&self) -> bool {
             self.parked.set(self.parked.get() + 1);
             self.live.set(None);
             true
+        }
+        fn install_context(&self, address: Mm) {
+            self.live.set(Some(address.root));
         }
         fn admit_context(&self, address: Mm) -> bool {
             self.admitted.set(Some(address));

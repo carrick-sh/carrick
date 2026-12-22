@@ -18,7 +18,11 @@ Carrick expresses that rule once in `carrick_signal_core::policy::ExecPastNoRetu
   `kill_refused_exec` is split into `exec_past_no_return()` (`SIGSEGV` when this
   exec fails after arming) and `retire_lost_exec_race()` (when a concurrent
   `exec`, `exit_group`, or fatal `SIGKILL` already won process closing, keeping
-  that winner's terminal status via `resume_pending_lifecycle`);
+  that winner's terminal status via `resume_pending_lifecycle`). A `SIGKILL`
+  that lands before a commit is complete ends the new image, by its ordinary
+  exit: a commit leaves the graph, the registry, the record and the CPU's
+  address space on the successor on both ISAs (#4358). `resume_checkpoint`
+  reports the root's status whichever of these ended it;
 - `carrick-runtime` root exec venue (`ThreadRuntimeState::exec_failed_past_no_return`);
 - `carrick-kernel` shared root exec transaction driver
   (`RootExecVenue::fail_past_no_return`, landed in `#2152`), passing
@@ -33,7 +37,7 @@ Carrick expresses that rule once in `carrick_signal_core::policy::ExecPastNoRetu
   `ParkedContextWords` / `X86Mmu` and `Aarch64ParkedContext` / `Aarch64Mmu`)
 - `carrick_el1_linux::native_process_runtime::host_test_support::refused_exec_preparation_is_cancelled_exactly_once`
   (both ISAs)
-- `carrick_el1_linux::native_process_runtime::host_test_support::{lost_exec_race_keeps_winner_signal_instead_of_sigsegv,exit_group_wins_over_an_in_progress_native_exec_drain,sigkill_wins_over_an_in_progress_native_exec_drain}`
+- `carrick_el1_linux::native_process_runtime::host_test_support::{a_root_killed_as_its_exec_completes_reports_sigkill_x86,a_root_killed_as_its_exec_completes_reports_sigkill_aarch64,a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_x86,a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_aarch64,exit_group_wins_over_an_in_progress_native_exec_drain,sigkill_wins_over_an_in_progress_native_exec_drain}`
   (both ISAs: concurrent `exit_group` or `SIGKILL` preserves the winner's status
   rather than overwriting it with `SIGSEGV`).
 

@@ -5614,6 +5614,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // Only a committed successor reopens admission. A refused exec is
             // converted into process closing and must never resurrect the
             // predecessor gate.
+            //
+            // This caller is the successor now: the graph, the registry, the
+            // record, this entry and this CPU's address space all name it. A
+            // SIGKILL that landed before this exchange therefore ends the new
+            // image, here and through its ordinary exit, before it runs an
+            // instruction (#4358). One that lands after it finds a running
+            // process.
             if settled.retract_exec_cancellation(page).is_err() {
                 return Ok(self.retire_lost_exec_race());
             }
