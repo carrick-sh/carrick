@@ -267,7 +267,9 @@ impl MemberExitCustody {
             Ordering::AcqRel,
         );
     }
-    pub(crate) fn native_zone_terminal(&self) -> bool {
+    /// Whether the ring, not the host, committed this member's terminal state.
+    /// The ring commits it before it publishes the member's exact receipt.
+    pub fn native_zone_terminal(&self) -> bool {
         let word = self.word.load(Ordering::Acquire);
         word & (ZONE_TERMINAL | ZONE_HOST_TERMINAL) == ZONE_TERMINAL
     }
