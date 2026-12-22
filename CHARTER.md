@@ -129,4 +129,5 @@ straight after the proof.
 - If a slice needs a second owner, a shim or a retry, the design is wrong. Stop
   and fix the design.
 
-The old carrick stays on `main`, with one lane of work.
+The old carrick stays on `main`. Work on it stopped on 2026-12-22, until the owner
+says otherwise.
