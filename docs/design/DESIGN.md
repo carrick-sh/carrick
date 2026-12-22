@@ -57,7 +57,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | arch, the CPU leaves | 2,500–3,800 |
 | `carrick-guest-linux` | the Linux personality | everything above | 19,900–31,200 |
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire | 900–1,300 |
-| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model | 1,000–1,700 |
+| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire | 1,000–1,700 |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire | 1,700–2,600 |
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi | 400–700 |
 | `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux | 1,200–1,800 |

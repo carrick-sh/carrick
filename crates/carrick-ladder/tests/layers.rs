@@ -13,7 +13,7 @@ const CORE: &[&str] = &[
     "carrick-arch",
     "carrick-wire",
 ];
-const ENGINE: &[&str] = &["carrick-machine", "carrick-cpu-model"];
+const ENGINE: &[&str] = &["carrick-machine", "carrick-cpu-model", "carrick-wire"];
 #[rustfmt::skip]
 const TABLE: &[Row] = &[
     ("carrick-wire", &[], false),
