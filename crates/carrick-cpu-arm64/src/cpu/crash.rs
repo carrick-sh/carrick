@@ -1,20 +1,8 @@
 //! The last words of a kernel that can't go on: this CPU's crash record.
 use super::window;
 use carrick_arch::{CpuId, Gpa};
-use carrick_wire::BootRecord;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
-
-/// As `DESIGN.md` 4.1 has it, until `carrick-wire` does.
-#[repr(C, align(512))]
-struct CrashRecord {
-    text_len: AtomicU32,
-    _pad: u32,
-    thread: AtomicU64,
-    /// pc, sp, frame, cause, address
-    site: [AtomicU64; 5],
-    text: [AtomicU8; 456],
-}
-const _: () = assert!(size_of::<CrashRecord>() == 512);
+use carrick_wire::{BootRecord, CrashRecord};
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
 static RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) fn init(record: &BootRecord) {

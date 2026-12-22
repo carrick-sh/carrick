@@ -10,7 +10,7 @@ use core::{
     arch::{asm, global_asm},
     mem::offset_of,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
 };
 
 /// This CPU, as [`Arch`] sees it.
@@ -35,11 +35,7 @@ struct Cpu {
 static CPUS: [Cpu; MAX_CPUS] = {
     let mut all = [const {
         Cpu {
-            head: CpuHead {
-                id: CpuId(0),
-                pending: AtomicU32::new(0),
-                kernel: AtomicPtr::new(core::ptr::null_mut()),
-            },
+            head: CpuHead::new(CpuId(0)),
             trap_stack: 0,
             affinity: AtomicU64::new(0),
         }
@@ -214,19 +210,37 @@ fn die(frame: u64, sp: u64) -> ! {
 
 impl Arm64 {
     const ALL_PLACES: usize = 512 * PLACES;
-    /// How many kernel stacks there is room to map.
-    pub const STACKS: usize = Self::ALL_PLACES - MAX_CPUS;
-    /// Maps one, with nothing below it. `table` is a zeroed frame, and comes back if it wasn't
-    /// needed.
-    ///
-    /// # Safety
-    /// Only once for each `place`, and never two at a time. The stack owns `pages` for ever, and
-    /// nobody else uses `table` unless it comes back.
-    pub unsafe fn map_stack(
+}
+
+/// A space's first table. All spaces share one id for now, so changing to one drops what this CPU
+/// remembers of the last.
+pub struct Root(Frame);
+const ID: u64 = 1;
+
+/// The hardware tells every CPU, so there is nothing to remember.
+pub struct Flushing(());
+impl Flush for Flushing {
+    fn wait(self) {
+        arm::finish_flush()
+    }
+}
+
+// SAFETY: `here` reads `tpidr_el1`, which `boot` set to this CPU's entry; `window` maps guest
+// memory at `DIRECT`; `Flushing::wait` issues `dsb ish; isb` after broadcast invalidations.
+unsafe impl Arch for Arm64 {
+    type Regs = Regs;
+    type Extra = Extra;
+    type Pte = Pte;
+    type Root = Root;
+    type Flush = Flushing;
+    const STACKS: usize = Self::ALL_PLACES - MAX_CPUS;
+
+    unsafe fn map_stack(
         place: usize,
-        pages: [Frame; STACK / PAGE],
+        pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        const _: () = assert!(STACK == KernelStack::LEN);
         assert!(
             place < Self::STACKS,
             "there is no room for so many kernel stacks"
@@ -250,29 +264,9 @@ impl Arm64 {
         arm::finish_flush(); // so that every CPU's next look finds them
         let lowest = STACKS + place * SLOT + (SLOT - STACK);
         let lowest = NonNull::new(lowest as *mut u8).expect("the area isn't at zero");
-        (KernelStack { lowest, len: STACK }, spare)
+        // SAFETY: mapped above with nothing below it, never unmapped, and `place` is unique.
+        (unsafe { KernelStack::new(lowest) }, spare)
     }
-}
-
-/// A space's first table. All spaces share one id for now, so changing to one drops what this CPU
-/// remembers of the last.
-pub struct Root(Frame);
-const ID: u64 = 1;
-
-/// The hardware tells every CPU, so there is nothing to remember.
-pub struct Flushing(());
-impl Flush for Flushing {
-    fn wait(self) {
-        arm::finish_flush()
-    }
-}
-
-impl Arch for Arm64 {
-    type Regs = Regs;
-    type Extra = Extra;
-    type Pte = Pte;
-    type Root = Root;
-    type Flush = Flushing;
 
     fn enter_user(regs: &mut Regs) -> Trap {
         arm::mask();
@@ -341,7 +335,12 @@ impl Arch for Arm64 {
         saved[11] = thread_start as *const () as usize;
         // SAFETY: the top of a stack that nobody is on.
         unsafe {
-            let top = s.lowest.as_ptr().add(s.len).cast::<[usize; 12]>().sub(1);
+            let top = s
+                .lowest()
+                .as_ptr()
+                .add(KernelStack::LEN)
+                .cast::<[usize; 12]>()
+                .sub(1);
             top.write(saved);
             SavedSp(top as usize)
         }

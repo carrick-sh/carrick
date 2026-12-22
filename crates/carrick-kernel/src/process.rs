@@ -1,10 +1,10 @@
 //! Processes: who is in one, and how it ends (LEAVE).
-use crate::{Kernel, Launch, ProcessRole, StartError, ThisCpu, Thread, ThreadId};
-use carrick_mem::{Ref, Space, Sys};
+use crate::{ActiveSpace, Kernel, Launch, ProcessRole, ThisCpu, Thread, ThreadId};
+use carrick_mem::{Pooled, Ref, Space, Sys};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, Locked, MembersL, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How};
+use carrick_wire::{End, How, StartError};
 use core::marker::PhantomData;
 
 pub struct Process<S: Sys> {
@@ -21,22 +21,28 @@ pub enum Phase {
     Closed(End),
 }
 
+impl<S: Sys> Pooled for Process<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        todo!()
+    }
+}
 impl<S: Sys> Process<S> {
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How) {
-        todo!()
+        self.members.with(at, |members, at| todo!())
     }
     /// Ends every other thread, and returns once they have gone. Fails if the process is ending.
     pub fn narrow(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Sole, Ended> {
         todo!()
     }
-    /// The process's space and this CPU's change together. The token can't sleep, so nothing sees
-    /// one without the other. `s` must come from this process's own `narrow`.
+    /// The process's space, this CPU's and this thread's own change together. The token can't sleep,
+    /// so nothing sees one without the others. `s` must come from this process's own `narrow`.
     pub fn commit_space(
         &self,
         s: &Sole,
         at: &mut At<'_, Drain>,
         cpu: &ThisCpu<S>,
+        mine: &mut ActiveSpace<S>,
         new: Ref<Space<S>>,
     ) -> OldSpace<S> {
         todo!()
@@ -59,7 +65,7 @@ impl<S: Sys> Kernel<S> {
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded.
     pub fn launch(
-        &self,
+        &'static self,
         at: &mut At<'_, Top>,
         what: Launch<S>,
     ) -> Result<Ref<Process<S>>, StartError> {
@@ -110,8 +116,11 @@ pub struct OldSpace<S: Sys> {
     loan: Option<Loan<S>>,
 }
 impl<S: Sys> OldSpace<S> {
+    /// The last thread out calls it at a drain point.
     pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        todo!()
+        if let Some(loan) = self.loan {
+            loan.release(at)
+        }
     }
 }
 
@@ -121,8 +130,9 @@ pub struct Loan<S: Sys> {
     lender: Ref<Process<S>>,
 }
 impl<S: Sys> Loan<S> {
+    /// The parent goes on.
     pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        todo!()
+        self.lender.members.with(at, |members, at| todo!())
     }
 }
 

@@ -18,7 +18,8 @@ impl UserRange {
 }
 
 /// One copy in progress, and the only way kernel code touches user memory. It remembers how far it
-/// got, so a copy can carry on after a wait.
+/// got, so a copy can carry on after a wait. The space may be another program's: only the active one
+/// gets the CPU's own copy.
 pub struct Transfer<'s, S: Sys> {
     space: &'s Space<S>,
     left: UserRange,
