@@ -410,7 +410,7 @@ fn sys_space_tlbi_fields_and_names() {
                 )),
                 // DC CVAC, DC CVAU and DC CIVAC.
                 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7e20 => {
-                    assert_eq!(d, Instruction::CompatibilityHint, "{w:08x}");
+                    assert!(matches!(d, Instruction::DataCacheClean(_)), "{w:08x}");
                 }
                 _ if matches!(d, Instruction::CensusGap(Decoded::AddressTranslate { .. })) => {}
                 _ => assert_eq!(d, Instruction::Unallocated, "{w:08x}"),

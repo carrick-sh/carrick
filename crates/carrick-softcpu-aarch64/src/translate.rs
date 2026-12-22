@@ -119,7 +119,8 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
         Instruction::PstateImmediate(_) => InstructionClass::Exit(ExitReason::Pstate),
         Instruction::SystemOperation(_)
         | Instruction::InstructionCache(_)
-        | Instruction::DataCacheZero(_) => InstructionClass::Exit(ExitReason::SystemOperation),
+        | Instruction::DataCacheZero(_)
+        | Instruction::DataCacheClean(_) => InstructionClass::Exit(ExitReason::SystemOperation),
         Instruction::CensusGap(Decoded::AddressTranslate { .. }) => {
             InstructionClass::Exit(ExitReason::AddressTranslate)
         }

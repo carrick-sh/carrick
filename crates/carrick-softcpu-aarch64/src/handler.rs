@@ -1466,6 +1466,38 @@ fn read_system_register(
     cpu.mrs(register, rt)
 }
 
+/// The physical address a by-address cache operation acts on, or how it traps
+/// or faults. It is translated as a data read, not a fetch: execute permission
+/// isn't needed.
+fn maintenance_address(
+    cpu: &mut CpuState,
+    memory: &mut impl GuestMemory,
+    word: u32,
+    rt: OperandRegister,
+) -> Result<u64, Outcome> {
+    if cpu.pstate.el == ExceptionLevel::El0 && !cpu.el1.sctlr.uci() {
+        return Err(sys_trap(cpu, word, rt));
+    }
+    let address = operand(cpu, rt);
+    match mmu::translate(
+        cpu,
+        memory,
+        address,
+        LeafAccess::Read,
+        AccessClass::Ordinary,
+    ) {
+        Ok(pa) => Ok(pa),
+        Err(Stage1Error::Abort(fault)) => Err(enter_memory_exception(
+            cpu,
+            mmu::fault_status(fault).map(|status| Exception::CacheMaintenanceAbort {
+                status,
+                address: VirtualAddress(fault.va.raw()),
+            }),
+        )),
+        Err(error) => Err(Outcome::Event(Event::Translation(error))),
+    }
+}
+
 /// Perform the instruction a block exited on. `cpu.pc` must equal `i.pc()`.
 pub fn execute(
     cpu: &mut CpuState,
@@ -1523,40 +1555,27 @@ pub fn execute(
                 next(cpu);
                 Outcome::Event(Event::Ic(op))
             }
-            IcOperation::Ivau(rt) => {
-                if cpu.pstate.el == ExceptionLevel::El0 && !cpu.el1.sctlr.uci() {
-                    return sys_trap(cpu, i.word(), rt);
+            IcOperation::Ivau(rt) => match maintenance_address(cpu, memory, i.word(), rt) {
+                Ok(pa) => {
+                    let frame = FrameGpa::new(pa & !(PAGE - 1));
+                    let event = match memory.invalidate_code_frame(frame) {
+                        Ok(true) => Event::IcFrame(frame),
+                        Ok(false) => Event::Ic(op),
+                        Err(fault) => return Outcome::Event(Event::MemoryFault(fault)),
+                    };
+                    next(cpu);
+                    Outcome::Event(event)
                 }
-                let address = operand(cpu, rt);
-                // Translate as a data cache-maintenance address, not as a
-                // fetch: execute permission is not needed to invalidate it.
-                match mmu::translate(
-                    cpu,
-                    memory,
-                    address,
-                    LeafAccess::Read,
-                    AccessClass::Ordinary,
-                ) {
-                    Ok(pa) => {
-                        let frame = FrameGpa::new(pa & !(PAGE - 1));
-                        let event = match memory.invalidate_code_frame(frame) {
-                            Ok(true) => Event::IcFrame(frame),
-                            Ok(false) => Event::Ic(op),
-                            Err(fault) => return Outcome::Event(Event::MemoryFault(fault)),
-                        };
-                        next(cpu);
-                        Outcome::Event(event)
-                    }
-                    Err(Stage1Error::Abort(fault)) => enter_memory_exception(
-                        cpu,
-                        mmu::fault_status(fault).map(|status| Exception::CacheMaintenanceAbort {
-                            status,
-                            address: VirtualAddress(fault.va.raw()),
-                        }),
-                    ),
-                    Err(error) => Outcome::Event(Event::Translation(error)),
-                }
+                Err(outcome) => outcome,
+            },
+        },
+        // Nothing to clean: this engine fetches guest code as data.
+        Instruction::DataCacheClean(rt) => match maintenance_address(cpu, memory, i.word(), rt) {
+            Ok(_) => {
+                next(cpu);
+                Outcome::Continue
             }
+            Err(outcome) => outcome,
         },
         Instruction::DataCacheZero(rt) => {
             if cpu.pstate.el == ExceptionLevel::El0 && !cpu.el1.sctlr.dze() {

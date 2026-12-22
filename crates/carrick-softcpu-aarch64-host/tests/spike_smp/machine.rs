@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 pub const PAGE: u64 = 4096;
 pub const BASE: u64 = 0x10_0000_0000;
+pub const NOWHERE: u64 = BASE + SIZE;
 const SIZE: u64 = 4 << 20;
 const L3: u64 = BASE + 3 * PAGE;
 const VECTORS: u64 = BASE + 0x1_1000;
@@ -216,12 +217,34 @@ impl Native {
     }
 }
 
-/// Count the fault in x16 and step over the load, as the guest's vector does.
+/// Count the fault in x16 and step over the instruction, as the guest's vector
+/// does, or die if this program expects no fault.
 extern "C" fn skip_fault(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel passes this thread's context to an SA_SIGINFO handler.
     let m = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext };
+    if m.regs[16] == 0 {
+        // SAFETY: always allowed.
+        unsafe { libc::abort() }
+    }
     m.pc += 4;
     m.regs[16] += 1;
+}
+
+/// Run `f` with [`skip_fault`] in place.
+fn skipping_faults<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: the handler only edits the interrupted context.
+    let old = unsafe {
+        let mut new: libc::sigaction = std::mem::zeroed();
+        let mut old = std::mem::zeroed();
+        new.sa_sigaction = skip_fault as *const () as usize;
+        new.sa_flags = libc::SA_SIGINFO;
+        assert_eq!(libc::sigaction(libc::SIGSEGV, &new, &mut old), 0);
+        old
+    };
+    let out = f();
+    // SAFETY: restores the previous disposition.
+    unsafe { libc::sigaction(libc::SIGSEGV, &old, std::ptr::null_mut()) };
+    out
 }
 
 impl Runner for Native {
@@ -231,7 +254,7 @@ impl Runner for Native {
 
     fn one(&self, prog: &Prog, args: Args) -> Regs {
         let _hung = watchdog();
-        Self::call(prog, &args)
+        skipping_faults(|| Self::call(prog, &args))
     }
 
     fn team(&self, work: &[(&Prog, Args)]) -> Vec<Regs> {
@@ -251,22 +274,13 @@ impl Runner for Native {
                 0
             );
         };
-        // SAFETY: the handler only edits the interrupted context.
-        let old = unsafe {
-            let mut new: libc::sigaction = std::mem::zeroed();
-            let mut old = std::mem::zeroed();
-            new.sa_sigaction = skip_fault as *const () as usize;
-            new.sa_flags = libc::SA_SIGINFO;
-            assert_eq!(libc::sigaction(libc::SIGSEGV, &new, &mut old), 0);
-            old
-        };
         let advance = |at| {
             let from = ram.get(at);
             while ram.get(at) < from + 2 {
                 std::hint::spin_loop();
             }
         };
-        let out = all(2, |i| {
+        let cpus = |i| {
             if i == 1 {
                 return Self::call(&p::READER, &vec![va, flag]);
             }
@@ -280,9 +294,8 @@ impl Runner for Native {
             }
             ram.put(flag, 1);
             [0; 3]
-        });
-        // SAFETY: restores the previous disposition.
-        unsafe { libc::sigaction(libc::SIGSEGV, &old, std::ptr::null_mut()) };
+        };
+        let out = skipping_faults(|| all(2, cpus));
         ram.map_host(va, va - BASE, page);
         (out[1][0], out[1][1], out[1][2])
     }
@@ -565,6 +578,8 @@ impl Mem<'_> {
             while Ram::the().get(to) == 1_000 {
                 std::hint::spin_loop();
             }
+            // The host took this thread off its CPU between the two writes.
+            std::thread::sleep(Duration::from_millis(5));
             Ram::the().put(to, 1_000);
         }
         if self.atomics == Atomics::Table {

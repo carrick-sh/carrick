@@ -15,7 +15,7 @@ mod machine;
 #[path = "spike_smp/programs.rs"]
 mod programs;
 
-use machine::{Atomics, BASE, Engine, Flush, Native, PAGE, Ram, Runner, Today};
+use machine::{Atomics, BASE, Engine, Flush, NOWHERE, Native, PAGE, Ram, Runner, Today};
 use programs as p;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
@@ -417,6 +417,21 @@ fn spike_6b_a_page_becoming_code_is_never_stale() {
         }
     });
     assert_eq!(bad, 0);
+}
+
+/// `DC CVAU` translates its address: it faults where a read would.
+#[test]
+#[ignore = "spike #4398: needs a Linux arm64 host"]
+fn spike_6d_a_cache_clean_faults_like_a_read() {
+    let _alone = alone();
+    let faults = runners().into_iter().map(|r| {
+        r.ram().zero();
+        let [mapped, unmapped] = [X, NOWHERE].map(|va| r.one(&p::CLEAN, vec![va])[0]);
+        let text = format!("faults: mapped={mapped} unmapped={unmapped}");
+        row("clean-by-address", "idle", r.name(), text);
+        [mapped, unmapped]
+    });
+    assert_eq!(faults.collect::<Vec<_>>(), [[0, 1]; 2]);
 }
 
 /// Two CPUs take turns storing the next number through the slow store path. A

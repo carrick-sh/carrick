@@ -306,6 +306,15 @@ program!(
     "mov x1, x4",
     "sub x2, x16, #1"
 );
+// x0 = va. Returns the faults a DC CVAU there takes.
+program!(
+    CLEAN,
+    spk_clean,
+    spk_clean_e,
+    "mov x16, #1",
+    "dc cvau, x0",
+    "sub x0, x16, #1"
+);
 // Anything but a data abort in a program that expects one ends the run.
 program!(
     FAULT_VECTOR,

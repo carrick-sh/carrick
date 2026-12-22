@@ -742,6 +742,37 @@ fn el0_ic_ivau_traps_or_translates_with_cache_maintenance_syndrome() {
 }
 
 #[test]
+fn el0_dc_clean_traps_or_translates_with_cache_maintenance_syndrome() {
+    // DDI0487G.a DC CVAC, DC CVAU, DC CIVAC, SCTLR_EL1.UCI and ESR_EL1.ISS.CM.
+    for (word, trap) in [
+        (0xd50b_7a23, 0x6212_dc74),
+        (0xd50b_7b23, 0x6212_dc76),
+        (0xd50b_7e23, 0x6212_dc7c),
+    ] {
+        let mut r = Rig::el0();
+        r.set(3, HOLE + 31);
+        assert_eq!(r.run(word), Outcome::Fault);
+        assert_eq!(r.cpu.el1.esr, Syndrome(trap)); // UCI trap before translation
+
+        let mut r = Rig::el0();
+        r.cpu.el1.sctlr.0 |= 1 << 26; // UCI
+        r.memory.put(UDATA_PA, u64::MAX);
+        r.set(3, UDATA + 31);
+        assert_eq!(r.run(word), Outcome::Continue);
+        assert_eq!(r.cpu.pc.0, CODE + 4);
+        assert_eq!(r.memory.get(UDATA_PA), u64::MAX);
+
+        for (address, esr) in [(HOLE, 0x9200_0147), (KDATA, 0x9200_014f)] {
+            let mut r = Rig::el0();
+            r.cpu.el1.sctlr.0 |= 1 << 26;
+            r.set(3, address + 31);
+            assert_eq!(r.run(word), Outcome::Fault);
+            r.assert_abort(0x400, esr, address + 31);
+        }
+    }
+}
+
+#[test]
 fn el0_q_store_crossing_a_stage1_hole_writes_neither_half() {
     use carrick_softcpu_aarch64::VectorRegister;
     let mut r = Rig::el0();
