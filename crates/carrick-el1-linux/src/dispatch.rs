@@ -1755,9 +1755,11 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
         // operation (including symlinkat/mkdirat/unlinkat/renameat/linkat/...)
         // and every non-stdio descriptor operation keeps its host route so one
         // authority owns the root's fd namespace and writable host filesystem,
-        // while implicit stdio (0..=2), file mmap and readiness sets keep
-        // their staged venues. Exhaustive match: new HostFileCall variants
-        // must be classified explicitly.
+        // while implicit stdio (0..=2) and readiness sets keep their staged
+        // venues. A file mapping's pages come from a byte source its carrier
+        // retains with the address space, and no ARM carrier retains one for
+        // the root's (#4258): its owner maps the file itself. Exhaustive
+        // match: new HostFileCall variants must be classified explicitly.
         let keeps_host_route = call.child_venue_only()
             || match call {
                 HostFileCall::Openat { .. }
@@ -1776,6 +1778,9 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
                 | HostFileCall::Readlinkat { .. }
                 | HostFileCall::Statfs { .. }
                 | HostFileCall::Xattr { .. }
+                | HostFileCall::MapPrivate(_)
+                | HostFileCall::MapShared(_)
+                | HostFileCall::MapSharedAnonymous(_)
                 | HostFileCall::Socket(_) => true,
                 HostFileCall::Faccessat { flags, .. } => flags & at_empty == 0,
                 HostFileCall::Newfstatat { dirfd, flags, .. }
@@ -1800,10 +1805,7 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
                 | HostFileCall::Fallocate { fd, .. }
                 | HostFileCall::Fchmod { fd, .. }
                 | HostFileCall::Fchown { fd, .. } => !matches!(fd, 0..=2),
-                HostFileCall::MapPrivate(_)
-                | HostFileCall::MapShared(_)
-                | HostFileCall::MapSharedAnonymous(_)
-                | HostFileCall::Ppoll { .. }
+                HostFileCall::Ppoll { .. }
                 | HostFileCall::Poll { .. }
                 | HostFileCall::Select { .. } => false,
             };
@@ -8994,6 +8996,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// #4258: a file mapping's byte source is retained with the address space
+    /// it populates. A fork child's crosses to the venue, whose reply names
+    /// the retained source; the root's keeps its host route, for the root and
+    /// for the threads the ring runs beside it.
+    #[test]
+    fn native_host_file_stage_maps_a_file_only_for_an_address_space_with_sources() {
+        use carrick_core_abi::service::ServiceOrigin;
+        use carrick_personality_linux::native_host_file::{DescriptionAccess, HostFileStage};
+        struct Resident;
+        impl file::MemoryValidator for Resident {
+            fn writable_bytes(&self, _user_va: u64, len: usize) -> usize {
+                len
+            }
+            fn readable_bytes(&self, _user_va: u64, len: usize) -> usize {
+                len
+            }
+        }
+        let task = CurrentTask::new();
+        let mut frame = TrapFrame {
+            esr: 0x15 << 26,
+            ..TrapFrame::default()
+        };
+        frame.x[8] = carrick_abi::syscall::nr::MMAP.raw();
+        frame.x[1] = 0x1000;
+        frame.x[2] = u64::from(carrick_abi::LINUX_PROT_READ);
+        frame.x[3] = u64::from(carrick_abi::LINUX_MAP_PRIVATE);
+        frame.x[4] = 3;
+        let stage = |origin| {
+            native_host_file_stage(
+                &frame,
+                &task,
+                &Resident,
+                [3, 4, 5],
+                origin,
+                |_| {
+                    Some(NativeDescriptor::HostBacked {
+                        access: DescriptionAccess::ReadWrite,
+                    })
+                },
+                &mut |_| 0,
+            )
+        };
+        assert!(matches!(
+            stage(ServiceOrigin::Descendant),
+            Some(HostFileStage::Request { map: Some(_), .. })
+        ));
+        assert_eq!(stage(ServiceOrigin::Initial), None);
     }
 
     /// #1906, #2825: ARM's production staging route takes a `pselect6` over
