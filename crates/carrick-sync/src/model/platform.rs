@@ -209,6 +209,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         &clocks[CPU.with(|c| c.get())]
     }
     fn try_again(tries: u32) -> bool {
+        note!("retries");
         yield_now();
         tries < TRIES.get()
     }

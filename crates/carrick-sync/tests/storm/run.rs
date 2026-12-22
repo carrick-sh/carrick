@@ -689,19 +689,32 @@ pub fn storm<const ONE: bool>(
             world.on_a_cpu(i % 2, |at| world.sleeper(me, &mut rng, at))
         }));
     }
-    let movers = (0..MOVERS).map(|i| {
-        let (takers, alarms, mut rng) =
-            (takers.clone(), alarms.clone(), Rng(seed + 100 + i as u64));
-        thread::spawn(move || {
-            world.on_a_cpu(i % 2, |at| {
-                while HostTime::now() < end {
-                    (0..64).for_each(|_| world.mover((&takers, &alarms), &mut rng, at))
-                }
+    let movers: Vec<_> = (0..MOVERS)
+        .map(|i| {
+            let (takers, alarms, mut rng) =
+                (takers.clone(), alarms.clone(), Rng(seed + 100 + i as u64));
+            thread::spawn(move || {
+                world.on_a_cpu(i % 2, |at| {
+                    while HostTime::now() < end {
+                        (0..64).for_each(|_| world.mover((&takers, &alarms), &mut rng, at))
+                    }
+                });
             })
         })
-    });
+        .collect();
     let ended = |t: thread::JoinHandle<()>| t.join().map_err(|_| "a thread panicked".to_string());
-    movers.collect::<Vec<_>>().into_iter().try_for_each(ended)?;
+    // Wait with a deadline so a deadlock (for instance opposite-order `hold_pair`) fails fast.
+    let mover_limit = end + Duration::from_secs(20);
+    while HostTime::now() < mover_limit && !movers.iter().all(|t| t.is_finished()) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let finished = movers.iter().filter(|t| t.is_finished()).count();
+    if finished < MOVERS {
+        return Err(format!(
+            "{finished} of {MOVERS} movers ended: the rest are stuck"
+        ));
+    }
+    movers.into_iter().try_for_each(ended)?;
 
     // Nobody may be stuck. A kill ends every wait, and time goes on for whoever can't be killed.
     let left = world.on_a_cpu(0, |at| {

@@ -23,6 +23,8 @@ pub trait Observer<T: State>: Send + Sync + Sized + 'static {
     ///
     /// Two calls for one object may overlap: once it has enrolled again, another CPU may grant it
     /// and make the next call before this one has returned. So enrol last.
+    ///
+    /// [`crate::DrainList::run`] may never end if an object enrols again at a gate that stays ready.
     fn granted(this: &Self::Ref, at: &mut At<'_, Drain>, got: T::Got);
 }
 /// A counted pointer, which a node can hold on to. One CPU may take a count, and another give it
@@ -39,6 +41,9 @@ pub unsafe trait Keep<O>: Clone + Send + Deref<Target = O> {
 }
 
 /// A place in a gate's queue. An object that waits has one as a field for each thing it waits for.
+///
+/// If more than one CPU may change an object's wait, give the object a lock of its own: two CPUs
+/// enrolling one node stop the kernel.
 ///
 /// The errand may be left behind on another CPU's list, which nobody else can touch, and the gate may
 /// go away meanwhile. So what the errand needs is under a lock of the node's own.
@@ -132,12 +137,12 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             // SAFETY: none. That's the mistake.
             drop(unsafe { O::Ref::from_raw(count.owner.cast()) });
         }
-        let old = gate.hold(at, |w, at| {
+        let old = gate.hold_raw(at, |w, at| {
             #[cfg(test)]
-            {
-                w.lawless = looked || wrong!(ObjectNobodyChecks)
-            }
-            self.stage.hold(at, |stage, _| {
+            let lawless = looked || wrong!(ObjectNobodyChecks);
+            #[cfg(not(test))]
+            let lawless = false;
+            let old = self.stage.hold(at, |stage, _| {
                 let (next, old) = match replace(stage, Stage::Free) {
                     Stage::Free => (Stage::Waiting(count), None),
                     Stage::Withdrawn(old) => (Stage::Again(count), Some(old)),
@@ -149,7 +154,11 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 unsafe { w.queue_up(gate, &self.place, Who::Object(self), want) };
                 enrolled::<P>(1);
                 old
-            })
+            });
+            if !lawless && w.may_go(&want) {
+                w.settle(at);
+            }
+            old
         });
         // One count is enough, and it is the new owner's.
         if let Some(old) = old {
@@ -163,37 +172,41 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         at: &mut At<'_, H>,
         gate: &Gate<T, L, P>,
     ) -> Option<T::Got> {
-        let (count, got) = gate.hold(at, |w, at| {
-            self.stage.hold(at, |stage, _| {
-                let (next, count, got) = match replace(stage, Stage::Free) {
+        let (count, got) = gate.hold_raw(at, |w, at| {
+            let (count, got, was_first) = self.stage.hold(at, |stage, _| {
+                let (next, count, got, was_first) = match replace(stage, Stage::Free) {
                     Stage::Waiting(count) => {
-                        self.leave(w, gate);
-                        (Stage::Free, Some(count), None)
+                        let first = self.leave(w, gate);
+                        (Stage::Free, Some(count), None, first)
                     }
                     Stage::Again(count) => {
-                        self.leave(w, gate);
-                        (Stage::Withdrawn(count), None, None)
+                        let first = self.leave(w, gate);
+                        (Stage::Withdrawn(count), None, None, first)
                     }
                     #[cfg(test)]
                     Stage::Granted(count, got) if wrong!(ObjectRunsTwice) => {
                         // SAFETY: none. That's the mistake.
                         let copy = unsafe { ptr::read(&got) };
-                        (Stage::Granted(count, got), None, Some(copy))
+                        (Stage::Granted(count, got), None, Some(copy), false)
                     }
                     #[cfg(test)]
                     Stage::Granted(count, _) if wrong!(ResultDropped) => {
-                        (Stage::Withdrawn(count), None, None)
+                        (Stage::Withdrawn(count), None, None, false)
                     }
                     #[cfg(test)]
                     Stage::Granted(count, got) if wrong!(WithdrawFreesALinkedNode) => {
-                        (Stage::Free, Some(count), Some(got))
+                        (Stage::Free, Some(count), Some(got), false)
                     }
-                    Stage::Granted(count, got) => (Stage::Withdrawn(count), None, Some(got)),
-                    other @ (Stage::Free | Stage::Withdrawn(_)) => (other, None, None),
+                    Stage::Granted(count, got) => (Stage::Withdrawn(count), None, Some(got), false),
+                    other @ (Stage::Free | Stage::Withdrawn(_)) => (other, None, None, false),
                 };
                 *stage = next;
-                (count, got)
-            })
+                (count, got, was_first)
+            });
+            if was_first {
+                w.settle(at);
+            }
+            (count, got)
         });
         // The caller borrows the node from somebody, so this isn't the last count.
         if let Some(count) = count {
@@ -201,12 +214,14 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         }
         got
     }
-    /// With both locks held.
-    fn leave(&self, w: &mut Waiting<T, L, P>, gate: &Gate<T, L, P>) {
+    /// With both locks held. True if leaving the head of a FIFO queue.
+    fn leave(&self, w: &mut Waiting<T, L, P>, gate: &Gate<T, L, P>) -> bool {
         self.must_be_in(w, gate);
+        let was_first = w.is_fifo_head(&self.place);
         // SAFETY: it is in this queue, and we hold the lock.
         unsafe { w.leave(&self.place) };
         enrolled::<P>(-1);
+        was_first
     }
 
     /// The gate has taken it out of its queue, and hands over the result.
@@ -293,7 +308,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
     /// Its home is compared and never followed: that gate may have moved or gone. It is also
     /// looked for in this gate's own queue, because `mem::replace` or `mem::swap` can put another
-    /// gate at the same address.
+    /// gate at the same address. The queue check alone is what keeps this memory-safe (a moved
+    /// gate takes its queue with it); the address check is a rule we chose to stop on.
     fn must_be_in(&self, w: &Waiting<T, L, P>, gate: &Gate<T, L, P>) {
         check(
             ptr::eq(self.place.home(), gate) || wrong!(SkipsHomeCheck),

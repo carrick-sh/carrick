@@ -69,6 +69,10 @@ pub enum Ended {
 impl Ended {
     /// By these alerts. A kill comes first.
     pub(crate) fn by(alerts: Alerts) -> Ended {
+        let attention = Alerts(alerts.0 & !Alerts::KILL.0);
+        if wrong!(AttentionBeforeKill) && attention.any() {
+            return Ended::Attention(Attention(attention));
+        }
         if alerts.both(Alerts::KILL).any() {
             Ended::Killed(Killed(()))
         } else {
@@ -195,7 +199,7 @@ impl<P: Platform> Word<P> {
         self.tell(at, Alerts::KILL)
     }
     pub fn alive(&self) -> Result<(), Killed> {
-        let alerts = Bits(self.word.load(Acquire)).alerts();
+        let alerts = Bits(self.word.load(order!(Acquire, AliveRelaxed))).alerts();
         if alerts.both(Alerts::KILL).any() {
             Err(Killed(()))
         } else {
@@ -279,7 +283,13 @@ impl<P: Platform> Word<P> {
             (!refused).then(|| accepts.to(Phase::Arming))
         });
         note!("arms");
-        armed.map(|_| ()).map_err(|b| b.alerts().both(accept))
+        armed
+            .map(|_| ())
+            // Acquire: what the poster did before. The alerts stay until this thread takes them.
+            .map_err(|_| {
+                let order = order!(Acquire, ArmRefusesRelaxed);
+                Bits(self.word.load(order)).alerts().both(accept)
+            })
     }
 
     /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.
@@ -416,7 +426,7 @@ impl<P: Platform> Word<P> {
         // SAFETY: only this thread changes it.
         self.places.with(|p| unsafe { *p = None });
         // Acquire: what the poster of the alerts did before.
-        let (Ok(old) | Err(old)) = self.update(Acquire, |b| {
+        let (Ok(old) | Err(old)) = self.update(order!(Acquire, DisarmRelaxed), |b| {
             check(
                 b.phase() == Phase::Woken,
                 "I1: a wait ended that nothing claimed",

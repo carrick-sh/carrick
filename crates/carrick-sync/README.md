@@ -79,7 +79,7 @@ call `granted` while the first call is still finishing. So it enrols last.
   twice: with a lock for each gate, and with one lock under them all.
 - **Planted mistakes** (`src/mistake.rs`) show that the scenarios can fail. They exist only in this
   crate's own unit tests, under `cfg(test)`.
-- **The storm** (`tests/storm.rs`) runs the crate as it ships on real threads, under load. Miri runs
+- **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs
   it too, for the unsafe code.
 
 ```

@@ -195,7 +195,15 @@ planted! {
     ClaimRelaxed: wake_one;
     PostRelaxed: kill, signal;
     PostWithoutRelease: alert_carries;
-    AttentionRelaxed: alert_carries;
+    AttentionRelaxed: attention_alone_carries;
+    ArmRefusesRelaxed: refused_alert_carries, refused_any_alert_carries;
+    AliveRelaxed: kill_seen_by_alive_carries;
+    DisarmRelaxed: alert_that_wakes_carries;
+    AttentionBeforeKill: kill_comes_first;
+    LifoQueue: served_in_order;
+    FifoSkipsFirst: first_in_line_is_served_first;
+    TryBriefIgnoresQueue: readers_behind_a_writer;
+    ClockGoesBack: clock_never_goes_back;
     ParkStores: wake_one, timeout, kill;
     CheckThenEnrol: wake_one, futex;
     TimerClaimsLate: next_wait;
@@ -205,8 +213,8 @@ planted! {
     StaleHome: requeue_deadline;
     AnyStays: any;
     AnyRefusedBlind: any_ready_and_signalled;
-    OnePass: two_passes;
-    Barge: fifo_quits;
+    OnePass: two_passes, object_lets_an_earlier_waiter_go;
+    Barge: fifo_quits, readers_behind_a_writer;
     NextReadLate: wake_all, objects_in_a_row;
     NoNudge: user_mode;
     WokenNeverQueued: threads_queue_after_the_outer_lock;
@@ -215,6 +223,7 @@ planted! {
 
     UnlockRelaxed: spinlock;
     LocksOneGateTwice: requeue_same_gate;
+    LocksPairInCallOrder: requeues_cross;
     LocksTheOneLockTwice one: threads_queue_after_the_outer_lock, object_granted_once;
 
     SettleSkipsAnObject: object_granted_once;

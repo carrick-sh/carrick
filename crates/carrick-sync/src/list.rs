@@ -133,8 +133,16 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: it is in the queue, so it is valid.
         unsafe { self.first.as_ref() }
     }
+    pub fn tail<'a>(&self) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: it is in the queue, so it is valid.
+        unsafe { self.last.as_ref() }
+    }
     pub fn last(&self) -> *const Place<T, L, P> {
         self.last
+    }
+    pub fn before<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: both are in the queue.
+        unsafe { place.inner(|i| i.prev).as_ref() }
     }
     pub fn after<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
@@ -151,23 +159,53 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         }
         false
     }
+    /// Inserts `place` right after `after`, or at the front when `after` is `None`.
+    ///
+    /// # Safety
+    /// The place neither moves nor goes away until `unlink`.
+    pub unsafe fn insert_after(&mut self, after: Option<&Place<T, L, P>>, place: &Place<T, L, P>) {
+        // SAFETY: it is in no queue yet, and the caller is about to wait in it. `after` and its
+        // neighbours are in this queue.
+        unsafe {
+            match after {
+                Some(prev) => {
+                    let next = prev.inner(|i| i.next);
+                    place.inner(|i| {
+                        check(!i.linked, "I6: a place joined two queues");
+                        (i.prev, i.next, i.linked) = (prev, next, true);
+                    });
+                    prev.inner(|i| i.next = place);
+                    match next.as_ref() {
+                        Some(n) => n.inner(|i| i.prev = place),
+                        None => self.last = place,
+                    }
+                }
+                None => {
+                    let old = self.first;
+                    place.inner(|i| {
+                        check(!i.linked, "I6: a place joined two queues");
+                        (i.prev, i.next, i.linked) = (ptr::null(), old, true);
+                    });
+                    match old.as_ref() {
+                        Some(first) => first.inner(|i| i.prev = place),
+                        None => self.last = place,
+                    }
+                    self.first = place;
+                }
+            }
+        }
+    }
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
     pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
-        let old = self.last;
-        // SAFETY: it is in no queue yet, and the caller is about to wait in it. The last one is in
-        // this queue.
-        unsafe {
-            place.inner(|i| {
-                check(!i.linked, "I6: a place joined two queues");
-                (i.prev, i.next, i.linked) = (old, ptr::null(), true);
-            });
-            match old.as_ref() {
-                Some(last) => last.inner(|i| i.next = place),
-                None => self.first = place,
-            }
+        if wrong!(LifoQueue) {
+            // SAFETY: the caller's.
+            return unsafe { self.insert_after(None, place) };
         }
-        self.last = place;
+        // SAFETY: `self.last` is in this queue if non-null.
+        let last = unsafe { self.last.as_ref() };
+        // SAFETY: the caller's.
+        unsafe { self.insert_after(last, place) }
     }
     /// Does nothing if it is in no queue.
     ///

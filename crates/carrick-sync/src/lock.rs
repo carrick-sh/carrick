@@ -72,7 +72,12 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
             return self.hold(at, |a, at| f(a, None, at));
         }
         let mut inner = at.take::<L>();
-        let (first, second) = if ptr::from_ref(self) < ptr::from_ref(other) {
+        let in_order = if wrong!(LocksPairInCallOrder) {
+            true
+        } else {
+            ptr::from_ref(self) < ptr::from_ref(other)
+        };
+        let (first, second) = if in_order {
             (self, other)
         } else {
             (other, self)

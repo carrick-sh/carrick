@@ -70,8 +70,24 @@ mod for_tests {
         TimerClaimsLate,
         /// The waiter leaves the clock of the CPU it is on now, not the one it joined.
         LeavesThisCpusClock,
-        /// Whoever gives up doesn't let the next one go.
+        /// A waiter that gives up doesn't let the next one go.
         LeaveWithoutLaw,
+        /// New waiters join at the front of the queue instead of the back.
+        LifoQueue,
+        /// A FIFO gate skips a first waiter that isn't ready yet.
+        FifoSkipsFirst,
+        /// `try_briefly` keeps retrying even after someone else has queued.
+        TryBriefIgnoresQueue,
+        /// `Ended::by` reports an attention alert before a kill.
+        AttentionBeforeKill,
+        /// `Word::alive` reads with `Relaxed` instead of `Acquire`.
+        AliveRelaxed,
+        /// `Word::disarm` reads with `Relaxed` instead of `Acquire`.
+        DisarmRelaxed,
+        /// `Word::arm` returns alerts from a `Relaxed` load when it refuses a wait.
+        ArmRefusesRelaxed,
+        /// `Timers::tick` lets the clock move backwards.
+        ClockGoesBack,
         PromptTakesKill,
         /// After a requeue, unlinked under the old gate's lock.
         StaleHome,
@@ -98,6 +114,8 @@ mod for_tests {
         UnlockRelaxed,
         /// A requeue whose two words share a gate.
         LocksOneGateTwice,
+        /// Two locks of one level taken in call order instead of address order.
+        LocksPairInCallOrder,
         /// Taking a second spinlock when all of them are one.
         LocksTheOneLockTwice,
 
@@ -120,7 +138,8 @@ mod for_tests {
         AnErrandFollowsItsGate,
         /// The idle check looks for the gate where the node joined it. It may have moved since.
         ACheckFollowsItsGate,
-        /// Skips checking that the node's saved gate address matches this gate.
+        /// Skips the address-match rule (the queue moves with its gate, so the queue check alone
+        /// would still be memory-safe).
         SkipsHomeCheck,
         /// Trusts the node's saved gate address without looking for it in this gate's queue.
         SkipsQueueCheck,
