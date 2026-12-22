@@ -55,8 +55,13 @@ const FAILED_MSI_CHILD: &str = "CARRICK_TEST_FAILED_MSI_CHILD";
 
 /// A reschedule MSI the carrier cannot deliver must surface as a carrier
 /// error, not strand the parked parent behind a sleeping CPU. The child
-/// process arms the test-support seam and runs the idle-peer wake; the
-/// table owner must fail the carrier closed promptly.
+/// process arms the test-support seam, which fails every reschedule in the
+/// carrier, and runs the idle-peer wake.
+///
+/// Two owners send a reschedule here, and whichever sends first fails the
+/// carrier (#4344): the table owner releasing the child's pipe end, and the
+/// idle peer re-entering after a kick with a record switched in. Either
+/// report is correct; any other failure is not this witness's.
 #[test]
 fn failed_resched_msi_is_a_carrier_error_not_a_hang() {
     if std::env::var_os(FAILED_MSI_CHILD).is_some() {
@@ -83,8 +88,10 @@ fn failed_resched_msi_is_a_carrier_error_not_a_hang() {
         "the failed MSI must settle in bounded time ({:?}): {stderr}",
         started.elapsed()
     );
+    let table_owner = stderr.contains("ipc::table");
+    let idle_peer = stderr.contains("idle reentry reschedule not delivered: WakeUndelivered(");
     assert!(
-        !output.status.success() && stderr.contains("ipc::table"),
+        !output.status.success() && (table_owner || idle_peer),
         "the failed MSI must surface a carrier error: {:?} {stderr}",
         output.status
     );
