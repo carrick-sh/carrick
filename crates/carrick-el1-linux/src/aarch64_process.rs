@@ -1016,18 +1016,19 @@ where
             Ok::<_, NativeProcessError>(deliver(process))
         },
     )??;
-    if control
+    // Whether the host still has to end the run for this fault.
+    let host_ends_it = control
         .synchronous_fault()
-        .is_some_and(|(_, _, _, default)| default)
-    {
-        return Ok(carrick_el1_abi::Action::Forward);
-    }
+        .is_some_and(|(_, _, _, default)| default);
     match delivered {
-        None | Some(carrick_personality_linux::dispatch::CompletionRoute::Served) => {
-            Ok(carrick_el1_abi::Action::Served)
-        }
+        // The ring ended or parked the thread. A fault it left in the slot is
+        // the run's record, not a verdict for the host to carry out.
         Some(carrick_personality_linux::dispatch::CompletionRoute::Suspended) => {
             Ok(carrick_el1_abi::Action::Idle)
+        }
+        _ if host_ends_it => Ok(carrick_el1_abi::Action::Forward),
+        None | Some(carrick_personality_linux::dispatch::CompletionRoute::Served) => {
+            Ok(carrick_el1_abi::Action::Served)
         }
         Some(_) => Err(NativeProcessError::ServiceQuarantined(
             NativeServiceQuarantine::SignalCompletionRoute,
