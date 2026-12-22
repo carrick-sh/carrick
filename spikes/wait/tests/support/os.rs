@@ -4,8 +4,8 @@
 mod atoms;
 use carrick_sync::*;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering::{self, Acquire, Release};
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{self, Acquire, Release};
 use std::thread;
 
 /// `LATE`: queue granted threads after the lock opens. `LINGER`: how often to look at the word
@@ -13,7 +13,9 @@ use std::thread;
 pub struct Os<const LATE: bool = false, const LINGER: u32 = 0, const AUDIT: bool = false, const BUG: u8 = 0>;
 
 macro_rules! through {
-    ($cell:expr, $f:expr) => { $f($cell.get()) };
+    ($cell:expr, $f:expr) => {
+        $f($cell.get())
+    };
 }
 atoms!(std::sync::atomic, std::cell::UnsafeCell, through);
 pub struct Lock(SpinLock<Os>);

@@ -104,7 +104,12 @@ fn storm<const LATE: bool, const LINGER: u32, const BUG: u8>(time: Duration) -> 
                     let (wakes, moves) = (rng.below(3) as u32, rng.below(3) as u32);
                     match rng.below(4) {
                         // Scarce, so that most waits really sleep.
-                        0 => tokens.with(&mut at, |t, _| if t.0 < 2 { t.0 += 1; add(0, 1); }),
+                        0 => tokens.with(&mut at, |t, _| {
+                            if t.0 < 2 {
+                                t.0 += 1;
+                                add(0, 1);
+                            }
+                        }),
                         1 => threads[rng.below(6) as usize].alert(SIG),
                         2 => timers.with(&mut at, |c, _| c.now += 1),
                         _ => {

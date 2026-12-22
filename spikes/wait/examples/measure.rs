@@ -75,7 +75,14 @@ impl Prompt for Key {}
 fn race(n: usize, body: impl Fn(usize, &AtomicBool) -> u64 + Sync, end: impl Fn()) -> f64 {
     let (stop, start) = (AtomicBool::new(false), Instant::now());
     let done: u64 = std::thread::scope(|s| {
-        let t: Vec<_> = (0..n).map(|i| s.spawn({ let (b, stop) = (&body, &stop); move || b(i, stop) })).collect();
+        let t: Vec<_> = (0..n)
+            .map(|i| {
+                s.spawn({
+                    let (b, stop) = (&body, &stop);
+                    move || b(i, stop)
+                })
+            })
+            .collect();
         std::thread::sleep(SPAN);
         stop.store(true, SeqCst);
         end();
@@ -103,7 +110,9 @@ fn ping_std() -> f64 {
         let mut n = 0;
         while !stop.load(Relaxed) {
             let mut turn = c[i].wait_while(m.lock().unwrap(), |t| *t != i && *t < 2).unwrap();
-            if *turn == 2 { break }
+            if *turn == 2 {
+                break;
+            }
             *turn = 1 - i;
             drop(turn);
             c[1 - i].notify_one();
@@ -111,7 +120,10 @@ fn ping_std() -> f64 {
         }
         n
     };
-    race(2, body, || { *m.lock().unwrap() = 2; c.iter().for_each(|c| c.notify_all()) })
+    race(2, body, || {
+        *m.lock().unwrap() = 2;
+        c.iter().for_each(|c| c.notify_all())
+    })
 }
 
 fn ring_gate<P: Platform>(n: usize) -> f64 {
@@ -145,11 +157,17 @@ fn ring_std(n: usize) -> f64 {
         }
         n
     };
-    race(n, body, || { m.lock().unwrap().1 = true; room.notify_all(); data.notify_all() })
+    race(n, body, || {
+        m.lock().unwrap().1 = true;
+        room.notify_all();
+        data.notify_all()
+    })
 }
 
 fn work(n: u32) {
-    (0..n).for_each(|i| { std::hint::black_box(i); })
+    (0..n).for_each(|i| {
+        std::hint::black_box(i);
+    })
 }
 /// `first`: how often to try for the lock before joining the queue.
 fn lock_gate<P: Platform>(n: usize, hold: u32, first: u32) -> f64 {
@@ -194,14 +212,21 @@ fn all(open: impl Fn(u64) + Sync, wait: impl Fn(usize, u64) + Sync) -> [f64; 2] 
     std::thread::scope(|s| {
         for i in 0..100 {
             let (wait, back) = (&wait, &back);
-            s.spawn(move || (1..=ROUNDS).for_each(|r| { wait(i, r); back.fetch_add(1, SeqCst); }));
+            s.spawn(move || {
+                (1..=ROUNDS).for_each(|r| {
+                    wait(i, r);
+                    back.fetch_add(1, SeqCst);
+                })
+            });
         }
         for r in 1..=ROUNDS {
             std::thread::sleep(Duration::from_millis(3)); // they are all asleep long before this
             let start = Instant::now();
             open(r);
             times[0].push(start.elapsed().as_nanos() as f64 / 1000.0);
-            while back.load(SeqCst) < r * 100 { std::hint::spin_loop() }
+            while back.load(SeqCst) < r * 100 {
+                std::hint::spin_loop()
+            }
             times[1].push(start.elapsed().as_nanos() as f64 / 1000.0);
         }
     });
@@ -215,7 +240,13 @@ fn all_gate<P: Platform>() -> [f64; 2] {
 }
 fn all_std() -> [f64; 2] {
     let (m, c) = (Mutex::new(0), Condvar::new());
-    all(|r| { *m.lock().unwrap() = r; c.notify_all() }, |_, r| drop(c.wait_while(m.lock().unwrap(), |s| *s < r).unwrap()))
+    all(
+        |r| {
+            *m.lock().unwrap() = r;
+            c.notify_all()
+        },
+        |_, r| drop(c.wait_while(m.lock().unwrap(), |s| *s < r).unwrap()),
+    )
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -261,14 +292,23 @@ fn strangers(n: usize) -> f64 {
 }
 
 fn locks() {
-    println!("held for {:.0} ns or {:.0} ns, and a try is {:.0} ns", each(100_000, || work(100)), each(100_000, || work(8000)), each(100_000, || work(20)));
+    println!(
+        "held for {:.0} ns or {:.0} ns, and a try is {:.0} ns",
+        each(100_000, || work(100)),
+        each(100_000, || work(8000)),
+        each(100_000, || work(20))
+    );
     for (hold, n) in [100, 8000].into_iter().flat_map(|h| [2, 4, 8].map(|n| (h, n))) {
-        table(&format!("lock, {n} threads, hold {hold}"), "ns", &[
-            ("std Mutex (barges)", &|| lock_std(n, hold)),
-            ("as designed", &|| lock_gate::<Design>(n, hold, 0)),
-            ("queued, then lingers", &|| lock_gate::<Linger>(n, hold, 0)),
-            ("tries first, then queued", &|| lock_gate::<Late>(n, hold, 1000)),
-        ]);
+        table(
+            &format!("lock, {n} threads, hold {hold}"),
+            "ns",
+            &[
+                ("std Mutex (barges)", &|| lock_std(n, hold)),
+                ("as designed", &|| lock_gate::<Design>(n, hold, 0)),
+                ("queued, then lingers", &|| lock_gate::<Linger>(n, hold, 0)),
+                ("tries first, then queued", &|| lock_gate::<Late>(n, hold, 1000)),
+            ],
+        );
     }
 }
 fn main() {
@@ -278,40 +318,61 @@ fn main() {
     println!("took {:.0?}", start.elapsed())
 }
 fn rest() {
-    table("one hand-over", "ns", &[
-        ("std Condvar", &ping_std),
-        ("as designed", &ping_gate::<Design>),
-        ("queued after unlock", &ping_gate::<Late>),
-        ("... and lingers", &ping_gate::<Linger>),
-    ]);
+    table(
+        "one hand-over",
+        "ns",
+        &[
+            ("std Condvar", &ping_std),
+            ("as designed", &ping_gate::<Design>),
+            ("queued after unlock", &ping_gate::<Late>),
+            ("... and lingers", &ping_gate::<Linger>),
+        ],
+    );
     for n in [2, 4, 8] {
-        table(&format!("pipe, {n} threads"), "ns", &[
-            ("std Condvar", &|| ring_std(n)),
-            ("as designed", &|| ring_gate::<Design>(n)),
-            ("queued after unlock", &|| ring_gate::<Late>(n)),
-            ("... and lingers", &|| ring_gate::<Linger>(n)),
-        ]);
+        table(
+            &format!("pipe, {n} threads"),
+            "ns",
+            &[
+                ("std Condvar", &|| ring_std(n)),
+                ("as designed", &|| ring_gate::<Design>(n)),
+                ("queued after unlock", &|| ring_gate::<Late>(n)),
+                ("... and lingers", &|| ring_gate::<Linger>(n)),
+            ],
+        );
     }
     for (i, what) in ["wake 100: the call", "wake 100: the last runs"].iter().enumerate() {
-        table(what, "us", &[
-            ("std Condvar", &|| all_std()[i]),
-            ("as designed", &|| all_gate::<Design>()[i]),
-            ("queued after unlock", &|| all_gate::<Late>()[i]),
-        ]);
+        table(
+            what,
+            "us",
+            &[("std Condvar", &|| all_std()[i]), ("as designed", &|| all_gate::<Design>()[i]), ("queued after unlock", &|| all_gate::<Late>()[i])],
+        );
     }
     let (g, m) = (G::<_, Late>::new(Turn(0)), Mutex::new(0));
     let (t, timers) = (Thread::default(), Gate::new(Clock { now: 0 }));
     let me = Current { thread: &t, timers: &timers };
-    table("nobody else there", "ns", &[
-        ("std Mutex", &|| each(2_000_000, || *std::hint::black_box(m.lock().unwrap()) = 1)),
-        ("Gate::with", &|| each(2_000_000, || g.with(&mut At::top(), |t, _| std::hint::black_box(t).0 = 0))),
-        ("Gate::wait, already true", &|| each(2_000_000, || g.wait(&mut At::top(), &me, 0, FOREVER).unwrap())),
-        ("Thread::post and take", &|| each(2_000_000, || { t.alert(2); t.take_attention(); })),
-    ]);
-    table("Gate::with, and asleep on it", "ns", &[
-        ("nobody", &|| strangers(0)),
-        ("10 strangers", &|| strangers(10)),
-        ("100 strangers", &|| strangers(100)),
-        ("1000 strangers", &|| strangers(1000)),
-    ]);
+    table(
+        "nobody else there",
+        "ns",
+        &[
+            ("std Mutex", &|| each(2_000_000, || *std::hint::black_box(m.lock().unwrap()) = 1)),
+            ("Gate::with", &|| each(2_000_000, || g.with(&mut At::top(), |t, _| std::hint::black_box(t).0 = 0))),
+            ("Gate::wait, already true", &|| each(2_000_000, || g.wait(&mut At::top(), &me, 0, FOREVER).unwrap())),
+            ("Thread::post and take", &|| {
+                each(2_000_000, || {
+                    t.alert(2);
+                    t.take_attention();
+                })
+            }),
+        ],
+    );
+    table(
+        "Gate::with, and asleep on it",
+        "ns",
+        &[
+            ("nobody", &|| strangers(0)),
+            ("10 strangers", &|| strangers(10)),
+            ("100 strangers", &|| strangers(100)),
+            ("1000 strangers", &|| strangers(1000)),
+        ],
+    );
 }

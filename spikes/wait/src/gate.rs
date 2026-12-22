@@ -1,7 +1,7 @@
 //! A piece of state, its lock and its waiters. Whoever changes the state hands each waiter its
 //! result in the same lock hold (`core.md` 3.1, 3.2).
 use crate::list::{List, Node};
-use crate::lock::{At, Law, Level, Locked, MayWaitForever, MaySleep, level};
+use crate::lock::{At, Law, Level, Locked, MaySleep, MayWaitForever, level};
 use crate::word::{Batch, Claim, Ended, KILL, Source, Thread};
 use crate::{AtomPtr, Platform, bug, check};
 use core::fmt::Debug;

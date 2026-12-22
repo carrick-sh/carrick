@@ -42,7 +42,9 @@ fn did(what: &str) -> bool {
 }
 
 macro_rules! through {
-    ($cell:expr, $f:expr) => { $cell.with_mut($f) };
+    ($cell:expr, $f:expr) => {
+        $cell.with_mut($f)
+    };
 }
 atoms!(loom::sync::atomic, loom::cell::UnsafeCell, through);
 impl RawLock for Lock {
@@ -378,7 +380,9 @@ fn stop_then(kill: bool, race: bool) {
     let ended = job.wait(&mut top(), &w.me(2), JobWant::News, FOREVER).unwrap();
     if !ended {
         let before = took.load(SeqCst);
-        if !race { pipe.with(&mut top(), |s, _| s.0 += 1) }
+        if !race {
+            pipe.with(&mut top(), |s, _| s.0 += 1)
+        }
         if kill {
             job.with(&mut top(), |j, _| j.killed = true);
             w.t[0].alert(KILL);
@@ -402,10 +406,12 @@ fn wake_one() {
 /// Two waiters, one event. One of them waits again at once, and another thread wakes it.
 fn wake_all() {
     let (w, g, h) = (World::new(), gate(Event(None)), gate(Event(None)));
-    let t = [0, 1].map(|i| go!([w, g, h] {
-        assert_eq!(g.wait(&mut top(), &w.me(i), (), FOREVER), Ok(1));
-        assert!(i == 1 || h.wait(&mut top(), &w.me(i), (), FOREVER) == Ok(2));
-    }));
+    let t = [0, 1].map(|i| {
+        go!([w, g, h] {
+            assert_eq!(g.wait(&mut top(), &w.me(i), (), FOREVER), Ok(1));
+            assert!(i == 1 || h.wait(&mut top(), &w.me(i), (), FOREVER) == Ok(2));
+        })
+    });
     let again = go!([h] h.with(&mut top(), |s, _| s.0 = Some(2)));
     g.with(&mut top(), |s, _| s.0 = Some(1));
     let _ = t.map(|t| t.join().unwrap());

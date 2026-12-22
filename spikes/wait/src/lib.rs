@@ -11,7 +11,7 @@ mod lock;
 mod word;
 
 pub use gate::{Clock, Current, Gate, HostChange, Prompt, State, Timers, Until, Watch, Watched, wait_any};
-pub use lock::{At, Level, MayWaitForever, MaySleep, SpinLock, level};
+pub use lock::{At, Level, MaySleep, MayWaitForever, SpinLock, level};
 pub use word::{Ended, KILL, Posted, Runnable, Thread};
 
 use core::sync::atomic::Ordering;
