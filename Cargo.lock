@@ -64,15 +64,6 @@ dependencies = [
 [[package]]
 name = "carrick-cpu-model"
 version = "0.0.0"
-
-[[package]]
-name = "carrick-cpu-x86"
-version = "0.0.0"
-dependencies = [
- "carrick-arch",
- "carrick-wire",
-]
-
 [[package]]
 name = "carrick-hvf"
 version = "0.0.0"
@@ -81,6 +72,14 @@ dependencies = [
  "carrick-machine",
  "carrick-wire",
  "libc",
+]
+
+[[package]]
+name = "carrick-cpu-x86"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-wire",
 ]
 
 [[package]]
