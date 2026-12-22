@@ -761,8 +761,10 @@ fn admit_entry_runtime(
     if let Some(claim) = stock_claim {
         runtime.commit_thread_stock(claim)?;
     }
-    if source.zone.slot(source.slot).retained_home()
-        == carrick_sched_core::RetainedHome::AwaitingRegistration
+    if source
+        .zone
+        .seat_first_registration(source.slot, source.zone.record_ref(record))
+        .map_err(|_| NativeProcessError::Stale)?
     {
         runtime.commit_ring_leader()?;
     }
@@ -781,17 +783,10 @@ struct AdmissionHome {
 impl Drop for AdmissionHome {
     fn drop(&mut self) {
         let owned = self.source.zone.record(self.record.id);
-        // A home the host load retained (#4225, #4258) stays the slot's across
-        // entries; only that publication sets the marker, so every other lane
-        // discards as before.
-        let retained = self
-            .source
-            .zone
-            .keeps_entry_home(self.source.slot, self.record);
-        // A genuine park/switch owns its publication; a retired/reused record
-        // is somebody else's custody. Neither may be undone by this entry.
-        if !retained
-            && owned.incarnation() == self.record.incarnation
+        // A genuine park/switch owns its publication, a resident root's
+        // registration among them (#4258); a retired/reused record is
+        // somebody else's custody. None may be undone by this entry.
+        if owned.incarnation() == self.record.incarnation
             && owned.claim() == carrick_sched_core::Claim::Free
             && owned.home() == Some(self.source.slot)
             && !owned.holds_custody()

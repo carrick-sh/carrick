@@ -2167,7 +2167,7 @@ pub struct ZoneSlot {
 }
 
 /// Retained-home marker value while the loaded thread has no registered ring
-/// record yet: its first native-owned home becomes the retained one.
+/// record yet ([`ZoneTables::seat_first_registration`] settles it).
 const RETAIN_FIRST_REGISTRATION: u32 = u32::MAX;
 const _: () = assert!(ZONE_RECORDS < RETAIN_FIRST_REGISTRATION as usize);
 
@@ -2223,8 +2223,8 @@ enum QueueHead {
 pub enum HomeRetention {
     /// The loaded thread's registered, native-owned ring record.
     Registered(RecordRef),
-    /// The loaded thread has no ring record yet: keep the home its first
-    /// ring registration marks native-owned.
+    /// The loaded thread has no ring record yet: its first ring registration
+    /// switches its home in ([`ZoneTables::seat_first_registration`]).
     FirstRegistration,
 }
 
@@ -8596,30 +8596,36 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         true
     }
 
-    /// EL1, at the end of an entry on `slot` that used its host home `record`:
-    /// whether the slot keeps it (#4225, #4258). A registered home always
-    /// stays. While the slot awaits its first registration, a home the entry
-    /// registered native-owned becomes the registered one, and is switched in
-    /// unless the entry already parked it.
-    pub fn keeps_entry_home(&self, slot: SlotId, record: RecordRef) -> bool {
+    /// EL1, in the entry that registered the loaded root's `record` on `slot`
+    /// and committed its ring stock (#4258 §2.1, `Unborn` to
+    /// `Resident::Running`): a slot awaiting that registration takes the
+    /// record as its home, switched in. The rest of that entry runs on it like
+    /// every later one, so a wait in it parks the registered record. False:
+    /// the slot awaits no registration. Refused, and counted, changing
+    /// nothing, unless `record` is the slot's own native-owned home at rest.
+    pub fn seat_first_registration(
+        &self,
+        slot: SlotId,
+        record: RecordRef,
+    ) -> Result<bool, RetainedHomeRefusal> {
         let s = self.slot(slot);
-        match s.retained_home() {
-            RetainedHome::None => false,
-            RetainedHome::Record(retained) => retained == record,
-            RetainedHome::AwaitingRegistration => {
-                let rec = self.record(record.id);
-                if rec.incarnation() != record.incarnation
-                    || !rec.is_native_owned()
-                    || s.host_record.load(Ordering::Acquire) != record.id.raw()
-                {
-                    return false;
-                }
-                if !self.seat_home(slot, record) {
-                    s.set_retained_home(RetainedHome::Record(record));
-                }
-                true
-            }
+        if s.retained_home() != RetainedHome::AwaitingRegistration {
+            return Ok(false);
         }
+        let rec = self.record(record.id);
+        let refusal = if rec.incarnation() != record.incarnation {
+            RetainedHomeRefusal::Stale
+        } else if !rec.is_native_owned() {
+            RetainedHomeRefusal::NotNativeOwned
+        } else if s.current().is_some() || s.host_record() != Some(record.id) {
+            RetainedHomeRefusal::Homed
+        } else if self.seat_home(slot, record) {
+            return Ok(true);
+        } else {
+            RetainedHomeRefusal::Claimed
+        };
+        self.count_home_refusal();
+        Err(refusal)
     }
 
     /// EL1, admitting the first registration on `slot` without a ring thread
