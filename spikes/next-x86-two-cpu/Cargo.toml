@@ -1,0 +1,19 @@
+# Throwaway experiment for #4397 (carrick next, #4395). Its own workspace on
+# purpose: `cargo tree` here is exactly what importing the engine drags in.
+[workspace]
+
+[package]
+name = "next-x86-two-cpu"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+carrick-softcpu-x86 = { path = "../../crates/carrick-softcpu-x86" }
+carrick-softmmu = { path = "../../crates/carrick-softmmu", features = ["std"] }
+kvm-ioctls = "0.22.1"
+kvm-bindings = "0.12.1"
+libc = "0.2"
+
+[profile.release]
+debug = 1
