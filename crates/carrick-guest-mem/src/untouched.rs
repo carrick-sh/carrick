@@ -4,8 +4,8 @@
 //! take its own zero page instead of its parent's bytes. The guest's own
 //! stores fault first, and the fault drops the record. A host store (a
 //! syscall copyout) goes through the host's mapping of the frame and takes no
-//! fault, and it runs while a sibling's `mmap` or `madvise` does: pausing an
-//! address space stops its vCPUs, not a thread already inside a syscall.
+//! fault, and it runs while a sibling's `mmap` does: pausing an address space
+//! stops its vCPUs, not a thread already inside a syscall.
 //!
 //! So the two sides meet here:
 //!
@@ -40,9 +40,8 @@ struct Watched {
     stored: AtomicBool,
 }
 
-/// Private anonymous memory whose old bytes are about to go: a mapping being
-/// made, or one being discarded. Proves nothing by itself; settling it does
-/// ([`HostStores::settle`]).
+/// A private anonymous mapping being made, claimed before the bytes under it
+/// go. Proves nothing by itself; settling it does ([`HostStores::settle`]).
 #[derive(Debug)]
 #[must_use = "claim before the old bytes go, and hide the range with it after"]
 pub struct UntouchedClaim {
@@ -155,7 +154,7 @@ mod tests {
     #[test]
     fn a_store_open_at_any_time_during_a_claim_spoils_it() {
         let stores = HostStores::default();
-        // Closed before the claim: the discard takes its bytes.
+        // Closed before the claim: the new mapping drops its bytes.
         stores.open(0x1000, 8);
         stores.close(0x1000, 8);
         let claim = stores.claim(0x1000, PAGE);
