@@ -1,5 +1,5 @@
 //! What the tests share: memory, address spaces, chance, and how a test ends.
-pub use crate::leaf::{Regs, programs};
+pub use crate::leaf::{Extra, Regs, programs};
 use carrick_arch::*;
 use carrick_bare::Shared;
 use carrick_wire::BootRecord;
@@ -15,6 +15,7 @@ type Pte = <A as Arch>::Pte;
 /// What a test gets. Each runs on every CPU at once, and is over when it returns on the first.
 pub struct Cx {
     pub cpu: CpuId,
+    pub cpus: u32,
     pub shared: &'static Shared,
     pub chance: Chance,
 }
@@ -34,6 +35,10 @@ impl Cx {
 /// Numbers that look random, and differ from run to run.
 pub struct Chance(u64);
 impl Chance {
+    /// Two that start at the same moment still differ if `who` does.
+    pub fn new(who: u64) -> Chance {
+        Chance(A::now().0 << 8 | who | 1 << 63)
+    }
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -64,8 +69,9 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     let test = crate::TESTS[shared.test.load(Relaxed) as usize];
     test(&mut Cx {
         cpu,
+        cpus: record.cpus,
         shared,
-        chance: Chance(A::now().0 << 8 | cpu.0 as u64 | 1 << 63),
+        chance: Chance::new(cpu.0 as u64),
     });
     if cpu == FIRST {
         A::halt(HaltCode::DONE)
@@ -79,6 +85,17 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
 /// Zeroed, because nobody has touched it. Nothing goes back.
 pub fn new_frame() -> Frame {
     Frame(NEXT_FREE.fetch_add(1, SeqCst))
+}
+/// Zeroed memory for the kernel, of any size.
+pub fn new_bytes(len: usize) -> *mut u8 {
+    let frames = len.div_ceil(PAGE) as u64;
+    A::window(Frame(NEXT_FREE.fetch_add(frames, SeqCst))).as_ptr()
+}
+/// A kernel stack in a place that nobody has used.
+pub fn new_stack(place: usize) -> KernelStack {
+    let pages = core::array::from_fn(|_| new_frame());
+    // SAFETY: only the first CPU makes stacks, each in a place of its own, out of new frames.
+    unsafe { A::map_stack(place, pages, new_frame()).0 }
 }
 fn entries(table: Frame) -> &'static [AtomicU64; PAGE / 8] {
     // SAFETY: a table is a frame of entries, and all their uses are atomic.

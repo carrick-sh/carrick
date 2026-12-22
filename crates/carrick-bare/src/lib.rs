@@ -18,4 +18,8 @@ pub struct Shared {
 }
 
 /// Every test, in the guest's order.
-pub const TESTS: &[&str] = &["user_registers_survive_a_trap"];
+pub const TESTS: &[&str] = &[
+    "user_registers_survive_a_trap",
+    "kernel_switch_keeps_registers",
+    "copy_stops_at_a_hole",
+];

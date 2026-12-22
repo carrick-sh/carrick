@@ -3,16 +3,24 @@
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
+mod copies;
+#[cfg(target_os = "none")]
 mod registers;
 #[cfg(target_os = "none")]
 mod support;
+#[cfg(target_os = "none")]
+mod switch;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use carrick_cpu_arm64 as leaf;
 
 /// In the order of `carrick_bare::TESTS`.
 #[cfg(target_os = "none")]
-const TESTS: &[fn(&mut support::Cx)] = &[registers::survive_a_trap];
+const TESTS: &[fn(&mut support::Cx)] = &[
+    registers::survive_a_trap,
+    switch::keeps_registers,
+    copies::stop_at_a_hole,
+];
 
 #[cfg(target_os = "none")]
 #[used]

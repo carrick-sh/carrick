@@ -27,6 +27,10 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let mut want = regs.clone();
         programs::counted(&mut want, TIMES);
         let how = programs::called(&mut want);
+        // Nobody saves this until another thread runs, so the kernel has to leave it alone.
+        let (mut extra, mut now) = (Extra::default(), Extra::default());
+        programs::fill_extra(&mut extra, || cx.chance.next());
+        A::load_extra(&extra);
         // Aim for the middle of the program, which takes as long as the shortest round so far.
         let start = A::now().0;
         A::alarm(Some(Ticks(start + cx.chance.below(usual.min(1000)))));
@@ -44,6 +48,8 @@ pub fn survive_a_trap(cx: &mut Cx) {
         assert_eq!(stopped, how, "round {rounds}");
         let wrong = programs::first_difference(&regs, &want);
         assert_eq!(wrong, None, "round {rounds}");
+        A::save_extra(&mut now);
+        assert!(now == extra, "round {rounds}: the kernel used vector state");
         interrupted += inside as u32;
         rounds += 1;
         cx.shared.out[0].store(rounds, Relaxed);

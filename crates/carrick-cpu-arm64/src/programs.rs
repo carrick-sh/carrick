@@ -1,8 +1,8 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
-use crate::{Arm64, Regs};
-use carrick_arch::Trap;
-use core::arch::global_asm;
+use crate::{Arm64, Extra, Regs};
+use carrick_arch::{Arch, SavedSp, Trap};
+use core::arch::{asm, global_asm};
 
 /// The kernel that the tests stand in for.
 pub type Cpu = Arm64;
@@ -90,4 +90,72 @@ pub fn first_difference(is: &Regs, want: &Regs) -> Option<(usize, u64, u64)> {
     };
     let mut pairs = all(is).zip(all(want)).enumerate();
     pairs.find_map(|(n, (is, want))| (is != want).then_some((n, is, want)))
+}
+
+/// Gives the state that is saved only at a switch a value that a program could have left there.
+pub fn fill_extra(extra: &mut Extra, mut value: impl FnMut() -> u64) {
+    let vector = || (value() as u128) << 64 | value() as u128;
+    extra.vectors.fill_with(vector);
+    extra.fpcr = value() & (0x7 << 22 | 3 << 25); // how to round, and what to do with odd numbers
+    extra.fpsr = value() & 0x9f; // what has happened
+    extra.tpidr = value();
+}
+
+global_asm!(
+    ".pushsection .text",
+    ".global full_switch",
+    "full_switch:",
+    "stp x29, x30, [sp, #-112]!",
+    "stp x19, x20, [sp, #16]",
+    "stp x21, x22, [sp, #32]",
+    "stp x23, x24, [sp, #48]",
+    "stp x25, x26, [sp, #64]",
+    "stp x27, x28, [sp, #80]",
+    "str x0, [sp, #96]",
+    ".irp n, 19,20,21,22,23,24,25,26,27,28,29",
+    "add x\\n, x0, #\\n",
+    ".endr",
+    "mov x0, x1",
+    "mov x1, x2",
+    "blr x3",
+    "ldr x1, [sp, #96]",
+    "mov x0, xzr",
+    ".irp n, 19,20,21,22,23,24,25,26,27,28,29",
+    "sub x2, x\\n, x1",
+    "cmp x2, #\\n",
+    "cinc x0, x0, ne",
+    ".endr",
+    "ldp x19, x20, [sp, #16]",
+    "ldp x21, x22, [sp, #32]",
+    "ldp x23, x24, [sp, #48]",
+    "ldp x25, x26, [sp, #64]",
+    "ldp x27, x28, [sp, #80]",
+    "ldp x29, x30, [sp], #112",
+    "ret",
+    ".popsection",
+);
+/// Fills every register that a function must keep, switches from this thread, and counts how many
+/// are wrong when somebody switches back.
+///
+/// # Safety
+/// As for [`Arch::switch`].
+pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: SavedSp) -> u64 {
+    type Switch = unsafe extern "C" fn(*mut SavedSp, SavedSp);
+    unsafe extern "C" {
+        fn full_switch(seed: u64, from: *mut SavedSp, to: SavedSp, switch: Switch) -> u64;
+    }
+    unsafe extern "C" fn switch(from: *mut SavedSp, to: SavedSp) {
+        // SAFETY: the caller's promise.
+        unsafe { Arm64::switch(from, to) }
+    }
+    // SAFETY: the caller's promise, and it keeps what a function must keep.
+    unsafe { full_switch(seed, from, to, switch) }
+}
+
+/// Whether the kernel can touch a program's memory by accident, right now.
+pub fn kernel_is_kept_out() -> bool {
+    let pan: u64;
+    // SAFETY: reads a flag.
+    unsafe { asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan) };
+    pan != 0
 }
