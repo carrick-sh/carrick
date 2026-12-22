@@ -22,6 +22,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-bare"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-wire",
+]
+
+[[package]]
+name = "carrick-cpu-arm64"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-cpu-model"
 version = "0.0.0"
 

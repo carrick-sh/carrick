@@ -1,4 +1,4 @@
-//! Does the interface fit the three leaves that come next? Each has the fields that `spike/4400-bare`
+//! Does the interface fit the two leaves that come next? Each has the fields that `spike/4400-bare`
 //! needed, and no bodies. Whoever lands the real crate deletes its part.
 #![expect(dead_code, reason = "nothing reads the fields yet")]
 use carrick_arch::*;
@@ -171,85 +171,6 @@ mod x86 {
     }
 }
 
-mod arm64 {
-    use super::*;
-
-    /// `carrick-cpu-arm64`.
-    pub struct Arm64;
-    /// `flags` holds only the bits that a program may change.
-    #[derive(Clone)]
-    pub struct Regs {
-        general: [u64; 31],
-        sp: u64,
-        pc: u64,
-        flags: u64,
-    }
-    #[derive(Default)]
-    pub struct Extra {
-        vectors: [u128; 32],
-        fpcr: u64,
-        fpsr: u64,
-        tpidr: u64,
-    }
-    pub struct Pte;
-    /// The id changes when the ids roll over, which an M1's 8 bits make common.
-    pub struct Root(Frame, AtomicU64);
-    /// The hardware broadcasts it, so there is nothing to remember.
-    pub struct Flushing;
-    impl Flush for Flushing {
-        fn wait(self) {
-            todo!("DSB ISH")
-        }
-    }
-    impl UserRegs for Regs {
-        fn start(_: UserVa, _: UserVa) -> Self {
-            todo!()
-        }
-        fn pc(&self) -> u64 {
-            self.pc
-        }
-    }
-    impl PteFormat for Pte {
-        fn encode(_: Entry) -> u64 {
-            todo!()
-        }
-        fn decode(_: u64) -> Entry {
-            todo!()
-        }
-    }
-    // SAFETY: nothing calls it.
-    #[rustfmt::skip]
-    unsafe impl Arch for Arm64 {
-        type Regs = Regs;
-        type Extra = Extra;
-        type Pte = Pte;
-        type Root = Root;
-        type Flush = Flushing;
-        fn enter_user(_: &mut Regs) -> Trap { todo!("ERET, and back through a vector") }
-        fn save_extra(_: &mut Extra) { todo!("32 vector registers, and TPIDR_EL0") }
-        fn load_extra(_: &Extra) { todo!() }
-        unsafe fn switch(_: *mut SavedSp, _: SavedSp) { todo!() }
-        fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp { todo!() }
-        const STACKS: usize = 1 << 16;
-        unsafe fn map_stack(_: usize, _: [Frame; KernelStack::PAGES], _: Frame) -> (KernelStack, Option<Frame>) { todo!() }
-        unsafe fn new_root(_: Frame) -> Root { todo!("an id; the kernel has a table of its own") }
-        unsafe fn activate(_: &Root) { todo!("TTBR0_EL1, with the id") }
-        fn activate_kernel() { todo!() }
-        fn flush(_: &Root, _: VaRange) -> Flushing { todo!("TLBI VAE1IS") }
-        fn publish_code(_: Frame) { todo!("DC CVAU, then IC IVAU or IC IALLUIS") }
-        fn window(_: Frame) -> NonNull<u8> { todo!() }
-        unsafe fn copy_user(_: *mut u8, _: *const u8, _: usize) -> usize { todo!() }
-        fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> { todo!() }
-        fn cpu() -> &'static CpuHead { todo!("TPIDR_EL1") }
-        fn now() -> Ticks { todo!("CNTVCT_EL0") }
-        fn alarm(_: Option<Ticks>) { todo!("CNTV_CVAL_EL0") }
-        fn idle() { todo!("WFI, with interrupts masked") }
-        fn wake(_: CpuId) { todo!("ICC_SGI1R_EL1") }
-        fn doorbell() { todo!("HVC") }
-        fn halt(_: HaltCode) -> ! { todo!() }
-    }
-}
-
 /// What the kernel file's binary supplies, and each leaf calls on every CPU.
 fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
     run::<Real<A>>(record, cpu, |_: &mut Kinds<Real<A>>, _| Ok(()))
@@ -259,6 +180,5 @@ fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
 fn every_leaf_fits() {
     type Thread<B> = fn(Arc<B>, Arc<Roster>, Seat, &EntryState, &dyn Fn(CpuId, Stop) -> Next);
     let _: Thread<hvf::Hvf> = run_cpu;
-    let _: [fn(&'static BootRecord, CpuId) -> !; 2] =
-        [kernel_main::<x86::X86>, kernel_main::<arm64::Arm64>];
+    let _: fn(&'static BootRecord, CpuId) -> ! = kernel_main::<x86::X86>;
 }

@@ -85,7 +85,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
-| **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality | Test: `cargo metadata`, and the kernel file's symbols |
+| **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
 
 **How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Runnable`, `Loan`, `OldSpace`, `ForkReady`) have a method that takes `at`. Dropping one stops a test build. A product build queues it, and the queue is emptied before every switch.
 

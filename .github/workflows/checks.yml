@@ -43,6 +43,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES
-      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES
+      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
+      # On the host both are empty, so they are linted for their real target.
+      - run: cargo clippy --locked --target aarch64-unknown-none-softfloat -p carrick-cpu-arm64 -p carrick-bare -- -D warnings -A clippy::todo
+      # The bare guest has to link, not only type-check.
+      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
       # Checking needs no linker, so this is enough to see that the host crates build on a Mac.
       - run: cargo check --locked --target aarch64-apple-darwin --workspace --all-targets
