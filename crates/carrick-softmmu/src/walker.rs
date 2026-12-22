@@ -304,6 +304,11 @@ pub const FIX_SINGLE_STORE: u32 = 32;
 /// A cached block's version is checked after the page walk that vouches for its
 /// frame: the walk can see a mapping newer than the code epoch read before it.
 pub const FIX_EPOCH_AFTER_WALK: u32 = 64;
+/// Not a correctness fix: a helper's memory access does not lock the shared
+/// inventory to learn that its own running CPU is admitted.
+pub const FIX_LOCK_FREE_ADMIT: u32 = 128;
+/// A kick that is pending when the CPU is entered ends the run at once.
+pub const FIX_KICK_FIRST: u32 = 256;
 #[inline]
 pub fn spike_fix(bit: u32) -> bool {
     SPIKE_FIXES.load(Ordering::Relaxed) & bit != 0

@@ -1196,6 +1196,11 @@ impl SoftCpuContext {
         if !extents.is_member(&self.seat) {
             return Err(AdmitRefused::ForeignInventory);
         }
+        self.admit_member_access()
+    }
+
+    /// [`Self::admit_host_access`] once the caller has checked membership.
+    pub(crate) fn admit_member_access(&mut self) -> Result<HostAccess<'_>, AdmitRefused> {
         // SAFETY: the returned `HostAccess` releases the admission on drop,
         // on every path, after the last use of the access's translations.
         let admission = unsafe { self.seat.admit_unguarded(&mut self.tlb) }

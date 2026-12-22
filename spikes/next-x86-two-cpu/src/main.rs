@@ -262,7 +262,7 @@ fn run(backend: &str, ram: &Ram, entries: &[u64], rounds: u32, sab: Sabotage, re
     Out { ends, time, note }
 }
 
-fn speed(backend: &str, limit: Duration) {
+fn speed(backend: &str, limit: Duration, only: &[String]) {
     let one = |name: &str, entries: &[u64], iters: u32, insns: u64| {
         let ram = Ram::new();
         let out = run(backend, &ram, entries, iters, Sabotage::None, false, limit);
@@ -281,6 +281,9 @@ fn speed(backend: &str, limit: Duration) {
         ("store_to_executed_page", at!(p_store_code), 1_000_000 * k, 3),
         ("lock_inc_shared", at!(p_lock), 5_000_000 * k, 3),
     ] {
+        if !only.is_empty() && !only.iter().any(|o| o == name) {
+            continue;
+        }
         one(name, &[entry], iters, insns);
         one(name, &[entry, entry], iters, insns);
     }
@@ -319,7 +322,7 @@ fn main() {
         std::thread::spawn(|| while !QUIT.load(SeqCst) { std::hint::spin_loop() });
     }
     if do_speed {
-        return speed(&backend, limit);
+        return speed(&backend, limit, &only);
     }
     println!("backend\trow\tload\trounds\tchecks\tA\tB\tC\twrong_in_memory\tms\tend\tnote");
     for row in rows() {

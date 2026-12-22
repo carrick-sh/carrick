@@ -321,6 +321,11 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         host_kicked: &dyn Fn() -> bool,
         mut retired: impl FnMut(u64, u64),
     ) -> Result<ChainedLaunch, EmitError> {
+        if carrick_softmmu::spike_fix(carrick_softmmu::FIX_KICK_FIRST) && host_kicked() {
+            let mut launch = ChainedLaunch::unchained(self.machine.cpu.context().rip, None);
+            launch.blocks = 0;
+            return Ok(launch);
+        }
         let _ = self.machine.cpu.poll_apic_timer();
 
         let ctx = self.machine.cpu.context();

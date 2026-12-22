@@ -131,6 +131,14 @@ fn admit<'c, M: SoftMmuMemory>(
     mem: &M,
     va: u64,
 ) -> Result<HostAccess<'c>, SoftPageFault> {
+    if carrick_softmmu::spike_fix(carrick_softmmu::FIX_LOCK_FREE_ADMIT) {
+        if !mem.is_seat_member(&ctx.seat) {
+            return Err(SoftPageFault::new(va, 0));
+        }
+        return ctx
+            .admit_member_access()
+            .map_err(|_| SoftPageFault::new(va, 0));
+    }
     mem.with_extents(|extents| ctx.admit_host_access(extents))
         .map_err(|_| SoftPageFault::new(va, 0))
 }
