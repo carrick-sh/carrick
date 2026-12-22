@@ -3574,8 +3574,15 @@ mod ring_first_tests {
     /// decline is "not now": the venue settles the work and reruns the call
     /// in ring. It never crosses to the host, which refuses a member's
     /// terminal (`ForwardAuthorityRefusal::HostTaskContext`) and kills the run.
+    ///
+    /// `wait4` and `waitid` are declined the same way on ARM: the host holds
+    /// none of the ring's children, so a replay there answers `ECHILD` for a
+    /// child that is alive. An x86 venue settles that work after the wait has
+    /// run (`x86_owned_wait4_survives_pending_host_work`).
     #[test]
-    fn exit_calls_under_owed_work_rerun_in_ring_on_either_isa() {
+    fn exit_and_wait_calls_under_owed_work_rerun_in_ring() {
+        const EITHER: &[HostCrossingSet] = &[HostCrossingSet::Aarch64, HostCrossingSet::X86];
+        const ARM: &[HostCrossingSet] = &[HostCrossingSet::Aarch64];
         struct ExitOwedWorkVenue {
             set: HostCrossingSet,
             state: crate::abi::entry::LinuxTaskState,
@@ -3674,47 +3681,52 @@ mod ring_first_tests {
         const UNTOUCHED: i64 = 0x5a5a_4321;
         // Asymmetric high bits: a replay boundary would carry this word.
         const ARG0: u64 = 0xc0de_0000_0000_2941;
-        // (canonical, x86 native): exit, exit_group.
-        for (canonical, x86_native) in [(93_u64, 60_u64), (94, 231)] {
-            for set in [HostCrossingSet::Aarch64, HostCrossingSet::X86] {
+        // (canonical, x86 native): exit, exit_group, wait4, waitid.
+        for (canonical, x86_native, sets) in [
+            (93_u64, 60_u64, EITHER),
+            (94, 231, EITHER),
+            (260, 61, ARM),
+            (95, 247, ARM),
+        ] {
+            for &set in sets {
                 let native = if set == HostCrossingSet::X86 {
                     x86_native
                 } else {
                     canonical
                 };
-                let mut exit = venue(set, native, true);
+                let mut call = venue(set, native, true);
                 assert_eq!(
-                    dispatch(canonical, u64::MAX, &mut exit),
+                    dispatch(canonical, u64::MAX, &mut call),
                     CompletionRoute::WithWork,
                     "canonical={canonical} set={set:?}: owed work settles at the boundary"
                 );
                 assert_eq!(
-                    exit.reruns, 1,
-                    "canonical={canonical} set={set:?}: the declined exit reruns in ring"
+                    call.reruns, 1,
+                    "canonical={canonical} set={set:?}: the declined call reruns in ring"
                 );
                 assert_eq!(
-                    exit.forwarded.load(Ordering::Relaxed),
+                    call.forwarded.load(Ordering::Relaxed),
                     0,
-                    "canonical={canonical} set={set:?}: a ring exit never crosses to the host"
+                    "canonical={canonical} set={set:?}: a ring-owned call never crosses to the host"
                 );
-                assert_eq!(exit.refused.load(Ordering::Relaxed), 0);
-                assert_eq!(exit.served.load(Ordering::Relaxed), 0);
+                assert_eq!(call.refused.load(Ordering::Relaxed), 0);
+                assert_eq!(call.served.load(Ordering::Relaxed), 0);
                 assert_eq!(
-                    exit.result, UNTOUCHED,
-                    "canonical={canonical} set={set:?}: a declined exit installs no result"
+                    call.result, UNTOUCHED,
+                    "canonical={canonical} set={set:?}: a declined call installs no result"
                 );
                 assert_eq!(
-                    exit.state.take_served_boundary(),
+                    call.state.take_served_boundary(),
                     Some(crate::abi::entry::ServedBoundary::Completed),
                     "canonical={canonical} set={set:?}: Completed, never a host replay"
                 );
                 assert!(
-                    exit.state.has_pending_host_work(),
+                    call.state.has_pending_host_work(),
                     "canonical={canonical} set={set:?}: the owed work stays for its boundary"
                 );
 
                 // Refusal: a venue that cannot rewind keeps the old route and
-                // never claims Completed for an exit it did not run.
+                // never claims Completed for a call it did not run.
                 let mut stuck = venue(set, native, false);
                 let route = dispatch(canonical, u64::MAX, &mut stuck);
                 assert_eq!(stuck.reruns, 0);

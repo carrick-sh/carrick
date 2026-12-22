@@ -3973,11 +3973,14 @@ fn arm_ring_thread_return_completes_in_ring() {
 /// onto `svc #0` and publishes `Completed`, so the venue settles the work
 /// and the exit reruns in ring; it never takes the host replay
 /// (`ForwardOriginal`) a host cannot serve for a member's terminal.
+///
+/// `wait4` (260) and `waitid` (95) rerun the same way: the host holds none of
+/// the ring's children, so a replay there answers `ECHILD` for a live child.
 #[test]
-fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
+fn arm_exit_and_wait_with_pending_host_work_rewind_for_ring_rerun() {
     const SVC_PC: u64 = 0x0000_0055_0002_9410;
-    const EXIT_STATUS: u64 = 0x8000_0000_0000_0029;
-    for nr in [93_u64, 94] {
+    const OPERAND0: u64 = 0x8000_0000_0000_0029;
+    for nr in [93_u64, 94, 260, 95] {
         let env = new_live_position_fixture();
         let task_slice = core::slice::from_ref(&env.fixture.task);
         let mut env = env;
@@ -3997,7 +4000,7 @@ fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
             ),
             ..Default::default()
         };
-        frame.x[0] = EXIT_STATUS;
+        frame.x[0] = OPERAND0;
         frame.x[8] = nr;
         let mut saved = Box::new(Aarch64ParkedContext::ZERO);
         crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
@@ -4035,7 +4038,7 @@ fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
         assert_eq!(action, carrick_el1_abi::Action::ServedWithWork, "nr={nr}");
         assert_eq!(
             frame.elr, SVC_PC,
-            "nr={nr}: owed host work rewinds the exit onto svc #0"
+            "nr={nr}: owed host work rewinds the call onto svc #0"
         );
         assert_eq!(
             frame.syscall_position.get(),
@@ -4043,16 +4046,16 @@ fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
             "nr={nr}"
         );
         assert_eq!(
-            frame.x[0], EXIT_STATUS,
-            "nr={nr}: the declined exit keeps its status operand for the rerun"
+            frame.x[0], OPERAND0,
+            "nr={nr}: the declined call keeps its first operand for the rerun"
         );
         assert_eq!(
             env.fixture.task.linux.take_served_boundary(),
             Some(carrick_el1_abi::ServedBoundary::Completed),
-            "nr={nr}: Completed, never a ForwardOriginal host replay of a terminal"
+            "nr={nr}: Completed, never a ForwardOriginal host replay"
         );
         // `ExitDispatchHostWork` censuses raw `exit` declines only
-        // (`LifecycleWorkCounters::declined`); `exit_group` has no bucket.
+        // (`LifecycleWorkCounters::declined`); the other calls have no bucket.
         assert_eq!(
             counters.lifecycle_declines
                 [carrick_el1_abi::LifecycleDecline::ExitDispatchHostWork as usize]
