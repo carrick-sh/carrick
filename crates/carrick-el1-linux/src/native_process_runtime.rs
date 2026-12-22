@@ -3300,6 +3300,17 @@ struct LosingMemberJoin {
     host_fallback: Option<carrick_core::terminal::ThreadTerminalIdentity>,
 }
 
+/// What the registry says about every member but a close's own caller. An exec
+/// waits for `Gone`; an exit has its own receipts and doesn't ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtherMembers {
+    /// Each has left: its row is gone, or the host returned its exact receipt
+    /// and the exec's own fold removes the row.
+    Gone,
+    /// At least one row is still its member's.
+    Registered,
+}
+
 enum PendingCloseAdmission<'a> {
     Exit(carrick_core::terminal::ProcessExitAdmission<'a, ThreadLifecyclePage>),
     Exec(carrick_core::terminal::ProcessExecAdmission<'a, ThreadLifecyclePage>),
@@ -3356,13 +3367,25 @@ impl<'a> PendingExit<'a> {
     /// why on its page for the census (park path only). Out of line: the
     /// verdict must not grow the bounded EL1 exit frame.
     #[inline(never)]
-    fn ready_or_record(&self, page: &ThreadLifecyclePage, is_owner: bool) -> bool {
+    fn ready_or_record(
+        &self,
+        page: &ThreadLifecyclePage,
+        others: OtherMembers,
+        is_owner: bool,
+    ) -> bool {
         let verdict = self.readiness(page);
         let ready = self
             .custody
             .as_ref()
             .zip(verdict.as_ref().and_then(|result| result.as_ref().ok()))
-            .is_some_and(|(custody, receipts)| custody.can_settle(page, receipts));
+            .is_some_and(|(custody, receipts)| match &self.operation {
+                PendingCloseOperation::Exit { .. } => custody.can_settle(page, receipts),
+                // A sibling leaves the lifecycle counts before its row goes,
+                // so the counts alone would let the exec run too early (#4373).
+                PendingCloseOperation::Exec(_) => {
+                    others == OtherMembers::Gone && custody.exec_counts_drained(page, receipts)
+                }
+            });
         if !ready
             && is_owner
             && let Some(verdict) = verdict
@@ -3750,6 +3773,7 @@ impl<'a> PendingTable<'a> {
         &mut self,
         key: &TaskKey,
         page: &ThreadLifecyclePage,
+        alone: &SoleNativeMember,
     ) -> Option<(
         PendingExecAdoption<'a>,
         carrick_core::terminal::TerminalCustody<
@@ -3763,7 +3787,11 @@ impl<'a> PendingTable<'a> {
         let receipts = self.exit(key)?.completed_receipts(page)?;
         match self.take_row(&PendingKey::Exit(*key))? {
             PendingState::Exit(mut pending) => {
-                let custody = pending.custody.take()?.settle(page, receipts).ok()?;
+                let custody = pending
+                    .custody
+                    .take()?
+                    .settle_exec(page, receipts, alone)
+                    .ok()?;
                 match pending.operation {
                     PendingCloseOperation::Exec(exec) => Some((exec, custody)),
                     PendingCloseOperation::Exit { .. } => None,
@@ -4291,6 +4319,49 @@ struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
     folded: fold_marker::RingFoldMarkers,
 }
 
+/// The registry's proof that an exec's caller is its process's only member.
+type SoleNativeMember =
+    carrick_core::terminal::SoleMember<NativeRegistryRingBrand, NativeExecutionKey>;
+
+impl<M: Clone, C: ProcessContext> NativeOwnerMember<'_, M, C> {
+    /// Whether the host returned this exact member's retirement receipt: the
+    /// thread is out of the kernel and the runtime, and only its row is left.
+    fn host_receipt_returned(&self, page: &ThreadLifecyclePage) -> bool {
+        self.control.host_retirement().is_some_and(|receipt| {
+            member_host_identity(page, self.control.control())
+                .is_ok_and(|birth| receipt.acknowledges(birth))
+        })
+    }
+}
+
+impl<M: Clone, C: ProcessContext> NativeRegistryState<'_, M, C> {
+    /// Whether every member of `process` but `caller` has left.
+    fn others(
+        &self,
+        carrier: usize,
+        process: TaskKey,
+        caller: &ThreadControlSlot,
+        page: &ThreadLifecyclePage,
+    ) -> OtherMembers {
+        let gone = self
+            .by_process
+            .get(&(carrier, process))
+            .is_some_and(|(_, keys)| {
+                keys.iter().all(|key| {
+                    self.members.get(key).is_some_and(|member| {
+                        core::ptr::eq(member.control.control(), caller)
+                            || member.host_receipt_returned(page)
+                    })
+                })
+            });
+        if gone {
+            OtherMembers::Gone
+        } else {
+            OtherMembers::Registered
+        }
+    }
+}
+
 /// The admitted owner kind of a thread's group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeThreadGroupOwner {
@@ -4361,9 +4432,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             .iter()
             .filter_map(|key| {
                 let member = state.members.get(key)?;
-                let receipt = member.control.host_retirement()?;
-                let birth = member_host_identity(page, member.control.control()).ok()?;
-                receipt.acknowledges(birth).then_some((
+                member.host_receipt_returned(page).then_some((
                     *key,
                     member.record,
                     member.control.visible_tid(),
@@ -4490,6 +4559,32 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .record(fold_marker::RingFoldMarker::of(process, record_key), lane);
         }
         wakes
+    }
+
+    /// Prove that `record` is `process`'s only member, in the registry's
+    /// indexes and in the graph. Its exec has waited until every other member
+    /// left and folded their receipts, so `None` is an index fault.
+    fn sole_member(
+        &self,
+        runtime: &NativeProcessRuntime<'a, M, C>,
+        process: TaskKey,
+        record: RecordRef,
+    ) -> Option<SoleNativeMember> {
+        let state = self.state.lock();
+        let caller = *state.records.get(&Self::record_key(runtime.zone, record))?;
+        let carrier = core::ptr::from_ref(runtime.zone).addr();
+        let (_, filed) = state.by_process.get(&(carrier, process))?;
+        let graph = runtime.graph.lock();
+        let members = &graph.owner.task(process).ok()?.native().resources().members;
+        if members.len() != 1 || members[0].record != record {
+            return None;
+        }
+        carrick_core::terminal::SoleMember::prove(
+            &NativeRegistryRingSeal(()),
+            process,
+            filed,
+            caller,
+        )
     }
 
     /// Entry-less members that owe a host receipt, each with the exact birth
@@ -11762,8 +11857,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         self.current
             .linux
             .mark_native_terminal_work(self.source.slot);
-        self.lifecycle_admission_settled()
-            .map_err(|_| NativeFailure::Quarantined)?;
         self.handoff = Some(receipt);
         Ok(LifecycleOutcome::Transferred {
             progress: carrick_core::Served::Idle,
@@ -12098,7 +12191,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let pending = graph.pending.exit(&self.key);
             let is_owner = pending
                 .is_some_and(|pending| core::ptr::eq(pending.caller.control(), self.control));
-            let ready = pending.is_some_and(|pending| pending.ready_or_record(page, is_owner));
+            // Only an exit parks here: an exec's caller parks in
+            // `park_exec_closing`, which reads the registry.
+            let ready = pending.is_some_and(|pending| {
+                pending.ready_or_record(page, OtherMembers::Registered, is_owner)
+            });
             (is_owner, ready)
         };
         if !is_owner {
@@ -12133,12 +12230,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         .linux
                         .mark_native_terminal_work(self.source.slot);
                     self.retire_thread_identity(self.calling_tid);
-                    // Wake a closing exec owner waiting for this entryless
-                    // member to drain (`into_verdict` only notifies when
-                    // `page.live() == 0`, while exec keeps its caller live,
-                    // #3435).
-                    self.lifecycle_admission_settled()
-                        .map_err(|_| NativeFailure::Quarantined)?;
                     self.handoff = Some(receipt);
                     return Ok(Some(LifecycleOutcome::Transferred {
                         progress: carrick_core::Served::Idle,
@@ -15350,39 +15441,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         self.control.request_host_exit();
         true
     }
+    /// Something a pending close may be waiting for has happened: a row was
+    /// removed or a birth claim given back. Check the close again and, if that
+    /// was the last thing it waited for, wake its owner.
     fn lifecycle_admission_settled(&mut self) -> Result<(), i64> {
-        let wake = {
-            let mut graph = self.runtime.graph.lock();
-            if graph.pending.has_exit(&self.key) {
-                let resources = graph
-                    .owner
-                    .task_mut(self.key)
-                    .map_err(|_| NativeFailure::Stale.errno())?
-                    .native_mut()
-                    .resources_mut();
-                thread_stock::drain_closed(resources).map_err(|error| error.errno())?;
-                let page = graph
-                    .owner
-                    .task(self.key)
-                    .map_err(|_| NativeFailure::Quarantined)
-                    .map(|row| row.native().resources().page);
-                page.map(|page| {
-                    let ready = graph
-                        .pending
-                        .exit(&self.key)
-                        .is_some_and(|pending| pending.ready_or_record(page, false));
-                    if ready {
-                        graph
-                            .pending
-                            .exit_mut(&self.key)
-                            .and_then(|pending| pending.wake.take())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                Ok(None)
-            }
+        // A close that starts after this look sees what already happened.
+        let closing = self.runtime.graph.lock().pending.has_exit(&self.key);
+        let wake = if closing {
+            self.take_settled_close_wake()
+        } else {
+            Ok(None)
         };
         // Graph ownership is released before acquiring any scheduler bucket.
         let published = wake.and_then(|wake| {
@@ -15630,12 +15698,61 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Reuse follows clear-child-tid publication and its wake. Replenishing
         // stock may drop the final namespace claim, so it belongs after both.
         self.retire_thread_identity(tid);
-        if identity.entry().is_none() && self.lifecycle_admission_settled().is_err() {
+    }
+
+    /// The pending close's one wake, if nothing is left for it to wait for.
+    #[inline(never)]
+    fn take_settled_close_wake(&mut self) -> Result<Option<ExitWakeCustody>, NativeFailure> {
+        // Lock order: registry, then graph.
+        let rows = self
+            .runtime
+            .registry
+            .get()
+            .map(|registry| registry.state.lock());
+        let mut graph = self.runtime.graph.lock();
+        if !graph.pending.has_exit(&self.key) {
+            return Ok(None);
+        }
+        let resources = graph
+            .owner
+            .task_mut(self.key)
+            .map_err(|_| NativeFailure::Stale)?
+            .native_mut()
+            .resources_mut();
+        thread_stock::drain_closed(resources)?;
+        let page = resources.page;
+        let ready = graph.pending.exit(&self.key).is_some_and(|pending| {
+            let others = rows.as_ref().map_or(OtherMembers::Registered, |rows| {
+                rows.others(
+                    core::ptr::from_ref(self.runtime.zone).addr(),
+                    self.key,
+                    pending.caller.control(),
+                    page,
+                )
+            });
+            pending.ready_or_record(page, others, false)
+        });
+        if !ready {
+            return Ok(None);
+        }
+        Ok(graph
+            .pending
+            .exit_mut(&self.key)
+            .and_then(|pending| pending.wake.take()))
+    }
+
+    /// Take this thread out of its process. Its registry row goes last, and
+    /// that is the event a pending exec waits for, so the check that wakes the
+    /// exec lives here, where every lane's removal passes (#4372).
+    fn retire_thread_identity(&mut self, tid: u32) {
+        self.remove_thread_identity(tid);
+        if self.lifecycle_admission_settled().is_err() {
             self.run_failure = Some(NativeFailure::Quarantined.run_failure_reason().at_caller());
         }
     }
 
-    fn retire_thread_identity(&mut self, tid: u32) {
+    #[inline(never)]
+    fn remove_thread_identity(&mut self, tid: u32) {
         self.discard_rerun_answers();
         let mut graph = self.runtime.graph.lock();
         let mut retired = Vec::new();

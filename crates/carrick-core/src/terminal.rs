@@ -467,6 +467,49 @@ where
     }
 }
 
+/// Proof that a process's registry files one row, its exec caller's: every
+/// other thread has left. The lifecycle counts can't say this, because a
+/// thread leaves them before its row goes. An exec settles on this proof and
+/// on nothing weaker (#4372, #4373), and takes the caller's row key from it
+/// instead of counting members again.
+///
+/// Only the registry that holds the brand's seal can make one:
+///
+/// ```compile_fail,E0308
+/// use carrick_core::terminal::{RingRegistryBrand, SoleMember};
+/// struct Foreign;
+/// struct Other;
+/// impl RingRegistryBrand for Foreign { type Seal = (); }
+/// impl RingRegistryBrand for Other { type Seal = u8; }
+/// # fn probe(process: carrick_sched_core::process::TaskKey) {
+/// let _ = SoleMember::<Foreign, u64>::prove(&0_u8, process, &[1], 1);
+/// # }
+/// ```
+#[must_use = "settle the exec with this proof"]
+pub struct SoleMember<O: RingRegistryBrand, K> {
+    process: TaskKey,
+    caller: K,
+    brand: PhantomData<fn() -> O>,
+}
+
+impl<O: RingRegistryBrand, K: Copy + Eq> SoleMember<O, K> {
+    /// `filed` is every row key the registry holds for `process`, read under
+    /// its write guard after the process's gate closed: nobody can join, so
+    /// the proof stays true until the exec reopens the gate.
+    pub fn prove(_seal: &O::Seal, process: TaskKey, filed: &[K], caller: K) -> Option<Self> {
+        (filed == [caller]).then_some(Self {
+            process,
+            caller,
+            brand: PhantomData,
+        })
+    }
+
+    /// The caller's own row.
+    pub fn caller(&self) -> K {
+        self.caller
+    }
+}
+
 /// Consume the exact three registry indexes in neutral code, then issue the
 /// branded ring proof from the removed row's unique registration token.
 #[allow(clippy::too_many_arguments)]
@@ -1352,14 +1395,27 @@ impl TerminalCustody<Process, Closing> {
     ) -> Result<CompletedMemberReceipts, ReadinessFailure> {
         observe_members_verdict(self.identity, page, members, pool, host, &[])
     }
+    /// Whether an exit may settle: no thread is live and no claim is out.
     pub fn can_settle(&self, page: &impl Lifecycle, receipts: &CompletedMemberReceipts) -> bool {
         self.identity == receipts.process
-            && if self.identity.disposition == ProcessCloseDisposition::Exec {
-                // Exec retains its caller and prepared service through adopt.
-                page.live() == 1 && page.claimed_count() == 1
-            } else {
-                page.live() == 0 && page.claimed_count() == 0
-            }
+            && self.identity.disposition == ProcessCloseDisposition::Exit
+            && page.live() == 0
+            && page.claimed_count() == 0
+    }
+
+    /// Whether an exec's siblings are out of the lifecycle counts: what is
+    /// left is the caller's live unit and the claim of the prepared service it
+    /// keeps through adoption. Needed for [`Self::settle_exec`], never enough:
+    /// a thread leaves these counts before it leaves the registry.
+    pub fn exec_counts_drained(
+        &self,
+        page: &impl Lifecycle,
+        receipts: &CompletedMemberReceipts,
+    ) -> bool {
+        self.identity == receipts.process
+            && self.identity.disposition == ProcessCloseDisposition::Exec
+            && page.live() == 1
+            && page.claimed_count() == 1
     }
 
     pub fn settle(
@@ -1368,6 +1424,23 @@ impl TerminalCustody<Process, Closing> {
         receipts: CompletedMemberReceipts,
     ) -> Result<TerminalCustody<Process, Settled>, Self> {
         if !self.can_settle(page, &receipts) {
+            return Err(self);
+        }
+        Ok(TerminalCustody {
+            identity: self.identity,
+            phase: PhantomData,
+        })
+    }
+
+    /// Settle an exec whose caller the registry proved to be the process's
+    /// only member.
+    pub fn settle_exec<O: RingRegistryBrand, K>(
+        self,
+        page: &impl Lifecycle,
+        receipts: CompletedMemberReceipts,
+        alone: &SoleMember<O, K>,
+    ) -> Result<TerminalCustody<Process, Settled>, Self> {
+        if alone.process != self.identity.task || !self.exec_counts_drained(page, &receipts) {
             return Err(self);
         }
         Ok(TerminalCustody {
@@ -1979,6 +2052,15 @@ mod tests {
         .unwrap()
     }
 
+    struct ExecRegistry;
+    impl RingRegistryBrand for ExecRegistry {
+        type Seal = ();
+    }
+
+    fn sole(process: TaskKey, filed: &[u64], caller: u64) -> Option<SoleMember<ExecRegistry, u64>> {
+        SoleMember::prove(&(), process, filed, caller)
+    }
+
     #[test]
     fn ring_registry_receipt_requires_exact_removal_and_birth() {
         use crate::lifecycle::{MemberControl, MemberExitCustody};
@@ -2352,9 +2434,63 @@ mod tests {
             panic!("process closing must own cancellation");
         };
         let receipts = closing.observe_members(&page, &members, &[], &[]).unwrap();
-        assert!(closing.can_settle(&page, &receipts));
+        assert!(closing.exec_counts_drained(&page, &receipts));
+        assert!(
+            !closing.can_settle(&page, &receipts),
+            "only the registry's proof settles an exec"
+        );
         service.acknowledge(|_| ());
-        assert!(!closing.can_settle(&page, &receipts));
+        assert!(!closing.exec_counts_drained(&page, &receipts));
+    }
+
+    /// A thread leaves the lifecycle counts before its registry row goes. In
+    /// that window the counts say the exec's caller is alone and the registry
+    /// still files two rows: there is no proof, so the exec can't settle
+    /// (#4373). A proof about another process settles nothing either.
+    #[test]
+    fn an_exec_settles_only_on_its_own_registrys_sole_member_proof() {
+        let page = Page {
+            terminal: ProcessExitCustody::new(),
+            gate: AtomicU32::new(0),
+            live: AtomicU64::new(1),
+        };
+        let task = |id, serial| TaskKey {
+            id: TaskId::from_registry_allocation(NonZeroI32::new(id).unwrap()),
+            serial: TaskSerial::from_raw_u64(serial).unwrap(),
+        };
+        let (this, other) = (task(46, 16), task(47, 17));
+        let address = AddressContext {
+            root: RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(0x15000)).unwrap(),
+            mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(8).unwrap()),
+            generation: carrick_guest_arch::ContextGeneration::new(NonZeroU64::new(9).unwrap()),
+        };
+        let _service = NativeServiceClaim::acquire(&page).unwrap();
+        let closing = TerminalCustody::<Process, Live>::begin_exec(
+            TerminalCustody::<Process, Live>::close_exec_admission(&page),
+            this,
+            address,
+        );
+        let RetirementVerdict::CancelMembers { members, .. } =
+            closing.cancel_members(Vec::new(), Vec::new())
+        else {
+            panic!("exec close must own its member set");
+        };
+        let receipts = || closing.observe_members(&page, &members, &[], &[]).unwrap();
+        assert!(closing.exec_counts_drained(&page, &receipts()));
+
+        assert!(sole(this, &[7, 8], 7).is_none(), "a second row is filed");
+        assert!(sole(this, &[8], 7).is_none(), "the caller's row is not");
+        assert!(sole(this, &[], 7).is_none());
+        let alone = sole(this, &[7], 7).unwrap();
+        assert_eq!(alone.caller(), 7);
+
+        let foreign = sole(other, &[7], 7).unwrap();
+        let foreign_receipts = receipts();
+        let own_receipts = receipts();
+        let Err(closing) = closing.settle_exec(&page, foreign_receipts, &foreign) else {
+            panic!("another process's proof must not settle this exec");
+        };
+        assert!(closing.settle_exec(&page, own_receipts, &alone).is_ok());
     }
 
     #[test]
@@ -2385,7 +2521,8 @@ mod tests {
             panic!("exec close must own its member set");
         };
         let receipts = closing.observe_members(&page, &members, &[], &[]).unwrap();
-        let Ok(settled) = closing.settle(&page, receipts) else {
+        let Ok(settled) = closing.settle_exec(&page, receipts, &sole(task, &[7], 7).unwrap())
+        else {
             panic!("completed exec drain must settle");
         };
         service.acknowledge(|_| ());
@@ -2421,7 +2558,8 @@ mod tests {
             panic!("exec close must own its member set");
         };
         let receipts = closing.observe_members(&page, &members, &[], &[]).unwrap();
-        let Ok(settled) = closing.settle(&page, receipts) else {
+        let Ok(settled) = closing.settle_exec(&page, receipts, &sole(task, &[7], 7).unwrap())
+        else {
             panic!("completed exec drain must settle");
         };
         service.acknowledge(|_| ());
