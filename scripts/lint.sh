@@ -29,9 +29,10 @@ for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat
     cargo clippy --locked --no-deps --target "$1" -p carrick-wire -p carrick-sync -p carrick-arch -- $guest
     # A CPU's own tables are indexed by what the CPU says.
     cargo clippy --locked --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
-    # 1.1b adds:  -p carrick-mem -- $guest -W clippy::disallowed_types     and 1.3d adds carrick-kernel to it.
+    # T3 adds:  -p carrick-mem -- $guest -W clippy::disallowed_types     and T4 adds carrick-kernel to it.
     cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
-# 1.4 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
-#            -W clippy::print_stdout -W clippy::print_stderr
+# T5 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
+#           -W clippy::print_stdout -W clippy::print_stderr
+# 1.3a adds:  --exclude carrick-model     to the second line, because it is a test's harness.
