@@ -2097,24 +2097,45 @@ fn x86_kvm_closure_gates_pr_surfaces_and_ci_ok_refuses_failures() {
         }),
         "x86-kvm-tests must invoke `just test-kvm`"
     );
-    // The hosted runner has no instruction counter (#4336), so it leaves out
-    // the counting tests by name. The Willow lane must never do the same.
-    let hosted_lane = kvm_steps
-        .iter()
-        .find(|s| {
-            s["run"]
-                .as_str()
-                .is_some_and(|r| r.contains("just test-kvm"))
-        })
-        .unwrap();
-    assert_eq!(
-        hosted_lane["env"]["CARRICK_KVM_COUNTER_TESTS"].as_str(),
-        Some("0")
+    // Hosted runners have no instruction counter (#4336), so both hosted lanes
+    // leave out the counting tests by name. The Willow lane must never do so.
+    let step_running = |job: &yaml_rust2::Yaml, command: &str| {
+        job["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|s| s["run"].as_str().is_some_and(|r| r.contains(command)))
+            .unwrap_or_else(|| panic!("no step runs `{command}`"))
+            .clone()
+    };
+    let parse = |text: &str| yaml_rust2::YamlLoader::load_from_str(text).unwrap()[0].clone();
+    let dispatch = parse(include_str!(
+        "../../../.github/workflows/x86-kvm-dispatch.yml"
+    ));
+    for job in [kvm_job, &dispatch["jobs"]["x86-kvm"]] {
+        assert_eq!(
+            step_running(job, "just test-kvm")["env"]["CARRICK_KVM_COUNTER_TESTS"].as_str(),
+            Some("0")
+        );
+    }
+    let kernel_runtime = include_str!("../../../.github/workflows/kernel-runtime.yml");
+    assert!(
+        !kernel_runtime.contains("CARRICK_KVM_COUNTER_TESTS"),
+        "the Willow KVM lane is the only one that counts instructions"
+    );
+    // Counting the kernel's instructions needs 1 or lower. The clone template
+    // sets it and the Willow lane refuses a clone that has more.
+    let willow = &parse(kernel_runtime)["jobs"]["kvm-tests-willow"];
+    let verify = step_running(willow, "/proc/sys/kernel/perf_event_paranoid");
+    let verify = verify["run"].as_str().unwrap();
+    assert!(
+        verify.contains("if (( paranoid > 1 )); then") && verify.contains("exit 1"),
+        "{verify}"
     );
     assert!(
-        !include_str!("../../../.github/workflows/kernel-runtime.yml")
-            .contains("CARRICK_KVM_COUNTER_TESTS"),
-        "the Willow KVM lane is the only one that counts instructions"
+        include_str!("../../../scripts/ci/build-template-debian.sh")
+            .contains("'kernel.perf_event_paranoid = 1' > /etc/sysctl.d/"),
+        "the KVM clone template must let the lane count the kernel's instructions"
     );
     let ci_ok_needs = jobs["ci-ok"]["needs"].as_vec().unwrap();
     assert!(
