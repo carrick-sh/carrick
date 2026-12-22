@@ -21,7 +21,7 @@ mod overhead_budget;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
-use overhead_budget::{OverheadBudget, PaceProbe, Phase, RunTiming};
+use overhead_budget::{InstructionCounter, Moment, OverheadBudget, PaceProbe, Phase, RunTiming};
 
 /// Mark every descriptor >= 3 `FD_CLOEXEC` in the forked child so `execve`
 /// leaves only standard descriptors (0, 1, 2) open.
@@ -7764,11 +7764,15 @@ fn run_mounted_binary_timed(
         &[],
         dir.path(),
     );
+    let counter = std::sync::Arc::new(std::sync::Mutex::new(InstructionCounter::for_next_exec()));
     let probe = PaceProbe::start();
     let mut child = command
         .spawn()
         .expect("run mounted x86 Linux binary through carrick");
-    let lines = probe.time_lines(child.stdout.take().expect("piped mounted run stdout"));
+    let lines = probe.time_lines(
+        &counter,
+        child.stdout.take().expect("piped mounted run stdout"),
+    );
     let mut stderr = child.stderr.take().expect("piped mounted run stderr");
     let err = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -7784,7 +7788,10 @@ fn run_mounted_binary_timed(
             ),
         };
     }
-    let end_ms = probe.elapsed_ms();
+    let end = Moment {
+        at_ms: probe.elapsed_ms(),
+        executed: counter.lock().unwrap().read(),
+    };
     let pace = probe.finish();
     let stdout = lines.bytes.join().unwrap().unwrap();
     let stderr = err.join().unwrap().unwrap();
@@ -7794,14 +7801,7 @@ fn run_mounted_binary_timed(
         stderr,
     };
     let markers = std::mem::take(&mut *lines.markers.lock().unwrap());
-    (
-        output,
-        Some(RunTiming {
-            end_ms,
-            markers,
-            pace,
-        }),
-    )
+    (output, Some(RunTiming { end, markers, pace }))
 }
 
 /// A spawned mounted run whose stdout and stderr drain concurrently, so a
@@ -9345,9 +9345,10 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// receive timeout, a poll timeout or the other process's later write, so
 /// a lost wake prints a wrong line against the oracle instead of hanging.
 ///
-/// The run is also held to an overhead budget (#3642): its wall time beyond the
-/// 3.5 s the fixture sleeps by design, with the load on the host divided out.
-/// The contract `kernel.x86.socket-wake-overhead` records what it can catch.
+/// The run is also held to an overhead budget (#3642): the instructions each
+/// part of it executes, and its wall time beyond the 3.5 s the fixture sleeps by
+/// design. The contract `kernel.x86.socket-wake-overhead` records how the
+/// budgets were set and what they can catch.
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
     const BUDGET: OverheadBudget = OverheadBudget {
@@ -9357,28 +9358,38 @@ fn mounted_static_x86_child_socket_wake_matches_native() {
                 name: "boot_and_connect",
                 ends_at: Some("child.connect"),
                 designed_sleep_ms: 200.0,
+                user_budget_m: 400.0,
+                kernel_budget_m: 90.0,
             },
             Phase {
                 name: "rows_b_a_c_d",
                 ends_at: Some("child.d.write"),
                 // 200 (a), 200 (c), 200 + 800 (d).
                 designed_sleep_ms: 1400.0,
+                user_budget_m: 60.0,
+                kernel_budget_m: 25.0,
             },
             Phase {
                 name: "fill_row_f",
                 ends_at: Some("child.f.filled"),
                 designed_sleep_ms: 0.0,
+                user_budget_m: 550.0,
+                kernel_budget_m: 280.0,
             },
             Phase {
                 name: "rows_f_e_g_h",
                 ends_at: Some("child.h.send"),
                 // 300 (f), 300 + 200 + 300 (e), 400 (g), 400 (h).
                 designed_sleep_ms: 1900.0,
+                user_budget_m: 75.0,
+                kernel_budget_m: 50.0,
             },
             Phase {
                 name: "exit_and_census",
                 ends_at: None,
                 designed_sleep_ms: 0.0,
+                user_budget_m: 60.0,
+                kernel_budget_m: 40.0,
             },
         ],
         // What the 5 s cap this replaces left beyond the sleeps.

@@ -135,6 +135,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 wait-timeout = "0.2.1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Counts a child's instructions for the #3642 overhead gate.
+perf-event = "0.4.9"
+
 # Arch-scoped for the same reason as carrick-runtime's copies: bhyve and NVMM
 # are x86_64-only VMMs whose own crate-level gates key on `target_os` alone, so
 # an OS-only dependency edge would drag libvmmapi / -lnvmm and the x86 engine
