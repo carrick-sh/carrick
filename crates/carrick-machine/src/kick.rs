@@ -106,6 +106,10 @@ impl<T: Copy + Send + 'static> Kick<T> {
     pub fn stop_listening(&self) {
         *self.entry() = None;
         let id = Arc::as_ptr(&self.entry) as usize;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a thread that is ending may have dropped the list already"
+        )]
         let _ = REGISTERED.try_with(|reg| reg.borrow_mut().0.retain(|slot| slot.id() != id));
     }
 }

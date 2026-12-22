@@ -187,7 +187,7 @@ impl Space {
             let entry = &entries(table)[part(level)];
             table = match Pte::decode(entry.load(Acquire)) {
                 Entry::Table(next) => next,
-                _ => {
+                Entry::Absent | Entry::Page(..) => {
                     let next = new_frame();
                     entry.store(Pte::encode(Entry::Table(next)), Release);
                     next
@@ -224,7 +224,7 @@ impl Space {
         while left.peek().is_some() {
             let page = match Pte::decode(self.entry(user(to)).load(Acquire)) {
                 Entry::Page(page, _) => page,
-                _ => new_frame(),
+                Entry::Absent | Entry::Table(_) => new_frame(),
             };
             let (start, skip) = (to, to as usize % PAGE);
             for &byte in left.by_ref().take(PAGE - skip) {
@@ -252,12 +252,11 @@ pub fn user(at: u64) -> UserVa {
 /// Runs user code until a non-`Pending` trap arrives (boot leaves `CpuHead::HOST` set on x86-64).
 pub fn enter_user(regs: &mut Regs) -> Trap {
     loop {
-        match A::enter_user(regs) {
-            Trap::Pending => {
-                A::cpu().pending.swap(0, SeqCst);
-            }
-            other => return other,
+        let trap = A::enter_user(regs);
+        if trap != Trap::Pending {
+            return trap;
         }
+        A::cpu().pending.swap(0, SeqCst);
     }
 }
 

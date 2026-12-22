@@ -76,18 +76,18 @@ impl Backend for Hvf {
         HvfCpu::new(self.clone(), seat, entry).map_err(CpuError)
     }
     fn interrupt(&self, cpu: CpuId) {
-        let place = self.check_cpu(cpu);
+        self.kick_of(cpu); // there is one
         // SAFETY: any thread may call it. An interrupt sent before the guest enables its
         // controller is dropped (measured 0 taken on M4, matching `Backend::interrupt`).
-        let raised = check(unsafe { hv_gic_set_spi(HOST_INTERRUPT + place as u32, true) });
+        let raised = check(unsafe { hv_gic_set_spi(HOST_INTERRUPT + cpu.0, true) });
         debug_assert!(raised.is_ok(), "{raised:?}");
     }
     fn kick(&self, cpu: CpuId) {
-        let place = self.check_cpu(cpu);
+        let kick = self.kick_of(cpu);
         // Capture the return value while `Kick` holds the lock, then check after releasing it so a
         // failure never poisons the lock.
         let mut sent = 0;
-        self.kicks[place].send(|handle| {
+        kick.send(|handle| {
             // SAFETY: holding the lock keeps `Drop` from calling `hv_vcpu_destroy` while
             // `hv_vcpus_exit` runs, and the thread-exit guard clears leaked handles.
             sent = unsafe { hv_vcpus_exit(&handle, 1) };
@@ -97,15 +97,14 @@ impl Backend for Hvf {
     }
 }
 impl Hvf {
-    fn check_cpu(&self, cpu: CpuId) -> usize {
-        let place = cpu.0 as usize;
-        assert!(
-            place < self.kicks.len(),
-            "CPU {} does not exist (machine has {} CPUs)",
-            cpu.0,
-            self.kicks.len()
-        );
-        place
+    pub(crate) fn kick_of(&self, cpu: CpuId) -> &Kick<hv_vcpu_t> {
+        self.kicks.get(cpu.0 as usize).unwrap_or_else(|| {
+            panic!(
+                "CPU {} does not exist (machine has {} CPUs)",
+                cpu.0,
+                self.kicks.len()
+            )
+        })
     }
 }
 
@@ -162,8 +161,9 @@ unsafe fn show(
     more: hv_memory_flags_t,
 ) -> io::Result<()> {
     let may = HV_MEMORY_READ | HV_MEMORY_EXEC | more;
+    let len = usize::try_from(len).map_err(io::Error::other)?;
     // SAFETY: the caller's promise.
-    check(unsafe { hv_vm_map(memory.as_ptr().cast(), at.0, len as usize, may) })
+    check(unsafe { hv_vm_map(memory.as_ptr().cast(), at.0, len, may) })
 }
 
 /// Maps the hypervisor's creation errors to ours, before falling back to [`CreateError::Host`].
@@ -185,10 +185,13 @@ fn check_gic(cpus: u32) -> Result<(), CreateError> {
     create_error(unsafe { hv_gic_get_spi_interrupt_range(&mut spi_base, &mut spi_count) })?;
     let (mut dist_size, mut dist_align) = (0usize, 0usize);
     let (mut redist_size, mut redist_align) = (0usize, 0usize);
-    // SAFETY: each writes one `usize`.
+    // SAFETY: writes one `usize`.
     create_error(unsafe { hv_gic_get_distributor_size(&mut dist_size) })?;
+    // SAFETY: as above.
     create_error(unsafe { hv_gic_get_distributor_base_alignment(&mut dist_align) })?;
+    // SAFETY: as above.
     create_error(unsafe { hv_gic_get_redistributor_region_size(&mut redist_size) })?;
+    // SAFETY: as above.
     create_error(unsafe { hv_gic_get_redistributor_base_alignment(&mut redist_align) })?;
     gic_fits(
         cpus,
@@ -240,7 +243,7 @@ fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, Creat
     Ok(answer)
 }
 /// The guest reads the same counter as this process, which macOS calls Mach time.
-#[allow(deprecated, reason = "the replacement is one more crate, for one call")]
+#[expect(deprecated, reason = "the replacement is one more crate, for one call")]
 fn counter_hz() -> NonZeroU64 {
     let mut tick = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: it writes the length of a tick, in nanoseconds.

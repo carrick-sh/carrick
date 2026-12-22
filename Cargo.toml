@@ -23,11 +23,45 @@ carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 
+# Code that only a planted mistake switches on.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
+
+# DESIGN.md 3.1 says what each is for. CI turns every warning into an error.
 [workspace.lints.clippy]
 # A crate denies this once its piece has landed.
 todo = "warn"
-# `clippy.toml` lists the types. The crates that may not use them warn on it.
+# `clippy.toml` lists the types. `scripts/lint.sh` turns it on for the crates that may not use them.
 disallowed_types = "allow"
+# Bytes.
+indexing_slicing = "warn"
+# Numbers.
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+# Stops, cases and results.
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+# Unsafe code, and values that must be spent.
+undocumented_unsafe_blocks = "warn"
+mem_forget = "warn"
+# Bools that change places.
+fn_params_excessive_bools = "warn"
+# Hiding a finding.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+ignore_without_reason = "warn"
+
+# A number that wraps stops the program, in the product too.
+[profile.release]
+overflow-checks = true
+
+# The ladder's own kernel: as fast as the product, and it stops when something that must be spent is dropped.
+[profile.checked]
+inherits = "release"
+debug-assertions = true
 
 # The model of `carrick-sync` runs for minutes, so its tests are worth optimising.
 [profile.dev.package.loom]

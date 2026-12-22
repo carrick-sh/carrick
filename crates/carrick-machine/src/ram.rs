@@ -10,16 +10,16 @@ use std::{
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
-const BLOCK: u64 = 2 << 20;
+const BLOCK: usize = 2 << 20;
 fn whole_blocks(n: u64) -> bool {
-    n.is_multiple_of(BLOCK)
+    n.is_multiple_of(BLOCK as u64)
 }
 
 /// Where every machine's RAM starts. The interrupt controllers are below.
 pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
 pub fn most_ram(reach: u64) -> u64 {
-    reach.saturating_sub(RAM_BASE.0 + BLOCK)
+    reach.saturating_sub(RAM_BASE.0 + BLOCK as u64)
 }
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
@@ -27,7 +27,7 @@ pub fn most_ram(reach: u64) -> u64 {
 pub struct GuestRam {
     host: NonNull<u8>,
     base: Gpa,
-    len: u64,
+    len: usize,
 }
 // SAFETY: a plain mapping, which it owns. All access goes through `Racy`.
 unsafe impl Send for GuestRam {}
@@ -44,34 +44,37 @@ impl GuestRam {
         if len == 0 || !fits || !whole_blocks(base.0) || !whole_blocks(len) {
             return Err(CreateError::Host(io::ErrorKind::InvalidInput.into()));
         }
-        let host = reserve(len as usize).map_err(CreateError::Host)?;
+        let len = usize::try_from(len).map_err(|e| CreateError::Host(io::Error::other(e)))?;
+        let host = reserve(len).map_err(CreateError::Host)?;
         let ram = GuestRam { host, base, len };
         keep_from_children(&ram).map_err(CreateError::Host)?;
         Ok(ram)
     }
     /// For the hypervisor. Whoever hands it over keeps the `GuestRam` for as long.
     pub fn mapping(&self) -> (NonNull<u8>, u64) {
-        (self.host, self.len)
+        (self.host, self.len as u64)
     }
     pub fn base(&self) -> Gpa {
         self.base
     }
     pub fn len(&self) -> u64 {
-        self.len
+        self.len as u64
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
     /// One check, and the answer can't go stale.
     pub fn bytes(&self, at: Gpa, len: u64) -> Result<Racy<'_>, OutsideRam> {
-        let skip = at.0.checked_sub(self.base.0).ok_or(OutsideRam)?;
+        let size = |n: u64| usize::try_from(n).map_err(|_| OutsideRam);
+        let skip = size(at.0.checked_sub(self.base.0).ok_or(OutsideRam)?)?;
         let left = self.len.checked_sub(skip).ok_or(OutsideRam)?;
+        let len = size(len)?;
         if len > left {
             return Err(OutsideRam);
         }
         // SAFETY: inside the mapping, which lives as long as `self`. Nothing makes a reference to
         // its bytes.
-        Ok(unsafe { Racy::new(self.host.add(skip as usize), len as usize) })
+        Ok(unsafe { Racy::new(self.host.add(skip), len) })
     }
     /// Call it after every write. The soft engine (1.7) learns what changed.
     pub fn wrote(&self, at: Gpa, len: u64) {
@@ -87,22 +90,21 @@ impl GuestRam {
 impl Drop for GuestRam {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `new`, and nobody can reach it any more.
-        unsafe { unmap(self.host.as_ptr(), self.len as usize) }
+        unsafe { unmap(self.host.as_ptr(), self.len) }
     }
 }
 
 /// `len` bytes of address space, aligned to a block and empty until touched.
 fn reserve(len: usize) -> io::Result<NonNull<u8>> {
-    let block = BLOCK as usize;
-    let whole = len.checked_add(block).ok_or(io::ErrorKind::OutOfMemory)?;
+    let whole = len.checked_add(BLOCK).ok_or(io::ErrorKind::OutOfMemory)?;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
     let start = map(whole, libc::PROT_READ | libc::PROT_WRITE, flags, -1)?;
-    let before = start.align_offset(block);
+    let before = start.align_offset(BLOCK);
     // SAFETY: gives back the ends of the mapping just made, and keeps the aligned middle.
     unsafe {
         let host = start.add(before);
         unmap(start.as_ptr(), before);
-        unmap(host.add(len).as_ptr(), block - before);
+        unmap(host.add(len).as_ptr(), BLOCK - before);
         Ok(host)
     }
 }
@@ -129,7 +131,7 @@ unsafe fn unmap(at: *mut u8, len: usize) {
 fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
     const VM_INHERIT_NONE: i32 = 2; // <mach/vm_inherit.h>
     // SAFETY: changes only what a child gets.
-    match unsafe { libc::minherit(ram.host.as_ptr().cast(), ram.len as usize, VM_INHERIT_NONE) } {
+    match unsafe { libc::minherit(ram.host.as_ptr().cast(), ram.len, VM_INHERIT_NONE) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
@@ -139,13 +141,17 @@ fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
 fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
     let advise = |what| {
         // SAFETY: neither piece of advice changes a byte.
-        match unsafe { libc::madvise(ram.host.as_ptr().cast(), ram.len as usize, what) } {
+        match unsafe { libc::madvise(ram.host.as_ptr().cast(), ram.len, what) } {
             0 => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
     };
     // Many hosts give large pages only on request. Without them, filling 2 MiB took 1.7 ms instead
-    // of 0.22 (#4400). A host that has none refuses, and works all the same.
+    // of 0.22 (#4400).
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a host that has none refuses, and works all the same"
+    )]
     let _ = advise(libc::MADV_HUGEPAGE);
     advise(libc::MADV_DONTFORK)
 }
@@ -159,7 +165,7 @@ fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
 /// harmless, because the mapping keeps the bytes.
 pub struct ImageFile {
     host: NonNull<u8>,
-    len: u64,
+    len: usize,
 }
 // SAFETY: a read-only mapping, which it owns.
 unsafe impl Send for ImageFile {}
@@ -175,19 +181,19 @@ impl ImageFile {
         // a read-only file is that on macOS (#4400). Nobody writes it, so it stays the host's one
         // copy of the file.
         let (protection, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
-        let host =
-            map(len as usize, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
+        let len = usize::try_from(len).map_err(|e| MapError::Host(io::Error::other(e)))?;
+        let host = map(len, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
         Ok(ImageFile { host, len })
     }
     /// For the hypervisor. Whoever hands it over keeps the `ImageFile` for as long.
     pub fn mapping(&self) -> (NonNull<u8>, u64) {
-        (self.host, self.len)
+        (self.host, self.len as u64)
     }
 }
 impl Drop for ImageFile {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `open`, and nobody can reach it any more.
-        unsafe { unmap(self.host.as_ptr(), self.len as usize) }
+        unsafe { unmap(self.host.as_ptr(), self.len) }
     }
 }
 
@@ -205,7 +211,7 @@ impl Images {
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {
         let base = RAM_BASE.0.saturating_add(ram);
         let left = reach.saturating_sub(base).min(Images::MOST);
-        let room = left - left % BLOCK;
+        let room = left - left % BLOCK as u64;
         if room == 0 {
             let what = "guest addresses for this much RAM and an image after it";
             return Err(CreateError::Lacks(what));
@@ -230,8 +236,8 @@ impl Images {
         map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
     ) -> Result<Gpa, MapError> {
         let mut mapped = (self.mapped.lock()).expect("a hypervisor call doesn't panic");
-        let used: u64 = mapped.iter().map(|image| image.len).sum();
-        if image.len > self.room - used {
+        let used: u64 = mapped.iter().map(|image| image.len as u64).sum();
+        if image.len as u64 > self.room - used {
             return Err(MapError::NoRoom);
         }
         let at = Gpa(self.base.0 + used);
