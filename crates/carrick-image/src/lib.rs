@@ -1844,6 +1844,65 @@ mod tests {
         assert_eq!(left[0].dir, library.join("kept/1"));
     }
 
+    /// An entry's directory can hold other images, under any name that is valid
+    /// in a repository, `config.json` included. Removing the entry must leave
+    /// them in the store, readable or not.
+    #[test]
+    fn removing_a_broken_entry_keeps_what_is_nested_in_it() {
+        // The name in the entry's directory, what it is, and whether that
+        // stops the removal.
+        type Nest = fn(&Path, &Path);
+        let real: Nest = |disk, place| std::fs::rename(disk, place).unwrap();
+        let link: Nest = |disk, place| std::os::unix::fs::symlink(disk, place).unwrap();
+        let dangling: Nest = |disk, place| {
+            std::os::unix::fs::symlink(disk.with_file_name("unmounted"), place).unwrap();
+        };
+        let cases = [
+            ("config.json", link, true),
+            ("config.json", dangling, true),
+            ("manifest.json", dangling, true),
+            ("carrick-image.json", dangling, true),
+            ("nested", real, false),
+            ("nested", link, false),
+            ("nested", dangling, false),
+            ("config.json", real, false),
+            ("manifest.json", real, false),
+        ];
+        for (index, (name, nest, refused)) in cases.into_iter().enumerate() {
+            let what = format!("case {index}, {name}");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let outside = tempfile::TempDir::new().unwrap();
+            let store = ImageStore::new(tmp.path());
+            fake_image(&store, "torn:1", "sha256:a", &[("sha256:0a", 10)]);
+            fake_image(&store, "other:1", "sha256:b", &[("sha256:0b", 20)]);
+            let library = tmp.path().join("images/docker.io/library");
+            let disk = outside.path().join("disk");
+            std::fs::rename(library.join("other"), &disk).unwrap();
+            let torn = library.join("torn/1");
+            std::fs::write(torn.join("carrick-image.json"), b"{").unwrap();
+            if name == "carrick-image.json" {
+                std::fs::remove_file(torn.join(name)).unwrap();
+            }
+            nest(&disk, &torn.join(name));
+            let before = tree(tmp.path());
+
+            let removed = store.remove_image_by_spec(&broken_id(&store, &torn));
+            assert!(torn.join(name).symlink_metadata().is_ok(), "{what}");
+            assert_eq!(removed.is_err(), refused, "{what}: {removed:?}");
+            if refused {
+                assert_eq!(tree(tmp.path()), before, "{what}");
+                let err = removed.unwrap_err().to_string();
+                assert!(err.contains(torn.join(name).to_str().unwrap()), "{err}");
+            } else {
+                assert!(removed.unwrap().is_some(), "{what}");
+                assert!(store.list_images().broken.iter().all(|e| e.dir != torn));
+            }
+            // With the disk missing, cleanup may not run at all.
+            let _ = store.gc_blobs();
+            assert!(store.blob_path("sha256:0b").unwrap().exists(), "{what}");
+        }
+    }
+
     /// A pull stores its layers before its summary. Cleanup must not delete a
     /// layer that arrives after it began to read the entries.
     #[test]
