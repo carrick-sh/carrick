@@ -161,11 +161,10 @@ record! {
     struct Header { kind: u32, len: u32 }
 }
 
-/// What was checked is what is used, although another thread changes it in between.
+/// What was checked is what is used, although another thread changes it in between, each time.
 #[test]
 fn a_header_that_changes_while_we_read_it() {
-    /// How often a second look must have shown something else than the first.
-    const CHANGES: u32 = if cfg!(miri) { 20 } else { 1_000 };
+    const ROUNDS: u32 = if cfg!(miri) { 20 } else { 1_000 };
     const GOOD: Header = Header { kind: 1, len: 56 };
     const BAD: Header = Header {
         kind: 2,
@@ -185,20 +184,25 @@ fn a_header_that_changes_while_we_read_it() {
         let _over = Over(&over);
         s.spawn(|| {
             while !over.load(SeqCst) {
-                memory.racy().write(0, &BAD).unwrap();
-                memory.racy().write(0, &GOOD).unwrap();
+                for header in [BAD, GOOD] {
+                    memory.racy().write(0, &header).unwrap();
+                    // There may be only one CPU for the two of us.
+                    thread::yield_now();
+                }
             }
         });
-        let mut changes = 0;
-        while changes < CHANGES {
+        let look_until = |fits: bool| loop {
             let header: Header = memory.racy().read(0).unwrap();
             assert!(header == GOOD || header == BAD, "in pieces: {header:?}");
-            if header.len > 56 {
-                continue;
+            if (header.len <= 56) == fits {
+                return header;
             }
-            // It has been checked. Whoever looks there again may find something else.
-            let again: Header = memory.racy().read(0).unwrap();
-            changes += u32::from(again != header);
+            thread::yield_now();
+        };
+        for _ in 0..ROUNDS {
+            let header = look_until(true);
+            // It has been checked. Whoever looks there again finds something else by now.
+            look_until(false);
             let contents = memory.racy().part(8, index(header.len.into()));
             assert!(
                 contents.is_some(),
