@@ -104,6 +104,18 @@ mutant exit_keeps_it "$signals" carrick-el1-linux \
             .resources
             .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));'
 
+# A thread in rt_sigtimedwait is passed over because it blocks the signal.
+mutant waiter_is_passed_over "$signals" carrick-el1-linux \
+    "$one::a_thread_that_waits_for_it" \
+    '            SignalSet::from_bits(unblocked | self.awaits.load(Ordering::SeqCst))' \
+    '            SignalSet::from_bits(unblocked | (self.awaits.load(Ordering::SeqCst) & 0))'
+
+# Its claim outlives the wait.
+mutant ended_wait_keeps_claim "$signals" carrick-el1-linux \
+    "$one::a_thread_whose_wait_ends_first_hands_it_on" \
+    '            projection.awaits.store(0, Ordering::SeqCst);' \
+    '            projection.awaits.fetch_or(0, Ordering::SeqCst);'
+
 # A woken futex wait starts its relative timeout again.
 mutant timeout_starts_again "$runtime" carrick-el1-linux \
     futex_stop_interrupt_retains_untimed_ifsarestart_and_timed_never \

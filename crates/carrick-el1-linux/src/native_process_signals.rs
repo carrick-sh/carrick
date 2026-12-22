@@ -796,6 +796,29 @@ pub struct NativeSignalProjection<'a, T> {
     control: carrick_el1_abi::NativePendingCustody<'a>,
     member_key: SignalMemberKey,
     reach: &'a dyn SignalReach,
+    /// The signals this thread waits for in `rt_sigtimedwait`
+    /// ([`AwaitedSignals`]).
+    awaits: AtomicU64,
+}
+/// A thread's claim on the signals it waits for in `rt_sigtimedwait`. While it
+/// lives the thread can take them although it blocks them, as on Linux 6.12
+/// (#4350). The wait owns it, so both end together.
+///
+/// Ending it raises the thread's mask as far as the choice is concerned, and
+/// pairs with [`SignalShared::settle`] as a mask does: this stores `awaits` and
+/// the thread's checkpoint then reads its given word; `settle` stores the word
+/// and then reads `awaits` (`SeqCst` on all four). A signal the thread was
+/// given and did not take is handed on there.
+pub struct AwaitedSignals<'a, T> {
+    set: SignalSet,
+    projection: Weak<NativeSignalProjection<'a, T>>,
+}
+impl<T> Drop for AwaitedSignals<'_, T> {
+    fn drop(&mut self) {
+        if let Some(projection) = self.projection.upgrade() {
+            projection.awaits.store(0, Ordering::SeqCst);
+        }
+    }
 }
 impl<T> NativeSignalProjection<'_, T> {
     pub fn member_key(&self) -> SignalMemberKey {
@@ -807,7 +830,8 @@ impl<T> NativeSignalProjection<'_, T> {
     /// The signals this thread, on `record`, could run a handler for now.
     fn takeable(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
         if self.reach.reaches(record, &self.control) {
-            SignalSet::from_bits(!self.control.blocked_after_publication().0)
+            let unblocked = !self.control.blocked_after_publication().0;
+            SignalSet::from_bits(unblocked | self.awaits.load(Ordering::SeqCst))
         } else {
             SignalSet::EMPTY
         }
@@ -935,6 +959,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             control,
             member_key,
             reach,
+            awaits: AtomicU64::new(0),
         });
         let mut resources = self.resources.lock();
         resources
@@ -1907,17 +1932,50 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             ));
         }
     }
-    pub fn take_timedwait(
+    /// Start an `rt_sigtimedwait` for `set`: take a signal that is queued now,
+    /// whichever thread it was given to, or claim the next ones.
+    pub fn begin_timedwait(
         &self,
         tid: carrick_sched_core::RecordRef,
         set: SignalSet,
+    ) -> Result<(Signal, Option<T>), AwaitedSignals<'a, T>> {
+        let mut resources = self.resources.lock();
+        let queued = resources
+            .inbox
+            .pending()
+            .present()
+            .union(resources.member_pending_set(tid));
+        if let Some(taken) = self.take_waited(&mut resources, tid, set.intersect(queued)) {
+            return Ok(taken);
+        }
+        let projection = resources
+            .member_index(tid)
+            .map(|index| resources.members[index].projection.clone())
+            .unwrap_or_default();
+        if let Some(projection) = projection.upgrade() {
+            projection.awaits.store(set.bits(), Ordering::SeqCst);
+        }
+        Err(AwaitedSignals { set, projection })
+    }
+    /// Take a signal `tid` waits for that no other thread was given.
+    pub fn take_awaited(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        awaited: &AwaitedSignals<'a, T>,
     ) -> Option<(Signal, Option<T>)> {
         let mut resources = self.resources.lock();
-        let set = set.intersect(resources.present_for(tid));
-        let delivery = resources.take_in(tid, set);
+        let set = awaited.set.intersect(resources.present_for(tid));
+        self.take_waited(&mut resources, tid, set)
+    }
+    fn take_waited(
+        &self,
+        resources: &mut SignalResources<'a, T>,
+        tid: carrick_sched_core::RecordRef,
+        set: SignalSet,
+    ) -> Option<(Signal, Option<T>)> {
+        let delivery = resources.take_in(tid, set)?;
         self.resources
-            .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));
-        let delivery = delivery?;
+            .refresh_summary(resources, ProjectionUpdate::Member(tid));
         Some((delivery.entry.signal, delivery.entry.info))
     }
     /// Discard a retiring member's thread-directed pending signals and forced
@@ -2367,7 +2425,9 @@ mod tests {
         assert_eq!(signals.pending_set(record), SignalSet::EMPTY);
         signals.enqueue(task, usr1, Some(43)).unwrap();
         assert_eq!(
-            signals.take_timedwait(record, SignalSet::EMPTY.with(usr1)),
+            signals
+                .begin_timedwait(record, SignalSet::EMPTY.with(usr1))
+                .ok(),
             Some((usr1, Some(43))),
             "blocked ignored signals remain waitable"
         );
@@ -2389,11 +2449,14 @@ mod tests {
         assert_eq!(signals.pending_set(replacement), SignalSet::EMPTY);
         assert!(
             signals
-                .take_timedwait(replacement, SignalSet::EMPTY.with(usr1))
+                .begin_timedwait(replacement, SignalSet::EMPTY.with(usr1))
+                .ok()
                 .is_none()
         );
         assert_eq!(
-            signals.take_timedwait(old, SignalSet::EMPTY.with(usr1)),
+            signals
+                .begin_timedwait(old, SignalSet::EMPTY.with(usr1))
+                .ok(),
             Some((usr1, Some(41)))
         );
     }
@@ -2805,6 +2868,76 @@ mod tests {
             }
             group.block(YOUNGER, 0);
             assert_eq!(group.woken([ELDER, YOUNGER, MAIN]), [YOUNGER]);
+        }
+
+        /// A thread in `rt_sigtimedwait` can take what it waits for although it
+        /// blocks it, so it is asked in its turn like any other.
+        #[test]
+        fn a_thread_that_waits_for_it() {
+            let group = Group::new();
+            let set = SignalSet::EMPTY.with(FIRST);
+            group.block(MAIN, FIRST.bit());
+            let Err(main_waits) = group.signals.begin_timedwait(group.records[MAIN], set) else {
+                panic!("nothing is queued")
+            };
+            let Err(elder_waits) = group.signals.begin_timedwait(group.records[ELDER], set) else {
+                panic!("nothing is queued")
+            };
+            let awaited =
+                |thread: usize, wait| group.signals.take_awaited(group.records[thread], wait);
+            group.kill(FIRST, 1, None);
+            assert!(group.woken([YOUNGER, ELDER, MAIN]).is_empty());
+            assert!(awaited(ELDER, &elder_waits).is_none(), "it is main's");
+            assert_eq!(awaited(MAIN, &main_waits), Some((FIRST, Some(1))));
+        }
+
+        /// A wait that ends without its signal hands it on, and a wait that
+        /// starts later finds a signal nobody has taken yet.
+        #[test]
+        fn a_thread_whose_wait_ends_first_hands_it_on() {
+            let group = Group::new();
+            let set = SignalSet::EMPTY.with(FIRST);
+            for thread in [MAIN, YOUNGER] {
+                group.block(thread, FIRST.bit());
+            }
+            let Err(main_waits) = group.signals.begin_timedwait(group.records[MAIN], set) else {
+                panic!("nothing is queued")
+            };
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.shown(FIRST), [MAIN], "it waits for it");
+            drop(main_waits);
+            assert!(group.controls[MAIN].owes_signal_hand_on());
+            assert!(group.signals.hand_on_blocked().is_some());
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [ELDER]);
+            // The elder has not taken it when the younger starts to wait.
+            let Ok(taken) = group.signals.begin_timedwait(group.records[YOUNGER], set) else {
+                panic!("it is queued, whoever was given it")
+            };
+            assert_eq!(taken, (FIRST, Some(1)));
+            assert!(group.woken([YOUNGER, ELDER, MAIN]).is_empty());
+        }
+
+        #[test]
+        fn a_thread_that_blocks_it_hands_it_to_one_that_waits() {
+            let group = Group::new();
+            let set = SignalSet::EMPTY.with(FIRST);
+            for thread in [MAIN, YOUNGER] {
+                group.block(thread, FIRST.bit());
+            }
+            let Err(waits) = group.signals.begin_timedwait(group.records[YOUNGER], set) else {
+                panic!("nothing is queued")
+            };
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [ELDER]);
+            group.block(ELDER, FIRST.bit());
+            assert!(
+                group.signals.hand_on_blocked().is_some(),
+                "its wake is owed"
+            );
+            assert_eq!(
+                group.signals.take_awaited(group.records[YOUNGER], &waits),
+                Some((FIRST, Some(1)))
+            );
         }
 
         #[test]

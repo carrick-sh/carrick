@@ -12,7 +12,7 @@ use super::{
     native_fork_refusal::{NativeForkStage, at_busy_site, busy},
     native_process_custody::{ProcessResources, ProcessWake, RetainedProcessCustody},
     native_process_entry::{self, CopiedWaitOutcome, ForkTryError, PreparedFork, WaitWork},
-    native_process_signals::{NativeExitSignals, NativeProcessSignals},
+    native_process_signals::{AwaitedSignals, NativeExitSignals, NativeProcessSignals},
     process_owner::{GuestProcessOwner, GuestTask, GuestTaskMetadata, NativeProcessCustody},
 };
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
@@ -3549,11 +3549,10 @@ struct PendingVfork {
 
 type IpcWaitChannels = Arc<SpinLock<Vec<(u64, Arc<WaitChannel>)>>>;
 
-#[derive(Clone, Copy)]
-enum PendingSignalKind {
+enum PendingSignalKind<'a> {
     Suspend,
     Wait {
-        set: carrick_signal_core::SignalSet,
+        awaited: AwaitedSignals<'a, carrick_personality_linux::abi::signal::LinuxSiginfo>,
         info: UserVa,
     },
     /// nanosleep/clock_nanosleep: only the deadline or a deliverable signal
@@ -3568,20 +3567,20 @@ enum PendingSignalKind {
 }
 /// What [`NativeProcessEntry::park_signal_wait`] did with a signal-channel
 /// wait decision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SignalPark {
+enum SignalPark<'a> {
     /// The member parked (or yielded with its wait retained).
     Parked,
-    /// The channel moved after the decision's snapshot: decide again.
-    Rerun,
+    /// The channel moved after the decision's snapshot: decide again, for the
+    /// same wait.
+    Rerun(PendingSignalKind<'a>),
     /// The member's group is closing and has requested this member's exit
     /// (#3081). Linux ends every thread at `exit_group`, whatever it is
     /// blocked in, so the wait ends here and is never parked: the member
     /// returns toward its checkpoint, which retires it.
     GroupExiting,
 }
-struct PendingSignalWait {
-    kind: PendingSignalKind,
+struct PendingSignalWait<'a> {
+    kind: PendingSignalKind<'a>,
     channel: Arc<WaitChannel>,
     deadline: Option<carrick_guest_arch::Deadline>,
 }
@@ -3590,7 +3589,7 @@ struct PendingSignalWait {
 // out-of-line tree node so removal never moves its large retained record across
 // the EL1 completion frames; tree operations move only small custody handles.
 enum MemberWait<'a> {
-    Signal(PendingSignalWait),
+    Signal(PendingSignalWait<'a>),
     Service(Box<service::PendingService<'a>>),
 }
 
@@ -4080,7 +4079,7 @@ impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
         }
     }
 
-    fn remove_signal_wait(&mut self, record: &RecordRef) -> Option<PendingSignalWait> {
+    fn remove_signal_wait(&mut self, record: &RecordRef) -> Option<PendingSignalWait<'a>> {
         if !matches!(
             self.pending.member(record)?.wait.as_ref(),
             Some(MemberWait::Signal(_))
@@ -9412,11 +9411,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
     fn park_signal_wait(
         &mut self,
-        kind: PendingSignalKind,
+        kind: PendingSignalKind<'a>,
         channel: Arc<WaitChannel>,
         observed: carrick_sched_core::process::wait::TaskWakeGeneration,
         deadline: Option<carrick_guest_arch::Deadline>,
-    ) -> Result<SignalPark, NativeFailure> {
+    ) -> Result<SignalPark<'a>, NativeFailure> {
         // A member parks one wait at a time, and a running member holds
         // none: its resume consumed it. A held wait is broken custody.
         if self.runtime.graph.lock().has_member_wait(&self.record) {
@@ -9428,7 +9427,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // also covers the itimer's due point, and the woken member's rerun
         // raises it. The wait keeps its own deadline for its own answer.
         if self.fire_due_real_timer()? {
-            return Ok(SignalPark::Rerun);
+            return Ok(SignalPark::Rerun(kind));
         }
         let lease_deadline = match (deadline, self.real_timer_due()?) {
             (Some(own), Some(due)) => Some(carrick_guest_arch::Deadline(
@@ -9478,7 +9477,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(SignalPark::GroupExiting);
         }
         if channel.generation.generation() != observed {
-            return Ok(SignalPark::Rerun);
+            return Ok(SignalPark::Rerun(kind));
         }
         let sequence = zone.next_seq(record);
         self.arm_park_timer(record, sequence, lease_deadline)?;
@@ -9541,7 +9540,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
     fn resume_signal_wait(
         &mut self,
-        pending: PendingSignalWait,
+        pending: PendingSignalWait<'a>,
     ) -> Result<SignalResume, NativeFailure> {
         if let PendingSignalKind::JobStop { epoch } = pending.kind {
             let mut parked_epoch = epoch;
@@ -9580,7 +9579,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                     result: SyscallResult::new(0),
                                 }));
                             }
-                            SignalPark::Rerun => {}
+                            SignalPark::Rerun(_) => {}
                             SignalPark::GroupExiting => return Ok(SignalResume::ResumeFrame),
                         }
                     }
@@ -9596,6 +9595,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .sleep_until(remaining, deadline, pending.channel)
                 .map(SignalResume::Outcome);
         }
+        let mut kind = pending.kind;
         loop {
             // A publication after this snapshot must invalidate enrollment.
             let observed = pending.channel.generation.generation();
@@ -9611,9 +9611,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
             );
             drop(graph);
-            if let PendingSignalKind::Wait { set, info } = pending.kind
-                && let Some((signal, payload)) = signals.take_timedwait(self.record, set)
+            if let PendingSignalKind::Wait { awaited, info } = &kind
+                && let Some((signal, payload)) = signals.take_awaited(self.record, awaited)
             {
+                let info = *info;
                 if info.raw() != 0 {
                     let payload = payload.unwrap_or_else(|| {
                         carrick_syscall_abi::LinuxSiginfo::kill(
@@ -9645,7 +9646,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 )));
             }
             if signals.stop_wanted(self.record, blocked, is_init) {
-                if matches!(pending.kind, PendingSignalKind::Suspend) {
+                if matches!(kind, PendingSignalKind::Suspend) {
                     let _ = self.retain_current_interrupted_wait(
                         carrick_signal_core::wait::RestartClass::Never,
                         InterruptedRerun::Entry,
@@ -9664,7 +9665,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 )));
             }
             match self.park_signal_wait(
-                pending.kind,
+                kind,
                 pending.channel.clone(),
                 observed,
                 pending.deadline,
@@ -9675,7 +9676,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         result: SyscallResult::new(0),
                     }));
                 }
-                SignalPark::Rerun => {}
+                SignalPark::Rerun(kept) => kind = kept,
                 // The member never observes this answer: its checkpoint
                 // retires it on the way to user mode.
                 SignalPark::GroupExiting => {
@@ -9853,7 +9854,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         result: SyscallResult::new(0),
                     });
                 }
-                SignalPark::Rerun => {}
+                SignalPark::Rerun(_) => {}
                 // The member never observes this answer: its checkpoint
                 // retires it on the way to user mode.
                 SignalPark::GroupExiting => {
@@ -10967,7 +10968,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         None,
                     )? {
                         SignalPark::Parked => return Ok(JobStopPark::Parked),
-                        SignalPark::Rerun => {
+                        SignalPark::Rerun(_) => {
                             let decision = signals.unpark_stop_decision(
                                 self.record,
                                 parked_epoch,
@@ -17397,6 +17398,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         use carrick_personality_linux::signal::SignalWaitOutcome;
         use carrick_signal_core::policy::Signal;
         let set = set.without(Signal::KILL).without(Signal::STOP);
+        let signals = {
+            let graph = self.runtime.graph.lock();
+            let row = graph
+                .owner
+                .task(self.key)
+                .map_err(|_| carrick_personality_linux::abi::signal::LINUX_ESRCH)?;
+            row.native().resources().signals().clone()
+        };
+        // The claim comes before the first look at the channel, so a signal
+        // sent from here on counts this thread among those that can take it.
+        let mut kind = match signals.begin_timedwait(self.record, set) {
+            Ok((signal, payload)) => return Ok(SignalWaitOutcome::Ready(signal, payload)),
+            Err(awaited) => PendingSignalKind::Wait { awaited, info },
+        };
         let mut deadline = None;
         loop {
             let graph = self.runtime.graph.lock();
@@ -17405,13 +17420,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .task(self.key)
                 .map_err(|_| carrick_personality_linux::abi::signal::LINUX_ESRCH)?;
             let resources = row.native().resources();
-            let signals = resources.signals();
             let channel = resources
                 .channel
                 .clone()
                 .ok_or(carrick_personality_linux::abi::signal::LINUX_ESRCH)?;
             let generation = channel.generation.generation();
-            if let Some((signal, payload)) = signals.take_timedwait(self.record, set) {
+            if let PendingSignalKind::Wait { awaited, .. } = &kind
+                && let Some((signal, payload)) = signals.take_awaited(self.record, awaited)
+            {
                 return Ok(SignalWaitOutcome::Ready(signal, payload));
             }
             if timeout_ns == Some(0) {
@@ -17450,16 +17466,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Err(carrick_personality_linux::abi::signal::LINUX_EAGAIN);
             }
             match self
-                .park_signal_wait(
-                    PendingSignalKind::Wait { set, info },
-                    channel,
-                    generation,
-                    deadline,
-                )
+                .park_signal_wait(kind, channel, generation, deadline)
                 .map_err(|error| carrick_syscall_abi::LinuxErrno::new(-error.errno() as i32))?
             {
                 SignalPark::Parked => return Ok(SignalWaitOutcome::Pending),
-                SignalPark::Rerun => {}
+                SignalPark::Rerun(kept) => kind = kept,
                 SignalPark::GroupExiting => {
                     return Err(carrick_personality_linux::abi::signal::LINUX_EINTR);
                 }
@@ -17594,7 +17605,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
             match self.park_signal_wait(PendingSignalKind::Suspend, channel, generation, None) {
                 Ok(SignalPark::Parked) => return Ok(true),
-                Ok(SignalPark::Rerun) => continue,
+                Ok(SignalPark::Rerun(_)) => continue,
                 // As for an available signal: the suspend ends, and the
                 // checkpoint that restores its mask retires the member.
                 Ok(SignalPark::GroupExiting) => return Ok(false),
@@ -20086,6 +20097,7 @@ mod tests {
             )
         };
         let wake_channel = channel.clone();
+        let waited = signals.clone();
         service.on_signal_clock = Some(Box::new(move || {
             signals
                 .enqueue(
@@ -20102,10 +20114,13 @@ mod tests {
         let mut entry = runtime
             .enter(source, &task, words(address), &mut service)
             .unwrap();
+        let Err(awaited) = waited.begin_timedwait(entry.record, set) else {
+            panic!("nothing is queued yet");
+        };
         let result = entry
             .resume_signal_wait(PendingSignalWait {
                 kind: PendingSignalKind::Wait {
-                    set,
+                    awaited,
                     info: UserVa::new(0),
                 },
                 channel,
@@ -21973,10 +21988,11 @@ mod tests {
             );
             if adopter_caught {
                 let (_, info) = root_signals
-                    .take_timedwait(
+                    .begin_timedwait(
                         root_record,
                         carrick_signal_core::SignalSet::EMPTY.with(Signal::CHLD),
                     )
+                    .ok()
                     .unwrap();
                 let info = info.unwrap();
                 assert_eq!(info.si_addr as u32, parent.id.raw() as u32);
@@ -22062,10 +22078,11 @@ mod tests {
         );
         if adopter_caught {
             let (_, info) = root_signals
-                .take_timedwait(
+                .begin_timedwait(
                     root_record,
                     carrick_signal_core::SignalSet::EMPTY.with(Signal::CHLD),
                 )
+                .ok()
                 .unwrap();
             let info = info.unwrap();
             assert_eq!(info.si_addr as u32, child.id.raw() as u32);
