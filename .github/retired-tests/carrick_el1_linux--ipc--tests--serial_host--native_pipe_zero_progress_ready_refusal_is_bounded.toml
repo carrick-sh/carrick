@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::ipc::tests::serial_host::native_pipe_zero_progress_ready_refusal_is_bounded"
+reason = "#4374: the rule that one preparation may retry the copy once is gone, because a sibling's fork can refuse it again. What still fails the run is a refusal inside the hold that made the page writable."
+replaced_by = "carrick_el1_linux::ipc::tests::serial_host::native_pipe_refusal_inside_the_hold_fails_closed"
+pr = 4383

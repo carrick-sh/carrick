@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::native_process_runtime::host_test_support::owner_copyout_never_prepares_under_an_ipc_object_lock"
+reason = "#4374: the owner delivers output under its hold instead of preparing the page first. The lock order it protects is the same: the memory hold comes before the object lock."
+replaced_by = "carrick_el1_linux::native_process_runtime::host_test_support::owner_copyout_takes_its_hold_before_the_ipc_object_lock"
+pr = 4383
