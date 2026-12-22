@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use wait_timeout::ChildExt;
 
+mod exec_witness_rows;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
@@ -11540,4 +11541,136 @@ fn mounted_static_x86_shared_ro_file_futex_never_blocks() {
         line == "ro_wait_ret=-1 ro_wait_err=38" || line == "ro_wait_ret=-1 ro_wait_err=11",
         "read-only MAP_SHARED FUTEX_WAIT must return ENOSYS (unrouted) or EAGAIN (live window), never block: got {line:?}"
     );
+}
+
+/// #4352: the execve witnesses of `fixtures/exec_witness.c`, run natively as
+/// the oracle and then on the carrier. Filter `x86_exec`.
+mod x86_exec {
+    use super::*;
+    use crate::exec_witness_rows::{CC_FLAGS, Ends, FILES, arguments, judge};
+
+    crate::exec_witness_rows!(crate::x86_exec::check);
+
+    fn archive() -> Vec<u8> {
+        let mut layer = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut layer);
+            for (name, contents, mode) in FILES {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(contents.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                tar.append_data(&mut header, name, contents).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#;
+        let manifest = br#"[{"Config":"config.json","RepoTags":["x86-kvm-hello:latest"],"Layers":["layer.tar"]}]"#;
+        let mut archive = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut archive);
+            append_tar(&mut tar, "manifest.json", manifest);
+            append_tar(&mut tar, "config.json", config);
+            append_tar(&mut tar, "layer.tar", &layer);
+            tar.finish().unwrap();
+        }
+        archive
+    }
+
+    /// Spawn with a standard input that stays open and empty, and wait.
+    fn run(
+        mut command: std::process::Command,
+        bound: Duration,
+    ) -> Result<std::process::Output, MountedRun> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut run = MountedRun::spawn(command);
+        let stdin = run.child.stdin.take();
+        let status = run
+            .child
+            .wait_timeout(bound)
+            .expect("wait for the exec witness");
+        drop(stdin);
+        match status {
+            Some(status) => Ok(run.output(status)),
+            None => Err(run),
+        }
+    }
+
+    fn check(form: &str, case: &str, ends: Ends, race: bool) {
+        if skip_without_kvm() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("exec-witness");
+        compile_assembly_with_flags("exec_witness.c", &elf, &CC_FLAGS);
+        let native_dir = dir.path().join("native");
+        std::fs::create_dir(&native_dir).unwrap();
+        for (name, contents, mode) in FILES {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = native_dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let archive = archive();
+        let mut failures = Vec::new();
+        for (round, arguments) in arguments(form, case, race).iter().enumerate() {
+            let mut native = clean_std_command(&elf);
+            native.env("XW_DIR", &native_dir).args(arguments);
+            native.process_group(0);
+            let native = run(native, Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("native {form} {case} hung"));
+            let status = native
+                .status
+                .code()
+                .or_else(|| native.status.signal().map(|signal| 128 + signal));
+            let stdout = String::from_utf8_lossy(&native.stdout);
+            judge(form, case, race, ends, status, &stdout).unwrap_or_else(|error| {
+                panic!(
+                    "native oracle: {error}; stderr {}",
+                    String::from_utf8_lossy(&native.stderr)
+                )
+            });
+
+            let run_dir = tempfile::tempdir().unwrap();
+            let (mut command, run_id) = mounted_run_command(
+                &elf,
+                &format!("exec-{form}-{case}-{round}"),
+                false,
+                &archive,
+                None,
+                &[],
+                run_dir.path(),
+            );
+            command.arg("/hello").args(arguments);
+            let (guest, hung) = match run(command, Duration::from_secs(20)) {
+                Ok(guest) => (guest, None),
+                Err(run) => match capture_at_deadline(run, &run_id) {
+                    DeadlineEvidence::Captured {
+                        output,
+                        capture_path,
+                    } => (output, Some(capture_path)),
+                    DeadlineEvidence::EndedAfterDeadline { output } => (
+                        output,
+                        Some(std::path::PathBuf::from("ended after the deadline")),
+                    ),
+                },
+            };
+            let stdout = String::from_utf8_lossy(&guest.stdout);
+            let stderr = String::from_utf8_lossy(&guest.stderr);
+            let verdict = match &hung {
+                Some(path) => Err(format!(
+                    "{form} {case}: hung for 20 s, stdout {stdout:?}; capture {}",
+                    path.display()
+                )),
+                None => judge(form, case, race, ends, guest.status.code(), &stdout),
+            };
+            if let Err(error) = verdict {
+                failures.push(format!("run {run_id}: {error}; stderr {stderr}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
