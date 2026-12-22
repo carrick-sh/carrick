@@ -37,21 +37,20 @@ fn a_broken_law_stops_with_its_name() {
     check(true, "check-ok");
     assert_eq!(must(Some(7_u32), "must-ok"), 7);
 
-    let (stop_msg, stop_site) = catch(|| stop("stop-law"));
-    let (check_msg, check_site) = catch(|| check(false, "check-law"));
-    let (must_msg, must_site) = catch(|| {
-        let _ = must::<u32>(None, "must-law");
-    });
+    // Each on one line, so that `line!()` is the caller's.
+    let stopped = [
+        (line!(), "stop-law", catch(|| stop("stop-law"))),
+        (line!(), "check-law", catch(|| check(false, "check-law"))),
+        (line!(), "must-law", catch(|| must::<()>(None, "must-law"))),
+    ];
 
     let _ = panic::take_hook();
     if let Ok(prev) = Arc::try_unwrap(prev) {
         panic::set_hook(prev);
     }
 
-    assert_eq!(stop_msg, "stop-law");
-    assert_eq!(stop_site.as_ref().map(|(f, _)| f.as_str()), Some(file!()));
-    assert_eq!(check_msg, "check-law");
-    assert_eq!(check_site.as_ref().map(|(f, _)| f.as_str()), Some(file!()));
-    assert_eq!(must_msg, "must-law");
-    assert_eq!(must_site.as_ref().map(|(f, _)| f.as_str()), Some(file!()));
+    for (line, law, (said, site)) in stopped {
+        assert_eq!(said, law);
+        assert_eq!(site, Some((file!().to_owned(), line)), "{law}");
+    }
 }
