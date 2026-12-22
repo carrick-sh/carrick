@@ -8,6 +8,9 @@ pub mod arm64;
 mod boot;
 mod command;
 mod end;
+mod mistake;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod racy;
 mod record;
 mod slot;
@@ -16,6 +19,7 @@ pub mod x86;
 pub use boot::*;
 pub use command::*;
 pub use end::*;
+pub use mistake::*;
 pub use racy::*;
 pub use record::*;
 pub use slot::*;

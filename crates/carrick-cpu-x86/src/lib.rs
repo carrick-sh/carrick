@@ -10,6 +10,8 @@
 mod cpu;
 #[doc(hidden)]
 pub mod flush_protocol;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod note;
 #[cfg(all(target_os = "none", target_arch = "x86_64", feature = "programs"))]
 pub mod programs;

@@ -113,5 +113,10 @@ fn init_syscall() {
     // It takes the kernel's stack segment from the place after the code. Nobody uses SYSRET.
     write_msr(STAR, KERNEL_CODE << 32);
     write_msr(LSTAR, syscall_entry as *const () as u64);
-    write_msr(FMASK, super::USER_FLAGS | super::INTERRUPTS);
+    let interrupts = if carrick_wire::wrong!(SyscallLeavesInterruptsOn) {
+        0
+    } else {
+        super::INTERRUPTS
+    };
+    write_msr(FMASK, super::USER_FLAGS | interrupts);
 }

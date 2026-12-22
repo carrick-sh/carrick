@@ -182,6 +182,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // instead of faulting recursively while writing the crash record.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
+    carrick_wire::plant(record.planted);
     let cpu = &CPUS[id as usize];
     if id == 0 {
         segments::init_gates();

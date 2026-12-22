@@ -1,6 +1,6 @@
 //! The kernel file: an ordinary ELF file with one note.
 use crate::{GuestRam, OutsideRam, RegisterValue};
-use carrick_wire::{BootRecord, Gpa, KernelNote, PROTOCOL};
+use carrick_wire::{BootRecord, Gpa, KernelNote, PROTOCOL, planted};
 
 /// The record gets a page of its own.
 const PAGE: u64 = 4096;
@@ -59,8 +59,8 @@ impl KernelFile {
         &self.note
     }
     /// Copies the kernel and the record into RAM that nobody has touched yet, so that it is still
-    /// zero. It fills in what only it knows: the protocol, the record's size, where RAM is, and
-    /// where the free part begins.
+    /// zero. It fills in what only it knows: the protocol, the record's size, what is planted, where
+    /// RAM is, and where the free part begins.
     pub fn load(&self, ram: &GuestRam, record: BootRecord) -> Result<EntryState, BadKernel> {
         let mut end = ram.base().0;
         for s in &self.segments {
@@ -75,6 +75,7 @@ impl KernelFile {
         let record = BootRecord {
             protocol: PROTOCOL,
             bytes: size_of::<BootRecord>() as u32,
+            planted: planted(),
             ram_base: ram.base().0,
             ram_len: ram.len(),
             free_base: at.0 + PAGE,

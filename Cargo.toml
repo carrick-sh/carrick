@@ -23,11 +23,20 @@ carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 
+# Code that only a planted mistake switches on.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
+
 [workspace.lints.clippy]
 # A crate denies this once its piece has landed.
 todo = "warn"
 # `clippy.toml` lists the types. The crates that may not use them warn on it.
 disallowed_types = "allow"
+
+# The ladder's own kernel: as fast as the product, and it stops when something that must be spent is dropped.
+[profile.checked]
+inherits = "release"
+debug-assertions = true
 
 # The model of `carrick-sync` runs for minutes, so its tests are worth optimising.
 [profile.dev.package.loom]
