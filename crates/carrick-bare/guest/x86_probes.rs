@@ -209,6 +209,7 @@ mod imp {
         [const { [const { AtomicU64::new(0) }; PAGES as usize] }; SPACES];
     static STORM_STOP: AtomicU32 = AtomicU32::new(0);
     static WRITERS_DONE: AtomicU32 = AtomicU32::new(0);
+    static READERS_READY: AtomicU32 = AtomicU32::new(0);
 
     /// A third of the CPUs unmap and poison pages across three spaces while the rest switch
     /// spaces, read, and idle.
@@ -239,6 +240,17 @@ mod imp {
         });
         let mut round = 0u32;
         if cx.cpu.0 >= writers {
+            let i = cx.chance.below(SPACES as u64) as usize;
+            let page = cx.chance.below(PAGES);
+            spaces[i].activate();
+            let mut got = 0u64;
+            let to = (&raw mut got).cast();
+            // SAFETY: writers wait for `READERS_READY`, so every page is still mapped.
+            let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
+            assert_eq!(left, 0, "initial storm read faulted");
+            assert_eq!(got, 0, "initial storm read saw {got:#x}");
+            cx.shared.out[0].fetch_add(1, Relaxed);
+            READERS_READY.fetch_add(1, AcqRel);
             while STORM_STOP.load(Acquire) == 0 {
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
@@ -269,6 +281,9 @@ mod imp {
             }
             cx.record_done(cx.rounds());
         } else {
+            while READERS_READY.load(Acquire) < cx.cpus - writers {
+                core::hint::spin_loop();
+            }
             while round < cx.rounds() {
                 round += 1;
                 let i = cx.chance.below(SPACES as u64) as usize;
