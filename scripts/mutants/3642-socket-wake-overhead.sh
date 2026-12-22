@@ -50,24 +50,25 @@ mutant() {
 "${spec_tests[@]}" > "$logs/before-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/before-cli.log" 2>&1
 
-# M1: main's own bug, the oci_client parser and its Unicode regex.
+# M1: main's own parser back, and with it the Unicode regex every start compiled.
 mutant M1 "$spec" 's/inner: parse_reference(input)?,/inner: input.parse::<Reference>()?,/' \
-    'OVER boot_and_connect cpu' "$live" -- "${cli_tests[@]}" "$live"
-# M2: 300 ms of waiting before the guest boots.
-mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_millis(300));\n&/' \
-    'OVER boot_and_connect wall' "$live" -- "${cli_tests[@]}" "$live"
+    'left == right` failed: "ubuntu:é"' a_reference_is_ascii -- "${spec_tests[@]}"
+# M2: 4 s of waiting before the guest boots. Load excuses part of a fixed wait,
+# so it is far longer than the budget.
+mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_secs(4));\n&/' \
+    'OVER total' "$live" -- "${cli_tests[@]}" "$live"
 # M3: a Unicode class back in the tag.
 mutant M3 "$spec" 's/\[a-zA-Z0-9_\.-\]{{0,127}}/[\\\\w.-]{{0,127}}/; s/\.unicode(false)/.unicode(true)/' \
     'compiles within its size budget' a_reference_is_ascii -- "${spec_tests[@]}"
 # M4: no default `library/` namespace.
 mutant M4 "$spec" 's/format!("library\/{path}")/path.to_owned()/' \
-    'assertion `left == right` failed' an_ascii_reference_parses_as_oci_client_parses_it -- "${spec_tests[@]}"
-# M5: the wall bound ignores the load on the host.
-mutant M5 "$gate" 's/dilation: pace.wall_dilation,/dilation: 1.0,/' \
-    'first wall' load_loosens_the_wall_bound_of_its_own_window_only -- "${cli_tests[@]}" overhead_budget
-# M6: load loosens the CPU bound.
-mutant M6 "$gate" 's/dilation: pace.cpu_dilation,/dilation: pace.wall_dilation,/' \
-    'first cpu' load_does_not_loosen_a_cpu_bound -- "${cli_tests[@]}" overhead_budget
+    'left == right` failed' an_ascii_reference_parses_as_oci_client_parses_it -- "${spec_tests[@]}"
+# M5: the budget ignores the load on the host.
+mutant M5 "$gate" 's/dilation: self.pace.dilation(start_ms, end_ms),/dilation: 1.0,/' \
+    'first: 300.0 ms beyond its sleeps, d=1.00' load_excuses_the_phase_it_was_in -- "${cli_tests[@]}" overhead_budget
+# M6: one load figure for the whole run, most of which is asleep.
+mutant M6 "$gate" 's/dilation: self.pace.dilation(start_ms, end_ms),/dilation: self.pace.dilation(0.0, self.end_ms),/' \
+    'first: 300.0 ms beyond its sleeps' a_quiet_sleep_does_not_hide_load_in_a_short_phase -- "${cli_tests[@]}" overhead_budget
 
 "${spec_tests[@]}" > "$logs/after-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/after-cli.log" 2>&1

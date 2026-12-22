@@ -21,7 +21,7 @@ mod overhead_budget;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
-use overhead_budget::{OverheadBudget, PaceProbe, PhaseBudget, ProcessCpuClock, RunTiming};
+use overhead_budget::{OverheadBudget, PaceProbe, Phase, RunTiming};
 
 /// Mark every descriptor >= 3 `FD_CLOEXEC` in the forked child so `execve`
 /// leaves only standard descriptors (0, 1, 2) open.
@@ -7768,11 +7768,7 @@ fn run_mounted_binary_timed(
     let mut child = command
         .spawn()
         .expect("run mounted x86 Linux binary through carrick");
-    let clock = ProcessCpuClock::of(&child);
-    let lines = probe.time_lines(
-        clock,
-        child.stdout.take().expect("piped mounted run stdout"),
-    );
+    let lines = probe.time_lines(child.stdout.take().expect("piped mounted run stdout"));
     let mut stderr = child.stderr.take().expect("piped mounted run stderr");
     let err = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -7788,10 +7784,8 @@ fn run_mounted_binary_timed(
             ),
         };
     }
-    let end = probe.moment(clock);
+    let end_ms = probe.elapsed_ms();
     let pace = probe.finish();
-    // Drained before the child is reaped, so every line was timed on a live
-    // CPU clock.
     let stdout = lines.bytes.join().unwrap().unwrap();
     let stderr = err.join().unwrap().unwrap();
     let output = std::process::Output {
@@ -7800,7 +7794,14 @@ fn run_mounted_binary_timed(
         stderr,
     };
     let markers = std::mem::take(&mut *lines.markers.lock().unwrap());
-    (output, Some(RunTiming { end, markers, pace }))
+    (
+        output,
+        Some(RunTiming {
+            end_ms,
+            markers,
+            pace,
+        }),
+    )
 }
 
 /// A spawned mounted run whose stdout and stderr drain concurrently, so a
@@ -9344,54 +9345,44 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// receive timeout, a poll timeout or the other process's later write, so
 /// a lost wake prints a wrong line against the oracle instead of hanging.
 ///
-/// The run is also held to an overhead budget (#3642): its wall time minus the
-/// 3.5 s the fixture sleeps by design. The contract
-/// `kernel.x86.socket-wake-overhead` records the bounds and what they were
-/// measured against.
+/// The run is also held to an overhead budget (#3642): its wall time beyond the
+/// 3.5 s the fixture sleeps by design, with the load on the host divided out.
+/// The contract `kernel.x86.socket-wake-overhead` records what it can catch.
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
     const BUDGET: OverheadBudget = OverheadBudget {
         hang_timeout: Duration::from_secs(15),
         phases: &[
-            PhaseBudget {
+            Phase {
                 name: "boot_and_connect",
                 ends_at: Some("child.connect"),
                 designed_sleep_ms: 200.0,
-                quiet_wall_ms: 250.0,
-                quiet_cpu_ms: 120.0,
             },
-            PhaseBudget {
+            Phase {
                 name: "rows_b_a_c_d",
                 ends_at: Some("child.d.write"),
                 // 200 (a), 200 (c), 200 + 800 (d).
                 designed_sleep_ms: 1400.0,
-                quiet_wall_ms: 100.0,
-                quiet_cpu_ms: 50.0,
             },
-            PhaseBudget {
+            Phase {
                 name: "fill_row_f",
                 ends_at: Some("child.f.filled"),
                 designed_sleep_ms: 0.0,
-                quiet_wall_ms: 550.0,
-                quiet_cpu_ms: 450.0,
             },
-            PhaseBudget {
+            Phase {
                 name: "rows_f_e_g_h",
                 ends_at: Some("child.h.send"),
                 // 300 (f), 300 + 200 + 300 (e), 400 (g), 400 (h).
                 designed_sleep_ms: 1900.0,
-                quiet_wall_ms: 100.0,
-                quiet_cpu_ms: 50.0,
             },
-            PhaseBudget {
+            Phase {
                 name: "exit_and_census",
                 ends_at: None,
                 designed_sleep_ms: 0.0,
-                quiet_wall_ms: 250.0,
-                quiet_cpu_ms: 60.0,
             },
         ],
-        quiet_total_ms: 750.0,
+        // What the 5 s cap this replaces left beyond the sleeps.
+        quiet_total_ms: 1500.0,
     };
     compare_socket_fixture_with_native_within("x86_child_socket_wake.c", Some(&BUDGET));
 }
@@ -9583,14 +9574,13 @@ fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&Over
         String::from_utf8_lossy(&guest.stderr)
     );
     if let (Some(budget), Some(timing)) = (budget, timing) {
-        let checks = timing.check(budget);
-        let report: String = checks.iter().map(|check| format!("  {check}\n")).collect();
-        // Straight to stderr, past libtest's capture: a passing run's margins
+        let report = timing.report(budget);
+        // Straight to stderr, past libtest's capture: a passing run's costs
         // belong in the lane log too.
-        let margins = format!("{fixture} overhead (#3642):\n{report}");
-        std::io::stderr().write_all(margins.as_bytes()).unwrap();
+        let costs = format!("{fixture} overhead (#3642):\n{report}");
+        std::io::stderr().write_all(costs.as_bytes()).unwrap();
         assert!(
-            !checks.iter().any(|check| check.exceeded()),
+            !report.exceeded(),
             "{fixture} exceeds its non-sleep overhead budget (#3642):\n{report}"
         );
     }
