@@ -896,23 +896,46 @@ _test-unit-hvf *ARGS:
     fi
 
 
+# The KVM tests that count instructions (#3642), by exact name. They need a
+# hardware instruction counter, which GitHub's hosted KVM runner does not have:
+# perf_event_open answers ENOENT there (#4336). This is the only list of them,
+# so the tests `CARRICK_KVM_COUNTER_TESTS=0 just test-kvm` leaves out are always
+# the ones `just test-kvm-counter` runs.
+_kvm_counter_tests := "mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget overhead_budget::tests::a_live_run_is_timed_and_counted_by_line"
+
+# Refuse any host but Linux x86_64 with a usable /dev/kvm.
+[private]
+_kvm-host recipe:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{os()}}" != "linux" ] || [ "{{arch()}}" != "x86_64" ]; then
+        echo "{{recipe}}: needs Linux x86_64 with /dev/kvm (this host: {{os()}}/{{arch()}})" >&2
+        exit 1
+    fi
+    if ! { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+        echo "{{recipe}}: /dev/kvm is missing or not read/write for $(id -un)" >&2
+        exit 1
+    fi
+
 # Every KVM-lane test target (`kvm` in `[package.metadata.carrick.test-lanes]`,
 # derived by `carrick-xtask test-lanes`), plus carrick-vmm-kvm's own lib/bin
 # tests and carrick-x86-cpl0-host's lib tests. Linux x86_64 with a usable /dev/kvm only: the recipe refuses anywhere
 # else, and exports CARRICK_REQUIRE_KVM=1 so a test that would skip on a
 # missing device or fixture fails instead. Run by `just accept --profile
 # kvm` and the KVM job in kernel-runtime.yml (merge queue).
+# CARRICK_KVM_COUNTER_TESTS=0 leaves out `_kvm_counter_tests`, and says so: only
+# for a host with no instruction counter, in a workflow where another job runs
+# `just test-kvm-counter`.
 [positional-arguments]
-test-kvm *ARGS:
+test-kvm *ARGS: (_kvm-host "test-kvm")
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ "{{os()}}" != "linux" ] || [ "{{arch()}}" != "x86_64" ]; then
-        echo "test-kvm: needs Linux x86_64 with /dev/kvm (this host: {{os()}}/{{arch()}})" >&2
-        exit 1
-    fi
-    if ! { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
-        echo "test-kvm: /dev/kvm is missing or not read/write for $(id -un)" >&2
-        exit 1
+    left_out=()
+    if [ "${CARRICK_KVM_COUNTER_TESTS:-}" = 0 ]; then
+        for name in {{_kvm_counter_tests}}; do
+            echo "test-kvm: CARRICK_KVM_COUNTER_TESTS=0 leaves out $name (run by \`just test-kvm-counter\`)" >&2
+            left_out+=(--skip "$name")
+        done
     fi
     export CARRICK_REQUIRE_KVM=1
     export CARRICK_VCPU=hardware
@@ -941,7 +964,7 @@ test-kvm *ARGS:
     fi
     while IFS= read -r selection; do
         [ -n "$selection" ] || continue
-        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection "$@" -- --skip serial_host </dev/null || red+=("$selection")
+        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection "$@" -- --skip serial_host "${left_out[@]}" </dev/null || red+=("$selection")
         bash scripts/ci/run-kvm-serial.sh "$serial_filter" \
             env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection "${serial_args[@]}" \
             </dev/null || red+=("$selection (serial_host)")
@@ -950,6 +973,25 @@ test-kvm *ARGS:
         printf 'test-kvm: red kvm-lane selection: %s\n' "${red[@]}" >&2
         exit 1
     fi
+
+# The KVM tests that need a hardware instruction counter, and only those (#4336).
+# A host that cannot count fails them. A name that matches no test fails here,
+# before anything runs, so a rename cannot empty the gate.
+test-kvm-counter: (_kvm-host "test-kvm-counter")
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARRICK_REQUIRE_KVM=1
+    export CARRICK_VCPU=hardware
+    tests=({{_kvm_counter_tests}})
+    counter_tests=({{_admit}} {{_cargo}} test --locked -p carrick-cli {{_platform_features}} --test x86_kvm_run -- --exact "${tests[@]}")
+    listing=$("${counter_tests[@]}" --list)
+    for name in "${tests[@]}"; do
+        if ! grep -Fxq "$name: test" <<< "$listing"; then
+            echo "test-kvm-counter: no test named $name in x86_kvm_run" >&2
+            exit 1
+        fi
+    done
+    "${counter_tests[@]}"
 
 # Soft x86_64 CPU lane (Linux x86_64, no /dev/kvm required): runs the soft-x86
 # lane tests and the production CLI x86_kvm_run suite under CARRICK_VCPU=soft.
@@ -969,8 +1011,9 @@ test-soft-x86 *ARGS:
     done <<< "$selections"
     # Skip the KVM-only rows under CARRICK_VCPU=soft so they never report a
     # trivial `ok` alongside their ignored soft twins (`..._on_soft_x86`:
-    # #3778 exit_group beside readers, #3828 itimer on-time).
-    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host --skip mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm --skip mounted_static_x86_itimer_real_due_on_time_in_every_state_on_kvm </dev/null || red+=("x86_kvm_run")
+    # #3778 exit_group beside readers, #3828 itimer on-time), or a budget that
+    # is KVM's alone (#3642).
+    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host --skip mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm --skip mounted_static_x86_itimer_real_due_on_time_in_every_state_on_kvm --skip mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget </dev/null || red+=("x86_kvm_run")
     env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" serial_host </dev/null || red+=("x86_kvm_run (serial_host)")
     if [ "${#red[@]}" -ne 0 ]; then
         printf 'test-soft-x86: red soft-x86 selection: %s\n' "${red[@]}" >&2

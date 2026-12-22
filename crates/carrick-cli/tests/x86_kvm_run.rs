@@ -9346,14 +9346,40 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// receive timeout, a poll timeout or the other process's later write, so
 /// a lost wake prints a wrong line against the oracle instead of hanging.
 ///
-/// The run is also held to an overhead budget (#3642): the instructions each
-/// part of it executes, and its wall time beyond the 3.5 s the fixture sleeps by
-/// design. The contract `kernel.x86.socket-wake-overhead` records how the
-/// budgets were set and what they can catch.
+/// This row checks correctness only, so it runs on every KVM host. Its cost is
+/// [`mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget`]'s,
+/// which needs a hardware instruction counter (#4336).
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
+    compare_socket_fixture_with_native_limited(
+        "x86_child_socket_wake.c",
+        RunLimit::Deadline(CHILD_SOCKET_WAKE_HANG_TIMEOUT),
+    );
+}
+
+/// When `x86_child_socket_wake.c` counts as hung on KVM. It sleeps 3.5 s by
+/// design, so the usual five seconds failed it on a busy host with nothing
+/// wrong (#3642). This is not a cost bound.
+const CHILD_SOCKET_WAKE_HANG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The overhead budget (#3642) of
+/// [`mounted_static_x86_child_socket_wake_matches_native`]'s run: the
+/// instructions each part of it executes, and its wall time beyond the 3.5 s the
+/// fixture sleeps by design. The contract `kernel.x86.socket-wake-overhead`
+/// records how the budgets were set and what they can catch. The budgeted run
+/// must pass the same correctness checks, or its cost means nothing.
+///
+/// A host without a hardware instruction counter fails this row. A lane on such
+/// a host names it in `just test-kvm`'s filter (`_kvm_counter_tests`), and
+/// `just test-kvm-counter` runs it where there is a counter (#4336). The budgets
+/// are KVM's: the soft CPU's cost is its interpreter's.
+#[test]
+fn mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget() {
+    if using_soft_vcpu() {
+        return;
+    }
     const BUDGET: OverheadBudget = OverheadBudget {
-        hang_timeout: Duration::from_secs(15),
+        hang_timeout: CHILD_SOCKET_WAKE_HANG_TIMEOUT,
         phases: &[
             Phase {
                 name: "boot_and_connect",
@@ -9396,7 +9422,10 @@ fn mounted_static_x86_child_socket_wake_matches_native() {
         // What the 5 s cap this replaces left beyond the sleeps.
         quiet_total_ms: 1500.0,
     };
-    compare_socket_fixture_with_native_within("x86_child_socket_wake.c", Some(&BUDGET));
+    compare_socket_fixture_with_native_limited(
+        "x86_child_socket_wake.c",
+        RunLimit::Budget(&BUDGET),
+    );
 }
 
 /// A mixed readiness wait (#1051), the shape of apt's `http` method: a fork
@@ -9482,12 +9511,21 @@ fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
 /// two outputs match, and the census holds no refusal of the socket family
 /// by any caller.
 fn compare_socket_fixture_with_native(fixture: &str) {
-    compare_socket_fixture_with_native_within(fixture, None);
+    compare_socket_fixture_with_native_limited(fixture, RunLimit::Deadline(Duration::from_secs(5)));
 }
 
-/// [`compare_socket_fixture_with_native`], holding a hardware run to `budget`.
-/// The soft CPU keeps its own deadline: its cost is the interpreter's.
-fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&OverheadBudget>) {
+/// What bounds a fixture's mounted run.
+#[derive(Clone, Copy)]
+enum RunLimit<'a> {
+    /// A run still alive this long after it started on KVM is hung. The soft
+    /// CPU has its own deadline.
+    Deadline(Duration),
+    /// The run is timed and its instructions counted against a budget.
+    Budget(&'a OverheadBudget),
+}
+
+/// [`compare_socket_fixture_with_native`] with its mounted run held to `limit`.
+fn compare_socket_fixture_with_native_limited(fixture: &str, limit: RunLimit<'_>) {
     if skip_without_kvm() {
         return;
     }
@@ -9514,18 +9552,26 @@ fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&Over
     // build. On tmpfs an fsync does not wait.
     let memory = tempfile::tempdir_in("/dev/shm").expect("a tmpfs at /dev/shm");
     let census_dir = memory.path().join("census");
-    let budget = budget.filter(|_| !using_soft_vcpu());
-    let (guest, timing) = match budget {
-        Some(budget) => {
-            run_mounted_binary_timed(&elf, "root-network", &census_dir, budget.hang_timeout)
+    let (guest, timed) = match limit {
+        RunLimit::Budget(budget) => {
+            let (guest, timing) =
+                run_mounted_binary_timed(&elf, "root-network", &census_dir, budget.hang_timeout);
+            (guest, timing.map(|timing| (timing, budget)))
         }
-        None => {
-            let (guest, _) = run_mounted_binary_in_archive_with_census(
+        RunLimit::Deadline(kvm) => {
+            let deadline = if using_soft_vcpu() {
+                Duration::from_secs(30)
+            } else {
+                kvm
+            };
+            let (guest, _) = run_mounted_binary_within(
                 &elf,
                 "root-network",
                 false,
                 &empty_image_archive(),
                 Some(&census_dir),
+                deadline,
+                &[],
             );
             (guest, None)
         }
@@ -9585,7 +9631,7 @@ fn compare_socket_fixture_with_native_within(fixture: &str, budget: Option<&Over
         "guest stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
-    if let (Some(budget), Some(timing)) = (budget, timing) {
+    if let Some((timing, budget)) = timed {
         let report = timing.report(budget);
         // Straight to stderr, past libtest's capture: a passing run's costs
         // belong in the lane log too.
