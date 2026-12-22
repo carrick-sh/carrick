@@ -127,3 +127,88 @@ impl ReservationWaiters {
         ReleasedWaiters(released)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_process_custody::ProcessWake;
+    use carrick_sched_core::process::{TaskId, TaskSerial};
+    use core::num::{NonZeroI32, NonZeroU64};
+
+    fn key(raw: i32) -> TaskKey {
+        TaskKey {
+            id: TaskId::from_registry_allocation(NonZeroI32::new(raw).unwrap()),
+            serial: TaskSerial::from_registry_allocation(NonZeroU64::new(raw as u64).unwrap()),
+        }
+    }
+
+    fn channel() -> Arc<WaitChannel> {
+        Arc::new(WaitChannel {
+            generation: ProcessWake::new(),
+            mm: 1,
+        })
+    }
+
+    fn assert_wakes(released: ReleasedWaiters, expected: &[&Arc<WaitChannel>]) {
+        let released: Vec<_> = released.into_iter().collect();
+        assert_eq!(released.len(), expected.len());
+        for (released, expected) in released.iter().zip(expected) {
+            assert!(Arc::ptr_eq(released, expected));
+        }
+    }
+
+    /// Two children of one parent wait to exit, and that parent's next fork
+    /// waits behind both: the release wakes the exits, and only the end of
+    /// the last one wakes the fork.
+    #[test]
+    fn a_held_back_fork_waits_for_every_claimant() {
+        let (parent, first, second) = (key(1), key(2), key(3));
+        let (exits, fork) = ([channel(), channel()], channel());
+        let mut waiters = ReservationWaiters::new();
+        let _ = waiters.enrol_exit(parent, first, exits[0].clone());
+        let _ = waiters.enrol_exit(parent, second, exits[1].clone());
+        assert!(waiters.claimed(&parent));
+        assert_wakes(waiters.released(&parent), &[&exits[0], &exits[1]]);
+        assert!(waiters.claimed(&parent), "a release ends no claim");
+
+        let _ = waiters.enrol(parent, fork.clone());
+        assert_wakes(waiters.exit_ended(&first), &[]);
+        assert!(waiters.claimed(&parent));
+        assert_wakes(waiters.exit_ended(&second), &[&fork]);
+        assert!(!waiters.claimed(&parent));
+        assert!(waiters.0.get(&parent).is_none(), "no row outlives its use");
+    }
+
+    /// An exit may wait for several relatives in turn. Its end releases every
+    /// claim, and nothing that another exit or birth still holds.
+    #[test]
+    fn an_ended_exit_drops_only_its_own_claims() {
+        let (parent, child, exiting, other) = (key(1), key(2), key(3), key(4));
+        let (exit, reaper) = (channel(), channel());
+        let mut waiters = ReservationWaiters::new();
+        let _ = waiters.enrol_exit(parent, exiting, exit.clone());
+        assert_wakes(waiters.released(&parent), &[&exit]);
+        let _ = waiters.enrol_exit(child, exiting, exit.clone());
+        assert_wakes(waiters.released(&child), &[&exit]);
+        // A sibling's `wait4` waits for a birth that no exit waits for.
+        let _ = waiters.enrol(other, reaper.clone());
+
+        assert_wakes(waiters.exit_ended(&exiting), &[]);
+        assert!(!waiters.claimed(&parent) && !waiters.claimed(&child));
+        assert_wakes(waiters.released(&other), &[&reaper]);
+    }
+
+    /// One waiter that enrols again before it is woken is published once.
+    #[test]
+    fn a_waiter_enrols_once() {
+        let (parent, exiting) = (key(1), key(2));
+        let exit = channel();
+        let mut waiters = ReservationWaiters::new();
+        let first = waiters.enrol_exit(parent, exiting, exit.clone());
+        let again = waiters.enrol_exit(parent, exiting, exit.clone());
+        assert_eq!(first.observed, again.observed);
+        assert_wakes(waiters.released(&parent), &[&exit]);
+        assert_wakes(waiters.released(&parent), &[]);
+        assert_wakes(waiters.exit_ended(&exiting), &[]);
+    }
+}

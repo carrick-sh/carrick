@@ -176,6 +176,22 @@ std::thread_local! {
     /// holds its parent's birth reservation and another CPU may run (#4386).
     static ON_PREPARE_MM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once inside the next exit that enrolled on a birth's release and
+    /// has not parked yet, where the release can still overtake it (#4386).
+    static ON_RESERVED_EXIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn on_next_reserved_exit(hook: Box<dyn FnOnce()>) {
+    ON_RESERVED_EXIT.with(|slot| assert!(slot.borrow_mut().replace(hook).is_none()));
+}
+
+#[cfg(test)]
+pub(super) fn reserved_exit_enrolled() {
+    if let Some(hook) = ON_RESERVED_EXIT.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 #[cfg(test)]

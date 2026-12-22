@@ -3305,12 +3305,6 @@ enum PendingCloseAdmission<'a> {
     Exec(carrick_core::terminal::ProcessExecAdmission<'a, ThreadLifecyclePage>),
 }
 
-// Pool entries and the carrier's bounded record registry are the maximum
-// member population. A concurrent retirement may lower live() after the
-// snapshot without reducing the receipts Closing still owes.
-const MEMBER_SET_CAPACITY: usize =
-    carrick_el1_abi::THREAD_POOL_ENTRIES + carrick_sched_core::ZONE_RECORDS;
-
 impl<'a> PendingExit<'a> {
     fn completed_receipts(
         &self,
@@ -12308,7 +12302,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         page,
                     )?;
                 }
-                let mut outstanding = Vec::with_capacity(MEMBER_SET_CAPACITY);
+                // Sized by the members found: a pending exit keeps this list
+                // for as long as it waits, and any number of exits may wait
+                // for one fork (#4386).
+                let mut outstanding = Vec::new();
                 let mut pool = Vec::new();
                 // The graph retains exact member controls across pool-entry
                 // reap and restock. Snapshot them before the recyclable page
@@ -13237,6 +13234,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait: reservation_wait::ReservationWait,
         entry: OwnerEntry,
     ) -> Result<Option<LifecycleOutcome>, NativeFailure> {
+        #[cfg(test)]
+        host_test_support::reserved_exit_enrolled();
         let zone = self.source.zone;
         let record = zone
             .slot(self.source.slot)

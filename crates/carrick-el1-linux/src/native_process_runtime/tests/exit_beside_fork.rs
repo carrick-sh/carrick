@@ -286,6 +286,17 @@ impl<C: ProcessContext + 'static> Family<C> {
             .map(|row| row.receipt.status)
     }
 
+    /// Kernel heap bytes the pending exit of `key` holds for the receipts
+    /// its members owe. Any number of exits may wait at once.
+    fn retained_member_list(&self, key: TaskKey) -> usize {
+        let graph = self.fixture.runtime.graph.lock();
+        let outstanding = &graph.pending.exit(&key).unwrap().outstanding;
+        fn element<T>(_: &Vec<T>) -> usize {
+            size_of::<T>()
+        }
+        outstanding.capacity() * element(outstanding)
+    }
+
     fn is_parked(&self, record: RecordRef) -> bool {
         matches!(
             self.fixture.zone.record(record.id).claim(),
@@ -358,6 +369,11 @@ impl<C: ProcessContext + 'static> Family<C> {
         assert!(self.is_parked(record), "the exit waits for the release");
         assert!(self.fixture.zone.slot(cpu.slot).current().is_none());
         assert!(self.is_live(key), "a blocked exit has published nothing");
+        assert_eq!(
+            self.retained_member_list(key),
+            0,
+            "a waiting exit keeps no room for members it does not have"
+        );
         assert_eq!(self.parent(key), parent);
         assert_eq!(self.zombie_status(key), None);
         assert_eq!(
@@ -615,6 +631,59 @@ fn waiting_exit_holds_back_the_next_fork<C, B>(
     assert_eq!(family.parent(born), Some(forking));
 }
 
+/// The birth is released after the exit enrolled on it and before the exit
+/// parked. The release finds no parked owner to wake, so the exit must see
+/// that it already happened and rerun at once: a park here has no later wake.
+fn release_before_the_park_reruns_the_exit<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let Scene {
+        family,
+        exiting: (exit_cpu, exiting),
+        forking: (fork_cpu, forking),
+        ..
+    } = scene::<C, B>(make_words, Reserved::AutoreapingParent);
+    let birth = family.on(fork_cpu, forking, |entry| {
+        entry.fork_reserve(false).unwrap()
+    });
+    let released = Rc::new(Cell::new(false));
+    super::on_next_reserved_exit(Box::new({
+        let released = released.clone();
+        move || {
+            assert!(
+                family
+                    .fixture
+                    .runtime
+                    .graph
+                    .lock()
+                    .owner
+                    .rollback_birth(&birth.permit)
+            );
+            family.on(fork_cpu, forking, |entry| {
+                entry.release_reservation_waiters(forking).unwrap();
+            });
+            released.set(true);
+        }
+    }));
+    let failure = family.on(exit_cpu, exiting, |entry| {
+        assert!(matches!(
+            entry.exit_group(5),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+        entry.take_run_failure()
+    });
+    assert_eq!(failure, None);
+    assert!(released.get(), "the exit met the birth");
+    assert!(
+        !family.is_live(exiting),
+        "an exit whose release already happened must not park"
+    );
+}
+
 /// The two waits of one exit, in order: `exit_group` first waits for a live
 /// sibling thread, and the exit that thread's retirement wakes then meets a
 /// forking child. Each wait has its own wake, and only the last one lets the
@@ -750,6 +819,18 @@ both_isas!(
     waiting_exit_holds_back_its_autoreaping_parents_next_fork_x86,
     waiting_exit_holds_back_its_autoreaping_parents_next_fork_aarch64
 );
+
+#[test]
+fn release_before_the_park_reruns_the_exit_x86() {
+    release_before_the_park_reruns_the_exit::<super::ParkedContextWords, X86Mmu>(words);
+}
+
+#[test]
+fn release_before_the_park_reruns_the_exit_aarch64() {
+    release_before_the_park_reruns_the_exit::<Aarch64ParkedContext, Aarch64Mmu>(
+        super::terminal_park_tests::arm_syscall_words,
+    );
+}
 
 #[test]
 fn exit_waits_for_a_sibling_then_for_a_birth_x86() {
