@@ -1228,6 +1228,24 @@ impl ResidentFaultPlan<'_> {
     }
 }
 
+/// Why the host has no page to supply at an address the mapping owner said the
+/// host maps.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub enum UnresolvedHostPage {
+    /// Past the end of the mapped file: Linux's `SIGBUS`.
+    PastEndOfFile,
+    /// Another thread unmapped or replaced the page after the owner answered.
+    Replaced,
+    /// The owner still names the host.
+    StillMapped,
+}
+
 impl<'a> MemView<'a> {
     pub(in crate::dispatch) fn record_mmap_bus_fault_range(&self, start: u64, len: u64) {
         if len == 0 {
@@ -1272,6 +1290,28 @@ impl<'a> MemView<'a> {
             root.with_root(|model| Ok(model.mapping(addr).is_some_and(|m| !m.anonymous)))
                 .unwrap_or(true)
         })
+    }
+
+    /// Why the host's first-touch path left `addr` unresolved, for a fault the
+    /// mapping owner answered as the host's own page.
+    pub(crate) fn unresolved_host_page(&self, addr: u64) -> UnresolvedHostPage {
+        if self.mmap_fault_is_sigbus(addr) {
+            return UnresolvedHostPage::PastEndOfFile;
+        }
+        let owner = self.mem().lock().delegated_root().cloned();
+        let host_maps_it = owner.is_none_or(|root| {
+            root.with_root(|model| {
+                Ok(model
+                    .mapping(addr)
+                    .is_some_and(|mapping| !mapping.anonymous && mapping.host_backing.is_none()))
+            })
+            .unwrap_or(true)
+        });
+        if host_maps_it {
+            UnresolvedHostPage::StillMapped
+        } else {
+            UnresolvedHostPage::Replaced
+        }
     }
 
     /// Read-only classifier used at the trap boundary before it chooses the
