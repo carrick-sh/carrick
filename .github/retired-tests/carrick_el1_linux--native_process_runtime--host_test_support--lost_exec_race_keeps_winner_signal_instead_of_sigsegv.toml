@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::native_process_runtime::host_test_support::lost_exec_race_keeps_winner_signal_instead_of_sigsegv"
+reason = "#4358: it read the winning signal back out of the entry, where no scheduler looks, so it passed while a killed run root reported nothing and hung. Four tests replace it. They ask the resume for the status, on both ISAs, for a run root and for a forked child, and add a kill inside the commit."
+replaced_by = "carrick_el1_linux::native_process_runtime::host_test_support::a_root_killed_as_its_exec_completes_reports_sigkill_x86"
+pr = 4391
