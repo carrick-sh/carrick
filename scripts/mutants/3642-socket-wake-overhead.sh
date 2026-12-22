@@ -54,9 +54,9 @@ mutant() {
 # M1: main's own parser back, and with it the Unicode regex every start compiled.
 parser='s/inner: parse_reference(input)?,/inner: input.parse::<Reference>()?,/'
 mutant M1 "$spec" "$parser" 'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
-# M2: 8 s of waiting before the guest boots. Load excuses part of a fixed wait,
+# M2: 8 s of waiting before `run` boots the guest. Load excuses part of a fixed wait,
 # so it is far longer than the budget, and still ends before the hang timeout.
-mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_secs(8));\n&/' \
+mutant M2 "$main" 's/^    run_cli(Cli::parse())/    if std::env::args().any(|arg| arg == "run") { std::thread::sleep(std::time::Duration::from_secs(8)); }\n&/' \
     'OVER total wait' "$live" -- "${cli_tests[@]}" "$live"
 # M3: a Unicode class back in the tag.
 mutant M3 "$spec" 's/\[a-zA-Z0-9_\.-\]{{0,127}}/[\\\\w.-]{{0,127}}/; s/\.unicode(false)/.unicode(true)/' \
