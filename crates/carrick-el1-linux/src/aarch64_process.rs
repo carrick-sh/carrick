@@ -764,7 +764,7 @@ fn admit_entry_runtime(
     if source.zone.slot(source.slot).retained_home()
         == carrick_sched_core::RetainedHome::AwaitingRegistration
     {
-        page.publish_ring_leader();
+        runtime.commit_ring_leader()?;
     }
     Ok((runtime, address))
 }
