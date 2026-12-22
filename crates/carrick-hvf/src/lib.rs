@@ -20,8 +20,8 @@
 //! destroys that CPU while unwinding, and the other CPUs keep running until the embedder kicks
 //! them.
 //!
-//! Every [`HvfCpu`] holds an `Arc<Hvf>`, so a CPU is destroyed before `hv_vm_destroy` runs and
-//! before guest RAM or images are unmapped, regardless of drop order. Leaking an [`HvfCpu`] with
+//! Every `HvfCpu` holds an `Arc<Hvf>`, so a CPU is destroyed before `hv_vm_destroy` runs and
+//! before guest RAM or images are unmapped, regardless of drop order. Leaking an `HvfCpu` with
 //! `mem::forget` leaks that `Arc<Hvf>` and keeps the underlying `hv_vcpu_t` alive, so a later kick
 //! cannot reach freed memory or another CPU/VM (though macOS requires destroying a vCPU on the
 //! thread that created it).

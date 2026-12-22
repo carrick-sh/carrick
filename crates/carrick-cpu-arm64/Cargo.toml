@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 carrick-arch.workspace = true
 carrick-wire.workspace = true
+
+[features]
+# Small programs for `carrick-bare`. No kernel turns it on.
+programs = []
