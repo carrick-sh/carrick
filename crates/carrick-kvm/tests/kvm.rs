@@ -202,11 +202,11 @@ impl Machine {
             rings,
             cpus: config(cpus).cpus,
         };
-        // SAFETY: the page of code above.
         assert!(
             (&raw const guest_end as usize) - (&raw const guest as usize) <= 4096,
             "guest stubs exceeded one page"
         );
+        // SAFETY: the page of code above.
         let code = unsafe { std::slice::from_raw_parts(&raw const guest, 4096) };
         m.bytes(CODE, 4096).copy_from(code);
         m.set(ROOT, ROOT + 0x1000 + 3);
@@ -555,6 +555,10 @@ fn guest_and_host_read_one_clock() {
     assert!((before..after).contains(&guest_time));
 
     let (start, ticks) = (Instant::now(), now());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it compares two clocks over a time, so time has to pass"
+    )]
     thread::sleep(Duration::from_millis(100));
     let (ticks, time) = (now() - ticks, start.elapsed());
     let ratio = ticks as f64 / time.as_secs_f64() / m.facts.counter_hz.get() as f64;

@@ -35,10 +35,6 @@ extern "C" fn recurse_entry(lowest: usize) -> ! {
 }
 
 #[inline(never)]
-#[allow(
-    unconditional_recursion,
-    reason = "deliberately overflows the kernel stack into its guard page"
-)]
 fn recurse(depth: usize, lowest: usize) -> ! {
     let mut buf = [depth as u64; 128]; // 1 KiB per frame
     let p = core::hint::black_box(&mut buf);

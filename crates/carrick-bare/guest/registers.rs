@@ -54,14 +54,13 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let mut inside = false;
         let mut saw_pending = false;
         let stopped = loop {
-            match A::enter_user(&mut regs) {
-                Trap::Pending => {
-                    saw_pending = true;
-                    A::cpu().pending.swap(0, SeqCst);
-                    inside |= regs.pc() != CODE;
-                }
-                other => break other,
+            let trap = A::enter_user(&mut regs);
+            if trap != Trap::Pending {
+                break trap;
             }
+            saw_pending = true;
+            A::cpu().pending.swap(0, SeqCst);
+            inside |= regs.pc() != CODE;
         };
         if rounds == 0 || !saw_pending {
             let took = (A::now().0 - run_start).max(1);

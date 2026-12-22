@@ -73,7 +73,7 @@ impl Cpu for KvmCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         let id = self.seat.id();
-        let kick = &self.vm.kicks[id.0 as usize];
+        let kick = self.vm.kick_of(id);
         if kick.wanted() {
             return Stop::Kicked;
         }
@@ -122,7 +122,7 @@ impl Cpu for KvmCpu {
 }
 impl Drop for KvmCpu {
     fn drop(&mut self) {
-        self.vm.kicks[self.seat.id().0 as usize].stop_listening(&self.before);
+        self.vm.kick_of(self.seat.id()).stop_listening(&self.before);
     }
 }
 

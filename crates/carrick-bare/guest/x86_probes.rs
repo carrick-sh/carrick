@@ -24,16 +24,6 @@ mod imp {
         space.activate();
         space
     }
-    fn go(regs: &mut Regs) -> Trap {
-        loop {
-            match A::enter_user(regs) {
-                Trap::Pending => {
-                    A::cpu().pending.swap(0, SeqCst);
-                }
-                other => return other,
-            }
-        }
-    }
     fn start() -> Regs {
         Regs::start(user(CODE), user(SP))
     }
@@ -51,7 +41,7 @@ mod imp {
         a.fs_base = 0x1234_5678;
         a.gs_base = 0x8765_4321;
         A::load_extra(&a);
-        assert_eq!(go(&mut start()), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut start()), Trap::Syscall { imm: 0 });
         A::save_extra(&mut a);
         // `mov fs, 0x2b` and `mov gs, 0x33` inside program A reset both bases to the descriptor
         // base (0) per Intel SDM Vol. 2 `MOV` / AMD64 APM Vol. 2.
@@ -65,7 +55,7 @@ mod imp {
         make_space(&[0x8c, 0xdb, 0x8c, 0xc5, 0x8c, 0xe6, 0x8c, 0xef, 0x0f, 0x05]);
         A::load_extra(&Extra::default());
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0; 4],
@@ -75,7 +65,7 @@ mod imp {
         // Reload A's state and verify the program reads its own selectors and bases back.
         A::load_extra(&a);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0x2b, 0x2b, 0x2b, 0x33],
@@ -91,7 +81,7 @@ mod imp {
         (null3.ds, null3.es, null3.fs, null3.gs) = (3, 3, 3, 3);
         A::load_extra(&null3);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         let mut got3 = Extra::default();
         A::save_extra(&mut got3);
         assert_eq!([regs.rbx, regs.rbp, regs.rsi, regs.rdi], [0; 4]);
@@ -102,7 +92,7 @@ mod imp {
         (forged.ds, forged.es, forged.fs, forged.gs) = (0x08, 0x10, 0x40, 0x1234);
         A::load_extra(&forged);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0; 4],
@@ -182,7 +172,7 @@ mod imp {
         unsafe { A::window(table).cast::<u64>().write(0x00cf_f300_0000_ffff) };
         space.map(0, table, RW);
         let mut regs = start();
-        let trap = go(&mut regs);
+        let trap = enter_user(&mut regs);
         assert_eq!(
             trap,
             Trap::Fault(UserFault::GeneralProtection),
@@ -199,9 +189,13 @@ mod imp {
         make_space(&[0x9c, 0x81, 0x0c, 0x24, 0, 1, 0, 0, 0x9d, 0x0f, 0x05, 0x90]);
         for round in 0..cx.rounds() {
             let mut regs = start();
-            assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 }, "round {round}");
             assert_eq!(
-                go(&mut regs),
+                enter_user(&mut regs),
+                Trap::Syscall { imm: 0 },
+                "round {round}"
+            );
+            assert_eq!(
+                enter_user(&mut regs),
                 Trap::Fault(UserFault::Step),
                 "round {round} after syscall"
             );

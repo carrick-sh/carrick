@@ -25,5 +25,6 @@ pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
         to.store(byte, Relaxed);
     }
     // Last, so that a reader can tell what is whole.
-    mine.text_len.store(text.len() as u32, Release);
+    mine.text_len
+        .store(u32::try_from(text.len()).unwrap_or(u32::MAX), Release);
 }

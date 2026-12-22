@@ -101,13 +101,15 @@ impl ElfNote {
     pub const fn new(note: KernelNote) -> ElfNote {
         ElfNote {
             owner_len: 8,
-            len: size_of::<KernelNote>() as u32,
+            len: NOTE_LEN,
             kind: 1,
             owner: *b"carrick\0",
             note,
         }
     }
 }
+const NOTE_LEN: u32 = 264;
+const _: () = assert!(size_of::<KernelNote>() == NOTE_LEN as usize);
 const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
 
 /// A register's number means something only to a leaf and to the adapters for the same CPU.

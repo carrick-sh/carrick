@@ -37,6 +37,10 @@ pub use word::*;
 /// The kernel contradicts itself, so it stops.
 #[inline]
 #[track_caller]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "whether the law holds is one bool, with nothing to change places with"
+)]
 fn check(ok: bool, what: &'static str) {
     if !ok {
         panic!("{what}")

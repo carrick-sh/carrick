@@ -47,10 +47,10 @@ struct Cpu {
     steal: StealTime,
 }
 static CPUS: [Cpu; MAX_CPUS] = {
-    const fn cpu(id: usize) -> Cpu {
-        let trap_stack = (STACKS + id * SLOT + TRAP_STACK_END) as u64;
+    const fn cpu(id: u32) -> Cpu {
+        let trap_stack = (STACKS + id as usize * SLOT + TRAP_STACK_END) as u64;
         Cpu {
-            head: CpuHead::new(CpuId(id as u32)),
+            head: CpuHead::new(CpuId(id)),
             regs: AtomicU64::new(0),
             kernel_sp: AtomicU64::new(0),
             program_sp: AtomicU64::new(0),
@@ -62,8 +62,8 @@ static CPUS: [Cpu; MAX_CPUS] = {
     }
     let mut all = [const { cpu(0) }; MAX_CPUS];
     let mut id = 1;
-    while id < MAX_CPUS {
-        all[id] = cpu(id);
+    while (id as usize) < MAX_CPUS {
+        all[id as usize] = cpu(id);
         id += 1;
     }
     all
@@ -165,7 +165,7 @@ fn read_msr(register: u32) -> u64 {
     (high as u64) << 32 | low as u64
 }
 fn write_msr(register: u32, value: u64) {
-    let (low, high) = (value as u32, (value >> 32) as u32);
+    let (low, high) = ((value & 0xffff_ffff) as u32, (value >> 32) as u32);
     // SAFETY: only this crate's fixed registers, with values it owns.
     unsafe { asm!("wrmsr", in("ecx") register, in("eax") low, in("edx") high, options(nostack)) }
 }
@@ -197,7 +197,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         "guest image area outside the 512 GiB direct window"
     );
     assert!(
-        record.cpus <= MAX_CPUS as u32,
+        record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots"
     );
     let cpu = &CPUS[id as usize];
@@ -261,7 +261,7 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         _ => here(),
     };
     let overflow = matches!(frame.cause, trap::PAGE_FAULT | trap::DOUBLE_FAULT)
-        && (address as usize).wrapping_sub(STACKS) < ALL_PLACES * SLOT;
+        && address.wrapping_sub(STACKS as u64) < (ALL_PLACES * SLOT) as u64;
     let why = if overflow {
         "a kernel stack overflowed"
     } else {
@@ -343,13 +343,13 @@ unsafe impl Arch for X86 {
     }
     fn load_extra(from: &Extra) {
         // The CPU refuses an address that isn't canonical.
-        let canonical = |base: u64| (base as i64) << 16 >> 16;
+        let canonical = |base: u64| base.cast_signed() << 16 >> 16;
         // Only selectors ring 3 keeps across `iretq` on our GDT: USER_DATA (0x28..=0x2b) or readable
         // USER_CODE (0x30..=0x33). Null selectors (`0..=3`, which `iretq` clears to 0 anyway) and
         // anything else become 0 so a forged `Extra` can never fault in ring 0 or hand out a kernel
         // selector (Intel SDM Vol. 3A §6.12.1; AMD64 APM Vol. 2).
-        const USER_DATA_BASE: u16 = USER_DATA as u16 & !3;
-        const USER_CODE_BASE: u16 = USER_CODE as u16 & !3;
+        const USER_DATA_BASE: u16 = USER_DATA & !3;
+        const USER_CODE_BASE: u16 = USER_CODE & !3;
         let safe_sel = |sel: u16| match sel & !3 {
             USER_DATA_BASE | USER_CODE_BASE => sel,
             _ => 0,
@@ -470,11 +470,8 @@ unsafe impl Arch for X86 {
                 UserOp::CompareAndSwap { old, new } => user_swap_asm(at.get(), old, new),
             }
         };
-        if was == REFUSED {
-            Err(Refused)
-        } else {
-            Ok(was as u32)
-        }
+        // `REFUSED` is the one answer that doesn't fit.
+        u32::try_from(was).map_err(|_| Refused)
     }
 
     fn cpu() -> &'static CpuHead {

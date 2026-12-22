@@ -4,6 +4,7 @@ use crate::{
     gate::Waiting,
     level::NodeL,
     list::{Place, Who},
+    word::say,
 };
 use core::{
     cell::Cell,
@@ -148,7 +149,9 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 let (next, old) = match replace(stage, Stage::Free) {
                     Stage::Free => (Stage::Waiting(count), None),
                     Stage::Withdrawn(old) => (Stage::Again(count), Some(old)),
-                    _ => panic!("O2: a node was enrolled twice"),
+                    Stage::Waiting(_) | Stage::Granted(..) | Stage::Again(_) => {
+                        panic!("O2: a node was enrolled twice")
+                    }
                 };
                 *stage = next;
                 // SAFETY: it was in no queue. The count keeps the owner where it is, and the node
@@ -232,7 +235,9 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             let (count, listed) = match replace(stage, Stage::Free) {
                 Stage::Waiting(count) => (count, false),
                 Stage::Again(count) => (count, true),
-                _ => panic!("O1: a node was granted that didn't wait"),
+                Stage::Free | Stage::Granted(..) | Stage::Withdrawn(_) => {
+                    panic!("O1: a node was granted that didn't wait")
+                }
             };
             *stage = Stage::Granted(count, got);
             enrolled::<P>(-1);
@@ -298,8 +303,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 unsafe { w.look(&self.place, out) }
             }
             Stage::Granted(..) => {
-                // If the report has no room for the text, the answer still counts.
-                let _ = write!(out, "nothing: it was granted, and it never ran");
+                say(out, "nothing: it was granted, and it never ran");
                 Waits::Overlooked
             }
         })

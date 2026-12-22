@@ -117,7 +117,12 @@ pub(crate) enum Source {
 struct Bits(u64);
 impl Bits {
     fn phase(self) -> Phase {
-        [Phase::Running, Phase::Arming, Phase::Parked, Phase::Woken][(self.0 & 3) as usize]
+        match self.0 & 3 {
+            0 => Phase::Running,
+            1 => Phase::Arming,
+            2 => Phase::Parked,
+            _ => Phase::Woken,
+        }
     }
     fn source(self) -> Source {
         match self.0 >> 2 & 3 {
@@ -127,10 +132,10 @@ impl Bits {
         }
     }
     fn alerts(self) -> Alerts {
-        Alerts((self.0 >> 8) as u8)
+        Alerts((self.0 >> 8 & 0xff) as u8)
     }
     fn accept(self) -> Alerts {
-        Alerts((self.0 >> 16) as u8)
+        Alerts((self.0 >> 16 & 0xff) as u8)
     }
     /// Posted, and accepted.
     fn due(self) -> Alerts {
@@ -145,6 +150,15 @@ impl Bits {
     fn waiting(self) -> bool {
         matches!(self.phase(), Phase::Arming | Phase::Parked)
     }
+}
+
+/// Adds to the idle check's report.
+pub(crate) fn say(out: &mut dyn fmt::Write, what: impl fmt::Display) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "if the report has no room for the text, the check's answer still counts"
+    )]
+    let _ = write!(out, "{what}");
 }
 
 /// A place that a thread waits in, with its types forgotten.
@@ -219,15 +233,14 @@ impl<P: Platform> Word<P> {
     /// Every CPU is idle, and stays so. The caller has seen what each did before.
     pub unsafe fn check(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
         let b = Bits(self.word.load(Acquire));
-        // If the report has no room for the text, the answer still counts.
         match b.phase() {
             Phase::Running => return Waits::No,
             Phase::Arming | Phase::Woken => {
-                let _ = write!(out, "nothing: its wait is over, and it never ran again");
+                say(out, "nothing: its wait is over, and it never ran again");
                 return Waits::Overlooked;
             }
             Phase::Parked if b.due().any() => {
-                let _ = write!(out, "nothing: it was told something that ends its wait");
+                say(out, "nothing: it was told something that ends its wait");
                 return Waits::Overlooked;
             }
             Phase::Parked => {}
@@ -244,7 +257,7 @@ impl<P: Platform> Word<P> {
                 next = place.as_ref().also();
             }
             if next.is_some() {
-                let _ = write!(out, ", or ");
+                say(out, ", or ");
             }
         }
         all
@@ -339,7 +352,7 @@ impl<P: Platform> Word<P> {
             Ok(old) => {
                 note!(match by {
                     Source::Clock => "the clock claims a thread",
-                    _ => "a gate claims a thread",
+                    Source::Gate | Source::Alert => "a gate claims a thread",
                 });
                 if old.phase() == Phase::Parked {
                     self.woken()
@@ -385,7 +398,7 @@ impl<P: Platform> Word<P> {
             }
             Phase::Running if !wrong!(NoNudge) => P::nudge(&self.seat),
             // It is in the kernel. It looks at its alerts before it leaves, or sleeps again.
-            _ => {}
+            Phase::Running | Phase::Arming | Phase::Parked | Phase::Woken => {}
         }
     }
 

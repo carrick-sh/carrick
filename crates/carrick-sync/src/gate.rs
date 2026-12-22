@@ -4,7 +4,7 @@ use crate::{
     Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node, Observer,
     Platform, Spin, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
-    word::Source,
+    word::{Source, say},
 };
 use core::{
     convert::Infallible,
@@ -225,8 +225,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
         let overlooked = self.state.ready(&want) && (!T::FIFO || first);
         let ready = if overlooked { ", which is there" } else { "" };
-        // If the report has no room for the text, the answer still counts.
-        let _ = write!(out, "{} ({want:?}){ready}", T::NAME);
+        say(out, format_args!("{} ({want:?}){ready}", T::NAME));
         if overlooked {
             Waits::Overlooked
         } else {
@@ -469,15 +468,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Ok(First::Queued)
         })?;
         #[cfg(test)]
-        let first = match first {
-            First::Refused(_) if wrong!(CheckThenEnrol) => self.hold(at, |w, _| {
+        let first = if wrong!(CheckThenEnrol) && matches!(first, First::Refused(_)) {
+            self.hold(at, |w, _| {
                 w.lawless = true;
                 let _ = me.word().arm(accept);
                 // SAFETY: as above.
                 unsafe { w.queue_up(self, &place, who, want) };
                 First::Queued
-            }),
-            first => first,
+            })
+        } else {
+            first
         };
         match first {
             First::Go(got) => return Ok(Ok(got)),
@@ -488,7 +488,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         sleep(at, me, deadline);
         // 3. Leave the queue and read the result, in one hold of the lock.
         let got = leave(place, at);
-        Ok(end(me, got.is_some(), deadline.is_some()).map(|()| got.expect("`end` checked it")))
+        Ok(end(me, got, deadline))
     }
 
     /// Changes the state, grants, then changes it back, in one hold (`FUTEX_WAKE`, `PulseEvent`).
@@ -761,16 +761,20 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
 }
 
 /// Every queue has been left. Says how the wait ended.
-fn end<P: Platform>(me: &Current<'_, P>, got: bool, timed: bool) -> Result<(), Ended> {
+fn end<P: Platform, R>(
+    me: &Current<'_, P>,
+    got: Option<R>,
+    deadline: Option<Instant>,
+) -> Result<R, Ended> {
     let (won, due) = me.word().disarm();
     check(
-        got == (won == Source::Gate),
+        got.is_some() == (won == Source::Gate),
         "I3: the result doesn't match the winner",
     );
     match won {
-        Source::Gate => Ok(()),
+        Source::Gate => Ok(got.expect("checked just now")),
         Source::Clock => {
-            check(timed, "I3: timed out without a deadline");
+            check(deadline.is_some(), "I3: timed out without a deadline");
             Err(Ended::TimedOut)
         }
         Source::Alert => {
@@ -877,7 +881,7 @@ pub fn wait_any<P: Platform>(
     let joined = decided.map_or(set.len(), |i| i + 1);
     sleep(at, me, until.deadline);
     let mut won = None;
-    for (i, w) in set[..joined].iter().enumerate() {
+    for (i, w) in set.iter().take(joined).enumerate() {
         if wrong!(AnyStays) && won.is_some() {
             break;
         }
@@ -886,6 +890,5 @@ pub fn wait_any<P: Platform>(
             won = Some(i);
         }
     }
-    end(me, won.is_some(), until.deadline.is_some())?;
-    Ok(won.expect("`end` checked it"))
+    end(me, won, until.deadline)
 }

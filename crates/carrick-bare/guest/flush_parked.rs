@@ -123,7 +123,9 @@ mod imp {
                     }
                     Trap::PageFault { va, .. } if va.get() == WINDOW => {}
                     Trap::Syscall { .. } => break,
-                    other => panic!("unexpected trap in flush_reader: {other:?}"),
+                    other @ (Trap::PageFault { .. } | Trap::Fault(_)) => {
+                        panic!("unexpected trap in flush_reader: {other:?}")
+                    }
                 }
             }
             READER_DONE.store(1, Release);
