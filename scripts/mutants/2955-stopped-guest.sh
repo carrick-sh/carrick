@@ -4,9 +4,10 @@
 # expected message, while the same binary passes it with no mutant selected.
 # Anything else is SURVIVED-or-INVALID.
 #
-# A carrick-kernel test build takes minutes and about 10 GB, so all mutants go
-# into one build and MUTANT picks one at run time. The script edits the sources
-# of the worktree it runs in and restores them when it ends.
+# A carrick-kernel test build takes minutes and gigabytes, so all mutants go
+# into one build (with line tables only) and MUTANT picks one at run time. The
+# script edits the sources of the worktree it runs in and restores them when it
+# ends.
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit first"; exit 2; }
@@ -14,6 +15,7 @@ D=${MUTANT_DIR:-${TMPDIR:-/tmp}/2955-mutants}; rm -rf "$D"; mkdir -p "$D"; S=$D/
 FILES="crates/carrick-el1-abi/src/ipc.rs crates/carrick-fd-core/src/lib.rs
   crates/carrick-kernel/src/el1_ipc.rs crates/carrick-kernel/src/el1_zone.rs
   crates/carrick-kernel/src/kernel/objects/ipc.rs
+  crates/carrick-kernel/src/kernel/registry.rs
   crates/carrick-runtime/src/vcpu_loop/executor/pool.rs"
 # shellcheck disable=SC2086
 trap 'git checkout -q -- $FILES' EXIT
@@ -21,6 +23,7 @@ python3 - <<'PY' || { echo "MUTANTS FAIL: a source no longer matches"; exit 1; }
 A, C = "crates/carrick-el1-abi/src/ipc.rs", "crates/carrick-fd-core/src/lib.rs"
 K, Z = "crates/carrick-kernel/src/el1_ipc.rs", "crates/carrick-kernel/src/el1_zone.rs"
 B = "crates/carrick-kernel/src/kernel/objects/ipc.rs"
+R = "crates/carrick-kernel/src/kernel/registry.rs"
 P = "crates/carrick-runtime/src/vcpu_loop/executor/pool.rs"
 M = "carrick_fd_core::mutant"
 def edit(path, old, new):
@@ -62,6 +65,17 @@ edit(B, "        if !self.owner.region().guest_stopped() {",
 edit(Z, "        if *guest_stopped {", f"        if !{M}(7) && *guest_stopped {{")
 edit(K, "        if self.region().guest_stopped() {\n            // No waiter",
      f"        if !{M}(8) && self.region().guest_stopped() {{\n            // No waiter")
+edit(R, "&|| !self.guest_stopped.load(Ordering::Acquire),",
+     '&|| std::env::var("MUTANT").as_deref() == Ok("11")\n                    || !self.guest_stopped.load(Ordering::Acquire),')
+# 12: a stopped guest's id table is never touched again, held or not.
+edit(R, "    ) -> Result<R, IdError> {\n        let mut result = None;",
+     """    ) -> Result<R, IdError> {
+        if std::env::var("MUTANT").as_deref() == Ok("12")
+            && self.guest_stopped.load(Ordering::Acquire)
+        {
+            return Err(IdError::AuthorityTransferred);
+        }
+        let mut result = None;""")
 STOP = "        self.scheduler.kernel().stop_guest_execution();"
 ON = 'std::env::var("MUTANT").as_deref()'
 edit(P, STOP, f'        if {ON} != Ok("9") {{\n    {STOP}\n        }}')
@@ -72,7 +86,8 @@ PY
 git diff > "$D/mutants.patch"
 build() { # crate name, cargo arguments: print the test binary
   local name=$1; shift
-  cargo test --locked "$@" --lib --no-run --message-format=json 2> "$D/build-$name.log" \
+  cargo test --locked --config 'profile.dev.package.carrick-kernel.debug="line-tables-only"' \
+    --config 'profile.test.package.carrick-kernel.debug="line-tables-only"' "$@" --lib --no-run --message-format=json 2> "$D/build-$name.log" \
     | python3 -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -108,9 +123,13 @@ mutant RefusalIsFatal 5 "$KT" $W::a_table_drop_leaves_a_table_lock_a_stopped_vcp
 mutant MapIsEditedAfterTheStop 6 "$KT" $W::a_file_table_drop_leaves_a_table_map_a_stopped_vcpu_writes "waits for the table map's writer lock"
 mutant WaitersAreWokenAfterTheStop 7 "$KT" $V::release_after_the_stop_leaves_a_lane_a_stopped_vcpu_holds "waits for a lane a stopped vCPU holds"
 mutant UnlockPublishesAfterTheStop 8 "$KT" $V::unlock_after_the_stop_leaves_a_run_queue_a_stopped_vcpu_holds "waits for a run queue a stopped vCPU holds"
+# The guest's id table: refused while held, still used while free.
+I=kernel::registry::tests
+mutant IdTableHolderIsWaitedFor 11 "$KT" $I::a_kernel_drop_leaves_an_id_table_a_stopped_vcpu_holds "waits for an id table a stopped vCPU holds"
+mutant FreeIdTableIsAbandoned 12 "$KT" $I::a_kernel_drop_after_the_stop_returns_its_ids_to_a_free_table "left: 1"
 # The pool records the stop, after the joins and before the last teardown.
 mutant StopIsNotRecorded 9 "$RT" $X "assertion failed: ipc.region\(\).guest_stopped\(\)"
 mutant StopIsRecordedBeforeTheJoins 10 "$RT" $X "left: \[true, true\]"
 cat "$S"
-[ "$(grep -c " KILLED " "$S")" = 10 ] || { echo "MUTANTS FAIL"; exit 1; }
+[ "$(grep -c " KILLED " "$S")" = 12 ] || { echo "MUTANTS FAIL"; exit 1; }
 echo "MUTANTS PASS"

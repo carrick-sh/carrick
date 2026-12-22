@@ -1728,6 +1728,7 @@ impl Kernel {
     /// Every executor has joined: no vCPU enters this guest again. What the
     /// host still tears down must not wait for a guest lock holder (#2955).
     pub fn stop_guest_execution(&self) {
+        self.ids.stop_guest();
         if let Some(owner) = self.existing_ipc() {
             owner.region().stop_guest();
         }

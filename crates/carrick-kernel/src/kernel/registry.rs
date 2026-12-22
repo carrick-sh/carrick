@@ -4,6 +4,7 @@ use carrick_sched_core::process::identity_allocator::{
 };
 pub use carrick_sched_core::process::identity_allocator::{IdError, IdRegistryCounts};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -17,27 +18,43 @@ use super::ids::{LinuxTid, ProcessGroupId, SessionId, TaskId};
 #[derive(Clone, Debug)]
 pub struct IdRegistry {
     state: Arc<Mutex<HostNamespaceAuthority>>,
+    /// Outside the mutex: a holder may be waiting for the zone's lock.
+    guest_stopped: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
 enum HostNamespaceAuthority {
     Local(NamespaceState),
-    Zone(Arc<dyn carrick_hal::birth_serial::BirthSerialSource>),
+    Zone(ZoneNamespace),
 }
 
-impl HostNamespaceAuthority {
-    fn zone_view<R>(
-        source: &Arc<dyn carrick_hal::birth_serial::BirthSerialSource>,
+/// The carrier's id table, which its guest locks too.
+#[derive(Debug)]
+struct ZoneNamespace {
+    source: Arc<dyn carrick_hal::birth_serial::BirthSerialSource>,
+    guest_stopped: Arc<AtomicBool>,
+}
+
+impl ZoneNamespace {
+    fn view<R>(
+        &self,
         mut operation: impl FnMut(&mut NamespaceView<'_>) -> R,
     ) -> Result<R, IdError> {
         let mut result = None;
-        source
-            .with_namespace(source.identity(), &mut |view| {
-                result = Some(operation(view));
-            })
+        self.source
+            .with_namespace(
+                self.source.identity(),
+                &|| !self.guest_stopped.load(Ordering::Acquire),
+                &mut |view| {
+                    result = Some(operation(view));
+                },
+            )
             .map_err(|_| IdError::AuthorityTransferred)?;
         result.ok_or(IdError::AuthorityTransferred)
     }
+}
+
+impl HostNamespaceAuthority {
     fn bind_visible_domain(
         &mut self,
         raw: i32,
@@ -45,63 +62,61 @@ impl HostNamespaceAuthority {
     ) -> Result<(), IdError> {
         match self {
             Self::Local(state) => state.bind_visible_domain(raw, namespace),
-            Self::Zone(source) => {
-                Self::zone_view(source, |view| view.bind_visible_domain(raw, namespace))?
-            }
+            Self::Zone(zone) => zone.view(|view| view.bind_visible_domain(raw, namespace))?,
         }
     }
     fn reserve_next(&mut self, kind: ClaimKind) -> Result<InternalIdentity, IdError> {
         match self {
             Self::Local(state) => state.reserve_next(kind),
-            Self::Zone(source) => Self::zone_view(source, |view| view.reserve_next(kind))?,
+            Self::Zone(zone) => zone.view(|view| view.reserve_next(kind))?,
         }
     }
     fn reserve_exact(&mut self, raw: i32, kind: ClaimKind) -> Result<InternalIdentity, IdError> {
         match self {
             Self::Local(state) => state.reserve_exact(raw, kind),
-            Self::Zone(source) => Self::zone_view(source, |view| view.reserve_exact(raw, kind))?,
+            Self::Zone(zone) => zone.view(|view| view.reserve_exact(raw, kind))?,
         }
     }
     fn claim_related(&mut self, raw: i32, kind: ClaimKind) -> Result<InternalIdentity, IdError> {
         match self {
             Self::Local(state) => state.claim_related(raw, kind),
-            Self::Zone(source) => Self::zone_view(source, |view| view.claim_related(raw, kind))?,
+            Self::Zone(zone) => zone.view(|view| view.claim_related(raw, kind))?,
         }
     }
     fn release(&mut self, raw: InternalIdentity, kind: ClaimKind) {
         match self {
             Self::Local(state) => state.release(raw, kind),
-            Self::Zone(source) => {
-                let _ = Self::zone_view(source, |view| view.release(raw, kind));
+            Self::Zone(zone) => {
+                let _ = zone.view(|view| view.release(raw, kind));
             }
         }
     }
     fn reserve_visible(&mut self, namespace: VisibleNamespace) -> Result<VisibleIdentity, IdError> {
         match self {
             Self::Local(state) => state.reserve_visible(namespace).ok_or(IdError::Exhausted),
-            Self::Zone(source) => Self::zone_view(source, |view| view.reserve_visible(namespace))?,
+            Self::Zone(zone) => zone.view(|view| view.reserve_visible(namespace))?,
         }
     }
     fn retire_visible_namespace(&mut self, namespace: VisibleNamespace) {
         match self {
             Self::Local(state) => state.retire_visible_namespace(namespace),
-            Self::Zone(source) => {
-                let _ = Self::zone_view(source, |view| view.retire_visible_namespace(namespace));
+            Self::Zone(zone) => {
+                let _ = zone.view(|view| view.retire_visible_namespace(namespace));
             }
         }
     }
     fn is_reserved_number(&self, raw: i32) -> bool {
         match self {
             Self::Local(state) => state.is_reserved_number(raw),
-            Self::Zone(source) => {
-                Self::zone_view(source, |view| view.is_reserved_number(raw)).unwrap_or(false)
-            }
+            Self::Zone(zone) => zone
+                .view(|view| view.is_reserved_number(raw))
+                .unwrap_or(false),
         }
     }
     fn counts(&self) -> IdRegistryCounts {
         match self {
             Self::Local(state) => state.counts(),
-            Self::Zone(source) => Self::zone_view(source, |view| view.counts()).unwrap_or_default(),
+            Self::Zone(zone) => zone.view(|view| view.counts()).unwrap_or_default(),
         }
     }
     fn refused_attempts(&self) -> Option<u64> {
@@ -120,8 +135,8 @@ impl HostNamespaceAuthority {
     fn set_next(&mut self, raw: i32) {
         match self {
             Self::Local(state) => state.set_next(raw),
-            Self::Zone(source) => {
-                let _ = Self::zone_view(source, |view| view.set_next(raw));
+            Self::Zone(zone) => {
+                let _ = zone.view(|view| view.set_next(raw));
             }
         }
     }
@@ -129,9 +144,9 @@ impl HostNamespaceAuthority {
     fn visible_namespace_count(&self) -> usize {
         match self {
             Self::Local(state) => state.visible_namespace_count(),
-            Self::Zone(source) => {
-                Self::zone_view(source, |view| view.visible_namespace_count()).unwrap_or_default()
-            }
+            Self::Zone(zone) => zone
+                .view(|view| view.visible_namespace_count())
+                .unwrap_or_default(),
         }
     }
 }
@@ -163,20 +178,29 @@ impl IdRegistry {
         source: Arc<dyn carrick_hal::birth_serial::BirthSerialSource>,
     ) -> Result<(), IdError> {
         let mut authority = self.state.lock();
+        let zone = ZoneNamespace {
+            source,
+            guest_stopped: Arc::clone(&self.guest_stopped),
+        };
         match &*authority {
             HostNamespaceAuthority::Zone(old) => {
-                return if old.identity() == source.identity() {
+                return if old.source.identity() == zone.source.identity() {
                     Ok(())
                 } else {
                     Err(IdError::AuthorityTransferred)
                 };
             }
             HostNamespaceAuthority::Local(local) => {
-                HostNamespaceAuthority::zone_view(&source, |view| local.adopt_into(view))??;
+                zone.view(|view| local.adopt_into(view))??;
             }
         }
-        *authority = HostNamespaceAuthority::Zone(source);
+        *authority = HostNamespaceAuthority::Zone(zone);
         Ok(())
+    }
+    /// No vCPU runs again: one may have been cut off holding the zone's id
+    /// table, so from here on a held table is refused, never waited for.
+    pub(crate) fn stop_guest(&self) {
+        self.guest_stopped.store(true, Ordering::Release);
     }
     pub fn bind_visible_domain(
         &self,
@@ -295,6 +319,7 @@ impl IdRegistry {
             state: Arc::new(Mutex::new(HostNamespaceAuthority::Local(
                 NamespaceState::new(first, last, next),
             ))),
+            guest_stopped: Arc::default(),
         }
     }
 

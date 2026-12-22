@@ -180,6 +180,28 @@ impl NamespaceTable {
         wait: &impl crate::ShortLockWait,
         f: impl FnOnce(&mut NamespaceView<'_>) -> R,
     ) -> R {
+        self.acquire(|attempt| {
+            wait.wait_short(attempt);
+            true
+        });
+        self.locked_view(f)
+    }
+    /// [`Self::with_view`] for a host whose guest can stop for good. A guest
+    /// section that was cut off by the stop never releases the lock, so once
+    /// `guest_runs` answers `false` a held table refuses (`None`).
+    pub fn with_view_while<R>(
+        &self,
+        guest_runs: impl Fn() -> bool,
+        f: impl FnOnce(&mut NamespaceView<'_>) -> R,
+    ) -> Option<R> {
+        self.acquire(|_| {
+            core::hint::spin_loop();
+            guest_runs()
+        })
+        .then(|| self.locked_view(f))
+    }
+    /// Take the leaf lock; `false` once `wait` gives up.
+    fn acquire(&self, mut wait: impl FnMut(u32) -> bool) -> bool {
         let mut attempt = 0_u32;
         while self
             .lock
@@ -190,9 +212,15 @@ impl NamespaceTable {
             if OBSERVED_NAMESPACE.load(Ordering::Acquire) == core::ptr::from_ref(self).addr() {
                 NAMESPACE_CONTENDED.store(true, Ordering::Release);
             }
-            wait.wait_short(attempt);
+            if !wait(attempt) {
+                return false;
+            }
             attempt = attempt.saturating_add(1);
         }
+        true
+    }
+    /// Run `f` under the lock [`Self::acquire`] just took, then release it.
+    fn locked_view<R>(&self, f: impl FnOnce(&mut NamespaceView<'_>) -> R) -> R {
         struct Unlock<'a>(&'a AtomicU32);
         impl Drop for Unlock<'_> {
             fn drop(&mut self) {

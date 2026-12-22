@@ -49,11 +49,14 @@ pub enum BirthSourceError {
 /// escapes this boundary. Guest issuance accesses that same word directly.
 pub trait BirthSerialSource: Send + Sync + core::fmt::Debug {
     fn identity(&self) -> &BirthSourceIdentity;
-    /// Lend the retained zone's namespace under its non-refusing leaf lock.
+    /// Lend the retained zone's namespace under its leaf lock, waiting for a
+    /// holder while `guest_runs`. After that `op` does not run on a held table:
+    /// its holder may be a vCPU that never runs again.
     /// The callback must not allocate, cross venues, wake, or acquire locks.
     fn with_namespace(
         &self,
         expected: &BirthSourceIdentity,
+        guest_runs: &dyn Fn() -> bool,
         op: &mut dyn FnMut(&mut carrick_sched_core::process::identity_allocator::NamespaceView<'_>),
     ) -> Result<(), BirthSourceError>;
 
@@ -117,11 +120,11 @@ impl<R: RetainedBirthZone> BirthSerialSource for R {
     fn with_namespace(
         &self,
         expected: &BirthSourceIdentity,
+        guest_runs: &dyn Fn() -> bool,
         op: &mut dyn FnMut(&mut carrick_sched_core::process::identity_allocator::NamespaceView<'_>),
     ) -> Result<(), BirthSourceError> {
         with_expected_zone(self, expected, |zone| {
-            zone.namespace()
-                .with_view(&carrick_sched_core::ShortLockSpin, op);
+            zone.namespace().with_view_while(guest_runs, op);
         })
     }
     fn allocate_mm(
