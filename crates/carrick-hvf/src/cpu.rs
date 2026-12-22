@@ -8,14 +8,10 @@ use carrick_machine::{
 use carrick_wire::arm64::{
     FLAGS, HVC_BELL, HVC_HALT, PC as PC_NUMBER, START_FLAGS, X0 as X0_NUMBER,
 };
-use std::{
-    io,
-    ptr::null_mut,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
-};
+use std::{io, ptr::null_mut, sync::Arc};
+
+const _: () = assert!(size_of::<hv_exit_reason_t>() == size_of::<u32>());
+const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_t, exception) == 8);
 
 pub struct HvfCpu {
     /// Keeps the VM, RAM and images alive past this CPU's drop (and past `mem::forget`).
@@ -27,6 +23,13 @@ pub struct HvfCpu {
 }
 impl HvfCpu {
     pub(crate) fn new(vm: Arc<Hvf>, seat: Seat, entry: &EntryState) -> io::Result<HvfCpu> {
+        let place = seat.id().0 as usize;
+        if place >= vm.kicks.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cpu seat {place} exceeds machine size {}", vm.kicks.len()),
+            ));
+        }
         let (mut cpu, mut exit) = (0, null_mut::<hv_vcpu_exit_t>().cast_const());
         // SAFETY: the CPU belongs to this thread, and the seat keeps it here.
         check(unsafe { hv_vcpu_create(&mut cpu, &mut exit, null_mut()) })?;
@@ -38,8 +41,23 @@ impl HvfCpu {
             seat,
         };
         cpu.set_registers(entry)?;
-        cpu.vm.kicks[cpu.place()].listen(Some(cpu.cpu));
+        cpu.vm.kicks[place].listen(cpu.cpu);
         Ok(cpu)
+    }
+    fn exit_reason(&self) -> u32 {
+        // SAFETY: `hv_exit_reason_t` is a 4-byte `#[repr(C)]` enum at offset 0. Reading it as a
+        // raw `u32` avoids undefined behaviour if a later macOS adds a new exit reason.
+        unsafe { self.exit.cast::<u32>().read() }
+    }
+    fn exit_exception(&self) -> hv_vcpu_exit_exception_t {
+        // SAFETY: `exception` is at byte offset 8 and holds only `u64` fields.
+        unsafe {
+            self.exit
+                .cast::<u8>()
+                .add(8)
+                .cast::<hv_vcpu_exit_exception_t>()
+                .read()
+        }
     }
     fn place(&self) -> usize {
         self.seat.id().0 as usize
@@ -91,11 +109,11 @@ impl HvfCpu {
 
     /// Why the guest left, if it had a reason of its own.
     fn left(&self) -> Result<Call, String> {
-        // SAFETY: the hypervisor fills it before each return, and only this thread runs the CPU.
-        let hv_vcpu_exit_t { reason, exception } = unsafe { *self.exit };
-        if reason != hv_exit_reason_t::EXCEPTION {
-            return Err(format!("{reason:?}"));
+        let reason = self.exit_reason();
+        if reason != hv_exit_reason_t::EXCEPTION as u32 {
+            return Err(format!("exit reason {reason}"));
         }
+        let exception = self.exit_exception();
         let (syndrome, at) = (exception.syndrome, exception.physical_address);
         Err(match syndrome >> 26 {
             HVC => match syndrome as u16 {
@@ -129,15 +147,14 @@ impl Cpu for HvfCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         loop {
-            if self.vm.kicks[self.place()].taken() {
+            if self.vm.kicks[self.place()].wanted() {
                 return Stop::Kicked;
             }
             // SAFETY: this thread's own CPU.
             if let Err(why) = check(unsafe { hv_vcpu_run(self.cpu) }) {
                 return Stop::Broken(BackendFault(why.to_string()));
             }
-            // SAFETY: as in `left`.
-            if unsafe { (*self.exit).reason } == hv_exit_reason_t::CANCELED {
+            if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
                 continue; // a kick, or the rest of one that was taken before it got here
             }
             match self.left() {
@@ -167,39 +184,10 @@ impl Cpu for HvfCpu {
 }
 impl Drop for HvfCpu {
     fn drop(&mut self) {
-        self.vm.kicks[self.place()].listen(None);
+        self.vm.kicks[self.place()].stop_listening();
         // SAFETY: this thread's own CPU, and nobody can kick it any more.
         let gone = check(unsafe { hv_vcpu_destroy(self.cpu) });
         debug_assert!(gone.is_ok(), "{gone:?}");
-    }
-}
-
-/// How other threads get a CPU out of the guest.
-#[derive(Default)]
-pub(crate) struct Kick {
-    wanted: AtomicBool,
-    /// While it exists. The lock keeps it from going away under a kick.
-    cpu: Mutex<Option<hv_vcpu_t>>,
-}
-impl Kick {
-    pub(crate) fn send(&self) {
-        self.wanted.store(true, SeqCst);
-        let guard = self.cpu.lock().expect("a hypervisor call doesn't panic");
-        if let Some(cpu) = *guard {
-            // SAFETY: holding `guard` keeps `Drop` from calling `hv_vcpu_destroy` while
-            // `hv_vcpus_exit` runs. If the CPU isn't in the guest, its next `hv_vcpu_run` returns
-            // at once. Release the lock before asserting so a failure never poisons it.
-            let sent = unsafe { hv_vcpus_exit(&cpu, 1) };
-            drop(guard);
-            let sent = check(sent);
-            debug_assert!(sent.is_ok(), "{sent:?}");
-        }
-    }
-    fn listen(&self, cpu: Option<hv_vcpu_t>) {
-        *self.cpu.lock().expect("as above") = cpu;
-    }
-    fn taken(&self) -> bool {
-        self.wanted.swap(false, SeqCst)
     }
 }
 
@@ -237,11 +225,18 @@ mod tests {
         fn ring(&self, _: CpuId) {}
     }
 
-    /// Without `listen(None)` in `HvfCpu::drop`, kicking a dropped CPU calls `hv_vcpus_exit` on a
+    /// macOS lets a process have one machine at a time, and unit tests run in parallel.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|failed| failed.into_inner())
+    }
+
+    /// Without `stop_listening` in `HvfCpu::drop`, kicking a dropped CPU calls `hv_vcpus_exit` on a
     /// handle that HVF may have handed to another CPU (on M4, `hv_vcpu_create` reuses 0, and
     /// `hv_vcpus_exit` on a destroyed CPU returns `HV_SUCCESS`).
     #[test]
     fn kick_to_a_dropped_cpu_does_not_hit_a_reused_handle() {
+        let _alone = alone();
         unsafe extern "C" {
             fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
         }
@@ -275,11 +270,87 @@ mod tests {
         // SAFETY: `cpu1` belongs to this thread and is not running.
         check(unsafe { hv_vcpu_run(cpu1.cpu) }).unwrap();
         // SAFETY: filled by `hv_vcpu_run` above.
-        let reason = unsafe { (*cpu1.exit).reason };
+        let reason = cpu1.exit_reason();
         assert_eq!(
             reason,
-            hv_exit_reason_t::EXCEPTION,
+            hv_exit_reason_t::EXCEPTION as u32,
             "kicking dropped cpu 0 (id {id0}) hit cpu 1 (id {id1})"
         );
+    }
+
+    /// The kick loop relies on `hv_vcpus_exit` being kept when the CPU is not inside
+    /// `hv_vcpu_run`. Apple's page does not document that, so check it directly: before the first
+    /// run, 100,000 times between runs, and with three merged exits.
+    #[test]
+    fn exit_before_and_between_runs_is_kept() {
+        let _alone = alone();
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+        }
+        let cpus = CpuCount::new(1).unwrap();
+        let cfg = VmConfig { cpus, ram: 4 << 20 };
+        let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
+        let hvf = Arc::new(hvf);
+        // `add x2, x2, #1; str x2, [x0]; hvc #1; b .-12`
+        let code: [u8; 16] = [0x9100_0442u32, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        hvf.ram()
+            .bytes(RAM_BASE, code.len() as u64)
+            .unwrap()
+            .copy_from(&code);
+        let (host, _) = hvf.ram().mapping();
+        // SAFETY: we just wrote these 16 bytes at the start of RAM.
+        unsafe { sys_icache_invalidate(host.as_ptr().cast(), code.len()) };
+        let data = carrick_machine::Gpa(RAM_BASE.0 + 0x1000);
+        let entry = EntryState {
+            pc: RAM_BASE.0,
+            record: data.0,
+            registers: vec![],
+        };
+        let (_, mut seats) = Roster::new(cpus);
+        let cpu = hvf.bind(seats.remove(0), &entry).unwrap();
+        let count = || {
+            let mut word = [0; 8];
+            hvf.ram().bytes(data, 8).unwrap().copy_to(&mut word);
+            u64::from_le_bytes(word)
+        };
+        let exit = || {
+            // SAFETY: `cpu` is alive on this thread.
+            check(unsafe { hv_vcpus_exit(&cpu.cpu, 1) }).unwrap();
+        };
+        let run = || {
+            // SAFETY: `cpu` belongs to this thread and is not running.
+            check(unsafe { hv_vcpu_run(cpu.cpu) }).unwrap();
+            cpu.exit_reason()
+        };
+
+        // Before the first run: canceled with 0 instructions executed, then runs once.
+        exit();
+        assert_eq!(run(), hv_exit_reason_t::CANCELED as u32);
+        assert_eq!(count(), 0);
+        assert_eq!(run(), hv_exit_reason_t::EXCEPTION as u32);
+        assert_eq!(count(), 1);
+
+        // Between runs: kept every time without executing an instruction.
+        for round in 0..100_000 {
+            exit();
+            assert_eq!(run(), hv_exit_reason_t::CANCELED as u32, "round {round}");
+            assert_eq!(count(), 1, "an instruction ran on round {round}");
+        }
+
+        // Three exits merge into one cancel, then normal execution resumes.
+        exit();
+        exit();
+        exit();
+        assert_eq!(run(), hv_exit_reason_t::CANCELED as u32);
+        assert_eq!(count(), 1);
+        assert_eq!(run(), hv_exit_reason_t::EXCEPTION as u32);
+        assert_eq!(count(), 2);
+        assert_eq!(run(), hv_exit_reason_t::EXCEPTION as u32);
+        assert_eq!(count(), 3);
     }
 }

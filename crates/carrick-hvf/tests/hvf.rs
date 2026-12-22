@@ -29,7 +29,7 @@ global_asm!(
     ".globl _guest",
     "_guest:",
     ".quad Lhalt - _guest, Lspin - _guest, Lring - _guest, Lidle - _guest",
-    ".quad Limage - _guest, Lclock - _guest",
+    ".quad Limage - _guest, Lclock - _guest, Limage_wait - _guest",
     // The only exception that anyone expects is an interrupt.
     ".balign 2048",
     "Lvectors:",
@@ -153,6 +153,11 @@ global_asm!(
     "mov x3, #1",
     "str x3, [x0, #24]",
     "hvc #1",
+    // Waits until the host publishes an image address at `[x0]`, then reads, runs and writes it.
+    "Limage_wait:",
+    "ldr x9, [x0]",
+    "cbz x9, Limage_wait",
+    "b Limage",
     //
     "Lclock:",
     "isb",
@@ -173,6 +178,7 @@ enum Program {
     Idle,
     Image,
     Clock,
+    ImageWait,
 }
 impl Program {
     fn start(self) -> u64 {
@@ -410,19 +416,29 @@ fn no_kick_is_lost_while_the_guest_sleeps() {
 #[test]
 fn an_interrupt_wakes_a_sleeping_cpu() {
     let m = Machine::new(4);
-    // Too early: nobody is there to take it, and that is no error.
+    // Too early: dropped before the first run, and no error.
     m.hvf.interrupt(CpuId(0));
     m.while_running(Program::Idle, |stops| {
         let word = |cpu: usize| DATA + cpu as u64 * 8;
         for cpu in 0..stops.len() {
             until("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
         }
+        let mut seen: Vec<u64> = (0..stops.len()).map(|cpu| m.get(word(cpu))).collect();
         for round in 1..=2000 {
             for cpu in 0..stops.len() {
                 pause(round * 4 + cpu as u64);
-                let before = m.get(word(cpu));
                 m.hvf.interrupt(CpuId(cpu as u32));
-                until("an interrupt was lost", || m.get(word(cpu)) > before);
+                until("an interrupt was lost", || m.get(word(cpu)) > seen[cpu]);
+                for (other, &before) in seen.iter().enumerate() {
+                    if other != cpu {
+                        assert_eq!(
+                            m.get(word(other)),
+                            before,
+                            "interrupt for cpu {cpu} also woke cpu {other} on round {round}"
+                        );
+                    }
+                }
+                seen[cpu] = m.get(word(cpu));
             }
         }
         let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
@@ -502,7 +518,7 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
     elf.extend(b"carrick\0");
     elf.extend(note);
     elf.extend(text);
-    KernelFile::parse(&elf).unwrap()
+    KernelFile::parse(&elf, Hvf::ELF_MACHINE).unwrap()
 }
 
 /// Loading a kernel writes code through this process's data cache. The guest's CPU fetches from
@@ -614,29 +630,79 @@ fn odd_drop_orders_free_the_machine() {
 }
 
 #[test]
-fn a_dropped_cpu_ignores_concurrent_kicks() {
+fn a_seat_past_the_machine_is_refused() {
     let m = Machine::new(1);
-    let entry = m.entry(Program::Spin.start());
-    let stop = Arc::new(AtomicBool::new(false));
-    let kicker = {
-        let (hvf, stop) = (m.hvf.clone(), stop.clone());
-        thread::spawn(move || {
-            while !stop.load(SeqCst) {
-                hvf.kick(CpuId(0));
-            }
-        })
+    let (_, mut seats) = Roster::new(CpuCount::new(2).unwrap());
+    let seat1 = seats.remove(1);
+    let entry = m.entry(Program::Halt.start());
+    let Err(CpuError(why)) = m.hvf.bind(seat1, &entry) else {
+        panic!("a seat past the machine size was accepted");
     };
-    for _ in 0..200 {
-        let (_, mut seats) = Roster::new(m.cpus);
-        let cpu = m.hvf.bind(seats.pop().unwrap(), &entry).unwrap();
-        drop(cpu);
-    }
-    stop.store(true, SeqCst);
-    kicker.join().unwrap();
+    assert!(why.to_string().contains("exceeds machine size"), "{why}");
 }
 
 #[test]
-fn a_panicking_cpu_does_not_strand_the_others() {
+fn images_mapped_while_a_cpu_runs_work() {
+    let m = Machine::new(2);
+    let (roster, mut seats) = Roster::new(m.cpus);
+    let seat0 = seats.remove(0);
+    let seat1 = seats.remove(0);
+    let entry0 = m.entry(Program::Spin.start());
+    let mut entry1 = m.entry(Program::ImageWait.start());
+    let slot = DATA + 0x100;
+    entry1.record = slot;
+    let over = Arc::new(AtomicBool::new(false));
+    let (tx1, rx1) = channel::<Stop>();
+
+    let h0 = {
+        let (vm, roster, over) = (m.hvf.clone(), roster.clone(), over.clone());
+        thread::spawn(move || {
+            run_cpu(vm, roster, seat0, &entry0, &|_, stop| {
+                assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+                if over.load(SeqCst) {
+                    Next::Leave
+                } else {
+                    Next::Again
+                }
+            });
+        })
+    };
+    let h1 = {
+        let (vm, roster) = (m.hvf.clone(), roster.clone());
+        thread::spawn(move || {
+            run_cpu(vm, roster, seat1, &entry1, &|_, stop| {
+                let _ = tx1.send(stop);
+                Next::Leave
+            });
+        })
+    };
+
+    until("cpu 0 never started spinning", || m.get(DATA) > 0);
+    let mut last_at = Gpa(0);
+    for n in 1..=50u64 {
+        let (img, _) = image(n);
+        last_at = m.hvf.map_image(img).unwrap();
+    }
+    let before = m.get(DATA);
+    m.set(slot, last_at.0);
+    let stop1 = rx1.recv_timeout(STUCK).expect("cpu 1 never stopped");
+    let Stop::Broken(BackendFault(why)) = stop1 else {
+        panic!("expected write fault on image, got {stop1:?}");
+    };
+    let place = format!("{:#x}", last_at.0 + 0x1000);
+    assert!(why.contains("wrote") && why.contains(&place), "{why}");
+    assert_eq!(m.get(slot + 8), 50, "read");
+    assert_eq!(m.get(slot + 16), 0x1234, "run");
+    assert_eq!(m.get(slot + 24), 0, "it went on after the write");
+    until("cpu 0 stopped advancing", || m.get(DATA) > before);
+    over.store(true, SeqCst);
+    m.hvf.kick(CpuId(0));
+    h0.join().unwrap();
+    h1.join().unwrap();
+}
+
+#[test]
+fn a_panicking_cpu_ends_the_machine() {
     struct PanicOnZero;
     impl Bell for PanicOnZero {
         fn ring(&self, cpu: CpuId) {
@@ -653,7 +719,6 @@ fn a_panicking_cpu_does_not_strand_the_others() {
     let seat1 = seats.remove(0);
     let entry0 = m.entry(Program::Ring.start());
     let entry1 = m.entry(Program::Spin.start());
-    let over = Arc::new(AtomicBool::new(false));
     let (done1, rx1) = channel::<()>();
 
     let h0 = {
@@ -665,20 +730,17 @@ fn a_panicking_cpu_does_not_strand_the_others() {
         })
     };
     let h1 = {
-        let (vm, roster, over) = (m.hvf.clone(), roster.clone(), over.clone());
+        let (vm, roster) = (m.hvf.clone(), roster.clone());
         thread::spawn(move || {
             run_cpu(vm, roster, seat1, &entry1, &|_, stop| {
-                assert!(matches!(stop, Stop::Kicked), "{stop:?}");
-                if over.load(SeqCst) {
-                    Next::Leave
-                } else {
-                    Next::Again
-                }
+                panic!("run_cpu must exit after a peer panics instead of delivering {stop:?}");
             });
             let _ = done1.send(());
         })
     };
 
+    // CPU 1 must leave on its own once CPU 0 panics, with no kick from the caller.
+    assert_eq!(rx1.recv_timeout(STUCK), Ok(()));
     let err = h0.join().expect_err("cpu 0 should have panicked");
     let msg = err
         .downcast_ref::<&str>()
@@ -686,15 +748,6 @@ fn a_panicking_cpu_does_not_strand_the_others() {
         .or_else(|| err.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("");
     assert!(msg.contains("doorbell boom"), "{msg}");
-    // Kicking the dead CPU is harmless, and CPU 1 keeps running.
-    m.hvf.kick(CpuId(0));
-    let before = m.get(DATA + 8);
-    until("cpu 1 stopped advancing after cpu 0 panicked", || {
-        m.get(DATA + 8) > before
-    });
-    over.store(true, SeqCst);
-    m.hvf.kick(CpuId(1));
-    assert_eq!(rx1.recv_timeout(STUCK), Ok(()));
     h1.join().unwrap();
     drop(m);
 

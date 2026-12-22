@@ -1,13 +1,36 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, passes};
+use carrick_bare::{End, passes, run as run_raw};
 use carrick_hvf::Hvf;
+use carrick_wire::{CpuId, HaltCode};
 use std::{
     path::PathBuf,
     process::Command,
     sync::{Mutex, OnceLock},
 };
+
+fn find_guest_executable(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"")
+            || !line.contains("\"name\":\"guest\"")
+            || line.contains("\"executable\":null")
+        {
+            continue;
+        }
+        let rest = line.split_once("\"executable\":\"")?.1;
+        let mut path = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(PathBuf::from(path)),
+                '\\' => path.push(chars.next()?),
+                other => path.push(other),
+            }
+        }
+    }
+    None
+}
 
 fn guest() -> &'static [u8] {
     static GUEST: OnceLock<Vec<u8>> = OnceLock::new();
@@ -15,11 +38,12 @@ fn guest() -> &'static [u8] {
         let path = match std::env::var_os("CARRICK_BARE_GUEST") {
             Some(path) => PathBuf::from(path),
             None => {
-                let status = Command::new(env!("CARGO"))
+                let output = Command::new(env!("CARGO"))
                     .args([
                         "build",
                         "--locked",
                         "--release",
+                        "--message-format=json",
                         "--target",
                         "aarch64-unknown-none-softfloat",
                         "-p",
@@ -27,26 +51,35 @@ fn guest() -> &'static [u8] {
                         "--bin",
                         "guest",
                     ])
-                    .status()
+                    .output()
                     .expect("run cargo build for bare guest");
-                assert!(status.success(), "building carrick-bare guest failed");
-                let target = std::env::var_os("CARGO_TARGET_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
-                    });
-                target.join("aarch64-unknown-none-softfloat/release/guest")
+                assert!(
+                    output.status.success(),
+                    "building carrick-bare guest failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let stdout = String::from_utf8(output.stdout).expect("utf-8 cargo json output");
+                find_guest_executable(&stdout)
+                    .expect("cargo json output did not name the built guest executable")
             }
         };
         std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()))
     })
 }
 
-fn run(test: &str, cpus: u32, rounds: u32) -> End {
+fn alone<T>(f: impl FnOnce() -> T) -> T {
     // macOS allows one machine per process, and tests share a process.
     static ONE: Mutex<()> = Mutex::new(());
     let _alone = ONE.lock().unwrap_or_else(|failed| failed.into_inner());
-    passes::<Hvf>(guest(), (), test, cpus, rounds)
+    f()
+}
+
+fn run(test: &str, cpus: u32, rounds: u32) -> End {
+    alone(|| passes::<Hvf>(guest(), (), test, cpus, rounds))
+}
+
+fn run_expecting_fatal(test: &str, cpus: u32, rounds: u32) -> End {
+    alone(|| run_raw::<Hvf>(guest(), (), test, cpus, rounds))
 }
 
 #[test]
@@ -68,5 +101,109 @@ fn kernel_switch_keeps_registers() {
 fn copy_stops_at_a_hole() {
     for cpus in [1, 2, 4] {
         run("copy_stops_at_a_hole", cpus, 5_000);
+    }
+}
+
+#[test]
+fn a_forged_frame_cannot_raise_privilege() {
+    for cpus in [1, 2, 4] {
+        run("a_forged_frame_cannot_raise_privilege", cpus, 2_000);
+    }
+}
+
+#[test]
+fn stack_overflow_is_caught() {
+    for cpus in [1, 2, 4] {
+        let end = run_expecting_fatal("stack_overflow_is_caught", cpus, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
+        assert_eq!(end.crashes.len(), 1, "{cpus} CPUs: {end}");
+        let crash = &end.crashes[0];
+        assert_eq!(crash.cpu, CpuId(0), "{cpus} CPUs: {end}");
+        assert_eq!(crash.thread, 0xdead_beef_cafe_babe, "{cpus} CPUs: {end}");
+        assert!(
+            crash.why.contains("a kernel stack overflowed"),
+            "{cpus} CPUs: {end}"
+        );
+        let lowest = end.out[1];
+        let far = crash.site[4];
+        assert!(
+            (lowest - 4 * 4096..lowest).contains(&far),
+            "{cpus} CPUs: fault address {far:#x} not in guard below {lowest:#x}: {end}"
+        );
+    }
+}
+
+#[test]
+fn user_access_before_any_space_is_refused() {
+    for cpus in [1, 2, 4] {
+        run("user_access_before_any_space_is_refused", cpus, 1_000);
+    }
+}
+
+#[test]
+fn null_write_before_any_space_faults() {
+    for cpus in [1, 2, 4] {
+        let end = run_expecting_fatal("null_write_before_any_space_faults", cpus, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
+        assert_eq!(end.crashes.len(), 1, "{cpus} CPUs: {end}");
+        let crash = &end.crashes[0];
+        assert_eq!(crash.cpu, CpuId(0), "{cpus} CPUs: {end}");
+        assert_eq!(crash.thread, 0x0bad_c0de_0000_0001, "{cpus} CPUs: {end}");
+        assert!(
+            crash.why.contains("a fault in the kernel"),
+            "{cpus} CPUs: {end}"
+        );
+        assert_eq!(crash.site[4], 0, "{cpus} CPUs: {end}");
+    }
+}
+
+#[test]
+fn concurrent_map_stack_loses_no_table() {
+    for cpus in [2, 4] {
+        run("concurrent_map_stack_loses_no_table", cpus, 100);
+    }
+}
+
+#[test]
+fn wake_reaches_the_target() {
+    for cpus in [2, 4] {
+        run("wake_reaches_the_target", cpus, 500);
+    }
+}
+
+#[test]
+fn idle_never_misses_a_wake() {
+    for cpus in [2, 4] {
+        run("idle_never_misses_a_wake", cpus, 500);
+    }
+}
+
+#[test]
+fn flush_never_late() {
+    for cpus in [2, 4] {
+        run("flush_never_late", cpus, 500);
+    }
+}
+
+#[test]
+fn control_flush_without_flush() {
+    for cpus in [2, 4] {
+        let end = run_expecting_fatal("control_flush_without_flush", cpus, 500);
+        assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
+        if cpus == 2 {
+            assert!(
+                end.words.contains("stale translation"),
+                "{cpus} CPUs: {end}"
+            );
+        } else {
+            assert!(!end.words.is_empty(), "{cpus} CPUs: {end}");
+        }
+    }
+}
+
+#[test]
+fn space_switch_drops_old_mapping() {
+    for cpus in [1, 2, 4] {
+        run("space_switch_drops_old_mapping", cpus, 1_000);
     }
 }

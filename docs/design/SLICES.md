@@ -172,7 +172,7 @@ unsafe extern "Rust" { fn kernel_main(record: &'static BootRecord, cpu: CpuId) -
 
 ## 0.6 `carrick-hvf` (B)
 
-*Interface:* `Backend` and `Cpu`. *Depends on:* `carrick-machine`, `applevisor-sys`. *Start from:* `spikes/bare/src/hvf.rs`: `Vm::new` (the `hv_gic_*` calls), `attach`, `raise` (`hv_gic_set_spi`), `schedule` (time-constraint threads, now always on). A CPU is made, run and dropped on one thread. Sign with `hv.entitlements`, as `run.sh` does. B also writes the one script that builds, signs and runs a test on the m4.
+*Interface:* `Backend` and `Cpu`. *Depends on:* `carrick-machine`, `applevisor-sys`. *Start from:* `spikes/bare/src/hvf.rs`: `Vm::new` (the `hv_gic_*` calls), `attach`, `raise` (`hv_gic_set_spi`). CPU threads stay on macOS's default scheduling policy (ruling on #4419, #4400 run `697140df47`: always-on time-constraint threads made another program's 1 ms sleep end 3.66–3.70 ms late on a busy M4). A CPU is made, run and dropped on one thread. Sign with `hv.entitlements`, as `run.sh` does. B also writes the one script that builds, signs and runs a test on the m4.
 
 *Tests:* the rows of 0.7; `a_second_machine_is_refused_by_name`; `a_mapped_image_runs_code`; `a_write_to_an_image_stops_the_machine`.
 
