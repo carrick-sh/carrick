@@ -2797,69 +2797,13 @@ mod tests {
         peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
         let port = peer.local_addr().unwrap().port();
-        let stamped = |fd: i32, call: Vec<u8>| {
-            let mut input = host_file::NetCaller {
-                task: root.task().key(),
-                ns_pid: std::num::NonZeroU32::new(7).unwrap(),
-                ids: host_file::AccessIds {
-                    ruid: 1000,
-                    euid: 1000,
-                    suid: 1000,
-                    fsuid: 1000,
-                    rgid: 1000,
-                    egid: 1000,
-                    sgid: 1000,
-                    fsgid: 1000,
-                },
-                cap_effective: 0,
-            }
-            .encode()
-            .to_vec();
-            input.extend_from_slice(&call);
-            let segments = host_file::NetCall::decode(&call).unwrap();
-            let output = host_file::NetCall::output_capacity(segments.segments());
-            record(
-                fixture.table,
-                HostFileOp::NetSyscall,
-                fd,
-                [0; 4],
-                &input,
-                output,
-            )
-        };
-        let socket = host_file::NetCall::encode(
-            carrick_abi::syscall::nr::SOCKET.raw(),
-            [2, 2, 0, 0, 0, 0],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let (fd, _) = fixture.result(None, stamped(-1, socket));
-        assert!(fd >= 0, "a UDP socket: {fd}");
-        let mut address = [0u8; 16];
-        address[..2].copy_from_slice(&2u16.to_le_bytes());
-        address[2..4].copy_from_slice(&port.to_be_bytes());
-        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        let connect = host_file::NetCall::encode(
-            carrick_abi::syscall::nr::CONNECT.raw(),
-            [fd as u64, 0x20_0000, 16, 0, 0, 0],
-            &[host_file::NetSegment {
-                address: 0x20_0000,
-                len: 16,
-                input: true,
-                output: false,
-            }],
-            &[&address],
-        )
-        .unwrap();
-        assert_eq!(fixture.result(None, stamped(fd as i32, connect)).0, 0);
+        let fd = open_connected_udp_socket(&fixture, root.task().key(), port);
         let stamped_calls = super::super::net::native::observed_caller::take();
         assert!(
             !stamped_calls.is_empty() && stamped_calls.iter().all(|seen| seen.euid == 1000),
             "the stamped calls ran as their caller: {stamped_calls:?}"
         );
 
-        let fd = fd as i32;
         let write = record(fixture.table, HostFileOp::Write, fd, [0; 4], b"ping", 0);
         assert_eq!(fixture.result(None, write).0, 4);
         let mut datagram = [0u8; 16];
@@ -2896,6 +2840,104 @@ mod tests {
         // Outside the calls the run root is still root with its capabilities.
         assert_eq!(fixture.dispatcher.cred_snapshot().euid.raw(), 0);
         assert!(super::super::creds::has_effective_capability(&root, 13));
+    }
+
+    fn open_connected_udp_socket(
+        fixture: &Fixture,
+        task: crate::kernel::TaskKey,
+        port: u16,
+    ) -> i32 {
+        let stamped = |fd: i32, call: Vec<u8>| {
+            let mut input = host_file::NetCaller {
+                task,
+                ns_pid: std::num::NonZeroU32::new(7).unwrap(),
+                ids: host_file::AccessIds {
+                    ruid: 1000,
+                    euid: 1000,
+                    suid: 1000,
+                    fsuid: 1000,
+                    rgid: 1000,
+                    egid: 1000,
+                    sgid: 1000,
+                    fsgid: 1000,
+                },
+                cap_effective: 0,
+            }
+            .encode()
+            .to_vec();
+            input.extend_from_slice(&call);
+            let segments = host_file::NetCall::decode(&call).unwrap();
+            let output = host_file::NetCall::output_capacity(segments.segments());
+            record(
+                fixture.table,
+                HostFileOp::NetSyscall,
+                fd,
+                [0; 4],
+                &input,
+                output,
+            )
+        };
+        let socket = host_file::NetCall::encode(
+            carrick_abi::syscall::nr::SOCKET.raw(),
+            [2, 2, 0, 0, 0, 0],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (fd, _) = fixture.result(None, stamped(-1, socket));
+        assert!(fd >= 0, "a UDP socket: {fd}");
+        let fd = fd as i32;
+        let mut address = [0u8; 16];
+        address[..2].copy_from_slice(&2u16.to_le_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let connect = host_file::NetCall::encode(
+            carrick_abi::syscall::nr::CONNECT.raw(),
+            [fd as u64, 0x20_0000, 16, 0, 0, 0],
+            &[host_file::NetSegment {
+                address: 0x20_0000,
+                len: 16,
+                input: true,
+                output: false,
+            }],
+            &[&address],
+        )
+        .unwrap();
+        assert_eq!(fixture.result(None, stamped(fd, connect)).0, 0);
+        fd
+    }
+
+    /// Native network calls run one after another share one scratch table
+    /// instead of building and retiring one each (#4327), including a call
+    /// that creates a socket and moves it out of the table.
+    #[test]
+    fn native_net_calls_reuse_one_scratch_table() {
+        use super::super::net::native::observed_caller;
+        let fixture = fixture();
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let _ = observed_caller::take_scratch();
+        // A socket(2) and a connect(2), twice: each socket is its own.
+        let fds = [(); 2].map(|()| open_connected_udp_socket(&fixture, root.task().key(), port));
+        assert_ne!(fds[0], fds[1]);
+        let mut sources = Vec::new();
+        for fd in [fds[0], fds[1], fds[0], fds[1]] {
+            let write = record(fixture.table, HostFileOp::Write, fd, [0; 4], b"ping", 0);
+            assert_eq!(fixture.result(None, write).0, 4);
+            let mut datagram = [0u8; 16];
+            let (len, from) = peer.recv_from(&mut datagram).unwrap();
+            assert_eq!(&datagram[..len], b"ping");
+            sources.push(from);
+        }
+        assert_ne!(sources[0], sources[1], "each write left by its own socket");
+        assert_eq!(sources[..2], sources[2..]);
+        let tables = observed_caller::take_scratch();
+        assert_eq!(tables.len(), 8, "two sockets, two connects, four writes");
+        assert!(
+            tables.iter().all(|table| *table == tables[0]),
+            "one scratch table serves them all: {tables:?}"
+        );
     }
 
     /// #2418: a native child's resolver message calls, end to end through
