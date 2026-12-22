@@ -167,6 +167,9 @@ impl<'a> Elf<'a> {
         Cursor::starting(self.file, index(of.offset.0))?.bytes(index(of.file_len))
     }
     /// `None` if they aren't all in the file.
+    ///
+    /// Each part of a note is padded to four bytes, also in a segment that is aligned to 8, where
+    /// `readelf` pads to eight. No file that we tried shows the difference.
     pub fn notes(&self, of: &Segment) -> Option<Notes<'a>> {
         Some(Notes(Cursor::new(self.contents(of)?)))
     }

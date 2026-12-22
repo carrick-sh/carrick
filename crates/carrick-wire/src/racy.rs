@@ -96,12 +96,16 @@ impl<'a> Racy<'a> {
     /// A copy of the record that lies `at` bytes in, however it's aligned. `None` if it doesn't fit.
     ///
     /// The bytes may change while it copies, so the record can be part old and part new. But what
-    /// you check is what you use.
+    /// you check is what you use. If nothing orders you and whoever writes, both must use the same
+    /// place and the same length (#4421).
     pub fn read<T: Record>(&self, at: usize) -> Option<T> {
         let there = self.part(at, size_of::<T>())?;
         Some(filled(|to| there.copy_to(to)))
     }
     /// `None` if it doesn't fit, and then it hasn't written anything.
+    ///
+    /// If nothing orders you and whoever else reads or writes there, all must use the same place and
+    /// the same length (#4421).
     #[must_use]
     pub fn write<T: Record>(&self, at: usize, record: &T) -> Option<()> {
         self.part(at, size_of::<T>())?.copy_from(bytes_of(record));
