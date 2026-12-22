@@ -1655,14 +1655,18 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                     assert!(Instant::now() < deadline, "the vCPU never parked in WFI");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                // The first park leaves the root's address space on its slot;
-                // serving a signal's idle exit takes it off. Read it now.
-                let mm = carrick_kernel::kernel::MmId::from_raw_u64(
-                    retained
-                        .zone_tables()
-                        .slot(carrick_el1_abi::SlotId::new(0))
-                        .mm(),
-                );
+                // The root's own record names its address space. The slot's
+                // copy is cleared whenever the vCPU visits the host, which a
+                // signal can cause before the first park.
+                let zone = retained.zone_tables();
+                let mm = match zone.slot(carrick_el1_abi::SlotId::new(0)).retained_home() {
+                    carrick_sched_core::RetainedHome::Record(root) => {
+                        carrick_kernel::kernel::MmId::from_raw_u64(
+                            zone.record(root.id).identity().mm,
+                        )
+                    }
+                    home => panic!("a parked resident root keeps its record, found {home:?}"),
+                };
                 struct WakeOnExit {
                     mm: Option<carrick_kernel::kernel::MmId>,
                     woken: Arc<Mutex<Option<u32>>>,
@@ -1714,16 +1718,24 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     let run = run_res.expect("PID 1 must stay parked through all 4 SIG_DFL signals and exit 0");
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
-    assert_eq!(
-        *woken.lock().unwrap(),
-        Some(1),
-        "PID 1 must still be parked in futex after all 4 SIG_DFL signals"
+    let woken = *woken.lock().unwrap();
+    let (wfis, idle_entries, idle_exits) = zone_counters(&run);
+    println!(
+        "pid 1 default signals: exit={} woken={woken:?} census={:?} served={:?} wfis={wfis} idle_entries={idle_entries} idle_exits={idle_exits}",
+        run.exit_code,
+        run.reply_census,
+        sample_el1_served(&run.engine),
     );
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert_eq!(
         run.exit_code, 0,
         "PID 1 SIG_DFL HUP/INT/QUIT/TERM must stay parked until futex wake returns 0"
+    );
+    assert_eq!(
+        woken,
+        Some(1),
+        "PID 1 must still be parked in futex after all 4 SIG_DFL signals"
     );
 }
 
