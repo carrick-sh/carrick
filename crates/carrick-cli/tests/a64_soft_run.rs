@@ -3728,3 +3728,53 @@ fn soft_run_ring_signals_end_the_roots_host_read() {
         std::fs::read_to_string(&stall_report).unwrap_or_default(),
     );
 }
+
+/// #4362: a child's exit interrupts its parent's pipe read and futex wait. The
+/// read and the wait return `EINTR`, or restart under `SA_RESTART`; a default,
+/// ignored or blocked `SIGCHLD` ends neither; and one of two waiting threads
+/// takes it. On main `SIGCHLD` was queued and the wait went on. Compared with
+/// the same binary run on the host.
+///
+/// `HOST_LOADED_ROOT` leaves the root's own wait out: no signal, `kill`'s
+/// included, interrupts a ring wait of a root the host loaded (#4366).
+#[test]
+fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
+    const NAME: &str = "child_exit_interrupts_waits";
+    let rootfs = fixture_rootfs_with_flags(
+        "child_exit_interrupts_waits.c",
+        NAME,
+        &[
+            "-ffreestanding",
+            "-O2",
+            "-fno-stack-protector",
+            "-DHOST_LOADED_ROOT",
+        ],
+    );
+    let native = Command::new(rootfs.path().join(NAME))
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run the native oracle");
+    assert_eq!(
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout).as_ref()
+        ),
+        (
+            Some(0),
+            "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
+             default\nignored\nblocked\none\n"
+        ),
+        "native oracle"
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &format!("/{NAME}"), THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, String::from_utf8_lossy(&out)),
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout)
+        ),
+        "the case after the last line failed (exits named in the fixture; None: hung): \
+         stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}
