@@ -1285,7 +1285,7 @@ pub(crate) fn system_prune(store: &carrick_image::ImageStore) -> anyhow::Result<
         }
     }
     // The containers are gone whether or not the layer cleanup runs.
-    let cleanup = clean_up_layers(store);
+    let cleanup = store.gc_blobs().map_err(explain_cleanup);
     let reclaimed = cleanup.as_ref().copied().unwrap_or_default();
     println!("Deleted {removed} stopped container(s)");
     println!(
@@ -1296,21 +1296,18 @@ pub(crate) fn system_prune(store: &carrick_image::ImageStore) -> anyhow::Result<
     cleanup.map(|_| ())
 }
 
-/// Delete the image layers nothing uses, or say what to do about the entry
-/// that prevented it.
-pub(crate) fn clean_up_layers(
-    store: &carrick_image::ImageStore,
-) -> anyhow::Result<carrick_image::Reclaimed> {
-    store.gc_blobs().map_err(|err| match err {
+/// Why a cleanup stopped, with what to do about the entry that prevented it.
+pub(crate) fn explain_cleanup(err: carrick_image::CleanupError) -> anyhow::Error {
+    match err {
         carrick_image::CleanupError::Unreadable(_) => {
             anyhow::anyhow!("{err}\n{BROKEN_IMAGE_ADVICE}")
         }
         carrick_image::CleanupError::Blob { .. } => err.into(),
-    })
+    }
 }
 
-const BROKEN_IMAGE_ADVICE: &str =
-    "Pull or load such an image again, or remove it with `carrick rmi <id>`.";
+const BROKEN_IMAGE_ADVICE: &str = "If a pull or load of such an image is still running, let it \
+    finish. Otherwise pull or load the image again, or remove it with `carrick rmi <id>`.";
 
 /// Report on stderr the stored entries a listing has to leave out.
 pub(crate) fn warn_broken_images(broken: &[carrick_image::BrokenEntry]) {

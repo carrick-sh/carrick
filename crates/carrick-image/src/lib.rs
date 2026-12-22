@@ -107,6 +107,7 @@ pub use carrick_spec::{ImageConfig, ImageReference, OciBootstrapError};
 
 pub mod auth;
 mod entries;
+mod held_dir;
 
 pub use entries::{
     BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, Reclaimed, UnreadableEntries,

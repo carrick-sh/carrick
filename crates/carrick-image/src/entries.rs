@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use oci_client::manifest::OciImageManifest;
 
+use crate::held_dir::{self, ChildName, HeldDir, Resolved};
 use crate::{ImageInfo, ImageReference, ImageStore, OciBootstrapError, PullSummary, sha256_digest};
 
 const SUMMARY: &str = "carrick-image.json";
@@ -184,6 +185,12 @@ struct PoolBlob {
     size: u64,
 }
 
+/// The blob pool as it was before the entries were read, and what they use.
+struct PoolScan {
+    pool: Vec<PoolBlob>,
+    used: Result<UsedBlobs, UnreadableEntries>,
+}
+
 /// What a directory under `images/` holds.
 #[derive(Default)]
 struct DirContents {
@@ -248,9 +255,16 @@ fn read_json<T: ::serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>,
     }
 }
 
-/// The pool file a digest names. `None` for another algorithm, whose blobs the
-/// `sha256` pool cannot hold.
-fn pool_blob_name(path: &Path, digest: &str) -> Result<Option<BlobName>, EntryFault> {
+/// The pool file a layer's digest names. The store keeps layers only under
+/// `sha256`, so any other algorithm is damage, not a layer kept elsewhere.
+fn layer_blob_name(path: &Path, digest: &str) -> Result<BlobName, EntryFault> {
+    optional_blob_name(path, digest)?.ok_or_else(|| digest_fault(path, digest))
+}
+
+/// The pool file that the digest of a manifest or a config names. `None` for
+/// another algorithm: a registry may use one for these, and neither is stored
+/// as a blob today.
+fn optional_blob_name(path: &Path, digest: &str) -> Result<Option<BlobName>, EntryFault> {
     match digest.split_once(':') {
         Some(("sha256", encoded))
             if !encoded.is_empty() && encoded.chars().all(|c| c.is_ascii_hexdigit()) =>
@@ -262,10 +276,14 @@ fn pool_blob_name(path: &Path, digest: &str) -> Result<Option<BlobName>, EntryFa
         {
             Ok(None)
         }
-        _ => Err(EntryFault::Digest {
-            path: path.to_path_buf(),
-            digest: digest.to_owned(),
-        }),
+        _ => Err(digest_fault(path, digest)),
+    }
+}
+
+fn digest_fault(path: &Path, digest: &str) -> EntryFault {
+    EntryFault::Digest {
+        path: path.to_path_buf(),
+        digest: digest.to_owned(),
     }
 }
 
@@ -277,22 +295,66 @@ fn read_entry_blobs(dir: &Path) -> Result<(PullSummary, Vec<BlobName>), EntryFau
         return Err(EntryFault::MissingSummary { path: summary_path });
     };
     let mut blobs = Vec::new();
-    for digest in summary
-        .digest
-        .iter()
-        .chain(summary.layers.iter().map(|layer| &layer.digest))
-    {
-        blobs.extend(pool_blob_name(&summary_path, digest)?);
+    if let Some(digest) = &summary.digest {
+        blobs.extend(optional_blob_name(&summary_path, digest)?);
+    }
+    for layer in &summary.layers {
+        blobs.push(layer_blob_name(&summary_path, &layer.digest)?);
     }
 
     // Optional, as it is when an image is resolved.
     let manifest_path = dir.join(MANIFEST);
     if let Some(manifest) = read_json::<OciImageManifest>(&manifest_path)? {
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
-            blobs.extend(pool_blob_name(&manifest_path, &descriptor.digest)?);
+        blobs.extend(optional_blob_name(&manifest_path, &manifest.config.digest)?);
+        for layer in &manifest.layers {
+            blobs.push(layer_blob_name(&manifest_path, &layer.digest)?);
         }
     }
     Ok((summary, blobs))
+}
+
+/// Delete the store's own files in `dir`, then `dir` itself (`name` in
+/// `parent`) unless something else is in it.
+fn remove_entry_files(parent: &HeldDir, name: ChildName<'_>, dir: &HeldDir) -> std::io::Result<()> {
+    // The summary goes last, so that a removal cut short leaves an entry that
+    // still says what it can.
+    for file in [CONFIG, MANIFEST, SUMMARY] {
+        match dir.remove_file(ChildName::new(OsStr::new(file))?) {
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    match parent.remove_dir(name) {
+        Err(err) if err.kind() != ErrorKind::DirectoryNotEmpty => Err(err),
+        _ => Ok(()),
+    }
+}
+
+impl ImageListing {
+    /// An image, other than `removed`, that the store would lose with `link`:
+    /// its digests are known, and no path without `link` leads to it.
+    fn image_only_behind(&self, link: &Path, removed: &BrokenEntry) -> Option<&Path> {
+        let unnamed = self
+            .broken
+            .iter()
+            .filter(|entry| matches!(entry.fault, EntryFault::Name { .. }))
+            .map(|entry| entry.dir.as_path());
+        let (behind, elsewhere): (Vec<&Path>, Vec<&Path>) = self
+            .images
+            .iter()
+            .map(|info| info.image_dir.as_path())
+            .chain(unnamed)
+            .filter(|dir| *dir != removed.dir)
+            .partition(|dir| dir.starts_with(link));
+        let kept: HashSet<PathBuf> = elsewhere
+            .iter()
+            .filter_map(|dir| dir.canonicalize().ok())
+            .collect();
+        behind.into_iter().find(|dir| {
+            dir.canonicalize()
+                .map_or(true, |real| !kept.contains(&real))
+        })
+    }
 }
 
 impl ImageStore {
@@ -321,11 +383,11 @@ impl ImageStore {
     /// Delete every blob that no stored image uses. If any entry cannot be
     /// read, delete nothing and name it.
     pub fn gc_blobs(&self) -> Result<Reclaimed, CleanupError> {
-        let used = UsedBlobs::from_scan(self.scan())?;
-        let pool = self.pool_blobs().map_err(|source| CleanupError::Blob {
+        let PoolScan { pool, used } = self.pool_scan().map_err(|source| CleanupError::Blob {
             path: self.blob_pool(),
             source,
         })?;
+        let used = used?;
         let mut reclaimed = Reclaimed::default();
         for blob in pool.iter().filter(|blob| !used.contains(blob)) {
             match std::fs::remove_file(&blob.path) {
@@ -349,10 +411,10 @@ impl ImageStore {
     /// The size of all blobs, and of those [`ImageStore::gc_blobs`] would
     /// delete.
     pub fn blob_disk_usage(&self) -> std::io::Result<BlobUsage> {
-        let pool = self.pool_blobs()?;
+        let PoolScan { pool, used } = self.pool_scan()?;
         Ok(BlobUsage {
             total: pool.iter().map(|blob| blob.size).sum(),
-            reclaimable: UsedBlobs::from_scan(self.scan()).map(|used| {
+            reclaimable: used.map(|used| {
                 pool.iter()
                     .filter(|blob| !used.contains(blob))
                     .map(|blob| blob.size)
@@ -361,29 +423,45 @@ impl ImageStore {
         })
     }
 
+    /// List the blob pool, and only then read the entries. A pull stores its
+    /// layers before its summary, so in this order cleanup never sees a layer
+    /// that arrived too late for its entry to be read. A layer already listed
+    /// while its pull is still running is not protected (#4367).
+    fn pool_scan(&self) -> std::io::Result<PoolScan> {
+        let pool = self.pool_blobs()?;
+        let used = UsedBlobs::from_scan(self.scan());
+        Ok(PoolScan { pool, used })
+    }
+
     /// Remove the entry that [`BrokenEntry::id`] names, and only it: another
-    /// image's directory may sit inside. `false` if there is no such entry.
+    /// image's directory may sit inside. If the entry is a link, or is reached
+    /// through one, that link is what the store holds, so it is removed and
+    /// nothing it leads to is. `false` if there is no such entry.
     pub(crate) fn remove_broken_entry(&self, id: &str) -> std::io::Result<bool> {
-        let Some(entry) = self
-            .list_images()
-            .broken
-            .into_iter()
-            .find(|entry| entry.id == id)
-        else {
+        let listing = self.list_images();
+        let Some(entry) = listing.broken.iter().find(|entry| entry.id == id) else {
             return Ok(false);
         };
-        // The summary goes last, so that a removal cut short leaves an entry
-        // that still says what it can.
-        for name in [CONFIG, MANIFEST, SUMMARY] {
-            match std::fs::remove_file(entry.dir.join(name)) {
-                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-                _ => {}
+        let place = entry
+            .dir
+            .strip_prefix(self.root())
+            .map_err(std::io::Error::other)?;
+        match held_dir::resolve(self.root(), place)? {
+            Resolved::Link { parent, name, path } => {
+                if let Some(image) = listing.image_only_behind(&path, entry) {
+                    return Err(std::io::Error::other(format!(
+                        "{} is a link that also leads to the image in {}, so it was not removed; \
+                         delete {} yourself",
+                        path.display(),
+                        image.display(),
+                        entry.dir.display()
+                    )));
+                }
+                parent.remove_file(name)?;
             }
+            Resolved::Dir { parent, name, dir } => remove_entry_files(&parent, name, &dir)?,
         }
-        match std::fs::remove_dir(&entry.dir) {
-            Err(err) if err.kind() != ErrorKind::DirectoryNotEmpty => Err(err),
-            _ => Ok(true),
-        }
+        Ok(true)
     }
 
     fn scan(&self) -> Vec<ScannedEntry> {
