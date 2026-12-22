@@ -10,6 +10,10 @@ pub fn stop(law: &'static str) -> ! {
 /// Stops the kernel with `law` if `holds` is false.
 #[inline]
 #[track_caller]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "whether the law holds is one bool, with nothing to change places with"
+)]
 pub fn check(holds: bool, law: &'static str) {
     if !holds {
         stop(law);

@@ -763,7 +763,7 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
     got: Option<R>,
-    deadline: Option<Instant>,
+    deadline: Option<Ticks>,
 ) -> Result<R, Ended> {
     let (won, due) = me.word().disarm();
     check(
