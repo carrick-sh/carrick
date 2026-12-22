@@ -12,6 +12,7 @@ fn panic(_: &PanicInfo) -> ! {
 #[cfg(target_arch = "x86_64")]
 unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
     let ret: i64;
+    // SAFETY: invokes Linux x86-64 write(fd, ptr, len).
     unsafe {
         asm!(
             "syscall",
@@ -29,6 +30,7 @@ unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn exit_group(code: u64) -> ! {
+    // SAFETY: invokes Linux x86-64 exit_group(code), which does not return.
     unsafe {
         asm!(
             "syscall",
@@ -42,6 +44,7 @@ unsafe fn exit_group(code: u64) -> ! {
 #[cfg(target_arch = "aarch64")]
 unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
     let ret: i64;
+    // SAFETY: invokes Linux aarch64 write(fd, ptr, len).
     unsafe {
         asm!(
             "svc #0",
@@ -57,6 +60,7 @@ unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn exit_group(code: u64) -> ! {
+    // SAFETY: invokes Linux aarch64 exit_group(code), which does not return.
     unsafe {
         asm!(
             "svc #0",
@@ -68,13 +72,20 @@ unsafe fn exit_group(code: u64) -> ! {
 }
 
 fn write_all(fd: u64, msg: &[u8]) {
-    let mut off = 0usize;
-    while off < msg.len() {
-        let n = unsafe { write(fd, msg.as_ptr().add(off), msg.len() - off) };
+    let mut rest = msg;
+    while !rest.is_empty() {
+        // SAFETY: `rest` points to live readable bytes for `rest.len()`.
+        let n = unsafe { write(fd, rest.as_ptr(), rest.len()) };
         if n <= 0 {
+            // SAFETY: terminates on unexpected write failure.
             unsafe { exit_group(1) };
         }
-        off += n as usize;
+        if let Some((_, tail)) = rest.split_at_checked(n as usize) {
+            rest = tail;
+        } else {
+            // SAFETY: terminates if write reports more bytes than supplied.
+            unsafe { exit_group(1) };
+        }
     }
 }
 
@@ -82,5 +93,6 @@ fn write_all(fd: u64, msg: &[u8]) {
 pub extern "C" fn _start() -> ! {
     write_all(1, b"hello from carrick\n");
     write_all(2, b"hello stderr\n");
+    // SAFETY: terminates cleanly with exit code 7.
     unsafe { exit_group(7) };
 }

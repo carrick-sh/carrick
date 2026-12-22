@@ -90,36 +90,10 @@ pub const TOY: &[Spec] = &[
     },
 ];
 
-pub const ALL: &[Spec] = &[
-    Spec {
-        name: "hello",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "edges",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "fault",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "calls",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "lines",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "toy_hello",
-        kind: ProgramKind::Toy,
-    },
-    Spec {
-        name: "toy_token",
-        kind: ProgramKind::Toy,
-    },
-];
+/// Every committed program (`LINUX` followed by `TOY`).
+pub fn all() -> impl Iterator<Item = &'static Spec> {
+    LINUX.iter().chain(TOY)
+}
 
 #[derive(Debug)]
 pub enum BuildError {
@@ -195,6 +169,27 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             }
             Ok(at_4m)
         }
+    }
+}
+
+/// Returns the `rustc` binary path and its `--version` line.
+pub fn rustc_version() -> String {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    match Command::new(&rustc).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            format!(
+                "{} ({})",
+                Path::new(&rustc).display(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            )
+        }
+        Ok(out) => format!(
+            "{} (exit {}, stderr: {})",
+            Path::new(&rustc).display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(err) => format!("{} (failed to run: {err})", Path::new(&rustc).display()),
     }
 }
 

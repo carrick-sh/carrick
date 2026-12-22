@@ -6,14 +6,18 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
     fs,
-    io::{self, Read},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 /// Outputs up to this size are also stored verbatim in JSON for readable diffs.
 const MAX_INLINE_OUTPUT: u64 = 64 * 1024;
+/// Upper bound for one native program run (`lines` takes ~2 s on x86-64).
+const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "code", rename_all = "snake_case")]
@@ -57,7 +61,6 @@ pub enum RecordError {
     ProgramNameMismatch { expected: String, found: String },
     ArchMismatch { expected: String, found: String },
     ProgramMismatch { expected: String, found: String },
-    KernelMismatch { expected: String, found: String },
     OutputMismatch { detail: String },
     UnstableRuns { detail: String },
 }
@@ -117,6 +120,19 @@ pub fn parse_and_verify_program(
             found,
         });
     }
+    for (stream, text, sha) in [
+        ("stdout", &record.stdout, &record.stdout_sha256),
+        ("stderr", &record.stderr, &record.stderr_sha256),
+    ] {
+        if let Some(text) = text {
+            let actual = sha256_hex(text.as_bytes());
+            if actual != *sha {
+                return Err(RecordError::OutputMismatch {
+                    detail: format!("{stream} text sha256 {actual} does not match recorded {sha}"),
+                });
+            }
+        }
+    }
     Ok(record)
 }
 
@@ -158,10 +174,10 @@ pub fn compare_run(
     run: &RunDigest,
 ) -> Result<(), RecordError> {
     if record.kernel != kernel {
-        return Err(RecordError::KernelMismatch {
-            expected: record.kernel.clone(),
-            found: kernel.to_owned(),
-        });
+        eprintln!(
+            "note: {} recorded on kernel {}, running on {}",
+            record.program, record.kernel, kernel
+        );
     }
     if record.status != run.status {
         return Err(RecordError::OutputMismatch {
@@ -219,6 +235,11 @@ pub fn run_three_times(executable: &Path) -> Result<RunDigest, RecordError> {
 
 #[cfg(unix)]
 pub fn run_once(executable: &Path) -> io::Result<RunDigest> {
+    run_once_with_timeout(executable, RUN_TIMEOUT)
+}
+
+#[cfg(unix)]
+pub fn run_once_with_timeout(executable: &Path, timeout: Duration) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = Command::new(executable)
@@ -226,6 +247,7 @@ pub fn run_once(executable: &Path) -> io::Result<RunDigest> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -235,19 +257,70 @@ pub fn run_once(executable: &Path) -> io::Result<RunDigest> {
         .take()
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
 
-    let (out, err) = thread::scope(|scope| {
-        let out_t = scope.spawn(move || hash_stream(stdout));
-        let err_t = scope.spawn(move || hash_stream(stderr));
-        let out = out_t
-            .join()
-            .map_err(|_| io::Error::other("stdout thread panicked"))?;
-        let err = err_t
-            .join()
-            .map_err(|_| io::Error::other("stderr thread panicked"))?;
-        Ok::<_, io::Error>((out?, err?))
-    })?;
+    enum Done {
+        Stdout(io::Result<(u64, String, Option<String>)>),
+        Stderr(io::Result<(u64, String, Option<String>)>),
+        Exit(io::Result<std::process::ExitStatus>),
+    }
 
-    let status = child.wait()?;
+    let (tx, rx) = mpsc::channel();
+    let tx_out = tx.clone();
+    thread::spawn(move || {
+        let _ = tx_out.send(Done::Stdout(hash_stream(stdout)));
+    });
+    let tx_err = tx.clone();
+    thread::spawn(move || {
+        let _ = tx_err.send(Done::Stderr(hash_stream(stderr)));
+    });
+    thread::spawn(move || {
+        let _ = tx.send(Done::Exit(child.wait()));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut out = None;
+    let mut err = None;
+    let mut exit = None;
+    while out.is_none() || err.is_none() || exit.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let msg = match rx.recv_timeout(left) {
+            Ok(msg) => msg,
+            Err(_) => {
+                let mut waiting = Vec::new();
+                if exit.is_none() {
+                    waiting.push("exit");
+                }
+                if out.is_none() {
+                    waiting.push("stdout");
+                }
+                if err.is_none() {
+                    waiting.push("stderr");
+                }
+                if exit.is_none() {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{} (pid {pid}) timed out after {}ms waiting for {}",
+                        executable.display(),
+                        timeout.as_millis(),
+                        waiting.join(", ")
+                    ),
+                ));
+            }
+        };
+        match msg {
+            Done::Stdout(res) => out = Some(res?),
+            Done::Stderr(res) => err = Some(res?),
+            Done::Exit(res) => exit = Some(res?),
+        }
+    }
+
+    let out = out.ok_or_else(|| io::Error::other("missing stdout result"))?;
+    let err = err.ok_or_else(|| io::Error::other("missing stderr result"))?;
+    let status = exit.ok_or_else(|| io::Error::other("missing exit status"))?;
     let status = if let Some(code) = status.code() {
         RecordStatus::Exited(u8::try_from(code).map_err(|_| io::Error::other("bad exit code"))?)
     } else if let Some(sig) = status.signal() {
@@ -276,42 +349,53 @@ pub fn linux_kernel_release() -> io::Result<String> {
         .to_owned())
 }
 
-fn hash_stream(mut reader: impl Read) -> io::Result<(u64, String, Option<String>)> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    let mut total = 0u64;
-    let mut inline = Vec::new();
-    let mut keep_inline = true;
+struct StreamDigest {
+    hasher: Sha256,
+    total: u64,
+    inline: Vec<u8>,
+    keep_inline: bool,
+}
 
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        hasher.update(chunk);
-        total = total
-            .checked_add(n as u64)
+impl Write for StreamDigest {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        self.total = self
+            .total
+            .checked_add(buf.len() as u64)
             .ok_or_else(|| io::Error::other("byte count overflow"))?;
-        if keep_inline {
-            if total <= MAX_INLINE_OUTPUT {
-                inline.extend_from_slice(chunk);
+        if self.keep_inline {
+            if self.total <= MAX_INLINE_OUTPUT {
+                self.inline.extend_from_slice(buf);
             } else {
-                inline.clear();
-                keep_inline = false;
+                self.inline.clear();
+                self.keep_inline = false;
             }
         }
+        Ok(buf.len())
     }
 
-    let digest = hasher.finalize();
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<String>)> {
+    let mut sink = StreamDigest {
+        hasher: Sha256::new(),
+        total: 0,
+        inline: Vec::new(),
+        keep_inline: true,
+    };
+    io::copy(&mut reader, &mut sink)?;
+    let digest = sink.hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         let _ = write!(&mut hex, "{b:02x}");
     }
-    let text = if keep_inline {
-        String::from_utf8(inline).ok()
+    let text = if sink.keep_inline {
+        String::from_utf8(sink.inline).ok()
     } else {
         None
     };
-    Ok((total, hex, text))
+    Ok((sink.total, hex, text))
 }

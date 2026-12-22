@@ -3,7 +3,7 @@
 
 //! Toy personality token-passing program, compiled to flat position-independent code (<= 256 bytes).
 //!
-//! Contract (confirmed on #4426; piece 1.2 adds `PASS` to `toy.rs`):
+//! Contract (`SLICES.md` 1.2):
 //! - x86-64: `syscall` with `rax=call`, `rdi=a`, `rsi=b`, answer in `rax`
 //! - aarch64: `svc #0` with `x8=call`, `x0=a`, `x1=b`, answer in `x0`
 //! - `EXIT = 2` (from `crates/carrick-ladder/src/toy.rs`)

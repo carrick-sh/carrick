@@ -17,6 +17,7 @@ const LINE: &[u8] = b"a short line of output\n";
 #[cfg(target_arch = "x86_64")]
 unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
     let ret: i64;
+    // SAFETY: invokes Linux x86-64 write(fd, ptr, len).
     unsafe {
         asm!(
             "syscall",
@@ -34,6 +35,7 @@ unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn exit_group(code: u64) -> ! {
+    // SAFETY: invokes Linux x86-64 exit_group(code), which does not return.
     unsafe {
         asm!("syscall", in("rax") 231u64, in("rdi") code, options(noreturn, nostack));
     }
@@ -42,6 +44,7 @@ unsafe fn exit_group(code: u64) -> ! {
 #[cfg(target_arch = "aarch64")]
 unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
     let ret: i64;
+    // SAFETY: invokes Linux aarch64 write(fd, ptr, len).
     unsafe {
         asm!(
             "svc #0",
@@ -57,6 +60,7 @@ unsafe fn write(fd: u64, ptr: *const u8, len: usize) -> i64 {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn exit_group(code: u64) -> ! {
+    // SAFETY: invokes Linux aarch64 exit_group(code), which does not return.
     unsafe {
         asm!("svc #0", in("x8") 94u64, in("x0") code, options(noreturn, nostack));
     }
@@ -66,15 +70,23 @@ unsafe fn exit_group(code: u64) -> ! {
 pub extern "C" fn _start() -> ! {
     let mut i = 0u64;
     while i < LINES {
-        let mut off = 0usize;
-        while off < LINE.len() {
-            let n = unsafe { write(1, LINE.as_ptr().add(off), LINE.len() - off) };
+        let mut rest = LINE;
+        while !rest.is_empty() {
+            // SAFETY: `rest` points to live readable bytes for `rest.len()`.
+            let n = unsafe { write(1, rest.as_ptr(), rest.len()) };
             if n <= 0 {
+                // SAFETY: terminates on unexpected write failure.
                 unsafe { exit_group(1) };
             }
-            off += n as usize;
+            if let Some((_, tail)) = rest.split_at_checked(n as usize) {
+                rest = tail;
+            } else {
+                // SAFETY: terminates if write reports more bytes than supplied.
+                unsafe { exit_group(1) };
+            }
         }
         i += 1;
     }
+    // SAFETY: terminates cleanly after writing all lines.
     unsafe { exit_group(0) };
 }
