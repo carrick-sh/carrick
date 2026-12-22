@@ -805,7 +805,7 @@ pub struct NativeSignalProjection<'a, T> {
 /// (#4350). The wait owns it, so both end together.
 ///
 /// Ending it raises the thread's mask as far as the choice is concerned, and
-/// pairs with [`SignalShared::settle`] as a mask does: this stores `awaits` and
+/// pairs with `SignalShared::settle` as a mask does: this stores `awaits` and
 /// the thread's checkpoint then reads its given word; `settle` stores the word
 /// and then reads `awaits` (`SeqCst` on all four). A signal the thread was
 /// given and did not take is handed on there.
@@ -1384,7 +1384,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         Ok(outcome)
     }
     /// Queue a process-directed signal and choose the thread that takes it
-    /// ([`SignalResources::choose`]). `first` is the thread to ask before the
+    /// (`SignalResources::choose`). `first` is the thread to ask before the
     /// main one: the thread a `kill` named, or the one whose wait the host
     /// already ended for this signal.
     pub fn enqueue_with_effects(

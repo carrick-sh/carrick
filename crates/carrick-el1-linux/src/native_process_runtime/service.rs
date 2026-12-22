@@ -520,7 +520,7 @@ pub(super) struct OwnedCopyout<'a> {
 }
 
 /// What a call answers when its output faults.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
 pub(super) enum CopyFault {
     /// `EFAULT`.
     Refuse,
