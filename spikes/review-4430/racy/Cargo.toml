@@ -1,0 +1,9 @@
+# For Miri: which pairs of accesses through `Racy` are still undefined behaviour (#4421)?
+[package]
+name = "racy-review"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+carrick-wire = { path = "../../../crates/carrick-wire" }
+[workspace]

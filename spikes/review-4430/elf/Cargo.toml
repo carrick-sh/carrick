@@ -1,0 +1,14 @@
+[package]
+name = "elf-review"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+carrick-elf = { path = "../../../crates/carrick-elf" }
+carrick-wire = { path = "../../../crates/carrick-wire" }
+carrick-machine = { path = "../../../crates/carrick-machine" }
+libc = "0.2"
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+[workspace]

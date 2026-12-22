@@ -1,0 +1,9 @@
+# Every file in src/bin tries to make `record!` accept what is no record. One that builds is a hole, unless its name starts with `ok_`.
+[package]
+name = "records"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+carrick-wire = { path = "../../../crates/carrick-wire" }
+[workspace]

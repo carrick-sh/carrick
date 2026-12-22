@@ -1,0 +1,109 @@
+diff --git a/crates/carrick-wire/src/bytes.rs b/crates/carrick-wire/src/bytes.rs
+index 6cb982fe1f..db350dca54 100644
+--- a/crates/carrick-wire/src/bytes.rs
++++ b/crates/carrick-wire/src/bytes.rs
+@@ -48,16 +48,13 @@ macro_rules! record {
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+         $see struct $name { $($(#[$what])* $sees $field: $type,)* }
+         const _: () = {
+-            const fn len_of<T: $crate::Record>() -> usize {
+-                ::core::mem::size_of::<T>()
+-            }
+             // Asking where a field is also shows that it's there: `#[cfg]` could have taken it out.
+             let end = 0;
+             $(
+-                assert!(::core::mem::offset_of!($name, $field) == end, "a gap before this field");
+-                let end = end + len_of::<$type>();
++                $crate::__core::assert!($crate::__core::mem::offset_of!($name, $field) == end, "a gap before this field");
++                let end = end + $crate::len_of_field::<$name, _>(|all| all.$field);
+             )*
+-            assert!(::core::mem::size_of::<$name>() == end, "a gap after the last field");
++            $crate::__core::assert!($crate::__core::mem::size_of::<$name>() == end, "a gap after the last field");
+         };
+         // SAFETY: the fields are records, and lie end to end from the first byte to the last.
+         unsafe impl $crate::Record for $name {}
+@@ -67,15 +64,25 @@ macro_rules! record {
+         #[repr(transparent)]
+         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+         $see struct $name($sees $type);
+-        const _: () = {
+-            const fn is_a_record<T: $crate::Record>() {}
+-            is_a_record::<$type>()
+-        };
++        const _: () = $crate::__core::assert!(
++            $crate::__core::mem::size_of::<$name>() == $crate::len_of_field::<$name, _>(|all| all.0),
++            "more than its field",
++        );
+         // SAFETY: it is its only field, which is a record.
+         unsafe impl $crate::Record for $name {}
+     )+};
+ }
+ 
++/// For [`record!`](crate::record!): how long a field is, which must be a record. It asks the struct
++/// and not the macro's text, because the same words can mean something else in another place.
++#[doc(hidden)]
++pub const fn len_of_field<S, T: Record>(_: fn(S) -> T) -> usize {
++    size_of::<T>()
++}
++/// For [`record!`](crate::record!), so that it relies on no name where it's used.
++#[doc(hidden)]
++pub use ::core as __core;
++
+ /// A record as it lies in memory, to be sent or stored.
+ pub fn bytes_of<T: Record>(record: &T) -> &[u8] {
+     // SAFETY: all of it. There are no gaps, so every byte has been written, and nobody can change it
+@@ -278,4 +285,54 @@ mod must_not_compile {
+     /// carrick_wire::record! { pub struct Header { kind: Kind } }
+     /// ```
+     mod nor_is_an_enum {}
++
++    /// Counted four times, and there once. The sizes add up, but not the places.
++    /// ```compile_fail,E0080
++    /// carrick_wire::record! { pub struct Header {
++    ///     #[cfg(any())] kind: u8, #[cfg(any())] kind: u8, #[cfg(any())] kind: u8, kind: u8, first: u32
++    /// } }
++    /// ```
++    /// ```
++    /// carrick_wire::record! { pub struct Header { kind: u8, _gap: [u8; 3], first: u32 } }
++    /// ```
++    mod nor_with_a_field_that_counts_twice {}
++
++    /// `#[cfg]` takes the struct out, and what is left has only its name.
++    /// ```compile_fail,E0277
++    /// #[derive(Clone, Copy)]
++    /// struct Last(bool);
++    /// carrick_wire::record! { #[cfg(any())] struct Last(u8); }
++    /// ```
++    /// ```compile_fail,E0277
++    /// #[derive(Clone, Copy)]
++    /// struct Header { last: bool }
++    /// carrick_wire::record! { #[cfg(any())] struct Header { last: u8 } }
++    /// ```
++    /// ```compile_fail,E0080
++    /// #[derive(Clone, Copy)]
++    /// #[repr(C)]
++    /// struct Header(u8, u32);
++    /// carrick_wire::record! { #[cfg(any())] struct Header(u8); }
++    /// ```
++    /// ```
++    /// carrick_wire::record! { #[cfg(all())] struct Last(u8); }
++    /// carrick_wire::record! { #[cfg(all())] struct Header { last: u8 } }
++    /// ```
++    mod nor_is_another_struct_of_that_name {}
++
++    /// Where the macro is used, names may mean something else than here.
++    /// ```compile_fail,E0080
++    /// const fn len_of<T>() -> usize { 1 }
++    /// carrick_wire::record! { struct Header { kind: [u8; len_of::<u32>()], first: u32 } }
++    /// ```
++    /// ```compile_fail,E0080
++    /// macro_rules! assert { ($($t:tt)*) => {} }
++    /// carrick_wire::record! { struct Header { kind: u8, first: u32 } }
++    /// ```
++    /// ```
++    /// const fn len_of<T>() -> usize { 4 }
++    /// macro_rules! assert { ($($t:tt)*) => {} }
++    /// carrick_wire::record! { struct Header { kind: [u8; len_of::<u32>()], first: u32 } }
++    /// ```
++    mod nor_does_it_depend_on_names_from_outside {}
+ }
