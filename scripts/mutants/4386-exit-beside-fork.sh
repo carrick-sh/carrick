@@ -94,8 +94,8 @@ mutant ExitKeepsItsClaims $R \
   $W::waiting_exit_holds_back_its_childs_next_fork_x86 "the end of the exit wakes the fork it held back"
 # With several claimants, only the last one lets it go.
 mutant FirstClaimantReleasesTheFork $T \
-  "            if row.claims.len() != before && row.claims.is_empty() {" \
-  "            if row.claims.len() != before {" \
+  "            if ended && row.claims.is_empty() && !init_waits {" \
+  "            if ended && !init_waits {" \
   $U::a_held_back_fork_waits_for_every_claimant "left: 1"
 # A release ends the wait, not the claim.
 mutant ReleaseDropsClaims $T \
