@@ -1,0 +1,28 @@
+//! The guest's own x86-64 CPU: how a program is entered and left, how kernel threads switch, page
+//! tables, interrupts, flushes, and the first instructions of a kernel file.
+//!
+//! It needs the CPU that `carrick-cpu-model` shows, with an x2APIC. What only describes the CPU
+//! builds everywhere, the rest only for it.
+#![no_std]
+#![deny(clippy::todo)]
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+mod cpu;
+mod note;
+#[cfg(all(target_os = "none", target_arch = "x86_64", feature = "programs"))]
+pub mod programs;
+mod pte;
+mod regs;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+mod trap;
+
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub use cpu::{Flushing, Root, X86};
+pub use note::note;
+pub use pte::Pte;
+pub use regs::{Extra, Regs, StReg, XSave};
+
+/// Where RAM starts, and the kernel file with it.
+const RAM: u64 = 4 << 30;
+/// How much of the file is code and constants, in blocks of 2 MiB. `kernel.ld` checks it.
+const CODE_BLOCKS: u64 = 2;

@@ -416,7 +416,11 @@ unsafe impl Arch for Arm64 {
         }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
-        // SAFETY: a program's address, which can't be the kernel's. A refusal comes back.
+        if at.get() > UserVa::END - 4 {
+            return Err(Refused);
+        }
+        // SAFETY: `at..at + 4` lies strictly below `UserVa::END`. A refusal comes back via the
+        // recovery table.
         let was = unsafe {
             match op {
                 UserOp::Load => user_load_asm(at.get()),

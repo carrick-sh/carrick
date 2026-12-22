@@ -9,6 +9,8 @@ mod code;
 #[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
+mod flush_parked;
+#[cfg(target_os = "none")]
 mod forged;
 #[cfg(target_os = "none")]
 mod overflow;
@@ -20,9 +22,13 @@ mod smp;
 mod support;
 #[cfg(target_os = "none")]
 mod switch;
+#[cfg(target_os = "none")]
+mod x86_probes;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use carrick_cpu_arm64 as leaf;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+use carrick_cpu_x86 as leaf;
 
 #[cfg(target_os = "none")]
 type Test = (&'static str, fn(&mut support::Cx));
@@ -65,6 +71,25 @@ const TESTS: &[Test] = &[
     (
         "control_code_without_publish",
         code::control_without_publish,
+    ),
+    ("a_parked_cpu_is_flushed", flush_parked::flushed),
+    (
+        "control_parked_cpu_not_flushed",
+        flush_parked::control_not_flushed,
+    ),
+    (
+        "control_flush_tell_nobody",
+        flush_parked::control_unparked_not_flushed,
+    ),
+    ("flush_waits_for_readers", flush_parked::waits_for_readers),
+    ("x86_selectors", x86_probes::selectors),
+    ("x86_last_word", x86_probes::last_word),
+    ("x86_local_table", x86_probes::local_table),
+    ("x86_step_over_syscall", x86_probes::step_over_syscall),
+    ("x86_flush_storm", x86_probes::flush_storm),
+    (
+        "x86_flush_waits_out_masked_section",
+        x86_probes::flush_waits_out_masked_section,
     ),
 ];
 

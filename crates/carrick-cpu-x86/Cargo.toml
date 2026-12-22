@@ -1,0 +1,18 @@
+[package]
+name = "carrick-cpu-x86"
+description = "The guest's own x86-64 CPU: entry, switch, page tables, interrupts and flushes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-arch.workspace = true
+carrick-wire.workspace = true
+
+[features]
+# Small programs for `carrick-bare`. No kernel turns it on.
+programs = []

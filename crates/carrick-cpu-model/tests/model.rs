@@ -41,13 +41,13 @@ fn a_guest_sees_x86_64_v3_and_no_more() {
     let want = BTreeMap::from([
         ((0, 0), regs(0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69)),
         ((1, 0), regs(0x306d4, 0x0500_0800, 0x3ff8_3203, 0x0789_a37d)),
-        ((7, 0), regs(0, 0x0010_01a8, 0, 0)),
+        ((7, 0), regs(0, 0x0010_01a9, 0, 0)),
         ((0xd, 0), regs(7, 832, 832, 0)),
         ((0xd, 2), regs(256, 576, 0, 0)),
         ((0x15, 0), regs(1, 4_500_000, 1000, 0)),
         ((0x16, 0), regs(0, 0, 0, 0)),
         ((0x8000_0000, 0), regs(0x8000_0008, 0, 0, 0)),
-        ((0x8000_0001, 0), regs(0, 0, 0x21, 0x2010_0800)),
+        ((0x8000_0001, 0), regs(0, 0, 0x21, 0x2410_0800)),
         ((0x8000_0007, 0), regs(0, 0, 0, 0x100)),
         ((0x8000_0008, 0), regs(48 | 48 << 8, 0, 0, 0)),
     ]);
@@ -84,7 +84,7 @@ fn what_the_host_lacks_is_named_or_hidden() {
             }
         }
     }
-    assert_eq!(refused.len(), 36);
+    assert_eq!(refused.len(), 38);
     assert!(refused.contains(&("AVX2", 7, 1, 5)));
     assert!(refused.contains(&("SYSCALL", 0x8000_0001, 3, 11)));
     // PCLMULQDQ, AES, and a TSC that keeps its rate.
