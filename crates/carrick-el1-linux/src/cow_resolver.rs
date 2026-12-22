@@ -255,25 +255,6 @@ pub(crate) fn native_fault_supply<'a>(
     }
 }
 
-/// The venue of an EL0 fault on `slot`. A registered home is switched in for
-/// its whole load (#4258, M4), so the current record decides for it like for
-/// any other ring thread. A fault that finds one at rest is refused, and
-/// counted: the host's mailbox would supply a thread the ring owns.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-pub(crate) fn fault_venue(
-    zone: &carrick_el1_abi::ZoneTables,
-    slot: carrick_sched_core::SlotId,
-    task: &carrick_el1_abi::CurrentTask,
-) -> Result<carrick_el1::substrate::sched::NativeEntryVenue, carrick_sched_core::RetainedHomeRefusal>
-{
-    match zone.unswitched_home(slot) {
-        Some(refusal) => Err(refusal),
-        None => Ok(carrick_el1::substrate::sched::NativeEntryVenue::select(
-            zone, slot, task,
-        )),
-    }
-}
-
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(crate) fn admitted_fault_mm_handle(
     zone: &carrick_el1_abi::ZoneTables,
@@ -402,9 +383,10 @@ pub fn dispatch_fault(frame: &mut TrapFrame, counters: &Counters, exit: &mut Fau
         let roots = carrick_el1::memory::reservations::shared_guest();
         let slot = carrick_sched_core::SlotId::new(frame.slot as u8);
         let task = &current_tasks[frame.slot as usize];
-        let venue = fault_venue(zone, slot, task).unwrap_or_else(|_| {
-            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-        });
+        let venue = carrick_el1::substrate::sched::NativeEntryVenue::select_fault(zone, slot, task)
+            .unwrap_or_else(|_| {
+                crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+            });
         let native = matches!(
             venue,
             carrick_el1::substrate::sched::NativeEntryVenue::NativeProcess(_)
