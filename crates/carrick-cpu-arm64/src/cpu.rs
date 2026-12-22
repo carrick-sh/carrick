@@ -18,8 +18,9 @@ pub struct Arm64;
 
 /// The kernel sees guest address `n` at `DIRECT + n`.
 const DIRECT: u64 = 0xffff_0000_0000_0000;
+const WINDOW_LEN: u64 = 512 << 30;
 fn window(at: Gpa) -> NonNull<u8> {
-    debug_assert!(at.0 < 512 << 30, "outside the window");
+    debug_assert!(at.0 < WINDOW_LEN, "outside the window");
     NonNull::new((DIRECT + at.0) as *mut u8).expect("the window isn't at zero")
 }
 
@@ -106,7 +107,7 @@ global_asm!(
 /// A block or page of the kernel's: its own, coherent, and never executed unless it says so.
 const KERNEL: u64 = pte::SHARED | pte::ACCESSED | pte::NO_KERNEL_EXECUTE | pte::NO_USER_EXECUTE;
 const BLOCK: u64 = 1;
-const DEVICE: u64 = 1 << 2; // the second kind of memory in MEMORY_KINDS
+const DEVICE: u64 = 1 << 2; // the second kind of memory in `note.rs`'s `MAIR_EL1`
 global_asm!(
     include_str!("cpu/map.s"),
     DIRECT = const DIRECT,
@@ -141,16 +142,44 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
     write!("tpidr_el1", &raw const CPUS[id as usize] as u64);
     write!("vbar_el1", &raw const vectors as u64);
+    assert!(
+        record
+            .0
+            .checked_add(size_of::<BootRecord>() as u64)
+            .is_some_and(|end| end <= WINDOW_LEN),
+        "boot record outside the direct window"
+    );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    assert!(
+        record
+            .ram_base
+            .checked_add(record.ram_len)
+            .is_some_and(|end| end <= WINDOW_LEN),
+        "guest RAM outside the direct window"
+    );
+    assert!(
+        record.cpus <= MAX_CPUS as u32,
+        "more CPUs than static slots"
+    );
     // Programs may use the vector registers, the counter, and nothing else of this kind. The
     // kernel may never touch their memory by accident.
     write!("cpacr_el1", 3 << 20);
     write!("cntkctl_el1", 2);
-    write!("mdscr_el1", 0);
+    // Trap EL0 accesses to DCC registers (`TDCC`, bit 12; Arm `MDSCR_EL1`).
+    write!("mdscr_el1", 1 << 12);
+    // Disable EL0 PMU access where PMUv3 is implemented (`PMUVer` 1..=14; Arm `ID_AA64DFR0_EL1`
+    // and `PMUSERENR_EL0`).
+    if (1..=14).contains(&(read!("id_aa64dfr0_el1") >> 8 & 15)) {
+        write!("s3_3_c9_c14_0", 0);
+    }
     write!("tpidrro_el0", 0);
     // SAFETY: the kernel touches programs' memory only with instructions made for it.
     unsafe { asm!(".arch_extension pan", "msr pan, #1; isb") };
+    // Drop the boot table from `TTBR0_EL1` before `init_memory` runs `tlbi vmalle1`, so plain
+    // addresses cannot reach RAM with kernel rights and no global boot entry survives `tlbi aside1`
+    // (Arm `TLBI ASIDE1`).
+    Arm64::activate_kernel();
     arm::init_memory();
     if id == 0 {
         crash::init(record);
@@ -162,7 +191,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     }
     here()
         .affinity
-        .store(arm::init_interrupts(record, CpuId(id)), Relaxed);
+        .store(arm::init_interrupts(record, CpuId(id)), SeqCst);
     arm::unmask();
     // SAFETY: this is the call it was declared for.
     unsafe { kernel_main(record, CpuId(id)) }
@@ -248,12 +277,13 @@ unsafe impl Arch for Arm64 {
         let place = place + MAX_CPUS;
         // SAFETY: the assembler made it, and all its uses are atomic.
         let entry = unsafe { &stacks_2[place / PLACES] };
-        let (table, spare) = match Pte::decode(entry.load(Relaxed)) {
-            Entry::Table(there) => (there, Some(table)),
-            _ => {
-                entry.store(Pte::encode(Entry::Table(table)), Release);
-                (table, None)
-            }
+        let proposed = Pte::encode(Entry::Table(table));
+        let (table, spare) = match entry.compare_exchange(0, proposed, AcqRel, Acquire) {
+            Ok(_) => (table, None),
+            Err(existing) => match Pte::decode(existing) {
+                Entry::Table(there) => (there, Some(table)),
+                other => unreachable!("stacks_2 held {other:?}"),
+            },
         };
         // SAFETY: a table is one frame of entries, and all its uses are atomic.
         let entries = unsafe { &*window(table.start()).as_ptr().cast::<[AtomicU64; 512]>() };
@@ -350,10 +380,12 @@ unsafe impl Arch for Arm64 {
         Root(table) // the kernel's part has a first table of its own
     }
     unsafe fn activate(root: &Root) {
-        arm::switch_space(root.0.start(), ID)
+        // SAFETY: the caller guarantees `root` and its tables stay live until another activation.
+        unsafe { arm::switch_space(root.0.start(), ID) }
     }
     fn activate_kernel() {
-        arm::switch_space(Gpa(&raw const no_user as u64 - DIRECT), ID)
+        // SAFETY: `no_user` is a zeroed static page inside the direct window for the whole run.
+        unsafe { arm::switch_space(Gpa(&raw const no_user as u64 - DIRECT), ID) }
     }
     fn flush(_: &Root, range: VaRange) -> Flushing {
         arm::start_flush(ID, range.start.get(), range.pages);
@@ -407,7 +439,7 @@ unsafe impl Arch for Arm64 {
         let to = &CPUS[cpu.0 as usize];
         // Whoever made it non-zero has sent an interrupt, or is that CPU itself.
         if to.head.pending.fetch_or(CpuHead::WAKE, SeqCst) == 0 {
-            arm::interrupt(to.affinity.load(Relaxed));
+            arm::interrupt(to.affinity.load(SeqCst));
         }
     }
     fn doorbell() {
