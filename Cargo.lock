@@ -774,6 +774,7 @@ dependencies = [
  "carrick-spec",
  "flate2",
  "oci-client",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
