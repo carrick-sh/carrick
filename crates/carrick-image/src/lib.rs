@@ -1511,7 +1511,8 @@ mod tests {
     #[test]
     fn gc_deletes_nothing_when_an_entry_cannot_be_read() {
         type Damage = fn(&Path);
-        let cases: [(&str, Damage, fn(&EntryFault) -> bool); 6] = [
+        type Expected = fn(&EntryFault) -> bool;
+        let cases: [(&str, Damage, Expected); 6] = [
             (
                 "no summary",
                 |dir| std::fs::remove_file(dir.join("carrick-image.json")).unwrap(),
