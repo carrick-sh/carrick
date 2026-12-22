@@ -1,0 +1,13 @@
+[package]
+name = "attack"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+carrick-arch.workspace = true
+carrick-kernel.workspace = true
+carrick-machine.workspace = true
+carrick-mem.workspace = true
+carrick-sync.workspace = true
+carrick-wire.workspace = true
+carrick-ladder = { path = "../carrick-ladder" }
