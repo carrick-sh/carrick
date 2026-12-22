@@ -379,6 +379,55 @@ fn soft_op3_vfork_lifecycle_loan_lends_returns_once_and_refuses_a_spent_return()
     assert!(matches!(again.take_lend(), Some(Ok(_))));
 }
 
+/// #4378: a vfork child exits while another CPU still holds its control
+/// slot. The soft return is served and its loan ends; the record waits,
+/// never lent, and the next lend after the reference drops takes it back
+/// into the stock. On main the return was refused `Inventory`, which the
+/// ring treats as a broken loan and ends the run.
+#[test]
+fn soft_op3_vfork_return_is_served_while_another_cpu_holds_the_childs_slot() {
+    use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+    let mut carrier = carrier();
+    let borrower = |serial: u64| VforkBorrower::from_wire((serial << 32) | 43).unwrap();
+    let lend = |carrier: &mut Carrier, serial| {
+        let (word, lent) = carrier.cross(VforkLifecycleExchange::lend(borrower(serial)));
+        assert_eq!(word, METADATA_GRANT_SUCCESS, "lend {serial} was not served");
+        lent.take_lend().unwrap().unwrap()
+    };
+    let waiting = |carrier: &Carrier| {
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| owner.has_quarantine())
+    };
+    let (id, record, _) = lend(&mut carrier, 7);
+    let controls = record.controls;
+    let len = core::mem::size_of::<carrick_el1_abi::ThreadControlSlot>();
+    let (host, base, _) = carrier.stage2.retained_metadata(controls, len).unwrap();
+    // SAFETY: the lent record's first control slot in the metadata extent
+    // this carrier's stage 2 keeps mapped; every field is atomic.
+    let slot = unsafe {
+        &*host
+            .as_ptr()
+            .add((controls.raw() - base) as usize)
+            .cast::<carrick_el1_abi::ThreadControlSlot>()
+    };
+    let elsewhere = carrick_el1_abi::MemberControlCustody::retain(slot).unwrap();
+    elsewhere.commit_registration();
+
+    let (word, returned) = carrier.cross(VforkLifecycleExchange::return_loan(id, borrower(7)));
+    assert_eq!(word, METADATA_GRANT_SUCCESS, "the return was not served");
+    assert_eq!(returned.take_return(id), Some(Ok(())));
+    assert!(waiting(&carrier), "the referenced record waits");
+    let (_, other, _) = lend(&mut carrier, 8);
+    assert_ne!(other, record, "a referenced record is never lent");
+    assert!(waiting(&carrier), "the reference still holds the record");
+    assert!(slot.graph_referenced());
+    drop(elsewhere);
+    lend(&mut carrier, 9);
+    assert!(!waiting(&carrier), "the next lend takes the record back");
+    assert!(!slot.graph_referenced());
+}
+
 /// A sibling MM the zone publishes beside the parent, with its own root.
 const SIBLING_MM: u64 = 7;
 const SIBLING_TTBR0: u64 = (9 << 48) | 0xb_0000;

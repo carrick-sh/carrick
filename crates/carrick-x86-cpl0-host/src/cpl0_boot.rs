@@ -1901,20 +1901,20 @@ mod forward_execution_tests {
         }
     }
 
-    /// #3799: the fork-stock port serves a borrowing vfork child's
-    /// lifecycle-only records through the production crossing, on the
-    /// stopped CPU's own execution, with a typed answer written back into
-    /// the record. On main the venue refused their tags as unknown and the
-    /// carrier failed.
-    #[test]
-    fn fork_stock_port_answers_vfork_lifecycle_records_in_place() {
-        use carrick_el1_abi::{
-            ForkCapacityResource, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange,
-        };
+    /// Whether a crossing published no settlement, and the record it answered.
+    type ServedLifecycle = (
+        Result<bool, TrapError>,
+        carrick_el1_abi::VforkLifecycleExchange,
+    );
+
+    /// A stopped CPU 0 whose own translation maps its kernel stack page, and
+    /// the fork-stock port served on a vfork lifecycle record there.
+    fn vfork_lifecycle_port() -> (
+        ForwardVenueFixture,
+        impl Fn(&mut ForwardVenueFixture, carrick_el1_abi::VforkLifecycleExchange) -> ServedLifecycle,
+    ) {
+        use carrick_el1_abi::VforkLifecycleExchange;
         use carrick_mmu_core::x86::descriptor_txn::{PRESENT, WRITE};
-        // The borrowing child's task word, and another task's.
-        let child = VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap();
-        let other = VforkBorrower::from_wire(0x8000_0004_7fff_fff1).unwrap();
         let mut fixture = ForwardVenueFixture::with_pod();
         let cpu_id = carrick_guest_arch::CpuId::new(0);
         let stack_gpa = 0xa000_u64;
@@ -1949,7 +1949,7 @@ mod forward_execution_tests {
             0x9000 + ((stack_va >> 12) & 0x1ff) * 8,
             stack_gpa | PRESENT | WRITE,
         );
-        let serve = |fixture: &mut ForwardVenueFixture, record: VforkLifecycleExchange| {
+        let serve = move |fixture: &mut ForwardVenueFixture, record: VforkLifecycleExchange| {
             // SAFETY: the stack page is private test RAM this test owns.
             unsafe {
                 ram.host_ptr(stack_gpa, size_of::<VforkLifecycleExchange>())
@@ -1978,6 +1978,23 @@ mod forward_execution_tests {
             };
             (served.map(|binding| binding.is_none()), answer)
         };
+        (fixture, serve)
+    }
+
+    /// #3799: the fork-stock port serves a borrowing vfork child's
+    /// lifecycle-only records through the production crossing, on the
+    /// stopped CPU's own execution, with a typed answer written back into
+    /// the record. On main the venue refused their tags as unknown and the
+    /// carrier failed.
+    #[test]
+    fn fork_stock_port_answers_vfork_lifecycle_records_in_place() {
+        use carrick_el1_abi::{
+            ForkCapacityResource, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange,
+        };
+        // The borrowing child's task word, and another task's.
+        let child = VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap();
+        let other = VforkBorrower::from_wire(0x8000_0004_7fff_fff1).unwrap();
+        let (mut fixture, serve) = vfork_lifecycle_port();
         // This carrier holds no lifecycle record: the lend is a counted
         // capacity refusal, answered in the record, and the carrier lives.
         let before = fixture.custody.0.fork_stock.counters();
@@ -2052,6 +2069,76 @@ mod forward_execution_tests {
         // The spent loan can't be returned twice.
         let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
         assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
+    }
+
+    /// #4378: a vfork child exits while another CPU still holds its control
+    /// slot. The port serves the return and the loan ends; the record waits,
+    /// never lent, until that reference drops, and the drain every crossing
+    /// runs first then takes it back into the stock. On main the return was
+    /// refused `Inventory`, which the ring treats as a broken loan and ends
+    /// the run.
+    #[test]
+    fn fork_stock_port_serves_a_vfork_return_while_another_cpu_holds_the_childs_slot() {
+        use carrick_el1_abi::{
+            ForkCapacityResource, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange,
+        };
+        let borrower = |serial: u64| VforkBorrower::from_wire((serial << 32) | 0x7fff_fff1);
+        let (child, next) = (borrower(3).unwrap(), borrower(4).unwrap());
+        let (mut fixture, serve) = vfork_lifecycle_port();
+        // One record: while it waits, the stock has nothing else to lend.
+        let records = carrick_hal::fork_stock::lifecycle_slots(
+            METADATA_VA,
+            METADATA_VA + FORK_LIFECYCLE_OFFSET,
+            1,
+        )
+        .unwrap();
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .install(
+                Vec::new(),
+                carrick_hal::fork_stock::TableReserve::EMPTY,
+                records,
+            )
+            .unwrap();
+        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::lend(child));
+        let Some(Ok((id, lifecycle, _))) = answer.take_lend() else {
+            panic!("a stocked lend is granted: {answer:?}");
+        };
+        // SAFETY: the lent record's first control slot, in the metadata this
+        // fixture keeps mapped; every field is atomic.
+        let slot = unsafe {
+            &*fixture
+                .custody
+                .0
+                .metadata_base
+                .as_ptr()
+                .add((lifecycle.controls.raw() - METADATA_VA) as usize)
+                .cast::<ThreadControlSlot>()
+        };
+        let elsewhere = carrick_el1_abi::MemberControlCustody::retain(slot).unwrap();
+        elsewhere.commit_registration();
+
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
+        assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
+        assert_eq!(answer.take_return(id), Some(Ok(())));
+        assert_eq!(fixture.custody.0.fork_stock.lent_lifecycles(), 0);
+        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::lend(next));
+        assert_eq!(
+            answer.take_lend(),
+            Some(Err(ForkStockRefusal::Capacity(
+                ForkCapacityResource::Lifecycle
+            ))),
+            "a referenced record is never lent"
+        );
+        assert!(slot.graph_referenced());
+        drop(elsewhere);
+        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::lend(next));
+        let Some(Ok((_, again, _))) = answer.take_lend() else {
+            panic!("the drain takes the record back: {answer:?}");
+        };
+        assert_eq!(again, lifecycle);
     }
 
     /// An authenticated fork-stock crossing whose record tag neither record

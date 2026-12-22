@@ -11,7 +11,8 @@ use carrick_el1_abi::El1MmHandle;
 use carrick_guest_arch::ContextGeneration;
 
 use super::super::tests::{
-    CARRIER, child_of, commit, execution, loan, mm, page, parent, reclaim, retire, stock,
+    CARRIER, MetadataBytes, child_of, commit, execution, loan, mm, page, parent, reclaim, retire,
+    stock, x86_lifecycles,
 };
 use super::*;
 use crate::fork_stock::{ExecCommit, ExecPredecessorForm, UntaggedRoots};
@@ -147,6 +148,130 @@ fn a_record_that_cannot_be_cleared_stays_lent() {
         .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();
     assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
+}
+
+/// The child's control slot in its lent record.
+fn lent_slot<'a>(
+    window: crate::fork_stock::LifecycleWindow,
+    record: ForkLifecycleLoan,
+) -> &'a carrick_el1_abi::ThreadControlSlot {
+    let ranges = window.ranges(record).unwrap();
+    // SAFETY: in-window test bytes, aligned for the slot, whose fields are
+    // all atomic; every caller keeps the bytes past its last use.
+    unsafe { &*ranges[1].0.cast::<carrick_el1_abi::ThreadControlSlot>() }
+}
+
+/// #4378: a vfork child exits while another CPU still holds its control
+/// slot. Its return is accepted, as `exit` is on Linux while another holder
+/// keeps the task struct; the record itself waits, untouched and never lent
+/// again, until that reference drops, and the drain that reclaims an
+/// ordinary child's record then returns it cleared. On main the return was
+/// refused, which the ring treats as a broken loan and ends the run.
+#[test]
+fn a_returned_record_another_cpu_still_references_waits_for_the_drain() {
+    let mut bytes = MetadataBytes::new();
+    let window = bytes.window();
+    let mut stock = ForkStock::new(
+        CARRIER,
+        super::super::ForkControlCapacity::unused(0x1_0000_0000),
+        UntaggedRoots,
+    );
+    stock
+        .install(
+            vec![page(0x20_0000)],
+            crate::fork_stock::TableReserve::EMPTY,
+            x86_lifecycles(1),
+        )
+        .unwrap();
+    let drain = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock
+            .reclaim(
+                &mut crate::fork_stock::NoTableLedger,
+                parent_mm(),
+                |_| None,
+                |_| true,
+                |life| window.clear(life),
+                |_| unreachable!("no child MM is quarantined"),
+                &mut crate::fork_stock::DropReleases::new(CARRIER),
+            )
+            .unwrap()
+    };
+    let grant = stock
+        .lend_lifecycle(parent(), child(), |life| window.is_zero(life))
+        .unwrap();
+    let slot = lent_slot(window, grant.lifecycle);
+    assert!(slot.publish_visible_tid(42));
+    let elsewhere = carrick_el1_abi::MemberControlCustody::retain(slot).unwrap();
+    elsewhere.commit_registration();
+
+    assert_eq!(
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |life| window.clear(life)),
+        Ok(()),
+        "a child's exit does not depend on another CPU's reference to its slot"
+    );
+    assert_eq!(stock.lent_lifecycles(), 0, "the loan ended with the child");
+    assert_eq!(stock.counters().lifecycle_loan_returns, 1);
+    assert_eq!(
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |life| window.clear(life)),
+        Err(ForkStockServiceError::LoanMismatch),
+        "the ended loan can't be returned again"
+    );
+    // While the reference lives the record is neither written nor reissued.
+    assert_eq!(drain(&mut stock), 0);
+    assert_eq!(
+        slot.visible_tid(),
+        Some(42),
+        "a referenced slot is not scrubbed"
+    );
+    assert!(stock.has_quarantine(), "the record still waits for a drain");
+    assert_eq!(
+        stock.lend_lifecycle(parent(), other_child(), |_| {
+            unreachable!("a referenced record is never offered")
+        }),
+        Err(ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle))
+    );
+    drop(elsewhere);
+    assert_eq!(drain(&mut stock), 1, "the drain returns the record");
+    assert!(!stock.has_quarantine());
+    assert!(window.is_zero(grant.lifecycle));
+    assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
+    let again = stock
+        .lend_lifecycle(parent(), other_child(), |life| window.is_zero(life))
+        .unwrap();
+    assert_eq!(again.lifecycle, grant.lifecycle);
+    assert_eq!(again.control_base, grant.control_base);
+}
+
+/// A record outside the carrier's window is no record it can clear, however
+/// often it asks: the return stays refused, and the loan as it was.
+#[test]
+fn a_returned_record_outside_the_window_is_refused_not_deferred() {
+    let mut bytes = MetadataBytes::new();
+    let mut elsewhere = MetadataBytes::new();
+    let window = bytes.window();
+    let foreign = elsewhere.window_at(0x7000_0000_0000);
+    let mut stock: ForkStock<UntaggedRoots> = ForkStock::new(
+        CARRIER,
+        super::super::ForkControlCapacity::unused(0x1_0000_0000),
+        UntaggedRoots,
+    );
+    stock
+        .install(
+            vec![page(0x20_0000)],
+            crate::fork_stock::TableReserve::EMPTY,
+            x86_lifecycles(1),
+        )
+        .unwrap();
+    let grant = stock
+        .lend_lifecycle(parent(), child(), |life| window.is_zero(life))
+        .unwrap();
+    assert_eq!(
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |life| foreign.clear(life)),
+        Err(ForkStockServiceError::ExposedDirtyTable)
+    );
+    assert_eq!(stock.lent_lifecycles(), 1);
+    assert!(!stock.has_quarantine());
+    assert_eq!(stock.counters().lifecycle_loan_returns, 0);
 }
 
 #[test]

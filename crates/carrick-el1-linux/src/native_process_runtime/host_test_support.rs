@@ -165,6 +165,9 @@ pub struct VforkVenueLog {
     pub prepares: usize,
     pub lends: Vec<carrick_el1_abi::VforkBorrower>,
     pub returns: Vec<carrick_el1_abi::VforkBorrower>,
+    /// The part of [`Self::returns`] whose record still had a referenced
+    /// control slot: the carrier keeps such a record until its next drain.
+    pub referenced_returns: Vec<carrick_el1_abi::VforkBorrower>,
     pub retires: Vec<u64>,
     pub exec_predecessors: Vec<NativeExecPredecessor>,
     /// The ring's custody decision each exec adoption carried.
@@ -181,6 +184,10 @@ std::thread_local! {
     static VFORK_LENT_CONTROLS: std::cell::RefCell<BTreeMap<u64, (*const ThreadControlSlot, usize)>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static VFORK_REFUSE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Offered each pass a crossing owes once its lock is gone, where another
+    /// CPU may already run what was queued. Dropped once it answers `true`.
+    static OWED_PASSES_PROBE: std::cell::RefCell<Option<Box<dyn FnMut() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs once inside the next exec adoption crossing, where another CPU's
     /// borrower may leave: the graph lock is not held across it.
     static EXEC_ADOPT_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -787,10 +794,11 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         loan: LentVforkLifecycle,
     ) -> Result<(), (NativeProcessError, LentVforkLifecycle)> {
         let mut exchange = loan.return_request();
-        // Match production `LifecycleWindow::clear`: check the returning
-        // loan's own control slots (or `self.controls` for fixture-seeded
-        // loans) and refuse when any slot still has a live
-        // `MemberControlCustody` reference (`GRAPH_REFERENCE > 0`).
+        // Look, as the carrier's clear does, at the returning loan's own
+        // control slots (or `self.controls` for fixture-seeded loans). A slot
+        // with a live `MemberControlCustody` reference doesn't refuse the
+        // return (#4378); the log names it, so a test can require that the
+        // ring dropped every reference of its own first.
         let lent_controls = exchange
             .returned_id()
             .and_then(|id| VFORK_LENT_CONTROLS.with(|map| map.borrow_mut().remove(&id.get())));
@@ -801,22 +809,22 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             Some((ptr, len)) => unsafe { core::slice::from_raw_parts(ptr, len) },
             None => self.controls,
         };
-        let controls_clear = controls
-            .iter()
-            .map(|control| control.reserve_reset_for_reclaim().ok())
-            .collect::<Option<Vec<_>>>();
+        let referenced = controls.iter().any(ThreadControlSlot::graph_referenced);
         if VFORK_REFUSE_RETURN.with(std::cell::Cell::get) {
             assert!(exchange.refuse(carrick_el1_abi::ForkStockRefusal::Stale));
-        } else if controls_clear.is_none() {
-            assert!(exchange.refuse(carrick_el1_abi::ForkStockRefusal::Inventory));
         } else {
             assert!(exchange.accept_return());
         }
-        drop(controls_clear);
         let borrower = loan.borrower();
         loan.returned(&exchange)
             .map_err(|(_, loan)| (NativeProcessError::Stale, loan))?;
-        VFORK_VENUE.with(|log| log.borrow_mut().returns.push(borrower));
+        VFORK_VENUE.with(|log| {
+            let mut log = log.borrow_mut();
+            log.returns.push(borrower);
+            if referenced {
+                log.referenced_returns.push(borrower);
+            }
+        });
         Ok(())
     }
     fn prepared_mm(&self, p: &Self::PreparedMm) -> Self::Mm {
@@ -1146,6 +1154,19 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     }
     fn retire_mm(&mut self, mm: Self::Mm) {
         VFORK_VENUE.with(|log| log.borrow_mut().retires.push(mm.mm.raw().get()));
+    }
+    fn send_owed_passes(&mut self, passes: carrick_sched_core::OwedPasses) {
+        // Taken for the call: a peer the probe runs owes passes of its own.
+        if let Some(mut probe) = OWED_PASSES_PROBE.with(|probe| probe.borrow_mut().take())
+            && !probe()
+        {
+            OWED_PASSES_PROBE.with(|slot| *slot.borrow_mut() = Some(probe));
+        }
+        let mut effects = WakeEffects::default();
+        passes.fold_into(&mut effects);
+        if effects.sgi.iter().any(|word| *word != 0) {
+            self.wake_effects(effects);
+        }
     }
     fn wake_effects(&mut self, effects: WakeEffects) {
         // Parent notification may request an SGI; the child's private
@@ -6693,6 +6714,10 @@ pub mod terminal_park_tests;
 mod job_control_tests;
 
 #[cfg(test)]
+#[path = "tests/vfork_exit.rs"]
+mod vfork_exit_tests;
+
+#[cfg(test)]
 #[test]
 fn exit_group_cancels_exception_service_before_publishing_host_wakes() {
     use carrick_core_abi::service::ServiceOperation;
@@ -7939,6 +7964,11 @@ fn refused_borrower_exec_releases_control_custody_for<
     assert_eq!(
         venue.returns,
         vec![borrower_wire],
+        "{case:?}: borrower must return its lifecycle loan"
+    );
+    assert_eq!(
+        venue.referenced_returns,
+        [],
         "{case:?}: borrower must return its lifecycle loan with zero live control references"
     );
     assert!(
