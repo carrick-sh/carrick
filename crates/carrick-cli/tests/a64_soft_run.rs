@@ -3704,3 +3704,90 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "must execute through the shared executor pool: {record}"
     );
 }
+
+/// #4350: signals another thread sends in ring reach a root blocked in a host
+/// read. `tgkill`, `kill` and a child's stop, continue and exit each run the
+/// root's handler and restart the read; a blocked and an ignored signal end
+/// nothing; `SIGTERM` without `SA_RESTART` ends it with `EINTR`. On main the
+/// first signal stayed queued until stdin closed, so the run hung with no
+/// output. Compared with the same binary run on the host.
+#[test]
+fn soft_run_ring_signals_end_the_roots_host_read() {
+    use std::io::Read as _;
+
+    let rootfs = fixture_rootfs_with_flags(
+        "host_read_signals.c",
+        "host_read_signals",
+        &["-ffreestanding", "-O2", "-fno-stack-protector"],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let stall_report = dir.path().join("stall");
+    let stderr = dir.path().join("stderr");
+    // Stdin is a pipe held open and never written, for both runs.
+    let run = |mut command: std::process::Command| {
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .expect("start host_read_signals");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("read stdout");
+            out
+        });
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait().expect("wait for host_read_signals") {
+                Some(status) => break status.code(),
+                None if started.elapsed() >= THREAD_RUN_BOUND => {
+                    child.kill().expect("kill the hung run");
+                    child.wait().expect("reap the hung run");
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        (status, reader.join().expect("join stdout reader"))
+    };
+
+    let native = run(std::process::Command::new(
+        rootfs.path().join("host_read_signals"),
+    ));
+    assert_eq!(
+        (native.0, native.1.as_slice()),
+        (
+            Some(0),
+            b"thread\nprocess\njob\nheld\nchild\ninterrupt\n".as_slice()
+        ),
+        "native oracle"
+    );
+
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
+    command
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .arg("--stall-report")
+        .arg(&stall_report)
+        .env(
+            "CARRICK_RUN_ID",
+            format!("4350-signals-{}", std::process::id()),
+        )
+        .args(["--", "/host_read_signals"]);
+    let guest = run(command);
+    assert_eq!(
+        (guest.0, String::from_utf8_lossy(&guest.1)),
+        (native.0, String::from_utf8_lossy(&native.1)),
+        "a ring signal did not end the root's host read (None: hung): record={}; stderr={}; \
+         carrier:\n{}",
+        std::fs::read_to_string(&summary).unwrap_or_default(),
+        std::fs::read_to_string(&stderr).unwrap_or_default(),
+        std::fs::read_to_string(&stall_report).unwrap_or_default(),
+    );
+}

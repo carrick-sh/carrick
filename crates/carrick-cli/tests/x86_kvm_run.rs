@@ -3277,6 +3277,66 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #4359 (x86 half of #4350): signals another thread sends in ring reach a
+/// root blocked in a host read. The same source and steps as the ARM row
+/// `soft_run_ring_signals_end_the_roots_host_read`. The first `tgkill` stays
+/// queued until stdin closes: the host thread and the ring do not share a
+/// control slot on x86, so the ring cannot see the host's wait.
+#[test]
+#[ignore = "red until #4359 (the ring's control slot is not the host thread's on x86)"]
+fn mounted_static_x86_ring_signals_end_the_roots_host_read() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host-read-signals");
+    compile_assembly_with_flags(
+        "host_read_signals.c",
+        &elf,
+        &["-ffreestanding", "-fno-stack-protector", "-O2"],
+    );
+    // Stdin is a pipe held open and never written. Only a hung run gives up,
+    // and closing stdin then ends its read.
+    let give_up = Duration::from_secs(if using_soft_vcpu() { 60 } else { 10 });
+    let never = |_: &[u8]| false;
+    let (native_stdout, native_status, native_stderr) =
+        run_writing_stdin_after_lines(clean_std_command(&elf), never, give_up, false);
+    assert_eq!(
+        (native_status.code(), native_stdout.as_slice()),
+        (
+            Some(0),
+            b"thread\nprocess\njob\nheld\nchild\ninterrupt\n".as_slice()
+        ),
+        "native oracle: {}",
+        String::from_utf8_lossy(&native_stderr)
+    );
+    for cpus in ["1", "2"] {
+        let run_dir = dir.path().join(format!("cpus-{cpus}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let (mut command, _scope) = mounted_run_command(
+            &elf,
+            &format!("host-read-signals-{cpus}"),
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            &run_dir,
+        );
+        command.env("CARRICK_EXPOSED_CPUS", cpus);
+        let (stdout, status, stderr) =
+            run_writing_stdin_after_lines(command, never, give_up, false);
+        assert_eq!(
+            (status.code(), String::from_utf8_lossy(&stdout)),
+            (
+                native_status.code(),
+                String::from_utf8_lossy(&native_stdout)
+            ),
+            "cpus={cpus}: a ring signal did not end the root's host read; stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+}
+
 /// #4151 (x86 ISA witness): a ring-owned worker thread calling `clock_nanosleep`
 /// (relative `CLOCK_MONOTONIC`, relative `CLOCK_REALTIME`, and `TIMER_ABSTIME`
 /// `CLOCK_MONOTONIC`) while the root thread is parked on an untimed futex wakes
