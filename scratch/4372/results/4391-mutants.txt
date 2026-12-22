@@ -1,0 +1,78 @@
+baseline rc 0 SURVIVED ['test result: ok. 1398 passed; 0 failed; 7 ignored; 0 measured; 180 filtered out; finished in 4.20s']
+no-install rc 101 KILLED ['test result: FAILED. 34 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s']
+    a_refused_settle_leaves_the_cpu_on_the_successor
+    adopts_a_sealed_successor_and_switches_the_slot_at_finish
+install-predecessor rc 101 KILLED ['test result: FAILED. 34 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s']
+    a_refused_settle_leaves_the_cpu_on_the_successor
+    adopts_a_sealed_successor_and_switches_the_slot_at_finish
+install-before-settle rc 101 KILLED ['test result: FAILED. 34 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s']
+    a_refused_settle_leaves_the_cpu_on_the_successor
+    adopts_a_sealed_successor_and_switches_the_slot_at_finish
+install-only-if-settled rc 101 KILLED ['test result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s']
+    a_refused_settle_leaves_the_cpu_on_the_successor
+Traceback (most recent call last):
+  File "/var/tmp/4372/mutants-pr2.py", line 50, in <module>
+    p=f'{W}/{path}'; s=open(p).read(); assert s.count(old)==1,(name,s.count(old)); open(p,'w').write(s.replace(old,new))
+                                              ^^^^^^^^^^^^^^^
+AssertionError: ('settle-refusal-ignored', 0)
+settle-refusal-ignored rc 101 KILLED ['test result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s']
+    a_refused_settle_leaves_the_cpu_on_the_successor
+status-lost rc 101 KILLED ['test result: FAILED. 1345 passed; 53 failed; 7 ignored; 0 measured; 180 filtered out; finished in 4.01s']
+    an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock
+    arm_closed_gate_service_entry_cancels_retained_ipc_before_retirement
+    arm_closed_gate_service_entry_retires_the_sibling_instead_of_busy
+    arm_closing_during_raw_exit_admission_settles_after_commit
+    arm_closing_member_set_capacity_uses_static_registry_bound
+    arm_concurrent_exit_group_loser_retires_and_wakes_owner
+    arm_exit_group_defeats_committing_host_fork
+    arm_exit_group_under_awaiting_exec_binding
+    arm_exit_group_under_fork_closing
+    arm_exit_group_under_host_only_closed
+    arm_exit_group_waits_for_losing_host_fork_backend_rollback
+    arm_exit_group_waits_for_winning_host_fork_publication
+    arm_graph_pool_member_without_execution_binding_uses_page_identity
+    arm_host_birth_adoption_racing_closing_has_one_cancel_owner
+    arm_host_birth_after_snapshot_is_cancelled_and_settles
+    arm_host_born_member_adopts_and_settles_at_an_unrelated_execution_generation
+    arm_host_exit_reserved_live_count_does_not_settle_group_before_receipt
+    arm_host_retired_pool_member_waits_for_exact_host_receipt
+    arm_host_retirement_release_racing_settle_reparks_without_quarantine
+    arm_non_graph_pool_member_uses_page_identity_after_zone_release
+    arm_rehomed_adopted_member_settles_on_its_birth_identity
+    arm_two_live_threads_exit_group_ends_group_with_status
+    arm_unadopted_exit_wakes_closing_owner_without_process_venue
+    arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exec
+    a_root_killed_as_its_exec_completes_reports_sigkill_aarch64
+    a_root_killed_as_its_exec_completes_reports_sigkill_x86
+    exit_group_cancels_exception_service_before_publishing_host_wakes
+    exit_group_settlement_retires_retained_ipc_operation_and_pin_once
+    closing_group_raw_exit_retires_in_ring_aarch64
+    closing_group_raw_exit_retires_in_ring_x86
+    post_arm_exec_adoption_failure_is_sigsegv
+    refused_exec_preparation_is_cancelled_exactly_once
+    arm_abort_before_object_park_retires_member
+    arm_abort_retires_object_parked_member
+    arm_exit_group_before_object_park_retires_member
+    arm_exit_group_retires_object_parked_member
+    arm_terminal_close_with_retained_adapter_service_accepts_drain_owned_preparation
+    arm_terminal_close_with_retained_adapter_service_accepts_irq_carrier_work
+    arm_terminal_close_with_retained_adapter_service_accepts_mmap_entry
+    arm_terminal_close_with_retained_adapter_service_resume_checkpoint
+    x86_abort_before_object_park_retires_member
+    x86_abort_retires_object_parked_member
+    x86_exit_group_before_object_park_retires_member
+    x86_exit_group_retires_object_parked_member
+    x86_terminal_close_with_retained_adapter_service_accepts_drain_owned_preparation
+    x86_terminal_close_with_retained_adapter_service_accepts_irq_carrier_work
+    x86_terminal_close_with_retained_adapter_service_accepts_mmap_entry
+    x86_terminal_close_with_retained_adapter_service_resume_checkpoint
+    exit_group_host_request_before_terminal_park_retains_owner
+    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_aarch64
+    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x86
+    ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64
+    ring_leader_in_flight_raw_exit_settles_sibling_exit_group_x86
+kill-ignored rc 101 KILLED ['test result: FAILED. 1394 passed; 4 failed; 7 ignored; 0 measured; 180 filtered out; finished in 3.24s']
+    a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_aarch64
+    a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_x86
+    a_root_killed_as_its_exec_completes_reports_sigkill_aarch64
+    a_root_killed_as_its_exec_completes_reports_sigkill_x86

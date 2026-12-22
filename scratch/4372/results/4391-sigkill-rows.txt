@@ -1,0 +1,29 @@
+root vs_sigkill main 160 {'ok137': 151, 'hang': 9} mean s 0.56
+root vs_sigkill pr2 160 {'ok137': 160} mean s 0.18
+root vs_sibling_sigkill main 160 {'ok137': 128, 'ok42': 31, 'hang': 1} mean s 0.21
+root vs_sibling_sigkill pr2 160 {'ok42': 29, 'ok137': 131} mean s 0.17
+fork vs_sigkill main 160 {'ok42': 144, 'exit125': 16} mean s 0.4
+fork vs_sigkill pr2 160 {'ok42': 160} mean s 0.42
+fork vs_sibling_sigkill main 160 {'ok42': 158, 'exit125': 2} mean s 0.43
+fork vs_sibling_sigkill pr2 160 {'ok42': 160} mean s 0.43
+p2c-fork-vs_sigkill-main-5 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sibling_sigkill-main-17 exit125 'S vs_sibling_sigkill\n' 00ce8a7 0xffffffff800d2258 0xffffffff800c6f77 0xffffffff800b609e 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-29 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sibling_sigkill-main-37 exit125 'S vs_sibling_sigkill\nS vs_sibling_sigkill\n' 00ce8a7 0xffffffff800d2258 0xffffffff800c6f77 0xffffffff800b609e 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-51 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-62 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-76 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-84 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-86 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-96 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-98 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-101 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-102 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-114 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-122 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-124 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-144 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+p2c-fork-vs_sigkill-main-155 exit125 '' 00c22e8 0xffffffff800c097d 0xffffffff800c2811 0xffffffff800b60b4 0xffffffff800ad47f 0xffffffff8006c9c7 0xffffffff8000bc3a 0xffffffff8000444a 0xffffffff8017bca7
+hung: p2c-root-vs_sigkill-main-2 p2c-root-vs_sigkill-main-3 p2c-root-vs_sigkill-main-7 p2c-root-vs_sigkill-main-15 p2c-root-vs_sibling_sigkill-main-84 p2c-root-vs_sigkill-main-88 p2c-root-vs_sigkill-main-102 p2c-root-vs_sigkill-main-129 p2c-root-vs_sigkill-main-139 p2c-root-vs_sigkill-main-159
+wall 94.7
+exit 0

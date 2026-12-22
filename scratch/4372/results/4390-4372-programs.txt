@@ -1,0 +1,11 @@
+base 150 {'ok': 139, 'exit1': 3, 'hang': 8} mean s 9.6
+head 150 {'ok': 150} mean s 9.58
+4372b-f-base-9 exit1 186 '..K' 
+4372b-f-base-10 exit1 149 '..K' 
+4372b-f-base-116 exit1 89 '..K' 
+hung: 4372b-f-base-12 4372b-f-base-28 4372b-f-base-29 4372b-f-base-35 4372b-f-base-79 4372b-f-base-84 4372b-f-base-93 4372b-f-base-96
+wall 721.8
+base 150 {'ok': 120, 'hang': 30} mean s 3.64
+head 150 {'ok': 150} mean s 2.45
+hung: 4372b-r-base-14 4372b-r-base-15 4372b-r-base-16 4372b-r-base-19 4372b-r-base-21 4372b-r-base-23 4372b-r-base-24 4372b-r-base-27 4372b-r-base-28 4372b-r-base-35 4372b-r-base-46 4372b-r-base-49 4372b-r-base-50 4372b-r-base-52 4372b-r-base-63 4372b-r-base-78 4372b-r-base-87 4372b-r-base-88 4372b-r-base-89 4372b-r-base-95 4372b-r-base-110 4372b-r-base-115 4372b-r-base-118 4372b-r-base-125 4372b-r-base-126 4372b-r-base-128 4372b-r-base-133 4372b-r-base-132 4372b-r-base-142 4372b-r-base-143
+wall 229.4

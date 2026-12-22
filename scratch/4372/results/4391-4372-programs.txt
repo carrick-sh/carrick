@@ -1,0 +1,6 @@
+pr2 40 {'ok': 40} mean s 6.78
+hung: 
+wall 92.7
+pr2 40 {'ok': 40} mean s 2.24
+hung: 
+wall 31.0
