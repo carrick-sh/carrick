@@ -838,7 +838,9 @@ impl Engine {
             if first_only {
                 return ([0; 3], report.blocks);
             }
-            if mem.held {
+            // A kick left over from the other CPU's stop can end a run before
+            // its first block: the window hasn't begun, so keep the gate.
+            if mem.held && report.blocks > 0 {
                 held_for += 1;
                 if !monitor.is_open() || held_for >= WINDOW_BLOCKS {
                     mem.held = false;

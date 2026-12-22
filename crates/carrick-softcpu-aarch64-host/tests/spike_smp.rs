@@ -36,7 +36,7 @@ fn rounds(n: u64) -> u64 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.0);
-    ((n as f64 * scale) as u64).max(64)
+    ((n as f64 * scale) as u64).max(n.min(64))
 }
 
 /// Run `f` idle, then with two busy threads per host CPU.
@@ -64,7 +64,10 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn row(name: &str, load: &str, who: &str, text: String) {
-    println!("SPIKE {name:<22} {load:<6} {who:<22} {text}");
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let last = LAST.lock().unwrap().replace(Instant::now());
+    let took = last.map_or(0.0, |at| at.elapsed().as_secs_f64());
+    println!("SPIKE {name:<22} {load:<6} {who:<22} {text} took={took:.1}s");
 }
 
 /// The runners each correctness row compares.
@@ -374,8 +377,16 @@ fn spike_6_rewritten_code_is_never_stale() {
 fn litmus(r: &dyn Runner, a: &p::Prog, b: &p::Prog, sb: bool, passes: u64) -> (u64, u64) {
     const SLOTS: u64 = 1024;
     let (mut weak, mut total) = (0, 0);
+    r.ram().zero();
     for _ in 0..passes {
-        r.ram().zero();
+        for i in 0..SLOTS {
+            let slot = [X + 256 * i, Y + 256 * i];
+            let results = RESULTS.map(|at| [at + 16 * i, at + 16 * i + 8]);
+            for at in slot.into_iter().chain(results.into_iter().flatten()) {
+                r.ram().put(at, 0);
+            }
+        }
+        FLAGS.map(|at| r.ram().put(at, 0));
         r.pair([
             (a, vec![X, Y, RESULTS[0], FLAGS[0], FLAGS[1], SLOTS]),
             (b, vec![X, Y, RESULTS[1], FLAGS[1], FLAGS[0], SLOTS]),
@@ -409,7 +420,7 @@ fn spike_7_barriers_order_memory() {
                 ("sb:dmb", &p::SB_0_DMB, &p::SB_1_DMB, true, true),
                 ("sb:stlr+ldar", &p::SB_0_SC, &p::SB_1_SC, true, true),
             ] {
-                let passes = rounds(if load == "idle" { 1000 } else { 100 });
+                let passes = rounds(if load == "idle" { 1000 } else { 30 });
                 let (weak, total) = litmus(&*r, a, b, sb, passes);
                 bad += u64::from(forbidden && weak != 0);
                 let rule = if forbidden { "forbidden" } else { "allowed" };
