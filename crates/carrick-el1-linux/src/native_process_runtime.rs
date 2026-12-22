@@ -3366,6 +3366,23 @@ enum PendingCloseAdmission<'a> {
 const MEMBER_SET_CAPACITY: usize =
     carrick_el1_abi::THREAD_POOL_ENTRIES + carrick_sched_core::ZONE_RECORDS;
 
+/// Whether the host retired a ring-owned leader. Closing cannot know this in
+/// advance: the ring retires a leader whose record it holds, and the host one
+/// that is off its seat in a host wait when the group ends (#4258 edge 1). The
+/// host's exact receipt then answers for it, as it does for a pool member. A
+/// ring exit publishes the same receipt behind its in-zone commit, and stays
+/// the ring's to answer.
+fn host_retired_leader(
+    leader: &ThreadControlSlot,
+    birth: carrick_core::terminal::ThreadBirthIdentity,
+) -> bool {
+    use carrick_core::lifecycle::MemberControl as _;
+    !leader.exit_custody().native_zone_terminal()
+        && leader
+            .host_retirement()
+            .is_some_and(|receipt| receipt.acknowledges(birth))
+}
+
 impl<'a> PendingExit<'a> {
     fn completed_receipts(
         &self,
@@ -3396,7 +3413,14 @@ impl<'a> PendingExit<'a> {
                         member: control.control(),
                     });
                 }
-                OutstandingExitReceipt::RingEntryless { .. } => {}
+                OutstandingExitReceipt::RingEntryless { birth, control, .. } => {
+                    if host_retired_leader(control.control(), *birth) {
+                        host.push(carrick_core::terminal::HostMemberObservation::Adopted {
+                            birth: *birth,
+                            member: control.control(),
+                        });
+                    }
+                }
                 OutstandingExitReceipt::HostBorn { identity, index } => {
                     host.push(carrick_core::terminal::HostMemberObservation::HostBorn {
                         identity: *identity,
@@ -3445,6 +3469,7 @@ impl<'a> PendingExit<'a> {
                 control,
                 retirement,
             } = receipt
+                && !host_retired_leader(control.control(), *birth)
             {
                 let observed = retirement.receipt();
                 if !observed.is_some_and(|receipt| receipt.acknowledges(*birth))
