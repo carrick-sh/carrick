@@ -2793,7 +2793,7 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
     driver: carrick_kernel::dispatch::carrier_loop::ZoneSlotDriver,
 ) -> Result<(), TrapError> {
     use carrick_kernel::dispatch::carrier_loop::{
-        StoppedSlotLoad, StoppedSlotLoaded, StoppedSlotRefusal, publish_stopped_zone_slot,
+        StoppedSlotLoad, StoppedSlotRefusal, publish_stopped_zone_slot,
     };
     let mut backend = backend;
     backend.carrier.bind_zone_slot_vcpu(slot, backend.vcpu);
@@ -2807,15 +2807,10 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
         serial,
         bound_cpu: bound_cpu.map(carrick_hal::GuestCpuId::new),
         affinity,
-        // HVF keeps its host-owned root until L7b.8 (#4258 seam).
-        residency: None,
     };
+    // HVF keeps its host-owned root until L7b.8 (#4258 seam).
     match publish_stopped_zone_slot(load, &mut backend) {
-        Ok(StoppedSlotLoaded::Runs) => Ok(()),
-        // Only a resident load reads the terminal, and HVF makes none.
-        Ok(StoppedSlotLoaded::Terminal) => fail_zone_slot(format_args!(
-            "EL1 zone slot {slot} refused a terminal thread its load never made resident"
-        )),
+        Ok(()) => Ok(()),
         Err(StoppedSlotRefusal::Backend(error)) => Err(error),
         Err(StoppedSlotRefusal::RetainedHome(retention, refusal)) => fail_zone_slot(format_args!(
             "EL1 zone slot {slot} refused to retain home {retention:?}: {refusal:?}"
