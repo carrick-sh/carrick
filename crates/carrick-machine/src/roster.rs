@@ -3,6 +3,7 @@ use crate::{Backend, Cpu, CpuCount, CpuError, CpuId, EntryState, Stop};
 use std::{
     io,
     marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
@@ -22,6 +23,7 @@ struct Count {
     /// The first CPU that couldn't be made. It never counts as bound, so `bound` stays short.
     failed: Option<(CpuId, CpuError)>,
     aborted: bool,
+    panicked: bool,
 }
 impl Roster {
     /// Give each seat to one thread.
@@ -74,6 +76,12 @@ impl Roster {
         self.leave();
         self.wait(self.now(), |now| now.left < self.cpus.get());
     }
+    fn end_on_panic(&self) {
+        self.now().panicked = true;
+    }
+    fn is_panicked(&self) -> bool {
+        self.now().panicked
+    }
     fn leave(&self) {
         self.now().left += 1;
         self.changed.notify_all();
@@ -124,9 +132,10 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller: while
-/// running, the other CPUs keep running (nobody tells them to stop), and the panicking CPU is
-/// dropped while the others run. The other CPUs don't wait for it at teardown.
+/// A CPU thread's whole life. `on_stop` decides everything. A panic while binding aborts the
+/// start; a panic while running ends the machine on every backend (kicking every other CPU), waits
+/// until all CPUs have left before destroying any CPU (so no backend destroys a vCPU while peers
+/// run), and then resumes the panic on this thread.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -148,8 +157,29 @@ pub fn run_cpu<B: Backend>(
         return;
     };
     place.running = true;
-    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            let stop = cpu.run(&sealed);
+            if roster.is_panicked() {
+                break;
+            }
+            if on_stop(id, stop) != Next::Again {
+                break;
+            }
+        }
+    }));
+    if outcome.is_err() {
+        roster.end_on_panic();
+        for other in (0..roster.cpus.get()).filter(|&other| other != id.0) {
+            vm.kick(CpuId(other));
+        }
+    }
+    place.running = false;
     roster.all_left(sealed);
+    drop(cpu);
+    if let Err(payload) = outcome {
+        resume_unwind(payload);
+    }
 }
 /// Tells the others if this thread panics.
 struct Place<'a> {
