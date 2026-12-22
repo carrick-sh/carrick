@@ -77,7 +77,9 @@ typedef long i64;
 #define PROT_WRITE 2
 #define MAP_SHARED 0x01
 #define MAP_PRIVATE 0x02
+#define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
+#define MADV_DONTNEED 4
 #define EINTR 4
 #define SIGCHLD 17
 #define SIGSEGV 11
@@ -93,6 +95,7 @@ typedef long i64;
 #define NR_MUNMAP 215
 #define NR_CLONE 220
 #define NR_MMAP 222
+#define NR_MADVISE 233
 #define NR_MPROTECT 226
 #define NR_UNAME 160
 #define NR_WAIT4 260
@@ -122,6 +125,7 @@ __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tbl start\n");
 #define NR_WRITE 1
 #define NR_CLOSE 3
 #define NR_MMAP 9
+#define NR_MADVISE 28
 #define NR_MPROTECT 10
 #define NR_MUNMAP 11
 #define NR_FORK 57
@@ -644,8 +648,8 @@ static i64 not_elf(volatile unsigned char *p) {
     return -1;
 }
 
-static int host_copyout_before_fork(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+/* The parent's only store into `page` is a read(2): the child owes its bytes. */
+static int copyout_then_fork(unsigned char *page) {
     struct channel ch;
     if (!page || open_channel(&ch)) {
         return FAILED;
@@ -689,6 +693,60 @@ static int host_copyout_before_fork(void) {
     }
     send(ch.p2c[1], 'p');
     return outcome | reap(pid, &ch);
+}
+
+static int host_copyout_before_fork(void) {
+    return copyout_then_fork(map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS));
+}
+
+/* Map `prot` where a written page was just unmapped. */
+static unsigned char *map_reused(int prot) {
+    unsigned char *old = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!old) {
+        return 0;
+    }
+    fill(old, PAGE, 'O');
+    i64 r = sys_munmap(old, PAGE);
+    if (r != 0) {
+        (void)fail("munmap", r, 0);
+        return 0;
+    }
+    r = sc6(NR_MMAP, (u64)old, PAGE, (u64)prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            (u64)(i64)-1, 0);
+    if (r != (i64)old) {
+        (void)fail("mmap_fixed", r, (i64)old);
+        return 0;
+    }
+    return old;
+}
+
+static int host_copyout_reused(void) {
+    return copyout_then_fork(map_reused(PROT_READ | PROT_WRITE));
+}
+
+static int host_copyout_reused_none(void) {
+    unsigned char *page = map_reused(PROT_NONE);
+    if (!page) {
+        return FAILED;
+    }
+    i64 r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    if (r != 0) {
+        return fail("mprotect_rw", r, 0);
+    }
+    return copyout_then_fork(page);
+}
+
+static int host_copyout_discarded(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!page) {
+        return FAILED;
+    }
+    fill(page, PAGE, 'D');
+    i64 r = sc6(NR_MADVISE, (u64)page, PAGE, MADV_DONTNEED, 0, 0, 0);
+    if (r != 0) {
+        return fail("madvise", r, 0);
+    }
+    return copyout_then_fork(page);
 }
 
 static int shared_anon(void) {
@@ -970,6 +1028,9 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("mixed_pages", mixed_pages);
     failed += run("copyout_before_fork", copyout_before_fork);
     failed += run("host_copyout_before_fork", host_copyout_before_fork);
+    failed += run("host_copyout_reused", host_copyout_reused);
+    failed += run("host_copyout_reused_none", host_copyout_reused_none);
+    failed += run("host_copyout_discarded", host_copyout_discarded);
     failed += run("shared_anon", shared_anon);
     failed += run("shared_parent_first", shared_parent_first);
     failed += run("shared_parent_unmaps", shared_parent_unmaps);
