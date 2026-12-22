@@ -69,6 +69,36 @@ fn native_user_write_preserves_nonfault_refusals() {
     }
 }
 
+/// Both ISAs name the raw refusal behind a `Fault`, and only that one (#2976).
+#[cfg(test)]
+#[test]
+fn a_faulted_user_access_names_the_refusal_it_collapses() {
+    use carrick_core::mm::transaction::{MmError, UserWriteError};
+    let access = |error| {
+        super::native_diagnostic::capture();
+        let read = NativeProcessError::from_user_access(
+            UserVa::new(0x7000),
+            carrick_guest_arch::GuestLen::new(8),
+            "write",
+            UserWriteError::Owner(error),
+        );
+        (read, super::native_diagnostic::take())
+    };
+    assert_eq!(
+        access(MmError::Fault),
+        (
+            NativeProcessError::Fault,
+            alloc::vec![
+                "user-target-fault address=0x7000+0x8 access=write raw=Owner(Fault)".into()
+            ]
+        )
+    );
+    assert_eq!(
+        access(MmError::Busy),
+        (NativeProcessError::Busy, alloc::vec![])
+    );
+}
+
 /// #3040: both ISAs' `supply_cow` read a supply the same way, and the lane's
 /// slot is empty after each refusal, ready for the next lane's selection.
 /// Contention is "not now": Busy once, then the rerun is supplied.
@@ -1722,33 +1752,6 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
     pub(crate) armed_signal_timers: alloc::vec::Vec<u64>,
 }
 
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
-fn access_kind(access: &UserAccess<'_>) -> &'static str {
-    match access {
-        UserAccess::PrepareRead => "prepare-read",
-        UserAccess::Write(HeldWrite::Prepare, _) => "prepare-write",
-        UserAccess::Write(HeldWrite::Bytes(_), _) => "write",
-        UserAccess::Write(HeldWrite::Source(_), _) => "write-from-source",
-    }
-}
-
-/// Out of line: an operation's own pass runs beneath the access that reports.
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
-#[cold]
-#[inline(never)]
-fn report_user_target_fault(
-    address: UserVa,
-    len: carrick_guest_arch::GuestLen,
-    kind: &str,
-    raw: &carrick_core::mm::transaction::UserWriteError<NativeProcessError>,
-) {
-    crate::native_diagnostic::emit(format_args!(
-        "user-target-fault address={:#x}+{:#x} access={kind} raw={raw:?}",
-        address.raw(),
-        len.raw(),
-    ));
-}
-
 /// ARM mechanics for the shared exact-MM native user-write continuation.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 struct NativeWriteVenue<'a, X> {
@@ -1975,7 +1978,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                     publication: None,
                 },
             };
-            let kind = access_kind(&access);
+            let kind = access.kind();
             let target = carrick_core::mm::transaction::UserWriteTarget {
                 handle,
                 address,
@@ -1983,15 +1986,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                 slot: self.slot,
             };
             let result = owner.access_user(target, access, &*live, &mut venue);
-            result.map_err(|raw| {
-                let error = NativeProcessError::from_user_write(raw);
-                // #2976: several owner refusals collapse to `Fault`; name the
-                // raw one, on the failure path only.
-                if matches!(error, NativeProcessError::Fault) {
-                    report_user_target_fault(address, len, kind, &raw);
-                }
-                error
-            })
+            result.map_err(|raw| NativeProcessError::from_user_access(address, len, kind, raw))
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {

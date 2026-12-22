@@ -235,6 +235,7 @@ impl Service {
             len,
             slot: self.slot,
         };
+        let kind = access.kind();
         let result = owner.access_user(target, access, &words, &mut venue);
         #[cfg(feature = "test-support")]
         crate::test_support::release_editor_before_park(
@@ -248,6 +249,6 @@ impl Service {
             carrick_x86_carrier::native_execution::source(self.slot),
             self.task,
         );
-        result.map_err(NativeProcessError::from_user_write)
+        result.map_err(|raw| NativeProcessError::from_user_access(address, len, kind, raw))
     }
 }

@@ -1241,6 +1241,29 @@ impl NativeProcessError {
         }
     }
 
+    /// [`Self::from_user_write`] for a finished access of `len` bytes at
+    /// `address`. Several owner refusals collapse to `Fault`, so the raw one
+    /// is named first (#2976). Out of line: an operation's own pass runs
+    /// beneath the frame that asks.
+    #[cold]
+    #[inline(never)]
+    pub fn from_user_access(
+        address: UserVa,
+        len: carrick_guest_arch::GuestLen,
+        kind: &str,
+        raw: carrick_core::mm::transaction::UserWriteError<NativeProcessError>,
+    ) -> NativeProcessError {
+        let error = Self::from_user_write(raw);
+        if matches!(error, NativeProcessError::Fault) {
+            super::native_diagnostic::emit(format_args!(
+                "user-target-fault address={:#x}+{:#x} access={kind} raw={raw:?}",
+                address.raw(),
+                len.raw(),
+            ));
+        }
+        error
+    }
+
     /// The one reading of a lane's copy-on-write supply refusal, on both
     /// ISAs (#3040). The slot holds none of the lane's selection after any of
     /// them. A supply that refused nothing, or a slot another selection

@@ -122,6 +122,15 @@ impl UserAccess<'_> {
             Self::Write(_, supply) => *supply,
         }
     }
+    /// What a diagnostic calls this access.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::PrepareRead => "prepare-read",
+            Self::Write(HeldWrite::Prepare, _) => "prepare-write",
+            Self::Write(HeldWrite::Bytes(_), _) => "write",
+            Self::Write(HeldWrite::Source(_), _) => "write-from-source",
+        }
+    }
 }
 
 /// One endpoint/cursor token changes wait source, never completion owner.
