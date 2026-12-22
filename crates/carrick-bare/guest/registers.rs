@@ -11,6 +11,7 @@ static REGISTERS_DONE: AtomicBool = AtomicBool::new(false);
 
 pub fn survive_a_trap(cx: &mut Cx) {
     if cx.cpu != FIRST {
+        cx.bump_done();
         while !REGISTERS_DONE.load(Acquire) {
             A::wake(FIRST);
             cx.bump_done();
@@ -24,7 +25,11 @@ pub fn survive_a_trap(cx: &mut Cx) {
     let end = space.map_code(CODE, programs::count(), TIMES);
     space.map_code(end, programs::call(), 1);
     space.activate();
-    let (mut rounds, mut interrupted, mut usual) = (0, 0, u64::MAX);
+    let (mut rounds, mut interrupted) = (0u64, 0u32);
+    // Measure how long arming the timer and running the program each take on this CPU and
+    // hypervisor (no fixed tick count, since counter rates and exit costs vary by orders of
+    // magnitude across machines).
+    let (mut arm_cost, mut body) = (0u64, 0u64);
     while interrupted < cx.rounds() {
         let mut regs = Regs::start(user(CODE), user(0));
         programs::fill(&mut regs, || cx.chance.next());
@@ -35,20 +40,33 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let (mut extra, mut now) = (Extra::default(), Extra::default());
         programs::fill_extra(&mut extra, || cx.chance.next());
         A::load_extra(&extra);
-        // Aim for the middle of the program, which takes as long as the shortest round so far.
-        let start = A::now().0;
-        A::alarm(Some(Ticks(start + cx.chance.below(usual.min(1000)))));
+        let before_arm = A::now().0;
+        if rounds == 0 {
+            A::alarm(Some(Ticks(before_arm.saturating_add(1 << 50))));
+            arm_cost = A::now().0 - before_arm;
+            A::alarm(None);
+        } else {
+            let aim = arm_cost.saturating_add(cx.chance.below(body));
+            A::alarm(Some(Ticks(before_arm.saturating_add(aim))));
+            arm_cost = A::now().0 - before_arm;
+        }
+        let run_start = A::now().0;
         let mut inside = false;
+        let mut saw_pending = false;
         let stopped = loop {
             match A::enter_user(&mut regs) {
                 Trap::Pending => {
+                    saw_pending = true;
                     A::cpu().pending.swap(0, SeqCst);
                     inside |= regs.pc() != CODE;
                 }
                 other => break other,
             }
         };
-        usual = usual.min(A::now().0 - start).max(1);
+        if rounds == 0 || !saw_pending {
+            let took = (A::now().0 - run_start).max(1);
+            body = if body == 0 { took } else { body.min(took) };
+        }
         assert_eq!(stopped, how, "round {rounds}");
         let wrong = programs::first_difference(&regs, &want);
         assert_eq!(wrong, None, "round {rounds}");
@@ -59,5 +77,6 @@ pub fn survive_a_trap(cx: &mut Cx) {
         cx.shared.out[0].store(rounds, Relaxed);
         cx.record_done(interrupted);
     }
+    A::alarm(None);
     REGISTERS_DONE.store(true, Release);
 }

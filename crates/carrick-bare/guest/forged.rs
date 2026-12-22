@@ -59,7 +59,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
     let run_flags = |flags: u64| {
         let mut regs = Regs::start(user(priv_pc), user(SP));
         programs::set_flags(&mut regs, flags);
-        let trap = A::enter_user(&mut regs);
+        let trap = enter_user(&mut regs);
         if flags & programs::PROBE_FLAGS_MASK == flags {
             assert_eq!(
                 trap, priv_probe.trap,
@@ -85,7 +85,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
     let mut regs = Regs::start(user(priv_pc), user(SP));
     programs::set_pc(&mut regs, programs::KERNEL_ADDR);
     assert_eq!(
-        A::enter_user(&mut regs),
+        enter_user(&mut regs),
         Trap::Fault(UserFault::OutOfReach {
             va: programs::KERNEL_ADDR,
             access: Access::Execute,
@@ -95,7 +95,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
         let mut regs = Regs::start(user(pc), user(SP));
         programs::set_arg0(&mut regs, programs::KERNEL_ADDR);
         assert_eq!(
-            A::enter_user(&mut regs),
+            enter_user(&mut regs),
             Trap::Fault(UserFault::OutOfReach {
                 va: programs::KERNEL_ADDR,
                 access,
@@ -108,7 +108,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
         let pc = first_probe_pc + i as u64 * PAGE as u64;
         let mut regs = Regs::start(user(pc), user(SP));
         assert_eq!(
-            A::enter_user(&mut regs),
+            enter_user(&mut regs),
             probe.trap,
             "cpu {}: {} was reachable from user mode",
             cx.cpu.0,

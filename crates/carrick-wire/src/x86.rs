@@ -74,6 +74,16 @@ pub struct StealTime {
 }
 const _: () = assert!(size_of::<StealTime>() == 64 && offset_of!(StealTime, parked) == 16);
 impl StealTime {
+    /// Before KVM has written to it.
+    pub const fn zeroed() -> StealTime {
+        StealTime {
+            steal: AtomicU64::new(0),
+            version: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            parked: AtomicU8::new(0),
+            _pad: [0; 47],
+        }
+    }
     pub const REGISTER: u32 = 0x4b56_4d03;
     /// The host has taken the CPU's thread off its core.
     pub const PARKED: u8 = 1;
@@ -84,19 +94,54 @@ impl StealTime {
     /// True if KVM will flush this CPU before it runs again; otherwise interrupt it.
     ///
     /// Change the page table first. The `SeqCst` compare-and-exchange compiles to a locked
-    /// instruction on x86-64, which keeps the page-table store visible before reading `parked`.
-    /// Only the caller that changes `PARKED` to `PARKED | FLUSH` skips the interrupt, so we do not
-    /// assume whether KVM clears `parked` before or after flushing when another CPU already set
-    /// `FLUSH` (matching `spike/4400-bare`).
+    /// instruction on x86-64 (whether it succeeds or fails), keeping the page-table store visible
+    /// before reading `parked`. A CPU already marked `PARKED | FLUSH` also returns `true` (matching
+    /// `spike/4400-bare`'s `state & 1 != 0`, and additionally handling a concurrent `1 -> 3`),
+    /// because KVM swaps in a zero when the CPU resumes and flushes before running guest code.
+    ///
+    /// While waiting for an interrupted CPU, call this again: the host may park it after the
+    /// interrupt was sent.
+    #[must_use]
     pub fn flush_if_parked(&self) -> bool {
         let asked = Self::PARKED | Self::FLUSH;
-        self.parked
-            .compare_exchange(
-                Self::PARKED,
-                asked,
-                core::sync::atomic::Ordering::SeqCst,
-                core::sync::atomic::Ordering::SeqCst,
-            )
-            .is_ok()
+        match self.parked.compare_exchange(
+            Self::PARKED,
+            asked,
+            core::sync::atomic::Ordering::SeqCst,
+            core::sync::atomic::Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(now) => now == asked,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::Ordering::SeqCst;
+
+    #[test]
+    fn flush_if_parked_transitions() {
+        let record = StealTime::zeroed();
+        assert!(!record.flush_if_parked());
+        assert_eq!(record.parked.load(SeqCst), 0);
+
+        record.parked.store(StealTime::PARKED, SeqCst);
+        assert!(record.flush_if_parked());
+        assert_eq!(
+            record.parked.load(SeqCst),
+            StealTime::PARKED | StealTime::FLUSH
+        );
+
+        assert!(record.flush_if_parked());
+        assert_eq!(
+            record.parked.load(SeqCst),
+            StealTime::PARKED | StealTime::FLUSH
+        );
+
+        record.parked.store(StealTime::FLUSH, SeqCst);
+        assert!(!record.flush_if_parked());
+        assert_eq!(record.parked.load(SeqCst), StealTime::FLUSH);
     }
 }

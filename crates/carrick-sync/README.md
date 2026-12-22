@@ -1,0 +1,102 @@
+# carrick-sync
+
+Lock order, and the one way to wait. Everything in the kernel sleeps and wakes through this crate.
+The idea is in `docs/design/DESIGN.md` 4.4 and `core.md` 3: whoever changes a state hands the
+result to whoever waits for it, in the same lock hold.
+
+This page says what must always hold, and how it is checked. It is an experiment, and passing these
+checks isn't a proof.
+
+## What must hold for a thread
+
+| | Invariant |
+|---|---|
+| **I1** | A wait is ended by exactly one claim. Nothing changes a word that is already `Woken` except its alert bits. |
+| **I2** | When a gate's lock opens, nobody in its queue could go. (In a FIFO gate: the first one couldn't.) |
+| **I3** | The result names the winner: a value if and only if a gate won; `TimedOut` only at or after this wait's own deadline; `Killed` or `Attention` only with that alert posted and accepted. |
+| **I4** | Nothing is lost or made up: every `take` is returned by exactly one wait. |
+| **I5** | A sleeping thread is queued to run exactly once, and only after its registers are saved. |
+| **I6** | Outside a wait, a thread is in no queue: of no gate and no clock. |
+| **I7** | No thread sleeps while an alert it accepts is posted. |
+| **I8** | A wait for something prompt ends only with its result, even for a killed thread. |
+| **I9** | A requeue moves only live waiters, and they keep their deadline. The wake counts add up to the waiters that returned a result. |
+| **I10** | Nobody overtakes the first live waiter of a FIFO gate. |
+| **I11** | From "this process has stopped" until it is continued, none of its threads runs user code, and a kill still ends them. |
+| **I12** | Nobody touches a waiter's place in a queue after its wait has returned. |
+| **I13** | Whoever sees an alert sees what its poster did before posting it. A thread in user mode is interrupted for it. |
+
+## What must hold for an object
+
+An object waits through a `Node`, one of its own fields. When it is granted, the node's *errand* goes
+on the drain list of the CPU that granted it, and that CPU calls `granted` at its next drain point.
+
+A node is in one of five states. Its own small lock guards them:
+
+| State | In a queue | Has a result | Errand on a list |
+|---|---|---|---|
+| `Free` | | | |
+| `Waiting` | yes | | |
+| `Granted` | | yes | yes |
+| `Withdrawn` | | | yes: left behind |
+| `Again` | yes | | yes: left behind |
+
+| Step | From → to | Also |
+|---|---|---|
+| `enrol` | `Free` → `Waiting` | the node takes a count on its owner |
+| | `Withdrawn` → `Again` | |
+| a grant | `Waiting` → `Granted` | puts the errand on this CPU's list |
+| | `Again` → `Granted` | it is on a list already, perhaps another CPU's |
+| `withdraw` | `Waiting` → `Free` | gives the count back |
+| | `Granted` → `Withdrawn` | returns the result |
+| | `Again` → `Withdrawn` | |
+| | `Free`, `Withdrawn`: no change | |
+| the errand runs | `Granted` → `Free` | calls `granted`, then gives the count back |
+| | `Withdrawn` → `Free` | gives the count back |
+| | `Again` → `Waiting` | |
+
+Every other step stops the kernel. `Withdrawn` and `Again` exist because the errand may be on another
+CPU's list, which nobody else may touch.
+
+| | Invariant |
+|---|---|
+| **O1** | Each result reaches the object once: through `granted` or from `withdraw`, never both and never neither. |
+| **O2** | A node that isn't `Free` holds exactly one count on its owner. So the owner outlives its place in the queue, and its errand. |
+| **O3** | An errand is on at most one list, and one that is on a list runs once. |
+| **O4** | An errand never touches its gate. Once a node has left the queue, the gate may go away. A gate that goes away, moves, or is replaced/swapped with a node in its queue stops the kernel (on drop, or at the next `withdraw` or `check`). |
+| **O5** | `granted` runs with no lock held. |
+| **O6** | I2, I4 and I10 hold for objects and threads together, in one queue. |
+| **O7** | A CPU's list is empty before it sleeps, switches or enters user mode. The kernel sees to that. `DrainList::run` returns only when nothing is left, including what the errands themselves added. |
+| **O8** | When every CPU is idle, their `enrolled` counts add up to the nodes in queues. |
+
+**Two calls of `granted` may overlap.** Once an object has enrolled again, another CPU may grant it and
+call `granted` while the first call is still finishing. So it enrols last.
+
+## How it is checked
+
+- **The model** (`src/model`) runs this crate under [loom](https://github.com/tokio-rs/loom), which
+  tries the orders in which threads can run, and the values that a relaxed load may return. The
+  invariants are assertions in every run, and a lost wake-up shows as a deadlock. Each scenario runs
+  twice: with a lock for each gate, and with one lock under them all. Under `cfg(test)`,
+  `hold_pair` orders two locks by creation number rather than address so loom replays stay identical
+  even when heap addresses shift between replays; each two-gate scenario runs in both orders.
+- **Planted mistakes** (`src/mistake.rs`) show that the scenarios can fail. They exist only in this
+  crate's own unit tests, under `cfg(test)`.
+- **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs
+  it too, for the unsafe code. On an Apple M4 (20 minutes per lock mode at `c40a59dc5d`), 1.4 billion
+  waits ran with nothing lost. With `park`'s `Release` removed by hand, a 5-minute run per lock mode
+  also passed on Arm, so loom holds that ordering; the storm doesn't.
+
+```
+cargo test -p carrick-sync                          # all of it, cut short where it is large
+MODEL_FULL=1 cargo test -p carrick-sync <scenario>  # no limit on forced switches: up to hours
+```
+
+To see one failure as an order of events, name the scenario, `one` or `many` locks, the mistake (or
+`-`), and the number of forced switches (or `all`):
+
+```
+MODEL=next_wait:many:TimerClaimsLate:4 cargo test -p carrick-sync --lib -- --ignored --exact model::child --nocapture
+```
+
+Loom doesn't explore load buffering, so a pass isn't a proof for every C11 execution. It is MIT
+licensed.

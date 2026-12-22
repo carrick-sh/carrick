@@ -1,86 +1,10 @@
-//! Does the interface fit the two leaves that come next? Each has the fields that `spike/4400-bare`
+//! Does the interface fit the leaves that come next? Each has the fields that `spike/4400-bare`
 //! needed, and no bodies. Whoever lands the real crate deletes its part.
 #![expect(dead_code, reason = "nothing reads the fields yet")]
 use carrick_arch::*;
 use carrick_kernel::{Kinds, Real, run};
-use carrick_machine::*;
 use carrick_wire::BootRecord;
-use std::{
-    ffi::c_void,
-    ptr::NonNull,
-    sync::{Arc, Mutex, atomic::AtomicU64},
-};
-
-mod hvf {
-    use super::*;
-
-    /// `carrick-hvf`. The machine itself is the process, so there is no handle to keep.
-    pub struct Hvf {
-        ram: Arc<GuestRam>,
-        bell: Arc<dyn Bell>,
-        /// `hv_vcpu_t`, for `hv_vcpus_exit` from another thread.
-        cpus: Vec<AtomicU64>,
-        images: Mutex<Vec<ImageFile>>,
-    }
-    pub struct HvfCpu {
-        vm: Arc<Hvf>,
-        cpu: u64,
-        exit: *const c_void,
-        seat: Seated,
-    }
-
-    fn create_vcpu() -> (u64, *const c_void) {
-        todo!("hv_vcpu_create, registers, and a time-constraint policy for this thread")
-    }
-
-    impl Backend for Hvf {
-        type Cpu = HvfCpu;
-        type Options = ();
-        const ELF_MACHINE: u32 = 183;
-        fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Hvf, HostFacts), CreateError> {
-            todo!("hv_vm_create, hv_gic_create. platform: distributor, redistributors, first SPI")
-        }
-        fn ram(&self) -> &Arc<GuestRam> {
-            &self.ram
-        }
-        fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
-            self.images.lock().unwrap().push(image);
-            todo!("hv_vm_map, to read and to execute")
-        }
-        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<HvfCpu, CpuError> {
-            let (cpu, exit) = create_vcpu();
-            Ok(HvfCpu {
-                vm: self.clone(),
-                cpu,
-                exit,
-                seat: seat.sit(),
-            })
-        }
-        fn interrupt(&self, _: CpuId) {
-            todo!("hv_gic_set_spi")
-        }
-        fn kick(&self, _: CpuId) {
-            todo!("hv_vcpus_exit")
-        }
-    }
-    impl Cpu for HvfCpu {
-        fn seat(&self) -> &Seated {
-            &self.seat
-        }
-        fn run(&mut self, _: &Sealed) -> Stop {
-            self.vm.bell.ring(self.seat.id());
-            todo!("hv_vcpu_run. HVC rings the bell, CANCELED is a kick")
-        }
-        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
-            todo!("hv_vcpu_get_reg")
-        }
-    }
-    impl Drop for HvfCpu {
-        fn drop(&mut self) {
-            todo!("hv_vcpu_destroy, on this same thread")
-        }
-    }
-}
+use std::ptr::NonNull;
 
 mod x86 {
     use super::*;
@@ -178,7 +102,5 @@ fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
 
 #[test]
 fn every_leaf_fits() {
-    type Thread<B> = fn(Arc<B>, Arc<Roster>, Seat, &EntryState, &dyn Fn(CpuId, Stop) -> Next);
-    let _: Thread<hvf::Hvf> = run_cpu;
     let _: fn(&'static BootRecord, CpuId) -> ! = kernel_main::<x86::X86>;
 }

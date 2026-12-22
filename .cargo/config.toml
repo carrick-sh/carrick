@@ -1,0 +1,4 @@
+# macOS lets only a signed program make a machine, so on a Mac every program that cargo runs is
+# signed first. `cargo test -p carrick-hvf` needs nothing else.
+[target.aarch64-apple-darwin]
+runner = "scripts/run-signed.sh"
