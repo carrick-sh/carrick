@@ -2,6 +2,8 @@
 #![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
 pub mod fake_cpu;
+pub mod native;
+pub mod programs;
 pub mod toy;
 
 /// The least that a pool can hold, for tests.
