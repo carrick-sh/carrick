@@ -27,7 +27,9 @@ use carrick_el1_abi::{
     ZoneTables,
 };
 use carrick_hal::threaded::GuestCpuState;
-use carrick_kernel::dispatch::carrier_loop::{ZoneExitSettlement, ZoneStopCause, check_exit_space};
+use carrick_kernel::dispatch::carrier_loop::{
+    LoadedThread, ZoneExitSettlement, ZoneStopCause, check_exit_space,
+};
 use carrick_kernel::el1_zone::HostLockWait;
 
 fn load_zone_futex_word(
@@ -1325,7 +1327,7 @@ where
         slot: SlotId,
         settlement: ZoneExitSettlement,
     ) -> Result<(), ProductionHvpatchPollError> {
-        let Some(loaded) = self.state.zone_mm else {
+        let Some(mm) = self.state.zone_mm else {
             return Ok(());
         };
         let exit_requested = self
@@ -1344,6 +1346,8 @@ where
         } else {
             ZoneStopCause::Running
         };
+        // No HVF load is resident yet, so its thread never retires in ring.
+        let loaded = LoadedThread::Live { mm };
         check_exit_space(zone, slot, settlement, loaded, cause)
             .map_err(|foreign| RuntimeError::Configuration(foreign.to_string()).into())
     }
