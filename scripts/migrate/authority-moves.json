@@ -355,6 +355,31 @@
       "from": "carrick_runtime::vcpu_loop::executor::pool::ExecutorPool<F,R>::start",
       "to": "carrick_runtime::vcpu_loop::executor::pool::ExecutorPool<F,R>::start_inner",
       "issue": 4024
+    },
+    {
+      "from": "carrick_image::ImageStore::gc_blobs",
+      "to": "carrick_image::entries::ImageStore::gc_blobs",
+      "issue": 4351
+    },
+    {
+      "from": "carrick_image::ImageStore::blob_disk_usage",
+      "to": "carrick_image::entries::read_image_dir",
+      "issue": 4351
+    },
+    {
+      "from": "carrick_image::ImageStore::list_images",
+      "to": "carrick_image::entries::ImageStore::pool_blobs",
+      "issue": 4351
+    },
+    {
+      "from": "carrick_image::ImageStore::referenced_blobs",
+      "to": "carrick_image::entries::read_json",
+      "issue": 4351
+    },
+    {
+      "from": "carrick_image::ImageStore::image_info_from_summary",
+      "to": "carrick_image::ImageInfo::new",
+      "issue": 4351
     }
   ],
   "authority_debt_admissions": [
@@ -625,6 +650,10 @@
     {
       "owner": "carrick_softmmu::slow_path::append_census_records",
       "issue": 3964
+    },
+    {
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "issue": 4368
     }
   ],
   "terminal_custody": [
