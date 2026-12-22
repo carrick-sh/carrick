@@ -1414,23 +1414,33 @@ fn clone_tid_copy_faults_restore_the_preimages_and_forward() {
 
 const SIGUSR1_BIT: u64 = 1 << 9; // signal 10
 
+/// A thread's id is the ring's to answer. Under owed host work the call is
+/// rerun, however often work arrives, and the first run without any answers.
 #[test]
-fn pending_host_work_gettid_forwards_without_completion() {
+fn pending_host_work_gettid_reruns_until_the_ring_answers() {
     for scale in [1, 2, 8] {
         let mut w = World::new(LifecycleHatches::ON);
         assert!(w.venue.leader_slot().publish_visible_tid(41));
-        w.task().linux.mark_pending_host_work();
         for _ in 0..scale {
+            w.task().linux.mark_pending_host_work();
             let (action, frame) = w.syscall(SYS_GETTID, &[0xfeed]);
             assert_eq!(action, Action::ServedWithWork);
             assert_eq!(frame.x[0], 0xfeed);
             assert_eq!(
-                w.task().linux.take_served_boundary(),
-                Some(carrick_el1_abi::ServedBoundary::ForwardOriginal { x0: 0xfeed })
+                frame.syscall_position.get(),
+                Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
             );
+            assert_eq!(
+                w.task().linux.take_served_boundary(),
+                Some(carrick_el1_abi::ServedBoundary::Completed)
+            );
+            assert!(w.task().linux.take_host_work_doorbell().is_some());
         }
         assert_eq!(w.served(SYS_GETTID), 0);
-        assert_eq!(w.forwarded(SYS_GETTID), scale);
+        let (action, frame) = w.syscall(SYS_GETTID, &[0xfeed]);
+        assert_eq!((action, frame.x[0]), (Action::Served, 41));
+        assert_eq!(w.served(SYS_GETTID), 1);
+        assert_eq!(w.forwarded(SYS_GETTID), 0);
     }
 }
 

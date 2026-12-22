@@ -4069,6 +4069,27 @@ fn arm_exit_and_wait_with_pending_host_work_rewind_for_ring_rerun() {
     }
 }
 
+/// x0 is both the first argument and the result: a family that began to
+/// answer before it declined may have written it. The rerun makes the call the
+/// guest made.
+#[test]
+fn an_arm_rerun_restores_the_first_argument() {
+    const SVC_PC: u64 = 0x0000_0055_0002_9410;
+    const ARGUMENT0: u64 = 0x8000_0000_0000_0104;
+    let mut frame = carrick_el1_abi::TrapFrame {
+        elr: SVC_PC + 4,
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    frame.x[0] = 0xbeef;
+    assert!(crate::dispatch::GuestDispatchFrame::rerun_after_owed_work(
+        &mut frame, ARGUMENT0
+    ));
+    assert_eq!((frame.x[0], frame.elr), (ARGUMENT0, SVC_PC));
+}
+
 /// #4142 on the ARM EL1 production entry: a thread `clone` (220) entered while
 /// its task owes host work (such as a fairness kick or zone wake on a
 /// host-loaded slot) is declined before its lifecycle owner runs. The decline

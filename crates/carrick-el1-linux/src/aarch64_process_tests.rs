@@ -20386,11 +20386,11 @@ fn native_descriptor_argument_witness(
         let not_zone =
             || counters.ipc_leaves[IpcLeave::EpollNotZone as usize].load(Ordering::Relaxed);
         assert_eq!(not_zone(), 0);
+        // The harvest left work owed. Under it even this call would rerun
+        // first, so settle it: the arm must forward on its own account.
+        let _ = task.linux.take_host_work_doorbell();
         let (route, _) = run_binding6(waiter, pwait, [3, events.arg(), 1, 0, 0, 0]);
-        assert!(
-            matches!(route, CompletionRoute::Forward | CompletionRoute::WithWork),
-            "{route:?}"
-        );
+        assert_eq!(route, CompletionRoute::Forward);
         assert_eq!(forwarded(), 1);
         assert_eq!(not_zone(), 1, "the forward must name its arm");
         return;

@@ -141,11 +141,11 @@ pub trait GuestDispatchFrame: SyscallFrame {
     ) -> bool {
         false
     }
-    /// Rewind the unchanged call for a rerun after this venue's work
-    /// boundary settles owed host work. Overridden by live ISA frames
-    /// (`TrapFrame` on ARM, `X86Adapter` on x86 CPL0); `false` only for
-    /// venues without a rewindable syscall frame.
-    fn rerun_after_owed_work(&mut self) -> bool {
+    /// Rewind the call, its first argument restored, for a rerun after this
+    /// venue's work boundary settles owed host work. Overridden by live ISA
+    /// frames (`TrapFrame` on ARM, `X86Adapter` on x86 CPL0); `false` only
+    /// for venues without a rewindable syscall frame.
+    fn rerun_after_owed_work(&mut self, _original_argument0: u64) -> bool {
         false
     }
     /// Re-enter this ISA's syscall instruction after argument preparation.
@@ -299,8 +299,14 @@ impl GuestDispatchFrame for TrapFrame {
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64
     }
-    fn rerun_after_owed_work(&mut self) -> bool {
-        carrick_guest_arch::SyscallReturnFrame::rewind_to_syscall(self).is_some()
+    fn rerun_after_owed_work(&mut self, original_argument0: u64) -> bool {
+        // x0 carries the first argument and the result: a family that began
+        // answering may have written it.
+        let rewound = carrick_guest_arch::SyscallReturnFrame::rewind_to_syscall(self).is_some();
+        if rewound {
+            self.x[0] = original_argument0;
+        }
+        rewound
     }
     fn may_serve_poll(&self) -> bool {
         self.x[8] == carrick_syscall_abi::nr::PPOLL.raw()
@@ -4922,8 +4928,8 @@ impl<
     fn settles_owed_work_at_continuation_boundary(&self) -> bool {
         self.frame.settles_owed_work_at_continuation_boundary()
     }
-    fn rerun_after_owed_work(&mut self) -> bool {
-        self.frame.rerun_after_owed_work()
+    fn rerun_after_owed_work(&mut self, original_argument0: u64) -> bool {
+        self.frame.rerun_after_owed_work(original_argument0)
     }
     fn native_number(&self) -> Option<carrick_personality_linux::crossing::NativeNr> {
         Some(carrick_personality_linux::crossing::NativeNr(

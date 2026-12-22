@@ -203,8 +203,9 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
     fn settles_owed_work_at_continuation_boundary(&self) -> bool {
         true
     }
-    fn rerun_after_owed_work(&mut self) -> bool {
-        // The crossing table may already have written its refusal into RAX.
+    fn rerun_after_owed_work(&mut self, _original_argument0: u64) -> bool {
+        // RDI still holds the first argument: x86 returns in RAX. The
+        // crossing table may already have written its refusal there.
         restart_native_syscall(
             self.frame,
             carrick_guest_arch::NativeOrdinal::new(self.call.native.raw()),

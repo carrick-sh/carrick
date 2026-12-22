@@ -275,11 +275,11 @@ pub trait PendingFamilies<'a, C: EntryContext + 'a = carrick_sched_core::ThreadC
     fn resumes_operation(&self) -> bool {
         false
     }
-    /// Rewind the unchanged call onto its syscall instruction, so the guest
-    /// makes it again once this venue's work boundary has settled the owed
-    /// host work. `false`: the venue has another replay (ARM's
-    /// `ForwardOriginal` boundary) or none.
-    fn rerun_after_owed_work(&mut self) -> bool {
+    /// Rewind the call onto its syscall instruction with its first argument
+    /// restored, so the guest makes the same call again once this venue's
+    /// work boundary has settled the owed host work. `false`: the frame names
+    /// no call to rerun.
+    fn rerun_after_owed_work(&mut self, _original_argument0: u64) -> bool {
         false
     }
     fn ipc_available(&self) -> bool {
@@ -1774,18 +1774,22 @@ enum CompletionAuthority<'a, C: EntryContext> {
     AllocatorDiagnostic,
 }
 
-/// Whether a call has an in-ring family. ARM admits unported crossings;
-/// x86 admits every forwarding completion through its eight-crossing set.
-/// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
-/// ring-owned signal call (#4078), thread/group exit (#2941), or
-/// `clone`/`fork` (#4142) under owed host work, so either ISA settles that
-/// work and rewinds to rerun in ring rather than forwarding the call to a
-/// host that cannot serve it.
+/// Whether a declined call has an in-ring owner. ARM admits unported
+/// crossings; x86 admits every forwarding completion through its
+/// eight-crossing set.
+///
+/// `FamilyFallback`: the call has a ring owner. Under owed host work its
+/// decline only means "not now", so [`finish`] settles the work and reruns
+/// the call in ring. The host may hold none of the state the call names: a
+/// signal (#4078), an exit (#2941), a clone (#4142) and a wait were each
+/// answered wrongly by a host replay.
+///
+/// `Unported`: no ring owner answered, so rerunning can't find one. The host
+/// is the call's only server, and the crossing table decides.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
     FamilyFallback,
-    RingOwedWorkRerun,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1857,6 +1861,15 @@ fn finish<'a, C: EntryContext + 'a>(
                 .store(original, core::sync::atomic::Ordering::Relaxed);
         }
     }
+    // Every ring-owned call declined under owed host work takes this one way
+    // out: settle the work, then rerun the call in ring.
+    if result == FamilyCompletion::Forward
+        && run.forward_reason == ForwardReason::FamilyFallback
+        && pending.owed_return_work()
+        && rerun_declined_for_work(true, original_argument0, pending)
+    {
+        return CompletionRoute::WithWork;
+    }
     if (result == FamilyCompletion::Forward && run.forward_reason == ForwardReason::Unported)
         || (pending.crossing_set() == crate::crossing::HostCrossingSet::X86
             && matches!(
@@ -1872,7 +1885,9 @@ fn finish<'a, C: EntryContext + 'a>(
             // A stage with no host request leaves the call with its ring
             // owner. Declined for owed work, that owner has not answered
             // yet (an empty poll set, #2791): rerun, never a counted ENOSYS.
-            if pending.staged_for_ring_owner() && rerun_declined_for_work(true, pending) {
+            if pending.staged_for_ring_owner()
+                && rerun_declined_for_work(true, original_argument0, pending)
+            {
                 return CompletionRoute::WithWork;
             }
             // Staged readlink owns its service and copyout. Only an actual
@@ -1883,9 +1898,12 @@ fn finish<'a, C: EntryContext + 'a>(
             pending.record_forwarded(ordinal);
             return CompletionRoute::Forward;
         }
-        if let Some(route) =
-            preflight_host_crossing(ordinal, result == FamilyCompletion::Forward, pending)
-        {
+        if let Some(route) = preflight_host_crossing(
+            ordinal,
+            result == FamilyCompletion::Forward,
+            original_argument0,
+            pending,
+        ) {
             return route;
         }
         let canonical = carrick_syscall_abi::CanonicalNr::new(ordinal);
@@ -1893,7 +1911,11 @@ fn finish<'a, C: EntryContext + 'a>(
         let ring_first_strict = pending.ring_first_strict();
         if ring_first_strict
             && !crossing_set.is_allowed(canonical)
-            && rerun_declined_for_work(result == FamilyCompletion::Forward, pending)
+            && rerun_declined_for_work(
+                result == FamilyCompletion::Forward,
+                original_argument0,
+                pending,
+            )
         {
             return CompletionRoute::WithWork;
         }
@@ -1922,17 +1944,9 @@ fn finish<'a, C: EntryContext + 'a>(
             return CompletionRoute::Served;
         }
     }
-    // A ring-owned signal, exit, or clone/fork call declined solely for owed
-    // host work never crosses to the host: settle the work through the shared
-    // rerun path so the venue rewinds onto its syscall instruction and
-    // re-enters the ring owner once clear (#4078, #2941, #4142).
-    if result == FamilyCompletion::Forward
-        && run.forward_reason == ForwardReason::RingOwedWorkRerun
-        && rerun_declined_for_work(true, pending)
-    {
-        return CompletionRoute::WithWork;
-    }
-    // Only an effect-free strict ARM decline can use the host replay boundary.
+    // Only an effect-free strict ARM decline can use the host replay boundary:
+    // a call with no ring owner, or one its owner declined with nothing owed
+    // but a preemption kick. The host is the server of both.
     // Handback retains its operation; AccountedForward has already run its
     // family. The x86 WORK_PORT has no replay transport.
     let replay = pending.ring_first_strict()
@@ -1976,9 +1990,13 @@ fn finish<'a, C: EntryContext + 'a>(
 /// published.
 fn rerun_declined_for_work<'a, C: EntryContext + 'a>(
     effect_free_decline: bool,
+    original_argument0: u64,
     pending: &mut dyn PendingFamilies<'a, C>,
 ) -> bool {
-    if !effect_free_decline || !pending.host_work() || !pending.rerun_after_owed_work() {
+    if !effect_free_decline
+        || !pending.host_work()
+        || !pending.rerun_after_owed_work(original_argument0)
+    {
         return false;
     }
     pending.publish_work(false);
@@ -1991,6 +2009,7 @@ fn rerun_declined_for_work<'a, C: EntryContext + 'a>(
 fn preflight_host_crossing<'a, C: EntryContext + 'a>(
     ordinal: u64,
     effect_free_decline: bool,
+    original_argument0: u64,
     pending: &mut dyn PendingFamilies<'a, C>,
 ) -> Option<CompletionRoute> {
     match pending.preflight_host_crossing(ordinal) {
@@ -2000,7 +2019,7 @@ fn preflight_host_crossing<'a, C: EntryContext + 'a>(
             Some(CompletionRoute::Served)
         }
         HostCrossingPreflight::RefusedInRing
-            if rerun_declined_for_work(effect_free_decline, pending) =>
+            if rerun_declined_for_work(effect_free_decline, original_argument0, pending) =>
         {
             Some(CompletionRoute::WithWork)
         }
@@ -2074,7 +2093,9 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
         None if family == Family::AllocatorControl => CompletionAuthority::AllocatorDiagnostic,
         None => {
             // No completion authority: nothing ran and nothing reruns.
-            if let Some(route) = preflight_host_crossing(ordinal, false, pending) {
+            if let Some(route) =
+                preflight_host_crossing(ordinal, false, original_argument0, pending)
+            {
                 return route;
             }
             let set = pending.crossing_set();
@@ -2174,19 +2195,6 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 returned: None,
                 forward_reason: if family == Family::Unported {
                     ForwardReason::Unported
-                } else if matches!(
-                    family,
-                    Family::Signal(_)
-                        | Family::Lifecycle(
-                            LifecycleCall::Exit | LifecycleCall::ExitGroup | LifecycleCall::Clone
-                        )
-                ) {
-                    // A ring-owned terminal or clone is never replayed
-                    // across the host work boundary: the carrier refuses a
-                    // member's exit (#2941) and soft A64 never handles a
-                    // host-replayed thread clone (#4142). Settle owed work
-                    // and rewind so the rerun enters the ring owner cleanly.
-                    ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
                 },
@@ -2905,7 +2913,7 @@ mod ring_first_tests {
         fn staged_for_ring_owner(&self) -> bool {
             self.stages_for_ring_owner
         }
-        fn rerun_after_owed_work(&mut self) -> bool {
+        fn rerun_after_owed_work(&mut self, _: u64) -> bool {
             if self.set == HostCrossingSet::X86 {
                 self.reruns += 1;
                 true
@@ -3332,7 +3340,7 @@ mod ring_first_tests {
             fn signal_native(&mut self) -> Option<&mut dyn crate::signal::SignalNative<'a>> {
                 Some(self)
             }
-            fn rerun_after_owed_work(&mut self) -> bool {
+            fn rerun_after_owed_work(&mut self, _: u64) -> bool {
                 if self.allow_rerun {
                     self.reruns += 1;
                     true
@@ -3512,13 +3520,15 @@ mod ring_first_tests {
             }
         }
 
-        // Negative witness 1: an allowed ARM host crossing (`lseek`, 62) under
-        // owed host work keeps its `ForwardOriginal` replay boundary and never
-        // takes the ring-rerun rewind path.
-        let mut lseek = SignalOwedWorkVenue {
+        // Negative witness 1: an ARM host crossing with no ring owner
+        // (`openat`, 56) under owed host work keeps its `ForwardOriginal`
+        // replay boundary: the host is its only server, and a rerun would
+        // find no other.
+        assert_eq!(route_aarch64(56, u64::MAX), Family::Unported);
+        let mut openat = SignalOwedWorkVenue {
             set: HostCrossingSet::Aarch64,
             state: crate::abi::entry::LinuxTaskState::new(),
-            native: 62,
+            native: 56,
             arg0: ARG0,
             result: UNTOUCHED,
             reruns: 0,
@@ -3528,14 +3538,14 @@ mod ring_first_tests {
             forwarded: AtomicU64::new(0),
             served: AtomicU64::new(0),
         };
-        lseek.state.mark_pending_host_work();
+        openat.state.mark_pending_host_work();
         assert_eq!(
-            dispatch(62, u64::MAX, &mut lseek),
+            dispatch(56, u64::MAX, &mut openat),
             CompletionRoute::WithWork
         );
-        assert_eq!(lseek.reruns, 0);
+        assert_eq!(openat.reruns, 0);
         assert_eq!(
-            lseek.state.take_served_boundary(),
+            openat.state.take_served_boundary(),
             Some(crate::abi::entry::ServedBoundary::ForwardOriginal { x0: ARG0 })
         );
 
@@ -3624,7 +3634,7 @@ mod ring_first_tests {
             fn native_number(&self) -> Option<carrick_syscall_abi::NativeNr> {
                 Some(carrick_syscall_abi::NativeNr(self.native))
             }
-            fn rerun_after_owed_work(&mut self) -> bool {
+            fn rerun_after_owed_work(&mut self, _: u64) -> bool {
                 if self.allow_rerun {
                     self.reruns += 1;
                 }
@@ -3739,13 +3749,46 @@ mod ring_first_tests {
             }
         }
 
-        // Narrow: a non-terminal x86 host crossing declined for owed work
-        // (`epoll_pwait`, x86 281, with no IPC venue) keeps its fallback
-        // crossing: it is counted as a forward and never rewound.
-        let mut crossing = venue(HostCrossingSet::X86, 281, true);
-        let _ = dispatch(22, u64::MAX, &mut crossing);
-        assert_eq!(crossing.reruns, 0, "a host crossing keeps its fallback");
-        assert_eq!(crossing.forwarded.load(Ordering::Relaxed), 1);
+        // Every other call with a ring owner, by number, so a call added
+        // later is covered too. No owner is attached here, so each one is
+        // declined; the host may see only the calls named below.
+        let mut hosted = alloc::vec::Vec::new();
+        for set in [HostCrossingSet::Aarch64, HostCrossingSet::X86] {
+            for canonical in 0..512_u64 {
+                let family = match set {
+                    HostCrossingSet::Aarch64 => route_aarch64(canonical, u64::MAX),
+                    HostCrossingSet::X86 => route_x86(canonical, u64::MAX),
+                };
+                if family == Family::Unported {
+                    continue;
+                }
+                let mut call = venue(set, canonical, true);
+                match dispatch(canonical, u64::MAX, &mut call) {
+                    // Handed to the service that owns it, not to a host task.
+                    CompletionRoute::NativeService => {}
+                    route if call.forwarded.load(Ordering::Relaxed) != 0 => {
+                        hosted.push((set, family, route));
+                    }
+                    route => assert_ne!(route, CompletionRoute::Forward, "{set:?} {family:?}"),
+                }
+            }
+        }
+        // These ask their ring owner first, owed work or not. They leave only
+        // where there is no owner to ask, and a rerun would find none either.
+        use crate::sysinfo::SysinfoCall::Getcwd;
+        use HostCrossingSet::{Aarch64, X86};
+        assert_eq!(
+            hosted,
+            [
+                (Aarch64, Family::Sysinfo(Getcwd), CompletionRoute::WithWork),
+                (Aarch64, Family::ClockGettime, CompletionRoute::WithWork),
+                (Aarch64, Family::ClockGetres, CompletionRoute::WithWork),
+                (Aarch64, Family::Times, CompletionRoute::WithWork),
+                (Aarch64, Family::RealtimeAlias, CompletionRoute::WithWork),
+                (X86, Family::Sysinfo(Getcwd), CompletionRoute::Forward),
+            ],
+            "ring-owned calls sent to the host under owed work"
+        );
     }
 
     /// #4174: a ring-owned `clone` (canonical 220, x86 56) entered while its
@@ -3806,7 +3849,7 @@ mod ring_first_tests {
                     clone: &self.clone_declined,
                 })
             }
-            fn rerun_after_owed_work(&mut self) -> bool {
+            fn rerun_after_owed_work(&mut self, _: u64) -> bool {
                 if self.allow_rerun {
                     self.reruns += 1;
                 }

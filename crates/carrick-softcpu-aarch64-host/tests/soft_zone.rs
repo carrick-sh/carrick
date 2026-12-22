@@ -3221,3 +3221,130 @@ fn soft_root_thread_clone_under_pending_host_work_reruns_in_ring() {
     );
     assert_eq!(run.exit_code, 0);
 }
+
+/// A root's `wait4` that enters while its task owes host work is settled and
+/// rerun in ring. The host holds none of the ring's children: a replay there
+/// answered `ECHILD` for a live child (hosted run 51131312384, where the root
+/// of `exit_beside_fork.c` lost the wait for its middle process).
+///
+/// The work is armed at the entry after a call only the host serves, so the
+/// next call, `wait4`, is the one that meets it. `scripts/mutants/owed-work-replay.sh`
+/// undoes the rerun and must turn this red.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_wait4_under_pending_host_work_reruns_in_ring() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    const NR_FACCESSAT: u16 = 48;
+    const NR_CLONE: u16 = 220;
+    const NR_WAIT4: u16 = 260;
+    const SIGCHLD: u16 = 17;
+    const STATUS_OFFSET: u64 = 0x40;
+    const CHILD_STATUS: u16 = 7;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    // clone(SIGCHLD, 0, 0, 0, 0): the child exits at once.
+    let mut code = vec![movz(0, SIGCHLD, 0)];
+    code.extend((1..5).map(|argument| movz(argument, 0, 0)));
+    code.push(movz(8, NR_CLONE, 0));
+    code.push(A64_SVC_0);
+    let mut child = vec![movz(0, CHILD_STATUS, 0)];
+    exit_with_x0(&mut child);
+    code.push(cbnz(0, child.len() as i32 + 1));
+    code.extend(child);
+    code.push(mov(19, 0));
+    code.extend(mov32(9, DATA_VA + STATUS_OFFSET));
+    code.push(movz(10, 0xffff, 0));
+    code.push(str_imm(10, 9, 0));
+    // faccessat(0, NULL, 0): EFAULT from the host.
+    code.extend((0..4).map(|argument| movz(argument, 0, 0)));
+    code.push(movz(8, NR_FACCESSAT, 0));
+    code.push(A64_SVC_0);
+    // wait4(child, &status, 0, NULL), then exit with the child's status. A
+    // failed wait leaves the word 0xffff, which exits 255.
+    code.push(mov(0, 19));
+    code.extend(mov32(1, DATA_VA + STATUS_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 0, 0));
+    code.push(movz(8, NR_WAIT4, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + STATUS_OFFSET));
+    code.push(ldr(0, 9, 0));
+    code.push(lsr(0, 0, 8));
+    exit_with_x0(&mut code);
+
+    let elf = build_elf(&code, &[]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/wait4-owed-work");
+    config.el1_elf_override = Some(&el1);
+
+    let el1_counters = Arc::new(Mutex::new(None));
+    let el1_counters_in_setup = Arc::clone(&el1_counters);
+    let el1_counters_in_hook = Arc::clone(&el1_counters);
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_in_hook = Arc::clone(&armed);
+    let (run, _metrics) = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *el1_counters_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, _ctx, publish| {
+            publish()?;
+            let host_call_served = || {
+                el1_counters_in_hook
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|retained| {
+                        retained.el1_counters().forwarded[usize::from(NR_FACCESSAT)]
+                            .load(Ordering::Acquire)
+                            != 0
+                    })
+            };
+            if site == SoftSignalPublishSite::PreEntry
+                && host_call_served()
+                && !armed_in_hook.swap(true, Ordering::AcqRel)
+            {
+                carrick_el1_abi::mark_pending_host_work(0);
+            }
+            Ok(())
+        }),
+    )
+    .expect("a wait under owed host work must complete cleanly");
+    assert!(
+        armed.load(Ordering::Acquire),
+        "the entry before wait4 owed host work"
+    );
+    let retained = el1_counters.lock().unwrap();
+    let counters = retained
+        .as_ref()
+        .expect("retained EL1 counters")
+        .el1_counters();
+    let forwarded = counters.forwarded[usize::from(NR_WAIT4)].load(Ordering::Acquire);
+    println!(
+        "wait4 under pending_host_work: exit={} fault={:?} census={:?} forwarded={forwarded} counted_enosys={:?}",
+        run.exit_code, run.terminating_fault, run.reply_census, run.counted_enosys
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert_eq!(
+        forwarded, 0,
+        "the host must not answer a wait for a ring child"
+    );
+    assert_eq!(
+        run.exit_code,
+        i32::from(CHILD_STATUS),
+        "the root reaps its child"
+    );
+}
