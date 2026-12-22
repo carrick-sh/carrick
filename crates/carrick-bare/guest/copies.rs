@@ -11,6 +11,7 @@ const ROOM: usize = 3 * PAGE;
 /// A copy moves every byte up to the first that the program couldn't use, no byte after it, and
 /// says how many are left. One round is one copy each way.
 pub fn stop_at_a_hole(cx: &mut Cx) {
+    assert!(programs::kernel_is_kept_out(), "PAN off at test start");
     let space = Space::new();
     let pages = [new_frame(), new_frame(), new_frame()];
     for (page, at) in pages.iter().zip((START..).step_by(PAGE)) {
@@ -85,6 +86,7 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
         }
         words(cx);
         assert!(programs::kernel_is_kept_out(), "round {round}");
+        cx.shared.out[0].store((round + 1) as u64, Relaxed);
     }
 }
 
@@ -97,10 +99,18 @@ fn words(cx: &mut Cx) {
     let at = START + 4 * cx.chance.below(2 * PAGE as u64 / 4);
     let was = load(at).unwrap();
     assert_eq!(swap(at, was, old), Ok(was));
+    assert!(
+        programs::kernel_is_kept_out(),
+        "PAN off after successful swap"
+    );
     assert_eq!(
         swap(at, new, new),
         Ok(old),
         "it wasn't there, so nothing changes"
+    );
+    assert!(
+        programs::kernel_is_kept_out(),
+        "PAN off after non-matching swap"
     );
     assert_eq!(load(at), Ok(old));
     assert!(load(END - 4).is_ok());
