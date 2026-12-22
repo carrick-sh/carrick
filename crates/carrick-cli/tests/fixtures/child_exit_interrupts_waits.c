@@ -5,7 +5,7 @@
  * Each case runs in its own forked process and prints its name when it
  * passes; `root` then repeats the first one in the run's root, unless built
  * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
- * statuses 18..51 name the failed check.
+ * statuses 18..53 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the
@@ -24,6 +24,9 @@
  *                  round, before, while or after the child exits, and waits
  *                  for the handler. A signal it was to take but blocked first
  *                  goes to the second thread. None is lost.
+ *   awaited        the main thread blocks SIGCHLD and waits for it in
+ *                  sigtimedwait, while the second thread, in a read, could run
+ *                  its handler. Linux gives the signal to the waiter.
  *   futex-timed-sibling
  *                  a thread waits 300 ms on a word nobody changes while
  *                  TIMED_EXITS children exit at least 100 ms apart and the
@@ -412,6 +415,27 @@ static void handed_on(void) {
     put(other[1]);
     join_thread();
 }
+static void on_child_early(int signal) {
+    (void)signal;
+    /* The child was early, or the waiter was passed over. */
+    check(++handled < 12, 52);
+    spawn_child(1000000UL << handled);
+}
+static void awaited(void) {
+    reader = 1;
+    handle((u64)&on_child_early, SA_RESTART);
+    spawn_thread();
+    mask(SIG_BLOCK);
+    for (u32 round = 0; round < ROUNDS / 4; round++) {
+        u64 set = 1UL << (SIGCHLD - 1), limit[2] = {20, 0};
+        handled = 0;
+        spawn_child(1000000);
+        check(sys(NR_SIGTIMEDWAIT, (u64)&set, 0, (u64)limit, 8) == SIGCHLD, 53);
+        reap();
+    }
+    put(other[1]);
+    join_thread();
+}
 static void on_child_timed(int signal) {
     (void)signal;
     u64 frame = (u64)__builtin_frame_address(0);
@@ -568,6 +592,7 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("blocked\n", quiet_blocked);
     run("one\n", one);
     run("handed-on\n", handed_on);
+    run("awaited\n", awaited);
     run("futex-timed-sibling\n", futex_timed_sibling);
     run("timed-stop-futex\n", stop_futex);
     run("timed-stop-nanosleep\n", stop_nanosleep);
