@@ -3808,8 +3808,20 @@ fn root_residency(record: &serde_json::Value, count: &str) -> u64 {
 /// #4258 L7b.4: the run root stayed on the ring record it registered. It was
 /// never moved onto another lane record, never put in a host zone wait,
 /// never refused its home, and its seat never met a run-queue head it could
-/// not serve; no thread of its process was born outside the ring's stock.
+/// not serve; no thread of its process was born outside the ring's stock. Its
+/// process never ended while the host had it.
 fn assert_root_stayed_resident(record: &serde_json::Value, row: &str) {
+    assert_root_resident_until_retired(record, row, 0);
+}
+
+/// [`assert_root_stayed_resident`] for a root whose process ended while the
+/// host had it: `retired_loads` times it came back only to retire.
+fn assert_root_resident_until_retired(record: &serde_json::Value, row: &str, retired_loads: u64) {
+    assert_eq!(
+        root_residency(record, "retained_home_terminals"),
+        retired_loads,
+        "{row}: loads of a root whose process was ending: {record}"
+    );
     for count in [
         "leader_rehomes",
         "resident_host_parks",
@@ -3896,6 +3908,18 @@ fn assert_root_resident_host_read(
     release: &[u8],
     expected: (Option<i32>, &str),
 ) -> serde_json::Value {
+    let record = run_root_host_read(mode, ready, release, expected);
+    assert_root_stayed_resident(&record, mode);
+    record
+}
+
+/// Run one host-read mode to its `(status, stdout)`.
+fn run_root_host_read(
+    mode: &str,
+    ready: fn(&str) -> bool,
+    release: &[u8],
+    expected: (Option<i32>, &str),
+) -> serde_json::Value {
     let rootfs = fixture_rootfs("a64_root_resident.c", mode);
     let (status, out, stderr, record, stall, _) = soft_run_bounded_with_wait_release(
         rootfs.path(),
@@ -3909,7 +3933,6 @@ fn assert_root_resident_host_read(
         expected,
         "{mode} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
-    assert_root_stayed_resident(&record, mode);
     record
 }
 
@@ -3917,11 +3940,13 @@ fn assert_root_resident_host_read(
 /// a real host read, which the worker first sees in the root's
 /// `/proc/self/task/<tid>/syscall`. The read is cancelled and the process ends
 /// with the worker's status; nothing waits for the root to come back. The
-/// root is off its seat, so the idle lane settles this exit.
+/// root is off its seat, so the idle lane settles this exit, and the root's
+/// one load after it retires the thread instead of seating it.
 #[test]
 fn soft_run_root_resident_host_read_beside_a_workers_exit_group() {
-    let record =
-        assert_root_resident_host_read("root_resident_read_exit", |_| false, b"", (Some(9), ""));
+    const MODE: &str = "root_resident_read_exit";
+    let record = run_root_host_read(MODE, |_| false, b"", (Some(9), ""));
+    assert_root_resident_until_retired(&record, MODE, 1);
     assert_eq!(
         record["terminal_owner"].as_str(),
         Some("idle_root_exit"),
