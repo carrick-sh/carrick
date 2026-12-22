@@ -1088,7 +1088,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let bootstrap = ram
             .host_ptr(
                 ALLOCATOR_GPA,
-                carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
+                carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize,
             )
             .and_then(core::ptr::NonNull::new)
             .ok_or_else(|| fail("exec bootstrap metadata arena"))?;

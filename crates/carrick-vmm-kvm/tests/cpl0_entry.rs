@@ -183,7 +183,7 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
             carrier.retained_bytes(),
             carrick_core_abi::X86_CPL0_METADATA_GPA as usize
                 + metadata_bytes
-                + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize
+                + carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize
                 + carrick_vmm_kvm::cpl0_boot::FORK_LIFECYCLE_RESERVE_LEN as usize
                 + carrick_el1_abi::EL1_REGION_SIZE as usize
                 + initial_bytes

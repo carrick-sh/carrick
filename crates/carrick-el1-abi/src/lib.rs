@@ -1405,6 +1405,12 @@ pub fn x86_cpl0_table_alias(
 /// Size of the EL1 bootstrap metadata allocator arena (9 MiB).
 pub const EL1_BOOTSTRAP_METADATA_SIZE: u64 = 0x90_0000;
 
+/// Size of the x86 guest kernel's whole heap (#4394): what AArch64 boots with
+/// plus the most it grows by. AArch64 asks the host for each growth step; x86
+/// maps the ceiling at boot, and the host backs a page when it is first used.
+pub const X86_CPL0_BOOTSTRAP_METADATA_SIZE: u64 =
+    EL1_BOOTSTRAP_METADATA_SIZE + EL1_DYNAMIC_METADATA_SIZE;
+
 /// Base guest virtual address of the dynamic metadata grant aperture (64 MiB window).
 pub const X86_CPL0_DYNAMIC_METADATA_BASE: u64 = 0xffff_ffff_a000_0000;
 pub const EL1_DYNAMIC_METADATA_BASE: u64 = EL1_REGION_BASE + EL1_REGION_SIZE;
@@ -1427,7 +1433,7 @@ const _: () = {
         (X86_CPL0_DYNAMIC_METADATA_BASE, 0x0400_0000),
         (
             X86_CPL0_BOOTSTRAP_METADATA_BASE,
-            EL1_BOOTSTRAP_METADATA_SIZE,
+            X86_CPL0_BOOTSTRAP_METADATA_SIZE,
         ),
         (0xffff_ffff_b000_0000, 0x100_0000), // progress aliases
         (X86_CPL0_REGION_BASE, EL1_REGION_SIZE),
@@ -1998,6 +2004,7 @@ const fn image_layout_hash_with(
         EL1_FRAME_GRANT_TARGET_SIZE,
         EL1_BOOTSTRAP_METADATA_OFFSET,
         EL1_BOOTSTRAP_METADATA_SIZE,
+        X86_CPL0_BOOTSTRAP_METADATA_SIZE,
         EL1_DYNAMIC_METADATA_BASE,
         EL1_DYNAMIC_METADATA_SIZE,
         METADATA_GRANT_OP_ALLOC,
@@ -2714,21 +2721,24 @@ impl CurrentTask {
         // A thread born into an extension entry (#2734) keeps its control in
         // a lifecycle segment, which the ring's metadata allocator may place
         // in its bootstrap arena rather than a granted extent.
-        let bootstrap_base = {
+        let (bootstrap_base, bootstrap_size) = {
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]
             {
-                X86_CPL0_BOOTSTRAP_METADATA_BASE
+                (
+                    X86_CPL0_BOOTSTRAP_METADATA_BASE,
+                    X86_CPL0_BOOTSTRAP_METADATA_SIZE,
+                )
             }
             #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
             {
-                EL1_BOOTSTRAP_METADATA_BASE
+                (EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE)
             }
         };
         let in_bootstrap = |address: u64, len: usize| {
             address >= bootstrap_base
                 && address
                     .checked_add(len as u64)
-                    .is_some_and(|end| end <= bootstrap_base + EL1_BOOTSTRAP_METADATA_SIZE)
+                    .is_some_and(|end| end <= bootstrap_base + bootstrap_size)
         };
         let slot_len = core::mem::size_of::<ThreadControlSlot>();
         if !page.is_multiple_of(16384)

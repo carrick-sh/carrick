@@ -73,7 +73,7 @@ fn enlarged_image_and_shared_arm_x86_regions_do_not_overlap() {
         ));
         assert!(disjoint(
             X86_CPL0_BOOTSTRAP_METADATA_BASE,
-            EL1_BOOTSTRAP_METADATA_SIZE,
+            X86_CPL0_BOOTSTRAP_METADATA_SIZE,
             X86_CPL0_REGION_BASE,
             EL1_REGION_SIZE
         ));

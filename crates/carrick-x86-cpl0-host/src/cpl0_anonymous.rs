@@ -98,7 +98,7 @@ impl KernelPodStorage {
     pub(super) fn for_bootstrap() -> Self {
         Self {
             start: carrick_guest_arch::KernelVa::new(X86_CPL0_BOOTSTRAP_METADATA_BASE),
-            len: EL1_BOOTSTRAP_METADATA_SIZE,
+            len: X86_CPL0_BOOTSTRAP_METADATA_SIZE,
             physical: FrameGpa::new(ALLOCATOR_GPA),
         }
     }
@@ -968,7 +968,7 @@ fn resolve_cpl0_residency<M: CarrierMemoryIo>(
         ))
     }
     .map_err(|e| fail(e.to_string()))?;
-    let bootstrap_size = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize;
+    let bootstrap_size = carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize;
     let bootstrap_ptr = memory
         .retained_bytes_ptr(FrameGpa::new(ALLOCATOR_GPA), bootstrap_size)
         .map_err(|e| fail(e.to_string()))?;
@@ -3985,7 +3985,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             ._vm
             .retained_bytes_ptr(
                 FrameGpa::new(ALLOCATOR_GPA),
-                carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
+                carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize,
             )
             .map_err(|error| fail(error.to_string()))?;
         // SAFETY: `ALLOCATOR_GPA` is mapped and retained for the carrier's
@@ -5580,7 +5580,7 @@ mod custody_tests {
         assert!(
             kernel_pod_physical(
                 &storage,
-                KernelVa::new(start + EL1_BOOTSTRAP_METADATA_SIZE - 32),
+                KernelVa::new(start + X86_CPL0_BOOTSTRAP_METADATA_SIZE - 32),
                 64,
                 8
             )

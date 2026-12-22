@@ -44,7 +44,7 @@ impl owner::ReservationGeometry for X86Cpl0ReservationGeometry {
     const RESERVATIONS_OFFSET: usize = carrick_core_abi::X86_CPL0_RESERVATIONS_OFFSET as usize;
     const ZONE_OFFSET: usize = carrick_core_abi::X86_CPL0_ZONE_OFFSET as usize;
     const BOOTSTRAP_BASE: u64 = carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_BASE;
-    const BOOTSTRAP_SIZE: u64 = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE;
+    const BOOTSTRAP_SIZE: u64 = carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE;
     const USER_VA_END: u64 = carrick_guest_arch::X86_64_USER_VA_END;
     /// Every x86 CPL0 MM, the run root included, is ring-only.
     const ROOT_HINT_VENUE: carrick_core_abi::AnonymousHintVenue =

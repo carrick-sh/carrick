@@ -1067,7 +1067,7 @@ mod tests {
         use carrick_core_abi::mm::residency::{
             FRAME_GRANT_RESIDENCY_SLOTS, GRANT_PAGE_SIZE, ResidencySegment,
         };
-        const HEAP: usize = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize;
+        const HEAP: usize = carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize;
         const PAGES: usize = (64 << 20) / GRANT_PAGE_SIZE as usize;
         let storage = MetadataStorage::new();
         let mut backing = vec![0u128; HEAP / 16];

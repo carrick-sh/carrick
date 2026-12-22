@@ -27,9 +27,9 @@ use carrick_el1::memory::reservations::{
 use carrick_el1_abi::GuestMmuPublication;
 use carrick_el1_abi::{BlockedMask, Lifecycle};
 use carrick_el1_abi::{
-    Counters, CurrentTask, EL1_BOOTSTRAP_METADATA_SIZE, El1TaskId, ThreadControlSlot,
-    ThreadLifecyclePage, X86_CPL0_BOOTSTRAP_METADATA_BASE, X86_CPL0_DYNAMIC_METADATA_BASE,
-    X86_CPL0_REGION_BASE,
+    Counters, CurrentTask, El1TaskId, ThreadControlSlot, ThreadLifecyclePage,
+    X86_CPL0_BOOTSTRAP_METADATA_BASE, X86_CPL0_BOOTSTRAP_METADATA_SIZE,
+    X86_CPL0_DYNAMIC_METADATA_BASE, X86_CPL0_REGION_BASE,
 };
 use carrick_el1_abi::{ReservationMm, ReservationRange};
 use carrick_guest_arch::FrameGpa;
@@ -575,7 +575,7 @@ pub const FORK_LIFECYCLE_RESERVE_SLOTS: u64 = {
 pub const FORK_LIFECYCLE_RESERVE_LEN: u64 = FORK_LIFECYCLE_RESERVE_SLOTS * FORK_LIFECYCLE_STRIDE;
 pub const FORK_LIFECYCLE_RESERVE_VA: u64 = METADATA_VA + FORK_LIFECYCLE_RESERVE_OFFSET;
 pub const FORK_LIFECYCLE_RESERVE_GPA: u64 =
-    (ALLOCATOR_GPA + EL1_BOOTSTRAP_METADATA_SIZE).next_multiple_of(0x20_0000);
+    (ALLOCATOR_GPA + X86_CPL0_BOOTSTRAP_METADATA_SIZE).next_multiple_of(0x20_0000);
 const _: () = {
     assert!(
         carrick_core_abi::X86_CPL0_ZONE_OFFSET + size_of::<X86Cpl0Zone>() as u64
@@ -1587,7 +1587,7 @@ mod forward_execution_tests {
             if with_pod {
                 ram.add_window(
                     ALLOCATOR_GPA,
-                    EL1_BOOTSTRAP_METADATA_SIZE as usize,
+                    X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize,
                     WindowKind::Private,
                 )
                 .unwrap();
@@ -9824,9 +9824,9 @@ impl<'a, M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardVenue<'a, M, Mem> {
             .checked_mul(size_of::<carrick_el1_abi::HostReadinessEntry>())
             .ok_or_else(|| fail("host readiness batch length overflow"))?;
         let region = if let Some(offset) = address.checked_sub(X86_CPL0_BOOTSTRAP_METADATA_BASE)
-            && offset < EL1_BOOTSTRAP_METADATA_SIZE
+            && offset < X86_CPL0_BOOTSTRAP_METADATA_SIZE
         {
-            Some((ALLOCATOR_GPA, offset, EL1_BOOTSTRAP_METADATA_SIZE))
+            Some((ALLOCATOR_GPA, offset, X86_CPL0_BOOTSTRAP_METADATA_SIZE))
         } else if let Some(offset) = address.checked_sub(X86_CPL0_REGION_BASE)
             && offset < carrick_el1_abi::EL1_REGION_SIZE
         {
@@ -11534,7 +11534,7 @@ pub mod fixture_maps {
 
     pub const FIRST_ROOT: u64 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;
     pub const PROGRESS_ZONE_GPA: u64 = (carrick_x86_cpl0_host::cpl0_boot::ALLOCATOR_GPA
-        + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE)
+        + carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE)
         .next_multiple_of(0x20_0000);
     // The guest and host must name the same retained sidecars when the shared
     // lifecycle layout moves. Boot publication and stopped observation use this
@@ -11603,7 +11603,7 @@ pub mod fixture_maps {
         assert!(
             PROGRESS_ZONE_GPA
                 >= carrick_x86_cpl0_host::cpl0_boot::ALLOCATOR_GPA
-                    + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE
+                    + carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE
         );
     };
     pub fn supervisor_maps() -> [Pml4MapSpec; 2] {
@@ -11741,7 +11741,7 @@ pub fn prepare_boot(
     }
     ram.add_window(
         ALLOCATOR_GPA,
-        EL1_BOOTSTRAP_METADATA_SIZE as usize,
+        X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize,
         WindowKind::Private,
     )
     .map_err(|e| fail(e.to_string()))?;
@@ -11856,7 +11856,7 @@ pub fn prepare_boot(
     maps.push(Pml4MapSpec {
         va: X86_CPL0_BOOTSTRAP_METADATA_BASE,
         gpa: ALLOCATOR_GPA,
-        len: EL1_BOOTSTRAP_METADATA_SIZE,
+        len: X86_CPL0_BOOTSTRAP_METADATA_SIZE,
         user: false,
         write: true,
         exec: false,
