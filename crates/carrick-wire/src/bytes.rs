@@ -9,8 +9,8 @@ use core::{ffi::CStr, mem, slice};
 /// here.
 ///
 /// # Safety
-/// `repr(C)` or `repr(transparent)`, with no gap between the fields or after them, and any bytes are
-/// a value. That leaves out a `bool`, an enum, a reference and a pointer.
+/// They lie end to end from the first byte to the last, and any bytes are a value. That leaves out a
+/// gap, a `bool`, an enum, a reference and a pointer.
 pub unsafe trait Record: Copy + 'static {}
 macro_rules! numbers { ($($number:ty)*) => {$(
     // SAFETY: a number has no gaps, and any bytes are one.
@@ -40,40 +40,83 @@ const _: () = assert!(
 /// ```
 #[macro_export]
 macro_rules! record {
+    // Asks the struct that has the name now. It needn't be the one below: an attribute can change
+    // that one or take it out, and leave the name to another.
+    (@check $name:ident { $($field:tt)* }) => {
+        const _: () = {
+            let mut end = 0;
+            // Making one out of records takes each of its fields once, and leaves none out that we
+            // aren't told of or can't see.
+            let all: $name = $name {
+                $($field: $crate::for_record::field(
+                    $crate::for_record::offset_of!($name, $field),
+                    &mut end,
+                ),)*
+            };
+            // Only a union can be made of one field and have others. Safe code can't read it.
+            let _ = ($(all.$field,)*);
+            $crate::for_record::assert!(
+                $crate::for_record::size_of::<$name>() == end,
+                "a gap after the last field"
+            );
+        };
+        // SAFETY: the fields are records, and lie end to end from the first byte to the last.
+        unsafe impl $crate::Record for $name {}
+    };
     ($($(#[$about:meta])* $see:vis struct $name:ident {
         $($(#[$what:meta])* $sees:vis $field:ident: $type:ty),* $(,)?
     })+) => {$(
         $(#[$about])*
         #[repr(C)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[$crate::for_record::derive(
+            $crate::for_record::Clone,
+            $crate::for_record::Copy,
+            $crate::for_record::Debug,
+            $crate::for_record::PartialEq,
+            $crate::for_record::Eq
+        )]
         $see struct $name { $($(#[$what])* $sees $field: $type,)* }
-        const _: () = {
-            const fn len_of<T: $crate::Record>() -> usize {
-                ::core::mem::size_of::<T>()
-            }
-            // Asking where a field is also shows that it's there: `#[cfg]` could have taken it out.
-            let end = 0;
-            $(
-                assert!(::core::mem::offset_of!($name, $field) == end, "a gap before this field");
-                let end = end + len_of::<$type>();
-            )*
-            assert!(::core::mem::size_of::<$name>() == end, "a gap after the last field");
-        };
-        // SAFETY: the fields are records, and lie end to end from the first byte to the last.
-        unsafe impl $crate::Record for $name {}
+        $crate::record!(@check $name { $($field)* });
     )+};
     ($($(#[$about:meta])* $see:vis struct $name:ident($sees:vis $type:ty);)+) => {$(
         $(#[$about])*
         #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[$crate::for_record::derive(
+            $crate::for_record::Clone,
+            $crate::for_record::Copy,
+            $crate::for_record::Debug,
+            $crate::for_record::PartialEq,
+            $crate::for_record::Eq,
+            $crate::for_record::PartialOrd,
+            $crate::for_record::Ord,
+            $crate::for_record::Hash
+        )]
         $see struct $name($sees $type);
-        const _: () = {
-            const fn is_a_record<T: $crate::Record>() {}
-            is_a_record::<$type>()
-        };
-        // SAFETY: it is its only field, which is a record.
-        unsafe impl $crate::Record for $name {}
+        $crate::record!(@check $name { 0 });
     )+};
+}
+/// Whatever [`record!`](crate::record!) names. Where it's used, the same names may mean something
+/// else.
+#[doc(hidden)]
+pub mod for_record {
+    pub use core::{
+        assert,
+        clone::Clone,
+        cmp::{Eq, Ord, PartialEq, PartialOrd},
+        fmt::Debug,
+        hash::Hash,
+        marker::Copy,
+        mem::{offset_of, size_of},
+        prelude::v1::derive,
+    };
+
+    /// A field that begins at `at`, which must be where the one before it ended.
+    pub const fn field<T: super::Record>(at: usize, end: &mut usize) -> T {
+        assert!(at == *end, "a gap before this field");
+        *end += size_of::<T>();
+        // SAFETY: any bytes are a value, and so are zeros.
+        unsafe { super::mem::zeroed() }
+    }
 }
 
 /// A record as it lies in memory, to be sent or stored.
@@ -278,4 +321,140 @@ mod must_not_compile {
     /// carrick_wire::record! { pub struct Header { kind: Kind } }
     /// ```
     mod nor_is_an_enum {}
+
+    /// `#[cfg]` takes the struct out, and what is left has only its name.
+    /// ```compile_fail,E0277
+    /// #[derive(Clone, Copy)]
+    /// struct Last(bool);
+    /// carrick_wire::record! { #[cfg(any())] struct Last(u8); }
+    /// ```
+    /// ```compile_fail,E0277
+    /// #[derive(Clone, Copy)]
+    /// struct Header { last: bool }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { last: u8 } }
+    /// ```
+    /// ```
+    /// carrick_wire::record! { #[cfg(all())] struct Last(u8); }
+    /// carrick_wire::record! { #[cfg(all())] struct Header { last: u8 } }
+    /// ```
+    mod nor_is_another_struct_of_that_name {}
+
+    /// It may have more than we were told, with a gap before it:
+    /// ```compile_fail,E0063
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Header(u8, u32);
+    /// carrick_wire::record! { #[cfg(any())] struct Header(u8); }
+    /// ```
+    /// Or something of no size, which the sizes don't show. This one has no value at all:
+    /// ```compile_fail,E0063
+    /// #[derive(Clone, Copy)]
+    /// struct Header { kind: u32, never: core::convert::Infallible }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { kind: u32 } }
+    /// ```
+    /// Nor has this one, and there is no field to say so:
+    /// ```compile_fail,E0574
+    /// #[derive(Clone, Copy)]
+    /// enum Never {}
+    /// carrick_wire::record! { #[cfg(any())] struct Never {} }
+    /// ```
+    /// ```
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Header(u8);
+    /// carrick_wire::record! { #[cfg(any())] struct Header(u8); }
+    /// #[derive(Clone, Copy)]
+    /// struct Never {}
+    /// carrick_wire::record! { #[cfg(any())] struct Never {} }
+    /// ```
+    mod nor_with_a_field_that_isnt_named {}
+
+    /// Then somebody else decides what its values are.
+    /// ```compile_fail,E0616
+    /// mod even { #[derive(Clone, Copy)] pub struct Even(u32); }
+    /// use even::Even;
+    /// carrick_wire::record! { #[cfg(any())] struct Even(u32); }
+    /// ```
+    /// ```
+    /// mod even { #[derive(Clone, Copy)] pub struct Even(pub u32); }
+    /// use even::Even;
+    /// carrick_wire::record! { #[cfg(any())] struct Even(u32); }
+    /// ```
+    mod nor_with_a_field_we_cant_see {}
+
+    /// If its `last` was written, three bytes weren't.
+    /// ```compile_fail,E0133
+    /// #[derive(Clone, Copy)]
+    /// union Header { kind: u32, last: u8 }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { kind: u32 } }
+    /// ```
+    /// ```
+    /// #[derive(Clone, Copy)]
+    /// struct Header { kind: u32 }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { kind: u32 } }
+    /// ```
+    mod nor_is_a_union {}
+
+    /// Counted four times, and there once: the sizes add up.
+    /// ```compile_fail,E0062
+    /// carrick_wire::record! { pub struct Header {
+    ///     #[cfg(any())] kind: u8, #[cfg(any())] kind: u8, #[cfg(any())] kind: u8, kind: u8, first: u32
+    /// } }
+    /// ```
+    /// ```
+    /// carrick_wire::record! { pub struct Header { kind: u8, _gap: [u8; 3], first: u32 } }
+    /// ```
+    mod nor_with_a_field_that_counts_twice {}
+
+    /// The sizes add up here too. But whoever reads the record's definition looks for `kind` first.
+    /// ```compile_fail,E0080
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Header { len: u32, kind: u32 }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { kind: u32, len: u32 } }
+    /// ```
+    /// ```
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Header { kind: u32, len: u32 }
+    /// carrick_wire::record! { #[cfg(any())] struct Header { kind: u32, len: u32 } }
+    /// ```
+    mod nor_in_another_order {}
+
+    /// Where the macro is used, a name may mean something else than here. A helper of ours once:
+    /// ```compile_fail,E0080
+    /// const fn len_of<T>() -> usize { 1 }
+    /// carrick_wire::record! { struct Header { kind: [u8; len_of::<u32>()], first: u32 } }
+    /// ```
+    /// ```
+    /// const fn len_of<T>() -> usize { 4 }
+    /// carrick_wire::record! { struct Header { kind: [u8; len_of::<u32>()], first: u32 } }
+    /// ```
+    /// What everybody has:
+    /// ```compile_fail,E0080
+    /// macro_rules! assert { ($($t:tt)*) => {} }
+    /// carrick_wire::record! { struct Header { kind: u8, first: u32 } }
+    /// ```
+    /// Even `core`, which here says that whatever has 8 bytes has 5:
+    /// ```compile_fail,E0080
+    /// extern crate self as core;
+    /// pub mod mem {
+    ///     pub use std::mem::offset_of;
+    ///     pub const fn size_of<T>() -> usize {
+    ///         let len = std::mem::size_of::<T>();
+    ///         if len == 8 { 5 } else { len }
+    ///     }
+    /// }
+    /// carrick_wire::record! { struct Header { first: u32, kind: u8 } }
+    /// fn main() {}
+    /// ```
+    /// And what it derives:
+    /// ```
+    /// use std::default::Default as Debug;
+    /// macro_rules! assert { ($($t:tt)*) => { compile_error!("not ours") } }
+    /// carrick_wire::record! { struct Header { kind: u32 } }
+    /// carrick_wire::record! { struct Kind(u32); }
+    /// println!("{:?} {:?}", Header { kind: 1 }, Kind(1));
+    /// ```
+    mod nor_does_it_depend_on_names_from_outside {}
 }
