@@ -281,8 +281,8 @@ program!(
     "str x9, [x4]"
 );
 // x0 = va, x1 = stop flag (+64: good reads, +128: attempts). Returns stale
-// reads, good reads, faults (x16, counted by the fault handler, which skips
-// the load).
+// reads, good reads, faults (counted in x16 from 1 by the fault handler, which
+// skips the load; a program that leaves x16 at 0 expects no fault).
 program!(
     READER,
     spk_reader,
@@ -290,7 +290,7 @@ program!(
     "mov x3, #0",
     "mov x4, #0",
     "mov x5, #0",
-    "mov x16, #0",
+    "mov x16, #1",
     "1: mov x9, #2",
     "ldr x9, [x0]",
     "cmp x9, #1",
@@ -304,17 +304,24 @@ program!(
     "cbz x10, 1b",
     "mov x0, x3",
     "mov x1, x4",
-    "mov x2, x16"
+    "sub x2, x16, #1"
 );
+// Anything but a data abort in a program that expects one ends the run.
 program!(
     FAULT_VECTOR,
     spk_vector,
     spk_vector_e,
+    "mrs x17, esr_el1",
+    "lsr x17, x17, #26",
+    "sub x17, x17, #0x25",
+    "cbnz x17, 9f",
+    "cbz x16, 9f",
     "mrs x17, elr_el1",
     "add x17, x17, #4",
     "msr elr_el1, x17",
     "add x16, x16, #1",
-    "eret"
+    "eret",
+    "9: hvc #3"
 );
 
 // x0 = code, x1 = version (+8: calls done), x2 = rewrites. Retargets the branch

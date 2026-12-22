@@ -1332,7 +1332,7 @@ mod instruction {
         if let Some(hint) = hint {
             return Instruction::Hint(hint);
         }
-        if compatibility_hint(word) {
+        if compatibility_hint(word) || data_cache_clean(word) {
             return Instruction::CompatibilityHint;
         }
 
@@ -1389,6 +1389,13 @@ mod instruction {
             return Instruction::AtomicTransfer(a);
         }
         crate::decode(word).map_or(Instruction::Unallocated, Instruction::CensusGap)
+    }
+
+    /// C5.3 `DC CVAC`, `DC CVAU` and `DC CIVAC`: nothing to do, because this
+    /// engine fetches guest code as data. `CTR_EL0` tells programs to run them.
+    /// Unlike hardware, an unmapped address doesn't fault.
+    const fn data_cache_clean(word: u32) -> bool {
+        matches!(word & !31, 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7e20)
     }
 
     /// DDI0487 C4.1 HINT variants of pointer authentication, BTI and

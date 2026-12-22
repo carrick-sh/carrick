@@ -7,6 +7,7 @@ use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1
 use carrick_softcpu_aarch64::dispatch::{
     Controls, DispatchCache, HandoffRule, Report, RunControl, Stop, Tenure, run_controlled,
 };
+use carrick_softcpu_aarch64::exception::ProviderExit;
 use carrick_softcpu_aarch64::handler::{
     AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveGranuleTable, ExclusiveMonitor,
     ExclusiveShape, ExclusiveToken, ExclusiveValue, GuestMemory, InlineRunMemory, MemoryFault,
@@ -17,7 +18,7 @@ use carrick_softcpu_aarch64::state::{
     VirtualAddress,
 };
 use carrick_softcpu_aarch64::translate::BlockLimits;
-use carrick_softcpu_aarch64::{AtomicRmwOp, Gpr, OperandRegister};
+use carrick_softcpu_aarch64::{AtomicRmwOp, Gpr, Immediate16, OperandRegister};
 use carrick_softcpu_aarch64_host::{HostBlockRunner, HostError, SoftMemory};
 use carrick_softmmu::{ExclusiveFrame, ExtentTable, ExtentTableId, InlineRamPage};
 use std::ptr::NonNull;
@@ -829,14 +830,10 @@ fn boot(prog_at: u64, args: &Args) -> CpuState {
 }
 
 fn finish(cpu: &CpuState, report: &Report<HostError>) -> Regs {
-    if !matches!(
-        report.stop,
-        Stop::Event {
-            event: Event::ProviderExit(_),
-            ..
-        }
-    ) {
-        println!("SPIKE UNEXPECTED STOP: {report}");
+    let ended = |exit: ProviderExit| exit.immediate == Immediate16::new(2);
+    if !matches!(report.stop, Stop::Event { event: Event::ProviderExit(e), .. } if ended(e)) {
+        let (at, why) = (cpu.el1.elr, cpu.el1.esr);
+        println!("SPIKE UNEXPECTED STOP: {report}; last exception {why:?} at {at:?}");
         std::process::exit(103);
     }
     std::array::from_fn(|i| {
