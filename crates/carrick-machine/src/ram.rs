@@ -136,6 +136,12 @@ fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
 }
 
 /// A packed image, mapped read-only in this process and padded to 2 MiB.
+///
+/// Nobody may write or shorten the file while this exists. If the host itself reads a page that has
+/// gone, the embedder's process gets SIGBUS, and a library mustn't install a handler for it. Nothing
+/// here can prevent that, so the image store (`carrick-oci`) does: it packs into a file of its own,
+/// gives it its name only when it is finished, and never opens it for writing again. Deleting one is
+/// harmless, because the mapping keeps the bytes.
 pub struct ImageFile {
     host: NonNull<u8>,
     len: u64,
