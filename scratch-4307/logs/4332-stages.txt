@@ -1,0 +1,9 @@
+head 50b396081
+check-disk rc=1 1s
+fmt-check rc=0 31s
+doc rc=0 322s
+clippy rc=0 758s
+lint-domains rc=1 693s
+check-frame-pointers rc=0 0s
+light again, head 50b396081
+check-disk rc=0 1s

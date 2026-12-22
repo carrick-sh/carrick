@@ -1,0 +1,5 @@
+- **x86, host waits (#4359).** On x86 the ring and the host thread don't share a control slot, so the ring can't end a wait the host holds. That is a second mechanism. The KVM row for it is in this PR, ignored. The choice accounts for it: a thread in a host wait counts as unreachable, and another thread gets the signal if one can take it.
+- **HVF is unproven.** Its root is also loaded by the host and runs this same code, so both ARM fixes should hold there. That needs a signed run, so #4366 stays open.
+- **Two other bugs on main that the fixtures step around, both soft ARM64.** A fork beside a live thread can hang (#4380). `epoll` on stdin is refused, and a second thread that blocks in `epoll_wait` ends the run (#4389).
+- **`execve`.** Whether Linux always handles, or always dies of, a signal sent during `execve` I couldn't measure. The code keeps the signal and gives it to the thread that survives, as `signal(7)` says.
+- **`setsockopt` on an in-ring `AF_UNIX` socket** fails for every option (noted on #2392), so a timed `recv` there isn't in the rows.

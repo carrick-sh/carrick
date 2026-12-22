@@ -1,0 +1,26 @@
+
+running 1 test
+WEDGE CAPTURE: refusing to reap pid=1202777 from carrier pid=1201799; the carrier reaps only itself
+KVM deadline host stack capture failed: wedge capture tool unavailable for /var/lib/carrick-conductor/tmp/carrick-kvm-deadlines/kvm-deadline-8Jcq3K/kvm-deadline-1202777: backtrace: sudo -n lldb exited with exit status: 1
+KVM deadline capture: /var/lib/carrick-conductor/tmp/carrick-kvm-deadlines/kvm-deadline-8Jcq3K/post-mortem.json
+
+thread 'mounted_static_x86_a_childs_exit_interrupts_its_parents_waits' (1201804) panicked at crates/carrick-cli/tests/x86_kvm_run.rs:3317:5:
+assertion `left == right` failed: the case after the last line failed (exits named in the fixture); stderr=futex-timed-sibling errno=110 ms=301 exits=2 own=0
+timed-stop-futex rounds=2
+timed-stop-nanosleep rounds=2
+timed-stop-ppoll rounds=2
+timed-stop-ppoll-const rounds=1
+
+  left: (None, "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\ndefault\nignored\nblocked\none\nhanded-on\nawaited\nfutex-timed-sibling\ntimed-stop-futex\ntimed-stop-nanosleep\ntimed-stop-ppoll\ntimed-stop-ppoll-const\n")
+ right: (Some(0), "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\ndefault\nignored\nblocked\none\nhanded-on\nawaited\nfutex-timed-sibling\ntimed-stop-futex\ntimed-stop-nanosleep\ntimed-stop-ppoll\ntimed-stop-ppoll-const\ntimed-stop-pselect6\ntimed-stop-eintr\ntimed-stop-poll\nroot\n")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mounted_static_x86_a_childs_exit_interrupts_its_parents_waits ... FAILED
+
+failures:
+
+failures:
+    mounted_static_x86_a_childs_exit_interrupts_its_parents_waits
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 250 filtered out; finished in 8.46s
+
+rc=101

@@ -1,0 +1,22 @@
+
+running 5 tests
+test dropped_soft_vcpu_writes_its_slow_path_census ... ok
+test soft_x86_cost_fixture_rows_report_red_until_enforced ... FAILED
+test static_hello_matches_native_without_kvm ... ok
+test two_soft_vcpus_agree_on_clock_monotonic_matching_native ... ok
+test unserved_syscall_is_typed_refusal_not_hang_under_soft_vcpu ... ok
+
+failures:
+
+---- soft_x86_cost_fixture_rows_report_red_until_enforced stdout ----
+
+thread 'soft_x86_cost_fixture_rows_report_red_until_enforced' (1171807) panicked at crates/carrick-cli/tests/x86_soft_run.rs:922:17:
+{"gate":{"checks":[{"bound":100,"detail":"x86/link_drops-link_drops{tlb}=0 <= 100","isa":"x86","kind":"work_count","metric":"link_drops-link_drops{tlb}","observed":0,"verdict":"green"}],"failures":[],"mode":"enforcing","verdict":"green"},"isas":[{"classes":[{"class":"rep_string","count":4828994,"privilege":"kernel","share_pct":2.1560437557859196},{"class":"stack","count":1392853,"privilege":"kernel","share_pct":0.6218794252752614},{"class":"bit_count","count":177964,"privilege":"kernel","share_pct":0.07945716456775166},{"class":"divide","count":60018,"privilege":"kernel","share_pct":0.026796768464562044}],"denominator":"blocks","isa":"x86","slow_path_share_pct":2.884177114093495,"slow_path_total":6459829,"top_sites":[{"class":"rep_string","count":1280070,"encoding":"movsb","pc":"0xffffffff801f1867","privilege":"kernel"},{"class":"rep_string","count":1280070,"encoding":"movsq","pc":"0xffffffff801f1873","privilege":"kernel"},{"class":"rep_string","count":1280070,"encoding":"movsb","pc":"0xffffffff801f187c","privilege":"kernel"},{"class":"stack","count":154463,"encoding":"pushfq","pc":"0xffffffff80197178","privilege":"kernel"},{"class":"stack","count":154437,"encoding":"pushfq","pc":"0xffffffff80197023","privilege":"kernel"},{"class":"bit_count","count":152627,"encoding":"tzcnt","pc":"0xffffffff801d691d","privilege":"kernel"},{"class":"stack","count":77152,"encoding":"pushfq","pc":"0xffffffff8018adc1","privilege":"kernel"},{"class":"rep_string","count":77150,"encoding":"movsq","pc":"0xffffffff8019424f","privilege":"kernel"},{"class":"stack","count":77150,"encoding":"push","pc":"0xffffffff80092d53","privilege":"kernel"},{"class":"stack","count":77150,"encoding":"pushfq","pc":"0xffffffff801901d1","privilege":"kernel"},{"class":"rep_string","count":58579,"encoding":"movsb","pc":"0xffffffff801f18e6","privilege":"kernel"},{"class":"rep_string","count":58579,"encoding":"movsq","pc":"0xffffffff801f18eb","privilege":"kernel"},{"class":"rep_string","count":58579,"encoding":"movsb","pc":"0xffffffff801f18f1","privilege":"kernel"},{"class":"rep_string","count":58552,"encoding":"movsq","pc":"0xffffffff800e4273","privilege":"kernel"},{"class":"rep_string","count":58552,"encoding":"movsq","pc":"0xffffffff800e42d7","privilege":"kernel"},{"class":"rep_string","count":58552,"encoding":"movsq","pc":"0xffffffff800e42f6","privilege":"kernel"},{"class":"rep_string","count":58552,"encoding":"movsq","pc":"0xffffffff800e5a57","privilege":"kernel"},{"class":"rep_string","count":58552,"encoding":"movsq","pc":"0xffffffff800e5a79","privilege":"kernel"},{"class":"rep_string","count":58537,"encoding":"movsq","pc":"0xffffffff8000428c","privilege":"kernel"},{"class":"rep_string","count":58537,"encoding":"movsq","pc":"0xffffffff8000431c","privilege":"kernel"},{"class":"rep_string","count":58537,"encoding":"movsq","pc":"0xffffffff80008e8f","privilege":"kernel"},{"class":"rep_string","count":58537,"encoding":"movsq","pc":"0xffffffff8000913a","privilege":"kernel"},{"class":"rep_string"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    soft_x86_cost_fixture_rows_report_red_until_enforced
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 110.29s
+

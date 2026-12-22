@@ -1,0 +1,24 @@
+
+running 5 tests
+test dropped_soft_vcpu_writes_its_slow_path_census ... ok
+test soft_x86_cost_fixture_rows_report_red_until_enforced ... FAILED
+test static_hello_matches_native_without_kvm ... ok
+test two_soft_vcpus_agree_on_clock_monotonic_matching_native ... ok
+test unserved_syscall_is_typed_refusal_not_hang_under_soft_vcpu ... ok
+
+failures:
+
+---- soft_x86_cost_fixture_rows_report_red_until_enforced stdout ----
+
+thread 'soft_x86_cost_fixture_rows_report_red_until_enforced' (1186807) panicked at crates/carrick-cli/tests/x86_soft_run.rs:901:17:
+assertion `left == right` failed: timer-loop must write zero new links across 9,000 extra timer signals
+  left: 5652
+ right: 5644
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    soft_x86_cost_fixture_rows_report_red_until_enforced
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 59.90s
+

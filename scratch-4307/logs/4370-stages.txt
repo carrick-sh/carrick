@@ -1,0 +1,7 @@
+head 8eb472d69
+check-disk rc=1 1s
+fmt-check rc=0 17s
+doc rc=0 170s
+clippy rc=0 740s
+test rc=1 768s
+test-integration rc=1 429s

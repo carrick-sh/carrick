@@ -1,0 +1,139 @@
+diff --git a/crates/carrick-el1-linux/src/native_process_runtime.rs b/crates/carrick-el1-linux/src/native_process_runtime.rs
+index f06f5435b..0f2cf88a9 100644
+--- a/crates/carrick-el1-linux/src/native_process_runtime.rs
++++ b/crates/carrick-el1-linux/src/native_process_runtime.rs
+@@ -324,8 +324,11 @@ fn signal_record_exists<C: ProcessContext>(zone: &ZoneTables<C>, record: RecordR
+ }
+ 
+ /// The ring reaches a thread it runs, queues or parks, and one whose wait the
+-/// host holds and counts in its control slot. A thread the host took for
+-/// anything else can't be made to act on a signal from here.
++/// host holds and counts in its control slot. A thread the host loads has no
++/// record, or one the host claimed, while it runs or is on its way through the
++/// host: it reads its signals before it sleeps, so it is reached too. A ring
++/// thread the host claimed may sleep there uncounted (#4359), and can't be
++/// made to act on a signal from here.
+ impl<C: ProcessContext> super::native_process_signals::SignalReach for ZoneTables<C> {
+     fn reaches(
+         &self,
+@@ -333,12 +336,12 @@ impl<C: ProcessContext> super::native_process_signals::SignalReach for ZoneTable
+         control: &carrick_el1_abi::NativePendingCustody<'_>,
+     ) -> bool {
+         let record = control.zone_record().unwrap_or(record);
+-        control.has_host_wait()
+-            || signal_record_exists(self, record)
+-                && !matches!(
+-                    self.record(record.id).claim(),
+-                    carrick_sched_core::Claim::Host { .. }
+-                )
++        if control.has_host_wait() || !signal_record_exists(self, record) {
++            return true;
++        }
++        let record = self.record(record.id);
++        !record.has_native_execution_owner()
++            || !matches!(record.claim(), carrick_sched_core::Claim::Host { .. })
+     }
+ }
+ 
+diff --git a/crates/carrick-kernel/src/kernel/continuation/readiness.rs b/crates/carrick-kernel/src/kernel/continuation/readiness.rs
+index 24e348f35..4090b3e19 100644
+--- a/crates/carrick-kernel/src/kernel/continuation/readiness.rs
++++ b/crates/carrick-kernel/src/kernel/continuation/readiness.rs
+@@ -1110,20 +1110,34 @@ pub struct NativeOwnerWaitRegistry {
+ }
+ 
+ /// Why a retained native owner asks the existing host-work venue for a wake.
++///
++/// Every source but `Cancellation` is a wait the host holds for a thread whose
++/// signals the ring queues (#4350). While enrolled it is counted in the
++/// thread's control slot, so a sender in ring knows to ring the doorbell.
++/// `recheck` samples the wait's own readiness, its signal mask included.
+ pub enum NativeWaitSource {
+     Cancellation,
++    /// The thread waits in ring, on `record`, and the host loads it again when
++    /// the wait ends.
+     RecordRetirement {
+         record: carrick_el1_abi::RecordRef,
+         recheck: Arc<dyn Fn() + Send + Sync>,
+     },
+-    /// A wait the host holds for a thread whose signals the ring queues
+-    /// (#4350). While enrolled it is counted in the thread's control slot, so
+-    /// a sender in ring knows to ring the doorbell. `recheck` samples the
+-    /// wait's own readiness, its signal mask included.
+     HostWait {
+         recheck: Arc<dyn Fn() + Send + Sync>,
+     },
+ }
++impl NativeWaitSource {
++    /// The host's own look at the wait, for a source that is one.
++    fn recheck(&self) -> Option<&(dyn Fn() + Send + Sync)> {
++        match self {
++            Self::Cancellation => None,
++            Self::RecordRetirement { recheck, .. } | Self::HostWait { recheck } => {
++                Some(recheck.as_ref())
++            }
++        }
++    }
++}
+ impl std::fmt::Debug for NativeWaitSource {
+     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+@@ -1158,12 +1172,11 @@ pub struct NativeOwnerWaitRegistration {
+ }
+ impl NativeOwnerWaitRegistration {
+     pub fn enroll(context: &KernelContext, source: NativeWaitSource) -> Option<Self> {
+-        let counted = matches!(&source, NativeWaitSource::HostWait { .. });
+-        if (counted || matches!(&source, NativeWaitSource::Cancellation))
+-            && !context.thread().control_slot().native_signal_owner()
+-        {
++        let native_signals = context.thread().control_slot().native_signal_owner();
++        if !native_signals && !matches!(&source, NativeWaitSource::RecordRetirement { .. }) {
+             return None;
+         }
++        let counted = source.recheck().is_some();
+         let registry = Arc::clone(&context.kernel().native_owner_waits);
+         let interest = Arc::new(NativeOwnerWaitInterest {
+             context: context.retain_exact(),
+@@ -1185,7 +1198,7 @@ impl NativeOwnerWaitRegistration {
+ }
+ impl Drop for NativeOwnerWaitRegistration {
+     fn drop(&mut self) {
+-        if matches!(self.interest.source, NativeWaitSource::HostWait { .. }) {
++        if self.interest.source.recheck().is_some() {
+             self.interest
+                 .context
+                 .thread()
+@@ -1305,7 +1318,7 @@ impl Kernel {
+         let mut notified = std::collections::BTreeSet::new();
+         for interest in contexts {
+             let context = &interest.context;
+-            if let NativeWaitSource::HostWait { recheck } = &interest.source {
++            if let Some(recheck) = interest.source.recheck() {
+                 // Only this wait is sampled, against its own mask. A task wake
+                 // would also restart the thread's child waits. A group stop
+                 // ends the wait too, after its signal has left the queue.
+@@ -1319,7 +1332,9 @@ impl Kernel {
+                 {
+                     recheck();
+                 }
+-                continue;
++                if matches!(&interest.source, NativeWaitSource::HostWait { .. }) {
++                    continue;
++                }
+             }
+             if context.exact_thread_is_live()
+                 && context.thread().control_slot().native_signal_owner()
+diff --git a/crates/carrick-kernel/src/kernel/continuation/wait_service.rs b/crates/carrick-kernel/src/kernel/continuation/wait_service.rs
+index e812209de..2a011ec40 100644
+--- a/crates/carrick-kernel/src/kernel/continuation/wait_service.rs
++++ b/crates/carrick-kernel/src/kernel/continuation/wait_service.rs
+@@ -1739,8 +1739,7 @@ impl CarrierWaitService {
+                     let _ = inner.recheck_token(token, HostFdSample::ReactorPolls);
+                 }
+             });
+-            // A record wait ends in ring, signals included; every other wait
+-            // is the host's to end. `enroll` samples once after this returns.
++            // `enroll` samples once after this returns.
+             let source = match &probe {
+                 ReadinessProbe::Zone { record, .. } => super::NativeWaitSource::RecordRetirement {
+                     record: *record,

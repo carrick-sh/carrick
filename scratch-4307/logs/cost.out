@@ -1,0 +1,4 @@
+fib-switch rc=7 links=4004 blocks=247092
+fault-loop rc=7 links=6375 blocks=100536508
+timer-loop rc=7 links=5652 blocks=105249352
+syscall-loop rc=7 links=4275 blocks=151986401
