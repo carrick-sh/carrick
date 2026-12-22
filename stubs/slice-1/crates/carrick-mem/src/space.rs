@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
-use crate::{NoMemory, PageRef, Pooled, Ref, Sys, tables::Tables};
-use carrick_arch::{Access, Arch, Frame, Pages, Rights, UserVa, VaRange};
+use crate::{Array, NoMemory, PageRef, PageSlot, Pooled, Ref, Sys, tables::Tables};
+use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
     At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
     TablesL, Top,
@@ -14,7 +14,20 @@ pub struct Space<S: Sys> {
     root: <S::A as Arch>::Root,
 }
 struct Layout<S: Sys> {
-    mappings: PhantomData<NewMapping<S>>,
+    mappings: PhantomData<(NewMapping<S>, Private<S>)>,
+}
+/// The private pages of one mapping, in two levels of [`PageSlot`]s. Each slot up here names a frame of 512
+/// slots, for 2 MiB of the mapping, or is empty while none of those pages is there. So the longest run of
+/// neighbours that a mapping needs is one frame for each 1 GiB of it, and 512 GiB is the most.
+struct Private<S: Sys> {
+    blocks: Array<PageSlot<S>, S>,
+}
+impl<S: Sys> Private<S> {
+    /// How many pages one slot up here stands for.
+    const BLOCK: usize = {
+        assert!(512 * size_of::<PageSlot<S>>() == PAGE);
+        512
+    };
 }
 
 impl<S: Sys> Pooled for Space<S> {

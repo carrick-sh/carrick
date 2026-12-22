@@ -1,21 +1,41 @@
 //! Page tables: a cache of the page maps. Only [`Tables`] writes an entry (PAGE).
-use crate::{Counted, PageRef, PageSlot, Space, Sys};
-use carrick_arch::{Arch, Flush, Pages, Rights, UserVa, VaRange};
-use carrick_sync::{At, Drain, Law, Level};
-use carrick_wire::{Count, stop};
+use crate::{Array, Counted, NoMemory, PageRef, PageSlot, Space, Sys};
+use carrick_arch::{Arch, Flush, Frame, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_sync::{At, Drain, Law, Level, MaySleep};
+use carrick_wire::{Count, check, index, stop};
 use core::marker::PhantomData;
 
 pub(crate) struct Tables<S: Sys> {
     /// Every table under the root. They are freed only with the space.
     tables: PhantomData<Counted<S>>,
 }
+/// Zeroed frames for page tables, taken before the lock, because nothing under a spinlock can allocate.
+/// What isn't used goes back at the next drain point.
+pub(crate) struct Spare<S: Sys>(Array<Counted<S>, S>);
+impl<S: Sys> Spare<S> {
+    /// As many as mapping all of `range` can need: three levels below the root.
+    pub(crate) fn for_all<H: MaySleep>(at: &mut At<'_, H>, range: VaRange) -> Result<Spare<S>, NoMemory> {
+        let (start, last) = (range.start.get(), range.start.get() + (range.pages.0.max(1) as u64 - 1) * PAGE as u64);
+        let most = [21, 30, 39].map(|bits| (last >> bits) - (start >> bits) + 1).iter().sum::<u64>();
+        let mut all = Array::new();
+        all.reserve(at, index(most))?;
+        for _ in 0..most {
+            check(all.push(S::memory().frames.take(at)?).is_ok(), "there was room for it");
+        }
+        Ok(Spare(all))
+    }
+    fn table(&mut self) -> Frame {
+        todo!() // `must(self.0.pop(), "more page tables than were counted")`, and `Tables` keeps its count
+    }
+}
 impl<S: Sys> Tables<S> {
-    /// Absent to present, or more rights for the same page. Never from one page to another.
-    pub(crate) fn fill(&mut self, va: UserVa, page: &PageSlot<S>, to: Rights) {
+    /// Absent to present. Never from one page to another.
+    pub(crate) fn fill(&mut self, va: UserVa, page: &PageSlot<S>, to: Rights, spare: &mut Spare<S>) {
         todo!()
     }
-    /// Lowers or removes entries, and notes in `out` what every CPU has to forget.
-    pub(crate) fn restrict(&mut self, r: VaRange, to: Option<Rights>, out: &mut Shootdown<'_, S>) {
+    /// Gives entries other rights, or removes them. `out` notes every one that was there and changed, also
+    /// if it only gained a right: a CPU may still have the old one, and would refuse what is allowed now.
+    pub(crate) fn change(&mut self, r: VaRange, to: Option<Rights>, out: &mut Shootdown<'_, S>) {
         todo!()
     }
 }
@@ -29,7 +49,7 @@ impl<S: Sys> Law for Tables<S> {
 #[must_use = "a dropped `Shootdown` stops a checked build: call `release`"]
 pub struct Shootdown<'s, S: Sys> {
     space: &'s Space<S>,
-    /// Every entry that was lowered is inside. `None`: there was none, so there's nothing to flush.
+    /// Every entry that was there and changed is inside. `None`: there was none, so there's nothing to flush.
     range: Option<VaRange>,
     pages: [PageSlot<S>; ROOM],
     used: usize,

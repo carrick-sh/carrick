@@ -3,7 +3,7 @@
 use crate::{MemObject, Pool, Space, Stacks, Sys, heap::Heap};
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, must};
+use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, low_byte, must};
 use core::{
     marker::PhantomData,
     ops::Range,
@@ -73,8 +73,9 @@ impl<S: Sys> Memory<S> {
 
 pub struct Frames<S: Sys> {
     free: Locked<FreeFrames, HeapL, S>,
-    /// How many share each frame, from `first` on.
-    counts: &'static [AtomicU32],
+    /// One word for each frame, from `first` on. Only this table says whether a frame is free: what is
+    /// written in a frame may be a program's.
+    table: &'static [AtomicU32],
     first: Frame,
 }
 /// Runs of 2ⁿ neighbours, n up to 9, which is 2 MiB. A free run is linked through its own first frame.
@@ -116,13 +117,40 @@ impl<S: Sys> Frames<S> {
     }
     fn count_of(&self, frame: Frame) -> &'static AtomicU32 {
         let n = frame.0.checked_sub(self.first.0).map(index);
-        must(n.and_then(|n| self.counts.get(n)), "this frame isn't ours to count")
+        must(n.and_then(|n| self.table.get(n)), "this frame isn't ours to count")
     }
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         todo!()
     }
 }
 
+/// What the table says about a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Now {
+    /// Inside a free run, but not its first frame. Also what nobody has had yet. The word is 0.
+    Free,
+    /// A free run of 2ⁿ frames starts here. Two neighbours of one size join only if both say so.
+    Run(u8),
+    /// Out, and so many share it. A run that is out counts as one.
+    Out(u32),
+}
+impl Now {
+    const RUN: u32 = 1 << 31;
+    const fn read(word: u32) -> Now {
+        match word {
+            0 => Now::Free,
+            n if n & Now::RUN != 0 => Now::Run(low_byte(n as u64)),
+            n => Now::Out(n),
+        }
+    }
+    const fn word(self) -> u32 {
+        match self {
+            Now::Free => 0,
+            Now::Run(n) => Now::RUN | n as u32,
+            Now::Out(n) => n,
+        }
+    }
+}
 const RUN_SIZES: usize = 10;
 /// 2ⁿ neighbouring frames with one owner. Dropped, it goes back at the next drain point.
 pub(crate) struct Run<S: Sys> {
@@ -186,7 +214,7 @@ impl<S: Sys> Counted<S> {
 impl<S: Sys> Clone for Counted<S> {
     fn clone(&self) -> Self {
         let old = S::memory().frames.count_of(self.frame).fetch_add(1, Relaxed);
-        check(old != 0 && old < u32::MAX, "a frame's count is wrong");
+        check(matches!(Now::read(old), Now::Out(n) if n < Now::RUN - 1), "a frame's count is wrong");
         Counted { frame: self.frame, from: PhantomData }
     }
 }

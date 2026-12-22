@@ -2,7 +2,8 @@
 use crate::{AccessError, Counted, Space, Sys};
 use carrick_arch::UserVa;
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::Racy;
+use carrick_arch::Arch;
+use carrick_wire::{Racy, check, must};
 
 /// Bytes in the user half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +47,8 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        // SAFETY: `from` is `len` bytes of kernel memory, and `step` has checked the rest.
+        self.step(from.len(), |user, len| unsafe { S::A::copy_user(user, from.as_ptr().as_ptr(), len) })
     }
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
@@ -55,6 +57,18 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        // SAFETY: as in `put`.
+        self.step(to.len(), |user, len| unsafe { S::A::copy_user(to.as_ptr().as_ptr(), user, len) })
+    }
+    /// Slice 1: the CPU's own copy, into the space that is active here. What it refuses is a fault.
+    fn step(&mut self, len: usize, copy: impl FnOnce(*mut u8, usize) -> usize) -> Result<(), AccessError> {
+        check(len <= self.left.len, "a copy larger than what is left");
+        if !self.space.is_active() {
+            todo!("slice 2: a space that isn't active here")
+        }
+        let copied = len - copy(self.left.start.get() as *mut u8, len);
+        self.done += copied;
+        self.left = must(UserRange::new(self.left.start.get() + copied as u64, self.left.len - copied), "inside");
+        if copied == len { Ok(()) } else { Err(AccessError::Fault { done: self.done }) }
     }
 }

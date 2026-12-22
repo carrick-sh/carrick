@@ -46,6 +46,11 @@ impl<'a> Racy<'a> {
         // SAFETY: borrowed for `'a`, and by nobody else.
         unsafe { Racy::new(NonNull::from(bytes).cast(), len) }
     }
+    /// For a copy that this type can't do itself, such as the CPU's own to and from a program. Whoever
+    /// uses it answers for the rule above: no reference to plain bytes.
+    pub const fn as_ptr(&self) -> NonNull<u8> {
+        self.at
+    }
     pub fn len(&self) -> usize {
         self.len
     }
