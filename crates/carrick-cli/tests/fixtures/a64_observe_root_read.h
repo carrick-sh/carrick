@@ -1,16 +1,29 @@
 /*
- * How a worker proves the process's root thread is blocked in a host read:
+ * A root thread that gives up its seat for a host wait, and how a worker
+ * proves it is in one.
+ *
+ * The root reads a duplicate of stdin. The host owns every descriptor of the
+ * root's but 0, 1 and 2, so this read leaves the ring and blocks there; a
+ * read of descriptor 0 itself would wait in the ring, on the root's seat.
+ *
  * `/proc/self/task/<root>/syscall` names a blocked thread's call and its
  * arguments, and says "running" otherwise (proc(5)). The includer supplies
  * the raw `sys1`, `sys3` and `sys4` wrappers. No sleeps.
  */
 
-/* Return 0 once the kernel reports the root blocked in read(0, ...), whose
- * line starts "63 0x0 "; until then the root is still running. Nonzero names
- * a failed step: 1 getpid, 2 open, 3 read. */
-static int observe_root_in_stdin_read(void) {
+#define HOST_INPUT 3
+
+/* dup(0) in a process holding only 0, 1 and 2. Nonzero: not HOST_INPUT. */
+static int open_host_input(void) {
+    return sys1(23, 0) != HOST_INPUT;
+}
+
+/* Return 0 once the kernel reports the root blocked in read(HOST_INPUT, ...),
+ * whose line starts "63 0x3 "; until then the root is still running. Nonzero
+ * names a failed step: 1 getpid, 2 open, 3 read. */
+static int observe_root_in_host_read(void) {
     /* Static buffers: the caller's stack is small, and it is the only one. */
-    static const char want[] = "63 0x0 ";
+    static const char want[] = "63 0x3 ";
     static char path[64] = "/proc/self/task/";
     static char digits[20];
     static char line[256];

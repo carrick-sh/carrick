@@ -15,15 +15,15 @@
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
  * MODE 4 (negative witness): root parks on a futex, never a pipe read.
  *   The same worker must not be released by a report of that unrelated wait.
- * MODE 5 (sigkill beside a host read): root blocks in `read(0)` on a stdin
- *   the harness holds open and never writes, a real host wait. The worker
- *   first sees that read in `/proc/self/task/<root>/syscall`, then calls
+ * MODE 5 (sigkill beside a host read): root blocks in a host read of a stdin
+ *   the harness holds open and never writes, off its seat. The worker first
+ *   sees that read in `/proc/self/task/<root>/syscall`, then calls
  *   `kill(getpid(), SIGKILL)`. Linux: the process dies by signal 9.
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
  * 95 the blocked read returned, 96 join failed, 97 release EOF,
  * 98 the terminal call returned, 99 wrong release byte, 100+errno read error,
- * 81..83 the worker could not observe the root's read.
+ * 80 dup, 81..83 the worker could not observe the root's read.
  */
 
 typedef unsigned long u64;
@@ -181,7 +181,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     }
     exit_group(77);
 #elif TERMINAL_OWNER_MODE == 5
-    int unseen = observe_root_in_stdin_read();
+    int unseen = observe_root_in_host_read();
     if (unseen != 0) {
         exit_group(80 + unseen);
     }
@@ -245,11 +245,14 @@ void _start(void) {
     exit_group(95);
 #elif TERMINAL_OWNER_MODE == 5
     char unwritten = 0;
+    if (open_host_input() != 0) {
+        exit_group(80);
+    }
     if (spawn_worker() < 0) {
         exit_group(92);
     }
     /* Nobody ever writes stdin: only the group's terminal ends this read. */
-    (void)read_into_page(0, &unwritten, 1);
+    (void)read_into_page(HOST_INPUT, &unwritten, 1);
     exit_group(95);
 #endif
 }
