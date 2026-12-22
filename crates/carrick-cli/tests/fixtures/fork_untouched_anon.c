@@ -45,8 +45,12 @@
  *                       the parent unmaps the page while the child lives,
  *                       and maps and writes another; the child's page is
  *                       still its own object.
+ *   shared_fixed        shared_anon with MAP_FIXED over a private
+ *                       reservation, as a program placing shared memory at
+ *                       a chosen address maps it.
  *   shared_prot_none    a shared PROT_NONE mapping each process makes
  *                       writable after the fork is still one object.
+ *   shared_fixed_none   the same with MAP_FIXED.
  *   prot_none_untouched a PROT_NONE private mapping (a reservation, as
  *                       allocators make one) neither process touched: each
  *                       makes it writable after the fork, reads zero and
@@ -749,8 +753,8 @@ static int host_copyout_reused_none(void) {
     return copyout_then_fork(page);
 }
 
-static int shared_anon(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
+/* Fork with the shared `page` untouched; the child stores first. */
+static int shared_child_first(unsigned char *page) {
     struct channel ch;
     if (!page || open_channel(&ch)) {
         return FAILED;
@@ -784,6 +788,29 @@ static int shared_anon(void) {
         failed |= fail("bytes_after_reap", at, -1);
     }
     return failed;
+}
+
+static int shared_anon(void) {
+    return shared_child_first(map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS));
+}
+
+/* Shared memory placed over a private reservation. */
+static unsigned char *map_shared_fixed(int prot) {
+    unsigned char *at = map(PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!at) {
+        return 0;
+    }
+    i64 r = sc6(NR_MMAP, (u64)at, PAGE, (u64)prot, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                (u64)(i64)-1, 0);
+    if (r != (i64)at) {
+        (void)fail("mmap_fixed", r, (i64)at);
+        return 0;
+    }
+    return at;
+}
+
+static int shared_fixed(void) {
+    return shared_child_first(map_shared_fixed(PROT_READ | PROT_WRITE));
 }
 
 static int shared_parent_first(void) {
@@ -876,8 +903,9 @@ static int shared_parent_unmaps(void) {
     return failed | reap(pid, &ch);
 }
 
-static int shared_prot_none(void) {
-    unsigned char *page = map(PAGE, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS);
+/* Each process makes the shared, inaccessible `page` writable after the
+ * fork. */
+static int shared_made_writable(unsigned char *page) {
     struct channel ch;
     if (!page || open_channel(&ch)) {
         return FAILED;
@@ -918,6 +946,14 @@ static int shared_prot_none(void) {
     }
     send(ch.p2c[1], 't');
     return outcome | reap(pid, &ch);
+}
+
+static int shared_prot_none(void) {
+    return shared_made_writable(map(PAGE, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS));
+}
+
+static int shared_fixed_none(void) {
+    return shared_made_writable(map_shared_fixed(PROT_NONE));
 }
 
 /* The parent wrote 'D' over the page. */
@@ -1117,7 +1153,9 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("shared_anon", shared_anon);
     failed += run("shared_parent_first", shared_parent_first);
     failed += run("shared_parent_unmaps", shared_parent_unmaps);
+    failed += run("shared_fixed", shared_fixed);
     failed += run("shared_prot_none", shared_prot_none);
+    failed += run("shared_fixed_none", shared_fixed_none);
     failed += run("prot_none_untouched", prot_none_untouched);
     failed += run("prot_none_rw_untouched", prot_none_rw_untouched);
     failed += run("prot_none_data", prot_none_data);
