@@ -30,8 +30,13 @@ pub struct Kvm {
     features: u32,
 }
 pub struct KvmOptions {
-    /// Any signal that nobody else in this process uses. Its action never runs, and no handler is
-    /// installed: each CPU's thread blocks it, and only `KVM_RUN` lets it through.
+    /// Any standard signal (1 to 31, except `SIGKILL` and `SIGSTOP`) that nobody else in this
+    /// process uses. Real-time signals above 31 are refused because pending-signal queues can fill
+    /// and drop them (`EAGAIN`). Its action never runs, and no handler is installed: each CPU's
+    /// thread blocks it, and only `KVM_RUN` lets it through.
+    ///
+    /// If `on_stop` or the bell blocks another signal and it is left pending, every `KVM_RUN`
+    /// returns `EINTR` immediately until that signal is taken (a kick still gets out).
     pub kick_signal: i32,
 }
 
@@ -42,9 +47,16 @@ const FEATURES: u32 = 0x4000_0001;
 const STEAL_TIME: u32 = 1 << 5;
 const PV_TLB_FLUSH: u32 = 1 << 9;
 
+/// Knowing who is parked helps only if KVM also does the flush.
+fn supports_parked_flush(features_eax: u32) -> bool {
+    let both = STEAL_TIME | PV_TLB_FLUSH;
+    features_eax & both == both
+}
+
 impl Backend for Kvm {
     type Cpu = KvmCpu;
     type Options = KvmOptions;
+    const ELF_MACHINE: u32 = 62;
 
     fn create(
         cfg: &VmConfig,
@@ -59,7 +71,6 @@ impl Backend for Kvm {
         for (cap, what) in [
             (KVM_CAP_SPLIT_IRQCHIP, "local APICs alone in the kernel"),
             (KVM_CAP_VCPU_ATTRIBUTES, "a TSC offset for each CPU"),
-            (KVM_CAP_VM_TSC_CONTROL, "the TSC's rate before any CPU"),
             (Cap::SignalMsi as u32, "interrupts by message"),
             (Cap::ReadonlyMem as u32, "read-only memory"),
             (Cap::TscDeadlineTimer as u32, "the TSC deadline timer"),
@@ -78,7 +89,7 @@ impl Backend for Kvm {
         };
         vm.enable_cap(&apics).map_err(host)?;
 
-        let khz = tsc_khz(&vm)?;
+        let khz = tsc_khz(&kvm, &vm)?;
         let shown = (kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)).map_err(host)?;
         let get = |function, index| {
             let mut all = shown.as_slice().iter();
@@ -91,10 +102,12 @@ impl Backend for Kvm {
             })
         };
         let model = CpuModel::new(get, khz).map_err(|Lacks(what)| CreateError::Lacks(what))?;
-        let both = STEAL_TIME | PV_TLB_FLUSH;
-        // Knowing who is parked helps only if KVM also does the flush.
-        let flushes = get(FEATURES, 0).is_some_and(|l| l.eax & both == both);
-        let features = if flushes { both } else { 0 };
+        let flushes = get(FEATURES, 0).is_some_and(|l| supports_parked_flush(l.eax));
+        let features = if flushes {
+            STEAL_TIME | PV_TLB_FLUSH
+        } else {
+            0
+        };
 
         let reach = 1 << model.physical_bits();
         let images = Images::after(cfg.ram, reach)?;
@@ -135,6 +148,9 @@ impl Backend for Kvm {
         KvmCpu::new(self.clone(), seat, entry).map_err(CpuError)
     }
     fn interrupt(&self, cpu: CpuId) {
+        if cpu.0 as usize >= self.kicks.len() {
+            return;
+        }
         let message = kvm_msi {
             // To one APIC, by its id. The architecture's own format for a message.
             address_lo: 0xfee0_0000 | cpu.0 << 12,
@@ -148,7 +164,9 @@ impl Backend for Kvm {
         debug_assert!(sent.as_ref().err().is_none_or(early), "{sent:?}");
     }
     fn kick(&self, cpu: CpuId) {
-        self.kicks[cpu.0 as usize].send();
+        if let Some(kick) = self.kicks.get(cpu.0 as usize) {
+            kick.send();
+        }
     }
 }
 const _: () = assert!(MAX_CPUS < 255, "an APIC's id has eight bits in a message");
@@ -186,7 +204,8 @@ impl Kvm {
             edx: leaf.regs.edx,
             ..Default::default()
         });
-        // KVM offers a feature only to a guest that is shown it.
+        // Advertise KVM's own leaves. `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` is enabled on each vCPU
+        // where the host supports it so hidden PV features cannot be used.
         let name = |four: &[u8; 4]| u32::from_le_bytes(*four);
         let kvms = [
             kvm_cpuid_entry2 {
@@ -207,12 +226,19 @@ impl Kvm {
     }
 }
 
-/// How fast every CPU's counter runs. KVM answers for the machine, although `kvm-ioctls` asks only
-/// a CPU.
-fn tsc_khz(vm: &VmFd) -> Result<NonZeroU32, CreateError> {
-    // SAFETY: it takes no argument.
-    let khz = unsafe { ioctl(vm, request::GET_TSC_KHZ, null::<()>()) };
-    let khz = khz.map_err(CreateError::Host)?;
+/// How fast every CPU's counter runs. Uses the VM ioctl when `KVM_CAP_VM_TSC_CONTROL` is present,
+/// and otherwise asks a scratch vCPU so no vCPU id is consumed on `vm`.
+fn tsc_khz(kvm: &kvm_ioctls::Kvm, vm: &VmFd) -> Result<NonZeroU32, CreateError> {
+    let khz = if vm.check_extension_raw(KVM_CAP_VM_TSC_CONTROL.into()) > 0 {
+        // SAFETY: it takes no argument.
+        unsafe { ioctl(vm, request::GET_TSC_KHZ, null::<()>()) }.map_err(CreateError::Host)?
+    } else if vm.check_extension(Cap::GetTscKhz) {
+        let probe = kvm.create_vm().map_err(refused)?;
+        let cpu = probe.create_vcpu(0).map_err(host)?;
+        cpu.get_tsc_khz().map_err(host)?
+    } else {
+        return Err(CreateError::Lacks("a TSC that keeps its rate"));
+    };
     NonZeroU32::new(khz).ok_or(CreateError::Lacks("a TSC that keeps its rate"))
 }
 
@@ -226,5 +252,18 @@ fn refused(why: kvm_ioctls::Error) -> CreateError {
         libc::EACCES | libc::EPERM => CreateError::Denied,
         libc::EMFILE | libc::ENFILE | libc::EBUSY => CreateError::Busy,
         _ => host(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_flush_requires_both_features() {
+        assert!(!supports_parked_flush(0));
+        assert!(!supports_parked_flush(STEAL_TIME));
+        assert!(!supports_parked_flush(PV_TLB_FLUSH));
+        assert!(supports_parked_flush(STEAL_TIME | PV_TLB_FLUSH));
     }
 }
