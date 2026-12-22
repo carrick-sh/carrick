@@ -177,8 +177,6 @@ const NON_GLOBAL: u64 = 1 << 11;
 // `mprotect` set it per `PROT_EXEC` so a data page is non-executable (W^X / NX),
 // matching Linux. PXN (bit 53, already in USER_*_FLAGS) keeps EL1 from fetching.
 const UXN: u64 = 1 << 54;
-/// PXN (Privileged eXecute Never), bit 53.
-const PXN: u64 = 1 << 53;
 
 // EL1 leaf layout (software bits 58:55, ignored by AArch64 hardware):
 // 55: invalid = retired lease; valid private = fork COW.
@@ -370,43 +368,6 @@ fn arm_resident_fork_cow(resident: u64) -> u64 {
     } else {
         armed
     }
-}
-
-/// The valid leaf a native fork child shares for an absent, untagged
-/// terminal of a shared mapping (#3415): the parent's host invalidated the
-/// word (first-touch arming, or a sealed window) by clearing only VALID, so
-/// its output and memory attributes still name the frame the parent's own
-/// first touch republishes. The child gets that output valid, with nG and
-/// the access flag, EL0 permission from the mapping (AArch64 has no
-/// write-only EL0 access, so write implies read), UXN unless the mapping
-/// executes, and always PXN: EL1 never fetches from a guest page. `None`:
-/// no output, or nothing to grant.
-pub(crate) fn publish_absent_shared_terminal(
-    descriptor: u64,
-    read: bool,
-    write: bool,
-    execute: bool,
-) -> Option<u64> {
-    if descriptor & VALID != 0
-        || descriptor
-            & (SW_EL1_PRIVATE | SW_RETIRED | SW_RELINK_STAGED | SW_RESERVATION_PLACEHOLDER)
-            != 0
-        || descriptor & PA_MASK_4KIB == 0
-        || !(read || write || execute)
-    {
-        return None;
-    }
-    let ap = if write { AP_RW } else { AP_RO };
-    let uxn = if execute { 0 } else { UXN };
-    Some(
-        (descriptor & !(AP_MASK | UXN | SW_FORK_COW_DEFERRED))
-            | VALID
-            | ACCESS_FLAG
-            | NON_GLOBAL
-            | PXN
-            | ap
-            | uxn,
-    )
 }
 
 /// Settle the deferred fork-COW marker of `before` in its edited successor
@@ -9458,18 +9419,6 @@ mod tests {
         mgr.apply_rule(page(1), one, hide(UntouchedTag::Set), None)
             .unwrap();
         assert!(untouched(&mgr, 1));
-    }
-
-    /// The shared leaf a fork child publishes for its parent's absent page
-    /// is never executable by EL1, whatever the retained word says.
-    #[test]
-    fn absent_shared_leaf_is_never_privileged_executable() {
-        for execute in [false, true] {
-            let word = (LINUX_MMAP_BASE | USER_PAGE_FLAGS) & !(VALID | PXN);
-            let leaf = publish_absent_shared_terminal(word, true, true, execute).unwrap();
-            assert_eq!(leaf & PXN, PXN, "{leaf:#x}");
-            assert_eq!(leaf & UXN == 0, execute, "{leaf:#x}");
-        }
     }
 
     #[test]

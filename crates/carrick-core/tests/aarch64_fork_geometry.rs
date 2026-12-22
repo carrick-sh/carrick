@@ -807,8 +807,8 @@ fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
         let tag = if index <= 2 { UNTOUCHED } else { 0 };
         mem.store(l3_pa + index * 8, armed(page(index)) | tag);
     }
-    // L2[1]: a 2 MiB block whose second page a shared mapping covers and
-    // third a private one. L2[2], L2[3]: 2 MiB blocks wholly inside a
+    // L2[1]: a 2 MiB block partly inside a shared mapping and partly inside a
+    // private one. L2[2], L2[3]: 2 MiB blocks wholly inside a
     // private mapping, untouched and not known to be.
     let block_va = 1u64 << SHIFTS[2];
     mem.store(l2_pa + 8, armed_block(block_va));
@@ -888,20 +888,9 @@ fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
     assert_eq!(scratch.parent_used, 0, "no parent table");
     assert!(scratch.edits.is_empty(), "the parent keeps every word");
     assert_eq!(mem.snapshot(), before);
-    // Only the three shared pages that grant access are shared frames.
-    let shared_frame = |va: u64| PortalForkCustody::Frame {
-        va,
-        ipa: va,
-        len: GRANULE_SIZE,
-        shared: true,
-    };
-    assert_eq!(
-        scratch.custody,
-        vec![
-            shared_frame(page(3)),
-            shared_frame(page(6)),
-            shared_frame(block_va + GRANULE_SIZE)
-        ]
+    assert!(
+        scratch.custody.is_empty(),
+        "an absent word names no custody"
     );
     assert_eq!(scratch.custody.len(), census.custody, "custody count exact");
     let offset = |word: u64| ((word & Aarch64Mmu::ADDRESS_MASK) - req.child_tables.base) / 8;
@@ -921,28 +910,15 @@ fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
         armed(page(9)),
         "a private RW page that may hold the parent's bytes"
     );
-    // A shared page is the parent's frame, valid with the mapping's
-    // protection: EL0 read/write (AP 01) or read-only (AP 11), UXN kept.
-    assert_eq!(
-        child(child_l3, 3),
-        armed(page(3)) | VALID,
-        "a shared RW page"
-    );
-    assert_eq!(
-        child(child_l3, 6),
-        (armed(page(6)) & !AP_RW) | AP_RO | VALID,
-        "a shared read-only page"
-    );
-    assert_eq!(
-        child(child_l3, 7),
-        armed(page(7)),
-        "a shared PROT_NONE page"
-    );
-    assert_eq!(
-        child(child_l3, 8),
-        armed(page(8)),
-        "a shared page with a host source"
-    );
+    // No other absent word says that nothing was stored there.
+    for (index, what) in [
+        (3, "a shared RW page"),
+        (6, "a shared read-only page"),
+        (7, "a shared PROT_NONE page"),
+        (8, "a shared page with a host source"),
+    ] {
+        assert_eq!(child(child_l3, index), armed(page(index)), "{what}");
+    }
     assert_eq!(child(child_l3, 5), armed(page(5)), "past every mapping");
     assert_eq!(child(child_l2, 2), 0, "an untouched private block");
     assert_eq!(
@@ -950,19 +926,11 @@ fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
         armed_block(3 << SHIFTS[2]),
         "a private block that may hold the parent's bytes"
     );
-    let split = child(child_l2, 1);
-    assert!(Aarch64Mmu::is_table(split, 2), "{split:#x}");
-    let split_l3 = offset(split) as usize;
-    for index in 0..512 {
-        let original = Aarch64Mmu::split(armed_block(block_va), 2, index as usize).unwrap();
-        let expected = if index == 1 {
-            original | VALID
-        } else {
-            original
-        };
-        assert_eq!(child(split_l3, index), expected, "split page {index}");
-    }
-    assert!(Aarch64Mmu::is_absent_unowned(child(split_l3, 0)));
+    assert_eq!(
+        child(child_l2, 1),
+        armed_block(block_va),
+        "a block over several mappings"
+    );
 }
 
 #[test]

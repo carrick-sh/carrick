@@ -21,7 +21,7 @@
 //! - Per-process identity page: offset `0x1E_4000`, span `0x4000` (16 KiB / 4 pages)
 
 use crate::aarch64::LeafAccess;
-use crate::owner_mmu::{Aarch64Mmu, OwnerForkMmu, OwnerMmuRefusal, SharedLeafAccess};
+use crate::owner_mmu::{Aarch64Mmu, OwnerForkMmu, OwnerMmuRefusal};
 use carrick_guest_arch::{AnonymousDescriptorDecode, El1PrivateLeafState, FrameGpa, UserVa};
 
 /// Stage-1 translation virtual address bits configured by TCR_EL1 (T0SZ=16).
@@ -158,18 +158,6 @@ impl OwnerForkMmu for Aarch64Mmu {
 
     fn is_reservation_placeholder(word: u64) -> bool {
         crate::aarch64::terminal_descriptor_is_reservation_placeholder(word)
-    }
-
-    fn share_absent(word: u64, access: SharedLeafAccess) -> Option<u64> {
-        if !Self::is_absent_unowned(word) || Self::is_reservation_placeholder(word) {
-            return None;
-        }
-        crate::aarch64::publish_absent_shared_terminal(
-            word,
-            access.read,
-            access.write,
-            access.execute,
-        )
     }
 
     fn is_owned_resident(word: u64) -> bool {
