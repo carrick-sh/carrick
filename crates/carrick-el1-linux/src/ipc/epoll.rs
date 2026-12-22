@@ -334,7 +334,7 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
                 release_pin(sched, OfdPin::from_raw(op.pin), region);
                 return leave(sched, IpcLeave::EpollHostItems, IpcServed::Forward);
             }
-            Report::Busy => {
+            Report::Refused => {
                 release_pin(sched, OfdPin::from_raw(op.pin), region);
                 return leave(sched, IpcLeave::ObjectBusy, IpcServed::Forward);
             }
@@ -638,8 +638,8 @@ enum Report {
     WaitForRelease(ObjectWaitKey, ObjectStateSnapshot),
     /// The set holds host items, which only the host harvests.
     HostItems,
-    /// The object could not be locked.
-    Busy,
+    /// The harvest was refused ([`Harvest::Refused`]); only the host can run it.
+    Refused,
     /// The buffer refused this many events. Each is queued again, so a later
     /// harvest reports it exactly once (Linux re-queues on a failed copy).
     CopyRefused(usize),
@@ -672,7 +672,7 @@ fn report<E: IpcExecution, U: UserCopy>(
     ) {
         Harvest::Ready(harvest) => harvest,
         Harvest::WaitForRelease(key, observed) => return Report::WaitForRelease(key, observed),
-        Harvest::Refused => return Report::Busy,
+        Harvest::Refused => return Report::Refused,
     };
     let taken = &taken[..harvest.reported];
     if harvest.host_items != 0 {

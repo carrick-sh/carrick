@@ -6,7 +6,9 @@ use super::anonymous;
 use crate::exec_successor::{X86ExecMachine, X86ExecSuccessor};
 use crate::rust_alloc::{boxed::Box, sync::Arc, vec::Vec};
 use carrick_core::mm::fork::{ForkCensus, ForkScratch, census_table};
-use carrick_core::mm::transaction::{ClosedChildSpace, MmPortal, OwnerVenue};
+use carrick_core::mm::transaction::{
+    ClosedChildSpace, HeldWrite, MmPortal, OwnerVenue, Supply, UserAccess,
+};
 use carrick_el1::isa::x86::context::scheduler::WakeCpu;
 use carrick_el1::memory::reservations::{
     X86Cpl0ReservationGeometry, X86Cpl0Zone, shared_x86_cpl0_guest,
@@ -1268,30 +1270,32 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         }
     }
 
-    fn write_owned_output(
+    fn access_owned(
         &mut self,
         mm: &Mm,
-        request: carrick_core::mm::transaction::CopyoutRequest,
-        write: carrick_core::mm::transaction::HeldWrite<'_>,
+        address: UserVa,
+        len: carrick_guest_arch::GuestLen,
+        access: UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
-        self.write_owned(
-            mm,
-            request,
-            write,
-            carrick_core::mm::transaction::Supply::Selects,
-        )
-    }
-    fn prepare_owned_read(
-        &mut self,
-        mm: &Mm,
-        request: carrick_core::user_copy::GuestCopyRequest,
-    ) -> Result<(), NativeProcessError> {
-        self.access_user_target(
-            mm,
-            request.address,
-            request.len,
-            carrick_core::mm::transaction::UserAccess::PrepareRead,
-        )
+        #[cfg(feature = "test-support")]
+        let answer = if let UserAccess::Write(HeldWrite::Bytes(bytes), _) = access {
+            if crate::test_support::take_owned_copy_busy(true) {
+                return Err(NativeProcessError::Busy);
+            }
+            Some((bytes, crate::test_support::begin_owned_copy()))
+        } else {
+            None
+        };
+        let done = self.access_user_target(mm, address, len, access);
+        #[cfg(feature = "test-support")]
+        if let Some((bytes, rerun)) = answer {
+            if done.is_ok() {
+                crate::test_support::hold_armed_owned_publication(bytes);
+            } else {
+                crate::test_support::abort_owned_copy(rerun);
+            }
+        }
+        done
     }
     fn service_mm_handle(&self, mm: &Mm) -> Result<carrick_core_abi::El1MmHandle, NativeFailure> {
         portal()?
@@ -1641,14 +1645,11 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         address: UserVa,
         bytes: &[u8],
     ) -> Result<(), NativeProcessError> {
-        self.write_owned(
+        self.access_owned(
             mm,
-            carrick_core::mm::transaction::CopyoutRequest {
-                address,
-                len: carrick_guest_arch::GuestLen::new(bytes.len() as u64),
-            },
-            carrick_core::mm::transaction::HeldWrite::Bytes(bytes),
-            carrick_core::mm::transaction::Supply::Refuses,
+            address,
+            carrick_guest_arch::GuestLen::new(bytes.len() as u64),
+            UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
         )
     }
     fn copy_signal_frame_bytes(

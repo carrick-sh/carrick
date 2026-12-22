@@ -1909,18 +1909,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // A refused output (a thread exit's clear-child-tid word, #2359) is
         // prepared for the access its rerun needs: a page made only
         // readable would refuse the same write again.
-        let prepared = if request.access == carrick_guest_arch::Access::Write {
-            self.service.write_owned_output(
-                &mm,
-                carrick_core::mm::transaction::CopyoutRequest {
-                    address: request.address,
-                    len: request.len,
-                },
-                carrick_core::mm::transaction::HeldWrite::Prepare,
-            )
+        use carrick_core::mm::transaction::{HeldWrite, Supply, UserAccess};
+        let access = if request.access == carrick_guest_arch::Access::Write {
+            UserAccess::Write(HeldWrite::Prepare, Supply::Selects)
         } else {
-            self.service.prepare_owned_read(&mm, request)
+            UserAccess::PrepareRead
         };
+        let prepared = self
+            .service
+            .access_owned(&mm, request.address, request.len, access);
         let (operation, sequence, wait) = match prepared {
             Ok(()) => return Ok(LifecycleOutcome::Redispatch),
             Err(NativeProcessError::Fault) => {

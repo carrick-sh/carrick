@@ -3357,25 +3357,14 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
         )
     }
-    fn write_owned_output(
+    fn access_owned(
         &mut self,
         mm: &Self::Mm,
-        request: carrick_core::mm::transaction::CopyoutRequest,
-        write: HeldWrite<'_>,
+        address: UserVa,
+        len: carrick_guest_arch::GuestLen,
+        access: UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
-        self.access_user_target(
-            mm,
-            request.address,
-            request.len,
-            UserAccess::Write(write, Supply::Selects),
-        )
-    }
-    fn prepare_owned_read(
-        &mut self,
-        mm: &Self::Mm,
-        request: carrick_core::user_copy::GuestCopyRequest,
-    ) -> Result<(), NativeProcessError> {
-        self.access_user_target(mm, request.address, request.len, UserAccess::PrepareRead)
+        self.access_user_target(mm, address, len, access)
     }
     fn copyout_fault(
         &self,

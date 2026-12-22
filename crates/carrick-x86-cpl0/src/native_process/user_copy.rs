@@ -1,8 +1,8 @@
 //! Native process user-copy mechanics.
 use super::*;
 use carrick_core::mm::transaction::{
-    CopyoutRequest, HeldWrite, SelectionVenues, Supply, UserAccess, UserWriteError,
-    UserWriteTarget, UserWriteVenue, VenueRefusal,
+    HeldWrite, SelectionVenues, Supply, UserAccess, UserWriteError, UserWriteTarget,
+    UserWriteVenue, VenueRefusal,
 };
 use carrick_el1_abi::KernelFaultVenues;
 
@@ -168,40 +168,6 @@ impl Service {
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
             UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
         )
-    }
-
-    /// An owned answer's write, for the caller that retains the answer.
-    pub(super) fn write_owned(
-        &mut self,
-        mm: &Mm,
-        request: CopyoutRequest,
-        write: HeldWrite<'_>,
-        supply: Supply,
-    ) -> Result<(), NativeProcessError> {
-        #[cfg(feature = "test-support")]
-        let answer = if let HeldWrite::Bytes(bytes) = write {
-            if crate::test_support::take_owned_copy_busy(true) {
-                return Err(NativeProcessError::Busy);
-            }
-            Some((bytes, crate::test_support::begin_owned_copy()))
-        } else {
-            None
-        };
-        let written = self.access_user_target(
-            mm,
-            request.address,
-            request.len,
-            UserAccess::Write(write, supply),
-        );
-        #[cfg(feature = "test-support")]
-        if let Some((bytes, rerun)) = answer {
-            if written.is_ok() {
-                crate::test_support::hold_armed_owned_publication(bytes);
-            } else {
-                crate::test_support::abort_owned_copy(rerun);
-            }
-        }
-        written
     }
 
     pub(super) fn access_user_target(

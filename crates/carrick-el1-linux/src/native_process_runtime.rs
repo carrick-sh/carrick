@@ -2004,9 +2004,9 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         self.copy_signal_bytes(mm, address, bytes)
     }
     /// Whether the memory owner can write or prepare `mm`'s user memory at
-    /// all ([`Self::copy_owned_bytes`], [`Self::write_owned_output`],
-    /// [`Self::prepare_owned_read`]). A copy the owner cannot reach has no
-    /// one to wait for: the refusal where it was tried is the answer.
+    /// all ([`Self::copy_owned_bytes`], [`Self::access_owned`]). A copy the
+    /// owner cannot reach has no one to wait for: the refusal where it was
+    /// tried is the answer.
     fn owner_reaches(&self, _mm: &Self::Mm) -> bool {
         true
     }
@@ -2026,23 +2026,17 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     }
     /// Hook invoked once an owner-wait suspension has enrolled and parked.
     fn note_owner_wait_parked(&mut self) {}
-    /// Write `request` for a caller that can run the fault service: `write`
-    /// happens under the hold that made its pages writable, and a page with
-    /// no frame yet answers [`NativeProcessError::SupplySelected`], whose
-    /// fault the caller then runs ([`Self::copyout_fault`]). Nothing of a
-    /// refused hold was copied.
-    fn write_owned_output(
+    /// Have the memory's owner do `access`. A write happens under the hold
+    /// that made its pages writable. For a caller that can run the fault
+    /// service, a page with no frame yet answers
+    /// [`NativeProcessError::SupplySelected`], whose fault the caller then
+    /// runs ([`Self::copyout_fault`]). Nothing of a refused hold was copied.
+    fn access_owned(
         &mut self,
         _mm: &Self::Mm,
-        _request: carrick_core::mm::transaction::CopyoutRequest,
-        _write: carrick_core::mm::transaction::HeldWrite<'_>,
-    ) -> Result<(), NativeProcessError> {
-        Err(NativeProcessError::Unsupported)
-    }
-    fn prepare_owned_read(
-        &mut self,
-        _mm: &Self::Mm,
-        _request: carrick_core::user_copy::GuestCopyRequest,
+        _address: UserVa,
+        _len: carrick_guest_arch::GuestLen,
+        _access: carrick_core::mm::transaction::UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
         Err(NativeProcessError::Unsupported)
     }
@@ -9355,7 +9349,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .resources()
             .mm
             .clone();
-        self.service.write_owned_output(&mm, request, write)
+        self.service.access_owned(
+            &mm,
+            request.address,
+            request.len,
+            carrick_core::mm::transaction::UserAccess::Write(
+                write,
+                carrick_core::mm::transaction::Supply::Selects,
+            ),
+        )
     }
     fn copy_owner_frame(
         &mut self,

@@ -1409,18 +1409,20 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
             })
         }
 
-        fn prepare_owned_read(
+        fn access_owned(
             &mut self,
             _: &Self::Mm,
-            request: carrick_core::user_copy::GuestCopyRequest,
+            address: UserVa,
+            len: carrick_guest_arch::GuestLen,
+            access: carrick_core::mm::transaction::UserAccess<'_>,
         ) -> Result<(), NativeProcessError> {
             // Deliberately unreadable timeout and atomic-word inputs must
             // reach their exact-MM owner.
+            assert!(matches!((address.raw(), len.raw()), (1, 16) | (0x2000, 4)));
             assert!(matches!(
-                (request.address.raw(), request.len.raw()),
-                (1, 16) | (0x2000, 4)
+                access,
+                carrick_core::mm::transaction::UserAccess::PrepareRead
             ));
-            assert_eq!(request.access, carrick_guest_arch::Access::Read);
             if self.prepare_synchronously {
                 Ok(())
             } else {
