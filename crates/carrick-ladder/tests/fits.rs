@@ -50,6 +50,7 @@ mod kvm {
     impl Backend for Kvm {
         type Cpu = KvmCpu;
         type Options = KvmOptions;
+        const ELF_MACHINE: u32 = 62;
         fn create(
             cfg: &VmConfig,
             _: KvmOptions,
@@ -126,6 +127,7 @@ mod hvf {
     impl Backend for Hvf {
         type Cpu = HvfCpu;
         type Options = ();
+        const ELF_MACHINE: u32 = 183;
         fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Hvf, HostFacts), CreateError> {
             todo!("hv_vm_create, hv_gic_create. platform: distributor, redistributors, first SPI")
         }

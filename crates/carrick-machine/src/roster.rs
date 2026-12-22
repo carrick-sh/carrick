@@ -124,8 +124,9 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller, and the
-/// other CPUs don't wait for this one.
+/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller: while
+/// running, the other CPUs keep running (nobody tells them to stop), and the panicking CPU is
+/// dropped while the others run. The other CPUs don't wait for it at teardown.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,

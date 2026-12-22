@@ -21,6 +21,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     type Cpu: Cpu;
     /// What only this backend needs.
     type Options;
+    /// The ELF `e_machine` number that this backend's guests use (e.g. 62 for x86-64, 183 for arm64).
+    const ELF_MACHINE: u32;
 
     fn create(
         cfg: &VmConfig,
