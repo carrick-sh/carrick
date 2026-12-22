@@ -4546,7 +4546,7 @@ fn a_read_of_an_empty_duplicated_stdin_waits_for_readiness() {
             0,
         )
     };
-    for (call, number, target) in [("read", 63, BUFFER), ("readv", 65, IOVEC)] {
+    for (call, nr, target) in [("read", 63, BUFFER), ("readv", 65, IOVEC)] {
         let mut host_fds = [-1; 2];
         assert_eq!(unsafe { libc::pipe(host_fds.as_mut_ptr()) }, 0);
         let [host_read, host_write] = host_fds;
@@ -4564,7 +4564,7 @@ fn a_read_of_an_empty_duplicated_stdin_waits_for_readiness() {
             dispatcher
                 .dispatch(
                     &dispatcher.capture_one_task_context().unwrap(),
-                    SyscallRequest::new(number, SyscallArgs::from(args)),
+                    SyscallRequest::new(nr, SyscallArgs::from(args)),
                     &mut memory,
                     &reporter,
                 )
