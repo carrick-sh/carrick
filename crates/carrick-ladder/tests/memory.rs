@@ -87,6 +87,10 @@ fn control_written_after_it_was_freed() {
     );
 }
 #[test]
+fn a_frame_that_claims_to_be_free() {
+    passes("a_frame_that_claims_to_be_free", 200);
+}
+#[test]
 fn stacks_are_reused() {
     passes("stacks_are_reused", 5_000);
 }
@@ -103,4 +107,8 @@ fn the_last_ref_ends_at_a_drain_point() {
 #[test]
 fn collections_keep_what_they_hold() {
     passes("collections_keep_what_they_hold", 20);
+}
+#[test]
+fn an_empty_space_gives_back_its_root() {
+    passes("an_empty_space_gives_back_its_root", 20_000);
 }

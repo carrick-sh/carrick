@@ -1,17 +1,18 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
 use crate::start::Cx;
-use carrick_arch::{Arch, KernelStack, PAGE};
+use carrick_arch::{Arch, Frame, KernelStack, PAGE};
 use carrick_ladder::{
     kernels::MEMORY,
     one_each::{Cpu, OneEach},
 };
 use carrick_mem::{
-    Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Sys, Vacant, as_dyn,
+    Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
 };
 use carrick_sync::{At, Drain, Keep, Law, Level, Locked, ObjectL};
 use carrick_wire::Count;
 use core::{
-    ptr::{self, NonNull, null_mut},
+    array,
+    ptr::{self, null_mut},
     slice,
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
@@ -24,10 +25,12 @@ pub fn run(cx: &mut Cx) {
     match test {
         "freed_frames_are_never_read" => freed_frames_are_never_read(cx),
         "control_written_after_it_was_freed" => control_written_after_it_was_freed(cx),
+        "a_frame_that_claims_to_be_free" => a_frame_that_claims_to_be_free(cx),
         "stacks_are_reused" => stacks_are_reused(cx),
         "neighbouring_frames_or_no_memory" => neighbouring_frames_or_no_memory(cx),
         "the_last_ref_ends_at_a_drain_point" => the_last_ref_ends_at_a_drain_point(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
+        "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
         other => panic!("{other} isn't in this kernel file"),
     }
 }
@@ -40,6 +43,25 @@ fn out(what: Count, back: Count) -> u64 {
     counts[what as usize] - counts[back as usize]
 }
 
+/// How many frames can still be had, one by one, beside the 64 for this list of them. All are written
+/// to. For one CPU at a time.
+fn free_frames(cx: &mut Cx) -> usize {
+    cx.drain();
+    let mut all = Array::<Counted<OneEach>, OneEach>::new();
+    all.reserve(&mut cx.at, 1 << 15)
+        .expect("room for all of them");
+    while let Ok(frame) = memory().frames.take(&mut cx.at) {
+        words(&frame).fill(u64::MAX);
+        all.push(frame).ok().expect("there aren't that many")
+    }
+    let refused = long(cx, 2).is_err();
+    assert!(refused, "every frame was out");
+    let n = all.len();
+    drop(all);
+    cx.drain();
+    n
+}
+
 /// The words of a frame that this CPU has to itself.
 fn words(frame: &Counted<OneEach>) -> &mut [u64] {
     // SAFETY: its only count is the caller's, and nothing maps it.
@@ -48,15 +70,23 @@ fn words(frame: &Counted<OneEach>) -> &mut [u64] {
 /// Every frame comes as zeros, though many had something else before. And while a CPU has one, nobody
 /// else writes there.
 fn freed_frames_are_never_read(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        // From here on, no frame is new. And none is missing, but for the table's.
+        let given = (cx.free.end.0 - cx.free.start.0) as usize;
+        let table = given.div_ceil(1 + PAGE / 4);
+        assert_eq!(free_frames(cx) + 64, given - table);
+    }
+    cx.meet();
     let mut held: [Option<(Counted<OneEach>, u64)>; 8] = [const { None }; 8];
     for round in 0..cx.rounds() {
         let slot = cx.below(held.len());
         if let Some((frame, mark)) = held[slot].take() {
-            assert!(
-                words(&frame).iter().all(|&w| w == mark),
-                "somebody else wrote there"
-            );
+            // One count is enough to keep it.
+            let other = frame.clone();
             drop(frame);
+            cx.drain();
+            let same = words(&other).iter().all(|&w| w == mark);
+            assert!(same, "somebody else wrote there");
         }
         // Some wait for the next drain point, and others don't.
         if cx.below(4) != 0 {
@@ -72,7 +102,6 @@ fn freed_frames_are_never_read(cx: &mut Cx) {
         );
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
         words(&frame).fill(mark);
-        cx.shared.out[1].fetch_max(frame.frame().0, Relaxed);
         held[slot] = Some((frame, mark));
         cx.round_done();
     }
@@ -84,19 +113,6 @@ fn freed_frames_are_never_read(cx: &mut Cx) {
         0,
         "frames were left behind"
     );
-    // Few places, so nearly all of them were used before.
-    let highest = cx.shared.out[1].load(Relaxed) - memory_starts_at(cx);
-    let takes = u64::from(cx.rounds()) * u64::from(cx.cpus);
-    assert!(
-        highest * 10 < takes,
-        "{takes} takes went as far as frame {highest}"
-    );
-}
-/// The first frame that anybody can have, or one shortly after it.
-fn memory_starts_at(cx: &Cx) -> u64 {
-    let page = NonNull::from(cx.shared).addr().get();
-    let zero = Cpu::window(carrick_arch::Frame(0)).addr().get();
-    ((page - zero) / PAGE) as u64
 }
 
 /// The allocator itself finds out who writes to a frame after it's free.
@@ -108,6 +124,66 @@ fn control_written_after_it_was_freed(cx: &mut Cx) {
     // SAFETY: none. That's the mistake.
     unsafe { place.add(cx.below(PAGE / 8)).write(7) };
     let _again = memory().frames.take(&mut cx.at);
+}
+
+/// A program can write anything in its page, also what a free one looks like. When its neighbour comes
+/// back, the two mustn't join: only the table says what is free.
+fn a_frame_that_claims_to_be_free(cx: &mut Cx) {
+    for _ in 0..cx.rounds() {
+        // One CPU at a time, so that it gets neighbours.
+        for turn in 0..cx.cpus {
+            if turn == cx.cpu.0 {
+                claim_to_be_free(cx)
+            }
+            cx.meet()
+        }
+        cx.round_done()
+    }
+}
+fn claim_to_be_free(cx: &mut Cx) {
+    let mut take = || memory().frames.take(&mut cx.at).ok();
+    let mut held: [_; 32] = array::from_fn(|_| take());
+    let numbers = held
+        .each_ref()
+        .map(|f| f.as_ref().expect("a frame").frame().0);
+    // Two that would join if both were free.
+    let halves = |&(a, b): &(usize, usize)| numbers[a] ^ 1 == numbers[b];
+    let all = (0..32).flat_map(|a| (0..32).map(move |b| (a, b)));
+    let mut pairs = all.filter(halves);
+    let ((free, copy), (goes, claims)) = (pairs.next().expect("two"), pairs.nth(1).expect("four"));
+
+    // What a free frame looks like, because it is one.
+    let model = Cpu::window(Frame(numbers[free])).cast::<[u64; PAGE / 8]>();
+    held[free] = None;
+    cx.drain();
+    // SAFETY: nobody else takes memory now, so nobody changes it.
+    let model = unsafe { model.as_ref() };
+    assert!(
+        model.iter().any(|&w| w != 0),
+        "a free frame has its link, at least"
+    );
+    for to in [copy, claims] {
+        words(held[to].as_ref().expect("ours")).copy_from_slice(model)
+    }
+    held[goes] = None;
+    cx.drain();
+
+    // If they had joined, two would have the one that claims.
+    let runs: [_; 8] = array::from_fn(|_| long(cx, 2).expect("room"));
+    let [copy, same] = [copy, claims].map(|i| words(held[i].as_ref().expect("ours")));
+    let same = copy == same;
+    let claims = Cpu::window(Frame(numbers[claims])).cast::<u64>();
+    for mut run in runs {
+        while run.push(1).is_ok() {}
+        let run = run.as_ptr_range();
+        assert!(
+            !run.contains(&claims.as_ptr().cast_const()),
+            "it was given out twice"
+        );
+    }
+    assert!(same, "somebody wrote to a frame that is out");
+    drop(held);
+    cx.drain()
 }
 
 /// There are never more stacks than were out at once, and no two threads have the same one.
@@ -124,6 +200,16 @@ fn stacks_are_reused(cx: &mut Cx) {
         let new = words(&first).iter().all(|&w| w == KernelStack::UNUSED);
         assert!(new, "a new stack isn't filled");
         memory().stacks.give(&mut cx.at.lend(), first);
+        // Four frames for each new one. The first page table covers these too.
+        let before = free_frames(cx);
+        let some: [_; HELD] = array::from_fn(|_| memory().stacks.take(&mut cx.at));
+        for stack in some {
+            memory()
+                .stacks
+                .give(&mut cx.at.lend(), stack.expect("a stack"))
+        }
+        let took = before - free_frames(cx);
+        assert_eq!(took, (HELD - 1) * KernelStack::PAGES, "frames got lost");
     }
     cx.meet();
     let most = HELD * cx.cpus as usize;
@@ -175,9 +261,48 @@ fn how_many(cx: &mut Cx) -> usize {
     cx.drain();
     n
 }
+/// Near the end of RAM, a run is free, but only its first frame was ever used. It counts as one run.
+fn half_new(cx: &mut Cx) {
+    let mut long_ones = Array::<Long, OneEach>::new();
+    long_ones.reserve(&mut cx.at, 64).expect("room");
+    let mut singles = Array::<Counted<OneEach>, OneEach>::new();
+    singles.reserve(&mut cx.at, 1024).expect("room");
+    // Up to the last place that has no room for a long one.
+    let end = Cpu::window(cx.free.end).cast::<u64>().as_ptr().cast_const();
+    let last = loop {
+        let run = long(cx, LONGEST).expect("room");
+        let last = run.as_ptr().wrapping_add(LONGEST * PAGE / 8);
+        long_ones.push(run).ok().expect("room");
+        if last.wrapping_add(LONGEST * PAGE / 8) > end {
+            break last;
+        }
+    };
+    // Whatever is free before that, and then the first one there.
+    loop {
+        let frame = memory().frames.take(&mut cx.at).expect("room");
+        if Cpu::window(frame.frame())
+            .cast::<u64>()
+            .as_ptr()
+            .cast_const()
+            == last
+        {
+            break;
+        }
+        singles.push(frame).ok().expect("room")
+    }
+    cx.drain();
+    let run = long(cx, LONGEST / 2).expect("half of a long one is free");
+    assert_eq!(run.as_ptr(), last);
+    drop((run, singles, long_ones));
+    cx.drain()
+}
 /// Runs of any length, aligned to their size, that never overlap. When there's none that long, it's
 /// `NoMemory`. And what comes back joins up again.
 fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        half_new(cx)
+    }
+    cx.meet();
     let mut held: [Option<(Long, u64)>; 6] = [const { None }; 6];
     for round in 0..cx.rounds() {
         let slot = cx.below(held.len());
@@ -222,17 +347,8 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
         cx.shared.out[3].store(first as u64, Relaxed);
         for _ in 0..4 {
             // Every single frame, and then all of them back, in another order.
-            let mut singles = Array::<Counted<OneEach>, OneEach>::new();
-            singles
-                .reserve(&mut cx.at, 1 << 15)
-                .expect("room for all of them");
-            while let Ok(frame) = memory().frames.take(&mut cx.at) {
-                singles.push(frame).ok().expect("there aren't that many")
-            }
-            assert!(long(cx, 2).is_err(), "every frame was out");
-            cx.shared.out[4].store(singles.len() as u64, Relaxed);
-            drop(singles);
-            cx.drain();
+            let singles = free_frames(cx);
+            cx.shared.out[4].store(singles as u64, Relaxed);
             assert_eq!(how_many(cx), first, "what came back didn't join up again");
         }
     }
@@ -309,10 +425,9 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
             shelf().with(&mut cx.at, |shelf, _| shelf.whole = Some(whole));
         }
         cx.meet();
-        // Everybody has one, through its trait or as a raw pointer, and the shelf has none.
-        let mine = shelf()
-            .with(&mut cx.at, |shelf, _| shelf.whole.clone())
-            .expect("it's there");
+        // Everybody has one, and the shelf has none.
+        let mine = shelf().with(&mut cx.at, |shelf, _| shelf.whole.clone());
+        let mine = mine.expect("it's there");
         cx.meet();
         if cx.cpu.0 == 0 {
             let last = shelf().with(&mut cx.at, |shelf, _| shelf.whole.take());
@@ -320,20 +435,30 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
         }
         // SAFETY: straight back, once.
         let mine = unsafe { Ref::from_raw(mine.into_raw()) };
-        assert_eq!(mine.number(), u64::from(round) + 1);
-        cx.meet();
-        assert_eq!(POOL.live(), 1);
-        // Under a lock that its end takes too.
-        shelf().with(&mut cx.at, |shelf, _| {
-            let mine: Ref<dyn Numbered> = as_dyn!(mine, dyn Numbered);
-            assert_eq!(mine.number(), u64::from(round) + 1, "it ended too early");
-            drop(mine);
-            assert_eq!(shelf.ended, round, "it ended under the lock");
-        });
-        cx.meet();
-        assert_eq!(ENDED.load(SeqCst), round, "it ended before a drain point");
-        cx.meet();
         cx.drain();
+        cx.meet();
+        assert_eq!((mine.number(), POOL.live()), (u64::from(round) + 1, 1));
+        cx.meet();
+        if round % 2 == 0 {
+            // All at once.
+            drop_under_the_lock(cx, mine, round);
+            cx.meet();
+            assert_eq!(ENDED.load(SeqCst), round, "it ended before a drain point");
+            cx.meet();
+            cx.drain();
+        } else {
+            // One after the other. Those that still have one keep it.
+            let mut mine = Some(mine);
+            for turn in 0..cx.cpus {
+                if turn == cx.cpu.0 {
+                    drop_under_the_lock(cx, mine.take().expect("mine"), round);
+                    cx.drain();
+                    let left = turn + 1 < cx.cpus;
+                    assert_eq!(POOL.live(), usize::from(left), "after {turn} let go");
+                }
+                cx.meet();
+            }
+        }
         cx.meet();
         assert_eq!(
             (LASTS.load(SeqCst), ENDED.load(SeqCst)),
@@ -346,6 +471,16 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
     }
     cx.meet();
     assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+}
+
+/// Its end takes the same lock.
+fn drop_under_the_lock(cx: &mut Cx, mine: Ref<Whole>, round: u32) {
+    shelf().with(&mut cx.at, |shelf, _| {
+        let mine: Ref<dyn Numbered> = as_dyn!(mine, dyn Numbered);
+        assert_eq!(mine.number(), u64::from(round) + 1, "it ended too early");
+        drop(mine);
+        assert_eq!(shelf.ended, round, "it ended under the lock");
+    })
 }
 
 /// A value that shows when it's lost, or dropped twice.
@@ -362,72 +497,17 @@ impl Drop for Tally<'_> {
     }
 }
 fn collections_keep_what_they_hold(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        hold_things(cx);
+        let before = free_frames(cx);
+        for _ in 0..4 {
+            hold_things(cx)
+        }
+        assert_eq!(free_frames(cx), before, "each time takes more memory");
+    }
+    cx.meet();
     for _ in 0..cx.rounds() {
-        let all = AtomicU64::new(0);
-        // An array grows from nothing to more than a page, and nothing moves or gets lost.
-        let mut array = Array::<Tally<'_>, OneEach>::new();
-        assert!(
-            array.push(Tally::new(1, &all)).is_err(),
-            "there's no room yet"
-        );
-        for n in 0..600 {
-            if array.push(Tally::new(n, &all)).is_err() {
-                array.reserve(&mut cx.at, 1).expect("room");
-                assert!(
-                    array.push(Tally::new(n, &all)).is_ok(),
-                    "`reserve` made room"
-                );
-            }
-        }
-        assert!(array.iter().map(|t| t.0).eq(0..600));
-        assert_eq!(array.pop().map(|t| t.0), Some(599));
-        assert_eq!(all.load(Relaxed), (0..599).sum());
-        drop(array);
-        assert_eq!(all.load(Relaxed), 0);
-
-        // In order, which would make a tree without balance as deep as it's long, and overflow this
-        // stack. Then by chance, beside a list that can't be wrong.
-        const KEYS: usize = 2000;
-        let mut map = Map::<usize, Tally<'_>, OneEach>::new();
-        for key in 0..KEYS {
-            let room = Vacant::new(&mut cx.at).expect("room");
-            assert!(
-                map.insert(room, key, Tally::new(key as u64, &all))
-                    .is_none()
-            );
-        }
-        let mut there = [true; KEYS];
-        for _ in 0..KEYS {
-            let key = cx.below(KEYS);
-            if cx.below(3) == 0 {
-                let room = Vacant::new(&mut cx.at).expect("room");
-                let old = map.insert(room, key, Tally::new(key as u64, &all));
-                assert_eq!(old.is_some(), there[key]);
-                there[key] = true;
-            } else {
-                let old = map.remove(&key);
-                assert_eq!(old.map(|t| t.0), there[key].then_some(key as u64));
-                there[key] = false;
-            }
-        }
-        let sum = |there: &[bool]| (0..).zip(there).filter(|t| *t.1).map(|t| t.0).sum::<u64>();
-        assert_eq!(all.load(Relaxed), sum(&there));
-        for (key, &there) in there.iter().enumerate() {
-            assert_eq!(map.get(&key).map(|t| t.0), there.then_some(key as u64));
-        }
-        drop(map);
-        assert_eq!(all.load(Relaxed), 0);
-
-        // Bytes around every change of size, and memory that is kept, which starts as zeros.
-        let mut from = [0; 9000];
-        for byte in &mut from {
-            *byte = cx.below(256) as u8
-        }
-        for len in [0, 1, 63, 64, 65, 4095, 4096, 4097, 9000] {
-            let bytes = Bytes::<OneEach>::new(&mut cx.at, &from[..len]).expect("room");
-            assert_eq!(bytes[..], from[..len]);
-        }
-        cx.drain();
+        hold_things(cx);
         cx.round_done();
     }
     let zeros = memory()
@@ -436,4 +516,118 @@ fn collections_keep_what_they_hold(cx: &mut Cx) {
     assert!(zeros.len() == 300 && zeros.iter().all(|w| w.load(Relaxed) == 0));
     cx.meet();
     assert_eq!(out(Count::FrameOut, Count::FrameBack), 0);
+}
+fn hold_things(cx: &mut Cx) {
+    let all = AtomicU64::new(0);
+    // An array grows from nothing to more than a page, and nothing moves or gets lost.
+    let mut array = Array::<Tally<'_>, OneEach>::new();
+    assert!(
+        array.push(Tally::new(1, &all)).is_err(),
+        "there's no room yet"
+    );
+    for n in 0..600 {
+        if array.push(Tally::new(n, &all)).is_err() {
+            array.reserve(&mut cx.at, 1).expect("room");
+            assert!(
+                array.push(Tally::new(n, &all)).is_ok(),
+                "`reserve` made room"
+            );
+        }
+    }
+    assert!(array.iter().map(|t| t.0).eq(0..600));
+    assert_eq!(array.pop().map(|t| t.0), Some(599));
+    assert_eq!(all.load(Relaxed), (0..599).sum());
+    drop(array);
+    assert_eq!(all.load(Relaxed), 0);
+
+    // In order, which would make a tree without balance as deep as it's long, and overflow this
+    // stack. Then by chance, beside a list that can't be wrong.
+    const KEYS: usize = 2000;
+    let mut map = Map::<usize, Tally<'_>, OneEach>::new();
+    for key in 0..KEYS {
+        let room = Vacant::new(&mut cx.at).expect("room");
+        assert!(
+            map.insert(room, key, Tally::new(key as u64, &all))
+                .is_none()
+        );
+    }
+    let mut there = [true; KEYS];
+    for _ in 0..KEYS {
+        let key = cx.below(KEYS);
+        if cx.below(3) == 0 {
+            let room = Vacant::new(&mut cx.at).expect("room");
+            let old = map.insert(room, key, Tally::new(key as u64, &all));
+            assert_eq!(old.is_some(), there[key]);
+            there[key] = true;
+        } else {
+            let old = map.remove(&key);
+            assert_eq!(old.map(|t| t.0), there[key].then_some(key as u64));
+            there[key] = false;
+        }
+        // So the same memory is used again, however often a key goes and comes.
+        cx.drain();
+    }
+    let sum = |there: &[bool]| (0..).zip(there).filter(|t| *t.1).map(|t| t.0).sum::<u64>();
+    assert_eq!(all.load(Relaxed), sum(&there));
+    for (key, &there) in there.iter().enumerate() {
+        assert_eq!(map.get(&key).map(|t| t.0), there.then_some(key as u64));
+    }
+    drop(map);
+    assert_eq!(all.load(Relaxed), 0);
+    cx.drain();
+
+    // Bytes around every change of size, and memory that is kept, which starts as zeros.
+    let mut from = Array::<u8, OneEach>::new();
+    from.reserve(&mut cx.at, 9000).expect("room");
+    while from.push(cx.below(256) as u8).is_ok() {}
+    for len in [0, 1, 63, 64, 65, 4095, 4096, 4097, 9000] {
+        let bytes = Bytes::<OneEach>::new(&mut cx.at, &from[..len]).expect("room");
+        assert_eq!(bytes[..], from[..len]);
+    }
+    cx.drain();
+}
+
+/// Nothing is there, no CPU stays behind in a space that is gone, and its table comes back.
+fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
+    let mut byte = 0u8;
+    // SAFETY: into our own byte. The CPU refuses, because nothing is mapped.
+    let mut reads = |at: usize| unsafe { Cpu::copy_user(&raw mut byte, at as *const u8, 1) == 0 };
+    let new = |cx: &mut Cx| Space::<OneEach>::new(&mut cx.at).expect("room");
+    let mut spaces = [new(cx), new(cx)];
+    for round in 0..cx.rounds() {
+        // SAFETY: `spaces` keeps it until the next one is active.
+        unsafe { spaces[0].activate() };
+        assert_eq!(Cpu::cpu().space(), ptr::from_ref(&*spaces[0]).cast());
+        assert!(
+            !reads(PAGE * cx.below(1 << 20)),
+            "an empty space has a page"
+        );
+        if round % 8 == 7 {
+            Space::<OneEach>::deactivate();
+            assert!(Cpu::cpu().space().is_null());
+            spaces[0] = new(cx);
+        }
+        // This one isn't active any more, or never was.
+        spaces[1] = new(cx);
+        cx.drain();
+        // If a CPU still used the old table, it would now find this in it.
+        let frame = memory().frames.take(&mut cx.at).expect("a frame");
+        words(&frame).fill(u64::MAX);
+        assert!(
+            !reads(PAGE * cx.below(1 << 20)),
+            "an old table is still in use"
+        );
+        spaces.swap(0, 1);
+        cx.round_done();
+    }
+    Space::<OneEach>::deactivate();
+    drop(spaces);
+    cx.drain();
+    cx.meet();
+    assert_eq!(
+        out(Count::FrameOut, Count::FrameBack),
+        0,
+        "a table stayed behind"
+    );
+    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
 }

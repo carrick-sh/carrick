@@ -8,7 +8,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, must};
+use carrick_wire::{Count, check, must};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -290,7 +290,16 @@ fn first_of<K: Ord, V, S: Sys>(mut entry: Owned<K, V, S>) -> (Tree<K, V, S>, Own
 }
 /// One side may have become two higher than the other. Turns them until it isn't, and notes the
 /// height.
-fn level<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
+fn level<K, V, S: Sys>(entry: Owned<K, V, S>) -> Owned<K, V, S> {
+    let top = turn(entry);
+    if cfg!(debug_assertions) {
+        let (left, right) = (height(&top.left), height(&top.right));
+        let known = top.height == left.max(right) + 1;
+        check(known && left.abs_diff(right) <= 1, "a map isn't level");
+    }
+    top
+}
+fn turn<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     const HIGH: &str = "the higher side has an entry";
     let (left, right) = (height(&entry.left), height(&entry.right));
     entry.height = left.max(right) + 1;

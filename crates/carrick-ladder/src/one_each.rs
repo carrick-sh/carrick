@@ -23,6 +23,8 @@ use core::{
 };
 
 pub struct OneEach;
+/// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
+pub type Errands = fn(&mut At<'_, Drain>);
 
 struct OneCpu {
     list: DrainList,
@@ -33,13 +35,15 @@ struct OneCpu {
 struct All {
     ready: AtomicBool,
     memory: UnsafeCell<MaybeUninit<Memory<OneEach>>>,
+    drain: UnsafeCell<Errands>,
     cpus: [OneCpu; MAX_CPUS],
 }
-// SAFETY: CPU 0 writes `memory` before `ready`. Each CPU's list and clock are its own.
+// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list and clock are its own.
 unsafe impl Sync for All {}
 static ALL: All = All {
     ready: AtomicBool::new(false),
     memory: UnsafeCell::new(MaybeUninit::uninit()),
+    drain: UnsafeCell::new(own_errands),
     cpus: [const {
         OneCpu {
             list: DrainList::new(),
@@ -57,12 +61,12 @@ impl OneEach {
     /// # Safety
     /// Every CPU calls it once, before anything else, and holds nothing. `free` is as [`Memory::new`]
     /// wants it.
-    pub unsafe fn enter(free: Range<Gpa>) -> At<'static, Top> {
-        let cpu = here();
+    pub unsafe fn enter<'x>(cpu: CpuId, free: Range<Gpa>, drain: Errands) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
         unsafe {
-            (*cpu.clock.get()).write(Timers::new(Clock::new(Cpu::now())));
-            if Cpu::cpu().id == CpuId(0) {
+            (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
+            if cpu == CpuId(0) {
+                *ALL.drain.get() = drain;
                 (*ALL.memory.get()).write(Memory::new(free));
                 ALL.ready.store(true, Release);
             }
@@ -71,11 +75,6 @@ impl OneEach {
             }
             At::enter()
         }
-    }
-    /// A drain point: what this CPU still has to do for others.
-    pub fn errands(at: &mut At<'_, Drain>) {
-        // SAFETY: an errand gets a token that can't sleep.
-        unsafe { OneEach::drain_list(|list| list.run(at)) };
     }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
@@ -86,6 +85,17 @@ impl OneEach {
         };
         array::from_fn(|what| sum(what).sum())
     }
+}
+
+/// What this CPU still has to do for others.
+pub fn own_errands(at: &mut At<'_, Drain>) {
+    // SAFETY: an errand gets a token that can't sleep.
+    unsafe { OneEach::drain_list(|list| list.run(at)) };
+}
+/// A drain point.
+fn errands(at: &mut At<'_, Drain>) {
+    // SAFETY: nobody writes it after `ready`.
+    unsafe { (*ALL.drain.get())(at) }
 }
 
 impl Sys for OneEach {
@@ -110,13 +120,13 @@ unsafe impl Platform for OneEach {
         at: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
-        OneEach::errands(&mut at.lend());
+        errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
             while !seat.queued.swap(false, Acquire) {
                 Cpu::idle();
                 Cpu::cpu().pending.swap(0, SeqCst);
-                OneEach::errands(&mut at.lend());
+                errands(&mut at.lend());
             }
         }
     }

@@ -5,12 +5,13 @@ use carrick_bare::Shared;
 use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
-use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_ladder::one_each::{Cpu, OneEach, own_errands};
 use carrick_sync::{At, Top};
 use carrick_wire::{BootRecord, CrashRecord, ElfNote, PersonalityName};
 use core::{
     fmt::{self, Write},
     hint::spin_loop,
+    ops::Range,
     panic::PanicInfo,
     sync::atomic::{
         AtomicU32, AtomicU64,
@@ -24,6 +25,8 @@ pub struct Cx {
     pub cpu: CpuId,
     pub cpus: u32,
     pub shared: &'static Shared,
+    /// What the machine's memory was made of.
+    pub free: Range<Frame>,
     chance: u64,
 }
 impl Cx {
@@ -42,7 +45,7 @@ impl Cx {
     }
     /// What was dropped on this CPU is gone afterwards.
     pub fn drain(&mut self) {
-        OneEach::errands(&mut self.at.lend())
+        own_errands(&mut self.at.lend())
     }
     /// Returns once every CPU has come here as often as this one.
     pub fn meet(&self) {
@@ -66,12 +69,13 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     // SAFETY: the runner put it there before any CPU ran, and all its uses are atomic.
     let shared: &'static Shared = unsafe { Cpu::window(page).cast().as_ref() };
     // SAFETY: the first thing that every CPU does. Nobody has used what is free.
-    let at = unsafe { OneEach::enter(free) };
+    let at = unsafe { OneEach::enter(cpu, free.clone(), own_errands) };
     let mut cx = Cx {
         at,
         cpu,
         cpus: record.cpus,
         shared,
+        free: Frame(free.start.0 / PAGE as u64)..Frame(free.end.0 / PAGE as u64),
         chance: Cpu::now().0 << 8 | u64::from(cpu.0) | 1 << 63,
     };
     // Every CPU that the runner promised is here, so a missing one can't pass.

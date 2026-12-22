@@ -14,8 +14,10 @@ pub const MEMORY: &[TestSpec] = &[
         name: "control_written_after_it_was_freed",
         rule: TestRule::Fatal,
     },
+    each_cpu("a_frame_that_claims_to_be_free"),
     each_cpu("stacks_are_reused"),
     each_cpu("neighbouring_frames_or_no_memory"),
     each_cpu("the_last_ref_ends_at_a_drain_point"),
     each_cpu("collections_keep_what_they_hold"),
+    each_cpu("an_empty_space_gives_back_its_root"),
 ];

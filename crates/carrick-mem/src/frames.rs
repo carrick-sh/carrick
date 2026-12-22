@@ -41,7 +41,6 @@ pub struct Memory<S: Sys> {
     pub frames: Frames<S>,
     pub stacks: Stacks<S>,
     pub(crate) heap: Heap<S>,
-    #[expect(dead_code, reason = "`Space::new` isn't written yet")]
     pub(crate) spaces: Pool<Space<S>>,
     #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
