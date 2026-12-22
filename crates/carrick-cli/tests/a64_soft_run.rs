@@ -3387,9 +3387,10 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "",
     ]
     .join("\n");
+    let failed: Vec<_> = stderr.lines().filter(|l| l.starts_with("FAIL")).collect();
     assert!(
         status == Some(0) && stdout == expected,
-        "fork_untouched_anon: status={status:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+        "fork_untouched_anon: status={status:?} failed={failed:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         executor_entries(&record) > 0,
