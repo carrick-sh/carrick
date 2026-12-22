@@ -1512,7 +1512,7 @@ mod tests {
     fn gc_deletes_nothing_when_an_entry_cannot_be_read() {
         type Damage = fn(&Path);
         type Expected = fn(&EntryFault) -> bool;
-        let cases: [(&str, Damage, Expected); 6] = [
+        let cases: [(&str, Damage, Expected); 8] = [
             (
                 "no summary",
                 |dir| std::fs::remove_file(dir.join("carrick-image.json")).unwrap(),
@@ -1531,6 +1531,29 @@ mod tests {
                     std::fs::write(&path, text.replace("sha256:0b", "sha256:../0b")).unwrap();
                 },
                 |fault| matches!(fault, EntryFault::Digest { .. }),
+            ),
+            (
+                // The rest of the summary is valid, and there is no manifest.
+                "summary layer of another algorithm",
+                |dir| {
+                    let path = dir.join("carrick-image.json");
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, text.replace("sha256:0b", "sha25:0b")).unwrap();
+                    assert!(!dir.join("manifest.json").exists());
+                },
+                |fault| matches!(fault, EntryFault::Digest { digest, .. } if digest == "sha25:0b"),
+            ),
+            (
+                "manifest layer of another algorithm",
+                |dir| {
+                    let manifest = serde_json::json!({
+                        "schemaVersion": 2,
+                        "config": {"mediaType": IMAGE_CONFIG_MEDIA_TYPE, "digest": "sha512:c", "size": 1},
+                        "layers": [{"mediaType": IMAGE_LAYER_MEDIA_TYPE, "digest": "sha25:0b", "size": 1}],
+                    });
+                    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+                },
+                |fault| matches!(fault, EntryFault::Digest { digest, .. } if digest == "sha25:0b"),
             ),
             (
                 // A read error for every user, root included.
@@ -1675,6 +1698,145 @@ mod tests {
         assert_eq!(listing.images.len(), 2);
         assert_eq!(store.gc_blobs().unwrap().blobs, 2);
         assert_eq!(blob_names(&store), ["0a", "0d"]);
+    }
+
+    /// Every path under `dir` with a file's contents, following no link below
+    /// `dir`.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    stack.push(path.clone());
+                }
+                found.push((path.clone(), std::fs::read(&path).ok()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn broken_id(store: &ImageStore, dir: &Path) -> String {
+        let broken = store.list_images().broken;
+        let entry = broken.iter().find(|entry| entry.dir == dir);
+        entry.unwrap_or_else(|| panic!("{broken:?}")).id.clone()
+    }
+
+    /// Removing an entry that is a link, or lies behind one, removes the link
+    /// and nothing it leads to.
+    #[test]
+    fn removing_a_broken_entry_never_deletes_through_a_link() {
+        // Where the link is, where it points (from the link's directory, or
+        // `OUT` for a directory outside the store), and the entry to remove.
+        let cases = [
+            ("at the entry", "torn/1", "OUT/a/b", "torn/1"),
+            ("one level up", "torn", "OUT/a", "torn/b"),
+            ("two levels up", "torn", "OUT", "torn/a/b"),
+            ("to a healthy image", "alias/1", "../good/1", "alias/1/gone"),
+            ("above a healthy image", "alias", "good", "alias/2"),
+            ("dangling", "torn/1", "OUT/missing", "torn/1"),
+            ("dangling, one level up", "torn", "OUT/missing", "torn"),
+        ];
+        for (what, link, target, entry) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let outside = tempfile::TempDir::new().unwrap();
+            let store = ImageStore::new(tmp.path());
+            fake_image(&store, "good:1", "sha256:a", &[("sha256:0a", 10)]);
+            fake_image(&store, "good:2", "sha256:b", &[("sha256:0b", 20)]);
+            let library = tmp.path().join("images/docker.io/library");
+            std::fs::write(library.join("good/2/carrick-image.json"), b"{").unwrap();
+            std::os::unix::fs::symlink("missing", library.join("good/1/gone")).unwrap();
+            let user_files = outside.path().join("a/b");
+            std::fs::create_dir_all(&user_files).unwrap();
+            for name in ["config.json", "manifest.json", "carrick-image.json"] {
+                std::fs::write(user_files.join(name), b"{").unwrap();
+            }
+            let link = library.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let target = target.replace("OUT", outside.path().to_str().unwrap());
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let before = (tree(outside.path()), tree(&library.join("good")));
+
+            let entry = library.join(entry);
+            let id = broken_id(&store, &entry);
+            let removed = store.remove_image_by_spec(&id);
+            let after = (tree(outside.path()), tree(&library.join("good")));
+            assert_eq!(after, before, "{what}: {removed:?}");
+            assert_eq!(removed.unwrap(), Some(id), "{what}");
+            assert!(!link.is_symlink(), "{what}");
+
+            // What blocks cleanup now is only what is broken without the link.
+            for entry in ["good/1/gone", "good/2"] {
+                let id = broken_id(&store, &library.join(entry));
+                assert!(store.remove_image_by_spec(&id).unwrap().is_some());
+            }
+            assert_eq!(store.gc_blobs().unwrap().blobs, 1, "{what}");
+            assert_eq!(blob_names(&store), ["0a"], "{what}");
+        }
+    }
+
+    /// Removing the link would take a readable image out of the store, and the
+    /// next cleanup would then delete that image's layers.
+    #[test]
+    fn a_link_that_also_leads_to_an_image_is_not_removed() {
+        for stored_name in ["docker.io/library/disk:1", "Not A Name"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let outside = tempfile::TempDir::new().unwrap();
+            let store = ImageStore::new(tmp.path());
+            fake_image(&store, "disk:1", "sha256:a", &[("sha256:0a", 10)]);
+            fake_image(&store, "disk:2", "sha256:b", &[("sha256:0b", 20)]);
+            rename_stored_image(&store, "disk:1", stored_name);
+            let link = tmp.path().join("images/docker.io/library/disk");
+            std::fs::write(link.join("2/carrick-image.json"), b"{").unwrap();
+            let disk = outside.path().join("disk");
+            std::fs::rename(&link, &disk).unwrap();
+            std::os::unix::fs::symlink(&disk, &link).unwrap();
+            let before = tree(outside.path());
+
+            let id = broken_id(&store, &link.join("2"));
+            let err = store.remove_image_by_spec(&id).unwrap_err().to_string();
+            assert!(err.contains(link.to_str().unwrap()), "{err}");
+            assert!(link.is_symlink());
+            assert_eq!(tree(outside.path()), before);
+            assert!(store.gc_blobs().is_err());
+            assert_eq!(blob_names(&store), ["0a", "0b"]);
+        }
+    }
+
+    /// A pull stores its layers before its summary. Cleanup must not delete a
+    /// layer that arrives after it began to read the entries.
+    #[test]
+    fn gc_keeps_a_blob_stored_while_it_reads_the_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        fake_image(&store, "slow:1", "sha256:a", &[("sha256:0a", 10)]);
+        std::fs::write(store.blob_path("sha256:0b").unwrap(), b"unused").unwrap();
+        let slow = store.image_dir(&ImageReference::parse("slow:1").unwrap());
+        // Opening a FIFO to write waits for its reader, so the new blob is
+        // stored exactly while the scan is reading this entry.
+        let manifest = slow.join("manifest.json");
+        let made = std::process::Command::new("mkfifo").arg(&manifest).status();
+        assert!(made.unwrap().success());
+        let reclaimed = std::thread::scope(|scope| {
+            let cleanup = scope.spawn(|| store.gc_blobs());
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&manifest)
+                .unwrap();
+            std::fs::write(store.blob_path("sha256:0c").unwrap(), b"pulled").unwrap();
+            let config = serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"mediaType": IMAGE_CONFIG_MEDIA_TYPE, "digest": "sha256:c", "size": 1},
+                "layers": [],
+            });
+            std::io::Write::write_all(&mut writer, config.to_string().as_bytes()).unwrap();
+            drop(writer);
+            cleanup.join().unwrap()
+        });
+        assert_eq!(reclaimed.unwrap().blobs, 1, "only 0b");
+        assert_eq!(blob_names(&store), ["0a", "0c"]);
     }
 
     #[test]
