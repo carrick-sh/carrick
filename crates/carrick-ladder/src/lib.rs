@@ -4,6 +4,12 @@
 pub mod fake_cpu;
 pub mod toy;
 
+/// The least that a pool can hold, for tests.
+pub struct Thing;
+impl carrick_mem::Pooled for Thing {
+    fn last(&mut self, _: &mut carrick_sync::At<'_, carrick_sync::Drain>) {}
+}
+
 /// Rules that the compiler holds. Each has the smallest change that makes it build beside it.
 ///
 /// `cargo test` on stable accepts any error, so CI also sets `RUSTC_BOOTSTRAP=1`, which makes it
@@ -51,24 +57,23 @@ pub mod must_not_compile {
     pub mod sleep_under_a_spinlock {}
 
     /// ```compile_fail,E0277
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::{Thing, fake_cpu::Fake};
     /// use carrick_mem::{Pool, Ref};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &Pool<u32>, at: &mut At<Top>) {
-    ///     gate.with(at, |_, at| Ref::new(at, pool, 7).is_ok());
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
+    ///     gate.with(at, |_, at| Ref::new(at, pool, Thing).is_ok());
     /// }
-    /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
     /// Allocated before the lock:
     /// ```
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::{Thing, fake_cpu::Fake};
     /// use carrick_mem::{Pool, Ref};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &Pool<u32>, at: &mut At<Top>) {
-    ///     let new = Ref::new(at, pool, 7);
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
+    ///     let new = Ref::new(at, pool, Thing);
     ///     gate.with(at, |_, at| new.is_ok());
     /// }
-    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// let _: fn(&_, &'static _, &mut At<Top>) = f;
     /// ```
     pub mod allocate_under_a_spinlock {}
 
@@ -133,4 +138,337 @@ pub mod must_not_compile {
     /// }
     /// ```
     pub mod ended_into_an_error_code {}
+
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>) {
+    ///     a.with(at, |_, at| b.with(at, |_, _| ()))
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    /// One after the other:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>) {
+    ///     a.with(at, |_, at| ());
+    ///     b.with(at, |_, _| ())
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod two_locks_of_one_level {}
+
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(at, |_, at| object.with(&mut at.lend::<Drain>(), |_, _| ()))
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    /// Lent as a later level:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     object.with(at, |_, at| pages.with(&mut at.lend::<FrontL>(), |_, _| ()))
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod a_token_lent_as_an_earlier_level {}
+
+    /// Under one kernel lock, `pages` would think that the lock was held.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(&mut at.lend::<ObjectL>(), |_, _| ())
+    /// }
+    /// let _: fn(&_, &mut At<Top>) = f;
+    /// ```
+    /// Lent as a level that holds no spinlock either:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(&mut at.lend::<Drain>(), |_, _| ())
+    /// }
+    /// let _: fn(&_, &mut At<Top>) = f;
+    /// ```
+    pub mod a_token_that_claims_a_spinlock {}
+
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     layout.read(at, me, |_, at| gate.wait(at, me, Instant(1), Until::default()).is_ok());
+    /// }
+    /// ```
+    /// It may wait for something prompt, such as another lock of this kind:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, at: &mut At<SizeL>, me: &Current<Fake>) {
+    ///     layout.read(at, me, |_, _| ());
+    /// }
+    /// let _: fn(&_, &mut At<SizeL>, &Current<Fake>) = f;
+    /// ```
+    pub mod wait_for_ever_under_the_layout_lock {}
+
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
+    ///     gate.wait(at, me, Instant(1), Until::default()).is_ok();
+    /// }
+    /// ```
+    /// It may look:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>) {
+    ///     gate.try_now(at, &Instant(1)).is_some();
+    /// }
+    /// let _: fn(&_, &mut At<Drain>) = f;
+    /// ```
+    pub mod sleep_at_a_drain_point {}
+
+    /// The thread may wake on another CPU.
+    /// ```compile_fail,E0499
+    /// use carrick_kernel::{Cx, ThisCpu};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
+    ///     gate.wait(&mut cx.at, &cx.me, Instant(1), Until::default()).is_ok();
+    ///     cpu.host.ring();
+    /// }
+    /// ```
+    /// Used before the wait:
+    /// ```
+    /// use carrick_kernel::{Cx, ThisCpu};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
+    ///     cpu.host.ring();
+    ///     gate.wait(&mut cx.at, &cx.me, Instant(1), Until::default()).is_ok();
+    /// }
+    /// let _: fn(&_, &mut Cx<Fake>) = f;
+    /// ```
+    pub mod this_cpu_kept_across_a_wait {}
+
+    /// A gate:
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, PositionL, Fake>) {}
+    /// ```
+    /// Any other spinlock:
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(lock: &Locked<u32, LayoutL, Fake>) {}
+    /// ```
+    /// A level that isn't in the list:
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, Rank<61>, Fake>) {}
+    /// ```
+    /// Each kind of lock at a level of its own kind:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, lock: &Locked<u32, HeapL, Fake>) {}
+    /// fn g(position: &Mutex<u64, PositionL, Fake>, layout: &RwMutex<u32, LayoutL, Fake>) {}
+    /// ```
+    pub mod a_spinlock_at_a_level_that_may_sleep {}
+
+    /// To put a thread to sleep:
+    /// ```compile_fail,E0133
+    /// use carrick_kernel::Cx;
+    /// use carrick_mem::Sys;
+    /// use carrick_sync::Platform;
+    /// fn f<S: Sys>(cx: &mut Cx<S>) {
+    ///     S::switch_away(cx.me.word().seat(), &mut cx.at, || true)
+    /// }
+    /// ```
+    /// To run it, perhaps on two CPUs:
+    /// ```compile_fail,E0133
+    /// use carrick_kernel::Cx;
+    /// use carrick_mem::Sys;
+    /// use carrick_sync::Platform;
+    /// fn f<S: Sys>(cx: &mut Cx<S>) {
+    ///     S::queue(cx.me.word().seat(), &mut cx.at.lend())
+    /// }
+    /// ```
+    /// To keep one CPU's list:
+    /// ```compile_fail,E0133
+    /// use carrick_mem::Sys;
+    /// use carrick_sync::*;
+    /// fn f<S: Sys>(at: &mut At<Drain>) {
+    ///     S::drain_list(|list| list.run(at));
+    /// }
+    /// ```
+    /// To take the kernel's lock with no token:
+    /// ```compile_fail,E0133
+    /// use carrick_mem::Sys;
+    /// use carrick_sync::*;
+    /// fn f<S: Sys>() {
+    ///     S::Lock::new().hold(|| ())
+    /// }
+    /// ```
+    /// To take any spinlock with no token:
+    /// ```compile_fail,E0133
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::SpinLock;
+    /// fn f(lock: &SpinLock<Fake>) {
+    ///     lock.hold_with(|_| (), || ())
+    /// }
+    /// ```
+    /// Whoever implements it can, and has to say why:
+    /// ```
+    /// use carrick_kernel::Cx;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Sys;
+    /// use carrick_sync::*;
+    /// unsafe fn f<S: Sys>(cx: &mut Cx<S>, lock: &SpinLock<Fake>) {
+    ///     unsafe {
+    ///         S::switch_away(cx.me.word().seat(), &mut cx.at, || true);
+    ///         S::queue(cx.me.word().seat(), &mut cx.at.lend());
+    ///         S::drain_list(|list| list.run(&mut cx.at.lend()));
+    ///         S::Lock::new().hold(|| ());
+    ///         lock.hold_with(|_| (), || ())
+    ///     }
+    /// }
+    /// ```
+    pub mod a_way_round_the_gates {}
+
+    /// ```compile_fail,E0451
+    /// use carrick_arch::*;
+    /// fn f<A: Arch>(entry: extern "C" fn(usize) -> !) {
+    ///     let mut stack = KernelStack { lowest: std::ptr::NonNull::dangling() };
+    ///     A::prepare_stack(&mut stack, entry, 0);
+    /// }
+    /// ```
+    /// From where they are kept:
+    /// ```
+    /// use carrick_arch::*;
+    /// use carrick_mem::{NoMemory, Sys};
+    /// use carrick_sync::{At, Top};
+    /// fn f<S: Sys>(at: &mut At<Top>, entry: extern "C" fn(usize) -> !) -> Result<(), NoMemory> {
+    ///     let mut stack = S::memory().stacks.take(at)?;
+    ///     S::A::prepare_stack(&mut stack, entry, 0);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub mod a_kernel_stack_from_nowhere {}
+
+    /// [`ThisCpu::here`](carrick_kernel::ThisCpu::here) follows this pointer.
+    /// ```compile_fail,E0616
+    /// use carrick_arch::Arch;
+    /// fn f<A: Arch>() {
+    ///     A::cpu().kernel.store(std::ptr::dangling_mut(), std::sync::atomic::Ordering::Relaxed)
+    /// }
+    /// ```
+    /// ```compile_fail,E0133
+    /// use carrick_arch::Arch;
+    /// fn f<A: Arch>() {
+    ///     A::cpu().set_kernel(std::ptr::dangling_mut())
+    /// }
+    /// ```
+    /// Anybody may read it:
+    /// ```
+    /// use carrick_arch::Arch;
+    /// fn f<A: Arch>() {
+    ///     A::cpu().kernel().is_null();
+    /// }
+    /// ```
+    pub mod this_cpus_record_replaced {}
+
+    /// ```compile_fail,E0597
+    /// use carrick_ladder::{Thing, fake_cpu::Fake};
+    /// use carrick_mem::{NoMemory, Pool, Ref};
+    /// use carrick_sync::{At, Top};
+    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, NoMemory> {
+    ///     let pool = Pool::new::<Fake>();
+    ///     Ref::new(at, &pool, Thing)
+    /// }
+    /// ```
+    /// Kept for as long as the machine runs:
+    /// ```
+    /// use carrick_ladder::{Thing, fake_cpu::Fake};
+    /// use carrick_mem::{NoMemory, Pool, Ref, Sys};
+    /// use carrick_sync::{At, Top};
+    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, NoMemory> {
+    ///     let pool = Fake::memory().keep(at, Pool::new::<Fake>())?;
+    ///     Ref::new(at, pool, Thing)
+    /// }
+    /// ```
+    pub mod a_ref_outlives_its_pool {}
+
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Shootdown;
+    /// use carrick_sync::*;
+    /// fn f(gate: &Gate<Clock, HeapL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>) {
+    ///     gate.with(at, |_, at| pages.release(at))
+    /// }
+    /// ```
+    /// Under a lock that may sleep:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Shootdown;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     layout.write(at, me, |_, at| pages.release(at))
+    /// }
+    /// let _: fn(&_, _, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod a_flush_under_a_spinlock {}
+
+    /// Each of these takes a lock that comes before `HeapL`. To end a process:
+    /// ```compile_fail,E0080
+    /// use carrick_kernel::Process;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<HeapL>, process: &Process<Fake>) {
+    ///     process.end(at, carrick_wire::How::Killed)
+    /// }
+    /// let _: fn(&mut At<HeapL>, &_) = f;
+    /// ```
+    /// To give back a vfork parent's space:
+    /// ```compile_fail,E0080
+    /// use carrick_kernel::Loan;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<HeapL>, loan: Loan<Fake>) {
+    ///     loan.release(at)
+    /// }
+    /// let _: fn(&mut At<HeapL>, _) = f;
+    /// ```
+    /// To move a clock on:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<HeapL>) {
+    ///     Fake::clock().tick(at, Instant(1));
+    /// }
+    /// let _: fn(&mut At<HeapL>) = f;
+    /// ```
+    /// Before `HeapL`, or at a drain point:
+    /// ```
+    /// use carrick_kernel::{Loan, Process};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<SignalsL>, process: &Process<Fake>, loan: Loan<Fake>) {
+    ///     process.end(at, carrick_wire::How::Killed);
+    ///     loan.release(at);
+    ///     Fake::clock().tick(at, Instant(1));
+    /// }
+    /// let _: fn(&mut At<SignalsL>, &_, _) = f;
+    /// ```
+    pub mod a_lock_inside_a_call {}
 }

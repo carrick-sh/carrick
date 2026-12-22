@@ -6,11 +6,15 @@
 
 pub mod arm64;
 mod boot;
+mod command;
 mod end;
 mod racy;
+mod record;
 mod slot;
 
 pub use boot::*;
+pub use command::*;
 pub use end::*;
 pub use racy::*;
+pub use record::*;
 pub use slot::*;

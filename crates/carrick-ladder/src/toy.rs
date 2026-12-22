@@ -4,8 +4,8 @@ use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
-use carrick_sync::{Alerts, At, Ended, Top, Until};
-use carrick_wire::{End, How, PersonalityName, Racy};
+use carrick_sync::{Alerts, At, Drain, Ended, Top, Until};
+use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use std::fmt::Write;
 
 pub const TOY: PersonalityName = PersonalityName::new("toy");
@@ -97,7 +97,11 @@ where
     fn name(&self) -> PersonalityName {
         TOY
     }
-    fn admit(&self, at: &mut At<'_, Top>, what: &Launch<S>) -> Result<Roles<S>, StartError> {
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
         let process = Ref::new(
             at,
             &self.processes,
@@ -119,7 +123,7 @@ where
     }
     /// The payload is code, which runs from its first byte.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let space = cx.space();
+        let space = &cx.space;
         let mut page = || {
             let rights = Rights {
                 write: true,
@@ -143,7 +147,7 @@ where
             .ok_or(StartError::BadProgram)?;
         copy.copy_from_slice(&what.payload);
         let to = UserRange::new(code.get(), copy.len()).ok_or(StartError::BadProgram)?;
-        Transfer::new(&space, to)
+        Transfer::new(space, to)
             .put(&mut cx.at, &cx.me, &Racy::of(copy))
             .or(Err(StartError::Killed))?;
         let run = Some(Rights {
@@ -171,21 +175,22 @@ where
 struct ToyThread<S: Sys> {
     process: Ref<ToyProcess<S>>,
 }
+impl<S: Sys> Pooled for ToyThread<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
 impl<S: Sys> ToyThread<S> {
     fn write_line(&self, cx: &mut Cx<'_, S>, line: UserRange) -> Result<u64, Early> {
         let out = self.process.stdio[1].as_ref().ok_or(Refusal::NoOutput)?;
-        let space = cx.space();
-        let mut from = Transfer::new(&space, line);
+        let mut from = Transfer::new(&cx.space, line);
         let mut done = 0;
         while from.left() > 0 {
-            done += out.write(cx, &mut from)?;
+            done += out.write(&mut cx.at, &cx.me, &mut from, Until::default())?;
         }
         Ok(done as u64)
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
-        let space = cx.space();
-        let mut from = Transfer::new(&space, program);
+        let mut from = Transfer::new(&cx.space, program);
         let mut code = [0; MAX_CODE];
         let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
         from.get(&mut cx.at, &cx.me, &Racy::of(code))
@@ -245,6 +250,9 @@ where
 
 struct ToyProcess<S: Sys> {
     stdio: [Option<Ref<Stream<S>>>; 3],
+}
+impl<S: Sys> Pooled for ToyProcess<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ProcessRole<S> for ToyProcess<S> {
     fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
