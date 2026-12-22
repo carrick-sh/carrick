@@ -337,8 +337,7 @@ impl<C: ProcessContext + 'static> Family<C> {
             .clone();
         let ipc = graph.ipc.clone();
         drop(graph);
-        let value = ipc.lock().semctl_getval(&creds, set, 0).unwrap();
-        value
+        ipc.lock().semctl_getval(&creds, set, 0).unwrap()
     }
 
     /// `key` dies on `cpu` while another process's birth blocks its exit: it
