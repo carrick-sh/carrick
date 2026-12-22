@@ -22,11 +22,12 @@ pub enum NativeForkCause {
         reply: Option<carrick_el1_abi::ForkStockRefusal>,
     },
     /// A sibling's in-flight birth holds this process's topology
-    /// reservation. The refusing section enrolled the process on its
-    /// release (`Graph::birth_waiters`) and sampled the process channel's
-    /// generation here, under that same guard. Contention, never an errno:
-    /// the fork parks on that channel and reruns.
-    SiblingBirth {
+    /// reservation, or a relative's exit waits for it. The refusing section
+    /// enrolled the process on that owner (`Graph::reservation_waiters`) and
+    /// sampled the process channel's generation here, under that same guard.
+    /// Contention, never an errno: the fork parks on that channel and
+    /// reruns.
+    HeldBack {
         observed: carrick_sched_core::process::wait::TaskWakeGeneration,
     },
     /// The child's reservation tree needed nodes the shared pool lacked,
@@ -149,7 +150,7 @@ impl NativeForkRefusal {
         use super::native_process_runtime::NativeProcessError as E;
         use carrick_core::mm::reservation::{MetadataMiss, NodeBankShortfall as S};
         match self.cause {
-            NativeForkCause::Busy | NativeForkCause::SiblingBirth { .. } => E::Busy,
+            NativeForkCause::Busy | NativeForkCause::HeldBack { .. } => E::Busy,
             // Today's EAGAIN answer, as a refusal rather than "not now".
             NativeForkCause::GateShut => E::Exhausted,
             NativeForkCause::NodeBank(S::Full | S::Metadata(MetadataMiss::Exhausted)) => {
@@ -228,7 +229,7 @@ pub fn fork_intent_policy(
             | NativeForkCause::Fork(_)
             | NativeForkCause::StockReservation(_)
             | NativeForkCause::StockCrossing { .. }
-            | NativeForkCause::SiblingBirth { .. }
+            | NativeForkCause::HeldBack { .. }
             | NativeForkCause::NodeBank(_)
             | NativeForkCause::SpacesFull
             | NativeForkCause::KernelMemory
@@ -598,27 +599,28 @@ fn count(refusal: &NativeForkRefusal) {
         });
 }
 
-/// A sibling's birth holds the reservation; the caller already enrolled on
-/// its release and sampled `observed` under the refusing guard. Not a
-/// refusal: no diagnostic, and the fork parks instead of failing.
+/// A sibling's birth holds the reservation, or a relative's exit waits for
+/// it; the caller already enrolled on that owner and sampled `observed`
+/// under the refusing guard. Not a refusal: no diagnostic, and the fork
+/// parks instead of failing.
 pub fn contended(
     stage: NativeForkStage,
     observed: carrick_sched_core::process::wait::TaskWakeGeneration,
 ) -> super::native_process_runtime::NativeProcessError {
     super::native_process_runtime::NativeProcessError::ForkRefused(NativeForkRefusal {
         stage,
-        cause: NativeForkCause::SiblingBirth { observed },
+        cause: NativeForkCause::HeldBack { observed },
     })
 }
 
 /// The generation a [`contended`] fork enrolled at, if `error` is one.
-pub fn sibling_birth(
+pub fn held_back(
     error: &Result<u32, super::native_process_runtime::NativeProcessError>,
 ) -> Option<carrick_sched_core::process::wait::TaskWakeGeneration> {
     match error {
         Err(super::native_process_runtime::NativeProcessError::ForkRefused(
             NativeForkRefusal {
-                cause: NativeForkCause::SiblingBirth { observed },
+                cause: NativeForkCause::HeldBack { observed },
                 ..
             },
         )) => Some(*observed),

@@ -1068,9 +1068,7 @@ fn entry_exit_returns_resources_and_cancel_effects_before_native_service() {
     birth(&mut owner, parent, child, Rc::new(Cell::new(0)));
     let work = owner.task(child).unwrap().native().work.clone();
     let (resources, published) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(85),
         LinuxWaitStatus::from_wait_encoding(9 << 8),
         || {},
@@ -1168,9 +1166,7 @@ fn entry_adapter_uses_retained_primitive_custody_through_fork_exit_wait() {
     };
     owner.release_birth(&published.reservation).unwrap();
     let (resources, effects) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(90),
         LinuxWaitStatus::from_wait_encoding(4 << 8),
         || {},
@@ -1511,9 +1507,7 @@ fn exit_status_is_not_waitable_before_mm_retirement_completes() {
     let child = key(2, 2);
     birth(&mut owner, parent, child, Rc::new(Cell::new(0)));
     let (_resources, published) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(95),
         LinuxWaitStatus::from_wait_encoding(0),
         || {},
@@ -1550,9 +1544,7 @@ fn autoreap_keeps_wait_population_until_retirement() {
     let releases = Rc::new(Cell::new(0));
     birth(&mut owner, parent, child, releases.clone());
     let (_resources, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(98),
         LinuxWaitStatus::from_wait_encoding(19 << 8),
         || {},
@@ -1588,9 +1580,7 @@ fn autoreap_completion_removes_only_the_retired_child() {
     let second_releases = Rc::new(Cell::new(0));
     birth(&mut owner, parent, first, first_releases.clone());
     let (_, pending_first) = publish_exit(
-        &mut owner,
-        first,
-        None,
+        owner.prepare_exit(first, None).unwrap(),
         Transaction(99),
         LinuxWaitStatus::from_wait_encoding(19 << 8),
         || {},
@@ -1599,9 +1589,7 @@ fn autoreap_completion_removes_only_the_retired_child() {
     // Parent revisions and child admission remain live during retirement.
     birth(&mut owner, parent, second, second_releases.clone());
     let (_, pending_second) = publish_exit(
-        &mut owner,
-        second,
-        None,
+        owner.prepare_exit(second, None).unwrap(),
         Transaction(100),
         LinuxWaitStatus::from_wait_encoding(20 << 8),
         || {},
@@ -1652,9 +1640,7 @@ fn pending_autoreap_moves_removal_credit_to_adopter() {
     let releases = Rc::new(Cell::new(0));
     birth(&mut owner, parent, child, releases.clone());
     let (_, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(101),
         LinuxWaitStatus::from_wait_encoding(19 << 8),
         || {},
@@ -1703,9 +1689,7 @@ fn pending_exit_retirement_survives_reparenting_without_early_reap() {
     let releases = Rc::new(Cell::new(0));
     birth(&mut owner, parent, child, releases.clone());
     let (_resources, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(96),
         LinuxWaitStatus::from_wait_encoding(0),
         || {},
@@ -1740,9 +1724,7 @@ fn retirement_completion_notifies_the_adopter_of_a_pending_zombie() {
     birth(&mut owner, root, parent, Rc::new(Cell::new(0)));
     birth(&mut owner, parent, child, Rc::new(Cell::new(0)));
     let (_resources, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(97),
         LinuxWaitStatus::from_wait_encoding(0),
         || {},
@@ -1792,9 +1774,7 @@ fn pending_reparented_zombie_keeps_process_group_until_adopter_reaps() {
         },
     );
     let (_resources, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(98),
         LinuxWaitStatus::from_wait_encoding(7 << 8),
         || {},
@@ -1852,9 +1832,7 @@ fn pending_reparented_child_charges_adopter_once_and_never_departed_parent() {
     birth(&mut owner, root, parent, Rc::new(Cell::new(0)));
     birth(&mut owner, parent, child, Rc::new(Cell::new(0)));
     let (_resources, pending) = publish_exit(
-        &mut owner,
-        child,
-        None,
+        owner.prepare_exit(child, None).unwrap(),
         Transaction(99),
         LinuxWaitStatus::from_wait_encoding(7 << 8),
         || {},

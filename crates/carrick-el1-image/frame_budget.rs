@@ -697,6 +697,7 @@ impl Frames {
                             + self.sum(&[
                                 "::exit_with_signal::",
                                 "::exit_with_status::",
+                                "::try_publish_exit::",
                                 "::native_process_entry::publish_exit::",
                                 "::finish_exit::",
                                 "::publish_exit_receipt::",
@@ -782,6 +783,7 @@ impl Frames {
                     + self.sum(&[
                         "::exit_with_signal::",
                         "::exit_with_status::",
+                        "::try_publish_exit::",
                         "::native_process_entry::publish_exit::",
                         "::finish_exit::",
                         "::publish_exit_receipt::",

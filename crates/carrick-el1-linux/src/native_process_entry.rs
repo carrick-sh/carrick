@@ -250,23 +250,18 @@ impl<C: Copy + Ord, U: Clone, N: NativeProcessCustody, M> PreparedFork<C, U, N, 
         })
     }
 }
+/// Publish an exit whose topology was admitted under this same graph guard.
 /// Resources and cancellation effects are owned results for service after the
 /// enclosing graph guard is dropped. No cancellation or signal sampling occurs.
 #[inline(never)]
 pub fn publish_exit<C: Copy + Ord, U: Clone, N: NativeProcessCustody, F: GuestProcessFailure>(
-    owner: &mut GuestProcessOwner<C, U, N, F>,
-    task: TaskKey,
-    adopter: Option<TaskKey>,
+    admitted: GuestExitPreparation<'_, C, U, N, F>,
     transaction: N::Transaction,
     status: LinuxWaitStatus,
     check_stack: impl FnOnce(),
 ) -> ExitPublicationResult<N> {
     check_stack();
-    let pending = owner
-        .prepare_exit(task, adopter)?
-        .reserve(transaction)?
-        .begin(status)?;
-    finish_exit(pending)
+    finish_exit(admitted.reserve(transaction)?.begin(status)?)
 }
 
 #[inline(never)]

@@ -18916,7 +18916,7 @@ fn reap_refused_by_sibling_birth_parks_then_reaps() {
     // SAFETY: the hook above has run and released its use of the entry.
     let sibling_entry = unsafe { &mut *sibling_entry };
     let reserved = sibling_entry.key;
-    sibling_entry.release_birth_waiters(reserved).unwrap();
+    sibling_entry.release_reservation_waiters(reserved).unwrap();
     assert!(!matches!(
         fixture.zone.record(root.id).claim(),
         Claim::Parked { .. }

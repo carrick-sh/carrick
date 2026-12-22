@@ -583,6 +583,12 @@ impl<N: NativeProcessCustody> core::ops::Deref for GuestRetiring<N> {
         &self.state
     }
 }
+impl<N: NativeProcessCustody> GuestRetiring<N> {
+    /// Custody the exit owner still has to hand back before it drops this.
+    pub fn native_mut(&mut self) -> &mut N {
+        &mut self.state.native
+    }
+}
 impl<N: NativeProcessCustody> WaitIdentitySource for GuestRetiring<N> {
     fn wait_identity(&self) -> WaitIdentity {
         self.identity

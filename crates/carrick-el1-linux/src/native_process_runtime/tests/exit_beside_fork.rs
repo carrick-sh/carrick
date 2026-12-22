@@ -163,7 +163,8 @@ impl<C: ProcessContext + 'static> Family<C> {
             .unwrap()
     }
 
-    /// Bring up CPU `index` and run the queued process `key` on it.
+    /// Bring up CPU `index` and run the queued process `key` on it, and on
+    /// no other CPU: its wakes come back here.
     fn place(&self, index: u32, key: TaskKey) -> Cpu {
         let zone = self.fixture.zone;
         let slot = SlotId::new(index as u8);
@@ -171,6 +172,7 @@ impl<C: ProcessContext + 'static> Family<C> {
         zone.publish_slot(slot, 1, Some(index), 1, &OwedPasses::new());
         zone.enter_guest(slot);
         let record = self.record(key);
+        self.pin(key, index);
         assert_eq!(
             zone.claim_for_host(
                 record,
@@ -192,6 +194,18 @@ impl<C: ProcessContext + 'static> Family<C> {
         };
         assert!(self.select(cpu, key), "a queued process must be selectable");
         cpu
+    }
+
+    fn pin(&self, key: TaskKey, index: u32) {
+        let tid = self.namespace_pid(key);
+        let graph = self.fixture.runtime.graph.lock();
+        let resources = graph.owner.task(key).unwrap().native().resources();
+        resources
+            .affinity_control(tid)
+            .unwrap()
+            .initialize_affinity(carrick_core::affinity::CpuAffinity::from_words(&[
+                1 << index
+            ]));
     }
 
     /// Switch `key` in on `cpu`. False: nothing is runnable there.
@@ -405,14 +419,13 @@ where
     }
     let exiting = family.fork(root_cpu, root);
     let exit_cpu = family.place(1, exiting);
-    let orphan = matches!(reserved, Reserved::Child | Reserved::Adopter)
-        .then(|| family.fork(exit_cpu, exiting));
+    let orphan = matches!(reserved, Reserved::Child | Reserved::Adopter).then(|| {
+        let child = family.fork(exit_cpu, exiting);
+        (family.place(2, child), child)
+    });
     let forking = match reserved {
         Reserved::Itself => (exit_cpu, exiting),
-        Reserved::Child => {
-            let child = orphan.unwrap();
-            (family.place(2, child), child)
-        }
+        Reserved::Child => orphan.unwrap(),
         Reserved::Adopter | Reserved::AutoreapingParent => (root_cpu, root),
     };
     let _ = super::take_vfork_venue();
@@ -420,7 +433,7 @@ where
         family,
         exiting: (exit_cpu, exiting),
         forking,
-        orphan,
+        orphan: orphan.map(|(_, child)| child),
     }
 }
 
@@ -465,7 +478,7 @@ fn exit_waits_for_the_birth_reserving<C, B>(
                     .rollback_birth(&birth.permit)
             );
             family.on(root_cpu, family.root, |entry| {
-                entry.release_birth_waiters(exiting).unwrap();
+                entry.release_reservation_waiters(exiting).unwrap();
             });
             drop(birth);
         } else {

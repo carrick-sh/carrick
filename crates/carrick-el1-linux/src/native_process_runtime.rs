@@ -4,6 +4,7 @@
 extern crate alloc;
 mod fold_marker;
 mod futex;
+mod reservation_wait;
 mod service;
 mod vfork_loans;
 pub use futex::{private_anonymous_futex_mapping, shared_futex_mapping};
@@ -76,36 +77,12 @@ impl<K: Ord, V> SmallMap<K, V> {
         let index = self.0.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
         Some(self.0.remove(index).1)
     }
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.0.retain_mut(|(k, v)| keep(k, v));
+    }
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.0.iter().map(|(k, v)| (k, v))
-    }
-}
-
-/// Compact sorted-vector set for tiny wait-tracking sets in the ring image (#3405).
-struct SmallSet<K>(Vec<K>);
-
-impl<K: Ord> SmallSet<K> {
-    const fn new() -> Self {
-        Self(Vec::new())
-    }
-    fn insert(&mut self, key: K) -> bool {
-        match self.0.binary_search(&key) {
-            Ok(_) => false,
-            Err(index) => {
-                self.0.insert(index, key);
-                true
-            }
-        }
-    }
-    fn remove(&mut self, key: &K) -> bool {
-        match self.0.binary_search(key) {
-            Ok(index) => {
-                self.0.remove(index);
-                true
-            }
-            Err(_) => false,
-        }
     }
 }
 use carrick_el1::lock::SpinLock;
@@ -3278,6 +3255,29 @@ struct PendingExit<'a> {
     editor_wait: Option<carrick_sched_core::object_wait::ObjectWaitKey>,
 }
 
+/// One attempt to publish a process exit.
+enum ExitAttempt<'a, M: Clone, C: ProcessContext> {
+    Published(Box<ExitPublication<'a, M, C>>),
+    /// A relative's birth reserved a process this exit must reserve. Nothing
+    /// has changed; the exit is enrolled on that birth's release.
+    Reserved(reservation_wait::ReservationWait),
+    /// A member still owes its retirement receipt.
+    MembersOwed,
+}
+
+/// What a published exit leaves its owner to finish outside the graph lock.
+struct ExitPublication<'a, M: Clone, C: ProcessContext> {
+    settled: Box<
+        carrick_core::terminal::TerminalCustody<
+            carrick_core::terminal::Process,
+            carrick_core::terminal::Settled,
+        >,
+    >,
+    file_table: u64,
+    resources: Option<M>,
+    published: Box<super::process_owner::GuestPublishedExit<Custody<'a, M, C>>>,
+}
+
 struct PendingExecAdoption<'a> {
     request: carrick_core_abi::service::ServiceRequest,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
@@ -3852,13 +3852,32 @@ struct Graph<'a, M: Clone, C: ProcessContext> {
     /// The child's exec commit or exit ends its loan before publishing the
     /// lender's channel.
     vfork_loans: vfork_loans::VforkLoans,
-    /// Processes whose child wait found their own birth reservation held by
-    /// a sibling's in-flight fork and parked on the process channel (#2095).
-    /// The fork owner removes its row after releasing or rolling back the
-    /// reservation and publishes that channel.
-    birth_waiters: SmallSet<TaskKey>,
+    /// Who waits for a process that an in-flight fork reserved, and which
+    /// processes a waiting exit holds back from their next fork.
+    reservation_waiters: reservation_wait::ReservationWaiters,
 }
 impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
+    /// Enrol a fork of `process` on the owner it waits for, under the guard
+    /// that saw it: a sibling's birth that reserved `process`, or a
+    /// relative's exit that claimed it.
+    fn hold_back_fork(&mut self, process: TaskKey) -> NativeProcessError {
+        let channel = self
+            .owner
+            .task(process)
+            .ok()
+            .and_then(|row| row.native().resources().channel.clone());
+        match channel {
+            Some(channel) => {
+                let wait = self.reservation_waiters.enrol(process, channel);
+                super::native_fork_refusal::contended(
+                    NativeForkStage::BirthReservation,
+                    wait.observed,
+                )
+            }
+            None => busy(NativeForkStage::BirthReservation),
+        }
+    }
+
     fn take_relative_futex_wait(
         &mut self,
         record: &RecordRef,
@@ -7240,7 +7259,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 uts,
                 ipc,
                 vfork_loans: vfork_loans::VforkLoans::new(),
-                birth_waiters: SmallSet::new(),
+                reservation_waiters: reservation_wait::ReservationWaiters::new(),
             }),
             zone: source.zone,
             exec_capability,
@@ -8436,11 +8455,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         );
         let pid = loop {
             let forked = self.fork_owned(child_tid, &mut fork_intent);
-            // A sibling's birth holds the reservation and this fork enrolled
-            // on its release: park on that release, not on carrier work.
-            // SiblingBirth is not one of the three kept waits, so give up any
-            // fork intent before parking (#3633).
-            if let Some(observed) = super::native_fork_refusal::sibling_birth(&forked) {
+            // A sibling's birth holds the reservation, or a relative's exit
+            // waits for it, and this fork enrolled on that owner: park on
+            // its release, not on carrier work. HeldBack is not one of the
+            // three kept waits, so give up any fork intent before parking
+            // (#3633).
+            if let Some(observed) = super::native_fork_refusal::held_back(&forked) {
                 let gave_up = if let Some(claim) = fork_intent.take_claim() {
                     self.give_up_fork_intent(claim);
                     true
@@ -8707,9 +8727,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .as_ref()
                     .ok_or(NativeFailure::Stale)?
                     .clone();
-                // Sampled under the guard that observes any reservation: its
-                // release and publication both follow this section.
-                let observed = channel.generation.generation();
                 let selected = match rescan.take() {
                     Some(selected) => Ok(selected),
                     None => native_process_entry::scan_wait(&graph.owner, self.key, query),
@@ -8717,11 +8734,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 match selected {
                     Ok(selected) => (selected, mm, channel),
                     Err(error) if wait_reserved_by_sibling_birth(&error, self.key) => {
-                        graph.birth_waiters.insert(self.key);
+                        let wait = graph.reservation_waiters.enrol(self.key, channel);
                         drop(graph);
-                        match self
-                            .park_contended_wait(query, status, nohang, output, channel, observed)?
-                        {
+                        match self.park_contended_wait(query, status, nohang, output, wait)? {
                             ContendedWait::Rescan => continue,
                             ContendedWait::Done(outcome) => return Ok(outcome),
                         }
@@ -8794,16 +8809,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     }
                     let consumed = {
                         let mut graph = self.runtime.graph.lock();
-                        let observed = channel.generation.generation();
                         match copied.consume(&mut graph.owner) {
                             Ok(consumed) => consumed,
                             Err(error) if wait_reserved_by_sibling_birth(&error, self.key) => {
-                                graph.birth_waiters.insert(self.key);
+                                let wait = graph.reservation_waiters.enrol(self.key, channel);
                                 drop(graph);
                                 // The rerun copies the selected status again.
-                                match self.park_contended_wait(
-                                    query, status, nohang, output, channel, observed,
-                                )? {
+                                match self
+                                    .park_contended_wait(query, status, nohang, output, wait)?
+                                {
                                     ContendedWait::Rescan => continue,
                                     ContendedWait::Done(outcome) => return Ok(outcome),
                                 }
@@ -8941,9 +8955,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         status: UserVa,
         nohang: bool,
         output: PendingWaitOutput,
-        channel: Arc<WaitChannel>,
-        observed: TaskWakeGeneration,
+        wait: reservation_wait::ReservationWait,
     ) -> Result<ContendedWait, NativeFailure> {
+        let reservation_wait::ReservationWait { channel, observed } = wait;
         let ch = channel.clone();
         let parked = self.park_continuation(
             &ch,
@@ -8970,10 +8984,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }),
         })
     }
-    /// A sibling's in-flight birth holds this process's topology reservation.
-    /// Keep the clone owned: park on the process channel that the birth
-    /// owner publishes after its release (`fork_owned`), then rerun the
-    /// exact SVC. `None` means the release already published: rerun now.
+    /// A sibling's in-flight birth holds this process's topology reservation,
+    /// or a relative's exit claimed it. Keep the clone owned: park on the
+    /// process channel that owner publishes after its release (`fork_owned`,
+    /// `exit_with_status`), then rerun the exact SVC. `None` means the
+    /// release already published: rerun now.
     /// Linux serializes forks on its own locks and never fails one for
     /// this, so a signal does not interrupt the short park either.
     #[inline(never)]
@@ -12150,29 +12165,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if ready {
             return Ok(None);
         }
-        let sequence = zone.next_seq(record);
-        zone.enqueue(&guard, record, sequence, channel.mm, address, u32::MAX, 0)
-            .map_err(|_| NativeFailure::Quarantined)?;
-        // SAFETY: the current record remains owned until its guarded park CAS.
-        unsafe {
-            *zone.record(record).ctx_mut() = *self.words;
-            zone.record(record).publish_owner_continuation(entry);
-        }
-        let sequence = carrick_el1_abi::EntryRecordGeneration(sequence);
-        let receipt = {
-            let passes = carrick_sched_core::OwedPasses::new();
-            let owed = carrick_core::terminal::park_process_exit(start, &guard, sequence, &passes);
-            self.service.send_owed_passes(passes);
-            owed
-        }
-        .ok_or(NativeFailure::Quarantined)?;
-        drop(guard);
-        zone.clear_current(self.source.slot);
-        self.handoff = Some(receipt);
-        Ok(Some(LifecycleOutcome::Transferred {
-            progress: carrick_core::Served::Idle,
-            result: SyscallResult::new(0),
-        }))
+        self.park_exit_owner(start, guard, record, channel, entry)
+            .map(Some)
     }
 
     #[inline(never)]
@@ -12976,7 +12970,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             status: wait_status,
             entry,
         })?;
-        let settled = loop {
+        let exit = loop {
             if let Some(outcome) = self.park_pending_exit(page, &channel, entry)? {
                 return Ok(outcome);
             }
@@ -13005,89 +12999,38 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if !root_exit && let Some(outcome) = self.quiesce_exit_mm_editor(page, entry)? {
                 return Ok(outcome);
             }
-            let attempt = {
-                let mut graph = self.runtime.graph.lock();
-                let pending = graph
-                    .pending
-                    .exit_mut(&self.key)
-                    .ok_or(NativeFailure::Quarantined)?;
-                let receipts = pending.completed_receipts(page);
-                let custody = pending.custody.take().ok_or(NativeFailure::Quarantined)?;
-                let result = match receipts {
-                    Some(receipts) => custody.settle(page, receipts),
-                    None => Err(custody),
-                };
-                match result {
-                    Ok(settled) => Some(Box::new(settled)),
-                    Err(closing) => {
-                        pending.custody = Some(closing);
-                        None
+            match self.try_publish_exit(page, &channel, wait_status)? {
+                ExitAttempt::Published(exit) => break exit,
+                ExitAttempt::Reserved(wait) => {
+                    if let Some(outcome) = self.park_reserved_exit(wait, entry)? {
+                        return Ok(outcome);
                     }
                 }
-            };
-            if let Some(settled) = attempt {
-                break settled;
+                // Re-enrol on the channel and recheck under its lock.
+                ExitAttempt::MembersOwed => {}
             }
-            // A host retirement can claim its birth slot after the ready
-            // check. Re-enrol on the channel and recheck under its lock.
         };
-        let transaction = self
-            .runtime
-            .graph
-            .lock()
-            .serials
-            .allocate()
-            .ok_or(NativeFailure::Exhausted)?;
-        let pid = self
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(self.key)
-            .ok()
-            .map(|t| t.metadata().namespace_pid);
-        {
-            let mut graph = self.runtime.graph.lock();
-            graph.pending.remove_process_operations(&self.key);
-            graph.pending.remove_process_child_waits(&self.key);
+        let ExitPublication {
+            settled,
+            file_table,
+            resources,
+            mut published,
+        } = *exit;
+        // The exit is published but its parent can't reap it yet: its SysV
+        // IPC state goes before `notify_exit_parent` makes it waitable.
+        let ipc = self.runtime.graph.lock().ipc.clone();
+        let channels = ipc.lock().exit_process(child_pid);
+        for ch in channels {
+            self.wake_ipc_channel(ch);
         }
-        if let Some(pid) = pid {
-            let ipc = self.runtime.graph.lock().ipc.clone();
-            let channels = ipc.lock().exit_process(pid);
-            for ch in channels {
-                self.wake_ipc_channel(ch);
-            }
-        }
-        let (page, file_table, resources, published, lent) = {
-            let mut graph = self.runtime.graph.lock();
-            let row = graph
-                .owner
-                .task_mut(self.key)
-                .map_err(|_| NativeFailure::Stale)?;
-            row.select_exit_thread(self.calling_tid)
-                .map_err(|_| NativeFailure::Stale)?;
-            let page = row.native().resources().page;
-            let file_table = row.native().resources().file_table;
-            // #3799 step 6: a borrower's exit returns its record; it never
-            // retires the MM it ran on.
-            let lent = row.native_mut().resources_mut().vfork_lifecycle.take();
-            let (resources, published) = match native_process_entry::publish_exit(
-                &mut graph.owner,
-                self.key,
-                None,
-                transaction,
-                wait_status,
-                || {
-                    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-                    carrick_el1::isa::aarch64::check_process_stack(self.source.slot);
-                },
-            ) {
-                Ok(published) => published,
-                Err(_) => return Err(NativeFailure::Quarantined),
-            };
-            graph.pending.remove_exit(&self.key);
-            (page, file_table, resources, published, lent)
-        };
+        // #3799 step 6: a borrower's exit returns its record; it never
+        // retires the MM it ran on.
+        let lent = published
+            .retiring
+            .native_mut()
+            .resources_mut()
+            .vfork_lifecycle
+            .take();
         let record = self
             .source
             .zone
@@ -13189,9 +13132,169 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             wait_status,
             child_pid,
         )?;
+        // The whole exit is done, its automatic reaping included: the forks
+        // it held back start from a parent row it no longer changes.
+        let released = self
+            .runtime
+            .graph
+            .lock()
+            .reservation_waiters
+            .exit_ended(&self.key);
+        self.publish_released_waiters(released)?;
         if root_exit {
             self.root_exit = Some(wait_status);
         }
+        Ok(LifecycleOutcome::Transferred {
+            progress: carrick_core::Served::Idle,
+            result: SyscallResult::new(0),
+        })
+    }
+    /// The exit's one point of no return (#4386): admit the topology, settle
+    /// the close and publish, all in one graph-lock hold. A birth that
+    /// reserved a process this exit must reserve is "not now": nothing has
+    /// changed, and the exit is enrolled on that birth's release. Once the
+    /// topology is admitted no reservation can appear before the hold ends,
+    /// so nothing later in it can refuse for contention.
+    #[inline(never)]
+    fn try_publish_exit(
+        &mut self,
+        page: &'a ThreadLifecyclePage,
+        channel: &Arc<WaitChannel>,
+        wait_status: LinuxWaitStatus,
+    ) -> Result<ExitAttempt<'a, M, C>, NativeFailure> {
+        use super::process_owner::GuestProcessError;
+        use carrick_sched_core::process::exit::ExitError;
+        let mut graph = self.runtime.graph.lock();
+        let graph = &mut *graph;
+        let transaction = graph.serials.allocate().ok_or(NativeFailure::Exhausted)?;
+        let row = graph
+            .owner
+            .task_mut(self.key)
+            .map_err(|_| NativeFailure::Stale)?;
+        row.select_exit_thread(self.calling_tid)
+            .map_err(|_| NativeFailure::Stale)?;
+        let file_table = row.native().resources().file_table;
+        let admitted = match graph.owner.prepare_exit(self.key, None) {
+            Ok(admitted) => admitted,
+            Err(GuestProcessError::Exit(ExitError::Busy(id))) => {
+                let reserved = graph
+                    .owner
+                    .tasks()
+                    .get(&id)
+                    .map(GuestTask::key)
+                    .ok_or(NativeFailure::Quarantined)?;
+                return Ok(ExitAttempt::Reserved(graph.reservation_waiters.enrol_exit(
+                    reserved,
+                    self.key,
+                    channel.clone(),
+                )));
+            }
+            Err(_) => return Err(NativeFailure::Quarantined),
+        };
+        let settled = {
+            let pending = graph
+                .pending
+                .exit_mut(&self.key)
+                .ok_or(NativeFailure::Quarantined)?;
+            let receipts = pending.completed_receipts(page);
+            let custody = pending.custody.take().ok_or(NativeFailure::Quarantined)?;
+            let settled = match receipts {
+                Some(receipts) => custody.settle(page, receipts),
+                None => Err(custody),
+            };
+            match settled {
+                Ok(settled) => Box::new(settled),
+                // A host retirement claimed its birth slot after the ready
+                // check.
+                Err(closing) => {
+                    pending.custody = Some(closing);
+                    return Ok(ExitAttempt::MembersOwed);
+                }
+            }
+        };
+        let (resources, published) =
+            native_process_entry::publish_exit(admitted, transaction, wait_status, || {
+                #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+                carrick_el1::isa::aarch64::check_process_stack(self.source.slot);
+            })
+            .map_err(|_| NativeFailure::Quarantined)?;
+        graph.pending.remove_exit(&self.key);
+        graph.pending.remove_process_operations(&self.key);
+        graph.pending.remove_process_child_waits(&self.key);
+        Ok(ExitAttempt::Published(Box::new(ExitPublication {
+            settled,
+            file_table,
+            resources,
+            published,
+        })))
+    }
+    /// Park the exit owner until the birth it enrolled on is released. Its
+    /// next entry reruns the exit from the top. `None` means the release was
+    /// already published: rerun now.
+    #[inline(never)]
+    fn park_reserved_exit(
+        &mut self,
+        wait: reservation_wait::ReservationWait,
+        entry: OwnerEntry,
+    ) -> Result<Option<LifecycleOutcome>, NativeFailure> {
+        let zone = self.source.zone;
+        let record = zone
+            .slot(self.source.slot)
+            .current()
+            .or_else(|| zone.slot(self.source.slot).host_record())
+            .ok_or(NativeFailure::Quarantined)?;
+        let start = carrick_core::entry::prepare_handoff(self.binding, self.source, record)
+            .ok_or(NativeFailure::Quarantined)?;
+        let guard = zone.short_lock(
+            ZoneTables::<C>::bucket_of_with_context(
+                wait.channel.mm,
+                WaitChannel::address(&wait.channel),
+            ),
+            &NativeBucketWait {
+                lifetime: core::marker::PhantomData,
+                #[cfg(test)]
+                probe: self.publication_wait_probe,
+            },
+        );
+        // The release publishes under this bucket: it either moved the
+        // generation already, or finds this owner queued.
+        if wait.channel.generation.generation() != wait.observed {
+            return Ok(None);
+        }
+        self.park_exit_owner(start, guard, record, &wait.channel, entry)
+            .map(Some)
+    }
+    /// Queue the exit owner on its close channel, whose bucket `guard`
+    /// holds, and give its CPU up.
+    fn park_exit_owner(
+        &mut self,
+        start: carrick_core::entry::HandoffStart<'a, C>,
+        guard: carrick_sched_core::BucketGuard<'a, C>,
+        record: carrick_sched_core::RecordId,
+        channel: &Arc<WaitChannel>,
+        entry: OwnerEntry,
+    ) -> Result<LifecycleOutcome, NativeFailure> {
+        let zone = self.source.zone;
+        let address = WaitChannel::address(channel);
+        let sequence = zone.next_seq(record);
+        zone.enqueue(&guard, record, sequence, channel.mm, address, u32::MAX, 0)
+            .map_err(|_| NativeFailure::Quarantined)?;
+        // SAFETY: the current record remains owned until its guarded park CAS.
+        unsafe {
+            *zone.record(record).ctx_mut() = *self.words;
+            zone.record(record).publish_owner_continuation(entry);
+        }
+        let sequence = carrick_el1_abi::EntryRecordGeneration(sequence);
+        let receipt = {
+            let passes = carrick_sched_core::OwedPasses::new();
+            let owed = carrick_core::terminal::park_process_exit(start, &guard, sequence, &passes);
+            self.service.send_owed_passes(passes);
+            owed
+        }
+        .ok_or(NativeFailure::Quarantined)?;
+        drop(guard);
+        zone.clear_current(self.source.slot);
+        self.handoff = Some(receipt);
         Ok(LifecycleOutcome::Transferred {
             progress: carrick_core::Served::Idle,
             result: SyscallResult::new(0),
@@ -13311,33 +13414,35 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<u32, NativeProcessError> {
         let forked = self.fork_reserved(child_tid, fork_intent);
-        // A fork contended by a sibling's birth reserved nothing, and its
-        // enrolment must survive until that sibling's release publishes it.
-        if super::native_fork_refusal::sibling_birth(&forked).is_some() {
+        // A held-back fork reserved nothing, and its enrolment must survive
+        // until the owner it waits for publishes it.
+        if super::native_fork_refusal::held_back(&forked).is_some() {
             return forked;
         }
         // Every path through the birth has released or rolled back its
         // reservation by now.
-        self.release_birth_waiters(self.key)?;
+        self.release_reservation_waiters(self.key)?;
         forked
     }
-    /// A sibling's wait that found this process's birth reservation held
-    /// parked on the process channel (#2095): publish it so that wait reruns.
-    /// Called once the reservation is released or rolled back.
-    fn release_birth_waiters(&mut self, reserved: TaskKey) -> Result<(), NativeFailure> {
-        let channel = {
-            let mut graph = self.runtime.graph.lock();
-            if !graph.birth_waiters.remove(&reserved) {
-                return Ok(());
-            }
-            graph
-                .owner
-                .task(reserved)
-                .ok()
-                .and_then(|row| row.native().resources().channel.clone())
-                .ok_or(NativeFailure::Quarantined)?
-        };
-        self.publish_channel(&channel)
+    /// The birth that reserved `process` released it or rolled it back:
+    /// publish whoever waits for it (#2095, #4386).
+    fn release_reservation_waiters(&mut self, process: TaskKey) -> Result<(), NativeFailure> {
+        let released = self
+            .runtime
+            .graph
+            .lock()
+            .reservation_waiters
+            .released(&process);
+        self.publish_released_waiters(released)
+    }
+    fn publish_released_waiters(
+        &mut self,
+        released: reservation_wait::ReleasedWaiters,
+    ) -> Result<(), NativeFailure> {
+        for channel in released {
+            self.publish_channel(&channel)?;
+        }
+        Ok(())
     }
     /// The body of `fork_owned`, folded into its frame: the build's fork
     /// chains charge `fork_owned` across every fork callee, so this frame
@@ -13668,6 +13773,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     ));
                 }
             }
+            // A relative's exit waits to reserve this process (#4386).
+            if graph.reservation_waiters.claimed(&self.key) {
+                return Err(graph.hold_back_fork(self.key));
+            }
+            let row = graph
+                .owner
+                .task(self.key)
+                .map_err(|_| NativeProcessError::Stale)?;
             let parent_mm = row.native().resources().mm.clone();
             let parent_address = row.native().resources().address;
             let identity = row.identity();
@@ -13767,26 +13880,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             };
             let permit = match graph.owner.reserve_birth(snapshot, snapshot, transaction) {
                 Ok(permit) => permit,
-                Err(error) => {
-                    let channel = graph
-                        .owner
-                        .task(self.key)
-                        .ok()
-                        .and_then(|row| row.native().resources().channel.clone());
-                    return Err(match channel {
-                        // A sibling's birth holds this process's reservation
-                        // (#2095's contention, met by a second fork). Enrol
-                        // on its release under the guard that observed it.
-                        Some(channel) if birth_reserved_by_sibling(&error, self.key) => {
-                            graph.birth_waiters.insert(self.key);
-                            super::native_fork_refusal::contended(
-                                NativeForkStage::BirthReservation,
-                                channel.generation.generation(),
-                            )
-                        }
-                        _ => busy(NativeForkStage::BirthReservation),
-                    });
+                // A sibling's birth holds this process's reservation
+                // (#2095's contention, met by a second fork).
+                Err(error) if birth_reserved_by_sibling(&error, self.key) => {
+                    return Err(graph.hold_back_fork(self.key));
                 }
+                Err(_) => return Err(busy(NativeForkStage::BirthReservation)),
             };
             (
                 snapshot,
