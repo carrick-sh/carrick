@@ -2280,6 +2280,8 @@ pub struct NativeMember<'a, C: ProcessContext> {
     expected_host: carrick_core::terminal::ThreadBirthIdentity,
     /// True while this member executes host-loaded (`!has_native_execution_owner`)
     /// and drops its temporary `AdmissionHome` `ZoneRecord` between EL1 calls.
+    /// Each rehome decides it anew; a leader that never rehomes has it decided
+    /// by [`NativeProcessRuntime::commit_ring_leader`].
     host_loaded: bool,
 }
 impl<C: ProcessContext> ExitMember for NativeMember<'_, C> {
@@ -6766,6 +6768,29 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             return Err(NativeProcessError::Invalid);
         }
         stock.commit_claim(claim)
+    }
+
+    /// The ring takes this root for good: its seat keeps the record this entry
+    /// registered, so no later entry rehomes the leader (#4258). Every owner
+    /// that asks who runs the leader learns it here: the page for its stock
+    /// and retirement, the member for its stops and signals.
+    pub fn commit_ring_leader(&self) -> Result<(), NativeProcessError> {
+        let mut graph = self.graph.lock();
+        let key = graph.root_key;
+        let resources = graph
+            .owner
+            .task_mut(key)
+            .map_err(|_| NativeProcessError::Stale)?
+            .native_mut()
+            .resources_mut();
+        let leader = resources
+            .members
+            .iter_mut()
+            .find(|member| core::ptr::eq(member.control.control(), resources.control))
+            .ok_or(NativeProcessError::Stale)?;
+        leader.host_loaded = false;
+        resources.page.publish_ring_leader();
+        Ok(())
     }
 
     /// Admit carrier-retained control storage for a fresh native root and
