@@ -120,7 +120,7 @@ impl Space {
         Space { root, table }
     }
     /// The entry for the page at `va`, with every table above it made.
-    fn entry(&self, va: UserVa) -> &'static AtomicU64 {
+    pub fn entry(&self, va: UserVa) -> &'static AtomicU64 {
         let part = |level: u32| (va.get() >> (12 + 9 * level)) as usize % 512;
         let mut table = self.table;
         for level in [3, 2, 1] {
@@ -186,6 +186,9 @@ impl Space {
             self.map(start - skip as u64, page, CODE);
         }
         to
+    }
+    pub fn root(&self) -> &<A as Arch>::Root {
+        &self.root
     }
     pub fn activate(&self) {
         // SAFETY: nothing goes back, so its tables live for ever.

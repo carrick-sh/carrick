@@ -6,6 +6,8 @@
 mod copies;
 #[cfg(target_os = "none")]
 mod flush_parked;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+mod probes;
 #[cfg(target_os = "none")]
 mod registers;
 #[cfg(target_os = "none")]
@@ -34,6 +36,11 @@ const TESTS: &[(&str, fn(&mut support::Cx))] = &[
         "control_flush_tell_nobody",
         flush_parked::control_unparked_not_flushed,
     ),
+    ("selectors", probes::selectors),
+    ("last_word", probes::last_word),
+    ("local_table", probes::local_table),
+    ("step_over_syscall", probes::step_over_syscall),
+    ("flush_storm", probes::flush_storm),
 ];
 
 #[cfg(target_os = "none")]

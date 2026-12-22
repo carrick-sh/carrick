@@ -38,4 +38,9 @@ pub const TESTS: &[&str] = &[
     "control_parked_cpu_not_flushed",
     "flush_never_late",
     "control_flush_tell_nobody",
+    "selectors",
+    "last_word",
+    "local_table",
+    "step_over_syscall",
+    "flush_storm",
 ];
