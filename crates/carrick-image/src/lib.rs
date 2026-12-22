@@ -110,7 +110,7 @@ mod entries;
 mod held_dir;
 
 pub use entries::{
-    BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, Reclaimed, RemovedImage,
+    BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, NotRemovable, Reclaimed,
     UnreadableEntries,
 };
 
@@ -785,17 +785,14 @@ impl ImageStore {
     /// Remove an image identified by a reference (`name:tag`), by image id (the
     /// `IMAGE ID` from `carrick images`, full or prefix), or by the whole
     /// [`BrokenEntry::id`] of an entry that cannot be listed as an image. An id
-    /// may carry the `sha256:` the Docker API gives it. `None` if
-    /// nothing matched.
-    pub fn remove_image_by_spec(&self, spec: &str) -> std::io::Result<Option<RemovedImage>> {
+    /// may carry the `sha256:` the Docker API gives it. Returns the reference or
+    /// the id it was removed by, or `None` if nothing matched.
+    pub fn remove_image_by_spec(&self, spec: &str) -> Result<Option<String>, NotRemovable> {
         // 1. As a reference.
         if let Ok(image) = ImageReference::parse(spec)
             && self.remove_image(&image)?
         {
-            return Ok(Some(RemovedImage {
-                name: image.canonical(),
-                also: Vec::new(),
-            }));
+            return Ok(Some(image.canonical()));
         }
         // 2. As an image id (prefix of the short manifest digest).
         let id = spec.strip_prefix("sha256:").unwrap_or(spec);
@@ -810,13 +807,10 @@ impl ImageStore {
             for info in matches {
                 std::fs::remove_dir_all(&info.image_dir)?;
             }
-            return Ok(Some(RemovedImage {
-                name,
-                also: Vec::new(),
-            }));
+            return Ok(Some(name));
         }
         // 3. As the id of a broken entry.
-        self.remove_broken_entry(id)
+        Ok(self.remove_broken_entry(id)?.then(|| id.to_owned()))
     }
 
     /// Tag a stored image under a new reference (`docker tag`): copy the
@@ -1732,10 +1726,10 @@ mod tests {
         entry.unwrap_or_else(|| panic!("{broken:?}")).id.clone()
     }
 
-    /// Removing an entry that is a link, or lies behind one, removes the link
-    /// and nothing it leads to.
+    /// An entry that is a link, or lies behind one, is not removed, whatever the
+    /// link leads to. Only the user can tell whether images are behind it.
     #[test]
-    fn removing_a_broken_entry_never_deletes_through_a_link() {
+    fn a_broken_entry_at_or_behind_a_link_is_not_removed() {
         // Where the link is, where it points (from the link's directory, or
         // `OUT` for a directory outside the store), and the entry to remove.
         let cases = [
@@ -1744,6 +1738,12 @@ mod tests {
             ("two levels up", "torn", "OUT", "torn/a/b"),
             ("to a healthy image", "alias/1", "../good/1", "alias/1/gone"),
             ("above a healthy image", "alias", "good", "alias/2"),
+            (
+                "to another damaged entry",
+                "alias/1",
+                "../good/2",
+                "alias/1",
+            ),
             ("dangling", "torn/1", "OUT/missing", "torn/1"),
             ("dangling, one level up", "torn", "OUT/missing", "torn"),
         ];
@@ -1765,83 +1765,23 @@ mod tests {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             let target = target.replace("OUT", outside.path().to_str().unwrap());
             std::os::unix::fs::symlink(target, &link).unwrap();
-            let before = (tree(outside.path()), tree(&library.join("good")));
+            let before = (tree(outside.path()), tree(tmp.path()));
 
             let entry = library.join(entry);
-            let id = broken_id(&store, &entry);
-            let removed = store.remove_image_by_spec(&id);
-            let after = (tree(outside.path()), tree(&library.join("good")));
-            assert_eq!(after, before, "{what}: {removed:?}");
-            let removed = removed.unwrap().unwrap();
-            assert_eq!(removed.name, id, "{what}");
-            assert!(removed.also.is_empty(), "{what}: {:?}", removed.also);
-            assert!(!link.is_symlink(), "{what}");
-
-            // What blocks cleanup now is only what is broken without the link.
-            for entry in ["good/1/gone", "good/2"] {
-                let id = broken_id(&store, &library.join(entry));
-                assert!(store.remove_image_by_spec(&id).unwrap().is_some());
+            let listing = store.list_images().broken;
+            let listed = listing.iter().find(|broken| broken.dir == entry).unwrap();
+            let refused = store.remove_image_by_spec(&listed.id);
+            assert_eq!((tree(outside.path()), tree(tmp.path())), before, "{what}");
+            // The listing knew that the removal would be refused, and why.
+            for refusal in [refused.as_ref().err(), listed.not_removable.as_ref()] {
+                assert!(
+                    matches!(refusal, Some(NotRemovable::Link(path)) if *path == link),
+                    "{what}: {refusal:?}"
+                );
             }
-            assert_eq!(store.gc_blobs().unwrap().blobs, 1, "{what}");
-            assert_eq!(blob_names(&store), ["0a"], "{what}");
+            assert!(store.gc_blobs().is_err(), "{what}");
+            assert_eq!(blob_names(&store), ["0a", "0b"], "{what}");
         }
-    }
-
-    /// Removing the link would take a readable image out of the store, and the
-    /// next cleanup would then delete that image's layers.
-    #[test]
-    fn a_link_that_also_leads_to_an_image_is_not_removed() {
-        for stored_name in ["docker.io/library/disk:1", "Not A Name"] {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let outside = tempfile::TempDir::new().unwrap();
-            let store = ImageStore::new(tmp.path());
-            fake_image(&store, "disk:1", "sha256:a", &[("sha256:0a", 10)]);
-            fake_image(&store, "disk:2", "sha256:b", &[("sha256:0b", 20)]);
-            rename_stored_image(&store, "disk:1", stored_name);
-            let link = tmp.path().join("images/docker.io/library/disk");
-            std::fs::write(link.join("2/carrick-image.json"), b"{").unwrap();
-            let disk = outside.path().join("disk");
-            std::fs::rename(&link, &disk).unwrap();
-            std::os::unix::fs::symlink(&disk, &link).unwrap();
-            let before = tree(outside.path());
-
-            let id = broken_id(&store, &link.join("2"));
-            let err = store.remove_image_by_spec(&id).unwrap_err().to_string();
-            assert!(err.contains(link.to_str().unwrap()), "{err}");
-            assert!(link.is_symlink());
-            assert_eq!(tree(outside.path()), before);
-            assert!(store.gc_blobs().is_err());
-            assert_eq!(blob_names(&store), ["0a", "0b"]);
-        }
-    }
-
-    /// Damaged entries that leave the store with a link are named. An entry
-    /// that another path still leads to is not one of them.
-    #[test]
-    fn removing_a_link_names_the_damaged_entries_that_go_with_it() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let outside = tempfile::TempDir::new().unwrap();
-        let store = ImageStore::new(tmp.path());
-        let library = tmp.path().join("images/docker.io/library");
-        std::fs::create_dir_all(library.join("kept/1")).unwrap();
-        std::fs::write(library.join("kept/1/carrick-image.json"), b"{").unwrap();
-        for tag in ["1", "2"] {
-            std::fs::create_dir(outside.path().join(tag)).unwrap();
-            std::fs::write(outside.path().join(tag).join("config.json"), b"{}").unwrap();
-        }
-        std::os::unix::fs::symlink(library.join("kept"), outside.path().join("kept")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), library.join("disk")).unwrap();
-        let before = tree(outside.path());
-
-        let other = broken_id(&store, &library.join("disk/2"));
-        let id = broken_id(&store, &library.join("disk/1"));
-        let removed = store.remove_image_by_spec(&id).unwrap().unwrap();
-        let also: Vec<&str> = removed.also.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(also, [other], "{removed:?}");
-        assert_eq!(tree(outside.path()), before);
-        let left = store.list_images().broken;
-        assert_eq!(left.len(), 1, "{left:?}");
-        assert_eq!(left[0].dir, library.join("kept/1"));
     }
 
     /// An entry's directory can hold other images, under any name that is valid
@@ -1917,22 +1857,28 @@ mod tests {
         let manifest = slow.join("manifest.json");
         let made = std::process::Command::new("mkfifo").arg(&manifest).status();
         assert!(made.unwrap().success());
-        let reclaimed = std::thread::scope(|scope| {
-            let cleanup = scope.spawn(|| store.gc_blobs());
+        let pulled = store.blob_path("sha256:0c").unwrap();
+        std::thread::spawn(move || {
             let mut writer = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&manifest)
                 .unwrap();
-            std::fs::write(store.blob_path("sha256:0c").unwrap(), b"pulled").unwrap();
+            std::fs::write(pulled, b"pulled").unwrap();
             let config = serde_json::json!({
                 "schemaVersion": 2,
                 "config": {"mediaType": IMAGE_CONFIG_MEDIA_TYPE, "digest": "sha256:c", "size": 1},
                 "layers": [],
             });
             std::io::Write::write_all(&mut writer, config.to_string().as_bytes()).unwrap();
-            drop(writer);
-            cleanup.join().unwrap()
         });
+        let (done, cleanup) = std::sync::mpsc::channel();
+        let cleaned = store.clone();
+        std::thread::spawn(move || done.send(cleaned.gc_blobs()));
+        // Neither thread is joined: if cleanup reads the FIFO never, or twice,
+        // one of them waits on it for good, and the test must fail, not hang.
+        let reclaimed = cleanup
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("cleanup reads the entry once and returns");
         assert_eq!(reclaimed.unwrap().blobs, 1, "only 0b");
         assert_eq!(blob_names(&store), ["0a", "0c"]);
     }
@@ -1997,7 +1943,7 @@ mod tests {
         );
         // By short image id (prefix of the 12-hex digest).
         assert_eq!(
-            store.remove_image_by_spec("abcdef").unwrap().unwrap().name,
+            store.remove_image_by_spec("abcdef").unwrap().unwrap(),
             "abcdef012345"
         );
         assert!(store.list_images().images.is_empty());
@@ -2010,11 +1956,7 @@ mod tests {
             &[("sha256:2222", 50)],
         );
         assert_eq!(
-            store
-                .remove_image_by_spec("alpine:3")
-                .unwrap()
-                .unwrap()
-                .name,
+            store.remove_image_by_spec("alpine:3").unwrap().unwrap(),
             "docker.io/library/alpine:3"
         );
         assert!(store.list_images().images.is_empty());

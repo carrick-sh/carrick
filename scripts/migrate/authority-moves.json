@@ -660,7 +660,7 @@
       "issue": 4368
     },
     {
-      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "owner": "carrick_image::held_dir::HeldDir::kind",
       "issue": 4368
     },
     {

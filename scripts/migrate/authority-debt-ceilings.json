@@ -36544,28 +36544,28 @@
     {
       "family": "host_backing",
       "operation": "rustix::fs::statat",
-      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "owner": "carrick_image::held_dir::HeldDir::kind",
       "lane": "freebsd_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "rustix::fs::statat",
-      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "owner": "carrick_image::held_dir::HeldDir::kind",
       "lane": "linux_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "rustix::fs::statat",
-      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "owner": "carrick_image::held_dir::HeldDir::kind",
       "lane": "macos_cli_default",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "rustix::fs::statat",
-      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "owner": "carrick_image::held_dir::HeldDir::kind",
       "lane": "netbsd_cli",
       "ceiling": 1
     },

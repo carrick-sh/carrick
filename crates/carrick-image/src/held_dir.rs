@@ -9,9 +9,11 @@
 use std::ffi::OsStr;
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+use crate::entries::NotRemovable;
 
 /// One name in a directory: never `..`, and never a path of several.
 #[derive(Clone, Copy)]
@@ -32,26 +34,20 @@ impl<'a> ChildName<'a> {
 /// An open directory that was reached from the store's root without a link.
 pub(crate) struct HeldDir(OwnedFd);
 
-/// What a path under the store's root leads to.
-pub(crate) enum Resolved<'a> {
-    /// The path is a real directory, and so is every one above it.
-    Dir {
-        parent: HeldDir,
-        name: ChildName<'a>,
-        dir: HeldDir,
-    },
-    /// The first link on the way, which may be the path itself. It was not
-    /// followed.
-    Link {
-        parent: HeldDir,
-        name: ChildName<'a>,
-        path: PathBuf,
-    },
+/// A real directory in the store, and so is every one above it.
+pub(crate) struct Resolved<'a> {
+    pub(crate) parent: HeldDir,
+    pub(crate) name: ChildName<'a>,
+    pub(crate) dir: HeldDir,
 }
 
-/// Resolve `relative` from `root`. Only `root` itself may be reached through a
-/// link: it is where the user put the store.
-pub(crate) fn resolve<'a>(root: &Path, relative: &'a Path) -> Result<Resolved<'a>> {
+/// Resolve `relative` from `root`, refusing the first link on the way, which
+/// may be the path itself. Only `root` may be reached through a link: it is
+/// where the user put the store.
+pub(crate) fn resolve<'a>(
+    root: &Path,
+    relative: &'a Path,
+) -> std::result::Result<Resolved<'a>, NotRemovable> {
     let mut parent = HeldDir::open(rustix::fs::CWD, root, OFlags::empty())?;
     let mut path = root.to_path_buf();
     let mut names = relative.iter().map(ChildName::new).peekable();
@@ -61,17 +57,17 @@ pub(crate) fn resolve<'a>(root: &Path, relative: &'a Path) -> Result<Resolved<'a
         let dir = match HeldDir::open(&parent.0, name.0, OFlags::NOFOLLOW) {
             Ok(dir) => dir,
             // Hosts differ in the error they give for a link here.
-            Err(_) if parent.is_link(name)? => {
-                return Ok(Resolved::Link { parent, name, path });
+            Err(_) if parent.kind(name)? == Some(FileType::Symlink) => {
+                return Err(NotRemovable::Link(path));
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         };
         if names.peek().is_none() {
-            return Ok(Resolved::Dir { parent, name, dir });
+            return Ok(Resolved { parent, name, dir });
         }
         parent = dir;
     }
-    Err(Error::new(ErrorKind::InvalidInput, "an empty path"))
+    Err(Error::new(ErrorKind::InvalidInput, "an empty path").into())
 }
 
 impl HeldDir {
@@ -81,9 +77,13 @@ impl HeldDir {
         Ok(Self(fd))
     }
 
-    fn is_link(&self, name: ChildName<'_>) -> Result<bool> {
-        let stat = rustix::fs::statat(&self.0, name.0, AtFlags::SYMLINK_NOFOLLOW)?;
-        Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Symlink)
+    /// What `name` itself is, a link included. `None` if there is no such name.
+    pub(crate) fn kind(&self, name: ChildName<'_>) -> Result<Option<FileType>> {
+        match rustix::fs::statat(&self.0, name.0, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Delete the file or link called `name`, never what a link points to.
@@ -116,11 +116,7 @@ mod tests {
                 std::fs::create_dir_all(root.join("a/b")).unwrap();
                 std::fs::write(root.join("a/b/file"), b"x").unwrap();
             }
-            let Resolved::Dir { parent, name, dir } =
-                resolve(store.path(), Path::new("a/b")).unwrap()
-            else {
-                panic!("a/b is a directory");
-            };
+            let Resolved { parent, name, dir } = resolve(store.path(), Path::new("a/b")).unwrap();
             let moved = store.path().join("moved");
             std::fs::rename(store.path().join(swapped), &moved).unwrap();
             std::os::unix::fs::symlink(outside.path().join(swapped), store.path().join(swapped))
