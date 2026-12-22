@@ -88,7 +88,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
-| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one |
+| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
 | **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder |
@@ -114,7 +114,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 
 | Habit | Who catches it |
 |---|---|
-| **Numbers that wrap unnoticed** | Overflow checks stay on in the product, kernel included. So a wrap stops with its line. Code that means to wrap says so with `wrapping_add` |
+| **Numbers that wrap unnoticed** | In what *we* build, which is the kernel file and our tests, overflow checks stay on, so a wrap stops with its line. Code that means to wrap says so with `wrapping_add`. **An embedder's build has his profile and not ours,** and in release that has no such checks. So the crates that he builds get `arithmetic_side_effects`: `machine`, `kvm`, `hvf`, `elf`, `cpu-model`, `wire` and `carrick`. A sum that can fail returns an error there. That's better than a stop anyway, because it's his process |
 | **Casts that lose bits or the sign** | `cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`. `carrick_wire::index` turns 64 bits into an index, because both sides are 64-bit and an assertion says so |
 | **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, so `stop` is the only way |
 | **Bytes read by hand** | `little_endian_bytes`, `host_endian_bytes` and `big_endian_bytes`; `disallowed_methods` for `from_raw_parts`, `transmute` and `read_unaligned`; `indexing_slicing`. Only `bytes.rs` and `racy.rs` in `carrick-wire` expect them. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
@@ -142,6 +142,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 6. `Deref` only on something that holds one other thing. A macro only where a function can't do it.
 7. No recursion.
 8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and read.
+9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
 
 ## 4. The interfaces
 

@@ -368,11 +368,13 @@ It still comes, right after the line and before we widen. Only there can a test 
 
 *Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the registers. Until then a `Wreck` says that it has none.
 
+**It also switches on `door` for the crates that an embedder builds** (NUMBER, D3.1): `carrick-machine`, `-kvm`, `-hvf`, `-elf` and `-cpu-model`. With #4430 merged that's 16 findings, half of them in `carrick-machine`, which T1 rewrites in part anyway. The lint doesn't see a shift by a variable, one `sum` and one `next_multiple_of` there, so look at those by hand. T5 starts with the lint on.
+
 *Tests:* `the_loader_keeps_its_places_apart`, `ram_too_small_for_the_tables_is_refused`, `a_crash_is_read_after_the_halt`. And one row of 0.7 that nobody has written yet, `the_fault_path_answers_a_flush`: T4b needs to know that. *Planted:* `RingsForOneCpu`, caught by the first. If 1.0e isn't there yet, whoever lands second adds it. The same goes for T2.
 
 ### T2 The wire's slots, ring and commands (D)
 
-*Files:* `carrick-wire/src/{slot,ring,command}.rs`. **Every body of 1.3a's table, whole.** Nothing is thin here, because a wrong slot would look like everybody else's mistake. *Test:* `every_malformed_slot_is_refused`. *Planted:* `SpareWordPasses`.
+*Files:* `carrick-wire/src/{slot,ring,command}.rs`. **Every body of 1.3a's table, whole.** Nothing is thin here, because a wrong slot would look like everybody else's mistake. *Test:* `every_malformed_slot_is_refused`. *Planted:* `SpareWordPasses`. It adds `carrick-wire` to T1's line for `door`: 12 findings, 7 of them in the copy loops of `racy.rs`, which expects the lint once, at its top.
 
 The model (1.3a) follows at once, and T6 waits for it. T5 may use the ring before that, because its guest only plays a script.
 
@@ -611,7 +613,7 @@ allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 ignore_without_reason = "warn"
 
-# A number that wraps stops the program, in the product too.
+# A number that wraps stops what we build: the kernel file. An embedder's build has his own profile, so see `door` in lint.sh.
 [profile.release]
 overflow-checks = true
 
@@ -672,7 +674,7 @@ tests="$all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy:
 # In guest code, `carrick_wire::stop` is the only way to stop.
 guest="$all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W clippy::unimplemented
     -W clippy::large_stack_frames"
-# Here every number may have come from a program or from the guest.
+# Here every number may have come from a program or from the guest, or the embedder's profile lets a sum wrap.
 door="-W clippy::arithmetic_side_effects"
 
 cargo clippy --locked --workspace --all-targets -- $tests
@@ -691,6 +693,9 @@ for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat
     cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
+# T1 adds $door to the Mac's line, and this one:
+#   cargo clippy --locked --no-deps -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -- $all $door
+# T2 adds -p carrick-wire to it.
 # T5 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
 #           -W clippy::print_stdout -W clippy::print_stderr
 # 1.3a adds:  --exclude carrick-model     to the second line, because it is a test's harness.
@@ -1305,7 +1310,7 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 
 The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction's arithmetic wraps and truncates by definition. By reading a sample, **four types take nearly all the byte handling:** `XSave`, by field; records for descriptors, gates and interrupt frames; `store` and `load`; and one writer for machine code, `Code::put<T: Record>`, for what `emit.rs` appends today. What's public shrinks to `Soft` and its options, and to what the arm64 engine needs of `carrick-soft`.
 
-**Overflow checks stay on** in all three. The spike ran without them, so expect a few stops where the engine means to wrap. Say so there with `wrapping_add`. Measure what they cost in 1.7c, and only then ask to turn them off for these crates.
+**Overflow checks stay on** in our own builds of all three. The spike ran without them, so expect a few stops where the engine means to wrap. Say so there with `wrapping_add`. In an embedder's release build they are off, whatever we choose. So our tests with the checks must find such a place, and wherever a wrap would do harm, such as a guest address or a length, the engine checks it itself. Time it without them, as an embedder would run it.
 
 ## The builders' gap list, item by item
 
