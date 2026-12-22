@@ -2830,8 +2830,12 @@ pub struct ZoneCounters {
     /// Host `GroupStop`/`Control` claims refused for a native-owned record
     /// holding no host zone-wait continuation (§2.1 rule 1, L7b.3a).
     pub native_host_claim_refusals: AtomicU64,
-    /// Home-retention or retained-home refresh refusals (#4225, #4258).
+    /// Home-retention or retained-home refresh refusals (#4225, #4258), save
+    /// [`RetainedHomeRefusal::Terminal`]: none is expected in any run.
     pub retained_home_refusals: AtomicU64,
+    /// Loads refused because their process was already ending
+    /// ([`RetainedHomeRefusal::Terminal`]): the executor retires the thread.
+    pub retained_home_terminals: AtomicU64,
     /// Times a thread-group leader's registered member moved onto another
     /// lane record (`rehome_entry`): a ring-resident root never does
     /// (#4225, #4258 L7b.4).
@@ -8507,11 +8511,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// load of the thread `load` (#4225, #4258). A registered record is
     /// switched in: from here the ring owns the thread on this slot, exactly
     /// as it owns one EL1 switched in, and `load`'s execution generation is
-    /// the record's. Refused (and counted in
-    /// [`ZoneCounters::retained_home_refusals`]), changing nothing, when a
-    /// terminal is published, or unless `Registered(record)` names that exact
-    /// incarnation of `load`'s own thread, native-owned, at rest, and not
-    /// ahead of `load`'s generation.
+    /// the record's. Refused, changing nothing, when a terminal is published
+    /// (counted in [`ZoneCounters::retained_home_terminals`]), or unless
+    /// `Registered(record)` names that exact incarnation of `load`'s own
+    /// thread, native-owned, at rest, and not ahead of `load`'s generation
+    /// (counted in [`ZoneCounters::retained_home_refusals`]).
     pub fn retain_home(
         &self,
         slot: SlotId,
@@ -8520,16 +8524,25 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         terminal: RetainedHomeTerminal,
     ) -> Result<(), RetainedHomeRefusal> {
         let result = self.try_retain_home(slot, retention, load, terminal);
-        if result.is_err() {
-            self.count_home_refusal();
+        if let Err(refusal) = result {
+            self.count_home_refusal(refusal);
         }
         result
     }
 
-    fn count_home_refusal(&self) {
-        self.counters
-            .retained_home_refusals
-            .fetch_add(1, Ordering::Relaxed);
+    fn count_home_refusal(&self, refusal: RetainedHomeRefusal) {
+        let count = match refusal {
+            RetainedHomeRefusal::Terminal => &self.counters.retained_home_terminals,
+            RetainedHomeRefusal::Stale
+            | RetainedHomeRefusal::NotNativeOwned
+            | RetainedHomeRefusal::Claimed
+            | RetainedHomeRefusal::Homed
+            | RetainedHomeRefusal::IdentityMismatch
+            | RetainedHomeRefusal::GenerationRegressed
+            | RetainedHomeRefusal::NoRingStock
+            | RetainedHomeRefusal::Unswitched => &self.counters.retained_home_refusals,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn try_retain_home(
@@ -8629,7 +8642,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         } else {
             RetainedHomeRefusal::Claimed
         };
-        self.count_home_refusal();
+        self.count_home_refusal(refusal);
         Err(refusal)
     }
 
@@ -8639,7 +8652,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn withdraw_first_registration(&self, slot: SlotId) {
         if self.slot(slot).retained_home() == RetainedHome::AwaitingRegistration {
             self.slot(slot).set_retained_home(RetainedHome::None);
-            self.count_home_refusal();
+            self.count_home_refusal(RetainedHomeRefusal::NoRingStock);
         }
     }
 
@@ -8649,7 +8662,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn unswitched_home(&self, slot: SlotId) -> Option<RetainedHomeRefusal> {
         let s = self.slot(slot);
         (s.current().is_none() && matches!(s.retained_home(), RetainedHome::Record(_))).then(|| {
-            self.count_home_refusal();
+            self.count_home_refusal(RetainedHomeRefusal::Unswitched);
             RetainedHomeRefusal::Unswitched
         })
     }
@@ -11024,6 +11037,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 native_member_forward_refusals: _,
                 native_host_claim_refusals: _,
                 retained_home_refusals: _,
+                retained_home_terminals: _,
                 leader_rehomes: _,
                 resident_host_parks: _,
                 resident_unmanaged_births: _,
@@ -11239,6 +11253,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.retained_home_refusals,
             base_offset + ::core::mem::offset_of!(Self, retained_home_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retained_home_terminals,
+            base_offset + ::core::mem::offset_of!(Self, retained_home_terminals) as u64,
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(

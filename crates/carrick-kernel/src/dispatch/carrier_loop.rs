@@ -2393,14 +2393,20 @@ mod tests {
             for (cause, expected) in cases {
                 let page = live_page();
                 page.process_exit_custody().publish_cancellation(cause);
-                let before = home_refusals(zone);
+                let terminals = || {
+                    zone.counters
+                        .retained_home_terminals
+                        .load(Ordering::Relaxed)
+                };
+                let before = terminals();
                 let Ok(loaded) = publish_with_home(zone, slot, resident(retention, 5, &page))
                 else {
                     panic!("{retention:?} under {cause:?} refused the slot");
                 };
                 assert_eq!(loaded, expected, "{retention:?} under {cause:?}");
                 let terminal = expected == ResidentSlotLoaded::Terminal;
-                assert_eq!(home_refusals(zone) - before, u64::from(terminal));
+                assert_eq!(terminals() - before, u64::from(terminal));
+                assert_eq!(home_refusals(zone), 0, "an ending process is no refusal");
                 if terminal {
                     assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
                     assert_eq!(zone.slot(slot).current(), None);
