@@ -283,6 +283,16 @@ pub fn terminal_descriptor_is_reservation_placeholder(descriptor: u64) -> bool {
         == SW_RESERVATION_PLACEHOLDER
 }
 
+/// Whether `descriptor` says its page holds none of the guest's bytes: no
+/// output recorded, a retired one, or a reservation placeholder. A native
+/// fork child inherits nothing for such a word, so it must never cover a page
+/// a host store reached ([`UntouchedTag::Stored`]).
+pub fn terminal_descriptor_holds_nothing(descriptor: u64) -> bool {
+    descriptor == 0
+        || terminal_descriptor_is_retired(descriptor)
+        || terminal_descriptor_is_reservation_placeholder(descriptor)
+}
+
 /// An aarch64 terminal leaf word that no move holds staged (#3232). Only
 /// [`StableLeaf::read`] mints one outside this crate, so a reader holding a
 /// `LeafWord` holds a settled leaf.
@@ -1836,6 +1846,11 @@ pub enum UntouchedTag {
     /// The caller proves the page holds no store: it was just mapped
     /// private and anonymous.
     Set,
+    /// The host stores into the page through its identity mapping of the
+    /// frame. A terminal that says the page holds nothing
+    /// ([`terminal_descriptor_holds_nothing`]) becomes the page's absent
+    /// identity leaf, which is where the bytes land; any other is as it was.
+    Stored,
 }
 
 /// `descriptor` as a reservation placeholder, when it can be one: invalid
@@ -1883,10 +1898,19 @@ pub enum TerminalRule {
 
 impl TerminalRule {
     /// The host is about to store into the page through its own mapping of
-    /// the frame, which takes no fault: the terminal is as it was, but no
-    /// longer untouched. It changes nothing else, so a sibling's first touch
-    /// that published the page meanwhile stays published.
+    /// the frame, which takes no fault. A sibling's first touch that
+    /// published the page meanwhile stays published.
     pub const HOST_STORE: Self = Self::Pt {
+        op: None,
+        reset_retired: false,
+        deny_host_buffers: false,
+        fork_arm: false,
+        adopt_private: false,
+        untouched: UntouchedTag::Stored,
+    };
+
+    /// Forget that the page was untouched, and nothing else.
+    pub const DROP_UNTOUCHED: Self = Self::Pt {
         op: None,
         reset_retired: false,
         deny_host_buffers: false,
@@ -2038,7 +2062,7 @@ pub fn terminal_rule_edit(
                 current = (current & !AP_MASK) | AP_PRIV_RO;
             }
             let tag = match untouched {
-                UntouchedTag::Drop => false,
+                UntouchedTag::Drop | UntouchedTag::Stored => false,
                 UntouchedTag::Keep => terminal_descriptor_is_reservation_placeholder(desc),
                 UntouchedTag::Set => true,
             };
@@ -2046,6 +2070,9 @@ pub fn terminal_rule_edit(
                 current = tag_untouched(current).unwrap_or(current);
             } else if terminal_descriptor_is_reservation_placeholder(current) {
                 current &= !SW_RESERVATION_PLACEHOLDER;
+            }
+            if untouched == UntouchedTag::Stored && terminal_descriptor_holds_nothing(current) {
+                current = pt_desc_for(asid_scoped_leaves, PtOp::Invalidate, block_start, level);
             }
             // Imported private backing can arrive restricted. Its admitted
             // permission operation supplies the write intent before COW arming.
@@ -9394,6 +9421,26 @@ mod tests {
         assert_eq!(word(&mgr, 3), live, "a published page stays published");
         assert!(untouched(&mgr, 4), "the neighbour keeps its tag");
 
+        // So does one into a page whose word is retired (its last mapping
+        // ended, or its bytes were discarded) or empty: it holds bytes now.
+        for (index, word_before) in [(6, "retired"), (7, "empty")] {
+            mgr.unmap_aliased(page(index), one, None).unwrap();
+            if word_before == "empty" {
+                let (location, _) = mgr.covering_terminal_offset(page(index)).unwrap();
+                mgr.write_desc(location, 0).unwrap();
+            }
+            assert!(terminal_descriptor_holds_nothing(word(&mgr, index)));
+            mgr.apply_rule(page(index), one, TerminalRule::HOST_STORE, None)
+                .unwrap();
+            let stored = word(&mgr, index);
+            assert!(
+                !terminal_descriptor_holds_nothing(stored),
+                "{word_before}: {stored:#x}"
+            );
+            assert_eq!(stored & VALID, 0, "{word_before}: no access is granted");
+            assert_eq!(stored & PA_MASK_4KIB, page(index), "{word_before}");
+        }
+
         // An access that publishes the page ends its untouched life.
         mgr.apply_rule(
             page(4),
@@ -14711,6 +14758,19 @@ mod tests {
         }
         let va = next(&mut image, 2);
         cases.push((va, 4 * PT_PAGE, hide(UntouchedTag::Set)));
+        // A host store over part of a retired block.
+        let retired_va = untouched_va + 3 * TWO_MIB;
+        image
+            .set_rw(retired_va, TWO_MIB as usize, false, None)
+            .unwrap();
+        image
+            .unmap_aliased(retired_va, TWO_MIB as usize, None)
+            .unwrap();
+        cases.push((
+            retired_va + 5 * PT_PAGE,
+            2 * PT_PAGE,
+            TerminalRule::HOST_STORE,
+        ));
         image.declare_live_hardware_image();
 
         let original = image.snapshot_image().unwrap();
