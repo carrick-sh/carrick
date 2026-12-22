@@ -6005,3 +6005,234 @@ fn ring_raw_exit_reclaims_external_signal_reserved_before_unregister_aarch64() {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
 }
+
+/// Where a sibling's raw `exit` stands when the exec owner closes the group.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawExitAt {
+    /// It holds its exit admission and has not committed: the owner parks,
+    /// and on main nobody wakes it (#4372).
+    Admitted,
+    /// It has committed and still owes its thread identity's retirement: on
+    /// main the owner counts two members and is killed (#4373).
+    Committed,
+}
+
+/// #4352: one thread calls `exit` while the thread-group leader's `execve`
+/// closes the group (`execve(2)`: every other thread is destroyed, and the
+/// new program runs). The exit started while the gate was open, so it ends in
+/// `serve_exit`, never in the closing member's checkpoint. Wherever the exit
+/// stands, the exec completes: the owner is woken if it parked, and it is
+/// never killed.
+#[cfg(test)]
+fn exec_completes_beside_a_raw_exit<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+    at: RawExitAt,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, sibling_control, sibling_slot, _) = spawn_born_sibling(fixture, make_words);
+    assert_eq!(fixture.page.live(), 2);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    {
+        let mut service = fixture.service();
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            owner.begin_exec_service(
+                super::test_exec_payload(b"/bin/static"),
+                None,
+                super::NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+    }
+    let successor_mm =
+        super::publish_test_exec_reply(fixture, fixture.control, fixture.slot, 71, 0xa0_0000);
+
+    // Resume the owner's record from its slot's queue; true when the exec
+    // finished, false when the owner parked again.
+    let resume_owner = move || {
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+            Some(fixture.record.id)
+        );
+        // SAFETY: this lane selected the owner's exact retained record.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let mut service = fixture.service();
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = owner.resume_checkpoint(|_| Ok(None));
+        assert!(owner.take_run_failure().is_none());
+        assert_eq!(
+            owner.take_root_exit(),
+            None,
+            "a sibling's exit must not kill the exec's caller"
+        );
+        match resumed {
+            Ok(NativeResume::NoPending) => true,
+            Ok(NativeResume::Left(None)) => false,
+            _ => panic!("the exec owner neither finished nor parked"),
+        }
+    };
+
+    let finished = std::sync::Arc::new(AtomicBool::new(false));
+    let reached = std::sync::Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (finished, reached) = (finished.clone(), reached.clone());
+        move || {
+            finished.store(resume_owner(), Ordering::Release);
+            reached.store(true, Ordering::Release);
+        }
+    };
+    let mut sibling_service = fixture.service();
+    sibling_service.waker_slot = sibling_slot;
+    match at {
+        RawExitAt::Admitted => {
+            // The clear-tid store runs inside the exit's admitted window.
+            sibling_control.set_clear_child_tid(0x4000);
+            sibling_service.tid_words.insert((1, 0x4000), 42);
+            super::set_before_signal_copy_hook(Box::new(move |_| hook()));
+        }
+        RawExitAt::Committed => {
+            *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(hook));
+        }
+    }
+    let sibling_source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: sibling_slot,
+    };
+    let mut sibling = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            sibling_source,
+            sibling_task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut sibling_service,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_raw_exit(
+            sibling_source,
+            sibling_task,
+            fixture.page,
+            sibling_control,
+            sibling.as_mut(),
+            isa,
+            0,
+        ),
+        CompletionRoute::Suspended
+    );
+    assert!(sibling.take_run_failure().is_none());
+    drop(sibling);
+    assert!(reached.load(Ordering::Acquire));
+    assert_eq!(fixture.page.live(), 1);
+
+    if at == RawExitAt::Admitted {
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "the exec must wait for an exit that has not committed"
+        );
+    }
+    if !finished.load(Ordering::Acquire) {
+        assert_eq!(
+            fixture.zone.slot(fixture.slot).queued(),
+            1,
+            "the last exiting sibling must wake the exec owner parked on it"
+        );
+        assert!(resume_owner(), "nothing is left for the exec to wait for");
+    }
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_parked_on_a_raw_exit_is_woken_by_its_commit_x86() {
+    exec_completes_beside_a_raw_exit::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        RawExitAt::Admitted,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_parked_on_a_raw_exit_is_woken_by_its_commit_aarch64() {
+    exec_completes_beside_a_raw_exit::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        RawExitAt::Admitted,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_beside_a_committed_raw_exit_survives_x86() {
+    exec_completes_beside_a_raw_exit::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        RawExitAt::Committed,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn an_exec_beside_a_committed_raw_exit_survives_aarch64() {
+    exec_completes_beside_a_raw_exit::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        RawExitAt::Committed,
+    );
+}
