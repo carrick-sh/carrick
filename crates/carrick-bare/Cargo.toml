@@ -1,0 +1,22 @@
+[package]
+name = "carrick-bare"
+description = "A guest with no kernel, and the tests that every CPU leaf and backend must pass with it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "guest"
+path = "guest/main.rs"
+test = false
+
+[dependencies]
+carrick-arch.workspace = true
+carrick-wire.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+carrick-cpu-arm64 = { workspace = true, features = ["programs"] }
