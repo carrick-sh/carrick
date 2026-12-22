@@ -437,9 +437,15 @@ static i64 shell_status(i32 status) {
 }
 static i64 fork_(void) { return sc(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0); }
 
+/* Every page is touched here, before anything can fork: a child forked from
+ * a thread, or vforked, then runs on pages its parent has used, and the rows
+ * test the exec, not a child's first touch of an inherited page (#3415). */
 static void *stack_new(void) {
     i64 base = sc(NR_MMAP, 0, 65536, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
     CHECK(base > 0, base);
+    for (u64 page = 0; page < 65536; page += 4096) {
+        ((volatile char *)base)[page] = 0;
+    }
     return (void *)(base + 65536 - 64);
 }
 static i64 thread(void (*entry)(i64), i64 arg) {
@@ -1510,13 +1516,7 @@ static i64 run_child(const struct test_case *c, int form, i64 index) {
     delay_index = index;
     store(&vfork_flag, 0);
     if (form == VFORK) {
-        /* Touch the child's stack first: these rows test the exec, not a
-         * vfork child's first touch of a shared page. */
-        volatile char *top = stack_new();
-        for (u64 page = 0; page < 16; page++) {
-            top[-(i64)(page * 4096) - 8] = 0;
-        }
-        child = spawn(CLONE_VFORK_FLAGS, (void *)top, run_pred, 0);
+        child = spawn(CLONE_VFORK_FLAGS, stack_new(), run_pred, 0);
         if (c->pred == p_vfork_fail && load(&vfork_flag) != 1) {
             struct line l;
             l.n = 0;
