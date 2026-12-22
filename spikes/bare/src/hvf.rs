@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 const MSI_FRAME: u64 = 0x0900_0000;
 /// Ways to raise the host's interrupt; the guest programs both as edges.
 pub const RAISES: &[&str] = &["hv_gic_set_spi", "hv_gic_send_msi"];
-/// How macOS schedules the CPU threads. Time-constraint is what audio uses and
-/// comes last: a thread that had it can't go back to a quality-of-service class.
-pub const SETTINGS: &[&str] =
-    &["threads=default", "threads=latency-tier-0", "threads=user-interactive", "threads=time-constraint"];
+/// How macOS schedules the CPU threads. Time-constraint is what audio uses.
+/// A quality-of-service class isn't here, because macOS refuses one to a thread
+/// that has ever had any of these.
+pub const SETTINGS: &[&str] = &["threads=default", "threads=latency-tier-0", "threads=time-constraint"];
 static SETTING: AtomicUsize = AtomicUsize::new(0);
 /// (bell, the service thread sleeps, the guest CPU idles)
 pub const REQUESTS: &[(u64, bool, bool)] = &[(1, true, true), (1, true, false), (0, false, true), (0, false, false)];
@@ -199,7 +199,6 @@ fn schedule(setting: usize, us: u32) {
         match setting {
             0 => libc::thread_policy_set(me, libc::THREAD_STANDARD_POLICY as u32, &mut plain, 0),
             1 => libc::thread_policy_set(me, libc::THREAD_LATENCY_QOS_POLICY as u32, &mut tier_0, 1),
-            2 => libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0),
             _ => libc::thread_policy_set(me, libc::THREAD_TIME_CONSTRAINT_POLICY as u32, (&raw mut tight).cast(), 4),
         }
     };

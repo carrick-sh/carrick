@@ -473,6 +473,18 @@ fn code(b: &Bench, cpus: usize, how: u64, n: u64) {
     println!("ROW {name} addresses=16 runs={} STALE runs={} {}", sum(1), sum(0), load());
 }
 
+/// What Linux says of the mapping at `at`: how much of it this process has, and
+/// how much of that is its own copy.
+fn copied(at: u64) -> String {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/smaps") else { return "?".into() };
+    let mut lines = maps.lines().skip_while(|l| !l.starts_with(&format!("{at:x}-")));
+    let mut size = |name: &str| {
+        lines.find(|l| l.starts_with(name)).map_or("?".into(), |l| l[name.len()..].trim().replace(' ', ""))
+    };
+    let resident = size("Rss:");
+    format!("{}-of-{resident}", size("Anonymous:"))
+}
+
 const GIB: f64 = (1u64 << 30) as f64;
 /// Map a host file straight into the guest, then read it and run it there.
 fn image(b: &Bench) {
@@ -488,10 +500,13 @@ fn image(b: &Bench) {
     std::fs::write(&path, bytes).unwrap();
     let file = std::fs::File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+    // Private, because HVF refuses memory that could never be written, and on
+    // macOS that is what a shared mapping of a read-only file is. Nobody writes
+    // it, so it is the file's own pages all the same: `copied` shows that.
     // SAFETY: a new read-only mapping of a file nobody else can open.
     let at = unsafe {
         use std::os::fd::AsRawFd;
-        libc::mmap(std::ptr::null_mut(), IMAGE_LEN as usize, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+        libc::mmap(std::ptr::null_mut(), IMAGE_LEN as usize, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0)
     };
     assert_ne!(at, libc::MAP_FAILED);
     if let Err(why) = b.vm.map_image(at.cast()) {
@@ -506,12 +521,13 @@ fn image(b: &Bench) {
         let out = |i: usize| b.slot(0).out[i].load(SeqCst);
         println!(
             "ROW image-file pass={pass} pages={} WRONG words={} runs={} writes-refused={} file-changed={} \
-             read-and-run-2MiB[{}] {} {}",
+             copied={} read-and-run-2MiB[{}] {} {}",
             IMAGE_LEN / 4096,
             out(0),
             out(1),
             b.ctl[0].refused.load(SeqCst) - refused,
             out(2) != 0,
+            copied(at as u64),
             spread(b, b.samples(0)),
             meter.per(b, 1),
             load()
