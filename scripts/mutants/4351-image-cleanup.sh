@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# #4351: image cleanup must never delete layers of an image it cannot read.
+# #4351: image cleanup must never delete layers of an image it cannot read, nor
+# delete anything through a link.
 # Break the fix one line at a time; each named witness must fail.
 # Usage: scripts/mutants/4351-image-cleanup.sh  (Linux, from a clean checkout)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 entries=crates/carrick-image/src/entries.rs
+held=crates/carrick-image/src/held_dir.rs
 commands=crates/carrick-cli/src/commands.rs
 logs=${LOG_DIR:-$(mktemp -d)}
-git diff --quiet HEAD -- "$entries" "$commands" || { echo "commit first"; exit 2; }
-trap 'git restore --worktree -- "$entries" "$commands"' EXIT
+git diff --quiet HEAD -- "$entries" "$held" "$commands" || { echo "commit first"; exit 2; }
+trap 'git restore --worktree -- "$entries" "$held" "$commands"' EXIT
 status=0
 image=(cargo test --locked -q -p carrick-image --lib --)
 cli=(cargo test --locked -q -p carrick-cli --no-default-features
@@ -48,12 +50,28 @@ mutant M2 "$entries" '| ScannedEntry::Unnamed { blobs, .. } => {' \
     gc_keeps_the_layers_of_an_image_whose_name_does_not_parse "${image[@]}"
 mutant M3 "$entries" '[SUMMARY, MANIFEST, CONFIG]' '[SUMMARY]' "$unread" "${image[@]}"
 mutant M4 "$entries" ' && !root.is_symlink()' '' "$unread" "${image[@]}"
-mutant M5 "$entries" 'std::iter::once(&manifest.config).chain(&manifest.layers)' \
-    '&manifest.layers' "$platforms" "${image[@]}"
-mutant M6 "$entries" '.chain(summary.layers.iter()' '.take(0).chain(summary.layers.iter()' \
+mutant M5 "$entries" 'blobs.extend(optional_blob_name(&manifest_path, &manifest.config.digest)?);' '' \
     "$platforms" "${image[@]}"
-mutant M7 "$entries" 'std::fs::remove_dir(&entry.dir)' 'std::fs::remove_dir_all(&entry.dir)' \
-    "$broken" "${image[@]}"
+mutant M6 "$entries" 'blobs.extend(optional_blob_name(&summary_path, digest)?);' 'let _ = digest;' \
+    "$platforms" "${image[@]}"
+mutant M7 "$entries" 'Resolved::Dir { parent, name, dir } => remove_entry_files(&parent, name, &dir)?,' \
+    'Resolved::Dir { .. } => std::fs::remove_dir_all(&entry.dir)?,' "$broken" "${image[@]}"
 mutant M8 "$entries" 'listing.broken.push(entry);' 'drop(entry);' "$broken" "${image[@]}"
-mutant M9 "$commands" '            cleanup?;' '            drop(cleanup);' "$stops" "${cli[@]}"
+mutant M9 "$commands" 'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) => {' \
+    'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) if false => {' "$stops" "${cli[@]}"
+mutant M10 "$commands" 'eprintln!("Warning: {:#}", crate::lifecycle::explain_cleanup(skipped));' \
+    'drop(skipped);' "$stops" "${cli[@]}"
+links=removing_a_broken_entry_never_deletes_through_a_link
+mutant M11 "$held" 'name.0, OFlags::NOFOLLOW)' 'name.0, OFlags::empty())' "$links" "${image[@]}"
+mutant M12 "$entries" 'if let Some(image) = listing.image_only_behind(&path, entry) {' \
+    'if let Some(image) = listing.image_only_behind(&path, entry).filter(|_| false) {' \
+    a_link_that_also_leads_to_an_image_is_not_removed "${image[@]}"
+mutant M13 "$entries" 'layer_blob_name(&summary_path, &layer.digest)?);' \
+    'optional_blob_name(&summary_path, &layer.digest)?.unwrap_or(BlobName::new("")));' \
+    "$unread" "${image[@]}"
+mutant M14 "$entries" 'let pool = self.pool_blobs()?;
+        let used = UsedBlobs::from_scan(self.scan());' \
+    'let used = UsedBlobs::from_scan(self.scan());
+        let pool = self.pool_blobs()?;' \
+    gc_keeps_a_blob_stored_while_it_reads_the_entries "${image[@]}"
 exit "$status"
