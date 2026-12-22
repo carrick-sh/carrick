@@ -71,6 +71,9 @@ pub struct HostFacts {
     pub counter_hz: NonZeroU64,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,
+    /// Where [`Images`] go, for the boot record.
+    pub images_base: Gpa,
+    pub images_len: u64,
     /// For the CPU leaf, through [`BootRecord::platform`](carrick_wire::BootRecord::platform).
     pub platform: [u64; 4],
 }

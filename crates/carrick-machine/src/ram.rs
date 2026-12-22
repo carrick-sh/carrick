@@ -6,12 +6,20 @@ use std::{
     io,
     os::fd::AsRawFd,
     ptr::{NonNull, null_mut},
+    sync::Mutex,
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
 const BLOCK: u64 = 2 << 20;
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK)
+}
+
+/// Where every machine's RAM starts. The interrupt controllers are below.
+pub const RAM_BASE: Gpa = Gpa(4 << 30);
+/// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
+pub fn most_ram(reach: u64) -> u64 {
+    reach.saturating_sub(RAM_BASE.0 + BLOCK)
 }
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
@@ -173,5 +181,55 @@ impl Drop for ImageFile {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `open`, and nobody can reach it any more.
         unsafe { unmap(self.host.as_ptr(), self.len as usize) }
+    }
+}
+
+/// The mapped images. In the guest's physical memory they follow RAM, one behind the other.
+pub struct Images {
+    base: Gpa,
+    room: u64,
+    mapped: Mutex<Vec<ImageFile>>,
+}
+impl Images {
+    /// They never get more room than this.
+    pub const MOST: u64 = 16 << 30;
+    /// `reach` is the first guest address that this host's hardware can't form. A Mac may stop at
+    /// 36 bits.
+    pub fn after(ram: &GuestRam, reach: u64) -> Result<Images, CreateError> {
+        let base = ram.base.0 + ram.len;
+        let left = reach.saturating_sub(base).min(Images::MOST);
+        let room = left - left % BLOCK;
+        if room == 0 {
+            let what = "guest addresses for this much RAM and an image after it";
+            return Err(CreateError::Lacks(what));
+        }
+        Ok(Images {
+            base: Gpa(base),
+            room,
+            mapped: Mutex::default(),
+        })
+    }
+    pub fn base(&self) -> Gpa {
+        self.base
+    }
+    pub fn room(&self) -> u64 {
+        self.room
+    }
+    /// `map` tells the hypervisor. It learns where, and how many came before. From then on the
+    /// image stays mapped here for as long as `self` lives.
+    pub fn add(
+        &self,
+        image: ImageFile,
+        map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
+    ) -> Result<Gpa, MapError> {
+        let mut mapped = (self.mapped.lock()).expect("a hypervisor call doesn't panic");
+        let used: u64 = mapped.iter().map(|image| image.len).sum();
+        if image.len > self.room - used {
+            return Err(MapError::NoRoom);
+        }
+        let at = Gpa(self.base.0 + used);
+        map(at, &image, mapped.len()).map_err(MapError::Host)?;
+        mapped.push(image);
+        Ok(at)
     }
 }

@@ -1,5 +1,5 @@
 //! Guest RAM and image files, on the host alone.
-use carrick_machine::{CreateError, GuestRam, ImageFile, MapError, OutsideRam};
+use carrick_machine::{CreateError, GuestRam, ImageFile, Images, MapError, OutsideRam, most_ram};
 use carrick_wire::Gpa;
 use std::{
     fs::File,
@@ -145,4 +145,51 @@ fn reading_an_image_copies_nothing() {
     };
     assert_eq!(kib("Rss:"), Some("2048 kB"), "all of it was read");
     assert_eq!(kib("Anonymous:"), Some("0 kB"), "a private copy was made");
+}
+
+#[test]
+fn images_follow_ram_without_gaps() {
+    let ram = GuestRam::new(Gpa(BASE), 3 * BLOCK).unwrap();
+    let images = Images::after(&ram, 1 << 48).unwrap();
+    let end = BASE + 3 * BLOCK;
+    assert_eq!((images.base(), images.room()), (Gpa(end), 16 << 30));
+    let open = |blocks: u64| ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+    let add = |blocks, want| {
+        images.add(open(blocks), |at, image, before| {
+            assert_eq!((at, before), want);
+            assert_eq!(image.mapping().1, blocks * BLOCK);
+            Ok(())
+        })
+    };
+    assert_eq!(add(2, (Gpa(end), 0)).unwrap(), Gpa(end));
+    // One that the hypervisor refuses takes no room.
+    let refused = images.add(open(1), |_, _, _| Err(io::ErrorKind::Unsupported.into()));
+    assert!(matches!(refused, Err(MapError::Host(_))));
+    let next = Gpa(end + 2 * BLOCK);
+    assert_eq!(add(1, (next, 1)).unwrap(), next);
+}
+
+#[test]
+fn ram_and_images_stay_within_reach() {
+    let ram = GuestRam::new(Gpa(BASE), 2 * BLOCK).unwrap();
+    let end = BASE + 2 * BLOCK;
+    let room = |reach| Images::after(&ram, reach).map(|images| images.room());
+    for reach in [0, BASE, end, end + BLOCK - 1] {
+        assert!(matches!(room(reach), Err(CreateError::Lacks(_))));
+    }
+    assert_eq!(room(end + BLOCK).unwrap(), BLOCK);
+    assert_eq!(room(end + 3 * BLOCK - 1).unwrap(), 2 * BLOCK);
+    // The most RAM leaves room for exactly one block of images.
+    assert_eq!(most_ram(end + BLOCK), 2 * BLOCK);
+
+    let images = Images::after(&ram, end + 3 * BLOCK).unwrap();
+    let add = |blocks: u64| {
+        let image = ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+        images.add(image, |_, _, _| Ok(()))
+    };
+    assert!(matches!(add(4), Err(MapError::NoRoom)));
+    assert_eq!(add(2).unwrap(), Gpa(end));
+    assert!(matches!(add(2), Err(MapError::NoRoom)));
+    assert_eq!(add(1).unwrap(), Gpa(end + 2 * BLOCK));
+    assert!(matches!(add(1), Err(MapError::NoRoom)));
 }
