@@ -3,9 +3,9 @@
 
 //! Toy personality `hello`, compiled to flat position-independent code (<= 256 bytes).
 //!
-//! Assumed real-CPU `ToyRegs` ABI (pending confirmation on #4426):
-//! - x86-64: `syscall` with `rax=call`, `rdi=a`, `rsi=b`, return in `rax`
-//! - aarch64: `svc #0` with `x8=call`, `x0=a`, `x1=b`, return in `x0`
+//! `ToyRegs` ABI (confirmed on #4426):
+//! - x86-64: `syscall` with `rax=call`, `rdi=a`, `rsi=b`, answer in `rax`
+//! - aarch64: `svc #0` with `x8=call`, `x0=a`, `x1=b`, answer in `x0`
 //! - `WRITE_LINE = 1`, `EXIT = 2` (from `crates/carrick-ladder/src/toy.rs`)
 
 use core::panic::PanicInfo;

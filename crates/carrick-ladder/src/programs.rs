@@ -241,10 +241,31 @@ pub fn extract_flat_code(elf: &[u8]) -> Result<Vec<u8>, String> {
 
     let entry = u64_at(24)?;
     let phoff = usize::try_from(u64_at(32)?).map_err(|_| "phoff overflow")?;
+    let shoff = usize::try_from(u64_at(40)?).map_err(|_| "shoff overflow")?;
     let phentsize = usize::from(u16_at(54)?);
     let phnum = usize::from(u16_at(56)?);
+    let shentsize = usize::from(u16_at(58)?);
+    let shnum = usize::from(u16_at(60)?);
     if phentsize != 56 {
         return Err(format!("unexpected phentsize {phentsize}"));
+    }
+
+    // Reject dynamic or relocated executables so flat code stays position-independent.
+    if shnum > 0 {
+        if shentsize < 64 {
+            return Err(format!("unexpected shentsize {shentsize}"));
+        }
+        for i in 0..shnum {
+            let base = shoff
+                .checked_add(i.checked_mul(shentsize).ok_or("shdr offset overflow")?)
+                .ok_or("shdr offset overflow")?;
+            let sh_type = u32_at(base + 4)?;
+            if matches!(sh_type, 4 | 9 | 19) {
+                return Err(format!(
+                    "toy code is not position-independent (relocation section type {sh_type})"
+                ));
+            }
+        }
     }
 
     let mut found: Option<Vec<u8>> = None;
@@ -253,6 +274,11 @@ pub fn extract_flat_code(elf: &[u8]) -> Result<Vec<u8>, String> {
             .checked_add(i.checked_mul(phentsize).ok_or("phdr offset overflow")?)
             .ok_or("phdr offset overflow")?;
         let p_type = u32_at(base)?;
+        if matches!(p_type, 2 | 3) {
+            return Err(format!(
+                "toy code cannot be dynamic (program header type {p_type})"
+            ));
+        }
         let p_flags = u32_at(base + 4)?;
         if p_type != 1 || (p_flags & 1) == 0 {
             continue;

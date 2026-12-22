@@ -233,3 +233,44 @@ fn a_record_for_another_program_is_refused() {
         Err(RecordError::Json(_))
     ));
 }
+
+#[test]
+fn flat_toy_extractor_refuses_non_pic_and_oversized() {
+    use carrick_ladder::programs::extract_flat_code;
+
+    let make_elf = |ph_type: u32, filesz: u64, sh_type: Option<u32>| -> Vec<u8> {
+        let sh_count = if sh_type.is_some() { 1usize } else { 0usize };
+        let shoff = 64 + 56;
+        let body_off = shoff + sh_count * 64;
+        let total = body_off + usize::try_from(filesz).unwrap();
+        let mut elf = vec![0u8; total];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&(sh_count as u16).to_le_bytes()); // e_shnum
+        elf[64..68].copy_from_slice(&ph_type.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[72..80].copy_from_slice(&(body_off as u64).to_le_bytes());
+        elf[80..88].copy_from_slice(&0x40_1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&filesz.to_le_bytes());
+        elf[104..112].copy_from_slice(&filesz.to_le_bytes());
+        if let Some(st) = sh_type {
+            elf[shoff + 4..shoff + 8].copy_from_slice(&st.to_le_bytes());
+        }
+        elf
+    };
+
+    assert_eq!(
+        extract_flat_code(&make_elf(1, 16, None))
+            .expect("valid flat code")
+            .len(),
+        16
+    );
+    assert!(extract_flat_code(&make_elf(1, 257, None)).is_err());
+    assert!(extract_flat_code(&make_elf(2, 16, None)).is_err()); // PT_DYNAMIC
+    assert!(extract_flat_code(&make_elf(1, 16, Some(4))).is_err()); // SHT_RELA
+}
