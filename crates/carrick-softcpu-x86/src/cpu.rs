@@ -1087,6 +1087,20 @@ impl SoftCpu {
                 b.plan.code_pages.iter().all(|page| {
                     crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page)
                 });
+            // A TLB miss just walked the page tables, and may have found this
+            // block's frame mapped again after its code was replaced.
+            if tlb_ok
+                && carrick_softmmu::spike_fix(carrick_softmmu::FIX_EPOCH_AFTER_WALK)
+                && self.ctx.seat.code_epoch() != domain_code_epoch
+                && !mem.with_extents(|extents| {
+                    b.plan
+                        .code_pages
+                        .iter()
+                        .all(|page| extents.code_page_matches(page.frame, page.generation))
+                })
+            {
+                return false;
+            }
             if tlb_ok && !epoch_fresh && domain_code_epoch != 0 {
                 b.validated_epoch.set(domain_code_epoch);
             }

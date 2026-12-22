@@ -301,6 +301,9 @@ pub const FIX_XCHG: u32 = 8;
 pub const FIX_SPLIT_STOP: u32 = 16;
 /// Helper stores write each element once, at its own width.
 pub const FIX_SINGLE_STORE: u32 = 32;
+/// A cached block's version is checked after the page walk that vouches for its
+/// frame: the walk can see a mapping newer than the code epoch read before it.
+pub const FIX_EPOCH_AFTER_WALK: u32 = 64;
 #[inline]
 pub fn spike_fix(bit: u32) -> bool {
     SPIKE_FIXES.load(Ordering::Relaxed) & bit != 0
