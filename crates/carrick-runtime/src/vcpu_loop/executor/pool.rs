@@ -1616,6 +1616,9 @@ where
                 }
             }
         }
+        // Every teardown from here on may meet a lock whose guest holder was
+        // cut off by the stop (#2955).
+        self.scheduler.kernel().stop_guest_execution();
         // A task can cross Running -> Blocked after the pre-join cancellation
         // snapshot while its worker is completing save/settlement. Joined
         // workers make the generation set stable; cancel that exact successor

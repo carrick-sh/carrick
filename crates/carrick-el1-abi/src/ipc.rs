@@ -144,6 +144,9 @@ pub const IPC_MAGIC: u64 = u64::from_le_bytes(*b"CRKIPC\x00\x09");
 /// flock(2) locks together); one more is ENOLCK.
 pub const IPC_FILE_LOCKS: usize = 2048;
 const IPC_READY: u64 = 1;
+/// Every vCPU of this guest has stopped for good ([`IpcRegion::stop_guest`]).
+/// The region stays attached: the host still tears the run down through it.
+const IPC_GUEST_STOPPED: u64 = 2;
 /// Leaf words of the owed-host-wake index: one bit per object.
 const HOST_WAKE_LEAF_WORDS: usize = IPC_MAX_OBJECTS / 64;
 /// Middle words: one bit per leaf word.
@@ -1387,8 +1390,10 @@ impl<'a> IpcRegion<'a> {
         // SAFETY: caller contract.
         let d: &'a IpcDirectory = unsafe { &*dir };
         let h = &d.header;
-        if h.state.load(Ordering::Acquire) != IPC_READY
-            || h.magic.load(Ordering::Relaxed) != IPC_MAGIC
+        if !matches!(
+            h.state.load(Ordering::Acquire),
+            IPC_READY | IPC_GUEST_STOPPED
+        ) || h.magic.load(Ordering::Relaxed) != IPC_MAGIC
             || h.layout_hash.load(Ordering::Relaxed) != IPC_LAYOUT_HASH
             || h.pool_len.load(Ordering::Relaxed) != pool_len as u64
             || d.fd.identity() == 0
@@ -1439,6 +1444,20 @@ impl<'a> IpcRegion<'a> {
             lock_release: Some(release),
             ..self
         })
+    }
+
+    /// Host: no vCPU of this guest enters it again. A guest section that was
+    /// cut off by the stop never releases the lock it holds.
+    pub fn stop_guest(&self) {
+        self.dir
+            .header
+            .state
+            .store(IPC_GUEST_STOPPED, Ordering::Release);
+    }
+
+    /// Whether [`Self::stop_guest`] was recorded.
+    pub fn guest_stopped(&self) -> bool {
+        self.dir.header.state.load(Ordering::Acquire) == IPC_GUEST_STOPPED
     }
 
     /// Whether this lock incarnation's holder publishes after unlock.
