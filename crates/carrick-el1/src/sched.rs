@@ -225,6 +225,22 @@ impl NativeEntryVenue {
         )
     }
 
+    /// Select the venue of a user fault on `slot`. A registered home is
+    /// switched in for its whole load (#4258, M4), so the current record
+    /// decides for it like for any other ring thread. A fault that finds one
+    /// at rest is refused, and counted: the host's mailbox would supply a
+    /// thread the ring owns.
+    pub fn select_fault(
+        zone: &ZoneTables,
+        slot: SlotId,
+        task: &CurrentTask,
+    ) -> Result<Self, carrick_sched_core::RetainedHomeRefusal> {
+        match zone.unswitched_home(slot) {
+            Some(refusal) => Err(refusal),
+            None => Ok(Self::select(zone, slot, task)),
+        }
+    }
+
     /// Native service exit may resume a retained host home before switching it
     /// into the scheduler. IRQ and fault entry must use only the current record.
     pub fn select_service_with_lifecycle(
