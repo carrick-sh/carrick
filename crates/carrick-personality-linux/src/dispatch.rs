@@ -415,6 +415,11 @@ pub trait PendingFamilies<'a, C: EntryContext + 'a = carrick_sched_core::ThreadC
     fn futex(&mut self) -> FamilyCompletion {
         FamilyCompletion::Forward
     }
+    /// Turn this `restart_syscall(2)` back into the futex call it restarts, for
+    /// [`Self::futex`] to serve. `false`: it restarts none.
+    fn restart_futex(&mut self) -> bool {
+        false
+    }
     /// Removed by order 9.
     fn inotify_add(&mut self) -> FamilyCompletion {
         self.file_venue()
@@ -619,6 +624,9 @@ fn serve_family<'a, C: EntryContext + 'a>(
         };
     }
     if let Family::Signal(call) = family {
+        if call == crate::signal::SignalCall::RestartSyscall && pending.restart_futex() {
+            return run_futex(pending);
+        }
         if call == crate::signal::SignalCall::RestartSyscall
             && pending
                 .signal_native()
@@ -774,22 +782,7 @@ fn serve_family<'a, C: EntryContext + 'a>(
         | Family::ClockGettime
         | Family::RealtimeAlias
         | Family::Times => FamilyCompletion::Forward,
-        Family::Futex => {
-            let original = pending.original_argument0();
-            let completion = pending.futex();
-            returned = match completion {
-                FamilyCompletion::Complete(value)
-                | FamilyCompletion::CompleteWithWork(value)
-                | FamilyCompletion::AccountedComplete(value)
-                | FamilyCompletion::CommitOwed(value) => {
-                    Some((SyscallResult::new(value), original))
-                }
-                // A switched frame belongs to the successor; suspension and
-                // redispatch retain the caller's original arguments.
-                _ => None,
-            };
-            completion
-        }
+        Family::Futex => return run_futex(pending),
         Family::InotifyAdd => pending.inotify_add(),
         Family::InotifyRemove => pending.inotify_remove(),
         Family::FileSeek => pending.file_seek(),
@@ -827,11 +820,7 @@ fn serve_family<'a, C: EntryContext + 'a>(
         Family::Unported => FamilyCompletion::Forward,
     };
     FamilyRun {
-        return_venue: if family == Family::Futex {
-            ReturnVenue::InZone
-        } else {
-            ReturnVenue::Native
-        },
+        return_venue: ReturnVenue::Native,
         completion,
         returned,
         forward_reason: if family == Family::Unported
@@ -842,6 +831,27 @@ fn serve_family<'a, C: EntryContext + 'a>(
         } else {
             ForwardReason::FamilyFallback
         },
+    }
+}
+
+/// Serve a futex call, or the wait `restart_syscall(2)` turned back into one.
+fn run_futex<'a, C: EntryContext + 'a>(pending: &mut dyn PendingFamilies<'a, C>) -> FamilyRun {
+    let original = pending.original_argument0();
+    let completion = pending.futex();
+    let returned = match completion {
+        FamilyCompletion::Complete(value)
+        | FamilyCompletion::CompleteWithWork(value)
+        | FamilyCompletion::AccountedComplete(value)
+        | FamilyCompletion::CommitOwed(value) => Some((SyscallResult::new(value), original)),
+        // A switched frame belongs to the successor; suspension and
+        // redispatch retain the caller's original arguments.
+        _ => None,
+    };
+    FamilyRun {
+        return_venue: ReturnVenue::InZone,
+        completion,
+        returned,
+        forward_reason: ForwardReason::FamilyFallback,
     }
 }
 

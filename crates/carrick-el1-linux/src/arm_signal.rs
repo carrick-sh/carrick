@@ -131,10 +131,18 @@ impl super::signal_delivery::SignalMachine<carrick_sched_core::Aarch64ParkedCont
         restart_forwarded_frame(frame)
     }
 
-    fn restart_block(&mut self, frame: &mut TrapFrame) -> bool {
-        use carrick_guest_arch::SyscallReturnFrame;
+    fn restart_block(
+        &mut self,
+        frame: &mut TrapFrame,
+        original: Option<&carrick_sched_core::Aarch64ParkedContext>,
+    ) -> bool {
+        use carrick_guest_arch::{SyscallReturnFrame, SyscallReturnRegisters};
         if frame.rewind_to_syscall().is_none() {
             return false;
+        }
+        // X0 holds the interrupted call's result, not its first argument.
+        if let Some(original) = original {
+            frame.set_entry_word(original.syscall_return());
         }
         frame.x[8] = carrick_syscall_abi::nr::RESTART_SYSCALL.raw();
         true

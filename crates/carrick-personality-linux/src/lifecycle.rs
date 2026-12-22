@@ -425,6 +425,25 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
     fn retain_accepted_epoll_wait(&mut self, _wait: carrick_core_abi::wait::AcceptedWait) -> bool {
         false
     }
+    /// Retain a futex wait that a signal ended before it parked. `orig_arg0`
+    /// is the word the result register entered with; a `deadline` outlives
+    /// every restart of the wait (#4350).
+    fn retain_futex_restart(
+        &mut self,
+        _orig_arg0: u64,
+        _deadline: Option<carrick_guest_arch::CounterTick>,
+    ) {
+    }
+    /// Turn this `restart_syscall(2)` back into the futex wait it restarts, if
+    /// it restarts one. `rename` gives the live frame the futex call's native
+    /// number, and the next [`Self::take_relative_futex_wait`] answers the
+    /// wait's first deadline.
+    fn restart_futex_wait(
+        &mut self,
+        _rename: &mut dyn FnMut() -> carrick_guest_arch::NativeOrdinal,
+    ) -> bool {
+        false
+    }
     /// Retain a zero-progress interrupted IPC wait (`pipe`, `sock`, `flock`,
     /// `F_SETLKW`) so stop+continue and `SA_RESTART` work on both ISAs (#4261).
     fn retain_zero_progress_restart(&mut self, _orig_arg0: u64) {}

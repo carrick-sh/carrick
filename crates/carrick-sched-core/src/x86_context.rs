@@ -260,6 +260,10 @@ impl carrick_guest_arch::ProcessContext for ParkedContextWords {
     fn set_syscall_return(&mut self, value: u64) {
         ParkedContextWords::set_syscall_return(self, value);
     }
+    /// RAX carries the number in and the result out.
+    fn set_syscall_number(&mut self, number: u64) {
+        ParkedContextWords::set_syscall_return(self, number);
+    }
     fn syscall_return(&self) -> u64 {
         ParkedContextWords::syscall_return(self)
     }

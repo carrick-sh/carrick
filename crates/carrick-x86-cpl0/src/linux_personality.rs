@@ -197,6 +197,13 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
     fn native_number(&self) -> carrick_guest_arch::NativeOrdinal {
         self.call.native
     }
+    fn become_futex_call(&mut self) -> carrick_guest_arch::NativeOrdinal {
+        use carrick_guest_arch::SyscallReturnRegisters;
+        self.call.native = carrick_guest_arch::NativeOrdinal::new(202);
+        self.call.canonical = carrick_syscall_abi::nr::FUTEX;
+        self.frame.set_entry_word(self.call.native.raw());
+        self.call.native
+    }
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet {
         carrick_personality_linux::crossing::HostCrossingSet::X86
     }
@@ -555,7 +562,12 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
         let _ = self.task.take_forwarded_interrupted_ordinal();
     }
 
-    fn restart_block(&mut self, frame: &mut NativeFrame) -> bool {
+    /// RAX is no argument, so the frame still holds every one of them.
+    fn restart_block(
+        &mut self,
+        frame: &mut NativeFrame,
+        _original: Option<&carrick_sched_core::ParkedContextWords>,
+    ) -> bool {
         use carrick_guest_arch::{SyscallReturnFrame, SyscallReturnRegisters};
         if frame.rewind_to_syscall().is_none() {
             return false;

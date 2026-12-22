@@ -77,70 +77,65 @@ impl<S: BlockedMaskSource + ?Sized> BlockedMaskSource for Arc<S> {
     }
 }
 
-/// Per-member pending signal queues separated by ownership origin (#3981).
-///
-/// Signals in `private` are thread-directed (`tkill`, `tgkill`, thread-scope
-/// external ingress, forced faults) and are discarded when the member retires.
-/// Signals in `reserved_process` originated from process-scope external events
-/// temporarily claimed by this member for wait-interruption priority; they
-/// move back into the shared process inbox on retirement or exec survivor
-/// cleanup rather than being discarded.
-struct MemberPendingSignals<T> {
-    private: PendingSignals<T>,
-    reserved_process: PendingSignals<T>,
+/// What the queue asks of a thread's scheduler record before it gives the
+/// thread a signal: can the ring end its wait, or make it reach a checkpoint?
+/// A thread the host holds, or one parked on a record its control slot does
+/// not name (#4366), would keep the signal while another could act on it.
+pub trait SignalReach: Sync {
+    fn reaches(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        control: &carrick_el1_abi::NativePendingCustody<'_>,
+    ) -> bool;
 }
 
-impl<T> Default for MemberPendingSignals<T> {
-    fn default() -> Self {
-        Self {
-            private: PendingSignals::default(),
-            reserved_process: PendingSignals::default(),
-        }
-    }
+/// What a queue change owes the threads it concerns, once its caller has
+/// released the graph and signal locks.
+#[must_use]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Settled {
+    /// A thread was given a signal: collect and publish its wakes.
+    given: bool,
+    /// The host holds a wait of a thread that has a signal
+    /// ([`JobEffects::signal_host_wait`]).
+    host_wait: bool,
 }
 
-impl<T> MemberPendingSignals<T> {
-    fn present(&self) -> SignalSet {
-        self.private
-            .present()
-            .union(self.reserved_process.present())
-    }
+/// What [`SignalResources::choose_takers`] did.
+#[derive(Clone, Copy, Default)]
+struct Choice {
+    /// Some thread now sees a different set of signals.
+    changed: bool,
+    /// Some thread was given a signal.
+    given: bool,
+}
 
-    fn is_empty(&self) -> bool {
-        self.private.is_empty() && self.reserved_process.is_empty()
-    }
+/// Whose queue a signal goes to.
+#[derive(Clone, Copy)]
+enum SignalTarget {
+    Thread(carrick_sched_core::RecordRef),
+    Process {
+        first: Option<carrick_sched_core::RecordRef>,
+    },
+}
 
-    /// Pick the lowest pending signal across `private`, `reserved_process`,
-    /// and `inbox`, breaking same-number ties `private <= reserved_process <=
-    /// inbox`.
-    fn take_with_inbox(
-        &mut self,
-        inbox: &mut PendingSignals<T>,
-        selected: SignalSet,
-    ) -> Option<carrick_personality_linux::signal::PendingDelivery<T>> {
-        let reserved_lowest = self.reserved_process.present().intersect(selected).lowest();
-        let inbox_lowest = inbox.present().intersect(selected).lowest();
-        let prefer_reserved = match (reserved_lowest, inbox_lowest) {
-            (Some(_), None) => true,
-            (Some(r), Some(p)) if r <= p => true,
-            _ => false,
-        };
-        if prefer_reserved {
-            carrick_personality_linux::signal::take_pending(
-                &mut self.private,
-                &mut self.reserved_process,
-                selected,
-            )
-        } else {
-            carrick_personality_linux::signal::take_pending(&mut self.private, inbox, selected)
-        }
-    }
+/// One caught process-directed signal and the one thread it is given to
+/// (#4350). The thread is the only one whose waits, checkpoint and pending
+/// word show the signal, so it ends exactly one thread's wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GivenSignal {
+    signal: Signal,
+    member: SignalMemberKey,
 }
 
 struct SignalResources<'a, T> {
     actions: ActionTable,
     inbox: SignalInbox<TaskKey, T>,
-    member_pending: Vec<(carrick_sched_core::RecordRef, MemberPendingSignals<T>)>,
+    /// Thread-directed signals (`tkill`, `tgkill`, a thread's own faults).
+    member_pending: Vec<(carrick_sched_core::RecordRef, PendingSignals<T>)>,
+    /// Who takes each caught signal in `inbox`. A caught signal without a row
+    /// is open: no thread could take it, and every thread sees it.
+    given: Vec<GivenSignal>,
     forced_faults: Vec<(carrick_sched_core::RecordRef, Signal)>,
     projections: Vec<(
         carrick_sched_core::RecordRef,
@@ -237,11 +232,7 @@ impl<'a, T> SignalResources<'a, T> {
         {
             return false;
         }
-        let present = self
-            .inbox
-            .pending()
-            .present()
-            .union(self.member_pending_set(record));
+        let present = self.present_for(record);
         let forced = self
             .forced_faults
             .iter()
@@ -339,8 +330,7 @@ impl<'a, T> SignalResources<'a, T> {
                     safe = safe.without(*fault_sig);
                 }
             }
-            pending.private.discard(safe);
-            pending.reserved_process.discard(selected);
+            pending.discard(safe);
         }
         self.member_pending
             .retain(|(_, pending)| !pending.is_empty());
@@ -348,6 +338,107 @@ impl<'a, T> SignalResources<'a, T> {
 }
 
 impl<T> SignalResources<'_, T> {
+    /// The pending signals `record` may act on: its own, and the process's
+    /// except those given to another thread.
+    fn present_for(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
+        let mut process = self.inbox.pending().present();
+        if !self.given.is_empty() {
+            let own = self.member_key_for(record);
+            for given in &self.given {
+                if Some(given.member) != own {
+                    process = process.without(given.signal);
+                }
+            }
+        }
+        process.union(self.member_pending_set(record))
+    }
+
+    /// The process signals a handler will take. Every other disposition acts
+    /// on the whole process or on nobody, so those signals have no one taker.
+    fn caught_process_signals(&self) -> SignalSet {
+        let mut left = self.inbox.pending().present();
+        let mut caught = SignalSet::EMPTY;
+        while let Some(signal) = left.lowest().and_then(Signal::from_number) {
+            left = left.without(signal);
+            if matches!(
+                self.actions.action(signal).disposition,
+                Disposition::Handler(_)
+            ) {
+                caught = caught.with(signal);
+            }
+        }
+        caught
+    }
+
+    /// Drop each choice that no longer holds and choose for every caught
+    /// signal without one.
+    fn choose_takers(&mut self) -> Choice {
+        let mut choice = Choice::default();
+        let mut open = self.caught_process_signals();
+        if open.is_empty() && self.given.is_empty() {
+            return choice;
+        }
+        let mut given = core::mem::take(&mut self.given);
+        given.retain(|row| {
+            let holds = open.contains(row.signal) && self.can_take(row.member, row.signal);
+            if holds {
+                open = open.without(row.signal);
+            }
+            choice.changed |= !holds;
+            holds
+        });
+        self.given = given;
+        while let Some(signal) = open.lowest().and_then(Signal::from_number) {
+            open = open.without(signal);
+            if let Some(member) = self.choose(signal) {
+                self.given.push(GivenSignal { signal, member });
+                choice.changed = true;
+                choice.given = true;
+            }
+        }
+        choice
+    }
+
+    /// The thread that takes a process-directed `signal`: the main thread if
+    /// it can, else the oldest that can (member keys grow with age). A thread
+    /// that already holds a signal it hasn't taken comes after one that
+    /// doesn't. Measured on Linux 6.12 (#4350).
+    fn choose(&self, signal: Signal) -> Option<SignalMemberKey> {
+        self.projections
+            .iter()
+            .filter_map(|(record, projection)| Some((*record, projection.upgrade()?)))
+            .filter(|(record, projection)| projection.can_take(*record, signal))
+            .map(|(_, projection)| projection.member_key)
+            .min_by_key(|key| (self.given.iter().any(|given| given.member == *key), *key))
+    }
+
+    /// Give `signal` to `first` if that thread can take it.
+    fn give_first(&mut self, signal: Signal, first: carrick_sched_core::RecordRef) {
+        if !matches!(
+            self.actions.action(signal).disposition,
+            Disposition::Handler(_)
+        ) {
+            return;
+        }
+        let Some(member) = self
+            .member_key_for(first)
+            .filter(|key| self.can_take(*key, signal))
+        else {
+            return;
+        };
+        self.given.retain(|given| given.signal != signal);
+        self.given.push(GivenSignal { signal, member });
+    }
+
+    /// Whether `member` could run a handler for `signal` now.
+    fn can_take(&self, member: SignalMemberKey, signal: Signal) -> bool {
+        self.projections.iter().any(|(record, projection)| {
+            projection.upgrade().is_some_and(|projection| {
+                projection.member_key == member && projection.can_take(*record, signal)
+            })
+        })
+    }
+
     fn member_pending_set(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
         self.member_pending
             .binary_search_by_key(&record, |(record, _)| *record)
@@ -358,7 +449,7 @@ impl<T> SignalResources<'_, T> {
     fn member_pending_mut(
         &mut self,
         record: carrick_sched_core::RecordRef,
-    ) -> &mut MemberPendingSignals<T> {
+    ) -> &mut PendingSignals<T> {
         let index = match self
             .member_pending
             .binary_search_by_key(&record, |(record, _)| *record)
@@ -366,16 +457,29 @@ impl<T> SignalResources<'_, T> {
             Ok(index) => index,
             Err(index) => {
                 self.member_pending
-                    .insert(index, (record, MemberPendingSignals::default()));
+                    .insert(index, (record, PendingSignals::default()));
                 index
             }
         };
         &mut self.member_pending[index].1
     }
-    fn take_member_pending(
+    /// Take the lowest signal of `selected`, which [`Self::present_for`] showed
+    /// `record`, its own queue first on a tie.
+    fn take_in(
         &mut self,
         record: carrick_sched_core::RecordRef,
-    ) -> MemberPendingSignals<T> {
+        selected: SignalSet,
+    ) -> Option<carrick_personality_linux::signal::PendingDelivery<T>> {
+        let mut own = self.take_member_pending(record);
+        let delivery = carrick_personality_linux::signal::take_pending(
+            &mut own,
+            self.inbox.pending_mut(),
+            selected,
+        );
+        self.restore_member_pending(record, own);
+        delivery
+    }
+    fn take_member_pending(&mut self, record: carrick_sched_core::RecordRef) -> PendingSignals<T> {
         self.member_pending
             .binary_search_by_key(&record, |(record, _)| *record)
             .map(|index| self.member_pending.remove(index).1)
@@ -384,7 +488,7 @@ impl<T> SignalResources<'_, T> {
     fn restore_member_pending(
         &mut self,
         record: carrick_sched_core::RecordRef,
-        pending: MemberPendingSignals<T>,
+        pending: PendingSignals<T>,
     ) {
         if !pending.is_empty() {
             *self.member_pending_mut(record) = pending;
@@ -472,21 +576,71 @@ impl<'a, T> SignalShared<'a, T> {
             job_control_active: core::sync::atomic::AtomicBool::new(false),
         };
         {
-            let state = shared.state.lock();
-            shared.refresh_summary(&state, ProjectionUpdate::All);
+            let mut state = shared.state.lock();
+            shared.refresh_summary(&mut state, ProjectionUpdate::All);
         }
         shared
     }
 
-    /// Publish what the queues hold. `true`: the host holds a wait of a member
-    /// whose pending set was published here, so an enqueue owes that wait the
+    /// Give each caught process signal to one thread, then publish what each
+    /// thread sees. The words go out before the masks are read again, and a
+    /// thread stores its mask before it reads its word (`SeqCst` on all four),
+    /// so a mask that changed in between shows here or to its owner, which
+    /// settles again ([`NativeProcessSignals::hand_on_blocked`]). An owner that
+    /// sees it waits for this lock, so each thread costs at most one more pass.
+    fn settle(&self, resources: &mut SignalResources<'a, T>, update: ProjectionUpdate) -> Settled {
+        let mut settled = Settled::default();
+        let mut update = update;
+        let mut choice = resources.choose_takers();
+        loop {
+            settled.given |= choice.given;
+            if choice.changed {
+                update = ProjectionUpdate::All;
+            }
+            settled.host_wait |= self.refresh_summary(resources, update);
+            choice = resources.choose_takers();
+            if !choice.changed {
+                return settled;
+            }
+        }
+    }
+
+    /// `tid`, blocking only `blocked`, asks whether a signal ends its wait. A
+    /// caught signal that nobody could take until now becomes its own, so it
+    /// ends no other thread's wait too.
+    fn claim_open(
+        &self,
+        resources: &mut SignalResources<'a, T>,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+    ) {
+        let mut open = blocked.select(resources.caught_process_signals());
+        for given in &resources.given {
+            open = open.without(given.signal);
+        }
+        if open.is_empty() {
+            return;
+        }
+        while let Some(signal) = open.lowest().and_then(Signal::from_number) {
+            open = open.without(signal);
+            resources.give_first(signal, tid);
+        }
+        self.refresh_summary(resources, ProjectionUpdate::All);
+    }
+
+    /// Publish what the queues hold. `true`: the host holds a wait of a thread
+    /// that sees a signal published here, so an enqueue owes that wait the
     /// owner-wait doorbell ([`JobEffects::signal_host_wait`]).
     fn refresh_summary(
         &self,
-        resources: &SignalResources<'a, T>,
+        resources: &mut SignalResources<'a, T>,
         update: ProjectionUpdate,
     ) -> bool {
         let process = resources.inbox.pending().present().bits();
+        resources
+            .given
+            .retain(|given| process & given.signal.bit() != 0);
+        let resources = &*resources;
         let mut present = process;
         for (_, pending) in &resources.member_pending {
             present |= pending.present().bits();
@@ -508,7 +662,7 @@ impl<'a, T> SignalShared<'a, T> {
                 for (record, projection) in &resources.projections {
                     #[cfg(test)]
                     self.projection_visits.fetch_add(1, Ordering::Relaxed);
-                    host_wait |= self.publish_projection(resources, *record, projection, process);
+                    host_wait |= self.publish_projection(resources, *record, projection);
                 }
             }
             ProjectionUpdate::Member(record) => {
@@ -517,12 +671,8 @@ impl<'a, T> SignalShared<'a, T> {
                     self.projection_visits.fetch_add(1, Ordering::Relaxed);
                     candidate.cmp(&record)
                 }) {
-                    host_wait = self.publish_projection(
-                        resources,
-                        record,
-                        &resources.projections[index].1,
-                        process,
-                    );
+                    host_wait =
+                        self.publish_projection(resources, record, &resources.projections[index].1);
                 }
             }
             ProjectionUpdate::None => {}
@@ -542,17 +692,26 @@ impl<'a, T> SignalShared<'a, T> {
         resources: &SignalResources<'a, T>,
         record: carrick_sched_core::RecordRef,
         projection: &Weak<NativeSignalProjection<'a, T>>,
-        process: u64,
     ) -> bool {
         let Some(projection) = projection.upgrade() else {
             return false;
         };
-        let pending = process | resources.member_pending_set(record).bits();
+        let pending = resources.present_for(record).bits();
+        let mut given = SignalSet::EMPTY;
+        for row in &resources.given {
+            if row.member == projection.member_key {
+                given = given.with(row.signal);
+            }
+        }
         #[cfg(test)]
         self.projection_stores.fetch_add(1, Ordering::Relaxed);
         projection
             .control
-            .replace_from_locked_queue(carrick_el1_abi::PendingSignals(pending))
+            .replace_given(carrick_el1_abi::PendingSignals(given.bits()));
+        let host_wait = projection
+            .control
+            .replace_from_locked_queue(carrick_el1_abi::PendingSignals(pending));
+        host_wait && pending != 0
     }
 }
 
@@ -616,6 +775,7 @@ pub struct NativeSignalProjection<'a, T> {
     owner: Weak<SignalShared<'a, T>>,
     control: carrick_el1_abi::NativePendingCustody<'a>,
     member_key: SignalMemberKey,
+    reach: &'a dyn SignalReach,
 }
 impl<T> NativeSignalProjection<'_, T> {
     pub fn member_key(&self) -> SignalMemberKey {
@@ -623,6 +783,11 @@ impl<T> NativeSignalProjection<'_, T> {
     }
     pub fn blocked_mask(&self) -> SigBlockMask {
         self.control.blocked_mask()
+    }
+    /// Whether this thread, on `record`, could run a handler for `signal` now.
+    fn can_take(&self, record: carrick_sched_core::RecordRef, signal: Signal) -> bool {
+        self.control.blocked_after_publication().0 & signal.bit() == 0
+            && self.reach.reaches(record, &self.control)
     }
     pub fn rehome(&self, record: carrick_sched_core::RecordRef) {
         let Some(owner) = self.owner.upgrade() else {
@@ -651,7 +816,7 @@ impl<T> NativeSignalProjection<'_, T> {
                 *current = record;
             }
         }
-        owner.refresh_summary(&state, ProjectionUpdate::Member(record));
+        owner.refresh_summary(&mut state, ProjectionUpdate::Member(record));
     }
 }
 /// One actual sighand and pending owner, retained by exact task handles.
@@ -689,6 +854,7 @@ impl<T> NativeForkSignals<T> {
                     actions: self.actions,
                     inbox: self.inbox,
                     member_pending: Vec::new(),
+                    given: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
                     job_control: GroupJobControl::new(JobReach::Deferred),
@@ -712,6 +878,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                     actions: ActionTable::default(),
                     inbox: SignalInbox::new(key),
                     member_pending: Vec::new(),
+                    given: Vec::new(),
                     forced_faults: Vec::new(),
                     projections: Vec::new(),
                     job_control: GroupJobControl::new(JobReach::Deferred),
@@ -728,19 +895,22 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         &self,
         record: carrick_sched_core::RecordRef,
         control: carrick_el1_abi::NativePendingCustody<'a>,
+        reach: &'a dyn SignalReach,
     ) -> Arc<NativeSignalProjection<'a, T>> {
-        self.project_member_with_reach(record, control).0
+        self.project_member_with_reach(record, control, reach).0
     }
     pub fn project_member_with_reach(
         &self,
         record: carrick_sched_core::RecordRef,
         control: carrick_el1_abi::NativePendingCustody<'a>,
+        reach: &'a dyn SignalReach,
     ) -> (Arc<NativeSignalProjection<'a, T>>, MemberStop, JobEffects) {
         let member_key = SignalMemberKey::next();
         let projection = Arc::new(NativeSignalProjection {
             owner: Arc::downgrade(&self.resources),
             control,
             member_key,
+            reach,
         });
         let mut resources = self.resources.lock();
         resources
@@ -758,7 +928,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             resources.job_control.member_joined(member_key)
         };
         self.resources
-            .refresh_summary(&resources, ProjectionUpdate::Member(record));
+            .refresh_summary(&mut resources, ProjectionUpdate::Member(record));
         (projection, member_stop, effects)
     }
     /// Update cached [`JobReach`] and return the non-interrupting mask under
@@ -911,12 +1081,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 UnparkDecision::Leave
             };
         };
-        let kill_pending = resources
-            .inbox
-            .pending()
-            .present()
-            .union(resources.member_pending_set(record))
-            .contains(Signal::KILL);
+        let kill_pending = resources.present_for(record).contains(Signal::KILL);
         resources.job_control.unpark_decision(
             member_key,
             parked_epoch,
@@ -1027,11 +1192,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 return true;
             }
         }
-        let present = resources
-            .inbox
-            .pending()
-            .present()
-            .union(resources.member_pending_set(tid));
+        let present = resources.present_for(tid);
         let mut selected = blocked.select(present);
         while let Some(number) = selected.lowest() {
             let Some(signal) = Signal::from_number(number) else {
@@ -1073,13 +1234,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             } = &mut *resources;
             for (record, pending) in member_pending.iter_mut() {
                 if !forced_faults.contains(&(*record, signal)) {
-                    pending.private.discard(selected);
+                    pending.discard(selected);
                 }
-                pending.reserved_process.discard(selected);
             }
             member_pending.retain(|(_, pending)| !pending.is_empty());
             self.resources
-                .refresh_summary(&resources, ProjectionUpdate::All);
+                .refresh_summary(&mut resources, ProjectionUpdate::All);
         } else if self.resources.job_control_active.load(Ordering::Relaxed)
             && carrick_signal_core::policy::is_stop(signal)
             && resources.job_control.reach() == JobReach::Ring
@@ -1127,12 +1287,9 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         {
             let _ = resources.actions.install(signal, Action::default());
         }
-        resources
-            .member_pending_mut(tid)
-            .private
-            .enqueue(signal, info);
+        resources.member_pending_mut(tid).enqueue(signal, info);
         self.resources
-            .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+            .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));
     }
     pub fn action(&self, signal: Signal) -> Action {
         self.resources.lock().actions.action(signal)
@@ -1161,43 +1318,33 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         signal: Signal,
         info: Option<T>,
     ) -> Result<EnqueueOutcome, StaleTarget> {
-        let (outcome, _effects) = self.enqueue_with_effects(key, signal, info, false)?;
+        let (outcome, _effects) = self.enqueue_with_effects(key, signal, info, None, false)?;
         Ok(outcome)
     }
+    /// Queue a process-directed signal and choose the thread that takes it
+    /// ([`SignalResources::choose`]). `first` is the thread to ask before the
+    /// main one: the thread a `kill` named, or the one whose wait the host
+    /// already ended for this signal.
     pub fn enqueue_with_effects(
         &self,
         key: TaskKey,
         signal: Signal,
         info: Option<T>,
+        first: Option<carrick_sched_core::RecordRef>,
         is_namespace_init: bool,
     ) -> Result<(EnqueueOutcome, JobEffects), StaleTarget> {
         if key != self.key {
             return Err(StaleTarget);
         }
         self.publish_fatal(signal);
-        let mut resources = self.resources.lock();
-        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
-        let mut effects = if is_jc {
-            self.resources
-                .job_control_active
-                .store(true, Ordering::Release);
-            resources.apply_generation_side_effects(signal, is_namespace_init)
-        } else {
-            JobEffects::NONE
-        };
-        let outcome = resources.inbox.enqueue_for(key, signal, info)?;
-        if is_jc
-            && signal.bit() & STOP_SIGNAL_BITS != 0
-            && resources.job_control.reach() == JobReach::Ring
-            && resources.job_control.phase() == JobPhase::Running
-            && resources.job_control.exec_caller().is_none()
-        {
-            resources.update_wanted_for_all_members();
-        }
-        effects.signal_host_wait = self
-            .resources
-            .refresh_summary(&resources, ProjectionUpdate::None);
-        Ok((outcome, effects))
+        let target = SignalTarget::Process { first };
+        Ok(self.enqueue_locked(
+            &mut self.resources.lock(),
+            target,
+            signal,
+            info,
+            is_namespace_init,
+        ))
     }
     #[cfg(any(test, feature = "host-test"))]
     pub fn enqueue_thread(
@@ -1216,76 +1363,28 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         is_namespace_init: bool,
     ) -> (EnqueueOutcome, JobEffects) {
         self.publish_fatal(signal);
-        let mut res = self.resources.lock();
-        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
-        let mut effects = if is_jc {
-            self.resources
-                .job_control_active
-                .store(true, Ordering::Release);
-            res.apply_generation_side_effects(signal, is_namespace_init)
-        } else {
-            JobEffects::NONE
-        };
-        let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
-        if is_jc
-            && signal.bit() & STOP_SIGNAL_BITS != 0
-            && res.job_control.reach() == JobReach::Ring
-            && res.job_control.phase() == JobPhase::Running
-            && res.job_control.exec_caller().is_none()
-        {
-            res.update_wanted_for_all_members();
-        }
-        effects.signal_host_wait = self
-            .resources
-            .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        (outcome, effects)
+        self.enqueue_locked(
+            &mut self.resources.lock(),
+            SignalTarget::Thread(tid),
+            signal,
+            info,
+            is_namespace_init,
+        )
     }
-    /// Reserve a process-directed external signal on `tid` so the observing
-    /// member retains wait-interruption priority without losing the signal if
-    /// `tid` retires before delivering it (#3981).
-    pub fn enqueue_reserved_process(
+    pub fn enqueue_thread_unless_ignored(
         &self,
         tid: carrick_sched_core::RecordRef,
         signal: Signal,
         info: Option<T>,
-    ) -> EnqueueOutcome {
-        self.enqueue_reserved_process_with_effects(tid, signal, info, false)
-            .0
-    }
-    pub fn enqueue_reserved_process_with_effects(
-        &self,
-        tid: carrick_sched_core::RecordRef,
-        signal: Signal,
-        info: Option<T>,
-        is_namespace_init: bool,
-    ) -> (EnqueueOutcome, JobEffects) {
+    ) -> Option<EnqueueOutcome> {
         self.publish_fatal(signal);
-        let mut res = self.resources.lock();
-        let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
-        let mut effects = if is_jc {
-            self.resources
-                .job_control_active
-                .store(true, Ordering::Release);
-            res.apply_generation_side_effects(signal, is_namespace_init)
-        } else {
-            JobEffects::NONE
-        };
-        let outcome = res
-            .member_pending_mut(tid)
-            .reserved_process
-            .enqueue(signal, info);
-        if is_jc
-            && signal.bit() & STOP_SIGNAL_BITS != 0
-            && res.job_control.reach() == JobReach::Ring
-            && res.job_control.phase() == JobPhase::Running
-            && res.job_control.exec_caller().is_none()
-        {
-            res.update_wanted_for_all_members();
+        let mut resources = self.resources.lock();
+        if resources.actions.action(signal).disposition == Disposition::Ignore {
+            return None;
         }
-        effects.signal_host_wait = self
-            .resources
-            .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        (outcome, effects)
+        let target = SignalTarget::Thread(tid);
+        let (outcome, _effects) = self.enqueue_locked(&mut resources, target, signal, info, false);
+        Some(outcome)
     }
     fn publish_fatal(&self, signal: Signal) {
         if signal == Signal::KILL {
@@ -1295,51 +1394,56 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .publish_cancellation(carrick_core::terminal::ProcessCancellation::FatalSignal);
         }
     }
-
-    pub fn enqueue_thread_unless_ignored(
+    /// The one enqueue: the job-control effects of generating `signal`, its
+    /// queue, the thread that takes it, and the published pending words.
+    fn enqueue_locked(
         &self,
-        tid: carrick_sched_core::RecordRef,
-        signal: Signal,
-        info: Option<T>,
-    ) -> Option<EnqueueOutcome> {
-        let (outcome, _effects) =
-            self.enqueue_thread_unless_ignored_with_effects(tid, signal, info, false)?;
-        Some(outcome)
-    }
-    pub fn enqueue_thread_unless_ignored_with_effects(
-        &self,
-        tid: carrick_sched_core::RecordRef,
+        resources: &mut SignalResources<'a, T>,
+        target: SignalTarget,
         signal: Signal,
         info: Option<T>,
         is_namespace_init: bool,
-    ) -> Option<(EnqueueOutcome, JobEffects)> {
-        self.publish_fatal(signal);
-        let mut res = self.resources.lock();
-        if res.actions.action(signal).disposition == Disposition::Ignore {
-            return None;
-        }
+    ) -> (EnqueueOutcome, JobEffects) {
         let is_jc = signal.bit() & JOB_CONTROL_SIGNAL_BITS != 0;
         let mut effects = if is_jc {
             self.resources
                 .job_control_active
                 .store(true, Ordering::Release);
-            res.apply_generation_side_effects(signal, is_namespace_init)
+            resources.apply_generation_side_effects(signal, is_namespace_init)
         } else {
             JobEffects::NONE
         };
-        let outcome = res.member_pending_mut(tid).private.enqueue(signal, info);
+        let outcome = match target {
+            SignalTarget::Thread(tid) => resources.member_pending_mut(tid).enqueue(signal, info),
+            SignalTarget::Process { first } => {
+                let outcome = resources.inbox.pending_mut().enqueue(signal, info);
+                if let Some(first) = first {
+                    resources.give_first(signal, first);
+                }
+                outcome
+            }
+        };
         if is_jc
             && signal.bit() & STOP_SIGNAL_BITS != 0
-            && res.job_control.reach() == JobReach::Ring
-            && res.job_control.phase() == JobPhase::Running
-            && res.job_control.exec_caller().is_none()
+            && resources.job_control.reach() == JobReach::Ring
+            && resources.job_control.phase() == JobPhase::Running
+            && resources.job_control.exec_caller().is_none()
         {
-            res.update_wanted_for_all_members();
+            resources.update_wanted_for_all_members();
         }
-        effects.signal_host_wait = self
-            .resources
-            .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        Some((outcome, effects))
+        // Only a caller that collects the process's wakes may choose a taker:
+        // a thread-directed signal wakes its own thread and nobody else.
+        effects.signal_host_wait = match target {
+            SignalTarget::Thread(tid) => self
+                .resources
+                .refresh_summary(resources, ProjectionUpdate::Member(tid)),
+            SignalTarget::Process { .. } => {
+                self.resources
+                    .settle(resources, ProjectionUpdate::None)
+                    .host_wait
+            }
+        };
+        (outcome, effects)
     }
     pub fn pending_set(&self, tid: carrick_sched_core::RecordRef) -> SignalSet {
         let resources = self.resources.lock();
@@ -1393,37 +1497,6 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         self.default_terminating_deliverable_with_init(tid, blocked, is_namespace_init)
             .is_some()
     }
-    /// Whether any process-directed signal in `signals` that is still queued
-    /// in the shared inbox is unblocked and would terminate by default action.
-    pub fn has_default_terminating_process_pending_with_init(
-        &self,
-        signals: SignalSet,
-        blocked: SigBlockMask,
-        is_namespace_init: bool,
-    ) -> bool {
-        let resources = self.resources.lock();
-        let present = resources.inbox.pending().present().intersect(signals);
-        Self::default_terminating_in_present(&resources, None, present, blocked, is_namespace_init)
-            .is_some()
-    }
-    /// Whether any process-directed signal in `signals` that is still queued
-    /// in the shared inbox is deliverable and interrupts waits for a member
-    /// with mask `blocked`.
-    pub fn has_deliverable_process_pending_with_init(
-        &self,
-        signals: SignalSet,
-        blocked: SigBlockMask,
-        is_namespace_init: bool,
-    ) -> bool {
-        let resources = self.resources.lock();
-        let present = resources.inbox.pending().present().intersect(signals);
-        let reach = if self.resources.job_control_active.load(Ordering::Relaxed) {
-            resources.job_control.reach()
-        } else {
-            JobReach::Deferred
-        };
-        Self::deliverable_in_present(&resources, present, blocked, is_namespace_init, reach)
-    }
     /// Preserve the fatal signal selected at service cancellation even when
     /// another member consumes the pending entry before its ACK arrives.
     pub fn default_terminating_deliverable(
@@ -1440,22 +1513,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         is_namespace_init: bool,
     ) -> Option<Signal> {
         let resources = self.resources.lock();
-        let present = resources
-            .inbox
-            .pending()
-            .present()
-            .union(resources.member_pending_set(tid));
-        Self::default_terminating_in_present(
-            &resources,
-            Some(tid),
-            present,
-            blocked,
-            is_namespace_init,
-        )
+        let present = resources.present_for(tid);
+        Self::default_terminating_in_present(&resources, tid, present, blocked, is_namespace_init)
     }
     fn default_terminating_in_present(
         resources: &SignalResources<T>,
-        tid: Option<carrick_sched_core::RecordRef>,
+        tid: carrick_sched_core::RecordRef,
         present: SignalSet,
         blocked: SigBlockMask,
         is_namespace_init: bool,
@@ -1466,7 +1529,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 break;
             };
             let init_protected = is_namespace_init
-                && tid.is_none_or(|tid| !resources.forced_faults.contains(&(tid, signal)))
+                && !resources.forced_faults.contains(&(tid, signal))
                 && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
             if !init_protected
                 && resources.actions.action(signal).disposition == Disposition::Default
@@ -1493,9 +1556,9 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         blocked: SigBlockMask,
         is_namespace_init: bool,
     ) -> bool {
-        let resources = self.resources.lock();
-        let member = resources.member_pending_set(tid);
-        let present = resources.inbox.pending().present().union(member);
+        let mut resources = self.resources.lock();
+        self.resources.claim_open(&mut resources, tid, blocked);
+        let present = resources.present_for(tid);
         // POSIX defers all non-SIGKILL delivery while stopped in `JobStopPark`.
         let job_active = self.resources.job_control_active.load(Ordering::Relaxed);
         if job_active
@@ -1591,11 +1654,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         } else {
             JobReach::Deferred
         };
-        let present = resources
-            .inbox
-            .pending()
-            .present()
-            .union(resources.member_pending_set(tid));
+        let present = resources.present_for(tid);
         let forced = resources
             .forced_faults
             .iter()
@@ -1665,16 +1724,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         let mut restored = false;
         loop {
             let mut resources = self.resources.lock();
-            let mut member_pending = resources.take_member_pending(tid);
             let forced = resources
                 .forced_faults
                 .iter()
                 .find_map(|(id, signal)| (*id == tid).then_some(*signal));
-            let present = resources
-                .inbox
-                .pending()
-                .present()
-                .union(member_pending.present());
+            let present = resources.present_for(tid);
             let job_active = self.resources.job_control_active.load(Ordering::Relaxed);
             let effective_reach = if job_active
                 && resources.job_control.reach() == JobReach::Ring
@@ -1701,7 +1755,6 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 && let Some(key) = resources.member_key_for(tid)
                 && let MemberStop::Owed(epoch) = resources.job_control.member_stop(key)
             {
-                resources.restore_member_pending(tid, member_pending);
                 return Some((CheckpointDelivery::OwedStop(epoch), restored));
             }
             if let Some(orig) = saved_blocked
@@ -1748,14 +1801,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 {
                     active_blocked = orig;
                     restored = true;
-                    resources.restore_member_pending(tid, member_pending);
                     continue;
                 }
             }
-            let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), unblocked);
-            resources.restore_member_pending(tid, member_pending);
+            let delivery = resources.take_in(tid, unblocked);
             self.resources
-                .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+                .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));
             let delivery = delivery?;
             let signal = delivery.entry.signal;
             let forced = forced == Some(signal);
@@ -1764,7 +1815,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                     .forced_faults
                     .retain(|pair| *pair != (tid, signal));
                 self.resources
-                    .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+                    .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));
             }
             let action = resources.actions.action(signal);
             if action.disposition == Disposition::Ignore {
@@ -1824,45 +1875,50 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         set: SignalSet,
     ) -> Option<(Signal, Option<T>)> {
         let mut resources = self.resources.lock();
-        let mut member_pending = resources.take_member_pending(tid);
-        let delivery = member_pending.take_with_inbox(resources.inbox.pending_mut(), set);
-        resources.restore_member_pending(tid, member_pending);
+        let set = set.intersect(resources.present_for(tid));
+        let delivery = resources.take_in(tid, set);
         self.resources
-            .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+            .refresh_summary(&mut resources, ProjectionUpdate::Member(tid));
         let delivery = delivery?;
         Some((delivery.entry.signal, delivery.entry.info))
     }
     /// Discard a retiring member's thread-directed pending signals and forced
-    /// faults through the existing projection custody, while moving any
-    /// process-directed external signals reserved on that member back into
-    /// the shared process inbox (#3981). Returns the remaining process-directed
-    /// pending set so the caller can re-offer it to live siblings, with the
-    /// effects a sibling's host wait is owed for what came back.
+    /// faults through the existing projection custody, and choose again for
+    /// the process-directed signals it was given. Returns the process-directed
+    /// signals still queued, whose wakes the caller collects, with the effects
+    /// a sibling's host wait is owed.
     pub fn discard_thread_pending(
         &self,
         tid: carrick_sched_core::RecordRef,
     ) -> (SignalSet, JobEffects) {
         let mut resources = self.resources.lock();
-        let mut removed = resources.take_member_pending(tid);
-        drop(removed.private);
-        if !removed.reserved_process.is_empty() {
-            removed
-                .reserved_process
-                .prepend_into(resources.inbox.pending_mut());
-        }
+        drop(resources.take_member_pending(tid));
         resources.forced_faults.retain(|(record, _)| *record != tid);
         resources
             .projections
             .retain(|(record, projection)| *record != tid || projection.strong_count() != 0);
         let host_wait = self
             .resources
-            .refresh_summary(&resources, ProjectionUpdate::Member(tid));
+            .settle(&mut resources, ProjectionUpdate::Member(tid))
+            .host_wait;
         let remaining = resources.inbox.pending().present();
         let effects = JobEffects {
             signal_host_wait: host_wait && !remaining.is_empty(),
             ..JobEffects::NONE
         };
         (remaining, effects)
+    }
+    /// Choose again for signals whose thread now blocks them. `Some`: another
+    /// thread was given one, so its wakes are owed, with these effects.
+    pub fn hand_on_blocked(&self) -> Option<JobEffects> {
+        let mut resources = self.resources.lock();
+        let settled = self
+            .resources
+            .settle(&mut resources, ProjectionUpdate::None);
+        settled.given.then_some(JobEffects {
+            signal_host_wait: settled.host_wait,
+            ..JobEffects::NONE
+        })
     }
     pub fn reset_for_exec(&self) {
         let mut res = self.resources.lock();
@@ -1871,16 +1927,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
     pub fn reset_for_exec_survivor(&self, survivor: carrick_sched_core::RecordRef) {
         let mut res = self.resources.lock();
         res.actions = res.actions.clone_for_exec();
-        let previous = core::mem::take(&mut res.member_pending);
-        for (record, mut pending) in previous {
-            if record == survivor {
-                res.member_pending.push((record, pending));
-            } else if !pending.reserved_process.is_empty() {
-                pending
-                    .reserved_process
-                    .prepend_into(res.inbox.pending_mut());
-            }
-        }
+        res.member_pending.retain(|(record, _)| *record == survivor);
         res.forced_faults.retain(|(record, _)| *record == survivor);
         res.projections
             .retain(|(record, projection)| *record == survivor && projection.strong_count() != 0);
@@ -1890,8 +1937,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         }
         res.update_wanted_for_all_members();
         res.sync_job_words();
-        self.resources
-            .refresh_summary(&res, ProjectionUpdate::Member(survivor));
+        // The survivor is the caller: its own return checkpoint takes what it
+        // is given, so nobody is owed a wake.
+        let _ = self
+            .resources
+            .settle(&mut res, ProjectionUpdate::Member(survivor));
     }
     pub fn pending_count(&self) -> usize {
         self.resources.lock().inbox.pending().len()
@@ -1967,6 +2017,23 @@ mod tests {
             serial: TaskSerial::from_raw_u64(serial).unwrap(),
         }
     }
+    /// The ring reaches every thread.
+    struct Everywhere;
+    impl SignalReach for Everywhere {
+        fn reaches(
+            &self,
+            _: carrick_sched_core::RecordRef,
+            _: &carrick_el1_abi::NativePendingCustody<'_>,
+        ) -> bool {
+            true
+        }
+    }
+    fn caught() -> Action {
+        Action {
+            disposition: Disposition::Handler(HandlerAddress(0x400000)),
+            ..Action::default()
+        }
+    }
     fn fresh<'a, T>(key: TaskKey) -> NativeProcessSignals<'a, T> {
         NativeProcessSignals::fresh_root(
             key,
@@ -2026,6 +2093,7 @@ mod tests {
                                 .unwrap(),
                         ))
                         .unwrap(),
+                        &Everywhere,
                     )
                 })
                 .collect();
@@ -2090,6 +2158,7 @@ mod tests {
                 carrick_core::lifecycle::MemberControlCustody::retain(&first).unwrap(),
             ))
             .unwrap(),
+            &Everywhere,
         );
         signals.enqueue(task, Signal::KILL, None).unwrap();
         let _second_projection = signals.project_member(
@@ -2098,6 +2167,7 @@ mod tests {
                 carrick_core::lifecycle::MemberControlCustody::retain(&second).unwrap(),
             ))
             .unwrap(),
+            &Everywhere,
         );
         first_projection.rehome(record(3));
         assert_eq!(first.pending().load().0, Signal::KILL.bit());
@@ -2150,10 +2220,12 @@ mod tests {
         let first_projection = signals.project_member(
             record(1),
             carrick_el1_abi::NativePendingCustody::try_admit(first_custody).unwrap(),
+            &Everywhere,
         );
         let _second_projection = signals.project_member(
             record(2),
             carrick_el1_abi::NativePendingCustody::try_admit(second_custody).unwrap(),
+            &Everywhere,
         );
         signals.enqueue_thread(record(1), Signal::STOP, None);
         assert_eq!(first.pending().load().0, Signal::STOP.bit());
@@ -2191,6 +2263,7 @@ mod tests {
         let projection = signals.project_member(
             record,
             carrick_el1_abi::NativePendingCustody::try_admit(custody.clone()).unwrap(),
+            &Everywhere,
         );
         signals.enqueue_thread(record, Signal::KILL, None);
         let duplicate = carrick_el1_abi::NativePendingCustody::try_admit(custody);
@@ -2310,10 +2383,12 @@ mod tests {
         let leaver_proj = signals.project_member(
             leaver,
             carrick_el1_abi::NativePendingCustody::try_admit(leaver_custody.clone()).unwrap(),
+            &Everywhere,
         );
         let _survivor_proj = signals.project_member(
             survivor,
             carrick_el1_abi::NativePendingCustody::try_admit(survivor_custody).unwrap(),
+            &Everywhere,
         );
         assert_eq!(
             carrick_el1_abi::NativePendingCustody::try_admit(leaver_custody).err(),
@@ -2394,11 +2469,11 @@ mod tests {
                     carrick_core::lifecycle::MemberControlCustody::retain(slot).unwrap(),
                 ))
                 .unwrap(),
+                &Everywhere,
             )
         });
         let usr1 = Signal::from_number(10).unwrap();
         let usr2 = Signal::from_number(12).unwrap();
-        let hup = Signal::from_number(1).unwrap();
         let thread = |tid, signal| {
             signals
                 .enqueue_thread_with_effects(tid, signal, None, false)
@@ -2407,7 +2482,7 @@ mod tests {
         };
         let process = |signal| {
             signals
-                .enqueue_with_effects(task, signal, None, false)
+                .enqueue_with_effects(task, signal, None, None, false)
                 .unwrap()
                 .1
                 .signal_host_wait
@@ -2419,172 +2494,315 @@ mod tests {
         assert!(!thread(running, usr1), "only its own member's wait");
         assert!(process(usr2), "every member sees a process signal");
         assert!(process(Signal::STOP), "a job-control signal is one too");
-        assert!(
-            signals
-                .enqueue_thread_unless_ignored_with_effects(reading, hup, None, false)
-                .unwrap()
-                .1
-                .signal_host_wait
-        );
-
-        // A signal reserved on a leaving member comes back to the inbox, where
-        // the reader sees it for the first time.
-        assert!(
-            !signals
-                .enqueue_reserved_process_with_effects(running, Signal::ALRM, None, false)
-                .1
-                .signal_host_wait
-        );
-        assert!(signals.discard_thread_pending(running).1.signal_host_wait);
 
         controls[1].leave_host_wait();
         assert!(!process(Signal::from_number(15).unwrap()));
     }
 
-    #[test]
-    fn discard_thread_pending_moves_reserved_process_to_inbox_and_drops_private() {
-        let leaver_control = carrick_el1_abi::ThreadControlSlot::new();
-        let survivor_control = carrick_el1_abi::ThreadControlSlot::new();
-        let task = key(41, 11);
-        let signals = fresh::<u32>(task);
-        let leaver = carrick_sched_core::RecordRef {
-            id: carrick_sched_core::RecordId::from_raw(1).unwrap(),
-            incarnation: 1,
-        };
-        let survivor = carrick_sched_core::RecordRef {
-            id: carrick_sched_core::RecordId::from_raw(2).unwrap(),
-            incarnation: 1,
-        };
-        let leaver_rehomed = carrick_sched_core::RecordRef {
-            id: carrick_sched_core::RecordId::from_raw(3).unwrap(),
-            incarnation: 1,
-        };
-        let leaver_proj = signals.project_member(
-            leaver,
-            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
-                carrick_core::lifecycle::MemberControlCustody::retain(&leaver_control).unwrap(),
-            ))
-            .unwrap(),
-        );
-        let _survivor_proj = signals.project_member(
-            survivor,
-            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
-                carrick_core::lifecycle::MemberControlCustody::retain(&survivor_control).unwrap(),
-            ))
-            .unwrap(),
-        );
-        let usr1 = Signal::from_number(10).unwrap();
-        let usr2 = Signal::from_number(12).unwrap();
-        let sigint = Signal::from_number(2).unwrap();
-        let rt = Signal::from_number(34).unwrap();
+    /// #4350: one caught process-directed signal ends one thread's wait.
+    mod one_thread_takes_a_signal {
+        use super::*;
+        use carrick_el1_abi::{BlockedMask, ThreadControlSlot};
+        use carrick_sched_core::RecordRef;
+        use core::sync::atomic::AtomicBool;
 
-        // Same-number SIGALRM in both private and reserved_process; private must
-        // be discarded while reserved_process survives with its info.
-        signals.enqueue_thread(leaver, Signal::ALRM, Some(1));
-        signals.enqueue_reserved_process(leaver, Signal::ALRM, Some(2));
-        // Distinct private signal (SIGUSR1) is discarded; reserved SIGINT moves.
-        signals.enqueue_thread(leaver, usr1, Some(3));
-        signals.enqueue_reserved_process(leaver, sigint, Some(4));
-        // Standard signal already in inbox (SIGUSR2) coalesces with reserved.
-        signals.enqueue(task, usr2, Some(5)).unwrap();
-        signals.enqueue_reserved_process(leaver, usr2, Some(6));
-        // RT FIFO: reserved entries (7, 8) precede newer inbox entry (9);
-        // private RT entry (10) is discarded.
-        signals.enqueue_reserved_process(leaver, rt, Some(7));
-        signals.enqueue_reserved_process(leaver, rt, Some(8));
-        signals.enqueue(task, rt, Some(9)).unwrap();
-        signals.enqueue_thread(leaver, rt, Some(10));
-        // Ignored signal discards reserved_process too.
-        let hup = Signal::from_number(1).unwrap();
-        signals.enqueue_reserved_process(leaver, hup, Some(11));
-        signals
-            .install_action(
-                task,
-                hup,
-                Action {
-                    disposition: Disposition::Ignore,
-                    ..Action::default()
-                },
-            )
-            .unwrap();
-        assert!(!signals.pending_set(leaver).contains(hup));
-        // Rehome carries reserved_process with the member.
-        leaver_proj.rehome(leaver_rehomed);
-        assert_eq!(
-            signals.process_pending_set(),
-            SignalSet::EMPTY.with(usr2).with(rt)
-        );
-        assert!(signals.pending_set(leaver_rehomed).contains(sigint));
+        const FIRST: Signal = Signal::CHLD;
+        const SECOND: Signal = Signal::ALRM;
 
-        let (remaining, _) = signals.discard_thread_pending(leaver_rehomed);
-        let expected = SignalSet::EMPTY
-            .with(sigint)
-            .with(usr2)
-            .with(Signal::ALRM)
-            .with(rt);
-        assert_eq!(remaining, expected);
-        assert_eq!(signals.process_pending_set(), expected);
-        assert_eq!(
-            survivor_control.pending().load().0,
-            expected.bits(),
-            "moving reserved process signals back to inbox must publish to surviving siblings"
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((sigint, Some(4)))
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((usr2, Some(5)))
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((Signal::ALRM, Some(2)))
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((rt, Some(7)))
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((rt, Some(8)))
-        );
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((rt, Some(9)))
-        );
-        assert!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .is_none()
-        );
+        /// Threads the ring can reach, by record.
+        struct Reach([AtomicBool; 4]);
+        impl SignalReach for Reach {
+            fn reaches(
+                &self,
+                record: RecordRef,
+                _: &carrick_el1_abi::NativePendingCustody<'_>,
+            ) -> bool {
+                self.0[record.id.raw() as usize].load(Ordering::SeqCst)
+            }
+        }
 
-        // Exec survivor cleanup moves a non-survivor's reserved_process back
-        // into the shared inbox and drops its private queue.
-        signals.enqueue_thread(leaver_rehomed, usr1, Some(12));
-        signals.enqueue_reserved_process(leaver_rehomed, sigint, Some(13));
-        signals.reset_for_exec_survivor(survivor);
-        assert_eq!(signals.process_pending_set(), SignalSet::EMPTY.with(sigint));
-        assert_eq!(survivor_control.pending().load().0, sigint.bit());
-        assert_eq!(
-            signals
-                .take_deliverable(survivor, SigBlockMask::NONE)
-                .map(|(s, i, _)| (s, i)),
-            Some((sigint, Some(13)))
-        );
-        drop(leaver_proj);
+        /// A process that catches `SIGCHLD` and `SIGALRM`. Its main thread has
+        /// the highest record, so the order threads are stored in is not the
+        /// order they are asked in.
+        struct Group {
+            signals: NativeProcessSignals<'static, u32>,
+            controls: [&'static ThreadControlSlot; 3],
+            records: [RecordRef; 3],
+            projections: [Option<Arc<NativeSignalProjection<'static, u32>>>; 3],
+            reach: &'static Reach,
+        }
+        const MAIN: usize = 0;
+        const ELDER: usize = 1;
+        const YOUNGER: usize = 2;
+
+        impl Group {
+            fn new() -> Self {
+                let task = key(41, 11);
+                let signals = fresh::<u32>(task);
+                for signal in [FIRST, SECOND] {
+                    signals.install_action(task, signal, caught()).unwrap();
+                }
+                let reach: &Reach = Box::leak(Box::new(Reach(core::array::from_fn(|_| {
+                    AtomicBool::new(true)
+                }))));
+                let controls: [&ThreadControlSlot; 3] =
+                    core::array::from_fn(|_| &*Box::leak(Box::new(ThreadControlSlot::new())));
+                let records = [3u32, 2, 1].map(|raw| RecordRef {
+                    id: carrick_sched_core::RecordId::from_raw(raw).unwrap(),
+                    incarnation: 1,
+                });
+                let projections = core::array::from_fn(|index| {
+                    let control: &'static ThreadControlSlot = controls[index];
+                    let custody =
+                        carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+                    Some(
+                        signals.project_member(
+                            records[index],
+                            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(custody))
+                                .unwrap(),
+                            reach,
+                        ),
+                    )
+                });
+                Self {
+                    signals,
+                    controls,
+                    records,
+                    projections,
+                    reach,
+                }
+            }
+            fn block(&self, thread: usize, signals: u64) {
+                self.controls[thread].init_blocked(BlockedMask(signals));
+            }
+            /// Whether the signal owes a wait the host holds.
+            fn kill(&self, signal: Signal, info: u32, named: Option<usize>) -> bool {
+                let first = named.map(|thread| self.records[thread]);
+                self.signals
+                    .enqueue_with_effects(self.signals.key(), signal, Some(info), first, false)
+                    .unwrap()
+                    .1
+                    .signal_host_wait
+            }
+            /// The threads whose wait `signal` ends, asked in the order given.
+            fn woken(&self, order: [usize; 3]) -> Vec<usize> {
+                let mut woken: Vec<_> = order
+                    .into_iter()
+                    .filter(|thread| {
+                        self.signals.has_deliverable(
+                            self.records[*thread],
+                            self.controls[*thread].blocked_mask(),
+                        )
+                    })
+                    .collect();
+                woken.sort_unstable();
+                woken
+            }
+            /// The threads whose published word shows `signal`.
+            fn shown(&self, signal: Signal) -> Vec<usize> {
+                (0..3)
+                    .filter(|thread| self.controls[*thread].pending().load().0 & signal.bit() != 0)
+                    .collect()
+            }
+            fn take(&self, thread: usize) -> Option<(Signal, Option<u32>)> {
+                self.signals
+                    .take_deliverable(self.records[thread], self.controls[thread].blocked_mask())
+                    .map(|(signal, info, _)| (signal, info))
+            }
+        }
+
+        #[test]
+        fn the_main_thread_if_it_can_and_nobody_else() {
+            let group = Group::new();
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.shown(FIRST), [MAIN]);
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [MAIN]);
+            for sibling in [ELDER, YOUNGER] {
+                assert_eq!(group.take(sibling), None);
+                assert!(
+                    !group
+                        .signals
+                        .has_return_work(group.records[sibling], SigBlockMask::NONE)
+                );
+            }
+            assert_eq!(group.take(MAIN), Some((FIRST, Some(1))));
+            assert_eq!(group.controls[MAIN].given_signals().0, 0);
+        }
+
+        #[test]
+        fn the_oldest_sibling_when_the_main_thread_blocks_it() {
+            let group = Group::new();
+            group.block(MAIN, FIRST.bit());
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.shown(FIRST), [ELDER]);
+            assert_eq!(group.woken([YOUNGER, MAIN, ELDER]), [ELDER]);
+            assert_eq!(
+                group.signals.pending_set(group.records[MAIN]),
+                SignalSet::EMPTY.with(FIRST),
+                "sigpending() in every thread still shows a process signal"
+            );
+        }
+
+        #[test]
+        fn the_named_thread_before_the_main_one() {
+            let group = Group::new();
+            group.kill(FIRST, 1, Some(YOUNGER));
+            assert_eq!(group.woken([MAIN, ELDER, YOUNGER]), [YOUNGER]);
+            assert_eq!(group.take(YOUNGER), Some((FIRST, Some(1))));
+
+            group.block(YOUNGER, FIRST.bit());
+            group.kill(FIRST, 2, Some(YOUNGER));
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [MAIN]);
+        }
+
+        /// The main thread is out of the ring's reach, so it could not act on
+        /// the signal before it comes back.
+        #[test]
+        fn a_thread_the_ring_can_reach() {
+            let group = Group::new();
+            let main_record = group.records[MAIN].id.raw() as usize;
+            group.reach.0[main_record].store(false, Ordering::SeqCst);
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.woken([MAIN, YOUNGER, ELDER]), [ELDER]);
+            assert_eq!(group.take(ELDER), Some((FIRST, Some(1))));
+        }
+
+        #[test]
+        fn a_thread_that_holds_no_other_signal() {
+            let group = Group::new();
+            group.kill(FIRST, 1, None);
+            group.kill(SECOND, 2, None);
+            assert_eq!(group.shown(FIRST), [MAIN]);
+            assert_eq!(group.shown(SECOND), [ELDER]);
+        }
+
+        #[test]
+        fn the_first_to_unblock_it_when_nobody_could() {
+            let group = Group::new();
+            for thread in [MAIN, ELDER, YOUNGER] {
+                group.block(thread, FIRST.bit());
+            }
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.shown(FIRST), [MAIN, ELDER, YOUNGER]);
+            assert!(group.woken([MAIN, ELDER, YOUNGER]).is_empty());
+            for thread in [YOUNGER, MAIN] {
+                group.block(thread, 0);
+            }
+            assert_eq!(
+                group.woken([YOUNGER, MAIN, ELDER]),
+                [YOUNGER],
+                "the first to ask owns it"
+            );
+            assert_eq!(group.shown(FIRST), [YOUNGER]);
+        }
+
+        #[test]
+        fn a_thread_that_blocks_it_first_hands_it_on() {
+            let group = Group::new();
+            group.kill(FIRST, 1, None);
+            assert!(!group.controls[MAIN].owes_signal_hand_on());
+            group.block(MAIN, FIRST.bit());
+            assert!(group.controls[MAIN].owes_signal_hand_on());
+            assert!(group.signals.hand_on_blocked().is_some());
+            assert!(!group.controls[MAIN].owes_signal_hand_on());
+            assert_eq!(group.woken([MAIN, YOUNGER, ELDER]), [ELDER]);
+
+            // With nobody left to take it, it waits for whoever unblocks it.
+            for thread in [ELDER, YOUNGER] {
+                group.block(thread, FIRST.bit());
+            }
+            assert_eq!(group.signals.hand_on_blocked(), None);
+            assert_eq!(group.shown(FIRST), [MAIN, ELDER, YOUNGER]);
+            assert!((0..3).all(|thread| !group.controls[thread].owes_signal_hand_on()));
+            group.block(MAIN, 0);
+            assert_eq!(group.take(MAIN), Some((FIRST, Some(1))));
+        }
+
+        #[test]
+        fn a_thread_that_exits_first_hands_it_on() {
+            let mut group = Group::new();
+            group.kill(FIRST, 1, None);
+            let leaver = group.projections[MAIN].take().unwrap();
+            let _ = group.signals.member_left(group.records[MAIN]);
+            drop(leaver);
+            let (remaining, _) = group.signals.discard_thread_pending(group.records[MAIN]);
+            assert_eq!(remaining, SignalSet::EMPTY.with(FIRST));
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [ELDER]);
+            assert_eq!(group.take(ELDER), Some((FIRST, Some(1))));
+        }
+
+        #[test]
+        fn an_exec_gives_every_signal_to_its_survivor() {
+            let group = Group::new();
+            group.kill(SECOND, 1, None);
+            group
+                .signals
+                .reset_for_exec_survivor(group.records[YOUNGER]);
+            // The new image has no handlers: the default action ends it.
+            assert_eq!(group.take(YOUNGER), Some((SECOND, Some(1))));
+        }
+
+        /// The doorbell is for the wait the signal ends, not for any other.
+        #[test]
+        fn a_thread_whose_host_wait_it_ends() {
+            let mut group = Group::new();
+            group.controls[ELDER].enrol_host_wait();
+            assert!(!group.kill(FIRST, 1, None), "the main thread takes it");
+            let leaver = group.projections[MAIN].take().unwrap();
+            let _ = group.signals.member_left(group.records[MAIN]);
+            drop(leaver);
+            let (_, owed) = group.signals.discard_thread_pending(group.records[MAIN]);
+            assert!(owed.signal_host_wait, "now it ends the elder's wait");
+            assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [ELDER]);
+        }
+
+        /// Each queued instance of a real-time signal keeps its place, and a
+        /// taken one leaves the next for whoever may take it then.
+        #[test]
+        fn real_time_instances_in_order() {
+            let rt = Signal::from_number(34).unwrap();
+            let group = Group::new();
+            group
+                .signals
+                .install_action(group.signals.key(), rt, caught())
+                .unwrap();
+            group.kill(rt, 1, None);
+            group.kill(rt, 2, None);
+            assert_eq!(group.take(MAIN), Some((rt, Some(1))));
+            // Its handler runs with the signal blocked.
+            group.block(MAIN, rt.bit());
+            assert!(group.signals.hand_on_blocked().is_some());
+            assert_eq!(group.take(ELDER), Some((rt, Some(2))));
+        }
+
+        /// A signal no handler takes acts on the whole process.
+        #[test]
+        fn a_default_action_is_every_threads() {
+            let group = Group::new();
+            group.kill(Signal::PIPE, 1, None);
+            assert_eq!(group.shown(Signal::PIPE), [MAIN, ELDER, YOUNGER]);
+            assert_eq!(group.woken([MAIN, ELDER, YOUNGER]), [MAIN, ELDER, YOUNGER]);
+        }
+
+        /// The queue publishes its choice and then reads the mask again; the
+        /// thread stores its mask and then reads the choice. One of them sees
+        /// the other, whichever order they run in.
+        #[test]
+        fn a_mask_that_changes_during_the_choice_is_seen() {
+            for _ in 0..2_000 {
+                let group = Group::new();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        group.block(MAIN, FIRST.bit());
+                        if group.controls[MAIN].owes_signal_hand_on() {
+                            let _ = group.signals.hand_on_blocked();
+                        }
+                    });
+                    group.kill(FIRST, 1, None);
+                });
+                assert_eq!(group.shown(FIRST), [ELDER]);
+            }
+        }
     }
 
     #[test]
@@ -2871,6 +3089,7 @@ mod tests {
                 carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap(),
             ))
             .unwrap(),
+            &Everywhere,
         );
         (record, projection)
     }
@@ -2892,7 +3111,7 @@ mod tests {
         assert!(!control.job_stop().is_owed());
 
         let (_, t0) = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         assert!(t0.owner_doorbell);
         assert!(control.job_stop().wants_checkpoint());
@@ -2945,7 +3164,7 @@ mod tests {
         assert_eq!(signals.wait_job_event(true, false, true), None);
 
         let (_, cont) = signals
-            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .enqueue_with_effects(task, Signal::CONT, None, None, false)
             .unwrap();
         assert!(cont.wake_job_channel);
         assert_eq!(
@@ -2972,7 +3191,7 @@ mod tests {
         assert_eq!(signals.job_reach(), JobReach::Deferred);
 
         let (_, effects) = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         assert!(
             effects.stop_deferred_unreachable
@@ -3007,7 +3226,7 @@ mod tests {
         let _ = signals.set_job_reach(JobReach::Ring);
 
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let ticket = match signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false) {
             Some(CheckpointDelivery::Stop(t)) => t,
@@ -3062,7 +3281,7 @@ mod tests {
         let _ = signals.set_job_reach(JobReach::Ring);
 
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(ticket)) =
             signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
@@ -3108,7 +3327,7 @@ mod tests {
         let _ = signals.set_job_reach(JobReach::Ring);
 
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(ticket)) =
             signals.take_checkpoint_delivery(rec, SigBlockMask::NONE, false)
@@ -3122,7 +3341,7 @@ mod tests {
         let _ = signals.wait_job_event(true, false, true);
 
         let (_, kill_eff) = signals
-            .enqueue_with_effects(task, Signal::KILL, None, false)
+            .enqueue_with_effects(task, Signal::KILL, None, None, false)
             .unwrap();
         assert!(kill_eff.wake_job_channel);
         assert_eq!(kill_eff.notify_parent, None);
@@ -3149,10 +3368,10 @@ mod tests {
         let _ = signals.set_job_reach(JobReach::Ring);
 
         let _ = signals
-            .enqueue_with_effects(task, usr1, None, false)
+            .enqueue_with_effects(task, usr1, None, None, false)
             .unwrap();
         let _ = signals
-            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .enqueue_with_effects(task, Signal::CONT, None, None, false)
             .unwrap();
         let temp_mask = SigBlockMask::blocking_all_of(SignalSet::EMPTY.with(usr1));
         assert!(
@@ -3187,10 +3406,10 @@ mod tests {
         let _ = signals.set_job_reach(JobReach::Ring);
 
         let _ = signals
-            .enqueue_with_effects(task, usr1, None, false)
+            .enqueue_with_effects(task, usr1, None, None, false)
             .unwrap();
         let _ = signals
-            .enqueue_with_effects(task, usr2, None, false)
+            .enqueue_with_effects(task, usr2, None, None, false)
             .unwrap();
         let temp_mask = SigBlockMask::blocking_all_of(SignalSet::EMPTY.with(usr1));
         let (first, used_saved) = signals
@@ -3223,7 +3442,7 @@ mod tests {
         let (r2, _p2) = admit_member(&signals, c2, 2);
 
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(ticket)) =
             signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
@@ -3280,7 +3499,7 @@ mod tests {
         let (r2, _p2) = admit_member(&signals, c2, 2);
 
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(ticket)) =
             signals.take_checkpoint_delivery(r2, SigBlockMask::NONE, false)
@@ -3327,7 +3546,7 @@ mod tests {
 
         // Cycle 1: stop both r1 and r2, then SIGCONT leaves `[r1: Clear, r2: Clear]`.
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(t1)) =
             signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)
@@ -3344,7 +3563,7 @@ mod tests {
             Some(JobReport::Stopped(sigstop))
         );
         let _ = signals
-            .enqueue_with_effects(task, Signal::CONT, None, false)
+            .enqueue_with_effects(task, Signal::CONT, None, None, false)
             .unwrap();
         assert_eq!(
             signals.wait_job_event(false, true, true),
@@ -3360,7 +3579,7 @@ mod tests {
 
         // Cycle 2: r1 and r3 must both owe the second stop, and exited r2 must not block it.
         let _ = signals
-            .enqueue_with_effects(task, Signal::STOP, None, false)
+            .enqueue_with_effects(task, Signal::STOP, None, None, false)
             .unwrap();
         let Some(CheckpointDelivery::Stop(t2)) =
             signals.take_checkpoint_delivery(r1, SigBlockMask::NONE, false)

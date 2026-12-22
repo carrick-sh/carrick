@@ -323,12 +323,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Fu
             registry.futex_interrupt_pending(zone, self.entry.record, self.entry.binding)
         }) {
             zone.withdraw_guest_park(&guard, record);
-            let class = if wait.deadline.is_some() {
-                carrick_signal_core::wait::RestartClass::Never
-            } else {
-                carrick_signal_core::wait::RestartClass::IfSaRestart
-            };
-            self.entry.retain_futex_restart(class);
+            let entry_word = self.entry.words.syscall_return();
+            carrick_personality_linux::lifecycle::ProcessNative::retain_futex_restart(
+                &mut *self.entry,
+                entry_word,
+                wait.deadline,
+            );
             return Some(returned(carrick_syscall_abi::LINUX_EINTR.guest_retval()));
         }
         zone.set_deadline(record, wait.deadline.map_or(0, CounterTick::raw));

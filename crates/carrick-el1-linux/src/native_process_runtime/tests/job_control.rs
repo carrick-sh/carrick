@@ -38,7 +38,7 @@ fn host_parked_member_op_interrupted_then_stops_at_reload() {
 
     // Deferred reach: T0 sets no job_stop owed bit and rings no doorbell.
     let (_, def_eff) = signals
-        .enqueue_with_effects(child_process, Signal::STOP, None, false)
+        .enqueue_with_effects(child_process, Signal::STOP, None, None, false)
         .unwrap();
     assert!(
         def_eff.stop_deferred_unreachable
@@ -68,7 +68,7 @@ fn host_parked_member_op_interrupted_then_stops_at_reload() {
     }
     let _ = signals.set_job_reach(JobReach::Ring);
     let (_, eff_stop) = signals
-        .enqueue_with_effects(child_process, Signal::STOP, None, false)
+        .enqueue_with_effects(child_process, Signal::STOP, None, None, false)
         .unwrap();
     assert!(
         eff_stop.owner_doorbell && eff_stop.reach_members,
@@ -142,7 +142,7 @@ fn wait_job_event_efault_and_wnowait_keep_latch() {
     };
     let _ = child_signals.set_job_reach(JobReach::Ring);
     let _ = child_signals
-        .enqueue_with_effects(child_key, Signal::STOP, None, false)
+        .enqueue_with_effects(child_key, Signal::STOP, None, None, false)
         .unwrap();
     let Some(crate::native_process_signals::CheckpointDelivery::Stop(ticket)) =
         child_signals.take_checkpoint_delivery(child_rec, SigBlockMask::NONE, false)
@@ -275,25 +275,23 @@ fn futex_stop_interrupt_retains_untimed_ifsarestart_and_timed_never() {
         .unwrap();
 
         let expected = if timed {
-            RestartClass::Never
+            let deadline = carrick_guest_arch::CounterTick::new(10_000);
+            (
+                RestartClass::Never,
+                InterruptedRerun::RestartSyscall(RestartBlock::Futex { deadline }),
+            )
         } else {
-            RestartClass::IfSaRestart
+            (RestartClass::IfSaRestart, InterruptedRerun::Entry)
         };
         let key = root_key(&fixture);
-        let retained_class = fixture
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(key)
-            .unwrap()
-            .native()
-            .resources()
+        let graph = fixture.runtime.graph.lock();
+        let resources = graph.owner.task(key).unwrap().native().resources();
+        let retained = resources
             .interrupted_child_waits
             .get(&fixture.record)
-            .expect("futex stop interrupt must retain InterruptedChildWait")
-            .class;
-        assert_eq!(retained_class, expected);
+            .expect("futex stop interrupt must retain InterruptedChildWait");
+        assert_eq!((retained.class, retained.rerun), expected);
+        assert!(retained.words.is_some(), "the interrupted call's context");
     }
 }
 
@@ -359,6 +357,47 @@ fn j5a_restart_block_and_poll_deadline_custody() {
         Some(99_999)
     );
 
+    // A futex wait goes on to the deadline it had when the signal ended it,
+    // once, and no other restart takes it (#4350).
+    let deadline = carrick_guest_arch::CounterTick::new(77_777);
+    let futex_call = carrick_guest_arch::NativeOrdinal::new(202);
+    ProcessNative::retain_futex_restart(&mut *entry, 7, Some(deadline));
+    let retained = entry.take_interrupted_child_wait().unwrap();
+    assert_eq!(retained.class, RestartClass::Never);
+    assert_eq!(retained.words.unwrap().syscall_return(), 7);
+    let InterruptedRerun::RestartSyscall(block) = retained.rerun else {
+        panic!("expected RestartSyscall(Futex)");
+    };
+    entry.store_restart_block(block);
+    assert_eq!(
+        ProcessNative::take_poll_restart_deadline(&mut *entry),
+        None,
+        "a poll must not take a futex wait's deadline"
+    );
+    assert!(ProcessNative::restart_futex_wait(&mut *entry, &mut || {
+        futex_call
+    }));
+    assert_eq!(
+        ProcessNative::take_relative_futex_wait(&mut *entry).map(|wait| wait.deadline),
+        Some(deadline)
+    );
+    assert!(
+        !ProcessNative::restart_futex_wait(&mut *entry, &mut || panic!("nothing to rename")),
+        "a restart block is used once"
+    );
+
+    // A handler ends the wait: restart_syscall(2) then answers EINTR.
+    entry.store_restart_block(RestartBlock::Futex { deadline });
+    entry.clear_restart_block();
+    assert!(!ProcessNative::restart_futex_wait(
+        &mut *entry,
+        &mut || panic!("nothing to rename")
+    ));
+    assert_eq!(
+        ProcessSignals::restart_syscall(&mut *entry),
+        Err(carrick_syscall_abi::LINUX_EINTR)
+    );
+
     // Forwarded temporary mask survives peek_suspend_mask across JobStopPark.
     let usr1 = Signal::from_number(10).unwrap();
     assert!(ProcessNative::arm_wait_sigmask(&mut *entry, usr1.bit()));
@@ -400,11 +439,11 @@ fn t0_before_t1_and_deferred_t0_effects() {
 
     // T0 before T1: stop_wanted() is true and default SIGCONT does not interrupt.
     let _ = signals
-        .enqueue_with_effects(key, Signal::STOP, None, false)
+        .enqueue_with_effects(key, Signal::STOP, None, None, false)
         .unwrap();
     assert!(signals.stop_wanted(fixture.record, SigBlockMask::NONE, false));
     let (_, cont_eff) = signals
-        .enqueue_with_effects(key, Signal::CONT, None, false)
+        .enqueue_with_effects(key, Signal::CONT, None, None, false)
         .unwrap();
     assert_eq!(cont_eff.notify_parent, None);
     assert!(!signals.has_deliverable_with_init(fixture.record, SigBlockMask::NONE, false));

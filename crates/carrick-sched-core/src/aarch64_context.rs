@@ -244,6 +244,9 @@ impl carrick_guest_arch::ProcessContext for Aarch64ParkedContext {
     fn set_syscall_return(&mut self, value: u64) {
         Aarch64ParkedContext::set_syscall_return(self, value);
     }
+    fn set_syscall_number(&mut self, number: u64) {
+        self.native.x[8] = number;
+    }
     fn syscall_return(&self) -> u64 {
         Aarch64ParkedContext::syscall_return(self)
     }

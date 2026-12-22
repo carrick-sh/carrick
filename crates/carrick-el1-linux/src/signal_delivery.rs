@@ -173,10 +173,11 @@ pub trait SignalMachine<C> {
         None
     }
     /// Rewrite `frame` to call `restart_syscall(2)` at its interrupted syscall
-    /// instruction, preserving arg0..arg5 for restarted `poll`.
+    /// instruction, with the arguments of the `original` call it restarts.
     fn restart_block(
         &mut self,
         _frame: &mut <Self::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+        _original: Option<&C>,
     ) -> bool {
         false
     }
@@ -291,6 +292,30 @@ impl ReturnWork {
 }
 
 pub fn deliver_signal_on_syscall_return<'a, M, C, S, A>(
+    task: &CurrentTask,
+    slot: &carrick_el1_abi::ThreadControlSlot,
+    process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+    frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+    fpstate: &[u8],
+    machine: &mut A,
+) -> Option<SignalReturnRoute>
+where
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+    A: SignalMachine<C>,
+{
+    let route = deliver_checkpoint_signal(task, slot, process, frame, fpstate, machine);
+    // The mask is the one the thread runs on with: a completed wait's is
+    // restored and a handler's installed.
+    if route.is_none() {
+        process.hand_on_blocked_signals();
+    }
+    route
+}
+
+#[inline(always)]
+fn deliver_checkpoint_signal<'a, M, C, S, A>(
     task: &CurrentTask,
     slot: &carrick_el1_abi::ThreadControlSlot,
     process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
@@ -726,7 +751,9 @@ where
             .map(|(delivery, _)| delivery);
         return (selected, thread_blocked, thread_blocked, true);
     };
-    let temp_mask_restart = process.is_temp_mask_restart();
+    // A signal the wait's mask blocks is not this wait's: hand it on and start
+    // the wait again (#4350).
+    let temp_mask_restart = process.hand_on_blocked_signals() || process.is_temp_mask_restart();
     // Selection order: temp mask (SIGKILL -> forced -> OwedStop -> unblocked),
     // then restored mask only when NOT restarting an interrupted
     // rt_sigsuspend/ppoll/pselect6 across stop+continue.
@@ -820,7 +847,7 @@ where
             None => machine.restart_forwarded(frame).unwrap_or(true),
         },
         InterruptedRerun::RestartSyscall(block) => {
-            if !machine.restart_block(frame) {
+            if !machine.restart_block(frame, wait.words.as_deref()) {
                 return false;
             }
             process.store_restart_block(block);

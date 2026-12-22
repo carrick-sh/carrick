@@ -56,6 +56,11 @@ fn futex_lifecycle_effect(
 
 pub trait GuestDispatchFrame: SyscallFrame {
     fn native_number(&self) -> carrick_guest_arch::NativeOrdinal;
+    /// Give this `restart_syscall(2)` the number of the futex call whose
+    /// arguments its registers hold, and answer that number.
+    fn become_futex_call(&mut self) -> carrick_guest_arch::NativeOrdinal {
+        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+    }
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet;
     /// Whether this execution venue settles owed work at an owned wait's
     /// park boundary and after restoring a signal frame before guest return.
@@ -257,6 +262,10 @@ mod poll_timeout_tests {
 impl GuestDispatchFrame for TrapFrame {
     fn native_number(&self) -> carrick_guest_arch::NativeOrdinal {
         carrick_guest_arch::NativeOrdinal::new(self.x[8])
+    }
+    fn become_futex_call(&mut self) -> carrick_guest_arch::NativeOrdinal {
+        self.x[8] = carrick_syscall_abi::nr::FUTEX.raw();
+        self.native_number()
     }
     /// A native owner's SVC: its `Forward` reaches [`native_host_file_stage`],
     /// which publishes the retained record first.
@@ -4984,6 +4993,12 @@ impl<
         self.current_tasks.get(self.frame.task_index())?;
         Some(self)
     }
+    fn restart_futex(&mut self) -> bool {
+        let frame = &mut *self.frame;
+        self.process
+            .as_deref_mut()
+            .is_some_and(|process| process.restart_futex_wait(&mut || frame.become_futex_call()))
+    }
     fn futex(&mut self) -> FamilyCompletion {
         self.futex_argument0 = Some(carrick_guest_arch::UserVa::new(
             self.frame.argument(0).unwrap_or(0),
@@ -5050,7 +5065,20 @@ impl<
                     )
                 };
                 let disposition = match served {
-                    Ok(served) => served.map_or(ipc::IpcServed::Forward, ipc::IpcServed::from),
+                    Ok(served) => {
+                        // Only a signal that came as the wait enrolled answers
+                        // EINTR here, with the call never parked.
+                        if matches!(served, Some(sched::Served::Returned { switched: false }))
+                            && frame.x[0] == carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
+                            && let Some(process) = self.process.as_deref_mut()
+                        {
+                            process.retain_futex_restart(
+                                orig_x0,
+                                operation.as_ref().map(|operation| operation.deadline),
+                            );
+                        }
+                        served.map_or(ipc::IpcServed::Forward, ipc::IpcServed::from)
+                    }
                     Err(sched::FutexRefusal::Mapping(outcome)) => {
                         return futex_lifecycle_effect(self.frame, &outcome);
                     }

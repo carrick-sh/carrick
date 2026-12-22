@@ -21718,23 +21718,31 @@ fn arm_kill_nonleader_recipient(blocked: bool) {
         .unwrap();
     let mut trace = crate::sched::object_wait::test_wake_trace();
     trace.sort_by_key(|(_, target)| *target);
-    let mut expected = if blocked {
+    let expected = if blocked {
         vec![(fixture.slot, 0x1000)]
     } else {
-        vec![(fixture.slot, 0x1000), (sender_slot, 0x2000)]
+        vec![(sender_slot, 0x2000)]
     };
-    expected.sort_by_key(|(_, target)| *target);
     assert_eq!(
         trace, expected,
-        "every eligible member is kicked: the named member and its unblocked siblings"
+        "one member is kicked: the named one if it can take the signal"
     );
     if !blocked {
-        // The named member stops being eligible before its checkpoint. The
-        // sibling that was kicked must still own the process-directed signal.
+        // The named member stops being eligible before its checkpoint, so it
+        // hands the signal on there.
+        assert!(
+            entry
+                .take_deliverable(carrick_signal_core::policy::SigBlockMask::NONE)
+                .is_none(),
+            "the signal is the named member's"
+        );
         control.init_blocked(carrick_el1_abi::BlockedMask(signal.bit()));
+        assert!(control.owes_signal_hand_on());
+        let signals = runtime.current_signals(&fixture.task).unwrap();
+        assert!(signals.hand_on_blocked().is_some());
         let (got, _, _) = entry
             .take_deliverable(carrick_signal_core::policy::SigBlockMask::NONE)
-            .expect("the kicked sibling must receive the signal");
+            .expect("the sibling must receive the signal it was handed");
         assert_eq!(got, signal);
         assert!(
             entry

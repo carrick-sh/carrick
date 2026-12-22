@@ -1119,6 +1119,8 @@ pub trait ProcessContext: Copy + Send + Sync + zerocopy::FromZeros {
     /// stack argument); every other register keeps the parent's value.
     fn set_user_stack(&mut self, stack: u64);
     fn set_syscall_return(&mut self, value: u64);
+    /// Replace the native number of the call this context entered with.
+    fn set_syscall_number(&mut self, number: u64);
     /// Restore the syscall instruction PC while preserving all arguments.
     /// A context whose PC already names the instruction keeps it: a saved
     /// syscall may be rerun more than once before it executes (#2851).

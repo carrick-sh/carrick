@@ -5162,10 +5162,9 @@ fn external_thread_event(
 }
 
 /// #3981 / PR #4273 fix round 3 P0: a process-scope external event (e.g.
-/// terminal `SIGINT`) observed by the exiting member is reserved on that
-/// member by `enqueue_member_signal` when `claimed_by_member` is set. On ring
-/// raw exit it must move back into the process inbox before re-offer while
-/// true thread-scope signals are still discarded.
+/// terminal `SIGINT`) observed by the exiting member is given to that member.
+/// Its ring raw exit must hand the signal on, while true thread-scope signals
+/// are still discarded.
 #[cfg(test)]
 fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
@@ -5252,18 +5251,19 @@ fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
             )
             .unwrap()
     );
-    // Confirm the process-scope event took the claimed-member reservation path
-    // (on leaver's member queue, not yet in the shared process inbox).
-    assert!(
-        !signals.process_pending_set().contains(sigint),
-        "claimed process-scope SIGINT must be reserved on the observing member"
+    // The process-scope event is the observing member's, and no sibling's.
+    assert_eq!(
+        leaver_control.given_signals().0,
+        sigint.bit(),
+        "claimed process-scope SIGINT must be given to the observing member"
     );
+    assert_eq!(sleeper_control.pending().load().0, 0);
     assert!(signals.pending_set(leaver_record).contains(sigint));
     assert!(signals.pending_set(leaver_record).contains(usr1));
     assert_eq!(
         fixture.zone.record(sleeper_record.id).claim(),
         carrick_sched_core::Claim::Parked { seq },
-        "reservation must leave sleeping sibling parked"
+        "the observing member's signal must leave its sleeping sibling parked"
     );
 
     let mut leaver_service = fixture.service();
@@ -5302,12 +5302,12 @@ fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
     assert_eq!(
         signals.process_pending_set(),
         SignalSet::EMPTY.with(sigint),
-        "reserved process-scope SIGINT must move back to the process inbox while thread-scope SIGUSR1 is discarded"
+        "process-scope SIGINT must outlive its taker while thread-scope SIGUSR1 is discarded"
     );
     assert_eq!(
         sleeper_control.pending().load().0 & sigint.bit(),
         sigint.bit(),
-        "surviving sibling projection must reflect moved-back SIGINT"
+        "surviving sibling projection must show the handed-on SIGINT"
     );
     if block_on_sleeper {
         assert_eq!(
@@ -5319,7 +5319,7 @@ fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
         assert_ne!(
             fixture.zone.record(sleeper_record.id).claim(),
             carrick_sched_core::Claim::Parked { seq },
-            "leaver's ring raw exit must move reserved external SIGINT to inbox and wake the unblocked sleeping sibling"
+            "leaver's ring raw exit must hand SIGINT on and wake the unblocked sleeping sibling"
         );
         assert_eq!(
             fixture.zone.counters.host_claims[carrick_sched_core::Handback::Signal as usize]
@@ -5339,7 +5339,7 @@ fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
         );
         let (delivered, info, _) = signals
             .take_deliverable(sleeper_record, SigBlockMask::NONE)
-            .expect("sleeper must take the moved-back SIGINT");
+            .expect("sleeper must take the handed-on SIGINT");
         assert_eq!((delivered, info), (sigint, None));
         assert_eq!(signals.process_pending_set(), SignalSet::EMPTY);
         assert!(
@@ -5351,10 +5351,10 @@ fn ring_raw_exit_reoffers_reserved_external_process_signal<C, B>(
     }
 }
 
-/// #3981 / PR #4273 fix round 3 P0: same-number thread-scope vs reserved
-/// process-scope `SIGALRM` and `PosixTimer` RT signal ordering (older reserved
-/// RT entry stays ahead of a newer inbox entry; thread-scope entries of the
-/// same numbers are discarded on exit).
+/// #3981 / PR #4273 fix round 3 P0: same-number thread-scope vs process-scope
+/// `SIGALRM` and `PosixTimer` RT signal ordering (an older process-scope RT
+/// entry stays ahead of a newer one; thread-scope entries of the same numbers
+/// are discarded on exit).
 #[cfg(test)]
 fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
@@ -5436,7 +5436,7 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
             )
             .unwrap()
     );
-    // 2. Process-scope IntervalTimer SIGALRM and PosixTimer RT (id=7): reserved on leaver.
+    // 2. Process-scope IntervalTimer SIGALRM and PosixTimer RT (id=7): given to leaver.
     assert!(
         fixture
             .registry
@@ -5478,7 +5478,7 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
             .unwrap()
     );
     // 3. A newer PosixTimer RT (id=9) with an obsolete record incarnation lands
-    //    directly in the shared process inbox (not reserved on leaver).
+    //    behind the first in the process inbox, observed by nobody.
     let stale_record_event = external_process_event(
         leaver_task,
         carrick_sched_core::RecordRef {
@@ -5507,9 +5507,14 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
     );
     assert_eq!(
         signals.process_pending_set(),
-        SignalSet::EMPTY.with(rt),
-        "before exit, reserved SIGALRM must not be in the inbox yet"
+        SignalSet::EMPTY.with(Signal::ALRM).with(rt)
     );
+    assert_eq!(
+        leaver_control.given_signals().0,
+        Signal::ALRM.bit() | rt.bit(),
+        "before exit, both process-scope signals are the observing member's"
+    );
+    assert_eq!(sleeper_control.pending().load().0, 0);
     assert_eq!(
         fixture.zone.record(sleeper_record.id).claim(),
         carrick_sched_core::Claim::Parked { seq }
@@ -5551,7 +5556,7 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
     assert_eq!(
         signals.process_pending_set(),
         SignalSet::EMPTY.with(Signal::ALRM).with(rt),
-        "both reserved IntervalTimer SIGALRM and PosixTimer RT must move back to inbox"
+        "both process-scope signals must outlive the member they were given to"
     );
     assert_ne!(
         fixture.zone.record(sleeper_record.id).claim(),
@@ -5559,7 +5564,7 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
     );
     let first = signals
         .take_deliverable(sleeper_record, SigBlockMask::NONE)
-        .expect("sleeper must receive reserved IntervalTimer SIGALRM");
+        .expect("sleeper must receive the process IntervalTimer SIGALRM");
     assert_eq!(first.0, Signal::ALRM);
     assert_eq!(
         first.1,
@@ -5570,7 +5575,7 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
     );
     let second = signals
         .take_deliverable(sleeper_record, SigBlockMask::NONE)
-        .expect("sleeper must receive reserved PosixTimer RT first");
+        .expect("sleeper must receive the older PosixTimer RT first");
     assert_eq!(second.0, rt);
     assert_eq!(
         second.1,
@@ -5580,11 +5585,11 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
             2,
             0x1234
         )),
-        "older reserved RT signal must stay ahead of newer inbox RT signal"
+        "the older RT signal must stay ahead of the newer one"
     );
     let third = signals
         .take_deliverable(sleeper_record, SigBlockMask::NONE)
-        .expect("sleeper must receive newer inbox PosixTimer RT second");
+        .expect("sleeper must receive the newer PosixTimer RT second");
     assert_eq!(third.0, rt);
     assert_eq!(
         third.1,
@@ -5604,9 +5609,9 @@ fn ring_raw_exit_preserves_reserved_timers_and_rt_fifo_order<C, B>(
 }
 
 /// #3981 / PR #4273 fix round 3 P0 (host-receipt fold path): when a
-/// host-retired member held a reserved process-scope external signal
+/// host-retired member was given a process-scope external signal
 /// (`IntervalTimer` `SIGALRM`), folding its receipt in `enter_registered` must
-/// move it back to the process inbox and wake an unblocked sleeping sibling.
+/// hand it on and wake an unblocked sleeping sibling.
 #[cfg(test)]
 fn folded_host_exit_reoffers_reserved_external_process_signal<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
@@ -5674,7 +5679,8 @@ fn folded_host_exit_reoffers_reserved_external_process_signal<C, B>(
             .admit_external_event(fixture.zone, event, leaver_slot, &mut ingress_service)
             .unwrap()
     );
-    assert!(!signals.process_pending_set().contains(Signal::ALRM));
+    assert_eq!(leaver_control.given_signals().0, Signal::ALRM.bit());
+    assert_eq!(sleeper_control.pending().load().0, 0);
     assert_eq!(
         fixture.zone.record(sleeper_record.id).claim(),
         carrick_sched_core::Claim::Parked { seq }
@@ -5723,7 +5729,7 @@ fn folded_host_exit_reoffers_reserved_external_process_signal<C, B>(
     assert_eq!(
         signals.process_pending_set(),
         SignalSet::EMPTY.with(Signal::ALRM),
-        "folding a host-retired member must move its reserved external SIGALRM back to inbox"
+        "the external SIGALRM must outlive the host-retired member it was given to"
     );
     assert_ne!(
         fixture.zone.record(sleeper_record.id).claim(),
@@ -5865,7 +5871,7 @@ fn ring_raw_exit_reclaims_external_signal_reserved_before_unregister<C, B>(
     assert_eq!(
         signals.process_pending_set(),
         SignalSet::EMPTY.with(sigint),
-        "external SIGINT reserved between graph drop and unregister must be reclaimed into inbox"
+        "external SIGINT given between graph drop and unregister must be handed on"
     );
     assert_ne!(
         fixture.zone.record(sleeper_record.id).claim(),

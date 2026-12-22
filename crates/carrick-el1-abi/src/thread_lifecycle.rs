@@ -30,7 +30,7 @@
 //!
 //! # Dekker pairs (memory ordering)
 //!
-//! Three store-then-load pairs need a total order, because acquire/release
+//! Four store-then-load pairs need a total order, because acquire/release
 //! alone permits both sides to miss each other's store:
 //!
 //! 1. Signal delivery vs `rt_sigprocmask`: the sender does
@@ -53,11 +53,19 @@
 //!    sees the signal. The API is
 //!    [`NativePendingCustody::replace_from_locked_queue`] and
 //!    [`ThreadControlSlot::enrol_host_wait`].
+//! 4. Choosing a signal's thread vs that thread's mask (#4350): the queue
+//!    stores the member's `native_given` then reads `blocked`; the member
+//!    stores `blocked` then reads `native_given`. All `SeqCst`. Either the
+//!    queue sees the new mask and chooses again, or the member sees that it
+//!    was given a signal it blocks and hands it on. The API is
+//!    [`NativePendingCustody::replace_given`],
+//!    [`NativePendingCustody::blocked_after_publication`] and
+//!    [`ThreadControlSlot::owes_signal_hand_on`].
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Protocol revision, folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 26;
+pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 27;
 
 pub use carrick_core::lifecycle::{ClaimedEntry, ExitAdmission, Lifecycle, MemberControlCustody};
 pub use carrick_core_abi::lifecycle::*;
@@ -495,6 +503,19 @@ impl<'a> NativePendingCustody<'a> {
         control.native_pending.replace_from_locked_queue(pending);
         control.host_waits.load(Ordering::SeqCst) != 0
     }
+    /// Publish the process-directed signals the queue gave this member. The
+    /// queue lock's holder is the only writer, so an unchanged word is skipped.
+    pub fn replace_given(&self, given: PendingSignals) {
+        let slot = &self.control.control().native_given;
+        if slot.load().0 != given.0 {
+            slot.replace_from_locked_queue(given);
+        }
+    }
+    /// The queue's second half of its pair with this member's mask, read after
+    /// [`Self::replace_given`].
+    pub fn blocked_after_publication(&self) -> BlockedMask {
+        self.control.control().blocked_after_pending_publication()
+    }
     /// Publish this member's ring job-control participation word (`SeqCst`,
     /// ordered after `native_pending` when setting `Wanted`). Skip the store
     /// when clearing an already-zero word so no-stop paths pay no fence.
@@ -508,6 +529,14 @@ impl<'a> NativePendingCustody<'a> {
     pub fn blocked(&self) -> BlockedMask {
         self.control.control().blocked()
     }
+    /// The scheduler record this member runs on now, if it has published one.
+    pub fn zone_record(&self) -> Option<carrick_sched_core::RecordRef> {
+        self.control.control().zone_record()
+    }
+    /// Whether the host holds a wait of this member.
+    pub fn has_host_wait(&self) -> bool {
+        self.control.control().host_waits.load(Ordering::SeqCst) != 0
+    }
 }
 impl Drop for NativePendingCustody<'_> {
     fn drop(&mut self) {
@@ -519,6 +548,9 @@ impl Drop for NativePendingCustody<'_> {
         }
         control
             .native_pending
+            .replace_from_locked_queue(PendingSignals(0));
+        control
+            .native_given
             .replace_from_locked_queue(PendingSignals(0));
         control.native_pending_writer.store(0, Ordering::Release);
     }
@@ -707,6 +739,9 @@ pub struct ThreadControlSlot {
     /// after `service` (offset 448) so `272..320` remains free for #4274's
     /// `PublishedCredentials` while `LifecycleSlot` stays within `0x4000`.
     job_stop: AtomicU64,
+    /// The process-directed signals the ring's queue gave this thread to take
+    /// (#4350), a subset of `native_pending`.
+    native_given: PendingSummary,
 }
 
 /// Seqlock snapshot of a thread's credentials, dumpable attribute, and
@@ -1006,6 +1041,7 @@ impl ThreadControlSlot {
             in_zone_standard_pending: InZoneStandardPending::new(),
             service: carrick_core_abi::service::ServiceCell::new(),
             job_stop: AtomicU64::new(JobStopWord::CLEAR.raw()),
+            native_given: PendingSummary::new(),
         }
     }
 
@@ -1341,10 +1377,11 @@ impl ThreadControlSlot {
         BlockedMask(self.blocked.load(Ordering::SeqCst))
     }
 
-    /// Seed the mask before the thread is visible (claim time). No pending
-    /// read is needed because nothing can target a thread not yet Born.
+    /// Seed the mask before the thread is visible, or restore a saved one at
+    /// a checkpoint. `SeqCst`: the owner reads
+    /// [`Self::owes_signal_hand_on`] after it.
     pub fn init_blocked(&self, mask: BlockedMask) {
-        self.blocked.store(mask.0, Ordering::Release);
+        self.blocked.store(mask.0, Ordering::SeqCst);
     }
 
     /// Signals whose current sighand disposition cannot interrupt a blocking wait.
@@ -1508,6 +1545,17 @@ impl ThreadControlSlot {
     /// Lock-free read of this member's ring job-control participation word.
     pub fn job_stop(&self) -> JobStopWord {
         JobStopWord::from_raw(self.job_stop.load(Ordering::SeqCst))
+    }
+
+    /// The process-directed signals the ring's queue gave this thread.
+    pub fn given_signals(&self) -> PendingSignals {
+        self.native_given.load()
+    }
+
+    /// Whether the ring's queue gave this thread a signal it now blocks. The
+    /// thread hands it on before it returns to user mode or waits again.
+    pub fn owes_signal_hand_on(&self) -> bool {
+        self.given_signals().0 & self.blocked().0 != 0
     }
 }
 impl carrick_core::lifecycle::MemberControl for ThreadControlSlot {
@@ -2352,6 +2400,7 @@ carrick_core_abi::shared_layout!(ThreadControlSlot {
     credentials,
     service,
     job_stop,
+    native_given,
 });
 impl carrick_core_abi::SharedLayout for ThreadLifecyclePage {
     /// The page's existing layout facts, every field offset among them.
@@ -3493,7 +3542,7 @@ pub(crate) mod stock_interleave {
 }
 
 /// Layout facts folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 60] = [
+pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 61] = [
     THREAD_LIFECYCLE_PROTOCOL_VERSION,
     core::mem::offset_of!(PoolEntry, birth) as u64,
     core::mem::offset_of!(ThreadLifecyclePage, terminal) as u64,
@@ -3554,6 +3603,7 @@ pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 60] = [
     ::core::mem::offset_of!(ThreadControlSlot, credentials) as u64,
     core::mem::size_of::<PublishedCredentials>() as u64,
     ::core::mem::offset_of!(ThreadLifecyclePage, visible_namespace) as u64,
+    ::core::mem::offset_of!(ThreadControlSlot, native_given) as u64,
 ];
 
 const _: () = {
@@ -3630,6 +3680,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ThreadControlSlot, release_waiter) == 256);
     assert!(core::mem::offset_of!(ThreadControlSlot, service) == 320);
     assert!(core::mem::offset_of!(ThreadControlSlot, job_stop) == 448);
+    assert!(core::mem::offset_of!(ThreadControlSlot, native_given) == 456);
 
     assert!(core::mem::size_of::<ClosingVerdictRecord>() == 88);
     assert!(core::mem::align_of::<ClosingVerdictRecord>() == 8);
@@ -3902,6 +3953,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
                 credentials: _,
                 service: _,
                 job_stop: _,
+                native_given: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -4092,6 +4144,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.job_stop,
             base_offset + ::core::mem::offset_of!(Self, job_stop) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_given,
+            base_offset + ::core::mem::offset_of!(Self, native_given) as u64,
             sink,
         );
     }
@@ -5639,6 +5696,7 @@ mod layout_manifest {
                      credentials: _,
                      service: _,
                      job_stop: _,
+                     native_given: _,
                  }: ThreadControlSlot| {};
         field!(ThreadControlSlot, visible_tid, AtomicU32, 0, 4, 4);
         field!(ThreadControlSlot, host_waits, AtomicU32, 4, 4, 4);
@@ -5748,6 +5806,7 @@ mod layout_manifest {
             64
         );
         field!(ThreadControlSlot, job_stop, AtomicU64, 448, 8, 8);
+        field!(ThreadControlSlot, native_given, PendingSummary, 456, 8, 8);
     }
 
     #[test]

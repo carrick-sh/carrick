@@ -552,12 +552,18 @@ impl SignalReadinessProbe {
             // and leave the native producer with no event to publish.
             let persistent = SigSet::from_raw(slot.blocked().0);
             let non_interrupting = SigSet::from_raw(slot.non_interrupting().0);
-            let blocked = match self.temporary.unwrap_or(WaitSigMask::NONE) {
+            let masked = match self.temporary.unwrap_or(WaitSigMask::NONE) {
                 WaitSigMask::Additive(extra) => persistent.union(extra),
                 WaitSigMask::Replace(mask) => mask,
-            }
-            .union(non_interrupting);
-            if !projected.difference(blocked).is_empty() || slot.job_stop().is_owed() {
+            };
+            let blocked = masked.union(non_interrupting);
+            // The ring gave the thread a signal before this wait's mask blocked
+            // it: only the thread's own checkpoint can hand it on (#4350).
+            let given = SigSet::from_raw(slot.given_signals().0);
+            if !projected.difference(blocked).is_empty()
+                || slot.job_stop().is_owed()
+                || !given.intersect(masked).is_empty()
+            {
                 return Some(ContinuationEvent::Signal);
             }
             return self
