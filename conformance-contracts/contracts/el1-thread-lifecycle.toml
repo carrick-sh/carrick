@@ -324,6 +324,9 @@ vm_free = [
   "carrick-aarch64::task_only::tests::{task_only_child_activation_publishes_receipts_after_inventory_activation,task_only_attach_and_detach_transfer_the_live_runtime_projection} (#3919: behavioural witnesses driving production activate_child, attach_task_only_engine, and detach_task_only_engine through a cfg(test) recording Aarch64TaskOnlyCarrier on Linux and macOS CI, replacing retired macOS-only include_str! source-text checks in hvf_aarch64_engine.rs; no production behavior or budget change)",
   "carrick-kernel::kernel::continuation::tests::terminal_cancel_and_control_quantum_on_unready_continuation",
   "carrick-runtime::vcpu_loop::executor::carrier::tests::carrier_executor_handles_wake_control_on_host_blocked_continuation",
+  "carrick-el1-linux::aarch64_process_tests::resident_root_tests (#3948 L7b.4: the ARM run root stays on its registered ring record; a home no load switched in is never entered or fault-supplied, its raw exit beside a live thread retires in ring, and a host birth beside it is refused)",
+  "carrick-runtime::vcpu_loop::executor::carrier::soft_a64::switched_native_el0_tests::{serial_host_soft_a64_resident_root_keeps_its_seat_at_every_stop,serial_host_soft_a64_resident_root_refuses_a_host_thread_on_its_slot} (#3948 L7b.4: the seat rule at each kind of queue head and each address space that leaves the slot)",
+  "carrick-cli::a64_soft_run::{soft_run_root_resident_wait_keeps_its_registered_record,soft_run_root_resident_survives_a_workers_raw_exit,soft_run_root_resident_exit_group_from_a_running_worker,soft_run_root_resident_survives_a_leaders_raw_exit,soft_run_root_resident_host_read_beside_a_workers_exit_group,soft_run_root_resident_host_read_returns_to_its_registered_record} (#3948 L7b.4: hosted arm64 soft runs with no rehome, host park or refusal of the root)",
 ]
 
 [bindings.unresolved]
