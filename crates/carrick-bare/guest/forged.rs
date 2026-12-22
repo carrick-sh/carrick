@@ -60,6 +60,10 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
         let mut regs = Regs::start(user(priv_pc), user(SP));
         programs::set_flags(&mut regs, flags);
         let trap = enter_user(&mut regs);
+        assert!(
+            programs::kernel_is_kept_out(),
+            "kernel flags dirty after forged flags {flags:#x}"
+        );
         if flags & programs::PROBE_FLAGS_MASK == flags {
             assert_eq!(
                 trap, priv_probe.trap,
@@ -80,6 +84,31 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
     for bit in 0..64 {
         run_flags(1u64 << bit);
     }
+
+    // A syscall entered with forged flags (including AC and DF where permitted) must still leave
+    // kernel flags clean on return.
+    let mut regs = Regs::start(user(read_pc), user(SP));
+    programs::set_arg0(&mut regs, read_pc);
+    programs::set_flags(&mut regs, programs::PROBE_FLAGS_MASK);
+    assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
+    assert!(
+        programs::kernel_is_kept_out(),
+        "kernel flags dirty after syscall with forged flags"
+    );
+
+    // A pending wake must be observed before entering user mode.
+    A::cpu().pending.swap(0, SeqCst);
+    A::wake(cx.cpu);
+    let mut regs = Regs::start(user(priv_pc), user(SP));
+    assert_eq!(
+        A::enter_user(&mut regs),
+        Trap::Pending,
+        "enter_user missed a pending wake"
+    );
+    assert!(
+        A::cpu().pending.swap(0, SeqCst) & CpuHead::WAKE != 0,
+        "pending wake bit disappeared"
+    );
 
     // Kernel PC, kernel read, kernel write.
     let mut regs = Regs::start(user(priv_pc), user(SP));

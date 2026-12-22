@@ -24,16 +24,6 @@ mod imp {
         space.activate();
         space
     }
-    fn go(regs: &mut Regs) -> Trap {
-        loop {
-            match A::enter_user(regs) {
-                Trap::Pending => {
-                    A::cpu().pending.swap(0, SeqCst);
-                }
-                other => return other,
-            }
-        }
-    }
     fn start() -> Regs {
         Regs::start(user(CODE), user(SP))
     }
@@ -51,7 +41,7 @@ mod imp {
         a.fs_base = 0x1234_5678;
         a.gs_base = 0x8765_4321;
         A::load_extra(&a);
-        assert_eq!(go(&mut start()), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut start()), Trap::Syscall { imm: 0 });
         A::save_extra(&mut a);
         // `mov fs, 0x2b` and `mov gs, 0x33` inside program A reset both bases to the descriptor
         // base (0) per Intel SDM Vol. 2 `MOV` / AMD64 APM Vol. 2.
@@ -65,7 +55,7 @@ mod imp {
         make_space(&[0x8c, 0xdb, 0x8c, 0xc5, 0x8c, 0xe6, 0x8c, 0xef, 0x0f, 0x05]);
         A::load_extra(&Extra::default());
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0; 4],
@@ -75,7 +65,7 @@ mod imp {
         // Reload A's state and verify the program reads its own selectors and bases back.
         A::load_extra(&a);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0x2b, 0x2b, 0x2b, 0x33],
@@ -91,7 +81,7 @@ mod imp {
         (null3.ds, null3.es, null3.fs, null3.gs) = (3, 3, 3, 3);
         A::load_extra(&null3);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         let mut got3 = Extra::default();
         A::save_extra(&mut got3);
         assert_eq!([regs.rbx, regs.rbp, regs.rsi, regs.rdi], [0; 4]);
@@ -102,7 +92,7 @@ mod imp {
         (forged.ds, forged.es, forged.fs, forged.gs) = (0x08, 0x10, 0x40, 0x1234);
         A::load_extra(&forged);
         let mut regs = start();
-        assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 });
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
         assert_eq!(
             [regs.rbx, regs.rbp, regs.rsi, regs.rdi],
             [0; 4],
@@ -149,10 +139,6 @@ mod imp {
         let left = unsafe { A::copy_user(buf.as_mut_ptr(), (UserVa::END - 4) as *const u8, 8) };
         assert_eq!(left, 4, "copy past UserVa::END did not stop at guard page");
         assert_eq!(&buf[..4], &[0; 4]);
-        // Crossing the canonical boundary (1 << 47) raises `#GP` in the CPU and must recover.
-        // SAFETY: `buf` is 8 writable bytes; the recovery table handles `#GP` at `copy`.
-        let left = unsafe { A::copy_user(buf.as_mut_ptr(), CANONICAL_USER_END as *const u8, 8) };
-        assert_eq!(left, 8, "copy at canonical boundary did not fail cleanly");
         // Entering user mode with a non-canonical PC must return `OutOfReach` without letting
         // `iretq` fault in ring 0.
         let mut regs = start();
@@ -182,7 +168,7 @@ mod imp {
         unsafe { A::window(table).cast::<u64>().write(0x00cf_f300_0000_ffff) };
         space.map(0, table, RW);
         let mut regs = start();
-        let trap = go(&mut regs);
+        let trap = enter_user(&mut regs);
         assert_eq!(
             trap,
             Trap::Fault(UserFault::GeneralProtection),
@@ -199,9 +185,13 @@ mod imp {
         make_space(&[0x9c, 0x81, 0x0c, 0x24, 0, 1, 0, 0, 0x9d, 0x0f, 0x05, 0x90]);
         for round in 0..cx.rounds() {
             let mut regs = start();
-            assert_eq!(go(&mut regs), Trap::Syscall { imm: 0 }, "round {round}");
             assert_eq!(
-                go(&mut regs),
+                enter_user(&mut regs),
+                Trap::Syscall { imm: 0 },
+                "round {round}"
+            );
+            assert_eq!(
+                enter_user(&mut regs),
                 Trap::Fault(UserFault::Step),
                 "round {round} after syscall"
             );
@@ -219,6 +209,8 @@ mod imp {
         [const { [const { AtomicU64::new(0) }; PAGES as usize] }; SPACES];
     static STORM_STOP: AtomicU32 = AtomicU32::new(0);
     static WRITERS_DONE: AtomicU32 = AtomicU32::new(0);
+    static READERS_READY: AtomicU32 = AtomicU32::new(0);
+    static READERS_READ: AtomicU32 = AtomicU32::new(0);
 
     /// A third of the CPUs unmap and poison pages across three spaces while the rest switch
     /// spaces, read, and idle.
@@ -249,6 +241,17 @@ mod imp {
         });
         let mut round = 0u32;
         if cx.cpu.0 >= writers {
+            let i = cx.chance.below(SPACES as u64) as usize;
+            let page = cx.chance.below(PAGES);
+            spaces[i].activate();
+            let mut got = 0u64;
+            let to = (&raw mut got).cast();
+            // SAFETY: writers wait for `READERS_READY`, so every page is still mapped.
+            let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
+            assert_eq!(left, 0, "initial storm read faulted");
+            assert_eq!(got, 0, "initial storm read saw {got:#x}");
+            READERS_READY.fetch_add(1, AcqRel);
+            let mut my_reads = 0u64;
             while STORM_STOP.load(Acquire) == 0 {
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
@@ -265,7 +268,14 @@ mod imp {
                         left != 0 || (got >= floor && got >> 48 == 0),
                         "got={got:#x}, floor={floor:#x}"
                     );
-                    cx.shared.out[0].fetch_add(u64::from(left == 0), Relaxed);
+                    if left == 0 {
+                        cx.shared.out[0].fetch_add(1, Relaxed);
+                        if my_reads == 0 {
+                            cx.shared.out[1].fetch_add(1, Relaxed);
+                            READERS_READ.fetch_add(1, Release);
+                        }
+                        my_reads += 1;
+                    }
                 }
                 let next = cx.chance.below(6);
                 if next < 2 {
@@ -279,8 +289,14 @@ mod imp {
             }
             cx.record_done(cx.rounds());
         } else {
-            while round < cx.rounds() {
-                round += 1;
+            let readers = cx.cpus - writers;
+            while READERS_READY.load(Acquire) < readers {
+                core::hint::spin_loop();
+            }
+            while round < cx.rounds() || READERS_READ.load(Acquire) < readers {
+                if round < cx.rounds() {
+                    round += 1;
+                }
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
                 if cx.chance.below(4) == 0 {

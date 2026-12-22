@@ -44,7 +44,7 @@ impl UserRegs for Regs {
 }
 
 /// One 16-byte x87/MMX register slot inside the legacy `XSAVE` region (Intel SDM Vol. 1 §13.4.1,
-/// Table 13-1; AMD64 APM Vol. 2 §11.5.2).
+/// Table 13-1; AMD64 APM Vol. 2 §11.5.3, Table 11-2, rev. 3.38).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StReg {
@@ -54,7 +54,7 @@ pub struct StReg {
 }
 
 /// The 832-byte x87, SSE, and AVX `XSAVE` area in 64-bit mode (Intel SDM Vol. 1 §13.4.1 Table 13-1,
-/// §13.4.2, and §13.5.3; AMD64 APM Vol. 2 §11.5.2).
+/// §13.4.2, and §13.5.3; AMD64 APM Vol. 2 §11.5.3, Table 11-2, rev. 3.38).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XSave {
@@ -144,8 +144,7 @@ const _: () = {
     assert!(align_of::<Extra>() == 64);
 };
 impl Extra {
-    /// x87, SSE and AVX, as `XSAVE` lays them out. The CPU model shows a program nothing more.
-    pub const VECTORS: usize = size_of::<XSave>();
+    /// x87, SSE and AVX (`XCR0` bits 0..=2). The CPU model shows a program nothing more.
     pub(crate) const PARTS: u8 = 7;
 
     /// As `XSAVE` wrote it.

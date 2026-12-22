@@ -1,26 +1,9 @@
 //! Which space each CPU has, and how to be sure that all of them forgot an old page.
 //!
-//! Each CPU remembers translations until it is told otherwise, and only it can drop them. So whoever
-//! changes a table interrupts every CPU that has the space, and waits for all of them.
-//!
-//! Every request gets a number. A CPU says how far it has got:
-//!
-//! ```text
-//! asker:   change the table; n = ++ASKED; who has the space?; interrupt them; wait for seen >= n
-//! asked:   n = ASKED; drop everything; seen = n
-//! arrives: next = space; n = ASKED; load the table; seen = n; active = space; next = 0
-//! ```
-//!
-//! - *A CPU arrives while the table changes.* Either the asker sees it in `next`, or it wrote `next`
-//!   after the asker looked. Then it loads the table after the change, and has nothing old.
-//! - *A CPU leaves meanwhile.* `active` names the old space until the CPU has dropped it.
-//! - *The asker reads `next` before `active`.* The other way round, it could see `active` before the
-//!   change and `next` after it, and miss the CPU in both.
-//! - *The numbers are for all spaces together.* With one count for each, a CPU that comes from
-//!   another space would show that one's larger number.
-//!
-//! An idle CPU has no space, so nobody wakes it for this.
+//! All ordering steps live in `crate::flush_protocol`, which `tests/flush_model.rs` also runs
+//! exhaustively. An idle CPU has no space, so nobody wakes it for a flush.
 use super::{CPUS, Cpu, DIRECT, here, interrupts, kernel_root, mask, unmask, window};
+use crate::flush_protocol::{self, FlushOps};
 #[cfg(feature = "programs")]
 use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
@@ -30,6 +13,7 @@ use carrick_wire::{
 };
 use core::{
     arch::asm,
+    convert::Infallible,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
 };
 
@@ -48,9 +32,6 @@ impl Active {
             active: AtomicU64::new(0),
             seen: AtomicU64::new(0),
         }
-    }
-    fn has(&self, root: &Root) -> bool {
-        self.next.load(SeqCst) == root.0.0 || self.active.load(SeqCst) == root.0.0
     }
 }
 
@@ -91,16 +72,94 @@ fn load_table(at: u64) {
     // that this CPU remembers of a program.
     unsafe { asm!("mov cr3, {}", in(reg) at, options(nostack, preserves_flags)) }
 }
+
+struct HardwareOps {
+    range: Option<VaRange>,
+}
+impl FlushOps for HardwareOps {
+    type Yield = Infallible;
+
+    #[inline(always)]
+    fn mask(&self) {
+        mask();
+    }
+    #[inline(always)]
+    fn unmask(&self) {
+        unmask();
+    }
+    #[inline(always)]
+    fn load_asked(&self) -> Result<u64, Infallible> {
+        Ok(ASKED.load(SeqCst))
+    }
+    #[inline(always)]
+    fn fetch_add_asked(&self) -> Result<u64, Infallible> {
+        Ok(ASKED.fetch_add(1, SeqCst))
+    }
+    #[inline(always)]
+    fn load_next(&self, cpu: usize) -> Result<u64, Infallible> {
+        Ok(CPUS[cpu].active.next.load(SeqCst))
+    }
+    #[inline(always)]
+    fn store_next(&self, cpu: usize, space: u64) -> Result<(), Infallible> {
+        CPUS[cpu].active.next.store(space, SeqCst);
+        Ok(())
+    }
+    #[inline(always)]
+    fn load_active(&self, cpu: usize) -> Result<u64, Infallible> {
+        Ok(CPUS[cpu].active.active.load(SeqCst))
+    }
+    #[inline(always)]
+    fn store_active(&self, cpu: usize, space: u64) -> Result<(), Infallible> {
+        CPUS[cpu].active.active.store(space, SeqCst);
+        Ok(())
+    }
+    #[inline(always)]
+    fn load_seen(&self, cpu: usize) -> Result<u64, Infallible> {
+        Ok(CPUS[cpu].active.seen.load(SeqCst))
+    }
+    #[inline(always)]
+    fn store_seen(&self, cpu: usize, num: u64) -> Result<(), Infallible> {
+        CPUS[cpu].active.seen.store(num, SeqCst);
+        Ok(())
+    }
+    #[inline(always)]
+    fn load_table(&self, space: u64) -> Result<(), Infallible> {
+        load_table(space);
+        Ok(())
+    }
+    #[inline(always)]
+    fn reload_current_table(&self) -> Result<(), Infallible> {
+        let table: u64;
+        // SAFETY: reads CR3.
+        unsafe { asm!("mov {}, cr3", out(reg) table, options(nomem, nostack, preserves_flags)) };
+        load_table(table);
+        Ok(())
+    }
+    #[inline(always)]
+    fn flush_local(&self) {
+        if let Some(range) = self.range {
+            drop_here(range);
+        }
+    }
+    #[inline(always)]
+    fn flush_if_parked(&self, cpu: usize) -> Result<bool, Infallible> {
+        Ok(left_to_host(&CPUS[cpu]))
+    }
+    #[inline(always)]
+    fn send_flush_ipi(&self, mask: u64) -> Result<(), Infallible> {
+        interrupts::ask_for_flush(mask);
+        Ok(())
+    }
+    #[inline(always)]
+    fn wait_hint(&self) -> Result<(), Infallible> {
+        core::hint::spin_loop();
+        Ok(())
+    }
+}
+
 fn arrive(at: Gpa) {
-    let me = &here().active;
-    mask();
-    me.next.store(at.0, SeqCst);
-    let seen = ASKED.load(SeqCst);
-    load_table(at.0);
-    me.seen.store(seen, SeqCst);
-    me.active.store(at.0, SeqCst);
-    me.next.store(0, SeqCst);
-    unmask();
+    let me = here().head.id.0 as usize;
+    let Ok(()) = flush_protocol::arrive(&HardwareOps { range: None }, me, at.0);
 }
 pub(super) fn activate(root: &Root) {
     arrive(root.0)
@@ -110,12 +169,8 @@ pub(super) fn activate_kernel() {
 }
 /// Another CPU's request, in its interrupt.
 pub(super) fn answer() {
-    let seen = ASKED.load(SeqCst);
-    let table: u64;
-    // SAFETY: reads CR3.
-    unsafe { asm!("mov {}, cr3", out(reg) table, options(nomem, nostack, preserves_flags)) };
-    load_table(table);
-    here().active.seen.store(seen, SeqCst);
+    let me = here().head.id.0 as usize;
+    let Ok(()) = flush_protocol::answer(&HardwareOps { range: None }, me);
 }
 
 #[cfg(feature = "programs")]
@@ -155,20 +210,10 @@ pub struct Flushing {
     number: u64,
 }
 pub(super) fn flush(root: &Root, range: VaRange) -> Flushing {
-    let number = ASKED.fetch_add(1, SeqCst) + 1;
-    let me = here();
-    let mut asked = 0;
-    for (id, cpu) in CPUS[..CPU_COUNT.load(Relaxed)].iter().enumerate() {
-        if !cpu.active.has(root) {
-            continue;
-        }
-        if core::ptr::eq(cpu, me) {
-            drop_here(range);
-        } else if !left_to_host(cpu) {
-            asked |= 1 << id;
-        }
-    }
-    interrupts::ask_for_flush(asked);
+    let me = here().head.id.0 as usize;
+    let cpus = CPU_COUNT.load(Relaxed);
+    let Ok((asked, number)) =
+        flush_protocol::start_flush(&HardwareOps { range: Some(range) }, me, root.0.0, cpus);
     Flushing {
         root: root.0,
         asked,
@@ -190,17 +235,12 @@ fn drop_here(range: VaRange) {
 }
 impl Flush for Flushing {
     fn wait(self) {
-        let root = Root(self.root);
-        for (id, cpu) in CPUS.iter().enumerate() {
-            if self.asked >> id & 1 == 0 {
-                continue;
-            }
-            while cpu.active.seen.load(SeqCst) < self.number
-                && cpu.active.has(&root)
-                && !left_to_host(cpu)
-            {
-                core::hint::spin_loop();
-            }
-        }
+        let Ok(()) = flush_protocol::wait_flush(
+            &HardwareOps { range: None },
+            self.root.0,
+            self.asked,
+            self.number,
+            CPU_COUNT.load(Relaxed),
+        );
     }
 }

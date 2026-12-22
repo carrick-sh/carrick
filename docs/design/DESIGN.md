@@ -2,7 +2,7 @@
 
 For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided. The speed target and three more rules followed the same day. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-The signatures of 4.1 to 4.8 compile, in `crates/`. The bare machine and both CPU layers are built and have landed. The wait primitive is in review (#4418). Lines marked *slice 1* below are decided and not in the code yet. Their signatures were compiled against stubs: hosted, and for both bare targets with the real CPU layers. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+The signatures of 4.1 to 4.8 compile, in `crates/`. The bare machine, both CPU layers and the wait primitive are built and have landed. Lines marked *slice 1* below are decided and not in the code yet. Their signatures were compiled against stubs: hosted, and for both bare targets with the real CPU layers. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
@@ -62,7 +62,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
 | `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
-| `carrick-ladder` | test runner, fake CPU, toy personality, the test kernel | anything |
+| `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
 | `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
 
@@ -110,7 +110,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 ### 3.1 Habits that Rust lets through
 
-A lint is here only if it finds real mistakes and little else. **A rule that people learn to silence is worse than none.** `scripts/lint.sh` runs them all, here and in CI. `SLICES.md` 1.0 has the exact text.
+A lint is here only if it finds real mistakes and little else. **A rule that people learn to silence is worse than none.** `scripts/lint.sh` runs them all, here and in CI. `SLICES.md` 1.0c has the exact text.
 
 | Habit | Who catches it |
 |---|---|
@@ -415,7 +415,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **The control thread has no program.** A `Thread` holds its process and role in `program: Option<Program>`, and only a thread that has one can make a `Cx`. So no code for programs can run on the control thread by mistake. *(slice 1)*
 - **Loading is an event of the process too.** `Members` keeps how the load went, and whoever started the program waits for that at the same gate as for its end. *(slice 1)*
 - **The kernel's own place is at `free_base`.** Every CPU computes the same address there, and finds a word that is 0 until CPU 0 has built the kernel. That needs no writable static. Free memory starts behind it. *(slice 1)*
-- **There is ground before there is a kernel.** An allocation finds memory and the lock through this CPU's own record. So those two, and the table of requests, are made first, without allocating: `Ground { memory, lock, requests }`. Then CPU 0's record, then the personalities, then the `Kernel`. Each needs the one before it. *(slice 1)*
+- **There is ground before there is a kernel.** An allocation finds memory and the lock through this CPU's own record. So those two, and the table of requests, are made first, without allocating: `Ground { memory, lock, requests, rings }`. `rings` is where the trace rings are, for the counts. Then CPU 0's record, then the personalities, then the `Kernel`. Each needs the one before it. *(slice 1)*
 - **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
@@ -647,11 +647,29 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 The sizes help us share out the work. No slice stops or closes because of one.
 
-**What the census says.** The programs make 165 different calls and use 42 paths under `/proc`, `/sys` and `/dev`. Slices 1 to 7 need 2, 32, 26, 8, 21, 38 and 27 new ones. Slice 8 needs only the internet half of the socket calls. The last 11 can wait: System V shared memory (only PostgreSQL), `io_uring`, `inotify`, `seccomp`, `pkey_alloc`, `name_to_handle_at`.
+**What the census says.** The programs make 165 different calls and use 42 paths under `/proc`, `/sys` and `/dev`. Slices 1 to 7 need 2, 35, 26, 8, 18, 38 and 27 new ones. Slice 8 needs only the internet half of the socket calls. The last 11 can wait: System V shared memory (only PostgreSQL), `io_uring`, `inotify`, `seccomp`, `pkey_alloc`, `name_to_handle_at`.
 
 - *Before we skip a call,* the program runs on real Linux with a `seccomp` filter that answers ENOSYS for it. An unsupported `ioctl`, such as the 8,783 `FS_IOC_FIEMAP` probes, gets Linux's own refusal instead.
 - *arm64* lacks 18 of the 165, such as `open`, `rename` and `poll`. Its programs use newer ones instead, so it needs its own census.
 - *It moves work:* package installs need Unix sockets with peer credentials, record locks that wait, and `flock`, so those come by slice 7. An install makes about a thousand execs, so exec gets a cost budget in slice 3. `fsync`, called thousands of times, has nothing to do on scratch.
+
+**The new calls of each slice,** after slice 1's `write` and `exit_group`. #4438 sorts by this table:
+
+| Slice | |
+|---|---|
+| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `rseq` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` |
+| **3** | `execve` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
+| **4** | `futex` `clone3` `vfork` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
+| **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
+| **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `fchdir` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
+| **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
+| **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
+
+Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
+
+**The old carrick's Linux test programs,** 564 in `conformance-probes/` on `main`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
+
+**What such a program does before `main`,** traced on real Linux with today's Rust, built static with musl: `arch_prctl`, `set_tid_address`, `poll`, `rt_sigaction`, `sigaltstack`, `mmap`, `mprotect`, `rt_sigprocmask`, `brk`. So slice 2 has `poll` (`ppoll` on arm64) that looks and doesn't wait, and `sigaltstack` that remembers. Waiting in `poll`, and using that stack, stay in slice 5.
 
 Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
@@ -680,10 +698,11 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 **Slice 0. A bare machine.** Two or three people, growing #4400's guest, which already boots on both.
 - *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403) with objects added. The ladder's missing native results are recorded.
 - *Already settled by #4400:* no wake or kick was lost, in 4 million host interrupts on bare-metal x86 and 300,000 on the Mac. A KVM kick needs no signal handler. KVM runs code from a mapped file, and flushes a parked CPU when asked.
-- *Still to measure:* copies, hardware-first against held. On the Mac: code run from a mapped image, and the full million.
-- *Stop if* objects need a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.* #4403's verdict on threads is in. Slice 1 waits for objects to pass in 0.8.
+- *Still to measure:* copies, hardware-first against held, before slice 2 repairs its first page. On the Mac: code run from a mapped image, and the full million.
+- *Stop if* objects need a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.* #4403's verdict on threads is in. Objects have passed too, in 0.8.
 
 **Slice 1. Hello.** At most four builders at a time. `SLICES.md` has the pieces, their order and who comes first.
+- *A thin version first:* the toy prints one line through the real kernel, on KVM and on the m4, with two CPUs. It is the first cut of the real crates: loader, memory, kernel, host library, output. What it leaves out stops with a name. Linux's `hello` is the next landing, and then each part is widened. The fake CPU comes beside it, because real KVM and a real Mac are at hand.
 - *Built:* the wire's protocol with its model, the kernel lock, spaces, `Transfer`, threads, control thread, streams, trace ring, stall report, the library, the runner. Counters, stack marks and the lints.
 - *Faked:* the program arrives as bytes in the launch, every page is mapped up front, there are no time slices, and nobody reads standard input.
 - *Must pass:* row 1; a token passed between two CPUs a million times, aimed at the idle gap (S4, N4); exact counts; the embedder starting 1,000 child processes meanwhile; STACK and CLEAN after 2,000 programs; nothing read by hand (BYTES).
@@ -691,8 +710,9 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
+- *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
-- *Must pass:* rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
+- *Must pass:* its programs from #4438; rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.
 - *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at fork.
 
@@ -745,7 +765,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 
 | Loop | What runs | Where | Target |
 |---|---|---|---|
-| **Save** | Neutral crates as ordinary Rust tests with a fake CPU; loom | any laptop | 60 s |
+| **Save** | Neutral crates as ordinary Rust tests with a fake CPU, once slice 1 has it; loom | any laptop | 60 s |
 | **Push** | Every ladder program so far, on real Linux and then on what this host has | Linux: KVM. Mac: HVF | 3 min |
 | **Pull request** | Required: checks, KVM x86-64, HVF arm64. Reported: both soft lanes, which are required on changes to the engines | hosted Linux, and the m4 | 10 min |
 | **Nightly** | The stress, 30 minutes per lane, new seeds | the same | no unexplained failure |
@@ -755,13 +775,17 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **A verdict never comes from a clock,** except the comparison with Docker when a slice closes. The idle check names a hang.
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
 - **The m4 answers with a status, `mac-m4`,** on every head of `next` and of a slice branch. It counts the tests that ran. No test ran is a failure.
-- **One mechanism per pull request,** with the program it makes pass, and each new test broken once on purpose.
+- **One mechanism per pull request,** with the program it makes pass.
+- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. CI plants all of them in every pull request, because a test can lose what it caught when only the test changes.
+- **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
+- **No speed-up without a count or a measurement that asks for it.** The plain version lands first.
+- **A reviewer's fix is code like any other,** and gets a test and a second look. Where others wait for a piece, review starts at its first draft.
 - **Review** is never by the author's own agent. If a second round finds new serious problems, stop and redesign.
 - **The interface has one keeper.** It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
 - **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
 - **An import is two commits,** copy then trim. Whoever writes the Linux part doesn't read the old `kernel/src/dispatch`.
 
-**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches; stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
+**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 
 ## 9. Risks and stops, and sizes for planning
 

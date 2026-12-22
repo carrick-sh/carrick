@@ -1,5 +1,6 @@
-//! A guest with no kernel: only what each test needs. It names no CPU, apart from choosing the leaf
-//! here. The leaf's `programs` module supplies the machine code.
+//! A guest with no kernel: only what each test needs. The shared tests name no CPU (choosing the
+//! leaf here and taking machine code from its `programs` module); `flush_parked` and `x86_probes`
+//! carry the x86-64-specific checks.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]

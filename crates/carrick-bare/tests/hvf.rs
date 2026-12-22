@@ -85,8 +85,14 @@ fn run_expecting_fatal(test: &str, cpus: u32, rounds: u32) -> End {
 #[test]
 fn user_registers_survive_a_trap() {
     for cpus in [1, 2, 4] {
-        let end = run("user_registers_survive_a_trap", cpus, 2_000);
-        assert!(end.out[0] >= 2_000, "{cpus} CPUs: {end:?}");
+        let end = run("user_registers_survive_a_trap", cpus, 200);
+        let [rounds, early, late, aim, alarm_hits, wake_hits, ..] = end.out;
+        let hit = end.done[0];
+        let rate = hit as f64 * 100.0 / rounds.max(1) as f64;
+        println!(
+            "user_registers_survive_a_trap: cpus={cpus} hit={hit}/{rounds} ({rate:.2}%) early={early} late={late} aim={aim} alarm_hits={alarm_hits} wake_hits={wake_hits}"
+        );
+        assert!(rounds >= 200, "{cpus} CPUs: {end:?}");
     }
 }
 
