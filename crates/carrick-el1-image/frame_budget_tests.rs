@@ -487,6 +487,34 @@ fn signal_supply_admission_charges_resumed_and_service_frames() {
     }
 }
 
+/// #4390: abandoning an unpublished service can retire the calling thread,
+/// which removes its row and then checks the pending close. Each step keeps
+/// its own frame, so both chains that reach it charge every one of them.
+#[test]
+fn abandoned_service_chains_charge_every_member_retirement_frame() {
+    let mut missing = Vec::new();
+    for method in [
+        "retire_closing_entry",
+        "retire_closing_member",
+        "retire_cancelled_pool_member",
+        "retire_thread_verdict",
+        "retire_thread_identity",
+        "remove_thread_identity",
+        "lifecycle_admission_settled",
+        "take_settled_close_wake",
+    ] {
+        let mut frames = small_frames();
+        frames.0.insert(format!("x::{method}::h0"), 12000);
+        let error = frames.check(16384, 288).unwrap_err();
+        for chain in ["host-owned return work", "signal supply admission"] {
+            if !error.contains(chain) {
+                missing.push(format!("{method}: {chain}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
 #[test]
 fn native_service_refusal_charges_handoff_and_adapter_retirement() {
     reject_fd_chain(
