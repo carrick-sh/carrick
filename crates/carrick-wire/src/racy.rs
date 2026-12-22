@@ -11,7 +11,8 @@ use core::{
 ///
 /// Copies are atomic or in assembly, because an ordinary or volatile copy would still be a data
 /// race in Rust. Eight bytes that are aligned here arrive together. There is no order between any
-/// two of them: whoever needs one reads a [`word`](Racy::word) first, or writes it last.
+/// two of them: whoever needs one takes a [`view`](Racy::view) of a number, and reads it first or
+/// writes it last.
 #[derive(Clone, Copy)]
 pub struct Racy<'a> {
     at: NonNull<u8>,
@@ -21,7 +22,8 @@ pub struct Racy<'a> {
 
 impl<'a> Racy<'a> {
     /// # Safety
-    /// The bytes stay mapped, readable and writable for `'a`, and no reference to them exists.
+    /// The bytes stay mapped, readable and writable for `'a`. No reference to them exists, except to
+    /// [`Atomics`].
     pub const unsafe fn new(at: NonNull<u8>, len: usize) -> Racy<'a> {
         Racy {
             at,
@@ -46,7 +48,7 @@ impl<'a> Racy<'a> {
         assert_eq!(self.len, out.len());
         let mut i = 0;
         while i < self.len {
-            if let Some(word) = self.cell::<AtomicU64>(i) {
+            if let Some(word) = self.view::<AtomicU64>(i) {
                 out[i..i + 8].copy_from_slice(&word.load(Relaxed).to_ne_bytes());
                 i += 8;
             } else {
@@ -59,7 +61,7 @@ impl<'a> Racy<'a> {
         assert_eq!(self.len, src.len());
         let mut i = 0;
         while i < self.len {
-            if let (Some(word), Some(new)) = (self.cell::<AtomicU64>(i), src[i..].first_chunk()) {
+            if let (Some(word), Some(new)) = (self.view::<AtomicU64>(i), src[i..].first_chunk()) {
                 word.store(u64::from_ne_bytes(*new), Relaxed);
                 i += 8;
             } else {
@@ -74,7 +76,7 @@ impl<'a> Racy<'a> {
         assert_eq!(self.len, to.len);
         let mut i = 0;
         while i < self.len {
-            if let (Some(from), Some(to)) = (self.cell::<AtomicU64>(i), to.cell::<AtomicU64>(i)) {
+            if let (Some(from), Some(to)) = (self.view::<AtomicU64>(i), to.view::<AtomicU64>(i)) {
                 to.store(from.load(Relaxed), Relaxed);
                 i += 8;
             } else {
@@ -83,29 +85,33 @@ impl<'a> Racy<'a> {
             }
         }
     }
-    /// `None` if it isn't aligned, or doesn't fit.
-    pub fn word(&self, at: usize) -> Option<&'a AtomicU32> {
-        self.cell(at)
-    }
-    fn byte(&self, at: usize) -> &'a AtomicU8 {
-        self.cell(at).expect("inside, and a byte is always aligned")
-    }
-    fn cell<T: Atomic>(&self, at: usize) -> Option<&'a T> {
+    /// What lies `at` bytes in. `None` if it isn't aligned, or doesn't fit.
+    pub fn view<T: Atomics>(&self, at: usize) -> Option<&'a T> {
         if at.checked_add(size_of::<T>())? > self.len {
             return None;
         }
         // SAFETY: inside.
-        let cell = unsafe { self.at.add(at) }.cast::<T>();
-        if !cell.is_aligned() {
+        let there = unsafe { self.at.add(at) }.cast::<T>();
+        if !there.is_aligned() {
             return None;
         }
-        // SAFETY: mapped for `'a`, aligned, and an atomic may change while it is borrowed.
-        Some(unsafe { cell.as_ref() })
+        // SAFETY: mapped for `'a`, aligned, and all of it may change while it is borrowed.
+        Some(unsafe { there.as_ref() })
+    }
+    fn byte(&self, at: usize) -> &'a AtomicU8 {
+        self.view(at).expect("inside, and a byte is always aligned")
     }
 }
 
-/// Any bytes make one, and it may change while it is borrowed.
-trait Atomic {}
-impl Atomic for AtomicU8 {}
-impl Atomic for AtomicU32 {}
-impl Atomic for AtomicU64 {}
+/// Memory that both sides may use at once, because every byte of it belongs to an atomic.
+///
+/// # Safety
+/// So it is, padding included, and `repr(C)` or `repr(transparent)` fixes the layout. Whatever the
+/// other side writes is a value.
+pub unsafe trait Atomics: Sync {}
+// SAFETY: it is one.
+unsafe impl Atomics for AtomicU8 {}
+// SAFETY: as above.
+unsafe impl Atomics for AtomicU32 {}
+// SAFETY: as above.
+unsafe impl Atomics for AtomicU64 {}

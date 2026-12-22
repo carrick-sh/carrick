@@ -4,8 +4,15 @@ use std::{
     process::Command,
 };
 
-/// A crate, the crates it may use, and whether it may use any from outside this workspace.
-type Row = (&'static str, &'static [&'static str], bool);
+/// A crate, which of ours it may use, and which from outside. Whoever needs another adds it here, so
+/// that a reviewer sees it.
+type Row = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+/// Nothing from outside, for guest code and whatever else must stay portable.
+const NONE: &[&str] = &[];
 const CORE: &[&str] = &[
     "carrick-kernel",
     "carrick-mem",
@@ -16,46 +23,48 @@ const CORE: &[&str] = &[
 const ENGINE: &[&str] = &["carrick-machine", "carrick-cpu-model", "carrick-wire"];
 #[rustfmt::skip]
 const TABLE: &[Row] = &[
-    ("carrick-wire", &[], false),
-    ("carrick-sync", &[], false),
-    ("carrick-arch", &["carrick-wire"], false),
-    ("carrick-mem", &["carrick-sync", "carrick-arch", "carrick-wire"], false),
-    ("carrick-kernel", &["carrick-mem", "carrick-sync", "carrick-arch", "carrick-wire"], false),
-    ("carrick-cpu-x86", &["carrick-arch", "carrick-wire"], false),
-    ("carrick-cpu-arm64", &["carrick-arch", "carrick-wire"], false),
-    ("carrick-files", CORE, false),
-    ("carrick-net", CORE, false),
-    ("carrick-linux-abi", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], false),
+    ("carrick-wire", &[], NONE),
+    ("carrick-sync", &[], NONE),
+    ("carrick-arch", &["carrick-wire"], NONE),
+    ("carrick-mem", &["carrick-sync", "carrick-arch", "carrick-wire"], NONE),
+    ("carrick-kernel", &["carrick-mem", "carrick-sync", "carrick-arch", "carrick-wire"], NONE),
+    ("carrick-cpu-x86", &["carrick-arch", "carrick-wire"], NONE),
+    ("carrick-cpu-arm64", &["carrick-arch", "carrick-wire"], NONE),
+    ("carrick-files", CORE, NONE),
+    ("carrick-net", CORE, NONE),
+    ("carrick-linux-abi", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-guest-linux", &["carrick-linux-abi", "carrick-net", "carrick-files", "carrick-cpu-x86",
         "carrick-cpu-arm64", "carrick-kernel", "carrick-mem", "carrick-sync", "carrick-arch",
-        "carrick-wire"], false),
-    ("carrick-machine", &["carrick-wire"], true),
-    ("carrick-cpu-model", &[], false),
-    ("carrick-kvm", ENGINE, true),
-    ("carrick-hvf", ENGINE, true),
-    ("carrick-soft", ENGINE, true),
-    ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], true),
-    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], true),
+        "carrick-wire"], NONE),
+    ("carrick-machine", &["carrick-wire"], &["libc"]),
+    ("carrick-cpu-model", &[], NONE),
+    ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
+    ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
+    ("carrick-soft", ENGINE, NONE),
+    ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], NONE),
+    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], NONE),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
-        "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], true),
-    ("carrick-linux", &["carrick", "carrick-linux-abi"], true),
-    ("carrick-oci", &["carrick-linux"], true),
-    ("carrick-cli", &["carrick-oci", "carrick-linux"], true),
+        "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], NONE),
+    ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
+    ("carrick-oci", &["carrick-linux"], NONE),
+    ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
     // with its rows.
     ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-cpu-x86",
-        "carrick-cpu-arm64", "carrick-wire"], false),
+        "carrick-cpu-arm64", "carrick-wire"], NONE),
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
-        "carrick-kvm", "carrick-hvf", "carrick-wire"], true),
+        "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
 ];
 /// The runner may use anything.
 const ANYTHING: &str = "carrick-ladder";
 
-/// What each crate of the workspace links, by name. Tests may use anything, so they don't count.
+/// What each crate of the workspace links on any target, by name. Tests may use anything, so
+/// dev-dependencies don't count.
 fn links() -> BTreeMap<String, BTreeSet<String>> {
     let out = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        // Read now, not at build time: a shared target directory may hold another checkout's test.
+        .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"))
         .output()
         .expect("run cargo metadata");
     assert!(
@@ -86,8 +95,7 @@ fn broken(links: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
             continue;
         };
         for u in used {
-            let ours = u == ANYTHING || TABLE.iter().any(|row| row.0 == u);
-            if !may.contains(&u.as_str()) && (ours || !outside) {
+            if !may.contains(&u.as_str()) && !outside.contains(&u.as_str()) {
                 wrong.push(format!("{krate} may not use {u}"));
             }
         }
@@ -125,6 +133,10 @@ fn layers_catches_each_mistake() {
     assert_eq!(
         one("carrick-new", "libc"),
         ["carrick-new isn't in the table"]
+    );
+    assert_eq!(
+        one("carrick-machine", "kvm-ioctls"),
+        ["carrick-machine may not use kvm-ioctls"]
     );
     assert_eq!(one("carrick-kvm", "kvm-ioctls"), [""; 0]);
 }
