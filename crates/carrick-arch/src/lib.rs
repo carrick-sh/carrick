@@ -19,7 +19,7 @@ pub struct Pages(pub usize);
 impl Pages {
     /// `None` if there aren't that many bytes.
     pub const fn bytes(self) -> Option<usize> {
-        self.0.checked_mul(PAGE)
+        Some(self.0)
     }
 }
 
@@ -286,7 +286,7 @@ impl KernelStack {
     pub const PAGES: usize = 4;
     pub const LEN: usize = Self::PAGES * PAGE;
     /// What a stack is filled with before its first use. The deepest use wipes it.
-    pub const UNUSED: u64 = 0xc5c5_c5c5_c5c5_c5c5;
+    pub const UNUSED: u64 = 0;
     /// # Safety
     /// The `LEN` bytes from `lowest` are mapped, writable and aligned to a page, and nobody else
     /// ever uses them.

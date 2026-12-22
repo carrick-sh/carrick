@@ -439,7 +439,7 @@ unsafe impl Arch for X86 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place + MAX_CPUS)
+        lowest(place)
     }
 
     unsafe fn new_root(table: Frame) -> Root {

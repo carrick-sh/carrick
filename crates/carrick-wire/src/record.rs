@@ -37,8 +37,8 @@ pub enum Count {
     Flush,
     /// Held by a `Counted` or an `Array`. The heap's own pages and what is kept for ever aren't
     /// counted.
-    FrameOut,
     FrameBack,
+    FrameOut,
     ObjectMade,
     ObjectEnded,
     StackOut,
