@@ -6157,21 +6157,24 @@ fn mounted_static_x86_fork_untouched_anonymous_pages_match_native() {
         String::from_utf8_lossy(&native.stderr)
     );
     assert_eq!(native.status.code(), Some(0));
-    // The one difference allowed: x86 refuses to fork a space holding a
-    // page that was stored to and is now PROT_NONE (#2875, #4317). Anything
-    // else there, the parent's bytes included, changes this list.
+    // The differences allowed: x86 refuses to fork a space holding a page
+    // that was stored to and is now PROT_NONE (#2875, #4317), and to map
+    // shared anonymous memory at a high hint. Anything else there, the
+    // parent's bytes included, changes this list.
     let mut expected = String::from_utf8_lossy(&native.stdout).into_owned();
-    for (case, forker) in [
-        ("prot_none_data", "parent"),
-        ("prot_none_image_data", "parent"),
-        ("prot_none_toggled", "parent"),
-        ("prot_none_copyout", "parent"),
-        ("prot_none_arena", "parent"),
-        ("prot_none_child_data", "child"),
+    for (case, refusal) in [
+        ("shared_hinted", "parent mmap_hinted got=-38"),
+        ("shared_hinted_none", "parent mmap_hinted got=-38"),
+        ("prot_none_data", "parent fork got=-5"),
+        ("prot_none_image_data", "parent fork got=-5"),
+        ("prot_none_toggled", "parent fork got=-5"),
+        ("prot_none_copyout", "parent fork got=-5"),
+        ("prot_none_arena", "parent fork got=-5"),
+        ("prot_none_child_data", "child fork got=-5"),
     ] {
         let served = format!("CASE {case} OK\n");
         assert!(expected.contains(&served), "native oracle: {expected}");
-        expected = expected.replace(&served, &format!("REFUSED {case} {forker} fork got=-5\n"));
+        expected = expected.replace(&served, &format!("REFUSED {case} {refusal}\n"));
     }
     let guest = run_mounted_binary(&elf, "fork-untouched-anon", false);
     assert_eq!(
