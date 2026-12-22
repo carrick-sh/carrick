@@ -552,6 +552,9 @@ fn apply_job_effects_raw<
     if effects.is_empty() {
         return Ok(());
     }
+    if effects.signal_host_wait {
+        service.ring_host_waits();
+    }
     let (job_channel, member_records, ipc_channels, ring_doorbell) = {
         let graph = runtime.graph.lock();
         let Ok(row) = graph.owner.task(process) else {
@@ -653,7 +656,7 @@ fn notify_job_parent_raw<
     slot: SlotId,
     service: &mut S,
 ) -> Result<(), NativeFailure> {
-    let parent_channel = {
+    let (parent_channel, host_wait) = {
         let graph = runtime.graph.lock();
         let Ok(child_row) = graph.owner.task(child) else {
             return Ok(());
@@ -691,6 +694,7 @@ fn notify_job_parent_raw<
                 synchronous_wait: true,
             },
         );
+        let mut host_wait = false;
         if decision.notify {
             let (code, status) = match notification {
                 carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sig) => {
@@ -708,12 +712,16 @@ fn notify_job_parent_raw<
                 code,
                 status,
             );
-            let _ = parent_signals.enqueue_with_effects(
-                parent_key,
-                chld,
-                Some(info),
-                parent_row.metadata().namespace_pid == 1,
-            );
+            // `SIGCHLD` is no job-control signal: a host wait is the only
+            // effect its enqueue can owe.
+            host_wait = parent_signals
+                .enqueue_with_effects(
+                    parent_key,
+                    chld,
+                    Some(info),
+                    parent_row.metadata().namespace_pid == 1,
+                )
+                .is_ok_and(|(_, effects)| effects.signal_host_wait);
         }
         let parent_channel = parent_resources.channel.clone();
         let parent_interrupts: Vec<RecordRef> = if decision.notify {
@@ -740,8 +748,11 @@ fn notify_job_parent_raw<
         } else {
             Vec::new()
         };
-        (parent_channel, parent_interrupts, ipc_channels)
+        ((parent_channel, parent_interrupts, ipc_channels), host_wait)
     };
+    if host_wait {
+        service.ring_host_waits();
+    }
     let (channel, interrupts, ipc_channels) = parent_channel;
     for ch in ipc_channels {
         publish_signal_channel(
@@ -1887,6 +1898,10 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     }
     /// A guest drain opened ingress capacity for an owned host admission.
     fn request_ingress_producer_boundary(&mut self);
+    /// A signal was queued for a thread whose wait the host holds: ring this
+    /// task's owner-wait doorbell (`mark_native_signal_work`). The host reads
+    /// the signal against the wait at this task's next boundary.
+    fn ring_host_waits(&mut self);
     /// Plain fork copies descriptors into a graph-issued table identity.
     fn child_file_table(&self, _parent_table: u64, issued: u64) -> u64 {
         issued
@@ -4456,8 +4471,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 let signals = resources.signals.clone();
                 for (retired_record, _) in retired_records {
                     resources.retire_record_cpu(retired_record, now);
-                    remaining =
-                        remaining.union(resources.signals.discard_thread_pending(retired_record));
+                    let (left, effects) = resources.signals.discard_thread_pending(retired_record);
+                    remaining = remaining.union(left);
+                    if !effects.is_empty() {
+                        wakes.job_effects.push((process, effects));
+                    }
                     if !excluded.contains(&retired_record) {
                         excluded.push(retired_record);
                     }
@@ -13248,10 +13266,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let autoreaped_receipt = graph.owner.publish_exit_retirement(retirement);
             // Hold a delivery failure until the guard is released: automatic
             // removal custody is disposed outside graph custody on every path.
-            let notified = target.map_or(Ok(()), |target| {
+            let notified = target.map_or(Ok(JobEffects::NONE), |target| {
                 let notification = target.prepare();
                 let Some(signal) = notification.signal else {
-                    return Ok(());
+                    return Ok(JobEffects::NONE);
                 };
                 let signals = graph
                     .owner
@@ -13286,13 +13304,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     status,
                 );
                 signals
-                    .enqueue(notification.parent, signal, Some(info))
-                    .map(|_| ())
+                    .enqueue_with_effects(notification.parent, signal, Some(info), false)
+                    .map(|(_, effects)| effects)
                     .map_err(|_| NativeFailure::Stale)
             });
             (channels, autoreaped_receipt, notified)
         };
-        notified?;
+        // Of the effects only the parent's host wait is applied; an exit
+        // signal that is a job-control signal keeps its previous handling.
+        if notified?.signal_host_wait {
+            self.service.ring_host_waits();
+        }
         for channel in channels {
             self.publish_channel(&channel)?;
         }
@@ -15689,7 +15711,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 let resources = task.native_mut().resources_mut();
                 let now = live_cpu_now(resources.zone);
                 resources.retire_record_cpu(*record, now);
-                let _ = resources.signals.discard_thread_pending(*record);
+                // What this returns to the inbox is re-offered once the member
+                // is unregistered, below.
+                let (_, effects) = resources.signals.discard_thread_pending(*record);
+                job_left_effects.merge(effects);
                 resources.interrupted_child_waits.remove(record);
                 resources.restart_blocks.remove(record);
                 resources.pending_signal_deliveries.remove(record);
@@ -15754,8 +15779,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // concurrent `admit_external_event` checked `signal_record_exists`
             // before release and enqueued after the first graph drop (#3981),
             // and discard any racing thread-private signal before re-offering.
+            let mut effects = JobEffects::NONE;
             for &record in &retired {
-                let _ = signals.discard_thread_pending(record);
+                effects.merge(signals.discard_thread_pending(record).1);
+            }
+            if !effects.is_empty() {
+                reoffer_wakes.job_effects.push((self.key, effects));
             }
             let remaining = signals.process_pending_set();
             if !remaining.is_empty() {
@@ -17778,6 +17807,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::from([((1, tid_va.raw()), 0xaaaa)]),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error,
@@ -18130,6 +18160,7 @@ mod tests {
                     copies: Vec::new(),
                     tid_words: BTreeMap::new(),
                     tid_wakes: 0,
+                    host_wait_rings: 0,
                     tid_writes: Vec::new(),
                     refuse_copy: false,
                     child_copy_error: None,
@@ -18286,6 +18317,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -18303,6 +18335,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -18692,6 +18725,7 @@ mod tests {
                         copies: Vec::new(),
                         tid_words: BTreeMap::new(),
                         tid_wakes: 0,
+                        host_wait_rings: 0,
                         tid_writes: Vec::new(),
                         refuse_copy: false,
                         child_copy_error: None,
@@ -18757,6 +18791,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -18916,6 +18951,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -19172,6 +19208,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -19533,6 +19570,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -19795,6 +19833,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -20169,6 +20208,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -20287,6 +20327,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -20443,6 +20484,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -20724,6 +20766,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -20956,6 +20999,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -21609,6 +21653,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -21716,6 +21761,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -21795,6 +21841,9 @@ mod tests {
             slot: peer_slot,
         };
         activate(&runtime, peer_source, &peer_task, child);
+        // The adopter waits in the host: its SIGCHLD is all that ends the wait
+        // (#4350).
+        control.enrol_host_wait();
         let before = root_channel.generation.generation();
         // The parent's own exit (inside the probe) may publish its channel,
         // ending its members' signal-channel waits (#3081). The claim here is
@@ -21836,6 +21885,7 @@ mod tests {
                         copies: Vec::new(),
                         tid_words: BTreeMap::new(),
                         tid_wakes: 0,
+                        host_wait_rings: 0,
                         tid_writes: Vec::new(),
                         refuse_copy: false,
                         child_copy_error: None,
@@ -21893,6 +21943,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -21928,6 +21979,12 @@ mod tests {
             1,
             "one final publication, no retry"
         );
+        assert_eq!(
+            child_service.host_wait_rings,
+            usize::from(adopter_caught),
+            "an exit signal rings its parent's host wait, a suppressed one does not"
+        );
+        control.leave_host_wait();
         assert_eq!(
             parent_signals.pending_count(),
             0,
@@ -22070,6 +22127,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -22288,6 +22346,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -22855,6 +22914,7 @@ mod tests {
                 copies: Vec::new(),
                 tid_words: BTreeMap::new(),
                 tid_wakes: 0,
+                host_wait_rings: 0,
                 tid_writes: Vec::new(),
                 refuse_copy: false,
                 child_copy_error: None,
@@ -23136,6 +23196,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -23383,6 +23444,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -23492,6 +23554,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -23631,6 +23694,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -23769,6 +23833,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -23942,6 +24007,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -24413,6 +24479,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -24611,6 +24678,7 @@ mod tests {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             refuse_copy: false,
             child_copy_error: None,
@@ -25051,6 +25119,7 @@ mod tests {
 
         fn wake_effects(&mut self, _: WakeEffects) {}
         fn request_ingress_producer_boundary(&mut self) {}
+        fn ring_host_waits(&mut self) {}
 
         fn fork_fd_table(&mut self, _: u64, _: u64) -> Result<(), NativeProcessError> {
             if self.fail_fd_table {

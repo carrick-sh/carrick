@@ -448,6 +448,8 @@ pub struct Physical<'a, C: ProcessContext = ParkedContextWords> {
     pub copies: Vec<LinuxWaitStatus>,
     pub tid_words: BTreeMap<(u64, u64), u32>,
     pub tid_wakes: usize,
+    /// Owner-wait doorbells this service's task rang.
+    pub host_wait_rings: usize,
     pub tid_writes: Vec<(u64, u64, u32)>,
     pub child_copy_error: Option<NativeProcessError>,
     pub prepare_copy_error: Option<NativeProcessError>,
@@ -1156,6 +1158,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         crate::sched::object_wait::deliver_wake_effects(self.zone, self.waker_slot, effects);
     }
     fn request_ingress_producer_boundary(&mut self) {}
+    fn ring_host_waits(&mut self) {
+        self.host_wait_rings += 1;
+    }
 }
 pub fn words(address: AddressContext<RootGpa>) -> ParkedContextWords {
     let mut frame = [0; 20];
@@ -1362,6 +1367,7 @@ impl<C: ProcessContext + 'static> NativeSignalFixture<C> {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             child_copy_error: None,
             prepare_copy_error: None,
@@ -2056,6 +2062,7 @@ impl NativeOwnerSignalFixture {
             copies: Vec::new(),
             tid_words: BTreeMap::new(),
             tid_wakes: 0,
+            host_wait_rings: 0,
             tid_writes: Vec::new(),
             child_copy_error: None,
             prepare_copy_error: None,
