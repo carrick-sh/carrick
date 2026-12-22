@@ -773,11 +773,12 @@ impl ImageStore {
     /// Remove a pulled image: delete its metadata directory (all platform
     /// variants of the tag). Returns `true` if it existed. Blobs are left for
     /// [`ImageStore::gc_blobs`] (they may be shared).
-    pub fn remove_image(&self, image: &ImageReference) -> std::io::Result<bool> {
+    pub fn remove_image(&self, image: &ImageReference) -> Result<bool, NotRemovable> {
         let dir = self.image_dir(image);
         if !dir.exists() {
             return Ok(false);
         }
+        self.check_whole_dir(&dir)?;
         std::fs::remove_dir_all(&dir)?;
         Ok(true)
     }
@@ -804,6 +805,9 @@ impl ImageStore {
             .collect();
         if let Some(first) = matches.first() {
             let name = first.id.clone();
+            for info in &matches {
+                self.check_whole_dir(&info.image_dir)?;
+            }
             for info in matches {
                 std::fs::remove_dir_all(&info.image_dir)?;
             }

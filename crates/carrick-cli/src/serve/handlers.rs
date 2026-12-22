@@ -2043,8 +2043,8 @@ pub(crate) fn remove_image(store: &carrick_image::ImageStore, spec: &str) -> (u1
             )
         }
         Ok(None) => (404, error_json(&format!("No such image: {spec}"))),
-        Err(e @ carrick_image::NotRemovable::Link(_)) => (409, error_json(&e.to_string())),
-        Err(e) => (500, error_json(&e.to_string())),
+        Err(carrick_image::NotRemovable::Io(e)) => (500, error_json(&e.to_string())),
+        Err(refusal) => (409, error_json(&refusal.to_string())),
     }
 }
 

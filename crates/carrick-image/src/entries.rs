@@ -24,6 +24,8 @@ use crate::{ImageInfo, ImageReference, ImageStore, OciBootstrapError, PullSummar
 const SUMMARY: &str = "carrick-image.json";
 const MANIFEST: &str = "manifest.json";
 const CONFIG: &str = "config.json";
+/// How [`ImageStore::image_dir_for`] names another platform's directory.
+const PLATFORM_DIR: &[u8] = b"__platform__";
 
 /// Why a stored entry cannot be listed as an image.
 #[derive(Debug, ::thiserror::Error)]
@@ -50,7 +52,7 @@ pub enum EntryFault {
     },
 }
 
-/// Why a stored entry cannot be removed by its [`BrokenEntry::id`].
+/// Why a stored entry cannot be removed.
 ///
 /// A link is never removed. What it leads to may be a disk that is not mounted,
 /// and the images there cannot be told from images that do not exist: with the
@@ -63,6 +65,13 @@ pub enum NotRemovable {
         .0.display()
     )]
     Link(PathBuf),
+    #[error(
+        "{} also holds the damaged image in {}, and cleanup would delete that image's layers. \
+         Repair or remove that image first.",
+        dir.display(),
+        other.display()
+    )]
+    Holds { dir: PathBuf, other: PathBuf },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -462,6 +471,29 @@ impl ImageStore {
         };
         RemovableEntry::find(self.root(), &entry.dir)?.remove()?;
         Ok(true)
+    }
+
+    /// Refuse to delete all of `dir`, an image's directory, if a damaged entry in
+    /// it is another image's, or is at or behind a link. Readable images in it
+    /// are not protected (#4368).
+    pub(crate) fn check_whole_dir(&self, dir: &Path) -> Result<(), NotRemovable> {
+        for entry in self.list_images().broken {
+            let Ok(inside) = entry.dir.strip_prefix(dir) else {
+                continue;
+            };
+            if let Some(reason) = entry.not_removable {
+                return Err(reason);
+            }
+            let is_platform = |name: &OsStr| name.as_encoded_bytes().starts_with(PLATFORM_DIR);
+            let mut names = inside.iter();
+            if !names.next().is_none_or(is_platform) || names.next().is_some() {
+                return Err(NotRemovable::Holds {
+                    dir: dir.to_path_buf(),
+                    other: entry.dir,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn scan(&self) -> Vec<ScannedEntry> {
