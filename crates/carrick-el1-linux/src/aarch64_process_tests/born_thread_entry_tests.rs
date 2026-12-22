@@ -800,7 +800,7 @@ fn arm_declined_fault_returns_a_quarantined_delivery_refusal() {
 /// Dispatch a syscall for the record currently loaded on `slot` through the
 /// production ARM vector adapter with `ProductionResumeCpu`, so a parked call
 /// switches in and resumes the slot's next runnable record.
-fn call_on_slot(
+pub(super) fn call_on_slot(
     fixture: &'static Fixture,
     slot: SlotId,
     tasks: &'static [CurrentTask],
