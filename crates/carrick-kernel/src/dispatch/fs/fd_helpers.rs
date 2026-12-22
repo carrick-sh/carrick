@@ -895,8 +895,12 @@ impl<'a> FsView<'a> {
             OpenDescription::HostPipe {
                 host_fd,
                 is_read_end: true,
+                stdio_stream,
                 ..
-            } => Some(host_fd.view()),
+            } => {
+                super::close_dup::prepare_host_pipe_read(host_fd, *stdio_stream);
+                Some(host_fd.view())
+            }
             _ => None,
         }
     }
