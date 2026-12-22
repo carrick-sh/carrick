@@ -190,14 +190,11 @@ fn control_flush_without_flush() {
     for cpus in [2, 4] {
         let end = run_expecting_fatal("control_flush_without_flush", cpus, 500);
         assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
-        if cpus == 2 {
-            assert!(
-                end.words.contains("stale translation"),
-                "{cpus} CPUs: {end}"
-            );
-        } else {
-            assert!(!end.words.is_empty(), "{cpus} CPUs: {end}");
-        }
+        assert!(end.crashes.is_empty(), "{cpus} CPUs: {end}");
+        assert!(
+            end.words.contains("stale translation"),
+            "{cpus} CPUs: {end}"
+        );
     }
 }
 
@@ -205,5 +202,22 @@ fn control_flush_without_flush() {
 fn space_switch_drops_old_mapping() {
     for cpus in [1, 2, 4] {
         run("space_switch_drops_old_mapping", cpus, 1_000);
+    }
+}
+
+#[test]
+fn rewritten_code_runs_new() {
+    for cpus in [1, 2, 4] {
+        run("rewritten_code_runs_new", cpus, 20_000);
+    }
+}
+
+#[test]
+fn control_code_without_publish() {
+    for cpus in [2, 4] {
+        let end = run_expecting_fatal("control_code_without_publish", cpus, 20_000);
+        assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
+        assert!(end.crashes.is_empty(), "{cpus} CPUs: {end}");
+        assert!(end.words.contains("old code"), "{cpus} CPUs: {end}");
     }
 }
