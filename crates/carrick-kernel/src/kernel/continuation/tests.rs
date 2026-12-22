@@ -9317,6 +9317,18 @@ fn serial_host_native_owner_wait_defers_bridge_sigstop() {
     assert_eq!(pending.unwrap().signum, carrick_abi::LINUX_SIGSTOP);
 }
 
+/// Commit the ring as the owner of `context`'s signals and discard any host
+/// event an earlier test left. The result is the ring's side of the thread's
+/// control slot.
+fn commit_native_signals(context: &KernelContext) -> carrick_el1_abi::NativePendingCustody<'_> {
+    let control = context.thread().control_slot();
+    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
+    custody.commit_registration();
+    custody.commit_native_signal_owner();
+    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    carrick_el1_abi::NativePendingCustody::try_admit(custody).unwrap()
+}
+
 /// A host signal can be imported by the guest before a forwarded read has
 /// enrolled its host wait. The bridge is then empty, but the native pending
 /// projection still owns the signal and enrollment must redispatch the read.
@@ -9325,15 +9337,7 @@ fn serial_host_native_projected_signal_wakes_host_read_enrollment() {
     let (kernel, context) = bootstrap(15_464);
     let generation = publish(&context, 0x464);
     let control = context.thread().control_slot();
-    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
-    custody.commit_registration();
-    custody.commit_native_signal_owner();
-    let native = carrick_personality_linux::abi::thread::NativePendingCustody::try_admit(
-        Arc::clone(&custody),
-    )
-    .unwrap();
-    let tid = context.thread().key().tid.raw();
-    let _ = carrick_signal_linux::take_pending_event_for(tid);
+    let native = commit_native_signals(&context);
     let fds = pipe_pair();
     let continuation = host_fd_wait(&context, generation, fds[0]);
     let pending = carrick_personality_linux::abi::thread::PendingSignals(
@@ -9367,11 +9371,7 @@ fn serial_host_native_signal_after_enrollment_ends_the_host_wait() {
     let (kernel, context) = bootstrap(15_466);
     let generation = publish(&context, 0x466);
     let control = context.thread().control_slot();
-    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
-    custody.commit_registration();
-    custody.commit_native_signal_owner();
-    let native = carrick_el1_abi::NativePendingCustody::try_admit(Arc::clone(&custody)).unwrap();
-    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    let native = commit_native_signals(&context);
     let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
     let short = Duration::from_millis(100);
     // A signal the wait blocks, one it does not, and a group stop whose signal
@@ -9426,11 +9426,7 @@ fn serial_host_native_doorbell_does_not_restart_a_child_wait() {
     let (kernel, context) = bootstrap(15_467);
     let generation = publish(&context, 0x467);
     let control = context.thread().control_slot();
-    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
-    custody.commit_registration();
-    custody.commit_native_signal_owner();
-    let native = carrick_el1_abi::NativePendingCustody::try_admit(Arc::clone(&custody)).unwrap();
-    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    let native = commit_native_signals(&context);
     control.set_non_interrupting(BlockedMask(usr1.0));
     let continuation = BlockedContinuation::from_dispatch_outcome(
         DispatchOutcome::WaitOnHvpatchChild {
