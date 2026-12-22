@@ -34,6 +34,7 @@ impl Backend for Hvf {
         if ask(hv_vm_get_max_vcpu_count)? < cfg.cpus.get() {
             return Err(CreateError::Lacks("room for that many CPUs"));
         }
+        check_gic(cfg.cpus.get())?;
         let reach = 1 << bits;
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
@@ -178,6 +179,59 @@ fn create_error(answer: hv_return_t) -> Result<(), CreateError> {
         other => check(other).map_err(CreateError::Host),
     }
 }
+fn check_gic(cpus: u32) -> Result<(), CreateError> {
+    let (mut spi_base, mut spi_count) = (0u32, 0u32);
+    // SAFETY: writes two `u32`s.
+    create_error(unsafe { hv_gic_get_spi_interrupt_range(&mut spi_base, &mut spi_count) })?;
+    let (mut dist_size, mut dist_align) = (0usize, 0usize);
+    let (mut redist_size, mut redist_align) = (0usize, 0usize);
+    // SAFETY: each writes one `usize`.
+    create_error(unsafe { hv_gic_get_distributor_size(&mut dist_size) })?;
+    create_error(unsafe { hv_gic_get_distributor_base_alignment(&mut dist_align) })?;
+    create_error(unsafe { hv_gic_get_redistributor_region_size(&mut redist_size) })?;
+    create_error(unsafe { hv_gic_get_redistributor_base_alignment(&mut redist_align) })?;
+    gic_fits(
+        cpus,
+        spi_base,
+        spi_count,
+        dist_size,
+        dist_align,
+        redist_size,
+        redist_align,
+    )
+}
+fn gic_fits(
+    cpus: u32,
+    spi_base: u32,
+    spi_count: u32,
+    dist_size: usize,
+    dist_align: usize,
+    redist_size: usize,
+    redist_align: usize,
+) -> Result<(), CreateError> {
+    let spi_end = spi_base.saturating_add(spi_count);
+    let needed_end = HOST_INTERRUPT.saturating_add(cpus);
+    if HOST_INTERRUPT < spi_base || needed_end > spi_end {
+        return Err(CreateError::Lacks(
+            "room in the interrupt controller for that many CPUs",
+        ));
+    }
+    let aligned_fit = |base: u64, size: usize, align: usize, limit: u64| {
+        align > 0
+            && base.is_multiple_of(align as u64)
+            && base
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= limit)
+    };
+    if !aligned_fit(DISTRIBUTOR, dist_size, dist_align, REDISTRIBUTORS)
+        || !aligned_fit(REDISTRIBUTORS, redist_size, redist_align, RAM_BASE.0)
+    {
+        return Err(CreateError::Lacks(
+            "room below RAM for the interrupt controller",
+        ));
+    }
+    Ok(())
+}
 /// A number that the hypervisor knows without a machine.
 fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, CreateError> {
     let mut answer = 0;
@@ -195,3 +249,36 @@ fn counter_hz() -> NonZeroU64 {
     NonZeroU64::new(hz).expect("the counter runs")
 }
 const _: () = assert!(HOST_INTERRUPT as usize + MAX_CPUS <= 128);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gic_range_and_layout_must_fit() {
+        let ok = |cpus, base, count, dist, d_align, redist, r_align| {
+            gic_fits(cpus, base, count, dist, d_align, redist, r_align)
+        };
+        assert!(ok(64, 32, 96, 0x10000, 0x10000, 0x800000, 0x10000).is_ok());
+        assert!(matches!(
+            ok(20, 32, 48, 0x10000, 0x10000, 0x800000, 0x10000),
+            Err(CreateError::Lacks(_))
+        ));
+        assert!(matches!(
+            ok(1, 65, 64, 0x10000, 0x10000, 0x800000, 0x10000),
+            Err(CreateError::Lacks(_))
+        ));
+        assert!(matches!(
+            ok(4, 32, 96, 0x10000, 0x10000000, 0x800000, 0x10000),
+            Err(CreateError::Lacks(_))
+        ));
+        assert!(matches!(
+            ok(4, 32, 96, 0x03000000, 0x10000, 0x800000, 0x10000),
+            Err(CreateError::Lacks(_))
+        ));
+        assert!(matches!(
+            ok(4, 32, 96, 0x10000, 0x10000, 0x1_0000_0000, 0x10000),
+            Err(CreateError::Lacks(_))
+        ));
+    }
+}

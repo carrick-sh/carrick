@@ -294,7 +294,14 @@ fn run_inner<B: Backend>(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let end = read_end(ram, crashes, shared, cpus.get(), rings.0.load(Relaxed));
+    let end = read_end(
+        ram,
+        crashes,
+        shared,
+        test,
+        cpus.get(),
+        rings.0.load(Relaxed),
+    );
     let stuck: Vec<String> = exited
         .iter()
         .enumerate()
@@ -371,7 +378,14 @@ fn run_inner<B: Backend>(
     }
 }
 
-fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64) -> End {
+fn read_end(
+    ram: &GuestRam,
+    crashes: Gpa,
+    shared: &Shared,
+    test: &str,
+    cpus: u32,
+    rings: u64,
+) -> End {
     let crashes = (0..cpus).filter_map(|cpu| {
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
         let left: &CrashRecord = view(ram, Gpa(at));
@@ -386,9 +400,22 @@ fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64
             site,
         })
     });
+    // Minimal aggregation matching #4420's per-CPU rule until #4420 lands with `End.done: Vec<u32>`.
+    let done = match test {
+        "kernel_switch_keeps_registers" => (0..cpus)
+            .map(|cpu| shared.done[cpu as usize].load(Acquire))
+            .sum(),
+        "user_registers_survive_a_trap"
+        | "wake_reaches_the_target"
+        | "idle_never_misses_a_wake" => shared.done[0].load(Acquire),
+        _ => (0..cpus)
+            .map(|cpu| shared.done[cpu as usize].load(Acquire))
+            .min()
+            .unwrap_or(0),
+    };
     End {
         halt: HaltCode::FATAL,
-        done: shared.done[0].load(Acquire),
+        done,
         words: text(&shared.words_len, &shared.words),
         crashes: crashes.collect(),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
