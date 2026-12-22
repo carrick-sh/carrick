@@ -25,10 +25,14 @@ scenarios! {
     wake_all = wake_all(), Some(3);
     futex = futex(FOREVER), None;
     futex_deadline = futex(SOON), None;
-    requeue_timed_out = requeue_timed_out(), Some(4);
-    requeue_deadline = requeue_deadline(), Some(4);
+    requeue_timed_out = requeue_timed_out(false), Some(4);
+    requeue_timed_out_reversed = requeue_timed_out(true), Some(4);
+    requeue_deadline = requeue_deadline(false), Some(4);
+    requeue_deadline_reversed = requeue_deadline(true), Some(4);
     requeue_same_gate = requeue_same_gate(), Some(4);
-    requeues_cross = requeues_cross(), Some(3);
+    requeues_cross = requeues_cross(false), Some(3);
+    requeues_cross_reversed = requeues_cross(true), Some(3);
+    requeue_addresses_flip = requeue_addresses_flip(), Some(3);
     any = any(), None;
     any_kill = any_kill(), None;
     any_ready_and_signalled = any_ready_and_signalled(), None;
@@ -53,10 +57,12 @@ scenarios! {
     kill_comes_first = kill_comes_first(), None;
     two_posts_and_a_grant = two_posts_and_a_grant(), Some(3);
     post_and_grant_under_outer = post_and_grant_under_outer(), Some(3);
-    any_requeue_kill_timer = any_requeue_kill_timer(), Some(2);
+    any_requeue_kill_timer = any_requeue_kill_timer(false), Some(2);
+    any_requeue_kill_timer_reversed = any_requeue_kill_timer(true), Some(2);
     clock_of_another_cpu = clock_of_another_cpu(), None;
     thread_timer_moves_cpu = thread_timer_moves_cpu(), Some(3);
-    any_after_a_requeue = any_after_a_requeue(), Some(3);
+    any_after_a_requeue = any_after_a_requeue(false), Some(3);
+    any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
     idle_check = idle_check(), None;
 }
 
@@ -130,6 +136,17 @@ impl Bucket {
 type Futex<const ONE: bool> = G<Bucket, ONE>;
 fn wake<const ONE: bool>(f: &Futex<ONE>, key: u32, n: u32) -> u32 {
     f.pulse(&mut top(), |b| b.arm(key, n), Bucket::done)
+}
+fn gate_pair<const ONE: bool>(reversed: bool) -> (Futex<ONE>, Futex<ONE>) {
+    if reversed {
+        let g = gate(Bucket::default());
+        let f = gate(Bucket::default());
+        (f, g)
+    } else {
+        let f = gate(Bucket::default());
+        let g = gate(Bucket::default());
+        (f, g)
+    }
 }
 fn requeue<const ONE: bool>(from: &Futex<ONE>, a: u32, to: &Futex<ONE>, b: u32, n: u32) -> u32 {
     // SAFETY: the scenario keeps both until every thread has stopped, which is all that is needed.
@@ -445,9 +462,9 @@ fn futex<const ONE: bool>(until: Until) {
     assert_eq!(woken, slept_ok as u32, "I9: the wake count is wrong");
 }
 /// S5: move one of two waiters, one of whose deadlines may have fired, then wake one there.
-fn requeue_timed_out<const ONE: bool>() {
+fn requeue_timed_out<const ONE: bool>(reversed: bool) {
     let w = World::<ONE>::new();
-    let (f, g) = (gate(Bucket::default()), gate(Bucket::default()));
+    let (f, g) = gate_pair(reversed);
     let t = [SOON, FOREVER].map(|until| {
         let i = until.deadline.is_none() as usize;
         go!([w, f, g](f.wait(&mut top(), &w.me(i), 1, until).is_ok() as u32, g).0)
@@ -466,9 +483,9 @@ fn requeue_timed_out<const ONE: bool>() {
     assert_eq!(woken + rest, ok, "I9: the wake counts don't add up");
 }
 /// The deadline fires at any moment around a move. It still applies.
-fn requeue_deadline<const ONE: bool>() {
+fn requeue_deadline<const ONE: bool>(reversed: bool) {
     let w = World::<ONE>::new();
-    let (f, g) = (gate(Bucket::default()), gate(Bucket::default()));
+    let (f, g) = gate_pair(reversed);
     let t = go!([w, f, g](f.wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32, g).0);
     let c = go!([w] w.tick());
     requeue(&f, 1, &g, 2, 1);
@@ -669,9 +686,9 @@ fn clock_of_another_cpu<const ONE: bool>() {
     assert_eq!(got + left(&g), 2, "I4: a token was lost or made up");
 }
 /// A watch whose waiter was moved to another gate is used again, on its own gate.
-fn any_after_a_requeue<const ONE: bool>() {
+fn any_after_a_requeue<const ONE: bool>(reversed: bool) {
     let w = World::<ONE>::new();
-    let (f, g) = (gate(Bucket::default()), gate(Bucket::default()));
+    let (f, g) = gate_pair(reversed);
     let t = go!([w, f, g] {
         let me = w.me(0);
         let x = pin!(Watch::new(&**f, &me, 1));
@@ -891,16 +908,67 @@ fn served_in_order<const ONE: bool>() {
     join(second);
 }
 /// Two CPUs move waiters in opposite directions.
-fn requeues_cross<const ONE: bool>() {
-    let (a, b) = (
-        gate::<_, ONE>(Bucket::default()),
-        gate::<_, ONE>(Bucket::default()),
-    );
+fn requeues_cross<const ONE: bool>(reversed: bool) {
+    let (a, b) = gate_pair::<ONE>(reversed);
     let t = go!([a, b] {
         requeue(&a, 1, &b, 2, 1);
     });
     requeue(&b, 2, &a, 1, 1);
     join(t);
+}
+/// Two gates created in one order whose addresses alternate across replays. Under loom `hold_pair`
+/// must keep the same order across replays rather than following addresses.
+fn requeue_addresses_flip<const ONE: bool>() {
+    use std::{boxed::Box, mem::MaybeUninit, sync::atomic::AtomicBool};
+    static FLIP: AtomicBool = AtomicBool::new(false);
+    let f_at = FLIP.fetch_xor(true, Relaxed) as usize;
+    struct Pair<const ONE: bool> {
+        slots: [MaybeUninit<Gate<Bucket, ObjectL, Loom<ONE>>>; 2],
+        f_at: usize,
+    }
+    impl<const ONE: bool> Pair<ONE> {
+        fn f(&self) -> &Gate<Bucket, ObjectL, Loom<ONE>> {
+            // SAFETY: both slots are initialized before `Pair` is shared.
+            unsafe { self.slots[self.f_at].assume_init_ref() }
+        }
+        fn g(&self) -> &Gate<Bucket, ObjectL, Loom<ONE>> {
+            // SAFETY: both slots are initialized before `Pair` is shared.
+            unsafe { self.slots[1 - self.f_at].assume_init_ref() }
+        }
+    }
+    impl<const ONE: bool> Drop for Pair<ONE> {
+        fn drop(&mut self) {
+            // SAFETY: both slots are initialized below and dropped once here.
+            unsafe {
+                self.slots[0].assume_init_drop();
+                self.slots[1].assume_init_drop();
+            }
+        }
+    }
+    let mut pair = Box::new(Pair::<ONE> {
+        slots: [const { MaybeUninit::uninit() }; 2],
+        f_at,
+    });
+    // Always create `f` before `g` so `f`'s creation key stays smaller on every replay.
+    pair.slots[f_at].write(Gate::new(Bucket::default()));
+    pair.slots[1 - f_at].write(Gate::new(Bucket::default()));
+    let pair: Arc<Pair<ONE>> = Arc::from(pair);
+    let w = World::<ONE>::new();
+    let t = go!([w, pair] pair.f().wait(&mut top(), &w.me(0), 1, SOON).is_ok() as u32);
+    let c = go!([w] w.tick());
+    // SAFETY: `pair` stays alive until after `join(t)` and `join(c)`.
+    let (f, g): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) = unsafe {
+        (
+            &*std::ptr::from_ref(pair.f()),
+            &*std::ptr::from_ref(pair.g()),
+        )
+    };
+    let pick = |k: &u32| (*k == 1).then_some(2);
+    let _ = f.pulse_and_requeue(g, &mut top(), 1, |_| Ok::<_, ()>(()), pick, |_| ());
+    let woken = g.pulse(&mut top(), |b| b.arm(2, 1), Bucket::done)
+        + f.pulse(&mut top(), |b| b.arm(1, 1), Bucket::done);
+    assert_eq!(woken, join(t), "I9: the wake counts don't add up");
+    join(c);
 }
 /// Two alerts, one accepted, and a token. The wait ends once.
 fn two_posts_and_a_grant<const ONE: bool>() {
@@ -945,13 +1013,10 @@ fn post_and_grant_under_outer<const ONE: bool>() {
     assert_eq!(got + left(&g), 1, "I4");
 }
 /// Everything that can end a wait, at once, for a thread in two queues that a third gate may adopt.
-fn any_requeue_kill_timer<const ONE: bool>() {
+fn any_requeue_kill_timer<const ONE: bool>(reversed: bool) {
     let w = World::<ONE>::new();
-    let (f, g, h) = (
-        gate(Bucket::default()),
-        gate(Bucket::default()),
-        gate(Tokens::<false>(0)),
-    );
+    let (f, g) = gate_pair(reversed);
+    let h = gate(Tokens::<false>(0));
     let t = go!([w, f, g, h] {
         let me = w.me(0);
         let (x, y) = (pin!(Watch::new(&**f, &me, 1)), pin!(Watch::new(&**h, &me, 1)));

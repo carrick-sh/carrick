@@ -14,11 +14,18 @@ pub trait Law {
     fn settle<L: Level>(&mut self, at: &mut At<'_, L>);
 }
 
+/// A monotonic creation number so loom replays always lock pairs in the same order, even when
+/// heap addresses shift between replays while other tests allocate beside them.
+#[cfg(test)]
+static NEXT_LOCK_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// A spinlock and what it guards.
 pub struct Locked<T, L: Spin, P: Platform> {
     raw: P::Lock,
     value: P::Cell<T>,
     level: PhantomData<fn() -> L>,
+    #[cfg(test)]
+    key: u64,
 }
 // SAFETY: `value` is reached only while `raw` is held.
 unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
@@ -44,6 +51,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
             raw: P::Lock::new(),
             value: P::Cell::new(value),
             level: PhantomData,
+            #[cfg(test)]
+            key: NEXT_LOCK_KEY.fetch_add(1, Relaxed),
         }
     }
     /// `with`, for this crate's own values, which keep their law themselves.
@@ -62,6 +71,11 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     }
     /// Two locks of one level, in the order of their addresses. If they are the same one, `f` gets
     /// it once.
+    ///
+    /// Under `cfg(test)`, locks are ordered by creation number instead: loom needs every replay of
+    /// a scenario to make the same choices, and addresses can shift between replays while other
+    /// tests allocate beside them. Shipping code keeps ordering by address, where a gate cannot
+    /// move while its lock is held.
     pub(crate) fn hold_pair<H: Level, R>(
         &self,
         other: &Self,
@@ -75,7 +89,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let in_order = if wrong!(LocksPairInCallOrder) {
             true
         } else {
-            ptr::from_ref(self) < ptr::from_ref(other)
+            self.before(other)
         };
         let (first, second) = if in_order {
             (self, other)
@@ -95,6 +109,17 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         });
         queue_woken::<H, P>(at);
         r
+    }
+    /// Orders two distinct locks consistently. See [`Self::hold_pair`].
+    fn before(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        {
+            self.key < other.key
+        }
+        #[cfg(not(test))]
+        {
+            ptr::from_ref(self) < ptr::from_ref(other)
+        }
     }
     /// For a destructor, which has the value to itself.
     pub(crate) fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {

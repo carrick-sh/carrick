@@ -76,11 +76,15 @@ call `granted` while the first call is still finishing. So it enrols last.
 - **The model** (`src/model`) runs this crate under [loom](https://github.com/tokio-rs/loom), which
   tries the orders in which threads can run, and the values that a relaxed load may return. The
   invariants are assertions in every run, and a lost wake-up shows as a deadlock. Each scenario runs
-  twice: with a lock for each gate, and with one lock under them all.
+  twice: with a lock for each gate, and with one lock under them all. Under `cfg(test)`,
+  `hold_pair` orders two locks by creation number rather than address so loom replays stay identical
+  even when heap addresses shift between replays; each two-gate scenario runs in both orders.
 - **Planted mistakes** (`src/mistake.rs`) show that the scenarios can fail. They exist only in this
   crate's own unit tests, under `cfg(test)`.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs
-  it too, for the unsafe code.
+  it too, for the unsafe code. On an Apple M4 (20 minutes per lock mode at `c40a59dc5d`), 1.4 billion
+  waits ran with nothing lost. With `park`'s `Release` removed by hand, a 5-minute run per lock mode
+  also passed on Arm, so loom holds that ordering; the storm doesn't.
 
 ```
 cargo test -p carrick-sync                          # all of it, cut short where it is large

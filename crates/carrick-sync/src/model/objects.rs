@@ -53,7 +53,8 @@ stops! {
         "O4: a node isn't in this gate's queue";
     gate_replaced_and_checked = gate_replaced(false),
         "O4: a node isn't in this gate's queue";
-    object_requeued = requeued(), "an object can't be moved to another gate";
+    object_requeued = requeued(false), "an object can't be moved to another gate";
+    object_requeued_reversed = requeued(true), "an object can't be moved to another gate";
 }
 
 type Bag = Tokens<false>;
@@ -602,8 +603,14 @@ fn wrong_gate<const ONE: bool>() {
     a.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
     b.withdraw(&mut top(), &loner.node);
 }
-fn requeued<const ONE: bool>() {
-    let (a, b) = (gate(Tokens(0)), gate(Tokens(0)));
+fn requeued<const ONE: bool>(reversed: bool) {
+    let (a, b) = if reversed {
+        let b = gate(Tokens(0));
+        let a = gate(Tokens(0));
+        (a, b)
+    } else {
+        (gate(Tokens(0)), gate(Tokens(0)))
+    };
     let (_taker, _) = Taker::<ONE>::new(&a, 1);
     Taker::enrol(&_taker, &mut top());
     // SAFETY: both outlive the call.

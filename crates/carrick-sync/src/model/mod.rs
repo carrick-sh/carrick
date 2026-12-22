@@ -223,7 +223,7 @@ planted! {
 
     UnlockRelaxed: spinlock;
     LocksOneGateTwice: requeue_same_gate;
-    LocksPairInCallOrder: requeues_cross;
+    LocksPairInCallOrder: requeues_cross, requeues_cross_reversed;
     LocksTheOneLockTwice one: threads_queue_after_the_outer_lock, object_granted_once;
 
     SettleSkipsAnObject: object_granted_once;
