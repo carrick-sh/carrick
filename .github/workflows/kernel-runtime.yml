@@ -879,11 +879,12 @@ jobs:
           test -c /dev/kvm
           test -r /dev/kvm
           test -w /dev/kvm
-          # This is the only lane that counts instructions (#3642, #4336).
+          # This is the only lane that counts instructions (#3642, #4336), and
+          # it budgets the kernel's too, which 2 refuses to count.
           paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)
           echo "kernel.perf_event_paranoid: $paranoid"
-          if (( paranoid > 2 )); then
-            echo "::error::kernel.perf_event_paranoid is $paranoid; the instruction-count tests need 2 or lower. Rebuild the KVM template with scripts/ci/build-template-debian.sh (#4336)." >&2
+          if (( paranoid > 1 )); then
+            echo "::error::kernel.perf_event_paranoid is $paranoid; the instruction-count tests need 1 or lower. Rebuild the KVM template with scripts/ci/build-template-debian.sh (#4336)." >&2
             exit 1
           fi
 
