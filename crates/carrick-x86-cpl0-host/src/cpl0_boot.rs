@@ -401,8 +401,8 @@ pub fn initialize_bootstrap_descriptors(
 /// The HAL stamp reads this profile, so this constant is the only list.
 pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
-        CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
-        SignalDelivery, TimerDelivery,
+        CowSupply, ExecVenue, HostThreadBirth, ImplementedPolicies, JobControl, PrivateFileVenue,
+        ProcessFork, SignalDelivery, TimerDelivery,
     };
     carrick_hal::carrier::CarrierProfile {
         executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
@@ -414,6 +414,7 @@ pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: HostThreadBirth::Refused,
         },
     }
 };
@@ -485,8 +486,8 @@ pub const COUNTERS_OFFSET: u64 = carrick_core_abi::X86_CPL0_COUNTERS_OFFSET;
 pub const BINDING_OFFSET: u64 = 0x8000;
 pub const TASK_OFFSET: u64 = 0x9000;
 pub const CONTROL_OFFSET: u64 = 0xa000;
-pub const ROUTES_OFFSET: u64 = 0xd000;
-pub const SHOOTDOWN_OFFSET: u64 = 0xe000;
+pub const ROUTES_OFFSET: u64 = 0xe000;
+pub const SHOOTDOWN_OFFSET: u64 = 0xf000;
 // All three per-CPU record arrays use this stride. Derive it from the
 // control ABI: growing a member record must never overlap its live peer.
 pub const STRIDE: u64 = size_of::<ThreadControlSlot>().next_power_of_two() as u64;
@@ -3282,8 +3283,8 @@ mod forward_execution_tests {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(

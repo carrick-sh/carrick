@@ -183,6 +183,7 @@ impl Kernel {
         let query = WaitQuery {
             target,
             class,
+            exited: true,
             job_control,
         };
         {

@@ -292,6 +292,7 @@ mod tests {
         let query = WaitQuery {
             target: WaitTarget::Any,
             class: WaitChildClass::Sigchld,
+            exited: true,
             job_control: WaitJobControl::NONE,
         };
         assert!(matches!(

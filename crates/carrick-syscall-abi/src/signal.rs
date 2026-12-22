@@ -161,6 +161,8 @@ pub const LINUX_POLL_MSG: i32 = 3;
 pub const LINUX_CLD_EXITED: i32 = 1;
 pub const LINUX_CLD_KILLED: i32 = 2;
 pub const LINUX_CLD_DUMPED: i32 = 3;
+pub const LINUX_CLD_STOPPED: i32 = 5;
+pub const LINUX_CLD_CONTINUED: i32 = 6;
 
 #[repr(C, packed)]
 #[derive(

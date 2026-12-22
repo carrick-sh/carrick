@@ -8,6 +8,7 @@ pub mod context;
 pub mod exec;
 pub mod exit;
 pub mod identity_allocator;
+pub mod job_control;
 pub mod registry;
 pub mod wait;
 
@@ -120,9 +121,15 @@ impl LinuxSignal {
         self.0.get() >= 32
     }
 
+    /// Kill signal (9 on Linux/aarch64 and x86_64): non-catchable termination.
+    pub const KILL: Self = Self(NonZeroI32::new(9).unwrap());
+
     /// `SIGCHLD` (17 on Linux/aarch64): the exit signal an ordinary `fork`
     /// child delivers, and the one `wait(2)` selects by default.
     pub const SIGCHLD: Self = Self(NonZeroI32::new(17).unwrap());
+
+    /// Continue signal (18 on Linux/aarch64 and x86_64): resume a stopped process.
+    pub const CONT: Self = Self(NonZeroI32::new(18).unwrap());
 }
 
 /// The signal a task delivers to its parent when it terminates -- the

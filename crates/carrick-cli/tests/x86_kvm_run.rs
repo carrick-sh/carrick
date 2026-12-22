@@ -9492,10 +9492,43 @@ fn mounted_static_x86_signal_restarts_owned_wait4_matches_native() {
 }
 
 #[test]
-#[ignore = "shared process-owner stop/continue wait events"]
 fn mounted_static_x86_signal_stop_continue_matches_native() {
-    // Red until shared process owners publish stop/continue wait events.
     compare_mounted_assembly_with_native("x86_signal_stop_continue.S", b"J\n");
+}
+
+#[test]
+fn mounted_static_x86_group_stop_threads_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("group-stop-threads");
+    compile_assembly_with_flags(
+        "group_stop_threads.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native group-stop-threads oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(42), b"GST_OK\n".as_slice()),
+        "native oracle stderr: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let guest = run_mounted_binary(&elf, "group-stop-threads", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "guest diverged from native oracle; stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
 }
 
 #[test]

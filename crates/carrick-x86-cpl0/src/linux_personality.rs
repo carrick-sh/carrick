@@ -555,6 +555,28 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
         let _ = self.task.take_forwarded_interrupted_ordinal();
     }
 
+    fn restart_block(&mut self, frame: &mut NativeFrame) -> bool {
+        use carrick_guest_arch::{SyscallReturnFrame, SyscallReturnRegisters};
+        if frame.rewind_to_syscall().is_none() {
+            return false;
+        }
+        frame.set_entry_word(219);
+        true
+    }
+
+    fn take_forwarded_restart(&mut self, frame: &mut NativeFrame) -> Option<u64> {
+        let ordinal = self.task.take_forwarded_interrupted_ordinal()?;
+        let canonical = carrick_syscall_abi::syscall_x86_64::canonical_x86_64(
+            carrick_syscall_abi::NativeNr(ordinal.raw()),
+        )?;
+        if frame.rax != carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
+            || !carrick_signal_core::is_native_restartable_syscall(canonical)
+        {
+            return None;
+        }
+        Some(ordinal.raw())
+    }
+
     fn group_exit_custody(
         &self,
         task: &CurrentTask,

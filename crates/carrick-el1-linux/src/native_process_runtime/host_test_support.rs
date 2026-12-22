@@ -6678,6 +6678,10 @@ mod anonymous_wait_cancellation_tests {
 pub mod terminal_park_tests;
 
 #[cfg(test)]
+#[path = "tests/job_control.rs"]
+mod job_control_tests;
+
+#[cfg(test)]
 #[test]
 fn exit_group_cancels_exception_service_before_publishing_host_wakes() {
     use carrick_core_abi::service::ServiceOperation;
