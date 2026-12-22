@@ -1,8 +1,11 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
-use crate::{Extra, Regs, X86};
-use carrick_arch::{Arch, CpuId, SavedSp, Trap, VaRange};
-use core::arch::{asm, global_asm};
+use crate::{Extra, Regs, X86, regs::USER_FLAGS};
+use carrick_arch::{Arch, CpuId, Frame, SavedSp, Trap, UserFault, VaRange};
+use core::{
+    arch::{asm, global_asm},
+    sync::atomic::{AtomicU64, Ordering::*},
+};
 
 /// The kernel that the tests stand in for.
 pub type Cpu = X86;
@@ -173,6 +176,11 @@ pub fn fill_extra(extra: &mut Extra, mut value: impl FnMut() -> u64) {
     put(512, &[Extra::PARTS]);
     extra.set_vectors(&state);
     (extra.fs_base, extra.gs_base) = (value() >> 17, value() >> 17);
+    const SELECTORS: [u16; 4] = [0, 0x28, 0x2b, 0x33];
+    extra.ds = SELECTORS[(value() & 3) as usize];
+    extra.es = SELECTORS[(value() & 3) as usize];
+    extra.fs = SELECTORS[(value() & 3) as usize];
+    extra.gs = SELECTORS[(value() & 3) as usize];
 }
 
 global_asm!(
@@ -221,13 +229,187 @@ pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: Save
     unsafe { full_switch(seed, from, to, switch) }
 }
 
-/// Whether the kernel can touch a program's memory by accident, right now.
+/// Whether the kernel can touch a program's memory by accident, right now, and whether SMEP and
+/// SMAP are both enabled in `CR4` (Intel SDM Vol. 3A §2.5; AMD64 APM Vol. 2 §3.1.3).
 pub fn kernel_is_kept_out() -> bool {
     const ALLOWED: u64 = 1 << 18;
-    let flags: u64;
-    // SAFETY: reads the flags.
-    unsafe { asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags)) };
-    flags & ALLOWED == 0
+    const SMEP: u64 = 1 << 20;
+    const SMAP: u64 = 1 << 21;
+    let (flags, cr4): (u64, u64);
+    // SAFETY: reads RFLAGS and CR4 in ring 0.
+    unsafe {
+        asm!(
+            "pushfq; pop {flags}; mov {cr4}, cr4",
+            flags = out(reg) flags,
+            cr4 = out(reg) cr4,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags & ALLOWED == 0 && cr4 & (SMEP | SMAP) == SMEP | SMAP
+}
+
+/// One user-mode instruction probe and the trap it must raise.
+pub struct Probe {
+    pub name: &'static str,
+    pub code: fn() -> &'static [u8],
+    pub trap: Trap,
+}
+
+program!(probe_cli, "cli", "ud2");
+program!(probe_hlt, "hlt", "ud2");
+program!(probe_in_port, "in al, 0x80", "ud2");
+program!(probe_out_port, "out 0x80, al", "ud2");
+program!(probe_cr0_read, "mov rax, cr0", "ud2");
+program!(probe_cr3_read, "mov rax, cr3", "ud2");
+program!(probe_dr0_read, "mov rax, dr0", "ud2");
+program!(probe_dr0_write, "mov dr0, rax", "ud2");
+program!(probe_rdpmc, "xor ecx, ecx", "rdpmc", "ud2");
+program!(probe_rdmsr, "mov ecx, 0x1b", "rdmsr", "ud2");
+program!(probe_wrmsr, "mov ecx, 0xc0000082", "wrmsr", "ud2");
+program!(probe_invd, "invd", "ud2");
+program!(probe_wbinvd, "wbinvd", "ud2");
+program!(probe_lgdt, "lgdt [rsp]", "ud2");
+program!(probe_lidt, "lidt [rsp]", "ud2");
+program!(probe_lldt, "xor eax, eax", "lldt ax", "ud2");
+program!(probe_ltr, "xor eax, eax", "ltr ax", "ud2");
+program!(read_from_arg0, "mov eax, [rdi]", "syscall");
+program!(write_to_arg0, "mov dword ptr [rdi], 0", "syscall");
+
+/// An instruction that would reveal or modify privileged state if privilege were raised.
+pub fn privilege_probe() -> Probe {
+    Probe {
+        name: "cli",
+        code: probe_cli,
+        trap: Trap::Fault(UserFault::GeneralProtection),
+    }
+}
+
+/// Restricted CPU instructions, ports, and registers that must trap in ring 3.
+pub fn restricted_probes() -> &'static [Probe] {
+    const GP: Trap = Trap::Fault(UserFault::GeneralProtection);
+    &[
+        Probe {
+            name: "hlt",
+            code: probe_hlt,
+            trap: GP,
+        },
+        Probe {
+            name: "in al, 0x80",
+            code: probe_in_port,
+            trap: GP,
+        },
+        Probe {
+            name: "out 0x80, al",
+            code: probe_out_port,
+            trap: GP,
+        },
+        Probe {
+            name: "mov rax, cr0",
+            code: probe_cr0_read,
+            trap: GP,
+        },
+        Probe {
+            name: "mov rax, cr3",
+            code: probe_cr3_read,
+            trap: GP,
+        },
+        Probe {
+            name: "mov rax, dr0",
+            code: probe_dr0_read,
+            trap: GP,
+        },
+        Probe {
+            name: "mov dr0, rax",
+            code: probe_dr0_write,
+            trap: GP,
+        },
+        Probe {
+            name: "rdpmc",
+            code: probe_rdpmc,
+            trap: GP,
+        },
+        Probe {
+            name: "rdmsr",
+            code: probe_rdmsr,
+            trap: GP,
+        },
+        Probe {
+            name: "wrmsr",
+            code: probe_wrmsr,
+            trap: GP,
+        },
+        Probe {
+            name: "invd",
+            code: probe_invd,
+            trap: GP,
+        },
+        Probe {
+            name: "wbinvd",
+            code: probe_wbinvd,
+            trap: GP,
+        },
+        Probe {
+            name: "lgdt",
+            code: probe_lgdt,
+            trap: GP,
+        },
+        Probe {
+            name: "lidt",
+            code: probe_lidt,
+            trap: GP,
+        },
+        Probe {
+            name: "lldt",
+            code: probe_lldt,
+            trap: GP,
+        },
+        Probe {
+            name: "ltr",
+            code: probe_ltr,
+            trap: GP,
+        },
+    ]
+}
+
+/// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap (`RFLAGS.TF`).
+pub const PROBE_FLAGS_MASK: u64 = !(1 << 8);
+
+/// Writes a small program into `frame` that places `tag` in `edi` and invokes `syscall`.
+///
+/// # Safety
+/// `frame` must be a live RAM frame that no CPU is executing from.
+pub unsafe fn write_code_tag(frame: Frame, tag: u16) {
+    let [lo, hi] = tag.to_le_bytes();
+    // mov edi, imm32; syscall; nop
+    let code = u64::from_le_bytes([0xbf, lo, hi, 0, 0, 0x0f, 0x05, 0x90]);
+    // SAFETY: caller guarantees `frame` is live and idle.
+    unsafe { X86::window(frame).cast::<AtomicU64>().as_ref() }.store(code, SeqCst);
+}
+
+/// Checks that `trap` and `regs` came from the program written by [`write_code_tag`].
+pub fn check_code_tag(trap: Trap, regs: &Regs, tag: u16) {
+    assert_eq!(trap, Trap::Syscall { imm: 0 }, "unexpected trap");
+    assert_eq!(regs.rdi, u64::from(tag), "old code");
+}
+
+/// An address that belongs to the kernel, unreachable from any program.
+pub const KERNEL_ADDR: u64 = 0xffff_8001_0000_0000;
+
+/// Sets `rflags` to an arbitrary forged value.
+pub fn set_flags(regs: &mut Regs, flags: u64) {
+    regs.rflags = flags;
+}
+/// Any bit in `regs.rflags` outside those a program may set for itself.
+pub fn raised_flags(regs: &Regs) -> u64 {
+    regs.rflags & !USER_FLAGS
+}
+/// Sets the program counter to an arbitrary value (including a kernel address).
+pub fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.rip = pc;
+}
+/// Sets the first argument register.
+pub fn set_arg0(regs: &mut Regs, value: u64) {
+    regs.rdi = value;
 }
 
 program!(
@@ -264,4 +446,14 @@ pub fn skipped_parked() -> u64 {
 /// Drops only this CPU's translation for `range` (for the control row).
 pub fn flush_local_only(range: VaRange) {
     crate::cpu::spaces::flush_local_only(range);
+}
+/// Runs `f` with local interrupts masked, then restores them (tests that `Flush::wait` waits out
+/// a masked stretch without poisoning memory early).
+pub fn with_interrupts_masked<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: only used in the bare guest test on a short bounded closure.
+    unsafe { asm!("cli", options(nostack)) };
+    let out = f();
+    // SAFETY: restores interrupts after the closure finishes.
+    unsafe { asm!("sti; nop", options(nostack)) };
+    out
 }

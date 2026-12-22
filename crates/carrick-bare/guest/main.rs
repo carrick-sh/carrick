@@ -22,6 +22,8 @@ mod smp;
 mod support;
 #[cfg(target_os = "none")]
 mod switch;
+#[cfg(target_os = "none")]
+mod x86_probes;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use carrick_cpu_arm64 as leaf;
@@ -78,6 +80,16 @@ const TESTS: &[Test] = &[
     (
         "control_flush_tell_nobody",
         flush_parked::control_unparked_not_flushed,
+    ),
+    ("flush_waits_for_readers", flush_parked::waits_for_readers),
+    ("x86_selectors", x86_probes::selectors),
+    ("x86_last_word", x86_probes::last_word),
+    ("x86_local_table", x86_probes::local_table),
+    ("x86_step_over_syscall", x86_probes::step_over_syscall),
+    ("x86_flush_storm", x86_probes::flush_storm),
+    (
+        "x86_flush_waits_out_masked_section",
+        x86_probes::flush_waits_out_masked_section,
     ),
 ];
 

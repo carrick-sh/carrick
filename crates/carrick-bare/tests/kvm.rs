@@ -1,6 +1,6 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use carrick_bare::{End, assert_passed, passes, passes_with, run_with};
+use carrick_bare::{End, assert_passed, passes, passes_with, run, run_with};
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
 use std::{
@@ -61,6 +61,183 @@ fn copy_stops_at_a_hole() {
     for cpus in [1, 2, 4] {
         passes::<Kvm>(&elf, opts(), "copy_stops_at_a_hole", cpus, 5000);
     }
+}
+
+#[test]
+fn a_forged_frame_cannot_raise_privilege() {
+    let elf = guest();
+    for cpus in [1, 2, 4] {
+        passes::<Kvm>(
+            &elf,
+            opts(),
+            "a_forged_frame_cannot_raise_privilege",
+            cpus,
+            200,
+        );
+    }
+}
+
+#[test]
+fn stack_overflow_is_caught() {
+    let elf = guest();
+    let end = run::<Kvm>(&elf, opts(), "stack_overflow_is_caught", 1, 1);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.words.is_empty(), "unexpected panic words: {end}");
+    assert_eq!(end.crashes.len(), 1, "{end}");
+    let crash = &end.crashes[0];
+    assert_eq!(crash.cpu, CpuId(0), "{end}");
+    assert_eq!(crash.thread, 0xdead_beef_cafe_babe, "{end}");
+    assert_eq!(crash.why, "a kernel stack overflowed", "{end}");
+    let lowest = end.out[1];
+    let addr = crash.site[4];
+    assert!(
+        addr < lowest && lowest - addr <= 4096,
+        "fault address {addr:#x} not in guard page below {lowest:#x}: {end}"
+    );
+}
+
+#[test]
+fn user_access_before_any_space_is_refused() {
+    let elf = guest();
+    for cpus in [1, 2] {
+        passes::<Kvm>(
+            &elf,
+            opts(),
+            "user_access_before_any_space_is_refused",
+            cpus,
+            200,
+        );
+    }
+}
+
+#[test]
+fn null_write_before_any_space_faults() {
+    let elf = guest();
+    let end = run::<Kvm>(&elf, opts(), "null_write_before_any_space_faults", 1, 1);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.words.is_empty(), "unexpected panic words: {end}");
+    assert_eq!(end.crashes.len(), 1, "{end}");
+    let crash = &end.crashes[0];
+    assert_eq!(crash.why, "a fault in the kernel", "{end}");
+    assert_eq!(crash.site[4], 0, "{end}");
+}
+
+#[test]
+fn concurrent_map_stack_loses_no_table() {
+    let elf = guest();
+    passes::<Kvm>(&elf, opts(), "concurrent_map_stack_loses_no_table", 8, 200);
+}
+
+#[test]
+fn wake_reaches_the_target() {
+    let elf = guest();
+    for cpus in [2, 4] {
+        passes::<Kvm>(&elf, opts(), "wake_reaches_the_target", cpus, 2000);
+    }
+}
+
+#[test]
+fn idle_never_misses_a_wake() {
+    let elf = guest();
+    for cpus in [2, 4] {
+        passes::<Kvm>(&elf, opts(), "idle_never_misses_a_wake", cpus, 5000);
+    }
+}
+
+#[test]
+fn flush_never_late() {
+    let elf = guest();
+    for (cpus, rounds) in [(2, 1000), (4, 1000), (8, 500), (16, 200), (20, 100)] {
+        passes::<Kvm>(&elf, opts(), "flush_never_late", cpus, rounds);
+    }
+}
+
+#[test]
+fn control_flush_without_flush() {
+    let elf = guest();
+    let end = run::<Kvm>(&elf, opts(), "control_flush_without_flush", 4, 500);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(
+        end.crashes.is_empty(),
+        "expected panic words, not crash: {end}"
+    );
+    assert!(
+        end.words.contains("stale translation"),
+        "control did not catch stale translation: {end}"
+    );
+}
+
+#[test]
+fn space_switch_drops_old_mapping() {
+    let elf = guest();
+    for cpus in [1, 2, 4] {
+        passes::<Kvm>(&elf, opts(), "space_switch_drops_old_mapping", cpus, 2000);
+    }
+}
+
+#[test]
+fn rewritten_code_runs_new() {
+    let elf = guest();
+    for cpus in [1, 2, 4] {
+        passes::<Kvm>(&elf, opts(), "rewritten_code_runs_new", cpus, 500);
+    }
+}
+
+/// x86-64 has coherent instruction caches, so omitting `publish_code` still executes new code.
+#[test]
+fn control_code_without_publish() {
+    let elf = guest();
+    for cpus in [1, 2, 4] {
+        passes::<Kvm>(&elf, opts(), "control_code_without_publish", cpus, 500);
+    }
+}
+
+#[test]
+fn flush_waits_for_readers() {
+    let elf = guest();
+    for (cpus, rounds) in [(4, 4000), (8, 1000), (16, 400), (20, 200)] {
+        let end = passes::<Kvm>(&elf, opts(), "flush_waits_for_readers", cpus, rounds);
+        assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
+    }
+}
+
+#[test]
+fn x86_selectors() {
+    passes::<Kvm>(&guest(), opts(), "x86_selectors", 1, 1);
+}
+
+#[test]
+fn x86_last_word() {
+    passes::<Kvm>(&guest(), opts(), "x86_last_word", 1, 1);
+}
+
+#[test]
+fn x86_local_table() {
+    passes::<Kvm>(&guest(), opts(), "x86_local_table", 1, 1);
+}
+
+#[test]
+fn x86_step_over_syscall() {
+    passes::<Kvm>(&guest(), opts(), "x86_step_over_syscall", 1, 1000);
+}
+
+#[test]
+fn x86_flush_storm() {
+    let elf = guest();
+    for (cpus, rounds) in [(4, 1000), (12, 300), (20, 150)] {
+        passes::<Kvm>(&elf, opts(), "x86_flush_storm", cpus, rounds);
+    }
+}
+
+#[test]
+fn x86_flush_waits_out_masked_section() {
+    passes::<Kvm>(
+        &guest(),
+        opts(),
+        "x86_flush_waits_out_masked_section",
+        4,
+        200,
+    );
 }
 
 fn pin(core: usize) {
@@ -140,7 +317,8 @@ fn a_parked_cpu_is_flushed() {
         assert!(end.words.is_empty(), "{end}");
         assert!(end.crashes.is_empty(), "{end}");
         assert_eq!(end.out[0], 0);
-        assert_eq!(end.done, 0);
+        assert!(end.done.iter().all(|&d| d == 0), "{end}");
+        println!("a_parked_cpu_is_flushed: SKIPPED (host does not advertise FLUSHES_PARKED)");
         return;
     }
     assert_passed("a_parked_cpu_is_flushed", 2, rounds, &end);
@@ -168,7 +346,10 @@ fn control_parked_cpu_not_flushed() {
         assert!(end.words.is_empty(), "{end}");
         assert!(end.crashes.is_empty(), "{end}");
         assert_eq!(end.out[0], 0);
-        assert_eq!(end.done, 0);
+        assert!(end.done.iter().all(|&d| d == 0), "{end}");
+        println!(
+            "control_parked_cpu_not_flushed: SKIPPED (host does not advertise FLUSHES_PARKED)"
+        );
         return;
     }
     assert_passed("control_parked_cpu_not_flushed", 2, rounds, &end);
@@ -180,17 +361,6 @@ fn control_parked_cpu_not_flushed() {
     assert!(reads > 0, "reader never ran");
     assert_eq!(skipped, 0, "control must not ask KVM to flush");
     assert!(late > 0, "control saw 0 stale reads; test is blind");
-}
-
-#[test]
-fn flush_never_late() {
-    let rounds = 2000;
-    let end = passes_pinned("flush_never_late", rounds);
-    let [ran, late, reads, skipped, ..] = end.out;
-    println!("flush_never_late: rounds={ran} late={late} reads={reads} skipped={skipped}");
-    assert_eq!(ran, u64::from(rounds));
-    assert!(reads > 0, "reader never ran");
-    assert_eq!(late, 0, "saw {late} stale reads after flush");
 }
 
 #[test]

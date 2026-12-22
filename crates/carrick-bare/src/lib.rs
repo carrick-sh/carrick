@@ -67,4 +67,11 @@ pub const TESTS: &[&str] = &[
     "a_parked_cpu_is_flushed",
     "control_parked_cpu_not_flushed",
     "control_flush_tell_nobody",
+    "flush_waits_for_readers",
+    "x86_selectors",
+    "x86_last_word",
+    "x86_local_table",
+    "x86_step_over_syscall",
+    "x86_flush_storm",
+    "x86_flush_waits_out_masked_section",
 ];

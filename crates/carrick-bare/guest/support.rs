@@ -216,16 +216,6 @@ impl Space {
         )
         .wait();
     }
-    #[cfg(target_arch = "x86_64")]
-    pub fn table(&self) -> Frame {
-        self.table
-    }
-    #[cfg(target_arch = "x86_64")]
-    pub fn from_table(table: Frame) -> Space {
-        // SAFETY: CPU 0 built this table before publishing its frame number.
-        let root = unsafe { A::new_root(table) };
-        Space { root, table }
-    }
     /// Puts code at `at`, `times` over, where programs may run it and not write it. Returns the
     /// address after it, where more can follow.
     pub fn map_code(&self, at: u64, code: &[u8], times: u64) -> u64 {
@@ -257,6 +247,18 @@ impl Space {
 }
 pub fn user(at: u64) -> UserVa {
     UserVa::new(at).expect("a program's address")
+}
+
+/// Runs user code until a non-`Pending` trap arrives (boot leaves `CpuHead::HOST` set on x86-64).
+pub fn enter_user(regs: &mut Regs) -> Trap {
+    loop {
+        match A::enter_user(regs) {
+            Trap::Pending => {
+                A::cpu().pending.swap(0, SeqCst);
+            }
+            other => return other,
+        }
+    }
 }
 
 #[panic_handler]

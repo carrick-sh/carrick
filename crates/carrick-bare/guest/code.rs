@@ -57,7 +57,7 @@ fn run(cx: &Cx, round: u32) {
         unsafe { &*(SPACE.load(SeqCst) as *const Space) }.activate();
     }
     let mut regs = Regs::start(user(AT), user(SP));
-    let trap = A::enter_user(&mut regs);
+    let trap = enter_user(&mut regs);
     programs::check_code_tag(trap, &regs, round as u16);
     cx.record_done(round);
     RAN.fetch_add(1, SeqCst);

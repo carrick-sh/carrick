@@ -1,11 +1,10 @@
-//! A flush skips a CPU that the host has parked, and asks the hypervisor to flush it before it runs
-//! again. The control asks nobody, so the reader sees the old page.
+//! Flush tests: parked-CPU skipping (x86-64 KVM) and two-page poison checking (every CPU).
 use crate::support::*;
+use carrick_arch::*;
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use super::*;
-    use carrick_arch::*;
 
     const CODE: u64 = 0x40_0000;
     const WINDOW: u64 = 0x40_1000;
@@ -19,7 +18,7 @@ mod imp {
         execute: false,
     };
 
-    static TABLE: AtomicU64 = AtomicU64::new(0);
+    static SPACE: AtomicU64 = AtomicU64::new(0);
     static READER_READY: AtomicU64 = AtomicU64::new(0);
     static READER_DONE: AtomicU64 = AtomicU64::new(0);
 
@@ -48,7 +47,12 @@ mod imp {
             space.map_code(CODE, programs::flush_reader(), 1);
             space.map(WINDOW, frames[0], READ_ONLY);
             space.map(STATUS, status, DATA);
-            TABLE.store(space.table().0, Release);
+            let shared = new_bytes(size_of::<Space>()).cast::<Space>();
+            // SAFETY: fresh memory of its own, which nobody frees.
+            unsafe { shared.write(space) };
+            // SAFETY: just initialized and lives forever.
+            let space = unsafe { &*shared };
+            SPACE.store(shared as u64, Release);
             while READER_READY.load(Acquire) == 0 {
                 core::hint::spin_loop();
             }
@@ -97,12 +101,16 @@ mod imp {
                 programs::skipped_parked().saturating_sub(before_skipped),
                 Relaxed,
             );
-            cx.shared.done.store(rounds as u32, Release);
+            cx.record_done(rounds as u32);
         } else if cx.cpu == CpuId(1) {
-            while TABLE.load(Acquire) == 0 {
+            let space = loop {
+                let addr = SPACE.load(Acquire);
+                if addr != 0 {
+                    // SAFETY: CPU 0 initialized `Space` before publishing `SPACE`.
+                    break unsafe { &*(addr as *const Space) };
+                }
                 core::hint::spin_loop();
-            }
-            let space = Space::from_table(Frame(TABLE.load(Acquire)));
+            };
             space.activate();
             let mut regs = Regs::start(user(CODE), user(0));
             regs.rdi = WINDOW;
@@ -119,6 +127,9 @@ mod imp {
                 }
             }
             READER_DONE.store(1, Release);
+            cx.record_done(cx.rounds());
+        } else {
+            cx.record_done(cx.rounds());
         }
     }
 }
@@ -137,16 +148,132 @@ pub fn control_not_flushed(cx: &mut Cx) {
     let _ = cx;
 }
 
-pub fn unparked_flushed(cx: &mut Cx) {
-    #[cfg(target_arch = "x86_64")]
-    imp::run(cx, false, true);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = cx;
-}
-
 pub fn control_unparked_not_flushed(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::run(cx, false, false);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
+}
+
+const WAIT_VA_FIRST: u64 = 0x52_0000_0000;
+const WAIT_VA_SECOND: u64 = 0x52_0000_1000;
+const GOOD_BYTE: u8 = 0x55;
+const GOOD_WORD: u64 = 0x5555_5555_5555_5555;
+const POISON_WORD: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+const FIRST_WORD: u64 = 0x1111_1111_1111_1111;
+const RO: Rights = Rights {
+    write: false,
+    execute: false,
+};
+
+static WAIT_SPACE: AtomicU64 = AtomicU64::new(0);
+static WAIT_READY: AtomicU32 = AtomicU32::new(0);
+static WAIT_STOP: AtomicU32 = AtomicU32::new(0);
+static WAIT_READERS_DONE: AtomicU32 = AtomicU32::new(0);
+
+fn fill_frame(frame: Frame, word: u64) {
+    // SAFETY: frame holds PAGE bytes and all accesses here are atomic u64 words.
+    let words = unsafe { A::window(frame).cast::<[AtomicU64; PAGE / 8]>().as_ref() };
+    for slot in words {
+        slot.store(word, Relaxed);
+    }
+    core::sync::atomic::fence(Release);
+}
+
+/// Peers copy two contiguous pages in a loop while CPU 0 unmaps the second page, flushes, and
+/// immediately poisons the unmapped frame. Catches a `Flush::wait` that returns before every reader
+/// has dropped the old translation (#4422 P0.5).
+pub fn waits_for_readers(cx: &mut Cx) {
+    assert!(
+        cx.cpus >= 2,
+        "flush_waits_for_readers needs at least 2 CPUs"
+    );
+    let rounds = cx.rounds();
+    if cx.cpu == FIRST {
+        let space = Space::new();
+        let first = new_frame();
+        let frames = [new_frame(), new_frame()];
+        fill_frame(first, FIRST_WORD);
+        fill_frame(frames[0], GOOD_WORD);
+        fill_frame(frames[1], GOOD_WORD);
+        space.map(WAIT_VA_FIRST, first, RO);
+        space.map(WAIT_VA_SECOND, frames[0], RO);
+        let pte = space.entry(user(WAIT_VA_SECOND));
+        let shared = new_bytes(size_of::<Space>()).cast::<Space>();
+        // SAFETY: fresh memory of its own, which nobody frees.
+        unsafe { shared.write(space) };
+        // SAFETY: just initialized and lives forever.
+        let space = unsafe { &*shared };
+        WAIT_SPACE.store(shared as u64, Release);
+        space.activate();
+        while WAIT_READY.load(Acquire) < cx.cpus - 1 {
+            core::hint::spin_loop();
+        }
+        let range = VaRange {
+            start: user(WAIT_VA_SECOND),
+            pages: 1,
+        };
+        for round in 0..rounds {
+            let old = frames[(round & 1) as usize];
+            let new = frames[((round + 1) & 1) as usize];
+            fill_frame(new, GOOD_WORD);
+            pte.store(Pte::encode(Entry::Absent), Release);
+            A::flush(space.root(), range).wait();
+            // Poison immediately after `wait()` returns: any reader still using a stale TLB entry
+            // for `old` sees `0xaa` instead of `0x55`.
+            fill_frame(old, POISON_WORD);
+            pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            cx.shared.out[0].store(u64::from(round + 1), Relaxed);
+        }
+        WAIT_STOP.store(1, Release);
+        while WAIT_READERS_DONE.load(Acquire) < cx.cpus - 1 {
+            core::hint::spin_loop();
+        }
+        cx.record_done(rounds);
+    } else {
+        let space = loop {
+            let addr = WAIT_SPACE.load(Acquire);
+            if addr != 0 {
+                // SAFETY: CPU 0 initialized `Space` before publishing `WAIT_SPACE`.
+                break unsafe { &*(addr as *const Space) };
+            }
+            core::hint::spin_loop();
+        };
+        space.activate();
+        // Heap buffer avoids putting 2 * PAGE on the kernel stack (rule STACK).
+        let buf = new_bytes(2 * PAGE);
+        // SAFETY: `buf` is uniquely owned by this CPU and lives forever.
+        let words = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u64>(), 2 * PAGE / 8) };
+        let mut full_reads = 0u64;
+        WAIT_READY.fetch_add(1, AcqRel);
+        while WAIT_STOP.load(Acquire) == 0 {
+            // SAFETY: `WAIT_VA_FIRST..WAIT_VA_FIRST + 2 * PAGE` is in the user half, and `buf` is
+            // valid kernel memory of length `2 * PAGE`.
+            let left = unsafe { A::copy_user(buf, WAIT_VA_FIRST as *const u8, 2 * PAGE) };
+            let copied = 2 * PAGE - left;
+            if copied > PAGE {
+                full_reads += 1;
+                let end = copied / 8;
+                for (i, &word) in words[PAGE / 8..end].iter().enumerate() {
+                    assert_eq!(
+                        word, GOOD_WORD,
+                        "cpu {}: saw stale word {word:#x} at page-2 word {i} (left={left})",
+                        cx.cpu.0
+                    );
+                }
+                if copied & 7 != 0 {
+                    // SAFETY: `copied - 1` is strictly below `2 * PAGE`.
+                    let byte = unsafe { buf.add(copied - 1).read() };
+                    assert_eq!(
+                        byte, GOOD_BYTE,
+                        "cpu {}: saw stale byte {byte:#x} at page-2 end (left={left})",
+                        cx.cpu.0
+                    );
+                }
+            }
+        }
+        cx.shared.out[1].fetch_add(full_reads, Relaxed);
+        cx.record_done(rounds);
+        WAIT_READERS_DONE.fetch_add(1, AcqRel);
+    }
 }
