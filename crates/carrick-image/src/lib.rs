@@ -1843,6 +1843,63 @@ mod tests {
         }
     }
 
+    /// Removing an image by its name or image id deletes its whole directory. A
+    /// damaged entry of another image in there must not go with it.
+    #[test]
+    fn removing_an_image_keeps_the_damaged_entries_inside_it() {
+        // Whether the image itself is damaged, what is in its directory, and
+        // whether that stops the removal.
+        type Nest = fn(&Path);
+        let torn: Nest = |dir| std::fs::write(dir.join("carrick-image.json"), b"{").unwrap();
+        let unmounted: Nest = |dir| {
+            std::fs::remove_dir_all(dir).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/carrick", dir).unwrap();
+        };
+        let platform = "__platform__linux_riscv64";
+        let cases = [
+            (false, "nested/1", torn, true),
+            (false, "nested", unmounted, true),
+            (true, "nested/1", torn, true),
+            (true, "nested", unmounted, true),
+            // The image's own files for another platform.
+            (false, platform, torn, false),
+            (false, platform, unmounted, true),
+            (true, platform, torn, false),
+        ];
+        for (index, (damaged, inside, nest, refused)) in cases.into_iter().enumerate() {
+            for spec in ["app:1", "aaaaaa"] {
+                // Only a readable image has an image id.
+                if damaged && spec != "app:1" {
+                    continue;
+                }
+                let what = format!("case {index}, {inside}, {spec}");
+                let tmp = tempfile::TempDir::new().unwrap();
+                let store = ImageStore::new(tmp.path());
+                fake_image(&store, "app:1", "sha256:aaaaaa", &[("sha256:0a", 10)]);
+                std::fs::write(store.blob_path("sha256:0b").unwrap(), b"nested").unwrap();
+                let app = store.image_dir(&ImageReference::parse("app:1").unwrap());
+                let nested = app.join(inside);
+                std::fs::create_dir_all(&nested).unwrap();
+                nest(&nested);
+                if damaged {
+                    torn(&app);
+                }
+                let before = tree(tmp.path());
+
+                let removed = store.remove_image_by_spec(spec);
+                assert_eq!(removed.is_err(), refused, "{what}: {removed:?}");
+                if refused {
+                    assert_eq!(tree(tmp.path()), before, "{what}");
+                    let err = removed.unwrap_err().to_string();
+                    assert!(err.contains(nested.to_str().unwrap()), "{what}: {err}");
+                    assert!(store.gc_blobs().is_err(), "{what}");
+                } else {
+                    assert!(!app.exists(), "{what}");
+                }
+            }
+        }
+    }
+
     /// A pull stores its layers before its summary. Cleanup must not delete a
     /// layer that arrives after it began to read the entries.
     #[test]
