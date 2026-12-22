@@ -6985,8 +6985,9 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// Serve a native-owned thread's `ServiceOperation::HostFile` ticket under
     /// this carrier's capability and live descendant byte-source custody:
     /// verifies `capability == expected_capability` AND the carrier's
-    /// registered run `ExecCapabilityId`, authenticates descendant source
-    /// custody under the child's sealed incarnation before invoking `serve`,
+    /// registered run `ExecCapabilityId`, authenticates the live address space
+    /// a descendant runs in (its own, or the run root's under `vfork`) and its
+    /// source custody before invoking `serve`,
     /// and retains any returned private-mapping byte source linearly.
     ///
     /// External crates cannot directly borrow `&mut ForkHostBackingCustody`
@@ -7032,9 +7033,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
                 if !is_descendant {
                     return None;
                 }
-                stock.with_live_child_sources(owner, |sources| {
-                    edit(sources);
-                })
+                stock.with_live_sources(owner, edit)
             },
             |(), request, record, executable| serve(request, record, executable),
         )

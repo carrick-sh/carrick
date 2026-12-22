@@ -3205,6 +3205,26 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Some(f(sources))
     }
 
+    /// Run `edit` on the host byte sources of the live address space `owner`
+    /// names. `None`: no live address space has that identity. `Some` without
+    /// a call: the run root's, whose sources its carrier keeps outside this
+    /// stock; a `vfork` child runs in it until it execs or exits.
+    pub fn with_live_sources(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        edit: &mut dyn FnMut(&mut ForkHostBackingCustody),
+    ) -> Option<()>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
+        if let Some(root) = self.live_child_root(owner) {
+            return self.with_live_child_sources(owner, root, edit);
+        }
+        self.registered_root_owner(owner.mm())
+            .is_some_and(|(registered, _)| registered == owner)
+            .then_some(())
+    }
+
     /// The one entry point to read a committed child's custody row from a
     /// stock-minted [`ChildIncarnation`]. Every custody action on a child
     /// (retire, exec, borrowed-exec settlement, vfork lending, inherited
