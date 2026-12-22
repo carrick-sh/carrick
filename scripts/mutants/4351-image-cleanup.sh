@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# #4351: image cleanup must never delete layers of an image it cannot read, nor
-# delete anything through a link.
+# #4351: image cleanup must never delete layers of an image it cannot read, and
+# removing a damaged entry must never delete a link, nor anything through one.
 # Break the fix one line at a time; each named witness must fail.
 # Usage: scripts/mutants/4351-image-cleanup.sh  (Linux, from a clean checkout)
 set -euo pipefail
@@ -8,13 +8,18 @@ cd "$(git rev-parse --show-toplevel)"
 entries=crates/carrick-image/src/entries.rs
 held=crates/carrick-image/src/held_dir.rs
 commands=crates/carrick-cli/src/commands.rs
+lifecycle=crates/carrick-cli/src/lifecycle.rs
+handlers=crates/carrick-cli/src/serve/handlers.rs
+files=("$entries" "$held" "$commands" "$lifecycle" "$handlers")
 logs=${LOG_DIR:-$(mktemp -d)}
-git diff --quiet HEAD -- "$entries" "$held" "$commands" || { echo "commit first"; exit 2; }
-trap 'git restore --worktree -- "$entries" "$held" "$commands"' EXIT
+git diff --quiet HEAD -- "${files[@]}" || { echo "commit first"; exit 2; }
+trap 'git restore --worktree -- "${files[@]}"' EXIT
 status=0
 image=(cargo test --locked -q -p carrick-image --lib --)
 cli=(cargo test --locked -q -p carrick-cli --no-default-features
     --features syscall-shim,platform-linux --test cli --)
+api=(cargo test --locked -q -p carrick-cli --no-default-features
+    --features syscall-shim,platform-linux --bin carrick --)
 
 mutant() { # name, file, old text, new text, witness, command...
     local name=$1 file=$2 old=$3 new=$4 witness=$5 rc=0
@@ -54,18 +59,19 @@ mutant M5 "$entries" 'blobs.extend(optional_blob_name(&manifest_path, &manifest.
     "$platforms" "${image[@]}"
 mutant M6 "$entries" 'blobs.extend(optional_blob_name(&summary_path, digest)?);' 'let _ = digest;' \
     "$platforms" "${image[@]}"
-mutant M7 "$entries" 'remove_entry_files(&parent, name, &dir)?;' \
-    'let _ = (parent, name, dir); std::fs::remove_dir_all(&entry_dir)?;' "$broken" "${image[@]}"
+mutant M7 "$entries" 'RemovableEntry::find(self.root(), &entry.dir)?.remove()?;' \
+    'RemovableEntry::find(self.root(), &entry.dir)?; std::fs::remove_dir_all(&entry.dir)?;' \
+    "$broken" "${image[@]}"
 mutant M8 "$entries" 'listing.broken.push(entry);' 'drop(entry);' "$broken" "${image[@]}"
 mutant M9 "$commands" 'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) => {' \
     'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) if false => {' "$stops" "${cli[@]}"
 mutant M10 "$commands" 'eprintln!("Warning: {:#}", crate::lifecycle::explain_cleanup(skipped));' \
     'drop(skipped);' "$stops" "${cli[@]}"
-links=removing_a_broken_entry_never_deletes_through_a_link
+links=a_broken_entry_at_or_behind_a_link_is_not_removed
+nested=removing_a_broken_entry_keeps_what_is_nested_in_it
 mutant M11 "$held" 'name.0, OFlags::NOFOLLOW)' 'name.0, OFlags::empty())' "$links" "${image[@]}"
-mutant M12 "$entries" 'if let Some(image) = behind.images.first() {' \
-    'if let Some(image) = behind.images.first().filter(|_| false) {' \
-    a_link_that_also_leads_to_an_image_is_not_removed "${image[@]}"
+mutant M12 "$entries" 'Some(FileType::Symlink) => return Err(NotRemovable::Link(dir.join(file))),' \
+    'Some(FileType::Symlink) => files.push(name),' "$nested" "${image[@]}"
 mutant M13 "$entries" 'layer_blob_name(&summary_path, &layer.digest)?);' \
     'optional_blob_name(&summary_path, &layer.digest)?.unwrap_or(BlobName::new("")));' \
     "$unread" "${image[@]}"
@@ -74,6 +80,12 @@ mutant M14 "$entries" 'let pool = self.pool_blobs()?;
     'let used = UsedBlobs::from_scan(self.scan());
         let pool = self.pool_blobs()?;' \
     gc_keeps_a_blob_stored_while_it_reads_the_entries "${image[@]}"
-mutant M15 "$entries" 'dir != removed && !kept.contains(&real_place(dir))' 'dir != removed' \
-    removing_a_link_names_the_damaged_entries_that_go_with_it "${image[@]}"
+mutant M15 "$entries" 'None | Some(FileType::Directory) => {}' \
+    'None => {} Some(FileType::Directory) => files.push(name),' "$nested" "${image[@]}"
+mutant M16 "$commands" 'stopped = true;' '' a_refused_removal_runs_no_cleanup "${cli[@]}"
+mutant M17 "$lifecycle" 'Some(link @ NotRemovable::Link(_)) => link.to_string(),' \
+    'Some(NotRemovable::Link(_)) => "remove it with `carrick rmi <id>`.".into(),' \
+    rmi_refuses_a_link_to_an_unmounted_disk "${cli[@]}"
+mutant M18 "$handlers" 'Err(e @ carrick_image::NotRemovable::Link(_)) => (409, error_json(&e.to_string())),' '' \
+    deleting_a_link_to_an_unmounted_disk_is_a_conflict "${api[@]}"
 exit "$status"

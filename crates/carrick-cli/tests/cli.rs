@@ -1069,42 +1069,6 @@ fn a_damaged_image_stops_layer_cleanup_until_it_is_removed() {
         .stderr(contains(torn_path).not());
 }
 
-/// Removing a link that hides several damaged entries says which ones went.
-#[test]
-fn rmi_names_the_damaged_images_that_go_with_a_link() {
-    let home = tempfile::tempdir().unwrap();
-    let disk = tempfile::tempdir().unwrap();
-    let library = home.path().join("images/docker.io/library");
-    std::fs::create_dir_all(&library).unwrap();
-    for tag in ["1", "2"] {
-        std::fs::create_dir(disk.path().join(tag)).unwrap();
-        std::fs::write(disk.path().join(tag).join("config.json"), b"{}").unwrap();
-    }
-    std::os::unix::fs::symlink(disk.path(), library.join("disk")).unwrap();
-    let carrick = |args: &[&str]| {
-        let mut command = command();
-        command.env("CARRICK_HOME", home.path()).args(args);
-        command.assert().success()
-    };
-    let listed = carrick(&["images"]);
-    let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
-    let first = library.join("disk/1");
-    let id = stderr
-        .lines()
-        .find(|line| line.contains(first.to_str().unwrap()))
-        .and_then(|line| line.trim().split(':').next())
-        .unwrap()
-        .to_owned();
-    carrick(&["rmi", &id]).stdout(
-        contains(format!("Untagged: {id}\n"))
-            .and(contains(library.join("disk/2").to_str().unwrap()))
-            .and(contains("behind the same link")),
-    );
-    assert!(disk.path().join("1/config.json").exists());
-    assert!(disk.path().join("2/config.json").exists());
-    carrick(&["images"]).stderr(contains("cannot be listed").not());
-}
-
 /// A stored image on a disk that is not mounted. `prune` names the entry, and
 /// `rmi` on that id must not take the link out of the store: cleanup would then
 /// delete the layers of every image on the disk.
@@ -1131,7 +1095,10 @@ fn rmi_refuses_a_link_to_an_unmounted_disk() {
         let link_path = link.to_str().unwrap();
         let kept = || link.is_symlink() && home.path().join("blobs/sha256/0a").exists();
 
-        let pruned = carrick(&["prune"]).code(1);
+        // Nothing suggests the command that would refuse this entry.
+        let advice = || contains("Mount or restore").and(contains("carrick rmi").not());
+        carrick(&["images"]).success().stderr(advice());
+        let pruned = carrick(&["prune"]).code(1).stderr(advice());
         let stderr = String::from_utf8(pruned.get_output().stderr.clone()).unwrap();
         let id = stderr
             .lines()
@@ -1141,10 +1108,12 @@ fn rmi_refuses_a_link_to_an_unmounted_disk() {
             .to_owned();
         let removed = carrick(&["rmi", &id]);
         assert!(kept(), "{place}: {:?}", removed.get_output());
-        removed
-            .code(1)
-            .stdout("")
-            .stderr(contains(link_path).and(contains("no layers were deleted").not()));
+        removed.code(1).stdout("").stderr(
+            contains(link_path)
+                .and(contains("Mount or restore"))
+                .and(contains("the next cleanup deletes the layers"))
+                .and(contains("no layers were deleted").not()),
+        );
         carrick(&["prune"]).code(1);
         assert!(kept(), "{place}");
 
@@ -1154,4 +1123,53 @@ fn rmi_refuses_a_link_to_an_unmounted_disk() {
         carrick(&["images"]).success().stdout(contains("disk"));
         assert!(kept(), "{place}");
     }
+}
+
+/// Cleanup could run here, since every entry's digests are known, but a refused
+/// removal must not start one. The advice tells the two kinds of entry apart.
+#[test]
+fn a_refused_removal_runs_no_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let carrick = |args: &[&str]| {
+        let mut command = command();
+        command.env("CARRICK_HOME", home.path()).args(args);
+        command.assert()
+    };
+    // Both images have a name that does not parse; one is on another disk.
+    let [real, linked] = [("real", "0a"), ("linked", "0b")].map(|(name, blob)| {
+        let dir = store_image(home.path(), name, blob);
+        let path = dir.join("carrick-image.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stored = format!("docker.io/library/{name}:1");
+        std::fs::write(&path, text.replace(&stored, "Not A Name")).unwrap();
+        dir
+    });
+    std::fs::rename(&linked, disk.path().join("1")).unwrap();
+    std::os::unix::fs::symlink(disk.path().join("1"), &linked).unwrap();
+    std::fs::write(home.path().join("blobs/sha256/0c"), b"unused").unwrap();
+    let blob = |name: &str| home.path().join("blobs/sha256").join(name).exists();
+
+    let listed = carrick(&["images"]).success();
+    let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
+    let id = |dir: &std::path::Path| {
+        let line = stderr.lines().find(|l| l.contains(dir.to_str().unwrap()));
+        line.unwrap().trim().split(':').next().unwrap().to_owned()
+    };
+    let (real_id, linked_id) = (id(&real), id(&linked));
+    assert!(stderr.contains(&format!("To fix {real_id}: pull or load")));
+    assert!(stderr.contains(&format!(
+        "To fix {linked_id}: {} is a link",
+        linked.display()
+    )));
+
+    carrick(&["rmi", &linked_id])
+        .code(1)
+        .stdout("")
+        .stderr(contains(linked.to_str().unwrap()));
+    assert!(linked.is_symlink() && disk.path().join("1/carrick-image.json").exists());
+    assert!(blob("0a") && blob("0b") && blob("0c"));
+
+    carrick(&["rmi", &real_id]).success();
+    assert!(!blob("0a") && blob("0b") && !blob("0c"));
 }

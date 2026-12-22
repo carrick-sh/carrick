@@ -1296,18 +1296,38 @@ pub(crate) fn system_prune(store: &carrick_image::ImageStore) -> anyhow::Result<
     cleanup.map(|_| ())
 }
 
-/// Why a cleanup stopped, with what to do about the entry that prevented it.
+/// Why a cleanup stopped, with what to do about the entries that prevented it.
 pub(crate) fn explain_cleanup(err: carrick_image::CleanupError) -> anyhow::Error {
-    match err {
-        carrick_image::CleanupError::Unreadable(_) => {
-            anyhow::anyhow!("{err}\n{BROKEN_IMAGE_ADVICE}")
+    match &err {
+        carrick_image::CleanupError::Unreadable(unreadable) => {
+            anyhow::anyhow!("{err}\n{}", broken_image_advice(unreadable.entries()))
         }
         carrick_image::CleanupError::Blob { .. } => err.into(),
     }
 }
 
-const BROKEN_IMAGE_ADVICE: &str = "If a pull or load of such an image is still running, let it \
-    finish. Otherwise pull or load the image again, or remove it with `carrick rmi <id>`.";
+/// What to do about each stored entry that cannot be read. It names
+/// `carrick rmi` only for the entries which that would remove.
+fn broken_image_advice(broken: &[carrick_image::BrokenEntry]) -> String {
+    use carrick_image::NotRemovable;
+    let mut fixes: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+    for entry in broken {
+        let fix = match &entry.not_removable {
+            None => "pull or load the image again, or remove it with `carrick rmi <id>`.".into(),
+            Some(link @ NotRemovable::Link(_)) => link.to_string(),
+            Some(NotRemovable::Io(err)) => {
+                format!("make its directory accessible; `carrick rmi` fails with: {err}")
+            }
+        };
+        fixes.entry(fix).or_default().push(&entry.id);
+    }
+    let mut advice =
+        String::from("If a pull or load of such an image is still running, let it finish.");
+    for (fix, ids) in fixes {
+        advice.push_str(&format!("\nTo fix {}: {fix}", ids.join(", ")));
+    }
+    advice
+}
 
 /// Report on stderr the stored entries a listing has to leave out.
 pub(crate) fn warn_broken_images(broken: &[carrick_image::BrokenEntry]) {
@@ -1318,7 +1338,7 @@ pub(crate) fn warn_broken_images(broken: &[carrick_image::BrokenEntry]) {
     for entry in broken {
         eprintln!("  {entry}");
     }
-    eprintln!("{BROKEN_IMAGE_ADVICE}");
+    eprintln!("{}", broken_image_advice(broken));
 }
 
 /// Recursively sum the byte sizes of regular files under `path`.

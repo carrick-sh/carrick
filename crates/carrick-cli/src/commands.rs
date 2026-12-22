@@ -447,27 +447,25 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Rmi { images } => {
             let mut had_err = false;
+            let mut stopped = false;
             for spec in &images {
                 match store.remove_image_by_spec(spec) {
-                    Ok(Some(removed)) => {
-                        println!("Untagged: {}", removed.name);
-                        for entry in removed.also {
-                            println!(
-                                "Untagged: {} ({}, behind the same link)",
-                                entry.id,
-                                entry.dir.display()
-                            );
-                        }
-                    }
+                    Ok(Some(name)) => println!("Untagged: {name}"),
                     Ok(None) => {
                         eprintln!("Error: no such image: {spec}");
                         had_err = true;
                     }
                     Err(e) => {
+                        stopped = true;
                         eprintln!("Error: {spec}: {e}");
                         had_err = true;
                     }
                 }
+            }
+            // An image that could not be removed is still in the store, whole or
+            // in part, so this is no time to delete layers.
+            if stopped {
+                bail!("one or more images failed to be removed");
             }
             // The named images are gone by now. A cleanup that was skipped is
             // only a warning; a layer that could not be deleted fails the

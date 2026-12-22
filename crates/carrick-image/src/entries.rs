@@ -16,8 +16,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use oci_client::manifest::OciImageManifest;
+use rustix::fs::FileType;
 
-use crate::held_dir::{self, ChildName, HeldDir, Resolved};
+use crate::held_dir::{self, ChildName, Resolved};
 use crate::{ImageInfo, ImageReference, ImageStore, OciBootstrapError, PullSummary, sha256_digest};
 
 const SUMMARY: &str = "carrick-image.json";
@@ -49,6 +50,23 @@ pub enum EntryFault {
     },
 }
 
+/// Why a stored entry cannot be removed by its [`BrokenEntry::id`].
+///
+/// A link is never removed. What it leads to may be a disk that is not mounted,
+/// and the images there cannot be told from images that do not exist: with the
+/// link gone, cleanup would delete their layers.
+#[derive(Debug, ::thiserror::Error)]
+pub enum NotRemovable {
+    #[error(
+        "{} is a link, and links are not removed. Mount or restore what it points to. If you \
+         delete the link yourself, the next cleanup deletes the layers of any images it held.",
+        .0.display()
+    )]
+    Link(PathBuf),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
 /// A stored entry that cannot be listed as an image.
 #[derive(Debug)]
 pub struct BrokenEntry {
@@ -58,21 +76,14 @@ pub struct BrokenEntry {
     pub id: String,
     pub dir: PathBuf,
     pub fault: EntryFault,
+    /// Why removing it by `id` would be refused, if it would be.
+    pub not_removable: Option<NotRemovable>,
 }
 
 impl fmt::Display for BrokenEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.id, self.fault)
     }
-}
-
-/// What [`ImageStore::remove_image_by_spec`] removed.
-#[derive(Debug)]
-pub struct RemovedImage {
-    /// The reference or the id it was removed by.
-    pub name: String,
-    /// Other damaged entries that were behind the link that was removed.
-    pub also: Vec<BrokenEntry>,
 }
 
 /// Everything in the store: the images, and the entries that could not be
@@ -322,67 +333,46 @@ fn read_entry_blobs(dir: &Path) -> Result<(PullSummary, Vec<BlobName>), EntryFau
     Ok((summary, blobs))
 }
 
-/// Delete the store's own files in `dir`, then `dir` itself (`name` in
-/// `parent`) unless something else is in it.
-fn remove_entry_files(parent: &HeldDir, name: ChildName<'_>, dir: &HeldDir) -> std::io::Result<()> {
-    // The summary goes last, so that a removal cut short leaves an entry that
-    // still says what it can.
-    for file in [CONFIG, MANIFEST, SUMMARY] {
-        match dir.remove_file(ChildName::new(OsStr::new(file))?) {
-            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-            _ => {}
+/// An entry that can be removed: a real directory, holding these files of its
+/// own. None of them is a link.
+struct RemovableEntry<'a> {
+    place: Resolved<'a>,
+    files: Vec<ChildName<'a>>,
+}
+
+impl<'a> RemovableEntry<'a> {
+    fn find(root: &Path, dir: &'a Path) -> Result<Self, NotRemovable> {
+        let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?;
+        let place = held_dir::resolve(root, relative)?;
+        let mut files = Vec::new();
+        // The summary goes last, so that a removal cut short leaves an entry
+        // that still says what it can.
+        for file in [CONFIG, MANIFEST, SUMMARY] {
+            let name = ChildName::new(OsStr::new(file))?;
+            match place.dir.kind(name)? {
+                // Another image's directory: these names are valid in a
+                // repository.
+                None | Some(FileType::Directory) => {}
+                // It may lead to other images for the same reason.
+                Some(FileType::Symlink) => return Err(NotRemovable::Link(dir.join(file))),
+                Some(_) => files.push(name),
+            }
         }
+        Ok(Self { place, files })
     }
-    match parent.remove_dir(name) {
-        Err(err) if err.kind() != ErrorKind::DirectoryNotEmpty => Err(err),
-        _ => Ok(()),
-    }
-}
 
-/// What the store would lose with a link, besides the entry being removed.
-struct Behind {
-    /// Entries whose digests are known: cleanup would delete their layers.
-    images: Vec<PathBuf>,
-    damaged: Vec<BrokenEntry>,
-}
-
-/// Where `dir` really is. The last name may be a link that leads nowhere.
-fn real_place(dir: &Path) -> PathBuf {
-    dir.canonicalize().unwrap_or_else(|_| {
-        let parent = dir.parent().and_then(|parent| parent.canonicalize().ok());
-        match (parent, dir.file_name()) {
-            (Some(parent), Some(name)) => parent.join(name),
-            _ => dir.to_path_buf(),
+    /// Delete the entry's own files, then its directory unless something else
+    /// is in it.
+    fn remove(self) -> std::io::Result<()> {
+        for file in self.files {
+            match self.place.dir.remove_file(file) {
+                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
         }
-    })
-}
-
-impl ImageListing {
-    /// The entries, other than `removed`, that no path without `link` leads to.
-    fn only_behind(self, link: &Path, removed: &Path) -> Behind {
-        let kept: HashSet<PathBuf> = self
-            .images
-            .iter()
-            .map(|info| info.image_dir.as_path())
-            .chain(self.broken.iter().map(|entry| entry.dir.as_path()))
-            .filter(|dir| !dir.starts_with(link))
-            .map(real_place)
-            .collect();
-        let lost = |dir: &Path| {
-            dir.starts_with(link) && dir != removed && !kept.contains(&real_place(dir))
-        };
-        let (unnamed, damaged): (Vec<_>, Vec<_>) = self
-            .broken
-            .into_iter()
-            .filter(|entry| lost(&entry.dir))
-            .partition(|entry| matches!(entry.fault, EntryFault::Name { .. }));
-        let images = self.images.into_iter().map(|info| info.image_dir);
-        Behind {
-            images: images
-                .filter(|dir| lost(dir))
-                .chain(unnamed.into_iter().map(|entry| entry.dir))
-                .collect(),
-            damaged,
+        match self.place.parent.remove_dir(self.place.name) {
+            Err(err) if err.kind() != ErrorKind::DirectoryNotEmpty => Err(err),
+            _ => Ok(()),
         }
     }
 }
@@ -464,44 +454,14 @@ impl ImageStore {
     }
 
     /// Remove the entry that [`BrokenEntry::id`] names, and only it: another
-    /// image's directory may sit inside. `None` if there is no such entry.
-    ///
-    /// If the entry is a link, or is reached through one, that link is what the
-    /// store holds, so it is removed and nothing it leads to is. The other
-    /// damaged entries that leave the store with it are returned.
-    pub(crate) fn remove_broken_entry(&self, id: &str) -> std::io::Result<Option<RemovedImage>> {
-        let listing = self.list_images();
-        let Some(entry) = listing.broken.iter().find(|entry| entry.id == id) else {
-            return Ok(None);
+    /// image's directory may sit inside. `false` if there is no such entry.
+    pub(crate) fn remove_broken_entry(&self, id: &str) -> Result<bool, NotRemovable> {
+        let broken = self.list_images().broken;
+        let Some(entry) = broken.iter().find(|entry| entry.id == id) else {
+            return Ok(false);
         };
-        let entry_dir = entry.dir.clone();
-        let place = entry_dir
-            .strip_prefix(self.root())
-            .map_err(std::io::Error::other)?;
-        let also = match held_dir::resolve(self.root(), place)? {
-            Resolved::Link { parent, name, path } => {
-                let behind = listing.only_behind(&path, &entry_dir);
-                if let Some(image) = behind.images.first() {
-                    return Err(std::io::Error::other(format!(
-                        "{} is a link that also leads to the image in {}, so it was not removed; \
-                         delete {} yourself",
-                        path.display(),
-                        image.display(),
-                        entry_dir.display()
-                    )));
-                }
-                parent.remove_file(name)?;
-                behind.damaged
-            }
-            Resolved::Dir { parent, name, dir } => {
-                remove_entry_files(&parent, name, &dir)?;
-                Vec::new()
-            }
-        };
-        Ok(Some(RemovedImage {
-            name: id.to_owned(),
-            also,
-        }))
+        RemovableEntry::find(self.root(), &entry.dir)?.remove()?;
+        Ok(true)
     }
 
     fn scan(&self) -> Vec<ScannedEntry> {
@@ -559,7 +519,13 @@ impl ImageStore {
             .chars()
             .take(12)
             .collect();
-        BrokenEntry { id, dir, fault }
+        let not_removable = RemovableEntry::find(self.root(), &dir).err();
+        BrokenEntry {
+            id,
+            dir,
+            fault,
+            not_removable,
+        }
     }
 
     fn blob_pool(&self) -> PathBuf {
