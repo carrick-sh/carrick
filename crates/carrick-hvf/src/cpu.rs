@@ -226,3 +226,60 @@ const SPECIAL: [hv_sys_reg_t; 14] = [
     FAR_EL1,
     CNTV_CVAL_EL0,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_machine::{Backend, Bell, CpuCount, CpuId, RAM_BASE, Roster, VmConfig};
+
+    struct Silent;
+    impl Bell for Silent {
+        fn ring(&self, _: CpuId) {}
+    }
+
+    /// Without `listen(None)` in `HvfCpu::drop`, kicking a dropped CPU calls `hv_vcpus_exit` on a
+    /// handle that HVF may have handed to another CPU (on M4, `hv_vcpu_create` reuses 0, and
+    /// `hv_vcpus_exit` on a destroyed CPU returns `HV_SUCCESS`).
+    #[test]
+    fn kick_to_a_dropped_cpu_does_not_hit_a_reused_handle() {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+        }
+        let cpus = CpuCount::new(2).unwrap();
+        let cfg = VmConfig { cpus, ram: 4 << 20 };
+        let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
+        let hvf = Arc::new(hvf);
+        // `hvc #1`: with no stray kick, `hv_vcpu_run` returns `EXCEPTION`; a kick that reached
+        // `cpu1` returns `CANCELED`.
+        hvf.ram()
+            .bytes(RAM_BASE, 4)
+            .unwrap()
+            .copy_from(&0xd400_0022u32.to_le_bytes());
+        let (host, _) = hvf.ram().mapping();
+        // SAFETY: we just wrote these 4 bytes at the start of RAM.
+        unsafe { sys_icache_invalidate(host.as_ptr().cast(), 4) };
+        let entry = EntryState {
+            pc: RAM_BASE.0,
+            record: 0,
+            registers: vec![],
+        };
+        let (_, mut seats) = Roster::new(cpus);
+        let seat0 = seats.remove(0);
+        let seat1 = seats.remove(0);
+        let cpu0 = hvf.bind(seat0, &entry).unwrap();
+        let id0 = cpu0.cpu;
+        drop(cpu0);
+        let cpu1 = hvf.bind(seat1, &entry).unwrap();
+        let id1 = cpu1.cpu;
+        hvf.kick(CpuId(0));
+        // SAFETY: `cpu1` belongs to this thread and is not running.
+        check(unsafe { hv_vcpu_run(cpu1.cpu) }).unwrap();
+        // SAFETY: filled by `hv_vcpu_run` above.
+        let reason = unsafe { (*cpu1.exit).reason };
+        assert_eq!(
+            reason,
+            hv_exit_reason_t::EXCEPTION,
+            "kicking dropped cpu 0 (id {id0}) hit cpu 1 (id {id1})"
+        );
+    }
+}
