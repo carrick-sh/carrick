@@ -9,8 +9,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 const MSI_FRAME: u64 = 0x0900_0000;
 /// Ways to raise the host's interrupt; the guest programs both as edges.
 pub const RAISES: &[&str] = &["hv_gic_set_spi", "hv_gic_send_msi"];
-/// How macOS schedules the CPU threads.
-pub const SETTINGS: &[&str] = &["threads=default", "threads=time-constraint"];
+/// How macOS schedules the CPU threads. Time-constraint is what audio uses and
+/// comes last: a thread that had it can't go back to a quality-of-service class.
+pub const SETTINGS: &[&str] =
+    &["threads=default", "threads=latency-tier-0", "threads=user-interactive", "threads=time-constraint"];
+static SETTING: AtomicUsize = AtomicUsize::new(0);
 /// (bell, the service thread sleeps, the guest CPU idles)
 pub const REQUESTS: &[(u64, bool, bool)] = &[(1, true, true), (1, true, false), (0, false, true), (0, false, false)];
 /// (how the others hear of it, what they are doing, interrupts-off time in us)
@@ -56,20 +59,24 @@ pub fn explain(out: &[u64]) -> String {
 pub const GIVE_BACKS: &[&str] =
     &["madvise-free-reusable", "madvise-dontneed", "madvise-zero", "mmap-over-it", "unmap-and-map-again"];
 pub const SURE: usize = GIVE_BACKS.len() - 1;
+/// Replaces the host's memory without telling the hypervisor.
+const REPLACE: usize = 3;
+pub const CONTROL_TAKE: Option<usize> = Some(REPLACE);
 
 pub struct Vm {
     pub low: *mut u8,
     pub flat: *mut u8,
     pub flat_len: u64,
     ids: Vec<AtomicU64>,
-    threads: Vec<AtomicUsize>,
     pub ticks_per_us: u64,
 }
 // SAFETY: the raw pointers are process-lifetime mappings.
 unsafe impl Sync for Vm {}
 unsafe impl Send for Vm {}
 
-pub struct Cpu(hv_vcpu_t, *const hv_vcpu_exit_t);
+/// The CPU, what ended its last run, how its thread is scheduled now, and the
+/// clock's ticks per microsecond.
+pub struct Cpu(hv_vcpu_t, *const hv_vcpu_exit_t, usize, u32);
 
 #[track_caller]
 fn ok(rc: hv_return_t) {
@@ -109,7 +116,6 @@ impl Vm {
             flat,
             flat_len,
             ids: (0..cpus).map(|_| AtomicU64::new(0)).collect(),
-            threads: (0..cpus).map(|_| AtomicUsize::new(0)).collect(),
             ticks_per_us: timebase.denom as u64 * 1000 / timebase.numer as u64,
         }
     }
@@ -132,10 +138,9 @@ impl Vm {
             ok(hv_vcpu_set_reg(cpu, hv_reg_t::PC, LOW));
             ok(hv_vcpu_set_reg(cpu, hv_reg_t::CPSR, 0x3c5)); // EL1, masked
             ok(hv_vcpu_set_vtimer_offset(cpu, 0)); // guest counter == mach time
-            self.threads[id].store(libc::pthread_self() as usize, SeqCst);
         }
         self.ids[id].store(cpu, SeqCst);
-        Cpu(cpu, exit)
+        Cpu(cpu, exit, 0, self.ticks_per_us as u32)
     }
 
     pub fn kick(&self, id: usize) {
@@ -154,10 +159,9 @@ impl Vm {
         });
     }
 
+    /// Each CPU's thread changes its own schedule before it next runs.
     pub fn set(&self, setting: usize) {
-        for thread in &self.threads {
-            schedule(thread.load(SeqCst) as libc::pthread_t, setting, self.ticks_per_us as u32);
-        }
+        SETTING.store(setting, SeqCst);
     }
     pub fn wait_bell(&self) {
         unreachable!("HVF has no in-kernel doorbell")
@@ -167,28 +171,37 @@ impl Vm {
     }
 }
 
-/// Time-constraint threads are what audio uses: macOS wakes them at once.
-fn schedule(thread: libc::pthread_t, setting: usize, us: u32) {
-    let port = |t| unsafe { libc::pthread_mach_thread_np(t) };
+/// Change how macOS schedules the calling thread.
+pub fn schedule_me(vm: &Vm, setting: usize) {
+    schedule(setting, vm.ticks_per_us as u32)
+}
+fn schedule(setting: usize, us: u32) {
+    let (mut plain, mut tier_0) = (0i32, 0xff_0001i32);
     let mut tight =
         libc::thread_time_constraint_policy { period: 0, computation: 500 * us, constraint: 1000 * us, preemptible: 1 };
-    let mut plain = 0i32; // THREAD_STANDARD_POLICY has no fields
-    // SAFETY: a live thread of this process and a policy of the named shape.
+    // SAFETY: the calling thread, and a policy of the shape each name takes.
     let rc = unsafe {
+        let me = libc::pthread_mach_thread_np(libc::pthread_self());
         match setting {
-            0 => libc::thread_policy_set(port(thread), 1, &mut plain, 0),
-            _ => libc::thread_policy_set(port(thread), 2, (&raw mut tight).cast(), 4),
+            0 => libc::thread_policy_set(me, libc::THREAD_STANDARD_POLICY as u32, &mut plain, 0),
+            1 => libc::thread_policy_set(me, libc::THREAD_LATENCY_QOS_POLICY as u32, &mut tier_0, 1),
+            2 => libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0),
+            _ => libc::thread_policy_set(me, libc::THREAD_TIME_CONSTRAINT_POLICY as u32, (&raw mut tight).cast(), 4),
         }
     };
-    assert_eq!(rc, 0, "thread_policy_set");
+    assert_eq!(rc, 0, "schedule {setting}");
 }
-/// Give the calling thread the same schedule as the CPU threads.
-pub fn schedule_me(vm: &Vm, setting: usize) {
-    schedule(unsafe { libc::pthread_self() }, setting, vm.ticks_per_us as u32);
+pub fn share_a_core(_: &Vm, _: &std::sync::atomic::AtomicBool) {
+    unreachable!("macOS doesn't pin threads")
 }
 
 impl Cpu {
     pub fn run(&mut self) -> Exit {
+        let setting = SETTING.load(SeqCst);
+        if setting != self.2 {
+            self.2 = setting;
+            schedule(setting, self.3);
+        }
         // SAFETY: the owning thread; the exit page lives as long as the CPU.
         let exit = unsafe {
             let rc = hv_vcpu_run(self.0);
@@ -205,6 +218,8 @@ impl Cpu {
                 ok(unsafe { hv_vcpu_get_reg(self.0, hv_reg_t::X0, &mut code) });
                 Exit::Call(code)
             }
+            // A data access to flat memory that isn't mapped at this moment.
+            (hv_exit_reason_t::EXCEPTION, 0x24) if exit.exception.physical_address >= FLAT => Exit::Unmapped,
             _ => {
                 let mut pc = 0;
                 // SAFETY: as above.
@@ -242,26 +257,33 @@ pub fn describe() -> String {
     )
 }
 
-pub fn give_back(vm: &Vm, offset: u64, len: u64, how: usize) {
+/// Take the guest's memory away and leave new, empty memory in its place.
+pub fn take(vm: &Vm, offset: u64, len: u64, how: usize) {
     let at = vm.flat.wrapping_add(offset as usize);
     let advice = [libc::MADV_FREE_REUSABLE, libc::MADV_DONTNEED, libc::MADV_ZERO];
-    // SAFETY: inside the flat mapping; the guest has given these bytes up, so
-    // nothing touches them while they are unmapped.
+    // SAFETY: inside the flat mapping, which only the guest and tests use.
     unsafe {
         match how {
             0..3 => assert_eq!(libc::madvise(at.cast(), len as usize, advice[how]), 0, "madvise {how}"),
-            3 => remap(at, len),
+            REPLACE => remap(at, len),
             _ => {
                 ok(hv_vm_unmap(FLAT + offset, len as usize));
                 remap(at, len);
-                ok(hv_vm_map(at.cast(), FLAT + offset, len as usize, RWX));
             }
         }
     }
 }
+/// Let the guest reach that place again.
+pub fn put(vm: &Vm, offset: u64, len: u64, how: usize) {
+    if how == SURE {
+        // SAFETY: `take` left this range of the flat mapping unmapped.
+        ok(unsafe { hv_vm_map(vm.flat.add(offset as usize).cast(), FLAT + offset, len as usize, RWX) });
+    }
+}
 /// Brand-new flat memory.
 pub fn fresh(vm: &Vm, _how: usize) {
-    give_back(vm, 0, vm.flat_len, SURE);
+    take(vm, 0, vm.flat_len, SURE);
+    put(vm, 0, vm.flat_len, SURE);
 }
 /// Bytes macOS charges this process for.
 pub fn resident() -> u64 {

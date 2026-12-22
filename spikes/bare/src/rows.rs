@@ -2,7 +2,7 @@
 //! and must show the check catching it.
 use crate::host::{self, now};
 use crate::{Bench, abi::*};
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -308,7 +308,7 @@ fn flush(b: &Bench, cpus: usize, how: u64, mode: u64, section_us: u64, n: u64) {
     b.reset();
     let (us, meter) = (b.vm.ticks_per_us, Meter::new(b));
     (1..cpus).for_each(|c| b.start(c, CMD_TARGET, &[mode, section_us * us]));
-    b.start(0, CMD_FLUSH, &[n, how, cpus as u64, 10 * us]);
+    b.start(0, CMD_FLUSH, &[n, how, cpus as u64, 10 * us, 0]);
     b.join(0..1);
     b.stop(1..cpus);
     let sum = |f: &dyn Fn(&Slot) -> u64| (1..cpus).map(|c| f(b.slot(c))).sum::<u64>();
@@ -328,11 +328,105 @@ fn alarm(b: &Bench, cpus: usize, longest_us: u64, n: u64) {
     let name = format!("alarm cpus={cpus} longest={longest_us}us");
     b.limit(&name, 60);
     b.reset();
-    (0..cpus).for_each(|c| b.start(c, CMD_ALARM, &[n, longest_us * b.vm.ticks_per_us]));
+    (0..cpus).for_each(|c| b.start(c, CMD_ALARM, &[n, longest_us * b.vm.ticks_per_us, 0]));
     b.join(0..cpus);
     let early: u64 = (0..cpus).map(|c| b.slot(c).out[0].load(SeqCst)).sum();
     let late = (0..cpus).flat_map(|c| b.samples(c)).collect();
     println!("ROW {name} late-by[{}] fired-early={early} {}", spread(b, late), load());
+}
+
+/// Does KVM flush a CPU that it parked, when asked? CPU 0 waits until the host
+/// has just parked CPU 1, unmaps a page CPU 1 was reading, and asks no CPU
+/// anything. The control doesn't ask KVM either, so CPU 1 may read the old page.
+fn parked(b: &Bench, how: u64, n: u64) {
+    let name =
+        format!("flush-parked {}", if how == HOW_SKIP { "KVM-asked-to-flush-it" } else { "CONTROL-KVM-not-asked" });
+    b.limit(&name, 60);
+    b.reset();
+    let (done, start) = (AtomicBool::new(false), Instant::now());
+    thread::scope(|s| {
+        s.spawn(|| host::share_a_core(&b.vm, &done));
+        b.start(1, CMD_TARGET, &[AT_KERNEL_ON, 0]);
+        b.start(0, CMD_FLUSH, &[n, how, 2, 10 * b.vm.ticks_per_us, 1]);
+        b.join(0..1);
+        done.store(true, SeqCst);
+    });
+    b.stop(1..2);
+    let out = |cpu: usize, i: usize| b.slot(cpu).out[i].load(SeqCst);
+    println!(
+        "ROW {name} unmaps-while-parked={n} SEEN LATE={} (late reads={} of {}) skipped={} in={:.1}s {}",
+        out(1, 3),
+        out(1, 1),
+        out(1, 0),
+        out(0, 1),
+        start.elapsed().as_secs_f64(),
+        load()
+    );
+}
+
+/// Another program on this machine: one busy thread for each core, and one
+/// that sleeps a millisecond at a time. Prints how both fared.
+pub fn neighbour(ms: u64) {
+    let (stop, cores) = (AtomicBool::new(false), thread::available_parallelism().unwrap().get());
+    let (units, mut late) = thread::scope(|s| {
+        let work = || {
+            let (mut state, mut units) = (1, 0u64);
+            while !stop.load(Relaxed) {
+                (0..1000).for_each(|_| _ = std::hint::black_box(random(&mut state, 7)));
+                units += 1;
+            }
+            units
+        };
+        let busy: Vec<_> = (0..cores).map(|_| s.spawn(work)).collect();
+        let sleeper = s.spawn(|| {
+            let (mut late, nap) = (Vec::new(), Duration::from_millis(1));
+            while !stop.load(Relaxed) {
+                let from = Instant::now();
+                thread::sleep(nap);
+                late.push((from.elapsed() - nap).as_micros() as u64);
+            }
+            late
+        });
+        thread::sleep(Duration::from_millis(ms));
+        stop.store(true, SeqCst);
+        (busy.into_iter().map(|b| b.join().unwrap()).sum::<u64>(), sleeper.join().unwrap())
+    });
+    late.sort_unstable();
+    let at = |per_mille: usize| late[(late.len() - 1) * per_mille / 1000];
+    let speed = units as f64 / ms as f64;
+    print!(
+        "work/ms={speed:.0} 1ms-sleep-late-by[n={} p50={}us p99={}us max={}us]",
+        late.len(),
+        at(500),
+        at(990),
+        at(1000)
+    );
+}
+
+/// What the guest does to such a program, and the program to the guest's
+/// alarms. `busy` is None while the guest is parked.
+fn neighbours(b: &Bench, setting: usize, busy: Option<bool>) {
+    let doing = match busy {
+        None => "stopped",
+        Some(false) => "idle-between-alarms",
+        Some(true) => "busy-between-alarms",
+    };
+    let name = format!("neighbour {} guest={}x-{doing}", host::SETTINGS[setting], b.cpus);
+    b.limit(&name, 20);
+    b.reset();
+    if let Some(busy) = busy {
+        (0..b.cpus).for_each(|c| b.start(c, CMD_ALARM, &[u64::MAX, 2000 * b.vm.ticks_per_us, busy as u64]));
+    }
+    let me = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(me).args(["--neighbour", "1000"]).output().unwrap();
+    b.stop(0..if busy.is_some() { b.cpus } else { 0 });
+    let late = if busy.is_some() { (0..b.cpus).flat_map(|c| b.samples(c)).collect() } else { vec![] };
+    println!(
+        "ROW {name} {} guest-alarms-late-by[{}] {}",
+        String::from_utf8_lossy(&out.stdout),
+        spread(b, late),
+        load()
+    );
 }
 
 fn facts(b: &Bench) {
@@ -379,6 +473,102 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// Two CPUs' worth of tags: what the first and second owner of a block write.
 const FIRST: u64 = 0x1111_0000_0000_0000;
 const SECOND: u64 = 0x2222_0000_0000_0000;
+
+/// Take a block back from the guest and put empty memory in its place. A CPU
+/// that touches it meanwhile waits for this lock.
+fn give_back(b: &Bench, offset: u64, len: u64, how: usize) {
+    let _held = b.remapping.write().unwrap();
+    host::take(&b.vm, offset, len, how);
+    host::put(&b.vm, offset, len, how);
+}
+
+/// Give memory back again and again while other CPUs work right beside it.
+/// Each caller has its own block and its own guest CPU reading that block.
+/// `polite`: that CPU waits for the host's answer before it touches the block.
+fn live(b: &Bench, how: usize, len: u64, callers: usize, workers: usize, polite: bool) {
+    let guest = if polite { "waits-for-the-answer" } else { "never-stops-touching" };
+    let control = if how == host::SURE { "" } else { "CONTROL-" };
+    let name = format!(
+        "give-back-live {control}{} size={}KiB callers={callers} guest={guest}",
+        host::GIVE_BACKS[how],
+        len >> 10
+    );
+    b.limit(&name, 30);
+    host::fresh(&b.vm, host::SURE);
+    let (mut calls, mut refills) = (Vec::new(), Vec::new());
+    let (mut stale, mut looks, mut wrong, mut unmapped) = (0, 0, 0, 0);
+    // The other CPUs' work: how much, how long, and each piece's time; first
+    // while nothing happens, then while memory comes and goes.
+    let mut work = [(0, 0.0, Vec::new()), (0, 0.0, Vec::new())];
+    let all = callers + workers;
+    for during in [false, true, false, true] {
+        b.reset();
+        (callers..all).for_each(|c| b.start(c, CMD_WORK, &[len]));
+        while b.shared().ready.load(SeqCst) != workers as u64 {}
+        let block = |c: usize| c as u64 * STRETCH + HOLE_AT;
+        (0..callers).for_each(|c| b.start(c, CMD_WATCH, &[FLAT + block(c), len, polite as u64]));
+        let before: u64 = b.ctl.iter().map(|c| c.unmapped.load(SeqCst)).sum();
+        let (from, time) = (Instant::now(), Duration::from_millis(400));
+        let cycle = |c: usize| {
+            let (slot, mut calls) = (b.slot(c), Vec::new());
+            while from.elapsed() < time {
+                let g = calls.len() as u64 + 1;
+                let held = b.remapping.write().unwrap();
+                let start = now();
+                host::take(&b.vm, block(c), len, how);
+                let taken = now() - start;
+                for page in (0..len).step_by(4096) {
+                    // SAFETY: inside the flat mapping, page aligned; the guest
+                    // reads this word with an atomic load.
+                    unsafe { b.vm.flat.add((block(c) + page) as usize).cast::<u64>().write_volatile(g) }
+                }
+                let filled = now() - start - taken;
+                let start = now();
+                host::put(&b.vm, block(c), len, how);
+                calls.push((taken + now() - start, filled));
+                drop(held);
+                slot.post.store(g, SeqCst);
+                while slot.done.load(SeqCst) != g {
+                    std::hint::spin_loop();
+                }
+            }
+            calls
+        };
+        if during {
+            thread::scope(|s| {
+                let hosts: Vec<_> = (0..callers).map(|c| s.spawn(move || cycle(c))).collect();
+                for (call, refill) in hosts.into_iter().flat_map(|h| h.join().unwrap()) {
+                    calls.push(call);
+                    refills.push(refill);
+                }
+            });
+        } else {
+            thread::sleep(time);
+        }
+        let took = from.elapsed().as_secs_f64();
+        b.stop(0..all);
+        let sum = |cpus: std::ops::Range<usize>, i: usize| cpus.map(|c| b.slot(c).out[i].load(SeqCst)).sum::<u64>();
+        let (units, seconds, each) = &mut work[during as usize];
+        *units += sum(callers..all, 2);
+        *seconds += took;
+        each.extend((callers..all).flat_map(|c| b.samples(c)));
+        wrong += sum(callers..all, 0);
+        stale += sum(0..callers, 0);
+        looks += sum(0..callers, 1);
+        unmapped += b.ctl.iter().map(|c| c.unmapped.load(SeqCst)).sum::<u64>() - before;
+    }
+    let [(calm, calm_for, calm_each), (during, during_for, during_each)] = work;
+    println!(
+        "ROW {name} call[{}] refill-by-host[{}] STALE reads={stale} of {looks} waited-for-the-host={unmapped} \
+         others={workers}: LOST words={wrong} speed={:.1}% 512-accesses calm[{}] during[{}] {}",
+        spread(b, calls),
+        spread(b, refills),
+        during as f64 / during_for * 100.0 / (calm as f64 / calm_for),
+        spread(b, calm_each),
+        spread(b, during_each),
+        load()
+    );
+}
 
 fn memory(b: &Bench, how: usize, control: bool) {
     let way = host::GIVE_BACKS[how];
@@ -432,11 +622,11 @@ fn memory(b: &Bench, how: usize, control: bool) {
             continue; // control: this block keeps its old bytes
         }
         let at = now();
-        host::give_back(&b.vm, block, BLOCK, how);
+        give_back(b, block, BLOCK, how);
         each.push(now() - at);
     }
     if control {
-        host::give_back(&b.vm, 8 * BLOCK, BLOCK, how); // control: still in use
+        give_back(b, 8 * BLOCK, BLOCK, how); // control: still in use
     }
     let took = from.elapsed();
     let half = full - empty.min(full);
@@ -531,6 +721,9 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
     }
     for (setting, name) in host::SETTINGS.iter().enumerate().filter(|(i, _)| one_setting.is_none_or(|s| s == *i)) {
         b.vm.set(setting);
+        // Wakes compare the plain schedule with the strongest one only.
+        let ends = one_setting.is_some() || setting == 0 || setting == host::SETTINGS.len() - 1;
+        let want = |group: &str| want(group) && (ends || group == "alarm");
         if ["wake", "request", "ring", "alarm"].iter().any(|g| want(g)) {
             println!("ROW setting {name}");
         }
@@ -567,6 +760,36 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
         }
         for cpus in [2, 4, 8, 16].into_iter().filter(|&c| c <= b.cpus) {
             host::FLUSHES.iter().for_each(|&(how, mode, us)| flush(b, cpus, how, mode, us, n));
+        }
+    }
+    if want("parked") && cfg!(target_os = "linux") {
+        parked(b, HOW_SKIP_UNMARKED, some(3000));
+        parked(b, HOW_SKIP, some(3000));
+    }
+    if want("neighbours") {
+        neighbours(b, 0, None);
+        for setting in 0..host::SETTINGS.len() {
+            b.vm.set(setting);
+            neighbours(b, setting, Some(false));
+            neighbours(b, setting, Some(true));
+        }
+        neighbours(b, 0, None);
+    }
+    if want("live") {
+        let (one, two, large) = (16 << 10, BLOCK, HOLE_AT);
+        if let Some(how) = host::CONTROL_TAKE {
+            live(b, how, two, 1, 3, true);
+        }
+        for (len, callers, workers, polite) in [
+            (one, 1, 3, true),
+            (two, 1, 3, true),
+            (large, 1, 3, true),
+            (two, 1, 7, true),
+            (two, 4, 4, true),
+            (two, 1, 3, false),
+            (two, 4, 4, false),
+        ] {
+            live(b, host::SURE, len, callers, workers, polite);
         }
     }
     if want("memory") {

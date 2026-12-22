@@ -267,6 +267,36 @@ pub fn now() -> u64 {
 
 pub const NAIVE_KICK: Option<fn(bool)> = Some(|naive| NAIVE.store(naive, SeqCst));
 pub fn schedule_me(_: &Vm, _: usize) {}
+
+/// Pin CPU 1's thread and the calling one to the same core, and CPU 0's to
+/// another. Then wake up often and briefly, which parks CPU 1 each time while
+/// little else runs there, so its cached translations survive.
+pub fn share_a_core(vm: &Vm, stop: &AtomicBool) {
+    // SAFETY: plain masks, and threads that live as long as the process.
+    unsafe {
+        let size = size_of::<libc::cpu_set_t>();
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut allowed), 0);
+        let cores: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &allowed)).collect();
+        let pin = |thread: u64, core: Option<usize>| {
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            core.iter().for_each(|&c| libc::CPU_SET(c, &mut one));
+            let set = if core.is_some() { &one } else { &allowed };
+            assert_eq!(libc::pthread_setaffinity_np(thread, size, set), 0);
+        };
+        // Not the last core's hyperthread twin, whichever way they're numbered.
+        let (shared, other) = (cores[cores.len() - 1], cores[cores.len() / 2]);
+        let cpu = |id: usize| vm.threads[id].load(SeqCst);
+        pin(libc::pthread_self(), Some(shared));
+        pin(cpu(1), Some(shared));
+        pin(cpu(0), Some(other));
+        while !stop.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            crate::rows::pause(50 * vm.ticks_per_us);
+        }
+        (0..2).for_each(|id| pin(cpu(id), None));
+    }
+}
 pub fn describe() -> String {
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
     let cpuinfo = read("/proc/cpuinfo");
@@ -284,8 +314,11 @@ pub fn explain(_: &[u64]) -> String {
 pub const GIVE_BACKS: &[&str] = &["dontneed(2MiB-host-pages)", "dontneed(4KiB-host-pages)"];
 /// The one that surely works.
 pub const SURE: usize = 0;
-pub fn give_back(vm: &Vm, offset: u64, len: u64, _how: usize) {
-    // SAFETY: inside the flat mapping; the guest has given these bytes up.
+/// KVM hears of every change to the host's memory: no such mistake to make.
+pub const CONTROL_TAKE: Option<usize> = None;
+pub fn put(_: &Vm, _: u64, _: u64, _: usize) {}
+pub fn take(vm: &Vm, offset: u64, len: u64, _how: usize) {
+    // SAFETY: inside the flat mapping, which only the guest and tests use.
     let rc = unsafe { libc::madvise(vm.flat.add(offset as usize).cast(), len as usize, libc::MADV_DONTNEED) };
     assert_eq!(rc, 0);
 }

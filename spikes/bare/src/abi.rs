@@ -38,9 +38,9 @@ pub const CMD_EXITS: u64 = 1; // n, kind (0 = to the CPU thread, 1 = in-kernel)
 pub const CMD_WAKE: u64 = 2; // busy ticks, broken idle
 pub const CMD_REQUEST: u64 = 3; // n, bell, idle while waiting, think ticks
 pub const CMD_RING: u64 = 4; // n, next CPU, mode, starts
-pub const CMD_FLUSH: u64 = 5; // n, how, CPUs, gap ticks
+pub const CMD_FLUSH: u64 = 5; // n, how, CPUs, gap ticks, wait for a parked CPU
 pub const CMD_TARGET: u64 = 6; // mode, kernel section ticks
-pub const CMD_ALARM: u64 = 7; // n, longest delay in ticks
+pub const CMD_ALARM: u64 = 7; // n, longest delay in ticks, busy while it waits
 pub const CMD_TOUCH: u64 = 8; // base, len, step, tag, block parity, read first
 pub const CMD_CHURN: u64 = 9; // base, len, step, tag, block parity
 pub const CMD_CLOCK: u64 = 10;
@@ -48,6 +48,14 @@ pub const CMD_FACTS: u64 = 11; // what the CPU says about itself
 pub const CMD_SPACES: u64 = 12; // rounds, spaces, ids, how to flush reused ids
 pub const CMD_CODE: u64 = 13; // rounds, how to publish, CPUs
 pub const CMD_RUN_CODE: u64 = 14; // rounds
+pub const CMD_WATCH: u64 = 15; // base, len, wait for the host's word
+pub const CMD_WORK: u64 = 16; // bytes in each hole
+
+/// The live give-back test: the start of the flat memory is four stretches,
+/// each with a hole in its second half that the host takes and puts back.
+pub const STRETCH: u64 = 64 << 20;
+pub const HOLE_AT: u64 = 32 << 20;
+pub const ARENA: u64 = 4 * STRETCH;
 
 /// An address each test address space maps to its own page.
 pub const SPACE: u64 = 0xc000_0000;

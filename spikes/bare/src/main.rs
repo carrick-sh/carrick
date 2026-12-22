@@ -13,7 +13,7 @@ mod rows;
 use abi::*;
 use host::{Vm, now};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Barrier, Mutex, OnceLock};
+use std::sync::{Barrier, Mutex, OnceLock, RwLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,9 @@ static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest.bin"));
 pub enum Exit {
     Call(u64),
     Kicked,
+    /// The guest touched flat memory that the host has taken away for now.
+    #[allow(dead_code)] // KVM waits inside the kernel instead
+    Unmapped,
     Broken(String),
 }
 
@@ -74,6 +77,8 @@ pub struct Ctl {
     pub kick_seen: AtomicU64,
     /// Returns from the hypervisor to this process, whatever the reason.
     pub exits: AtomicU64,
+    /// Those that found their memory taken away, waited, and tried again.
+    pub unmapped: AtomicU64,
     /// After a kick, stay outside the hypervisor for up to this many ticks.
     pub linger: AtomicU64,
     thread: OnceLock<Thread>,
@@ -86,6 +91,8 @@ pub struct Bench {
     main: Thread,
     /// The thread that serves host requests, for the exit-and-hand-off path.
     pub server: Mutex<Option<Thread>>,
+    /// Held for writing while part of the flat memory is missing.
+    pub remapping: RwLock<()>,
     limit: Mutex<(Instant, String)>,
     /// Every CPU exists before any runs: HVF fixes its set of CPUs then.
     created: Barrier,
@@ -184,6 +191,10 @@ impl Bench {
             ctl.exits.fetch_add(1, SeqCst);
             match exit {
                 Exit::Kicked | Exit::Call(CALL_NOP) => {}
+                Exit::Unmapped => {
+                    ctl.unmapped.fetch_add(1, SeqCst);
+                    drop(self.remapping.read().unwrap());
+                }
                 Exit::Call(CALL_BELL) => {
                     self.server.lock().unwrap().as_ref().unwrap().unpark();
                 }
@@ -208,6 +219,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
     let number = |name, default| value(name).map_or(default, |v| v.parse::<u64>().unwrap());
+    if args.iter().any(|a| a == "--neighbour") {
+        return rows::neighbour(number("--neighbour", 1000));
+    }
     let cpus = number("--cpus", 8) as usize;
     let vm = Vm::new(cpus, IMAGE, number("--gib", 8) << 30);
     let bench: &'static Bench = Box::leak(Box::new(Bench {
@@ -216,6 +230,7 @@ fn main() {
         ctl: (0..cpus).map(|_| Ctl::default()).collect(),
         main: thread::current(),
         server: Mutex::new(None),
+        remapping: RwLock::new(()),
         limit: Mutex::new((Instant::now(), String::new())),
         created: Barrier::new(cpus),
     }));

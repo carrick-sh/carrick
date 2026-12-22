@@ -91,9 +91,9 @@ pub extern "C" fn start(id: u64) -> ! {
             CMD_WAKE => t.wake(a[0], a[1] != 0),
             CMD_REQUEST => t.request(a[0], a[1], a[2] != 0, a[3]),
             CMD_RING => t.ring(a[0], a[1], a[2], a[3] != 0),
-            CMD_FLUSH => t.flush(a[0], a[1], a[2], a[3]),
+            CMD_FLUSH => t.flush(a[0], a[1], a[2], a[3], a[4] != 0),
             CMD_TARGET => t.flush_target(a[0], a[1]),
-            CMD_ALARM => t.alarm(a[0], a[1]),
+            CMD_ALARM => t.alarm(a[0], a[1], a[2] != 0),
             CMD_TOUCH => t.touch(a[0], a[1], a[2], a[3], a[4], a[5] != 0),
             CMD_CHURN => t.churn(a[0], a[1], a[2], a[3], a[4]),
             CMD_CLOCK => c.out[0].store(now(), Release),
@@ -101,6 +101,8 @@ pub extern "C" fn start(id: u64) -> ! {
             CMD_SPACES => t.spaces(a[0], a[1], a[2], a[3]),
             CMD_CODE => t.code(a[0], a[1], a[2]),
             CMD_RUN_CODE => t.run_code(a[0]),
+            CMD_WATCH => t.watch(a[0], a[1], a[2] != 0),
+            CMD_WORK => t.work(a[0]),
             _ => on_fault(998, 0, 0, 0),
         }
     }
@@ -249,8 +251,9 @@ impl Test {
     }
 
     /// Row 4, the CPU that changes the map: unmap, flush everyone (timed),
-    /// and only then put the new frame there.
-    fn flush(&mut self, n: u64, how: u64, cpus: u64, gap: u64) {
+    /// and only then put the new frame there. `aim` starts each round just
+    /// after the host has parked CPU 1.
+    fn flush(&mut self, n: u64, how: u64, cpus: u64, gap: u64, aim: bool) {
         let s = shared();
         let others = || s.cpu[..cpus as usize].iter().filter(|o| o.id != self.c.id);
         let everyone = (1 << cpus) - 1 - (1 << self.c.id);
@@ -263,6 +266,10 @@ impl Test {
         };
         while s.ready.load(Acquire) != cpus - 1 {}
         for g in 1..=n {
+            if aim {
+                while arch::parked(&s.cpu[1], false) {}
+                while !arch::parked(&s.cpu[1], false) {}
+            }
             let frame = FRAMES + (g & 1) * 4096;
             word(frame).store(g, Relaxed);
             word(WINDOW_PTE).store(0, SeqCst);
@@ -293,7 +300,7 @@ impl Test {
             self.sample(took);
             let ticks = gap + self.random(gap);
             spin(ticks);
-            if how >= HOW_SKIP && g % 4 == 0 {
+            if how >= HOW_SKIP && g % 4 == 0 && !aim {
                 arch::interrupt(everyone, Irq::Peer); // or idle CPUs never look
             }
         }
@@ -336,15 +343,21 @@ impl Test {
         arch::irqs_on();
     }
 
-    /// Set the CPU's own timer, idle, and record how late it fired.
-    fn alarm(&mut self, n: u64, longest: u64) {
+    /// Set the CPU's own timer, idle or keep busy, and record how late it fired.
+    fn alarm(&mut self, n: u64, longest: u64, busy: bool) {
         let c = self.c;
         let mut early = 0;
         for _ in 0..n {
+            if stopped() {
+                break;
+            }
             let ticks = longest / 8 + self.random(longest * 7 / 8);
             c.alarm.store(0, Relaxed);
             let due = now() + ticks;
             arch::set_alarm(due);
+            while busy && c.alarm.load(Acquire) == 0 {
+                core::hint::spin_loop();
+            }
             while c.alarm.load(Acquire) == 0 {
                 arch::idle_while(c, || c.alarm.load(SeqCst) == 0, false);
             }
@@ -489,6 +502,63 @@ impl Test {
     }
 }
 
+impl Test {
+    /// Keep reading every page of a hole that the host takes away, refills and
+    /// puts back. The host writes a number in each page before it publishes
+    /// that number, so a lower one came from memory that was already gone.
+    /// `polite` waits for the host's word first, as a real kernel would.
+    fn watch(&mut self, base: u64, len: u64, polite: bool) {
+        let c = self.c;
+        while !stopped() {
+            let newest = c.post.load(Acquire);
+            if polite && newest == c.done.load(Relaxed) {
+                core::hint::spin_loop();
+                continue;
+            }
+            for page in (base..base + len).step_by(4096) {
+                let value = word(page).load(Acquire);
+                if value != 0 && value < newest {
+                    add(&c.out[0]);
+                }
+                add(&c.out[1]);
+            }
+            c.done.store(newest, Release);
+        }
+    }
+
+    /// Random reads and writes beside the holes, checked and timed 512 at a
+    /// time. Every eighth lands within 16 pages of a hole's edge.
+    fn work(&mut self, hole: u64) {
+        let (c, mut wrong, mut worst, mut units) = (self.c, 0, 0, 0);
+        let in_hole = |at: u64| at % STRETCH >= HOLE_AT && at % STRETCH < HOLE_AT + hole;
+        let mine = |at: u64| word(FLAT + at + 64 * (c.id + 1));
+        let tag = |at: u64| at | c.id << 48 | 1;
+        (0..ARENA).step_by(4096).filter(|&at| !in_hole(at)).for_each(|at| mine(at).store(tag(at), Relaxed));
+        shared().ready.fetch_add(1, SeqCst);
+        while !stopped() {
+            let from = now();
+            for i in 0..512 {
+                let mut at = self.random(ARENA / 4096) * 4096;
+                let near = at / 4096 % 16 * 4096;
+                match i % 16 {
+                    0 => at = (at / STRETCH * STRETCH + HOLE_AT + hole + near) % ARENA,
+                    8 => at = at / STRETCH * STRETCH + HOLE_AT - 4096 - near,
+                    _ if in_hole(at) => at -= HOLE_AT,
+                    _ => {}
+                }
+                wrong += (mine(at).swap(tag(at), Relaxed) != tag(at)) as u64;
+            }
+            let took = now() - from;
+            worst = u64::max(worst, took);
+            units += 1;
+            self.sample(took);
+        }
+        for (slot, value) in c.out.iter().zip([wrong, worst, units]) {
+            slot.store(value, Release);
+        }
+    }
+}
+
 /// Parity 0 or 1 selects every other 2 MiB block; 2 selects all of them.
 fn blocks(base: u64, len: u64, parity: u64) -> impl Iterator<Item = u64> {
     let all = (base..base + len).step_by(BLOCK as usize);
@@ -510,6 +580,10 @@ fn look(c: &Slot) {
         let value = word(WINDOW).load(Acquire);
         if value < newest {
             add(&c.out[1]);
+            // How many separate unmaps were seen late.
+            if c.out[2].swap(newest, Relaxed) != newest {
+                add(&c.out[3]);
+            }
         }
         add(&c.out[0]);
     }
