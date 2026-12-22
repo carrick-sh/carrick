@@ -1234,6 +1234,16 @@ impl SoftCpu {
             &block.prepared
         };
         let launch_simd = prepared.uses_native_simd;
+        let trace_entry = (
+            rip,
+            translated,
+            was_linked,
+            domain_code_epoch,
+            active_handle.map(|h| format!("{h:?}")),
+            block.plan.code_pages.iter().map(|p| (p.va.raw(), p.frame.raw(), p.generation)).collect::<Vec<_>>(),
+            chain_site.as_ref().map(|c| format!("{:?}", c.slot)),
+            pending_vas.pages().iter().map(|v| v.raw()).collect::<Vec<_>>(),
+        );
         // Fuel above one lets translated code follow links: only where the
         // links are valid (`chainable`) and the block has chained exits.
         let fuel = if chainable && block.chain.is_some() {
@@ -1253,6 +1263,16 @@ impl SoftCpu {
         let (chained, left_through) = engine.ctx.finish_chain();
         self.chained_blocks = chained;
         self.chained_total += chained;
+        SPIKE_TRACE.with_borrow_mut(|t| {
+            if t.len() == 60 {
+                t.pop_front();
+            }
+            t.push_back(format!(
+                "rip={:#x} translated={} linked={} epoch={} handle={:?} pages={:x?} link_into={:?} invlpg={:x?} | chained={} last={:#x} ACK-reg r12={:#x} eax={:#x}",
+                trace_entry.0, trace_entry.1, trace_entry.2, trace_entry.3, trace_entry.4, trace_entry.5,
+                trace_entry.6, trace_entry.7, chained, engine.ctx.block_start_va, engine.ctx.gpr[12], engine.ctx.gpr[0]
+            ));
+        });
         let raw_exit = match launched? {
             Launched::Left(raw_exit) => raw_exit,
             Launched::Refused(exit) => return Ok(exit),
@@ -1348,6 +1368,10 @@ impl SoftCpu {
             Launched::Refused(exit) => Ok(exit),
         }
     }
+}
+
+std::thread_local! {
+    pub static SPIKE_TRACE: core::cell::RefCell<std::collections::VecDeque<String>> = const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// What [`Engine::launch_block_at`] did.

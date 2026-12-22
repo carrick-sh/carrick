@@ -147,11 +147,16 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
             break (gen_before, initial_frame, host_page, leaf_shift);
         }
     };
-    if let Some(existing) = pages.iter_mut().find(|p| p.va.raw() == page_va) {
-        existing.generation = generation;
-        existing.frame = frame;
-        existing.host_page = host_page;
-        existing.leaf_shift = leaf_shift;
+    if let Some(existing) = pages.iter().find(|p| p.va.raw() == page_va) {
+        // SPIKE #4397 fix 1: earlier instructions of this block came from the
+        // page's previous generation. Taking the new generation would label
+        // their old bytes as current. End the block before this instruction.
+        if existing.generation != generation || existing.frame != frame {
+            return Err(BlockFetchFault::PageFault {
+                rip: fault_rip,
+                fault: SoftPageFault::new(fetch_va, 0),
+            });
+        }
     } else {
         pages.push(CodePage {
             va: crate::mmu::GuestVa::new(page_va),

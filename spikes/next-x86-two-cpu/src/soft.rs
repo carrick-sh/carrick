@@ -104,6 +104,10 @@ fn run_cpu(m: &mut SoftMachine<Mem>, stop: &AtomicBool, short_sessions: bool) ->
                 },
                 Err(e) => return End::Error(format!("{e:?}")),
             }
+            if m_fail(session.context().gpr[reg::RDI]) {
+                carrick_softcpu_x86::cpu::SPIKE_TRACE.with_borrow(|t| t.iter().for_each(|l| eprintln!("{l}")));
+                return End::Panic;
+            }
             if kicked() {
                 return End::Hang(session.context().rip);
             }
@@ -113,6 +117,7 @@ fn run_cpu(m: &mut SoftMachine<Mem>, stop: &AtomicBool, short_sessions: bool) ->
 }
 
 pub fn run(r: &Run) -> (Vec<End>, Duration, String) {
+    FAILP.store(r.ram.u32(SH + 0x100) as *const _ as usize, SeqCst);
     let mem = Mem::new(r.ram, r.sabotage);
     let cluster = Arc::new(ApicCluster::new());
     let ready = Barrier::new(r.entries.len() + 1);
@@ -197,4 +202,10 @@ pub fn kick_before_entry(entry: u64) {
     m.apic_node().kick();
     let launch = m.running().run_chain(CHAIN_QUANTUM, &|| true, |_, _| {}).unwrap();
     println!("kicked before entry: ran {} block(s), rip {entry:#x} -> {:#x}", launch.blocks, m.context().rip);
+}
+
+pub static FAILP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn m_fail(_: u64) -> bool {
+    let p = FAILP.load(SeqCst) as *const std::sync::atomic::AtomicU32;
+    unsafe { (*p).load(SeqCst) != 0 }
 }
