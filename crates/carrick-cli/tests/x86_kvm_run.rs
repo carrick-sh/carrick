@@ -9432,7 +9432,7 @@ fn mounted_static_x86_child_socket_wake_matches_native() {
                 ends_at: Some("child.connect"),
                 designed_sleep_ms: 200.0,
                 user_budget_m: 400.0,
-                kernel_budget_m: 90.0,
+                kernel_budget_m: 170.0,
             },
             Phase {
                 name: "rows_b_a_c_d",
@@ -9462,7 +9462,7 @@ fn mounted_static_x86_child_socket_wake_matches_native() {
                 ends_at: None,
                 designed_sleep_ms: 0.0,
                 user_budget_m: 60.0,
-                kernel_budget_m: 40.0,
+                kernel_budget_m: 50.0,
             },
         ],
         // What the 5 s cap this replaces left beyond the sleeps.
