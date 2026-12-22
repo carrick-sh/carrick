@@ -3372,6 +3372,8 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "CASE mixed_pages OK",
         "CASE copyout_before_fork OK",
         "REFUSED host_copyout_before_fork parent child_signal got=11",
+        "REFUSED host_copyout_reused parent child_signal got=11",
+        "REFUSED host_copyout_reused_none parent child_signal got=11",
         "CASE shared_anon OK",
         "CASE shared_parent_first OK",
         "CASE shared_parent_unmaps OK",
@@ -3384,9 +3386,10 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "",
     ]
     .join("\n");
+    let failed: Vec<_> = stderr.lines().filter(|l| l.starts_with("FAIL")).collect();
     assert!(
         status == Some(0) && stdout == expected,
-        "fork_untouched_anon: status={status:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+        "fork_untouched_anon: status={status:?} failed={failed:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         executor_entries(&record) > 0,
