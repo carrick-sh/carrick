@@ -81,11 +81,14 @@ fn elf(machine: Machine, parts: &[Part]) -> Vec<u8> {
     parts.iter().for_each(|part| out.extend(&part.2));
     out
 }
+fn note_segment(notes: Vec<u8>) -> Part {
+    let len = notes.len() as u64;
+    (SegmentKind::NOTE, 0, notes, len)
+}
 fn notes(contents: &[u8]) -> Part {
     let mut all = one_note(b"other\0", &[1, 2, 3]);
     all.extend(one_note(b"carrick\0", contents));
-    let len = all.len() as u64;
-    (SegmentKind::NOTE, 0, all, len)
+    note_segment(all)
 }
 fn kernel(load: &[(u64, Vec<u8>, u64)]) -> Vec<u8> {
     let load = load.iter();
@@ -139,6 +142,23 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
+}
+
+/// A linker makes a segment of notes for each alignment, so ours needn't be in the first.
+#[test]
+fn our_note_is_found_in_any_segment_of_notes() {
+    let ours = || note_segment(one_note(b"carrick\0", bytes_of(&note())));
+    let other = || note_segment(one_note(b"other\0", &[1, 2, 3]));
+    for parts in [
+        vec![ours(), other()],
+        vec![other(), ours()],
+        vec![other(), other(), ours()],
+    ] {
+        let file = KernelFile::parse(&elf(MACHINE, &parts), MACHINE).unwrap();
+        assert_eq!(file.note(), &note());
+    }
+    let without = elf(MACHINE, &[other(), other()]);
+    assert_eq!(parse_error(&without), Some(BadKernel::NoNote));
 }
 
 #[test]
