@@ -1,8 +1,8 @@
 # Carrick next: the design
 
-For #4395, against the charter at `da5f037897`. Second version, 2026-12-22, revised after `critique.md`, which section 12 answers point by point. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
+For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided, and this version matches the charter at `3b9609b8e5`. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-Nothing here has been built, and the Rust hasn't been compiled. Sizes are my estimates, in non-test lines, as low to high. Measurements are from #4397, #4398 and #4400, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+Nothing here has been built, and the Rust hasn't been compiled. Sizes are my estimates, in non-test lines, as low to high. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
@@ -14,7 +14,7 @@ Nothing here has been built, and the Rust hasn't been compiled. Sizes are my est
 | **The host side** | One block of RAM, one host thread per CPU, open sockets and streams. It moves bytes and says what happened |
 | **A personality** (Linux, later NT) | What its programs see: numbers, paths, permissions, signals, error codes. It belongs to a process, never to the machine |
 
-**Container images are memory.** The host packs an image into one file and maps it read-only into the VM. The kernel reads it in place, so opening and reading an image never leaves the VM. Only streams cross to the host, through a table of requests that the host answers exactly once each. No thread owns a request: the stream does.
+**Container images are memory.** The host packs an image into one file and maps it read-only into the VM. The kernel reads it in place, so opening and reading an image never leaves the VM. Streams cross to the host, and later folders, through a table of requests that the host answers exactly once each. No thread owns a request: the stream or the file does.
 
 **What makes the old bugs impossible.** `lessons.md` found a cause for 367 kernel defects.
 
@@ -62,8 +62,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi | 400–700 |
 | `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux | 1,200–1,800 |
 | `carrick-ladder` | test runner, toy personality | anything | 1,500–2,500 |
-| **Total for the full first proof** | | | **45,100–68,700** |
-| *Soft track:* `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines (leaves) | machine, cpu-model | 3,500–6,000, plus 29,000 imported |
+| `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines (leaves) | machine, cpu-model | 4,500–7,500, plus 29,000 imported |
+| **Total for the first proof** | | | **49,600–76,200** |
 
 Other imports, about 4,400 lines before trimming: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
@@ -95,6 +95,8 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 **When the kernel contradicts itself, the machine stops.** There's no judging how far the damage went.
 
 ## 4. The interfaces
+
+The signatures leave out one thing. Above `carrick-arch`, types carry one parameter, `S: Sys`, which names the CPU (`S::A`) and the platform under `carrick-sync`: atomics, the lock, and the stack switch. That lets loom and the kernel run the same source. Where 4.5 to 4.8 say `A: Arch`, the code says `S: Sys`.
 
 ### 4.1 Shared bytes (`carrick-wire`)
 
@@ -178,7 +180,7 @@ impl<T: State, L: Level> Gate<T, L> {
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got where T: Prompt;
     pub fn enrol<O: Observer, H: Level>(&self, at: &mut At<H>, owner: &Ref<O>, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), requeue; and wait_any over several gates
+}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
 pub trait Observer: Send + Sync { fn granted(&self, at: &mut At<Drain>); }
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 ```
@@ -195,14 +197,21 @@ pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
-**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). `At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one.
+**What #4403 corrected.** Its 25 scenarios hold and all 23 planted mistakes are caught, though it has no objects yet and the largest scenarios are cut short. Three rules came out of it:
+- *The clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later is a bug.
+- *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate. The old `requeue` couldn't.
+- *`wait_any` looks at its gates before it looks at alerts,* because Linux's `ppoll` reports a ready descriptor even with a signal waiting.
+
+**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2).
+
+`At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one.
 
 ### 4.5 Memory and user copies (`carrick-mem`)
 
 ```rust
 pub struct Space<A: Arch>     { layout: RwMutex<Layout<A>, LayoutL>, tables: Locked<Tables<A>, TablesL> }
 pub struct MemObject<A: Arch> { pages: Gate<PageMap<A>, PagesL>, back: Back }  // the size, and who maps it, are in the map
-pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a host file
+pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef { Ram(Counted), Image(Frame) }  // an image page is never written, counted or freed
 
 impl<A: Arch> Space<A> {
@@ -290,7 +299,7 @@ impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
 pub(crate) struct ReplyTo { /* host side */ }  // dropped unanswered, it answers with an error
 ```
 
-Eight operations, down from 24. Each stream owns three slots for life (receive, send, control) and the control thread owns two, so nothing ever waits for a slot. File requests come with host folders in slice 9, with 64 slots per folder so that one dead folder can't stop another.
+Eight operations, down from 24. Each stream owns three slots for life (receive, send, control) and the control thread owns two, so nothing ever waits for a slot. The outbox is a ring in RAM, and only `ring` decides whether an exit is needed. Slice 9 adds file requests, with 64 slots per folder so that one dead folder can't stop another.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
@@ -311,6 +320,53 @@ pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Resu
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events: `wait` needs both for inherited or captured output, and only the exit for a pipe that the caller reads. The library installs no signal handler and keeps no global state.
 
+### 4.10 Live folders (slice 9)
+
+Every `read`, `stat` and `open` asks the host (charter decision 11). **One rule covers all of it: a host's answer may be used only by an operation that began before the question was sent.** Each folder has a counter. An operation notes its value when it begins. A question takes the value as it leaves, and adds one. So a question that left earlier always has a smaller number.
+
+```rust
+pub struct Began(u64);  pub struct Asked(u64);
+impl Asked { pub fn serves(self, op: Began) -> bool { self.0 >= op.0 } }
+```
+
+| Operation | Began | Trips to the host |
+|---|---|---|
+| `open`, `stat`, `access`, `readlink` | at the call | 1 for the whole path, and 1 for each link crossed |
+| `fstat`, seeking to the end | at the call | 1 |
+| `read` | at the call | 1 for up to 1 MiB, including the one that finds the end |
+| `write`, create, rename, remove | at the call | 1. It returns once the host has it |
+| A fault in a mapped page | when `mmap` or `exec` was called | 1, or none if the page was asked for since then |
+| `close` | | 0 |
+
+So there is no name cache, no remembered size, and no read-ahead kept for a later call.
+
+**What a trip costs.** #4400 measured 5 to 14 µs with both sides asleep, and 0.1 to 0.35 µs with both awake, plus the host's own call. A small file takes four trips (`open`, `fstat`, `read`, and the `read` that finds the end), so 20 to 56 µs from cold. Three things make a big compile bearable:
+
+- **Most of it isn't in the folder.** The compiler, its libraries and the system headers are in the image, and `/tmp` is scratch.
+- **The folder's worker stays awake** for about 50 µs after each request and watches the outbox, and a CPU with nothing else to run watches for the answer. In a busy folder few trips need an exit or a wake-up. The price is up to one host core for each busy folder.
+- **Requests travel together.** One exit carries everything started since the last one, a big `read` goes out as several requests at once, and several workers serve a folder.
+
+By my arithmetic, 5,000 compiles that each open 300 project headers make 6 million trips: 30 to 84 CPU-seconds from cold, under 1% of such a build at 2 CPU-seconds a compile. `git status` over 50,000 files is the hard case: 0.25 to 0.7 s from cold. *Prototype before slice 9, 300 lines:* that `git status`, worker asleep and awake. *It fails if* it takes over 3 times native. *Then* a CPU makes the host call itself when the host can promise not to block, which Linux can and macOS can't.
+
+**Mapped files.** A page a program has mapped may stay old, with these rules:
+
+- `read` also refreshes the mapped pages it covers, so the two agree inside the guest. If a program has changed a mapped page, `read` shows the change.
+- **Write-back sends only the bytes the program changed,** compared with a copy kept from when the page became writable. Sending the whole page would silently undo a host edit elsewhere in it.
+- `MAP_SHARED` is exact between guest programs. The host sees changes at `msync`, `munmap`, exit, and when the cleaner runs. A host program and a guest program can't share live memory through a file, so a database open on both sides won't work.
+- **`exec` is a mapping made at the call.** If the host replaces the program by writing a new file and renaming it, the running one keeps the old file. If the host rewrites it in place, the running program can see a mix of old and new pages.
+- `inotify` reports only the guest's own changes, so the folder calls itself a network file system, which tells tools to poll.
+
+**What slices 1 to 8 mustn't rule out:**
+
+1. `Dir::lookup`, `Node::attr` and `Node::read` can wait and can end early, although an image's never do.
+2. Nobody outside `carrick-files` keeps a size, an attribute or a looked-up name.
+3. `exec` reads through a `Node` and maps a `MemObject`. It never uses an image's address.
+4. `resolve` can let go, wait for a page, and start again.
+5. Another host thread can read the outbox without an exit.
+6. A thread may one day ignore a kill for a while (charter decision 10), so exec, a container's end and `shutdown` all cope with one that stays.
+
+Slice 3 tests 1 and 4 by injection: every lookup, attribute and page says "not yet" once.
+
 ## 5. Six traces, end to end
 
 Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM boundary.
@@ -325,7 +381,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 3. **`ld.so` runs.** A code page faults → `resolve` → `publish_code` if it's new → fill. A write to a data page copies it.
 4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `leave` → `Closed`, which grants the exit report's node.
 
-**4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Killed)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead (charter decision 10).*
+**4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Killed)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead. If none ever comes, the embedder can call `Folder::abandon()`: every waiting program gets an I/O error, and nobody learns whether the change happened (charter decision 10).*
 
 **5. Two Linux processes and one toy process share a file** (reading in slice 3, writing in 6). Linux walks a path, the toy uses a flat name, and both end in `carrick_files::Dir::lookup`, which returns the same `Ref<Node>`. A node has one `MemObject`, so what B writes, A's shared mapping shows at once, and the toy reads it through the same `Node::read`. The toy started a Linux child with `launch`. It calls `end(Killed)` and waits in `closed`; the code is 0, so no toy number looks like a Linux status.
 
@@ -337,26 +393,25 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 | Conflict | Decision | What would flip it |
 |---|---|---|
-| **User copies:** repair and retry, or copy while the page is held | **The CPU's copy once, then held.** I first chose held only. One kernel lock would then have put every copy in the machine in one queue. PR #4383 already works this way: 0 of 60 runs lost, against 7 of 60 | Slice 0 measures 1, 4 and 8 threads at 1 byte and 64 KiB. If held only is within 20% in every case, the first try goes |
+| **User copies:** repair and retry, or copy while the page is held | **The CPU's copy once, then held.** Held only would put every copy in the machine in one queue, behind the one lock. PR #4383 already works this way: 0 of 60 runs lost, against 7 of 60 | Slice 0 measures 1, 4 and 8 threads at 1 byte and 64 KiB. If held only is within 20% in every case, the first try goes |
 | **x86 interrupt controller** | **x2APIC.** #4400's guest uses it. The soft engine needs about 150 lines | Nothing I expect |
 | **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The engine still needs `CASP` | Nothing I expect |
-| **When a host edit shows** | The owner's (section 10). I recommend at the next `open` or `stat` | A program that needs more |
+| **When a host edit shows** | **At every `read`, `stat` and `open`** (the owner's decision, 4.10) | An owner decision |
 
 **Also settled:** a kernel file lists its personalities. Nobody ran the embedder's commands, so there's a control thread. Nothing recorded who maps a page, so each `MemObject` lists its mappings. A socket had no slot left for `Close`, so streams have three. A `write` locks a file's position, then its size, so those have ranks 8 and 12, with names at 10. Stdout and stderr could swap order, so when both lead to one place they are one stream. The clock was refreshed on exits that rarely happen, so a host thread does it.
 
-### 6.2 The critique's simpler design
+### 6.2 What we took from the critique's simpler design
 
-**One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. **It saves little code: 800 to 1,100 lines of `sync` with one lock, 1,150 to 1,550 with many.** Splitting is cheap only because the ranks are in the signatures from the first day, so I keep those. The critique would drop them. #4403 checks separate locks now, so the split is proven before we need it.
+**One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. It saves little code: 800 to 1,100 lines of `sync`, against 1,150 to 1,550 with many locks. Splitting is cheap only because the ranks are in the signatures from the first day. #4403 already checks the gates with separate locks.
 
 *Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. Run queues first, then gates, then memory. I expect that in slice 4 or 5.
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
-- *Lines to the first proof:* about 1,100 to pack, read and map, against 2,050 for file requests. Slice 9 brings most of the 2,050 back.
-- *What it costs:* an image is packed before it runs, its layers flattened into one. The host file path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
+- *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
 - *Risk:* the old carrier already maps host files into a guest on KVM (#2975). HVF needs a row in #4400. If it refuses, we read the packed file into RAM, and nothing else changes.
 
-**Soft CPUs taking turns: yes** (section 7).
+**Soft CPUs taking turns: only while building.** The owner decided that they count when they run in parallel (section 7).
 
 ### 6.3 Where the critique is wrong
 
@@ -368,18 +423,20 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, and the idle check has found nothing. Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
 
-| | Demonstration | New lines |
-|---|---|---:|
-| **0** | A bare guest takes interrupts, flushes, wakes and faults on two CPUs, on both machines | 3,700–5,600 |
-| **1** | A static `hello` and a toy program, side by side | 5,500–7,800 |
-| **2** | A C program forks a storm of children that exit as it forks | 6,600–9,700 |
-| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | 4,300–6,500 |
-| **4** | A dynamically linked `sort --parallel=4` | 3,100–4,700 |
-| **5** | **The threaded process stress: first half of the proof** | 4,400–6,800 |
-| **6** | `find`, `sort`, `tar` and a build tree in a Debian image, on a writable layer | 7,300–11,200 |
-| **7** | A terminal with job control, and `apt` installing `tmux` and `nginx` from local files. **The smaller first proof ends here** | 4,600–7,500 |
-| **8** | `apt-get install git gcc`, then compile and run. **The full first proof** | 5,500–8,900 |
-| **9** | Your own folder, readable and writable | 2,500–4,000 |
+| | Demonstration | The soft engines, beside it | New lines |
+|---|---|---|---:|
+| **0** | A bare guest takes interrupts, flushes, wakes and faults on two CPUs, on both machines | | 3,700–5,600 |
+| **1** | A static `hello` and a toy program, side by side | x86-64 imported. Its harness passes in parallel | 5,500–7,800 |
+| **2** | A C program forks a storm of children that exit as it forks | arm64 imported, the same way. x86-64 runs the ladder, taking turns | 6,600–9,700 |
+| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | x86-64 in parallel. arm64 taking turns | 4,300–6,500 |
+| **4** | A dynamically linked `sort --parallel=4` | arm64 in parallel. x86-64 returns stay in translated code | 3,100–4,700 |
+| **5** | **The threaded process stress: first half of the proof** | The same, in parallel, on both | 4,400–6,800 |
+| **6** | `find`, `sort`, `tar` and a build tree in a Debian image, on a writable layer | arm64 returns, and slow vector instructions | 7,300–11,200 |
+| **7** | *A milestone:* a terminal with job control, and `apt` installing `tmux` and `nginx` from local files | The same | 4,600–7,500 |
+| **8** | **`apt-get install git gcc` from the internet, then compile and run: the first proof** | The same | 5,500–8,900 |
+| **9** | Your own folder, readable and writable | | 2,800–4,500 |
+
+The soft engines add 4,500 to 7,500 lines across slices 1 to 8.
 
 **What the census says.** The programs make 165 different calls and use 42 paths under `/proc`, `/sys` and `/dev`. Slices 1 to 7 need 2, 32, 26, 8, 21, 38 and 27 new ones. Slice 8 needs only the internet half of the socket calls. The last 11 can wait: System V shared memory (only PostgreSQL), `io_uring`, `inotify`, `seccomp`, `pkey_alloc`, `name_to_handle_at`.
 
@@ -390,16 +447,16 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Slice 0. A bare machine.** Two or three people, growing #4400's guest, which already boots on both.
-- *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403). One person records the ladder's missing native results.
+- *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403) with objects added. The ladder's missing native results are recorded.
 - *Already settled by #4400:* no wake or kick was lost, in 300,000 host interrupts on the Mac and 600,000 on bare-metal x86, and planted bugs were caught.
 - *Still to measure:* copies, hardware-first against held. A mapped image running code on HVF. **The KVM kick without a signal handler:** the prototype installs a handler for `SIGUSR1`, which a library mustn't, so the masked signal in `machine.md` needs its own proof.
-- *Stop if* #4403 finds an order of events that needs a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.*
+- *Stop if* objects need a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.* Slice 1 waits for #4403's verdict.
 
-**Slice 1. Hello.** Now six people can work in separate crates.
+**Slice 1. Hello.** Six people, in separate files, and one on the soft engine. `SLICES.md` has the detail for slices 0 and 1.
 - *Built:* the kernel lock, spaces, `Transfer`, threads, control thread, streams, trace ring, stall report.
 - *Faked:* the program arrives as bytes in the launch, every page is mapped up front, and there are no time slices.
 - *Must pass:* row 1; a token passed between two CPUs a million times, aimed at the idle gap (S4, N4); an exact count of exits; the embedder starting 1,000 child processes meanwhile.
-- *Parallel:* one person each for `mem`; `kernel`; `carrick` and `wire`; `sync`; Linux and toy; runner.
+- *Parallel:* one person each for `mem`; the kernel's threads; the kernel's requests and streams; `carrick`; Linux; runner and toy. One more starts the x86-64 soft engine.
 - *Stop if* a system call's exit count can't be made constant, or a waiter appears that is neither a thread nor an observer.
 
 **Slice 2. Children.**
@@ -432,17 +489,26 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* by family, as in section 9. *Stop if* a slice reaches its high figure with a fifth of its census calls unwritten.
 
-### The soft track
+### The soft engines
 
-It runs beside the slices and never blocks one.
+**They count only when their CPUs run in parallel** (charter decision 5). Two builders, one for each engine, work from slice 1 to the end. They share no files with anyone else: their crates depend only on `carrick-machine`'s traits.
 
-1. **x86-64, taking turns.** Import the engine with #4397's seven fixes and its harness. One host thread runs all the guest's CPUs in an order set by a seed, and any failure replays from its seed. The three design flaws come in as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step.
-2. **arm64, taking turns.** The same, with #4398's native exclusives, and its rules written down.
-3. **In parallel,** one engine at a time, when its harness passes in this tree, idle and loaded.
+1. **Import, with the fixes in the first commit that builds.** x86-64 brings #4397's seven, three of them as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step. arm64 brings #4398's native exclusives and its latest fix: a page's version is read before its code is fetched, not after. With three CPUs racing over a page that was becoming code, and a code change that didn't stop the others, the engine ran stale code 6,157 times in 20,000 rewrites without the fix and never with it. That's under emulation so far. Its slow stores also go through `memcpy`, like x86's bug 6, so they need the one way to store too.
+2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it.
+3. **Taking turns** on one host thread, in an order set by a seed. This is a building stage and stays as a race finder, because a failure replays from its seed.
+4. **In parallel** on every ladder program so far.
+5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. Both must be under 10 times before slice 8 can pass there. That's 500 to 800 lines on x86-64, designed and not built.
 
-A soft failure that is the kernel's fault stops the line like any other. One that is the engine's fault is an issue on this track.
+**What a slice may close without:** any soft lane. A slice closes on KVM and HVF. *Tripwire:* if either engine falls two slices behind this table, the owner hears why.
 
-**What this means for charter decision 5.** Programs see several CPUs on a soft machine from the start, but at first only one runs at a time. So soft is hardware's equal in behaviour, not in parallelism or speed. On x86, calls and returns are about 100 times slower than KVM, so nobody should expect `gcc` there. On arm64, simple loops are 1.3 to 13 times slower than native.
+**What must be true before we claim the first proof,** on all four of KVM x86-64, HVF arm64, soft x86-64 and soft arm64:
+
+- The stress runs 30 minutes, with twice as many threads as CPUs, and no failure is unexplained.
+- The shell session, `apt-get install git gcc` from the internet, and the compile all pass, on one commit.
+- Each soft CPU has its own host thread, and row 10 shows two of them running programs at the same moment.
+- Each engine's own harness passes in that commit, idle and loaded.
+
+Pull requests install from a recorded copy of the package mirror, so that somebody else's server can't turn a lane red. The claim itself uses the real internet.
 
 ## 8. How we work on this branch
 
@@ -450,7 +516,7 @@ A soft failure that is the kernel's fault stops the line like any other. One tha
 |---|---|---|---|
 | **Save** | Neutral crates as ordinary Rust tests with a fake CPU; loom | any laptop | 60 s |
 | **Push** | Every ladder program so far, on real Linux and then on what this host has | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Required: checks, KVM x86-64, HVF arm64. Reported: both soft lanes | hosted Linux, and one signed Mac | 10 min |
+| **Pull request** | Required: checks, KVM x86-64, HVF arm64. Reported: both soft lanes, which are required on changes to the engines | hosted Linux, and the m4 | 10 min |
 | **Nightly** | The stress, 30 minutes per lane, new seeds | the same | no unexplained failure |
 
 - **`next` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
@@ -466,7 +532,7 @@ A soft failure that is the kernel's fault stops the line like any other. One tha
 
 ## 9. Size, risks and stops
 
-**The first version said 42,000 lines, and I don't believe it.** It gave the Linux side 18,500. This time I counted gVisor, which is Apache-licensed and runs the same kinds of program (code lines at `4641f62`, no tests), and set the census beside it.
+The first version said 42,000 lines and gave the Linux side 18,500, which was far too low. These figures come from gVisor, which is Apache-licensed and runs the same kinds of program (code lines at `4641f62`, no tests), with the census beside it.
 
 | Family | gVisor | In the census | Ours, low to high |
 |---|---:|---:|---:|
@@ -483,19 +549,19 @@ A soft failure that is the kernel's fault stops the line like any other. One tha
 | Scratch files, overlay, image reader | 8,500 | | 3,500–5,500 |
 | **Linux side** | **60,300** | | **27,500–43,200** |
 
-The critique guessed 35,000 to 60,000. The census is why I'm lower, most of all for `/proc`. **Full first proof: 45,000 to 69,000 new lines. The smaller one, ending at slice 7: 40,000 to 60,000.** Plan near the top, because the census counts calls and not their corner cases. The soft track adds 3,500 to 6,000, and 29,000 imported.
+**First proof: 50,000 to 76,000 new lines, soft engines included, and about 33,000 imported before trimming.** Plan near the top, because the census counts calls and not their corner cases. Slice 9 adds 2,800 to 4,500.
 
 ### The riskiest guesses, in order
 
 | | Guess | Evidence so far | If it fails |
 |---|---|---|---|
 | 1 | The Linux side fits its range | gVisor's count and the census | The owner cuts the proof, not the quality |
-| 2 | The one way to wait is right, for threads and objects | On paper, twice. #4403 is building it | Fix it before anything uses it |
+| 2 | The one way to wait is right, for threads and objects | #4403: threads hold in 25 scenarios, some cut short. Objects aren't modelled yet | Fix it before anything uses it |
 | 3 | One kernel lock lasts until slice 4 | None | Split early. The callers don't change |
 | 4 | HVF runs code from a mapped file | KVM does (#2975) | Read the image into RAM |
 | 5 | A KVM kick works without a signal handler | The API document. #4400 used a handler | The embedder lends us a signal, and we say so |
 | 6 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
-| 7 | The soft engines stay correct inside a real kernel | With the fixes, x86 passes every two-CPU row on one machine, arm64 on two | Soft stays on turns |
+| 7 | The soft engines are correct in parallel inside a real kernel, and fast enough for `gcc` | With the fixes, x86 passes every row on one machine. arm64 passed on two, before its newest fix. Calls are far too slow | The proof waits for them. Slices don't |
 | 8 | Guest sockets over host sockets act like Linux | None. A 900-line prototype runs before slice 8 | A packet stack |
 
 ### How this redesign could fail
@@ -509,20 +575,24 @@ The critique guessed 35,000 to 60,000. The census is why I'm lower, most of all 
 | **Tests share the code's misunderstanding** | The stress fails in a way no ladder program shows. Add a program |
 | **The interface keeper becomes the queue** | Three changes to one trait after slice 1 |
 
-## 10. Decisions for the owner
+## 10. What was decided
 
-1. **How big is the first proof?** *Full:* as in the charter, ending with `apt-get install git gcc` over the network and a compile: 45,000 to 69,000 lines. *Smaller:* the threaded stress, then a real distribution's shell with job control and packages installed from local files: 40,000 to 60,000. **I recommend the smaller,** with the network straight after. It tests every idea in the design; the rest is breadth. This is the price of owning the kernel. A stock Linux kernel in the same VM would run these programs today, but the charter rules it out.
-2. **Does a soft CPU that takes turns count for the first proof?** **I recommend yes,** and that decision 5 says: "Programs see several CPUs on every backend from the first day. A soft machine runs them one at a time until its engine passes its own two-CPU proof. Soft matches hardware in behaviour, not in speed."
-3. **When must a host edit show in the guest?** *At every read:* each `read` costs a trip to the host, measured at 5 to 14 µs before any disk work, and nothing can be read ahead. A compiler that opens 2,000 headers and reads each in four pieces makes about 10,000 trips: 0.05 to 0.14 s. *At every `open` and `stat`:* 2,000 trips, 0.01 to 0.03 s, and an open file then reads from memory. **I recommend `open` and `stat`.** Neither can refresh a page a program has already mapped.
-4. **May an embedder give up on a hung folder?** Decision 10 makes a program wait for a change in flight, so a dead network mount would make a container impossible to kill. **I recommend `Folder::abandon()`:** every waiting program gets an I/O error, and nobody learns whether the change happened.
-5. **Can host folders wait until after the proof?** Images are packed files now, so embedders' own file systems and your folders both arrive in slice 9. **I recommend yes.** If your own folders are what you want to use first, slice 9 can come before slice 8.
-6. **Will you give this branch a Mac?** Every arm64 hardware result depends on one. **I recommend the m4.** We have no M1, so its paths can be tested only by pretending, as #4400 did.
+The owner approved this design on 2026-12-22. The charter records each decision.
 
-One wording fix, if you agree: an embedder *limits* memory (decision 3) and doesn't supply it.
+| | Decision | Compared with my recommendation |
+|---|---|---|
+| 1 | **Go.** Slice 0 starts now. Slice 1 waits if #4403 finds a flaw in the waiting mechanism | as proposed |
+| 2 | **The first proof is the full one:** the thread stress, a real Debian shell, `apt-get` from the internet, then compile and run. Slice 7 is a milestone | stricter: I proposed ending at slice 7 |
+| 3 | **Soft CPUs count only when they run in parallel.** Taking turns is a building stage. They don't hold up a slice | stricter: I proposed counting turns |
+| 4 | **A host edit shows at every `read`, `stat` and `open`,** even in an open file. Only a mapped page may stay old | stricter: I proposed `open` and `stat` |
+| 5 | **An embedder may abandon a hung folder,** by explicit choice, never by a timer | as proposed |
+| 6 | **Network first, then host folders** | as proposed |
+| 7 | **The m4 belongs to this branch first.** The old carrier's lane shares it | as proposed. We have no M1, so its paths are tested only by pretending |
+| 8 | **An embedder limits memory** and doesn't supply it | as proposed |
 
 ## 11. Not now
 
-- **Host side:** folders (slice 9), and watching them. Packet networking, ping, raw sockets. Giving memory back, which on a Mac works only by unmapping and mapping again. Core files, a live debugger. A second machine on a Mac.
+- **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back, which on a Mac works only by unmapping and mapping again. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
 - **Also:** all NT code; 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
@@ -541,7 +611,7 @@ One wording fix, if you agree: an embedder *limits* memory (decision 3) and does
 | S5 one lock per space for copies | Adopted, and I changed sides | The CPU's copy goes first. Table pages live as long as the space. Slice 0 measures |
 | S6 convoys on handed-over locks | Changed | 6.3. An offer, not a free lock with a sleeper |
 | S7 scratch has no limit | Adopted | Slice 6 |
-| S8 soft on the critical path | Adopted | The soft track |
+| S8 soft on the critical path | Changed by the owner | Soft never blocks a slice, but the proof needs it in parallel (section 7) |
 | S9 exit gives up, or can't be killed | Changed | 4.6. A reserve of frames, since the thread waiting for memory may be the one that must exit to free it. Waits for the host come only in slice 9 |
 | S10 an embedder that forks | Adopted | `Backend::ram`, tested in slice 1 |
 | S11 DNS on loopback | Adopted | Slice 8 |
@@ -559,7 +629,7 @@ One wording fix, if you agree: an embedder *limits* memory (decision 3) and does
 | M12 `kill`, `wait`, then read | Adopted | 4.9. Two events |
 | M13 256 descriptors on a Mac | Adopted | The command line raises its own limit. Embedders are told |
 | M14 owners on links | Moot for images | The packed file holds them. A link in a host folder gets the mount's default |
-| M15 change time, not modify time | Adopted | Slice 9 |
+| M15 change time, not modify time | Moot | Nothing is trusted because of a time any more (4.10) |
 | M16 `run` can't be cancelled | Adopted | 4.9 |
 | M17 splitting private pages | Adopted | 4.5. Private futexes key on space and address |
 | M18 exits inside the host kernel | Adopted | Counted from KVM's own statistics |
