@@ -85,6 +85,9 @@ REQUIRED_CATALOG_ADDITIONS = {
     "libc::proc_listallpids",
     "libc::syscall",
     "libc::waitpid",
+    "rustix::fs::openat",
+    "rustix::fs::statat",
+    "rustix::fs::unlinkat",
     "std::fs::OpenOptions::open",
 }
 EXPECTED_PRODUCTION_OPERATIONS = (
