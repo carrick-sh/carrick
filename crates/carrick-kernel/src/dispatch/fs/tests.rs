@@ -4521,6 +4521,78 @@ fn dnotify_child_attrib_matches_macos_private_tmp_alias() {
     assert_eq!(take_process_sigpoll_fd(&context, signum), parent_fd);
 }
 
+/// A duplicate of the run's stdin (`dup(0)`) is left blocking when it is made,
+/// because it shares stdin's open file description. Every reader of it must
+/// still leave an empty stdin to a readiness wait: a host `read(2)` that
+/// blocks holds the executor, and no other guest thread of a one-seat carrier
+/// runs until input arrives.
+#[test]
+fn a_read_of_an_empty_duplicated_stdin_waits_for_readiness() {
+    const BUFFER: u64 = 0x1100;
+    const IOVEC: u64 = 0x1200;
+    let stdin_dup = |host_fd: i32| {
+        OpenFile::from_open_description_with_status_flags(
+            Arc::new(RwLock::new(OpenDescription::HostPipe {
+                host_fd: HostFdRef::new(host_fd),
+                is_read_end: true,
+                pipe_id: 44,
+                base: OpenDescriptionBase::new(0),
+                pty: None,
+                bidirectional: false,
+                write_kind: HostWriteKind::PipeLike,
+                stdio_stream: Some(0),
+            })),
+            LINUX_O_RDONLY,
+            0,
+        )
+    };
+    for (call, number, target) in [("read", 63, BUFFER), ("readv", 65, IOVEC)] {
+        let mut host_fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(host_fds.as_mut_ptr()) }, 0);
+        let [host_read, host_write] = host_fds;
+        let mut dispatcher = SyscallDispatcher::new();
+        let fd = dispatcher
+            .install_fd_at_or_above(3, stdin_dup(host_read))
+            .expect("install the duplicated stdin");
+        let reporter = CompatReporter::default();
+        let mut memory = LinearMemory::new(0x1000, vec![0; 0x1000]);
+        memory
+            .write_bytes(IOVEC, &[BUFFER.to_le_bytes(), 1u64.to_le_bytes()].concat())
+            .unwrap();
+        let args = [fd as u64, target, 1, 0, 0, 0];
+        let mut read = || {
+            dispatcher
+                .dispatch(
+                    &dispatcher.capture_one_task_context().unwrap(),
+                    SyscallRequest::new(number, SyscallArgs::from(args)),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch the read")
+        };
+
+        // With a byte there no read can block, and it shows whether the next
+        // one would.
+        assert_eq!(
+            unsafe { libc::write(host_write, b"R".as_ptr().cast(), 1) },
+            1
+        );
+        assert_eq!(read(), DispatchOutcome::Returned { value: 1 });
+        let flags = unsafe { libc::fcntl(host_read, libc::F_GETFL) };
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "{call} of an empty stdin would block in the host"
+        );
+        let empty = read();
+        assert!(
+            matches!(empty, DispatchOutcome::WaitOnFds { .. }),
+            "{call} of an empty stdin must wait for readiness, got {empty:?}"
+        );
+        unsafe { libc::close(host_write) };
+    }
+}
+
 #[test]
 fn staged_splice_pipe_bytes_preserve_fifo_order() {
     let mut host_fds = [-1; 2];
