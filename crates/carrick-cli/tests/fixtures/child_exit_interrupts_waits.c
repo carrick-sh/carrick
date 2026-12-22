@@ -33,10 +33,11 @@
  *                  first deadline: before the last exit. stderr gets the
  *                  result, the time, the handler runs so far, and how many of
  *                  them (`own`) were in the waiting thread.
- *   timed-stop-*   a child waits 300 ms (futex, nanosleep, ppoll) while its
- *                  parent stops and continues it at least 100 ms apart. No
- *                  handler runs, so the wait goes on to its first deadline:
- *                  it ends before STOP_ROUNDS rounds, not after the last one.
+ *   timed-stop-*   a child waits 300 ms while its parent stops and continues
+ *                  it at least 100 ms apart. No handler runs, so the wait
+ *                  goes on with the time it had left: it ends before
+ *                  STOP_ROUNDS rounds, not after the last one. A ppoll that
+ *                  cannot write its time left (ppoll-const) returns EINTR.
  *
  * A handler that finds the parent short of its wait forks the next child, so
  * no case depends on when a child exits. The children's sleeps only let the
@@ -52,15 +53,18 @@ enum {
     NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
     NR_FUTEX = 202, NR_CLOCK_GETTIME = 228, NR_EXIT_GROUP = 231,
-    NR_PIPE2 = 293, NR_KILL = 62, NR_PPOLL = 271
+    NR_PIPE2 = 293, NR_KILL = 62, NR_PPOLL = 271, NR_PSELECT6 = 270,
+    NR_POLL = 7
 };
-static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     i64 ret;
     register u64 r10 __asm__("r10") = a3;
-    register u64 r8 __asm__("r8") = 0;
+    register u64 r8 __asm__("r8") = a4;
+    register u64 r9 __asm__("r9") = a5;
     __asm__ volatile("syscall"
                      : "=a"(ret)
-                     : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8)
+                     : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8),
+                       "r"(r9)
                      : "rcx", "r11", "memory");
     return ret;
 }
@@ -70,24 +74,28 @@ enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
     NR_FUTEX = 98, NR_CLOCK_GETTIME = 113, NR_EXIT_GROUP = 94,
-    NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73
+    NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73, NR_PSELECT6 = 72
 };
-static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     register u64 x8 __asm__("x8") = nr;
     register i64 x0 __asm__("x0") = (i64)a0;
     register u64 x1 __asm__("x1") = a1;
     register u64 x2 __asm__("x2") = a2;
     register u64 x3 __asm__("x3") = a3;
-    register u64 x4 __asm__("x4") = 0;
+    register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
     __asm__ volatile("svc #0"
                      : "+r"(x0)
-                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
                      : "memory");
     return x0;
 }
 __asm__(".global restorer\nrestorer:\n mov x8, #139\n svc #0\n brk #0\n");
 #endif
 extern void restorer(void);
+static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+    return sys6(nr, a0, a1, a2, a3, 0, 0);
+}
 
 #define ROUNDS 32
 #define TIMED_EXITS 10
@@ -425,22 +433,39 @@ static i64 nanosleep_300ms(void) {
     u64 time[2] = {0, 300000000};
     return sys(NR_NANOSLEEP, (u64)time, 0, 0, 0);
 }
+struct pollfd {
+    int fd;
+    short events, revents;
+};
 static i64 ppoll_300ms(void) {
     u64 limit[2] = {0, 300000000};
-    struct {
-        int fd;
-        short events, revents;
-    } quiet_pipe = {in[0], 1, 0};
+    struct pollfd quiet_pipe = {in[0], 1, 0};
     return sys(NR_PPOLL, (u64)&quiet_pipe, 1, (u64)limit, 0);
 }
-static void timed_stop(const char *label, i64 (*wait)(void)) {
+static i64 ppoll_const(void) {
+    static const u64 limit[2] = {0, 300000000};
+    struct pollfd quiet_pipe = {in[0], 1, 0};
+    return sys(NR_PPOLL, (u64)&quiet_pipe, 1, (u64)limit, 0) + EINTR;
+}
+static i64 pselect6_300ms(void) {
+    u64 limit[2] = {0, 300000000};
+    u64 quiet_pipe = 1UL << in[0];
+    return sys6(NR_PSELECT6, (u64)in[0] + 1, (u64)&quiet_pipe, 0, 0, (u64)limit, 0);
+}
+#if defined(__x86_64__)
+static i64 poll_300ms(void) {
+    struct pollfd quiet_pipe = {in[0], 1, 0};
+    return sys(NR_POLL, (u64)&quiet_pipe, 1, 300, 0);
+}
+#endif
+static void timed_stop(const char *label, i64 (*wait)(void), u64 at_least) {
     i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
     if (pid == 0) {
         put(other[1]);
         u64 start = now_ms();
         i64 got = wait();
         check(got == 0, 41);
-        check(now_ms() - start >= 299, 42);
+        check(now_ms() - start >= at_least, 42);
         die(0);
     }
     check(pid > 0, 21);
@@ -463,11 +488,20 @@ static void timed_stop(const char *label, i64 (*wait)(void)) {
     note(label, rounds);
     sys(NR_WRITE, 2, (u64) "\n", 1, 0);
 }
-static void timed_stop_futex(void) { timed_stop("timed-stop-futex rounds=", futex_300ms); }
-static void timed_stop_nanosleep(void) {
-    timed_stop("timed-stop-nanosleep rounds=", nanosleep_300ms);
+static void stop_futex(void) { timed_stop("timed-stop-futex rounds=", futex_300ms, 299); }
+static void stop_nanosleep(void) {
+    timed_stop("timed-stop-nanosleep rounds=", nanosleep_300ms, 299);
 }
-static void timed_stop_ppoll(void) { timed_stop("timed-stop-ppoll rounds=", ppoll_300ms); }
+static void stop_ppoll(void) { timed_stop("timed-stop-ppoll rounds=", ppoll_300ms, 299); }
+static void stop_ppoll_const(void) {
+    timed_stop("timed-stop-ppoll-const rounds=", ppoll_const, 0);
+}
+static void stop_pselect6(void) {
+    timed_stop("timed-stop-pselect6 rounds=", pselect6_300ms, 299);
+}
+#if defined(__x86_64__)
+static void stop_poll(void) { timed_stop("timed-stop-poll rounds=", poll_300ms, 299); }
+#endif
 
 static void open_pipes(void) {
     check(sys(NR_PIPE2, (u64)in, 0, 0, 0) == 0, 18);
@@ -502,9 +536,14 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("one\n", one);
     run("handed-on\n", handed_on);
     run("futex-timed-sibling\n", futex_timed_sibling);
-    run("timed-stop-futex\n", timed_stop_futex);
-    run("timed-stop-nanosleep\n", timed_stop_nanosleep);
-    run("timed-stop-ppoll\n", timed_stop_ppoll);
+    run("timed-stop-futex\n", stop_futex);
+    run("timed-stop-nanosleep\n", stop_nanosleep);
+    run("timed-stop-ppoll\n", stop_ppoll);
+    run("timed-stop-ppoll-const\n", stop_ppoll_const);
+    run("timed-stop-pselect6\n", stop_pselect6);
+#if defined(__x86_64__)
+    run("timed-stop-poll\n", stop_poll);
+#endif
 #ifndef HOST_LOADED_ROOT
     open_pipes();
     read_eintr();

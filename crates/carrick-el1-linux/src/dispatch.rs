@@ -4281,14 +4281,19 @@ fn complete_ring_poll_output<'p, C: carrick_core_abi::EntryContext>(
             SyscallResult::new(result),
             diagnostic,
         ),
-        ipc::PollOutput::Select { spans, result } => {
+        ipc::PollOutput::Select {
+            spans,
+            required,
+            result,
+        } => {
             if spans.is_empty() {
                 return FamilyCompletion::Complete(result);
             }
             let Some(process) = process else {
                 return FamilyCompletion::Forward;
             };
-            let outcome = process.complete_copyout_spans(spans, SyscallResult::new(result));
+            let outcome =
+                process.complete_copyout_spans(spans, required, SyscallResult::new(result));
             carrick_personality_linux::lifecycle::lifecycle_effect(&outcome)
         }
     }

@@ -20,7 +20,8 @@
  *   thread     tgkill(root, SIGUSR1), SA_RESTART: the handler runs, the read
  *              restarts.
  *   process    kill(getpid(), SIGUSR1).
- *   job        SIGCHLD of the root's child stopping, then continuing.
+ *   job        SIGCHLD of the root's child stopping, then continuing. The
+ *              child waits in ppoll on stdin all the while.
  *   held       SIGUSR2, which the root blocks, and SIGWINCH, ignored by
  *              default, end nothing; the next SIGUSR1 still arrives.
  *   child      SIGCHLD of the child's exit.
@@ -189,6 +190,11 @@ static void send(u64 nr, u64 a0, u64 a1, u64 a2) {
     }
 }
 
+struct pollfd {
+    int fd;
+    short events, revents;
+};
+
 static void publish(volatile u32 *word, u32 now) {
     __atomic_store_n(word, now, __ATOMIC_SEQ_CST);
     sys(NR_FUTEX, (u64)word, FUTEX_WAKE_PRIVATE, 2, 0);
@@ -213,10 +219,7 @@ static void shared_step(int who, u32 now) {
             u32 event[4];
             got = sys(NR_EPOLL_PWAIT, (u64)epoll, (u64)event, 1, (u64)-1);
         } else {
-            struct {
-                int fd;
-                short events, revents;
-            } input = {0, 1, 0};
+            struct pollfd input = {0, 1, 0};
             got = sys(NR_PPOLL, (u64)&input, 1, 0, 0);
         }
         if (got != -EINTR) {
@@ -372,10 +375,10 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     root = sys(NR_GETPID, 0, 0, 0, 0);
     child = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
     if (child == 0) {
-        static volatile u32 never;
-        for (;;) {
-            sys(NR_FUTEX, (u64)&never, FUTEX_WAIT_PRIVATE, 0, 0);
-        }
+        /* A stop and a continue run no handler: this wait never returns. */
+        struct pollfd input = {0, 1, 0};
+        sys(NR_PPOLL, (u64)&input, 1, 0, 0);
+        die(37);
     }
     if (child < 0) {
         die(27);

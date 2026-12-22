@@ -808,6 +808,8 @@ pub(crate) enum PollOutput {
     },
     Select {
         spans: alloc::vec::Vec<(carrick_guest_arch::UserVa, alloc::vec::Vec<u8>)>,
+        /// Bytes of `spans` before the time left, whose fault Linux ignores.
+        required: usize,
         result: i64,
     },
 }
@@ -1118,12 +1120,57 @@ fn native_select_output<E: IpcExecution>(
     spans
         .try_reserve_exact(4)
         .map_err(|_| carrick_abi::LINUX_ENOMEM)?;
+    let mut required = 0;
     for copy in select_copies(layout, timeout, remaining_ns, ready, result) {
         let mut bytes = select_output_buffer(copy.len)?;
         copy.fill(0, &mut bytes);
+        if copy.literal.is_none() {
+            required += copy.len;
+        }
         spans.push((UserVa::new(copy.address.0), bytes));
     }
-    Ok(PollOutput::Select { spans, result })
+    Ok(PollOutput::Select {
+        spans,
+        required,
+        result,
+    })
+}
+
+/// A signal ended this wait: `EINTR`, the time left, and how the call starts
+/// again if no handler runs. `poll` has no timeout in guest memory, so
+/// `restart_syscall(2)` goes on to its first deadline. The other calls get
+/// their time left in place of their timeout and start again from it. A
+/// stopped process so spends none of it, as on Linux (#4350).
+fn interrupted_readiness<E: IpcExecution, M: UserCopy>(
+    sched: &mut E,
+    frame: &mut E::Frame,
+    user: &mut M,
+    output: &mut Option<PollOutput>,
+    select: Option<IpcSelectOutput>,
+    deadline: carrick_el1_abi::ipc::IpcCounterDeadline,
+    entry_word: u64,
+) -> IpcServed {
+    use crate::dispatch::PollTimeoutKind;
+
+    let restarted =
+        frame.canonical_ordinal().raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw();
+    let timeout = if select.is_some() {
+        Some(argument_word(frame, 4))
+    } else {
+        (!restarted && frame.poll_timeout_kind() == PollTimeoutKind::Timespec)
+            .then(|| argument_word(frame, 2))
+    };
+    let result = carrick_syscall_abi::LINUX_EINTR.guest_retval();
+    if let Some(timeout) = timeout {
+        let layout = select.unwrap_or(IpcSelectOutput::EMPTY);
+        match native_select_output(layout, IpcUserVa(timeout), sched, &[], deadline, result) {
+            Ok(answer) => *output = Some(answer),
+            Err(errno) => return poll_result(frame, errno.guest_retval()),
+        }
+    }
+    let poll_deadline = timeout.is_none().then(|| deadline.get().unwrap_or(0));
+    user.retain_poll_restart(entry_word, poll_deadline);
+    poll_result(frame, result)
 }
 
 fn select_output_buffer(
@@ -1307,7 +1354,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
 
     const POLLFD_BYTES: usize = core::mem::size_of::<PollFd>();
 
-    use carrick_syscall_abi::{LINUX_EBADF, LINUX_EFAULT, LINUX_EINTR, LINUX_EINVAL};
+    use carrick_syscall_abi::{LINUX_EBADF, LINUX_EFAULT, LINUX_EINVAL};
 
     let ordinal = frame.canonical_ordinal();
     let arg0 = argument_word(frame, 0);
@@ -1393,23 +1440,16 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             {
                 finish(sched, token, region);
                 *keep_sigmask = true;
-                // x86_64 `SYS_poll` shares canonical ordinal 73 (`nr::PPOLL`)
-                // via `CARRICK_PRIVATE_X86_POLL`; distinguish it by timeout kind
-                // (or `RESTART_SYSCALL` on a repeated stop).
-                let poll_dl = (select.is_none()
-                    && (timeout_kind == PollTimeoutKind::Milliseconds
-                        || ordinal.raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw()))
-                .then_some(op.deadline.get().unwrap_or(0));
                 let entry_word = sched.restart_entry_word(frame, op.orig_x0);
-                user.retain_poll_restart(entry_word, poll_dl);
-                let result = LINUX_EINTR.guest_retval();
-                if let Some(layout) = &select {
-                    match native_select_output(*layout, op.buf, sched, &[], op.deadline, result) {
-                        Ok(answer) => *output = Some(answer),
-                        Err(errno) => return poll_result(frame, errno.guest_retval()),
-                    }
-                }
-                return poll_result(frame, result);
+                return interrupted_readiness(
+                    sched,
+                    frame,
+                    user,
+                    output,
+                    select,
+                    op.deadline,
+                    entry_word,
+                );
             }
             if op.select.hosts == carrick_el1_abi::ipc::SelectHosts::Owed {
                 // The set's record never registered its carrier members (a
@@ -1480,27 +1520,10 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
         if let Some(deadline) = accepted {
             if user.interrupt_pending_wait() {
                 *keep_sigmask = true;
-                let poll_dl = (select.is_none()
-                    && (timeout_kind == PollTimeoutKind::Milliseconds
-                        || ordinal.raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw()))
-                .then_some(deadline.get().unwrap_or(0));
                 let entry_word = sched.restart_entry_word(frame, arg0);
-                user.retain_poll_restart(entry_word, poll_dl);
-                let result = LINUX_EINTR.guest_retval();
-                if let Some(layout) = &select {
-                    match native_select_output(
-                        *layout,
-                        IpcUserVa(timeout_arg),
-                        sched,
-                        &[],
-                        deadline,
-                        result,
-                    ) {
-                        Ok(answer) => *output = Some(answer),
-                        Err(errno) => return poll_result(frame, errno.guest_retval()),
-                    }
-                }
-                return poll_result(frame, result);
+                return interrupted_readiness(
+                    sched, frame, user, output, select, deadline, entry_word,
+                );
             }
             if select.is_none() {
                 let Ok(limit) = authority.limit(table) else {
@@ -4624,6 +4647,8 @@ mod tests {
         signal: bool,
         /// The thread's retained rerun answer.
         accepted: Option<carrick_core_abi::wait::AcceptedWait>,
+        /// The retained restart: the call's entry word, and `poll`'s deadline.
+        restart: Option<(u64, Option<u64>)>,
     }
     impl<'a> NativeOwner<'a> {
         fn new(w: &'a World, page: u64, mask: &'a MaskState) -> Self {
@@ -4644,10 +4669,14 @@ mod tests {
                 probes: Vec::new(),
                 signal: false,
                 accepted: None,
+                restart: None,
             }
         }
     }
     impl UserCopy for NativeOwner<'_> {
+        fn retain_poll_restart(&mut self, entry_word: u64, deadline: Option<u64>) {
+            assert!(self.restart.replace((entry_word, deadline)).is_none());
+        }
         fn copy_in(&mut self, dst: &mut [u8], src: u64) -> bool {
             self.inner.copy_in(dst, src)
         }
@@ -5589,7 +5618,10 @@ mod tests {
             (RETURNED, 1),
             "the woken set reports the pipe it accepted"
         );
-        let Some(PollOutput::Select { spans, result: 1 }) = out else {
+        let Some(PollOutput::Select {
+            spans, result: 1, ..
+        }) = out
+        else {
             panic!("expected the select's read set");
         };
         assert_eq!(
@@ -5663,7 +5695,7 @@ mod tests {
             "the set is retired"
         );
         assert_eq!(w.host().refcount(a, Fd(r1)), Ok(pins), "its pins released");
-        let Some(PollOutput::Select { spans, result }) = out else {
+        let Some(PollOutput::Select { spans, result, .. }) = out else {
             panic!("an interrupted select writes its remaining timeout");
         };
         assert_eq!(result, eintr);
@@ -5671,6 +5703,92 @@ mod tests {
         assert_eq!(spans[0].0.raw(), timeout);
         let seconds = i64::from_ne_bytes(spans[0].1[..8].try_into().unwrap());
         assert!((0..=5).contains(&seconds), "remaining {seconds}s of 5s");
+    }
+
+    /// #4350: a signal that ends a `ppoll` or a `pselect6` leaves the time left
+    /// in place of the call's timeout, so a rerun does not start the timeout
+    /// again. No byte of it is required: a fault there answers `EINTR` too.
+    /// `restart_syscall(2)` has no timeout to write and keeps its deadline.
+    #[test]
+    fn an_interrupted_readiness_wait_keeps_the_time_it_has_left() {
+        let mut w = world();
+        let mut cpu = core::mem::take(&mut w.cpu);
+        let mut sched = Sched {
+            handoff: None,
+            zone: &w.zone,
+            slot: SLOT,
+            task: &w.task,
+            cpu: &mut cpu,
+            user: &HardwareUserWord,
+            counters: w.counters,
+        };
+        let eintr = carrick_syscall_abi::LINUX_EINTR.guest_retval();
+        let end = sched.now() + sched.ticks(3_600_000_000_000);
+        let deadline = carrick_el1_abi::ipc::IpcCounterDeadline::at(end);
+        let timeout = 0x30000;
+        let restart = carrick_syscall_abi::nr::RESTART_SYSCALL.raw();
+        let sets = IpcSelectOutput {
+            sets: [IpcUserVa(0x20000), IpcUserVa(0), IpcUserVa(0)],
+            words: 1,
+            ..IpcSelectOutput::EMPTY
+        };
+        for (ordinal, select, timeout_argument) in [
+            (73, None, Some(2)),       // ppoll
+            (72, Some(sets), Some(4)), // pselect6
+            (restart, None, None),
+        ] {
+            let mask = MaskState {
+                armed: Default::default(),
+                arms: Default::default(),
+                accept: Cell::new(true),
+            };
+            let mut owner = NativeOwner::new(&w, 0x90000, &mask);
+            let mut frame = syscall(0, 0, 0, 0, A_SVC);
+            frame.x[8] = ordinal;
+            if let Some(argument) = timeout_argument {
+                frame.x[argument] = timeout;
+            }
+            let mut out = None;
+            assert_eq!(
+                interrupted_readiness(
+                    &mut sched, &mut frame, &mut owner, &mut out, select, deadline, 7
+                ),
+                IpcServed::Returned { switched: false }
+            );
+            assert_eq!(frame.x[0], eintr as u64);
+            if timeout_argument.is_none() {
+                assert!(out.is_none());
+                assert_eq!(owner.restart, Some((7, Some(end))));
+                continue;
+            }
+            assert_eq!(owner.restart, Some((7, None)), "it starts again by itself");
+            let Some(PollOutput::Select {
+                spans,
+                required: 0,
+                result,
+            }) = out
+            else {
+                panic!("the time left, and nothing that must land");
+            };
+            assert_eq!((spans.len(), result), (1, eintr));
+            assert_eq!(spans[0].0.raw(), timeout);
+            let seconds = i64::from_ne_bytes(spans[0].1[..8].try_into().unwrap());
+            assert!((3_500..3_600).contains(&seconds), "{seconds}s left");
+        }
+        // An answered select requires its sets, and only them.
+        let ready = [SelectReady {
+            fd: 3,
+            ready: crate::file_table::LINUX_POLLIN,
+        }];
+        let answered = native_select_output(sets, IpcUserVa(timeout), &sched, &ready, deadline, 1);
+        assert!(matches!(
+            answered,
+            Ok(PollOutput::Select {
+                required: 8,
+                result: 1,
+                ..
+            })
+        ));
     }
 
     /// #2588: a native child's blocking `pselect6` on a zone pipe that meets
@@ -5914,7 +6032,10 @@ mod tests {
             "completed pselect6 disarms the temporary mask"
         );
         assert_eq!(w.host().refcount(a, Fd(r1)), Ok(pins), "pipe pin released");
-        let Some(PollOutput::Select { spans, result: 1 }) = out else {
+        let Some(PollOutput::Select {
+            spans, result: 1, ..
+        }) = out
+        else {
             panic!("expected Select output");
         };
         assert_eq!(spans[0].1, read_bit);
@@ -6177,7 +6298,10 @@ mod tests {
         }
         assert_eq!(frame.x[0], 0);
         assert_eq!(mask.armed.get(), None, "temporary mask disarmed on timeout");
-        let Some(PollOutput::Select { spans, result: 0 }) = out else {
+        let Some(PollOutput::Select {
+            spans, result: 0, ..
+        }) = out
+        else {
             panic!("expected Select output on pselect6 timeout");
         };
         assert_eq!(spans.len(), 1);
@@ -9953,6 +10077,7 @@ mod tests {
         fn complete_copyout_spans(
             &mut self,
             spans: Vec<(carrick_guest_arch::UserVa, Vec<u8>)>,
+            _required: usize,
             result: carrick_personality_linux::abi::entry::SyscallResult,
         ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
             let mut copy = crate::file::ValidatedCopy {

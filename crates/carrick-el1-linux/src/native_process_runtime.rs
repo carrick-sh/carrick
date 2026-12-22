@@ -8896,7 +8896,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                     },
                                     offset: 0,
                                     result: SyscallResult::new(i64::from(zombie.namespace_pid)),
-                                    prefix_on_fault: false,
+                                    on_fault: service::CopyFault::Refuse,
                                     effect: None,
                                 });
                                 drop(consumed);
@@ -9632,7 +9632,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         },
                         offset: 0,
                         result: SyscallResult::new(i64::from(signal.number())),
-                        prefix_on_fault: false,
+                        on_fault: service::CopyFault::Refuse,
                         effect: None,
                     });
                     return Ok(SignalResume::Outcome(self.finish_output_outcome(result)));
@@ -9888,7 +9888,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 },
                 offset: 0,
                 result: interrupted,
-                prefix_on_fault: false,
+                on_fault: service::CopyFault::Refuse,
                 effect: None,
             });
             self.finish_output_outcome(result)
@@ -14892,7 +14892,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
             data: service::CopyoutData::Bytes { address, bytes },
             offset: 0,
             result: SyscallResult::new(0),
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::Refuse,
             effect: Some(effect),
         });
         self.finish_output_outcome(result)
@@ -14906,7 +14906,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         let result = self.finish_copyout(service::OwnedCopyout {
             data: service::CopyoutData::Bytes { address, bytes },
             offset: 0,
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::Refuse,
             result,
             effect: None,
         });
@@ -14915,12 +14915,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
     fn complete_copyout_spans(
         &mut self,
         spans: Vec<(UserVa, Vec<u8>)>,
+        required: usize,
         result: SyscallResult,
     ) -> LifecycleOutcome {
         let result = self.finish_copyout(service::OwnedCopyout {
             data: service::CopyoutData::Spans(spans),
             offset: 0,
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::TimeLeft { required },
             result,
             effect: None,
         });
@@ -14934,7 +14935,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         let result = self.finish_copyout(service::OwnedCopyout {
             data: service::CopyoutData::Poll(fields),
             offset: 0,
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::Refuse,
             result,
             effect: None,
         });

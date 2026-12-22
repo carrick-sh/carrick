@@ -3410,7 +3410,7 @@ fn x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout() {
 #[cfg(test)]
 #[test]
 fn settle_service_exit_refuses_undrained_copyout_without_mutating_state() {
-    use super::service::{CopyoutData, DrainedServiceExit, OwnedCopyout};
+    use super::service::{CopyFault, CopyoutData, DrainedServiceExit, OwnedCopyout};
 
     let fixture = native_exec_fixture();
     let source = BornInZoneSource {
@@ -3437,7 +3437,7 @@ fn settle_service_exit_refuses_undrained_copyout_without_mutating_state() {
         },
         offset: 0,
         result: SyscallResult::new(32),
-        prefix_on_fault: true,
+        on_fault: CopyFault::Prefix,
         effect: None,
     }));
 
@@ -12746,7 +12746,7 @@ fn completed_output_busy_yields(in_preparation: bool) {
             },
             offset: 0,
             result: SyscallResult::new(37),
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::Refuse,
         });
         assert!(
             matches!(result, Ok(NativeResume::Left(None))),
@@ -12863,7 +12863,7 @@ fn poll_revents_crossing_a_page_retains_partial_copy_and_fault() {
             )]),
             offset: 0,
             result: SyscallResult::new(1),
-            prefix_on_fault: false,
+            on_fault: service::CopyFault::Refuse,
         };
         let result = entry.finish_copyout(output);
         let bytes = 0x1234_i16.to_ne_bytes();

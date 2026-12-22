@@ -515,8 +515,21 @@ pub(super) struct OwnedCopyout<'a> {
     pub data: CopyoutData,
     pub offset: usize,
     pub result: SyscallResult,
-    pub prefix_on_fault: bool,
+    pub on_fault: CopyFault,
     pub effect: Option<Box<dyn carrick_personality_linux::lifecycle::CopyoutEffect + 'a>>,
+}
+
+/// What a call answers when its output faults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CopyFault {
+    /// `EFAULT`.
+    Refuse,
+    /// The bytes already copied, or `EFAULT` for none.
+    Prefix,
+    /// `EFAULT` within the first `required` bytes. After them comes the time
+    /// left of a wait: Linux ignores a fault there, but a call that cannot
+    /// read its time left back does not start again (#4350).
+    TimeLeft { required: usize },
 }
 
 pub(super) enum CopyoutData {
@@ -1412,7 +1425,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
         mut output: OwnedCopyout<'a>,
     ) -> Result<NativeResume, NativeProcessError> {
-        if !output.prefix_on_fault
+        if output.on_fault == CopyFault::Refuse
             && let CopyoutData::Bytes { address, bytes } = &output.data
             && !carrick_guest_arch::lower_half_range(address.raw(), bytes.len() as u64)
         {
@@ -1426,7 +1439,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if matches!(output.data, CopyoutData::Poll(_) | CopyoutData::Spans(_))
                 && !carrick_guest_arch::lower_half_range(address.raw(), count as u64)
             {
-                return Err(NativeProcessError::Fault);
+                return self.copy_fault(&output);
             }
             match self.copy_owner_frame(address, bytes) {
                 Ok(()) => output.offset += count,
@@ -1505,15 +1518,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                 ServiceCompletion::RetrySyscall,
                             );
                         }
-                        Err(NativeProcessError::Fault) if output.prefix_on_fault => {
-                            return Ok(entropy_copy_fault(output.offset));
-                        }
+                        Err(NativeProcessError::Fault) => return self.copy_fault(&output),
                         Err(error) => return Err(error),
                     }
                 }
-                Err(NativeProcessError::Fault) if output.prefix_on_fault => {
-                    return Ok(entropy_copy_fault(output.offset));
-                }
+                Err(NativeProcessError::Fault) => return self.copy_fault(&output),
                 Err(error) => return Err(error),
             }
         }
@@ -1523,6 +1532,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             });
         }
         Ok(NativeResume::Returned(output.result))
+    }
+
+    /// Answer a copy-out whose next byte faults ([`CopyFault`]).
+    fn copy_fault(
+        &mut self,
+        output: &OwnedCopyout<'a>,
+    ) -> Result<NativeResume, NativeProcessError> {
+        match output.on_fault {
+            CopyFault::Prefix => Ok(entropy_copy_fault(output.offset)),
+            CopyFault::TimeLeft { required } if output.offset >= required => {
+                let _ = self.take_interrupted_child_wait();
+                Ok(NativeResume::Returned(output.result))
+            }
+            CopyFault::Refuse | CopyFault::TimeLeft { .. } => Err(NativeProcessError::Fault),
+        }
     }
 
     /// Authenticate retained adapter custody while the caller holds the graph.
@@ -6149,7 +6173,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 } else {
                     value
                 }),
-                prefix_on_fault: true,
+                on_fault: CopyFault::Prefix,
                 effect: None,
             }));
         }
@@ -6161,12 +6185,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return if matches!(request.operation, ServiceOperation::Fault(_))
                     && result != ServiceResult::Supplied
                 {
-                    if let Some(output) = output.as_ref().filter(|output| output.prefix_on_fault) {
-                        Ok(entropy_copy_fault(output.offset))
-                    } else {
-                        Ok(NativeResume::Returned(SyscallResult::new(
+                    match output.take().map(|output| self.copy_fault(&output)) {
+                        Some(Ok(answer)) => Ok(answer),
+                        Some(Err(_)) | None => Ok(NativeResume::Returned(SyscallResult::new(
                             carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
-                        )))
+                        ))),
                     }
                 } else {
                     Ok(NativeResume::NoPending)
@@ -6230,7 +6253,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                 },
                                 offset: 0,
                                 result: SyscallResult::new(0),
-                                prefix_on_fault: false,
+                                on_fault: CopyFault::Refuse,
                                 effect: None,
                             }));
                             Ok(NativeResume::NoPending)
@@ -6454,10 +6477,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         ),
                         offset: 0,
                         result: completion.result,
-                        prefix_on_fault: matches!(
-                            completion.on_fault,
-                            carrick_personality_linux::native_host_file::FaultAnswer::Delivered
-                        ),
+                        on_fault: match completion.on_fault {
+                            carrick_personality_linux::native_host_file::FaultAnswer::Delivered => {
+                                CopyFault::Prefix
+                            }
+                            carrick_personality_linux::native_host_file::FaultAnswer::Efault => {
+                                CopyFault::Refuse
+                            }
+                        },
                         effect: None,
                     }));
                     Ok(NativeResume::NoPending)

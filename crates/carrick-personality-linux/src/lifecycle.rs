@@ -522,9 +522,12 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
         }
     }
     /// Retain the result and disjoint value-result fields in the caller's MM.
+    /// The bytes after the first `required` are the time left of a wait: a
+    /// fault there keeps the result, and the wait does not start again.
     fn complete_copyout_spans(
         &mut self,
         _spans: alloc::vec::Vec<(UserVa, alloc::vec::Vec<u8>)>,
+        _required: usize,
         _result: SyscallResult,
     ) -> LifecycleOutcome {
         LifecycleOutcome::Returned {

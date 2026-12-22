@@ -334,7 +334,7 @@ impl<
         });
         let mut outcome = match records {
             [Some(first), Some(second)] => {
-                venue.complete_copyout_spans(alloc::vec![first, second], result)
+                venue.complete_copyout_spans(alloc::vec![first, second], usize::MAX, result)
             }
             [Some((address, bytes)), None] | [None, Some((address, bytes))] => {
                 venue.complete_copyout(address, bytes, result)
