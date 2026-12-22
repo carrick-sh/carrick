@@ -53,7 +53,7 @@ CLIPPY_CONFIG_PATH = ROOT / "clippy.toml"
 CATALOG_MANIFEST_PATH = (
     ROOT / "scripts" / "migrate" / "host-authority-catalog.json"
 )
-CATALOG_ENTRY_COUNT = 46
+CATALOG_ENTRY_COUNT = 49
 REQUIRED_ESCAPE_OPERATIONS = {"libc::syscall", "libc::dlopen", "libc::dlsym"}
 REQUIRED_HOST_PID_OPERATIONS = {
     "libc::getpid",
