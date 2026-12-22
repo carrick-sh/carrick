@@ -88,7 +88,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
-| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one |
+| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
 | **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder |
@@ -114,7 +114,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 
 | Habit | Who catches it |
 |---|---|
-| **Numbers that wrap unnoticed** | Overflow checks stay on in the product, kernel included. So a wrap stops with its line. Code that means to wrap says so with `wrapping_add` |
+| **Numbers that wrap unnoticed** | In what *we* build, which is the kernel file and our tests, overflow checks stay on, so a wrap stops with its line. Code that means to wrap says so with `wrapping_add`. **An embedder's build has his profile and not ours,** and in release that has no such checks. So the crates that he builds get `arithmetic_side_effects`: `machine`, `kvm`, `hvf`, `elf`, `cpu-model`, `wire` and `carrick`. A sum that can fail returns an error there. That's better than a stop anyway, because it's his process |
 | **Casts that lose bits or the sign** | `cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`. `carrick_wire::index` turns 64 bits into an index, because both sides are 64-bit and an assertion says so |
 | **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, so `stop` is the only way |
 | **Bytes read by hand** | `little_endian_bytes`, `host_endian_bytes` and `big_endian_bytes`; `disallowed_methods` for `from_raw_parts`, `transmute` and `read_unaligned`; `indexing_slicing`. Only `bytes.rs` and `racy.rs` in `carrick-wire` expect them. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
@@ -142,6 +142,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 6. `Deref` only on something that holds one other thing. A macro only where a function can't do it.
 7. No recursion.
 8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and read.
+9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
 
 ## 4. The interfaces
 
@@ -157,6 +158,7 @@ impl Racy<'_> {
     pub fn copy_to(&self, out: &mut [u8]);  pub fn copy_from(&self, src: &[u8]);
     pub fn move_to(&self, to: &Racy<'_>);  pub fn view<T: Atomics>(&self, at: usize) -> Option<&T>;
     pub fn read<T: Record>(&self, at: usize) -> Option<T>;  pub fn write<T: Record>(&self, at: usize, r: &T) -> Option<()>;  // slice 1
+    pub const fn as_ptr(&self) -> NonNull<u8>;  // slice 1, for the CPU's own copy to and from a program
 }
 pub unsafe trait Atomics: Sync {}  // every byte belongs to an atomic: `AtomicU32`, the slot table, the records
 
@@ -319,7 +321,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
-**What #4403 settled.** Of its 25 scenarios for threads, 20 hold in every possible order and 5 up to a limit. All 24 planted mistakes are caught. Objects aren't modelled yet: that's piece 0.8. The rules that came out of it:
+**What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold in every order that loom tried, 5 of the first up to a limit, and all planted mistakes are caught. **But loom skipped orders (#4444),** so that is less than we once wrote here. `SLICES.md` 1.0g corrects loom and runs them all again. The rules that came out of it:
 
 - *Each CPU's clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later makes a later wait time out.
 - *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate.
@@ -385,12 +387,13 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); 
 - **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
 - **A pool is a counter and a way to the heap.** Taking and giving back both have a token, so the heap's lists sit under ordinary locks, and nothing here is lock-free. A `Ref` reaches its pool without knowing `S`, through function pointers that the pool was made with.
 - **A dead thing carries its own errand.** `Drop` has no token, so it only puts the thing on this CPU's drain list, and the memory goes back at the next drain point. An object has room for that in front of it. A frame or a run uses its own first bytes: nobody else can reach them, because its last count has gone.
-- **Who counts a frame:** a table at the start of free memory, 4 bytes for each frame, which is 0.1% of RAM.
+- **Who counts a frame:** a table at the start of free memory, 4 bytes for each frame, which is 0.1% of RAM. It also says which frames are free. A frame's own bytes can't say that, because a program may have written them.
 - **A `Shootdown` needs no memory.** It holds up to 64 pages itself, and whoever removes more goes round again. One flush for 64 pages costs little beside freeing them. It borrows its space, so the space can't go first.
 - **It may be released at a drain point,** where nothing sleeps. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too.
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
 - **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
 - **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
@@ -488,7 +491,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 
-**One protocol without a lock.** The sender writes the place, then the tail, then a full fence, then reads the head. The receiver writes the head, then the fence, then reads the tail again before it stops looking. So one of them always sees the other. Loom checks the code that ships, before anything depends on it. (Loom's own documentation says that it handles this fence exactly, and `SeqCst` loads and stores only as acquire and release. So the protocol uses the fence.)
+**One protocol without a lock.** The sender writes the place, then the tail, then a full fence, then reads the head. The receiver writes the head, then the fence, then reads the tail again before it stops looking. So one of them always sees the other. Loom checks the code that ships, before a kernel depends on it, in the copy that `SLICES.md` 1.0g corrects. (Loom's own documentation says that it handles this fence exactly, and `SeqCst` loads and stores only as acquire and release. So the protocol uses the fence.)
 
 **What stops the machine, and what is only an error.** *If a correct kernel can't send it, the machine stops. If a correct kernel can, and the host won't or can't do it, the answer is a `HostError`.*
 
@@ -585,7 +588,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 **2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `sys_read` locks the file position (`PositionL`) → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
 
 **3. A dynamically linked program: fork, exec, exit** (slices 2 and 3).
-1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::restrict` → `Shootdown::release` → copy the page references. Under `FamilyL`: may it commit (4.6)? → `ForkReady::commit`, which can't fail → `Runnable::place`. The child's tables are empty, so its first instruction faults and `resolve` fills the entry.
+1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::change` → `Shootdown::release` → copy the page references. Under `FamilyL`: may it commit (4.6)? → `ForkReady::commit`, which can't fail → `Runnable::place`. The child's tables are empty, so its first instruction faults and `resolve` fills the entry.
 2. **Exec.** `Dir::lookup` → build a new `Space`: the program and `ld.so` are private mappings over image pages, and the arguments come from the old space. All of that can fail harmlessly. Then `narrow` → `Sole` → `commit_space` → reset handlers, close `CLOEXEC` → `reopen` → `OldSpace::release(at)`, which frees a vfork parent.
 3. **`ld.so` runs.** A code page faults → `resolve` → `publish_code` if it's new → fill. A write to a data page copies it.
 4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `leave` → `Closed`, which grants the exit report's node.
@@ -782,7 +785,8 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **A reviewer's fix is code like any other,** and gets a test and a second look. Where others wait for a piece, review starts at its first draft.
 - **Review** is never by the author's own agent. If a second round finds new serious problems, stop and redesign.
 - **The interface has one keeper.** It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
-- **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
+- **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. It is a corrected copy, because loom 0.7.3 skips orders (#4444). A result says how many orders were tried, and up to which limit. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
+- **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
 - **An import is two commits,** copy then trim. Whoever writes the Linux part doesn't read the old `kernel/src/dispatch`.
 
 **What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
@@ -815,7 +819,7 @@ More than half of the new work is the Linux side. The census counts calls and no
 | | Guess | Evidence so far | If it fails |
 |---|---|---|---|
 | 1 | The Linux side needs no mechanism that this design lacks | The census: 165 calls and 42 paths, all placed in a slice | Stop and design it. No shim |
-| 2 | The one way to wait is right for objects too | For threads, #4403 checked 20 of 25 scenarios in every order. Objects are next, in 0.8 | Fix it before anything uses it |
+| 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in the orders that loom tried. It skipped some (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it. 1.0g runs every model again |
 | 3 | One kernel lock lasts until slice 4, and contended sleeping locks are fast enough | On OS threads, trying briefly first came to 0.7 to 2 times `std` for a 1.7 µs hold, and 1.2 to 8 times for a very short one | Split the lock early, or add the offer (6.3) |
 | 4 | HVF runs code from a mapped file | KVM does, on bare metal | Read the image into RAM |
 | 5 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
@@ -899,6 +903,6 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | M16 `run` can't be cancelled | Adopted | 4.9 |
 | M17 splitting private pages | Adopted | 4.5. Private futexes key on space and address |
 | M18 exits inside the host kernel | Adopted | Counted from KVM's own statistics |
-| M19 loom's limits | Adopted | The ring uses the one fence that loom handles exactly. The explorer comes over for the x86 flush |
+| M19 loom's limits | Adopted, and there was one more (#4444) | The ring uses the one fence that loom handles exactly. A corrected copy no longer skips orders. The explorer comes over for the x86 flush |
 | M20 copy-up under a mapping | Refused | 6.3 |
 | Simpler design | Taken, except dropping the ranks | 6.2 |
