@@ -1,0 +1,38 @@
+RC shell 0
+RC login 0
+RC aptupdate 0
+RC aptinstall 0
+RC aptinstall2 0
+RC gcc 0
+RC run 0
+RC pysub 0
+RC gobuild 0
+RC gorun 0
+RC node 0
+RC clone 0
+RC busybox 0
+CENSUS distinct 131 total 524796
+PROG aptinstall distinct 43 calls 883
+PROG aptinstall2 distinct 45 calls 2143
+PROG aptupdate distinct 72 calls 12465
+PROG busybox distinct 31 calls 97
+PROG clone distinct 60 calls 179190
+PROG gcc distinct 35 calls 2193
+PROG gobuild distinct 71 calls 289828
+PROG gorun distinct 47 calls 18036
+PROG login distinct 54 calls 2072
+PROG node distinct 61 calls 1457
+PROG pysub distinct 50 calls 4132
+PROG run distinct 19 calls 35
+PROG shell distinct 56 calls 12265
+ALL write:73052 read:49941 readlink:48886 openat:45022 futex:33378 close:31424 newfstatat:30428 fcntl:29763 rt_sigaction:28181 nanosleep:26933 fstat:23749 recvfrom:15227 mmap:10669 epoll_ctl:9294 lseek:8667 pread64:7224 poll:5725 setsockopt:5017 rt_sigprocmask:4918 epoll_pwait:3875 brk:2056 getpid:1747 sched_yield:1696 rt_sigreturn:1657 sigaltstack:1648 mprotect:1636 getdents64:1558 gettid:1540 tgkill:1457 prlimit64:1248 access:1235 getsockname:1013 mkdir:996 clone:914 madvise:795 connect:566 munmap:564 socket:563 dup3:554 readlinkat:547 execve:518 getsockopt:503 accept4:502 getpeername:501 pipe2:483 utimensat:480 unlinkat:423 exit_group:355 arch_prctl:353 mkdirat:329 set_robust_list:323 ioctl:300 ftruncate:278 rseq:269 getrandom:264 pselect6:256 set_tid_address:223 waitid:198 wait4:185 statx:166 llistxattr:150 chdir:149 unlink:148 sysinfo:143 pwrite64:139 sched_getaffinity:138 clone3:137 faccessat2:136 eventfd2:136 epoll_create1:135 getcwd:112 getuid:103 dup2:95 geteuid:95 prctl:90 getgid:78 getegid:68 close_range:41 getrusage:39 exit:35 chmod:29 restart_syscall:27 statfs:22 sendto:21 vfork:21 umask:20 rename:19 uname:16 symlink:16 lchown:14 capget:12 kill:10 getppid:9 setpgid:8 fadvise64:7 chown:6 setgroups:6 setresgid:6 setresuid:6 bind:6 io_uring_enter:6 fchmod:5 dup:5 getresuid:4 getresgid:4 recvmsg:4 copy_file_range:4 clock_gettime:3 fsync:3 link:3 pidfd_open:3 pidfd_send_signal:3 getpgrp:3 io_uring_setup:3 msync:2 ppoll:2 setsid:2 fallocate:2 flock:2 listen:2 getgroups:1 fchmodat:1 renameat:1 signalfd4:1 fdatasync:1 pkey_alloc:1 writev:1 open:1 clock_nanosleep:1 fstatfs:1 fchdir:1
+ARGS prctl 4 PR_CAPBSET_READ:78 PR_SET_NAME:6 PR_SET_NO_NEW_PRIVS:4 PR_GET_NAME:2
+ARGS futex 4 FUTEX_WAIT_PRIVATE:16573 FUTEX_WAKE_PRIVATE:16567 FUTEX_WAIT_BITSET_PRIVATE:233 FUTEX_WAIT_BITSET:5
+ARGS paths 28 /dev/null:229 /sys/kernel/mm/transparent_hugepage/hpage_pmd_size:131 /proc/self/fd:21 /sys/fs/selinux:11 /proc/filesystems:11 /proc/self/maps:8 /proc/self/exe:8 /sys/devices/system/cpu/online:3 /dev/urandom:3 /proc/N/mountinfo:2 /proc/self/mountinfo:2 /dev/tty:2 /dev/pts/N:2 /proc/sys/kernel/ngroups_max:1 /dev/sh:1 /proc/sys/kernel/random/uuid\:1 /proc/N/task\:1 /proc/sys/net/core/somaxconn:1 /dev/ptmx:1 /proc/self/fd/N:1 /dev/pts/N\n:1 /dev/pts/N\r\n:1 /proc/version_signature:1 /proc/self/cgroup:1 /sys/fs/cgroup/system.slice/census.service/memory.max:1 /sys/fs/cgroup/system.slice/census.service/memory.high:1 /proc/meminfo:1 /proc/sys/vm/overcommit_memory:1
+ARGS ioctl 9 TCGETS:266 TIOCGWINSZ:16 TIOCGPGRP:7 TIOCSPGRP:6 TIOCGPTN:1 TIOCSPTLCK:1 TIOCGPTPEER:1 TCSETS:1 TIOCSCTTY:1
+ARGS fcntl 7 F_GETFL:14306 F_SETFL:13201 F_DUPFD_CLOEXEC:985 F_SETFD:690 F_GETFD:569 F_SETLK:7 F_DUPFD:5
+ARGS socket 6 AF_INET,SOCK_STREAM:505 AF_UNIX,SOCK_STREAM:46 AF_INET6,SOCK_STREAM:4 AF_INET,SOCK_DGRAM:3 AF_INET6,SOCK_DGRAM:3 AF_NETLINK,SOCK_RAW:2
+ARGS setsockopt 8 SOL_TCP,TCP_NODELAY:1003 SOL_SOCKET,SO_KEEPALIVE:1002 SOL_TCP,TCP_KEEPIDLE:1002 SOL_TCP,TCP_KEEPINTVL:1002 SOL_TCP,TCP_KEEPCNT:1002 SOL_IPV6,IPV6_V6ONLY:3 SOL_SOCKET,SO_REUSEADDR:2 SOL_IP,IP_RECVERR:1
+ARGS getsockopt 1 SOL_SOCKET,SO_ERROR:503
+ALLDONE
+
