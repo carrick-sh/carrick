@@ -22,6 +22,10 @@ impl GuestRam {
     pub fn new(base: Gpa, len: u64) -> Result<GuestRam, CreateError> {
         todo!()
     }
+    /// For the hypervisor, which must let go of it before this does.
+    pub fn mapping(&self) -> (NonNull<u8>, u64) {
+        (self.host, self.len)
+    }
     pub fn base(&self) -> Gpa {
         self.base
     }

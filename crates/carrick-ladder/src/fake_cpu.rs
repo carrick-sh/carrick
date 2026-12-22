@@ -20,16 +20,20 @@ unsafe impl Platform for Fake {
     type Cell<T> = UnsafeCell<T>;
     type Lock = FakeLock;
     type Seat = FakeSeat;
-    fn switch_away<H: MaySleep>(seat: &FakeSeat, at: &mut At<'_, H>, park: impl FnOnce() -> bool) {
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &FakeSeat,
+        at: &mut At<'_, H>,
+        park: impl FnOnce() -> bool,
+    ) {
         todo!()
     }
-    fn queue<H: Level>(seat: &FakeSeat, at: &mut At<'_, H>) {
+    unsafe fn queue<H: Level>(seat: &FakeSeat, at: &mut At<'_, H>) {
         todo!()
     }
     fn nudge(seat: &FakeSeat) {
         todo!()
     }
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
         todo!()
     }
 }
@@ -40,15 +44,17 @@ impl RawLock for FakeLock {
     fn new() -> Self {
         FakeLock(SpinLock::new())
     }
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.0.hold_with(|_| std::thread::yield_now(), f)
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: as our caller.
+        unsafe { self.0.hold_with(|_| std::thread::yield_now(), f) }
     }
 }
 /// The host thread behind a kernel thread.
 pub struct FakeSeat(std::thread::Thread);
 
 pub struct FakeCpu;
-impl Arch for FakeCpu {
+// SAFETY: its bodies answer for themselves when they come.
+unsafe impl Arch for FakeCpu {
     type Regs = FakeRegs;
     type Extra = ();
     type Pte = FakePte;

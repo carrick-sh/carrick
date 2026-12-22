@@ -28,6 +28,12 @@ unsafe impl<T: Send, L: Level, P: Platform> Sync for Locked<T, L, P> {}
 /// closure that something calls.
 impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
     pub fn new(value: T) -> Self {
+        const {
+            assert!(
+                L::RANK > crate::Drain::RANK,
+                "a spinlock at a level that may sleep"
+            )
+        };
         Locked {
             raw: P::Lock::new(),
             value: P::Cell::new(value),
@@ -39,19 +45,27 @@ impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
+        const {
+            assert!(
+                L::RANK > crate::Drain::RANK,
+                "a spinlock at a level that may sleep"
+            )
+        };
         let mut inner = at.take::<L>();
         if P::Lock::ONE {
             todo!("if `H` is a spinlock's level, this lock is held already")
         }
-        self.raw.hold(|| {
-            self.value.with(|v| {
-                // SAFETY: we hold `raw`.
-                let v = unsafe { &mut *v };
-                let r = f(v, &mut inner);
-                v.settle(&mut inner);
-                r
+        // SAFETY: `at` says that this order is right.
+        unsafe {
+            self.raw.hold(|| {
+                self.value.with(|v| {
+                    let v = &mut *v;
+                    let r = f(v, &mut inner);
+                    v.settle(&mut inner);
+                    r
+                })
             })
-        })
+        }
     }
 }
 
@@ -149,7 +163,9 @@ impl<P: Platform> SpinLock<P> {
         SpinLock(P::U64::new(0))
     }
     /// `relax` is told how long it has been spinning.
-    pub fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
+    /// # Safety
+    /// Only `carrick-sync` calls it.
+    pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
         let mut n = 0;
         while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
             while self.0.load(Relaxed) != 0 {

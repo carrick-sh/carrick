@@ -26,7 +26,11 @@ unsafe impl<T: ?Sized + Send + Sync> Send for Ref<T> {}
 unsafe impl<T: ?Sized + Send + Sync> Sync for Ref<T> {}
 
 impl<T: Send + Sync + 'static> Ref<T> {
-    pub fn new<H: MaySleep>(at: &mut At<'_, H>, pool: &Pool<T>, v: T) -> Result<Ref<T>, NoMemory> {
+    pub fn new<H: MaySleep>(
+        at: &mut At<'_, H>,
+        pool: &'static Pool<T>,
+        v: T,
+    ) -> Result<Ref<T>, NoMemory> {
         todo!()
     }
 }

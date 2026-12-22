@@ -14,7 +14,9 @@ pub use carrick_wire::{CpuId, Gpa, HaltCode};
 pub const PAGE: usize = 4096;
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
-pub trait Arch: Sized + 'static {
+/// # Safety
+/// The kernel trusts every answer, above all `window`, `cpu` and `Flush::wait`.
+pub unsafe trait Arch: Sized + 'static {
     /// What user code can see, saved at every entry. It can't describe kernel mode.
     type Regs: UserRegs;
     /// Vector state and thread pointers, saved only when the thread changes.
@@ -153,9 +155,24 @@ pub struct CpuHead {
     /// Only this CPU clears it, with one swap.
     pub pending: AtomicU32,
     /// The kernel's own record of this CPU. The leaf never looks at it.
-    pub kernel: AtomicPtr<()>,
+    kernel: AtomicPtr<()>,
 }
 impl CpuHead {
+    pub const fn new(id: CpuId) -> CpuHead {
+        CpuHead {
+            id,
+            pending: AtomicU32::new(0),
+            kernel: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+    pub fn kernel(&self) -> *mut () {
+        self.kernel.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// # Safety
+    /// `to` is this CPU's own record, of the type that the kernel expects, and is never freed.
+    pub unsafe fn set_kernel(&self, to: *mut ()) {
+        self.kernel.store(to, core::sync::atomic::Ordering::Relaxed)
+    }
     pub const ALARM: u32 = 1;
     /// Another CPU has something for us.
     pub const WAKE: u32 = 2;
@@ -217,8 +234,24 @@ pub struct SavedSp(pub usize);
 /// Memory for one thread's kernel stack.
 #[derive(Debug)]
 pub struct KernelStack {
-    pub lowest: NonNull<u8>,
-    pub len: usize,
+    lowest: NonNull<u8>,
+    len: usize,
+}
+impl KernelStack {
+    /// # Safety
+    /// These bytes are mapped, writable, and nobody else's.
+    pub const unsafe fn new(lowest: NonNull<u8>, len: usize) -> KernelStack {
+        KernelStack { lowest, len }
+    }
+    pub fn lowest(&self) -> NonNull<u8> {
+        self.lowest
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 // SAFETY: it is plain memory, with one owner.
 unsafe impl Send for KernelStack {}

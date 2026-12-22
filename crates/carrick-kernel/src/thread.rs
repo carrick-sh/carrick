@@ -42,8 +42,9 @@ impl<S: Sys> Cx<'_, S> {
         &self.thread.process
     }
     /// Counted, not borrowed: `exec` may replace the space while the caller still has this one.
-    pub fn space(&self) -> Ref<Space<S>> {
-        todo!()
+    pub fn space(&mut self) -> Ref<Space<S>> {
+        let process = &self.thread.process;
+        process.current_space(&mut self.at)
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs

@@ -31,7 +31,7 @@ pub struct Shootdown<S: Sys> {
 }
 impl<S: Sys> Shootdown<S> {
     /// Flushes, waits for every CPU, and then lets go of the pages.
-    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
+    pub fn release<H: carrick_sync::MaySleep>(self, at: &mut At<'_, H>) {
         todo!()
     }
 }

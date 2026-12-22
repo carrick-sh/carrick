@@ -22,8 +22,14 @@ pub enum Phase {
 }
 
 impl<S: Sys> Process<S> {
+    pub(crate) fn current_space<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Space<S>> {
+        self.space.with(at, |now, _| {
+            now.0.clone().expect("a running thread has one")
+        })
+    }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How) {
+        const { assert!(H::RANK < MembersL::RANK, "lock taken out of order") };
         todo!()
     }
     /// Ends every other thread, and returns once they have gone. Fails if the process is ending.
@@ -39,6 +45,9 @@ impl<S: Sys> Process<S> {
         cpu: &ThisCpu<S>,
         new: Ref<Space<S>>,
     ) -> OldSpace<S> {
+        let old = self.space.with(at, |now, _| now.0.replace(new.clone()));
+        // SAFETY: `cpu` holds `new` from here on.
+        unsafe { new.activate() };
         todo!()
     }
     pub fn reopen(&self, s: Sole, at: &mut At<'_, Top>) {
@@ -59,10 +68,11 @@ impl<S: Sys> Kernel<S> {
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded.
     pub fn launch(
-        &self,
+        &'static self,
         at: &mut At<'_, Top>,
         what: Launch<S>,
     ) -> Result<Ref<Process<S>>, StartError> {
+        let space = Space::new(at, &self.memory)?;
         todo!()
     }
 }

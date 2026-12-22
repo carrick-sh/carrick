@@ -246,7 +246,7 @@ mod x86 {
         }
     }
     #[rustfmt::skip]
-    impl Arch for X86 {
+    unsafe impl Arch for X86 {
         type Regs = Regs;
         type Extra = Extra;
         type Pte = Pte;
@@ -322,7 +322,7 @@ mod arm64 {
         }
     }
     #[rustfmt::skip]
-    impl Arch for Arm64 {
+    unsafe impl Arch for Arm64 {
         type Regs = Regs;
         type Extra = Extra;
         type Pte = Pte;

@@ -97,7 +97,11 @@ where
     fn name(&self) -> PersonalityName {
         TOY
     }
-    fn admit(&self, at: &mut At<'_, Top>, what: &Launch<S>) -> Result<Roles<S>, StartError> {
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
         let process = Ref::new(
             at,
             &self.processes,

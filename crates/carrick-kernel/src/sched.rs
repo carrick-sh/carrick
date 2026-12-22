@@ -51,16 +51,20 @@ unsafe impl<A: Arch> Platform for Real<A> {
     type Cell<T> = UnsafeCell<T>;
     type Lock = KernelLock<A>;
     type Seat = Seat;
-    fn switch_away<H: MaySleep>(seat: &Seat, at: &mut At<'_, H>, park: impl FnOnce() -> bool) {
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &Seat,
+        at: &mut At<'_, H>,
+        park: impl FnOnce() -> bool,
+    ) {
         todo!()
     }
-    fn queue<H: Level>(seat: &Seat, at: &mut At<'_, H>) {
+    unsafe fn queue<H: Level>(seat: &Seat, at: &mut At<'_, H>) {
         todo!()
     }
     fn nudge(seat: &Seat) {
         todo!()
     }
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
         todo!()
     }
 }
@@ -79,7 +83,7 @@ impl<A: Arch> RawLock for KernelLock<A> {
     fn new() -> Self {
         KernelLock(PhantomData)
     }
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         todo!()
     }
 }

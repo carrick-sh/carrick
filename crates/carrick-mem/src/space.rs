@@ -17,6 +17,11 @@ struct Layout<S: Sys> {
 }
 
 impl<S: Sys> Space<S> {
+    /// # Safety
+    /// This CPU keeps a `Ref` to the space until it activates another.
+    pub unsafe fn activate(&self) {
+        todo!()
+    }
     pub fn new(
         at: &mut At<'_, Top>,
         memory: &'static Memory<S>,

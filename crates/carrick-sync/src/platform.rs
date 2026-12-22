@@ -20,13 +20,23 @@ pub unsafe trait Platform: Sized + 'static {
 
     /// Leaves the thread's stack, and only then calls `park`. If that says yes, the thread sleeps
     /// until `queue`. If it says no, the wait is already over. A drain point.
-    fn switch_away<H: MaySleep>(seat: &Self::Seat, at: &mut At<'_, H>, park: impl FnOnce() -> bool);
+    /// # Safety
+    /// Only `carrick-sync` calls it.
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &Self::Seat,
+        at: &mut At<'_, H>,
+        park: impl FnOnce() -> bool,
+    );
     /// Puts a parked thread on a run queue. Called exactly once for each `park` that said yes.
-    fn queue<H: Level>(seat: &Self::Seat, at: &mut At<'_, H>);
+    /// # Safety
+    /// Only `carrick-sync` calls it.
+    unsafe fn queue<H: Level>(seat: &Self::Seat, at: &mut At<'_, H>);
     /// The thread was told something while awake. Interrupts its CPU, in case it is in user mode.
     fn nudge(seat: &Self::Seat);
     /// Lends this CPU's own list.
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
+    /// # Safety
+    /// Only `carrick-sync` calls it.
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
 }
 
 pub trait AtomU64: Send + Sync {
@@ -49,7 +59,9 @@ pub trait RawLock {
     /// Every lock of this type is the same lock, so whoever holds one spinlock holds them all.
     const ONE: bool;
     fn new() -> Self;
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
+    /// # Safety
+    /// Only `carrick-sync` calls it.
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
 }
 
 impl AtomU64 for AtomicU64 {

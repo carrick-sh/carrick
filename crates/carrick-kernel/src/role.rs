@@ -30,7 +30,8 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
 
 pub trait Personality<S: Sys>: Send + Sync {
     fn name(&self) -> PersonalityName;
-    fn admit(&self, at: &mut At<'_, Top>, what: &Launch<S>) -> Result<Roles<S>, StartError>;
+    fn admit(&'static self, at: &mut At<'_, Top>, what: &Launch<S>)
+    -> Result<Roles<S>, StartError>;
     /// Runs on the new process's first thread, which then enters user mode.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
 }
