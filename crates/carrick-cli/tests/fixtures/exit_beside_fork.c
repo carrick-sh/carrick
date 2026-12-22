@@ -12,25 +12,25 @@
  *   SUBSHELL     `( ( cmd; cmd; cmd ) & )`: the middle process exits while
  *                its own child forks three times.
  *   KILLED       as SUBSHELL, but the middle process dies of SIGKILL.
- *   FIRST_EXITS  the first process of the container exits while its
- *                CHILDREN children fork in a loop. They die with it
- *                (pid_namespaces(7)), or are left to the caller to end when
- *                it runs natively: they end on their own after a bound.
  *
  * Each prints `ok` and exits 0. Any other status names the check that
  * failed. No sleeps and no polling: rounds only repeat the overlap.
  *
+ * SUBSHELL and KILLED leave orphans. In a container the first process adopts
+ * and reaps them all before it ends (natively they belong to another
+ * process, and it has none to reap). A run whose first process ends while
+ * others still run can hang the carrier afterwards (#2955); that is not the
+ * overlap tested here.
+ *
  * Raw syscalls, no libc: the same source builds for aarch64 (soft CPU) and
  * x86_64 (KVM, and natively as the oracle). Written against the fork(2),
- * sigaction(2), wait4(2), pipe(2), kill(2), mmap(2) and pid_namespaces(7)
- * man pages only.
+ * sigaction(2), wait4(2), pipe(2), kill(2) and mmap(2) man pages only.
  */
 typedef unsigned long u64;
 typedef long i64;
 
 #define SIGKILL 9
 #define SIGCHLD 17
-#define WNOHANG 1
 #define PROT_READ_WRITE 3
 #define MAP_PRIVATE_ANONYMOUS 0x22
 
@@ -99,6 +99,14 @@ __attribute__((unused)) static int open_pipe(int *ends) {
     return (int)sc6(NR_PIPE2, (u64)ends, 0, 0, 0, 0, 0);
 }
 __attribute__((unused)) static void close(int fd) { sc6(NR_CLOSE, (u64)fd, 0, 0, 0, 0, 0); }
+/* Reap every child, adopted orphans included, until none is left (ECHILD). */
+__attribute__((unused)) static void reap_all(void) {
+    for (;;) {
+        i64 reaped = wait4(-1, 0, 0);
+        if (reaped == -10) return;
+        if (reaped < 0) leave(22);
+    }
+}
 /* Fork a child that exits at once, and reap it. */
 __attribute__((unused)) static void fork_and_reap(void) {
     i64 child = sys_fork();
@@ -124,7 +132,7 @@ static void run(void) {
         if (child < 0) leave(32);
         memory[((u64)i * 4096) % size] = 2;
     }
-    /* Every child is gone, and none was left to reap: ECHILD. */
+    /* No child was left to reap: wait4 blocks until all are gone, then ECHILD. */
     if (wait4(-1, 0, 0) != -10) leave(33);
 }
 #elif defined(SUBSHELL)
@@ -143,6 +151,7 @@ static void run(void) {
         if (wait4(middle, &status, 0) != middle) leave(42);
         if (status != 7 << 8) leave(43);
     }
+    reap_all();
 }
 #elif defined(KILLED)
 static void run(void) {
@@ -172,30 +181,8 @@ static void run(void) {
             close(forking[end]);
             close(never[end]);
         }
-        while (wait4(-1, 0, WNOHANG) > 0) {}
     }
-}
-#elif defined(FIRST_EXITS)
-static void run(void) {
-    int ready[2];
-    char byte;
-    if (open_pipe(ready)) leave(60);
-    for (int i = 0; i < CHILDREN; i++) {
-        i64 child = sys_fork();
-        if (child < 0) leave(61);
-        if (child == 0) {
-            /* The caller waits for stdout and stderr to close. */
-            close(1);
-            close(2);
-            for (int k = 0; k < 100; k++) {
-                fork_and_reap();
-                if (k == 1) sc6(NR_WRITE, (u64)ready[1], (u64) "x", 1, 0, 0, 0);
-            }
-            leave(0);
-        }
-    }
-    for (int i = 0; i < CHILDREN; i++)
-        if (sc6(NR_READ, (u64)ready[0], (u64)&byte, 1, 0, 0, 0) != 1) leave(62);
+    reap_all();
 }
 #else
 #error "choose a case"

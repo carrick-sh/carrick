@@ -86,5 +86,7 @@ never parks, so held-back fork, waiting exit, running fork has no cycle.
 
 `exit_beside_fork.c` repeats each overlap in a real guest and compares it
 with native Linux: an ignoring parent that forks without waiting, a subshell
-that exits while its background child forks, the same killed by `SIGKILL`,
-and a container's first process that exits while its children fork.
+that exits while its background child forks, and the same killed by
+`SIGKILL`. A container's first process that exits while its children fork has
+only the deterministic witness, because a run that ends with processes still
+running can hang in teardown (#2955).
