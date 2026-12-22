@@ -97,6 +97,7 @@ mod imp {
                 programs::skipped_parked().saturating_sub(before_skipped),
                 Relaxed,
             );
+            cx.shared.done.store(rounds as u32, Release);
         } else if cx.cpu == CpuId(1) {
             while TABLE.load(Acquire) == 0 {
                 core::hint::spin_loop();

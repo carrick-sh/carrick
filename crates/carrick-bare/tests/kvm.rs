@@ -193,6 +193,7 @@ fn run_with_peer(test: &str, rounds: u32, share_core: bool) -> (End, u64) {
     (
         End {
             halt,
+            done: shared.done.load(Acquire),
             words,
             crashes: Vec::new(),
             out,
