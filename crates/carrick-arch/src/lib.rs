@@ -16,12 +16,6 @@ pub const PAGE: usize = 4096;
 /// A number of pages. A number of bytes is a plain integer, and every other size has a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pages(pub usize);
-impl Pages {
-    /// `None` if there aren't that many bytes.
-    pub const fn bytes(self) -> Option<usize> {
-        self.0.checked_mul(PAGE)
-    }
-}
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
