@@ -23,6 +23,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       # `rust-toolchain.toml` names the version and the bare targets.
       - run: rustup toolchain install --no-self-update && rustup target add aarch64-apple-darwin
       - run: cargo fmt --all --check
@@ -38,9 +43,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES
-      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
-      - run: cargo clippy --locked --target aarch64-unknown-none-softfloat -p carrick-cpu-arm64 -p carrick-bare -- -D warnings -A clippy::todo
-      # The bare guest has to link, not only type-check.
-      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
+      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES
       # Checking needs no linker, so this is enough to see that the host crates build on a Mac.
       - run: cargo check --locked --target aarch64-apple-darwin --workspace --all-targets

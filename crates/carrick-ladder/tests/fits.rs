@@ -1,4 +1,4 @@
-//! Does the interface fit the leaves that come next? Each has the fields that `spike/4400-bare`
+//! Does the interface fit the two leaves that come next? Each has the fields that `spike/4400-bare`
 //! needed, and no bodies. Whoever lands the real crate deletes its part.
 #![expect(dead_code, reason = "nothing reads the fields yet")]
 use carrick_arch::*;
@@ -7,99 +7,9 @@ use carrick_machine::*;
 use carrick_wire::BootRecord;
 use std::{
     ffi::c_void,
-    fs::File,
     ptr::NonNull,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU64},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
 };
-
-mod kvm {
-    use super::*;
-
-    /// `carrick-kvm`. The bell and the file descriptors are all that its CPUs need from it.
-    pub struct Kvm {
-        vm: File,
-        ram: Arc<GuestRam>,
-        bell: Arc<dyn Bell>,
-        /// Made here, because KVM never destroys one, and taken by `bind`.
-        cpus: Vec<Mutex<Option<File>>>,
-        /// `kick` sets the flag, then signals the thread.
-        kicked: Vec<AtomicBool>,
-        threads: Vec<AtomicI32>,
-        /// Each is a read-only memory slot, for as long as the machine.
-        images: Mutex<Vec<ImageFile>>,
-    }
-    /// Blocked on each CPU's thread, and let through only inside `KVM_RUN`.
-    pub struct KvmOptions {
-        pub kick_signal: i32,
-    }
-    pub struct KvmCpu {
-        vm: Arc<Kvm>,
-        /// A `File` can move to another thread. The seat is what stops the CPU.
-        cpu: File,
-        run_page: NonNull<c_void>,
-        seat: Seated,
-    }
-
-    fn map_run_page(_: &File) -> NonNull<c_void> {
-        todo!("mmap")
-    }
-
-    impl Backend for Kvm {
-        type Cpu = KvmCpu;
-        type Options = KvmOptions;
-        fn create(
-            cfg: &VmConfig,
-            _: KvmOptions,
-            _: Arc<dyn Bell>,
-        ) -> Result<(Kvm, HostFacts), CreateError> {
-            let ram = GuestRam::new(Gpa(1 << 32), cfg.ram)?;
-            let _host_address = ram.mapping();
-            todo!("counter_hz: KVM_GET_TSC_KHZ. platform: nothing, x2APIC has fixed registers")
-        }
-        fn ram(&self) -> &Arc<GuestRam> {
-            &self.ram
-        }
-        fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
-            self.images.lock().unwrap().push(image);
-            todo!("KVM_SET_USER_MEMORY_REGION with KVM_MEM_READONLY")
-        }
-        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<KvmCpu, CpuError> {
-            let cpu = self.cpus[seat.id().0 as usize]
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap();
-            let run_page = map_run_page(&cpu);
-            Ok(KvmCpu {
-                vm: self.clone(),
-                cpu,
-                run_page,
-                seat: seat.sit(),
-            })
-        }
-        fn interrupt(&self, _: CpuId) {
-            todo!("KVM_SIGNAL_MSI")
-        }
-        fn kick(&self, _: CpuId) {
-            todo!("the flag, then tgkill")
-        }
-    }
-    impl Cpu for KvmCpu {
-        fn seat(&self) -> &Seated {
-            &self.seat
-        }
-        fn run(&mut self, _: &Sealed) -> Stop {
-            self.vm.bell.ring(self.seat.id());
-            todo!("KVM_RUN. Port 0x10 rings the bell, EINTR with the flag set is a kick")
-        }
-        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
-            todo!("KVM_GET_REGS")
-        }
-    }
-}
 
 mod hvf {
     use super::*;
@@ -126,6 +36,7 @@ mod hvf {
     impl Backend for Hvf {
         type Cpu = HvfCpu;
         type Options = ();
+        const ELF_MACHINE: u32 = 183;
         fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Hvf, HostFacts), CreateError> {
             todo!("hv_vm_create, hv_gic_create. platform: distributor, redistributors, first SPI")
         }
@@ -169,26 +80,6 @@ mod hvf {
             todo!("hv_vcpu_destroy, on this same thread")
         }
     }
-}
-
-/// `run_cpu`, from `machine.md` section 1. A writes it; this shows that the pieces meet.
-fn cpu_thread<B: Backend>(
-    vm: Arc<B>,
-    roster: Arc<Roster>,
-    seat: Seat,
-    entry: &EntryState,
-    on_stop: &dyn Fn(CpuId, Stop) -> Next,
-) {
-    let id = seat.id();
-    let mut cpu = match vm.bind(seat, entry) {
-        Ok(cpu) => cpu,
-        Err(why) => return roster.abort(id, why),
-    };
-    let Ok(sealed) = roster.all_bound() else {
-        return;
-    };
-    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
-    roster.all_left(sealed);
 }
 
 mod x86 {
@@ -288,7 +179,6 @@ fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
 #[test]
 fn every_leaf_fits() {
     type Thread<B> = fn(Arc<B>, Arc<Roster>, Seat, &EntryState, &dyn Fn(CpuId, Stop) -> Next);
-    let _: Thread<kvm::Kvm> = cpu_thread;
-    let _: Thread<hvf::Hvf> = cpu_thread;
+    let _: Thread<hvf::Hvf> = run_cpu;
     let _: fn(&'static BootRecord, CpuId) -> ! = kernel_main::<x86::X86>;
 }
