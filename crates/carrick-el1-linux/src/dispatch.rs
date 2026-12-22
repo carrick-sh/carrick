@@ -18,7 +18,7 @@ use carrick_el1_abi::{
     FD_MAP_CAPACITY, MAX_DELEGATED_INOTIFY,
 };
 use carrick_personality_linux::abi::entry::{LinuxTaskState, SyscallResult};
-use carrick_personality_linux::dispatch::SyscallFrame;
+use carrick_personality_linux::dispatch::{CallCompleter, SyscallFrame};
 use carrick_personality_linux::dispatch::{EntryCounters, LifecycleWorkCounters};
 use carrick_personality_linux::dispatch::{FamilyCompletion, PendingFamilies};
 #[cfg(target_os = "none")]
@@ -4820,20 +4820,37 @@ impl<
     fn original_argument0(&self) -> u64 {
         self.frame.argument(0).unwrap_or(0)
     }
-    fn return_requires_host_boundary(&self) -> bool {
+    fn returned_call_completer(&self) -> CallCompleter {
+        // The ring switched this thread in, so no host task loaded it to
+        // complete its calls. A host-loaded root is admitted on a record the
+        // ring owns too, but only as the slot's home: it is never current.
+        // x86 completes every call in ring.
+        let ring_owned = self.source.as_ref().is_some_and(|source| {
+            source
+                .zone
+                .slot(source.slot)
+                .current()
+                .is_some_and(|record| source.zone.record(record).is_native_owned())
+        });
+        if ring_owned || self.frame.arm_frame_ref().is_none() {
+            return CallCompleter::Ring;
+        }
         // ARM native process returns and the newly published getpid projection
         // otherwise bypass the host's owned return-event publisher. Retain the
         // completed result through the same boundary as other owed host work.
         // An owned descriptor call is different: its numeric and OFD effects
         // already committed in the ring. Inventing carrier work for that
-        // completed call can only hand the same child straight back without a
+        // completed call can only hand the same thread straight back without a
         // producer changing state. Real descriptor host work still rings the
         // task doorbell and selects `WithWork` independently.
         let owned_descriptor = self.native_descriptor_owner() && self.may_serve_descriptor();
-        self.frame.arm_frame_ref().is_some()
-            && ((self.process.is_some() && !owned_descriptor)
-                || self.frame.canonical_ordinal().raw()
-                    == carrick_personality_linux::lifecycle::SYS_GETPID as u64)
+        let getpid = self.frame.canonical_ordinal().raw()
+            == carrick_personality_linux::lifecycle::SYS_GETPID as u64;
+        if getpid || (self.process.is_some() && !owned_descriptor) {
+            CallCompleter::HostTask
+        } else {
+            CallCompleter::Ring
+        }
     }
     fn install_result(&mut self, result: SyscallResult) {
         let arguments = (self.frame.canonical_ordinal().raw()

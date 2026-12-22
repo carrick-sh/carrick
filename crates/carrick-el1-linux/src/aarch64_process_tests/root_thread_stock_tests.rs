@@ -576,12 +576,12 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         220,
         [17, 0, 0, 0, 0, 0],
     );
-    assert_eq!(fork_route, CompletionRoute::WithWork);
+    assert_eq!(fork_route, CompletionRoute::Served);
     assert!(child_pid > 0, "fork failed: {child_pid}");
     if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
         work.settled();
     }
-    let _ = fixture.task.linux.take_served_boundary();
+    assert_eq!(fixture.task.linux.take_served_boundary(), None);
     let child_record = fixture.zone.runnable_head(fixture.slot).unwrap();
     let child_identity = fixture.zone.record(child_record).identity();
     // SAFETY: forked child lifecycle and control live in the stock crossing loan.
