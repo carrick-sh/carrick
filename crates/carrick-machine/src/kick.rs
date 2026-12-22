@@ -11,7 +11,7 @@
 use std::{
     cell::RefCell,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
 };
@@ -25,7 +25,7 @@ impl<T> Clear for Arc<Mutex<Option<T>>> {
         Arc::as_ptr(self) as usize
     }
     fn clear(&self) {
-        *self.lock().expect("nothing panics while it holds this") = None;
+        *self.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -64,9 +64,7 @@ impl<T: Copy + Send + 'static> Kick<T> {
         }
     }
     fn entry(&self) -> MutexGuard<'_, Option<T>> {
-        self.entry
-            .lock()
-            .expect("nothing panics while it holds this")
+        self.entry.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Marks this CPU kicked and, if a thread is listening, calls `interrupt` while holding the
     /// entry lock so the target cannot finish exiting mid-call.
@@ -81,9 +79,14 @@ impl<T: Copy + Send + 'static> Kick<T> {
         self.wanted.swap(false, SeqCst)
     }
     /// Registers the calling thread's target `T`. A thread-local guard clears it at thread exit
-    /// even if the caller never runs [`Kick::stop_listening`]. Refuses if this thread already
-    /// listens for a CPU (dropping one would restore an earlier signal mask while the other runs).
+    /// even if the caller never runs [`Kick::stop_listening`]. Refuses if this `Kick` already has a
+    /// listener, or if this thread already listens for a CPU (dropping one would restore an earlier
+    /// signal mask while the other runs).
     pub fn listen(&self, target: T) -> Result<(), AlreadyListening> {
+        let mut entry = self.entry();
+        if entry.is_some() {
+            return Err(AlreadyListening);
+        }
         let slot: Box<dyn Clear> = Box::new(self.entry.clone());
         let added = REGISTERED.with(|reg| {
             let mut list = reg.borrow_mut();
@@ -96,7 +99,7 @@ impl<T: Copy + Send + 'static> Kick<T> {
         if !added {
             return Err(AlreadyListening);
         }
-        *self.entry() = Some(target);
+        *entry = Some(target);
         Ok(())
     }
     /// Clears the target and unregisters the thread-exit guard.

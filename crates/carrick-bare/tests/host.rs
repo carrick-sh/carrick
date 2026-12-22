@@ -52,6 +52,7 @@ enum Action {
     DoneWithWords,
     DoneWithCrash,
     DoneShortRounds,
+    DonePeerZero,
     PeerPanics,
 }
 
@@ -186,9 +187,13 @@ impl Cpu for FakeCpu {
                     assert_eq!(shared.rounds.load(Relaxed), 42);
                     self.vm.bell.ring(id);
                     shared.out[0].store(0xbeef, Relaxed);
-                    shared.done[0].store(42, Release);
+                    shared.done[0].store(20, Release);
+                    while shared.done[1].load(Acquire) == 0 {
+                        std::thread::yield_now();
+                    }
                     Stop::Halted(HaltCode::DONE)
                 } else {
+                    shared.done[id.0 as usize].store(22, Release);
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
                         std::thread::yield_now();
                     }
@@ -251,9 +256,13 @@ impl Cpu for FakeCpu {
             Action::DoneWithWords => {
                 if id == CpuId(0) {
                     shared.done[0].store(1, Release);
+                    while shared.done[1].load(Acquire) == 0 {
+                        std::thread::yield_now();
+                    }
                     write_text(&shared.words_len, &shared.words, "stray guest warning");
                     Stop::Halted(HaltCode::DONE)
                 } else {
+                    shared.done[id.0 as usize].store(1, Release);
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
                         std::thread::yield_now();
                     }
@@ -263,11 +272,15 @@ impl Cpu for FakeCpu {
             Action::DoneWithCrash => {
                 if id == CpuId(0) {
                     shared.done[0].store(1, Release);
+                    while shared.done[1].load(Acquire) == 0 {
+                        std::thread::yield_now();
+                    }
                     let at = crash_base + id.0 as u64 * size_of::<CrashRecord>() as u64;
                     let crash: &CrashRecord = view(&self.vm.ram, Gpa(at));
                     write_text(&crash.text_len, &crash.text, "silent crash");
                     Stop::Halted(HaltCode::DONE)
                 } else {
+                    shared.done[id.0 as usize].store(1, Release);
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
                         std::thread::yield_now();
                     }
@@ -276,6 +289,22 @@ impl Cpu for FakeCpu {
             }
             Action::DoneShortRounds => {
                 if id == CpuId(0) {
+                    shared.done[0].store(1, Release);
+                    while shared.done[1].load(Acquire) == 0 {
+                        std::thread::yield_now();
+                    }
+                    Stop::Halted(HaltCode::DONE)
+                } else {
+                    shared.done[id.0 as usize].store(1, Release);
+                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    Stop::Kicked
+                }
+            }
+            Action::DonePeerZero => {
+                if id == CpuId(0) {
+                    shared.done[0].store(1, Release);
                     Stop::Halted(HaltCode::DONE)
                 } else {
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
@@ -501,17 +530,30 @@ fn later_fatal_halt_is_not_hidden_by_done() {
 }
 
 #[test]
-fn passes_refuses_words_crashes_or_short_rounds() {
+fn passes_refuses_words_crashes_short_rounds_or_silent_peer() {
     let elf = fake_kernel_elf();
-    for (action, needle) in [
-        (Action::DoneWithWords, "stray guest warning"),
-        (Action::DoneWithCrash, "silent crash"),
-        (Action::DoneShortRounds, "finished only 0 of 1 rounds"),
+    for (action, test, rounds, needle) in [
+        (Action::DoneWithWords, TESTS[0], 1, "stray guest warning"),
+        (Action::DoneWithCrash, TESTS[0], 1, "silent crash"),
+        (
+            Action::DoneShortRounds,
+            TESTS[2],
+            2,
+            "cpu 0 finished only 1 of 2 rounds",
+        ),
+        (Action::DonePeerZero, TESTS[0], 1, "cpu 1 never ran"),
+        (Action::DonePeerZero, TESTS[2], 1, "cpu 1 never ran"),
+        (Action::DonePeerZero, TESTS[1], 1, "cpu 1 never ran"),
     ] {
         let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
-            passes::<FakeVm>(&elf, (script(action, None), None), TESTS[0], 2, 1);
+            passes::<FakeVm>(&elf, (script(action, None), None), test, 2, rounds);
         })));
         assert!(msg.contains(needle), "{msg}");
+    }
+    // The two wake tests allow a helper to finish with 0 wakes sent when CPU 0 completes first.
+    for wake in ["wake_reaches_the_target", "idle_never_misses_a_wake"] {
+        let end = passes::<FakeVm>(&elf, (script(Action::DonePeerZero, None), None), wake, 2, 1);
+        assert_eq!(end.done, [1, 0]);
     }
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         passes::<FakeVm>(
@@ -541,4 +583,5 @@ fn a_panicking_cpu_thread_is_reported_at_once() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     assert!(msg.contains("cpu 1"), "{msg}");
     assert!(msg.contains("boom on cpu 1"), "{msg}");
+    assert!(!msg.contains("halt 1"), "{msg}");
 }

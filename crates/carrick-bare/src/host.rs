@@ -29,8 +29,8 @@ const JOIN_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct End {
     pub halt: HaltCode,
-    /// How many rounds the test reported completing.
-    pub done: u32,
+    /// How many rounds each CPU reported completing, indexed by `CpuId`.
+    pub done: Vec<u32>,
     /// What a failed test says about itself.
     pub words: String,
     /// What each CPU whose kernel gave up says about it.
@@ -39,19 +39,31 @@ pub struct End {
     pub out: [u64; 8],
     pub rings: u64,
 }
-impl fmt::Display for End {
+impl End {
+    fn details(&self) -> Details<'_> {
+        Details(self)
+    }
+}
+struct Details<'a>(&'a End);
+impl fmt::Display for Details<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "halt {} ({} rounds done)", self.halt.0, self.done)?;
-        if !self.words.is_empty() {
-            write!(f, ": {}", self.words)?;
+        let end = self.0;
+        write!(f, "done={:?}", end.done)?;
+        if !end.words.is_empty() {
+            write!(f, ": {}", end.words)?;
         }
-        for crash in &self.crashes {
+        for crash in &end.crashes {
             write!(f, "; {crash}")?;
         }
-        if self.out.iter().any(|&v| v != 0) {
-            write!(f, "; out={:x?}", self.out)?;
+        if end.out.iter().any(|&v| v != 0) {
+            write!(f, "; out={:x?}", end.out)?;
         }
         Ok(())
+    }
+}
+impl fmt::Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "halt {} ({})", self.halt.0, self.details())
     }
 }
 
@@ -99,11 +111,61 @@ pub fn passes<B: Backend>(
         end.crashes.is_empty(),
         "{test} on {cpus} CPUs left a crash record despite DONE: {end}"
     );
-    assert!(
-        end.done >= rounds,
-        "{test} on {cpus} CPUs finished only {} of {rounds} rounds: {end}",
-        end.done
+    assert_eq!(
+        end.done.len(),
+        cpus as usize,
+        "{test} on {cpus} CPUs returned {} done counts: {end}",
+        end.done.len()
     );
+    match test {
+        "kernel_switch_keeps_registers" => {
+            for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
+            }
+            let total: u64 = end.done.iter().copied().map(u64::from).sum();
+            assert!(
+                total >= u64::from(rounds),
+                "{test} on {cpus} CPUs finished only {total} of {rounds} rounds: {end}"
+            );
+        }
+        // In the two wake tests, CPU 0 can finish before a helper sends its first wake, though
+        // every CPU still passed the guest's start and finish barriers (#4415 third review).
+        "wake_reaches_the_target" | "idle_never_misses_a_wake" => {
+            assert!(
+                end.done[0] >= rounds,
+                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
+                end.done[0]
+            );
+        }
+        "user_registers_survive_a_trap" => {
+            for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
+            }
+            assert!(
+                end.done[0] >= rounds,
+                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
+                end.done[0]
+            );
+        }
+        _ => {
+            for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
+                assert!(
+                    count >= rounds,
+                    "{test} on {cpus} CPUs: cpu {cpu} finished only {count} of {rounds} rounds: {end}"
+                );
+            }
+        }
+    }
     end
 }
 
@@ -190,7 +252,7 @@ fn run_inner<B: Backend>(
     let shared: &Shared = view(ram, Gpa(free));
     shared.test.store(number, Relaxed);
     shared.rounds.store(rounds, Relaxed);
-    for slot in &shared.done {
+    for slot in &shared.done[..cpus.get() as usize] {
         slot.store(0, Relaxed);
     }
 
@@ -294,14 +356,8 @@ fn run_inner<B: Backend>(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let end = read_end(
-        ram,
-        crashes,
-        shared,
-        test,
-        cpus.get(),
-        rings.0.load(Relaxed),
-    );
+    let end = read_end(ram, crashes, shared, cpus.get(), rings.0.load(Relaxed));
+    let details = end.details();
     let stuck: Vec<String> = exited
         .iter()
         .enumerate()
@@ -311,7 +367,7 @@ fn run_inner<B: Backend>(
     if !stuck.is_empty() {
         let failed = roster.failure();
         panic!(
-            "{test} on {} CPUs: timed out after {join_wait:?} waiting for [{}] to stop after kick; last state per CPU: [{}]; panicked={panicked:?}, bind_failure={failed:?}, {end}",
+            "{test} on {} CPUs: timed out after {join_wait:?} waiting for [{}] to stop after kick; last state per CPU: [{}]; panicked={panicked:?}, bind_failure={failed:?}, {details}",
             cpus.get(),
             stuck.join(", "),
             states(),
@@ -319,7 +375,7 @@ fn run_inner<B: Backend>(
     }
     if !panicked.is_empty() {
         panic!(
-            "{test} on {} CPUs: CPU thread panicked: [{}]; last state per CPU: [{}]; {end}",
+            "{test} on {} CPUs: CPU thread panicked: [{}]; last state per CPU: [{}]; {details}",
             cpus.get(),
             panicked.join("; "),
             states(),
@@ -348,7 +404,7 @@ fn run_inner<B: Backend>(
         return match stop {
             Stop::Halted(halt) => End { halt: *halt, ..end },
             other => panic!(
-                "{test} on {} CPUs: cpu {} stopped with {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+                "{test} on {} CPUs: cpu {} stopped with {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
                 cpus.get(),
                 id.0,
                 states(),
@@ -361,31 +417,24 @@ fn run_inner<B: Backend>(
             ..end
         },
         Some(Err(RecvTimeoutError::Timeout)) => panic!(
-            "{test} on {} CPUs: timed out after {run_wait:?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            "{test} on {} CPUs: timed out after {run_wait:?}; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
             cpus.get(),
             states(),
         ),
         Some(Err(RecvTimeoutError::Disconnected)) => panic!(
-            "{test} on {} CPUs: every CPU stopped without halting; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            "{test} on {} CPUs: every CPU stopped without halting; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
             cpus.get(),
             states(),
         ),
         Some(other) => panic!(
-            "{test} on {} CPUs: unexpected stop {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            "{test} on {} CPUs: unexpected stop {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
             cpus.get(),
             states(),
         ),
     }
 }
 
-fn read_end(
-    ram: &GuestRam,
-    crashes: Gpa,
-    shared: &Shared,
-    test: &str,
-    cpus: u32,
-    rings: u64,
-) -> End {
+fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64) -> End {
     let crashes = (0..cpus).filter_map(|cpu| {
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
         let left: &CrashRecord = view(ram, Gpa(at));
@@ -400,22 +449,12 @@ fn read_end(
             site,
         })
     });
-    // Minimal aggregation matching #4420's per-CPU rule until #4420 lands with `End.done: Vec<u32>`.
-    let done = match test {
-        "kernel_switch_keeps_registers" => (0..cpus)
-            .map(|cpu| shared.done[cpu as usize].load(Acquire))
-            .sum(),
-        "user_registers_survive_a_trap"
-        | "wake_reaches_the_target"
-        | "idle_never_misses_a_wake" => shared.done[0].load(Acquire),
-        _ => (0..cpus)
-            .map(|cpu| shared.done[cpu as usize].load(Acquire))
-            .min()
-            .unwrap_or(0),
-    };
     End {
         halt: HaltCode::FATAL,
-        done,
+        done: shared.done[..cpus as usize]
+            .iter()
+            .map(|slot| slot.load(Acquire))
+            .collect(),
         words: text(&shared.words_len, &shared.words),
         crashes: crashes.collect(),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
@@ -595,5 +634,6 @@ mod tests {
         let msg = panic_message(res.expect_err("expected join timeout"));
         assert!(msg.contains("cpu 1"), "{msg}");
         assert!(msg.contains("timed out"), "{msg}");
+        assert!(!msg.contains("halt 1"), "{msg}");
     }
 }
