@@ -231,45 +231,46 @@ thread_start:
     br x19
 
 // How many bytes are left = copy_in_asm(x0 = to, x1 = from the program, x2 = len), and
-// copy_out_asm(x0 = to the program, x1 = from, x2 = len). Each byte of the program's is touched
-// once. A refused word is tried again byte by byte, which finds the exact place.
+// copy_out_asm(x0 = to the program, x1 = from, x2 = len). Words are aligned on the program's side.
+// So none reaches into a second page, a refused one has moved nothing, and each of the program's
+// bytes is read or written once.
 copy_in_asm:
+    cbz x2, copied
+    tst x1, #7
+    b.ne copy_in_byte
     subs x3, x2, #8
-    b.lo copy_in_bytes
+    b.lo copy_in_byte
 copy_in_word:
     ldtr x4, [x1]
     str x4, [x0], #8
     add x1, x1, #8
     mov x2, x3
     b copy_in_asm
-copy_in_bytes:
-    cbz x2, copied
 copy_in_byte:
     ldtrb w4, [x1]
     strb w4, [x0], #1
     add x1, x1, #1
     sub x2, x2, #1
-    b copy_in_bytes
+    b copy_in_asm
 
 copy_out_asm:
+    cbz x2, copied
+    tst x0, #7
+    b.ne 1f
     subs x3, x2, #8
-    b.lo copy_out_bytes
-    ldr x4, [x1]
+    b.lo 1f
+    ldr x4, [x1], #8
 copy_out_word:
     sttr x4, [x0]
-    add x1, x1, #8
     add x0, x0, #8
     mov x2, x3
     b copy_out_asm
-copy_out_bytes:
-    cbz x2, copied
-    ldrb w4, [x1]
+1:  ldrb w4, [x1], #1
 copy_out_byte:
     sttrb w4, [x0]
-    add x1, x1, #1
     add x0, x0, #1
     sub x2, x2, #1
-    b copy_out_bytes
+    b copy_out_asm
 copied:
     mov x0, x2
     ret
@@ -297,9 +298,9 @@ refused:
 // The only kernel instructions that may fault, and where each goes on.
 .balign 8
 recovery:
-    .quad copy_in_word, copy_in_bytes
+    .quad copy_in_word, copied
     .quad copy_in_byte, copied
-    .quad copy_out_word, copy_out_bytes
+    .quad copy_out_word, copied
     .quad copy_out_byte, copied
     .quad user_load_asm, refused
     .quad user_swap, user_swap_refused
