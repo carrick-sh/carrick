@@ -268,11 +268,9 @@ pub trait PendingFamilies<'a, C: EntryContext + 'a = carrick_sched_core::ThreadC
     fn settles_owed_work_at_continuation_boundary(&self) -> bool {
         false
     }
-    /// A returned in-ring result must cross the existing completed boundary
-    /// before resuming the guest, so the host completion owner can publish it.
-    /// This is completion work, never permission to replay the call.
-    fn return_requires_host_boundary(&self) -> bool {
-        false
+    /// Who completes a call this venue answered in ring.
+    fn returned_call_completer(&self) -> CallCompleter {
+        CallCompleter::Ring
     }
     fn resumes_operation(&self) -> bool {
         false
@@ -1712,6 +1710,18 @@ pub const fn service_owner(ordinal: CanonicalNr, allocator_control: u64) -> Serv
     }
 }
 
+/// Who completes a call the ring answered (#4340).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallCompleter {
+    /// The ring owns the thread: its answer is the call's completion, and the
+    /// guest resumes. A crossing would carry no result for a host to publish.
+    Ring,
+    /// A host task completes the thread's calls and publishes their return
+    /// events. The result crosses the completed boundary first. This is
+    /// completion work, never permission to replay the call.
+    HostTask,
+}
+
 /// Return transport selected by the Linux completion owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompletionRoute {
@@ -1901,7 +1911,7 @@ fn finish<'a, C: EntryContext + 'a>(
                     .crossing_set()
                     .refusal_bucket(pending.native_number()),
             );
-            if pending.host_work() || pending.return_requires_host_boundary() {
+            if pending.host_work() || pending.returned_call_completer() == CallCompleter::HostTask {
                 if let Some(task) = pending.task_state() {
                     task.orig_arg0
                         .store(original_argument0, core::sync::atomic::Ordering::Relaxed);
@@ -1932,7 +1942,7 @@ fn finish<'a, C: EntryContext + 'a>(
     let route = if replay
         || (run.returned.is_some()
             && run.return_venue == ReturnVenue::Native
-            && pending.return_requires_host_boundary())
+            && pending.returned_call_completer() == CallCompleter::HostTask)
     {
         CompletionRoute::WithWork
     } else {
