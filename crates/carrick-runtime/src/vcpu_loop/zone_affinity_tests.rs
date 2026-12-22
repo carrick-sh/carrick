@@ -93,6 +93,9 @@ impl<'a> NativeProcessService<'a, Words> for NoPhysicalCrossings {
     fn request_ingress_producer_boundary(&mut self) {
         panic!("affinity must not leave ingress publication unsettled")
     }
+    fn ring_host_waits(&mut self) {
+        panic!("affinity must not queue a signal")
+    }
     fn wake_effects(&mut self, effects: carrick_sched_core::WakeEffects) {
         self.effects.push(effects);
     }

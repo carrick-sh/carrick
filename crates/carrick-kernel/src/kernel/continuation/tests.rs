@@ -9356,6 +9356,106 @@ fn serial_host_native_projected_signal_wakes_host_read_enrollment() {
     );
 }
 
+/// #4350: a signal the ring queues after the host enrolled a thread's wait
+/// ends that wait at the sender's doorbell. The ring sees the wait in the
+/// thread's control slot; the host then reads the signal against the wait's
+/// mask, and only that wait.
+#[test]
+fn serial_host_native_signal_after_enrollment_ends_the_host_wait() {
+    use carrick_el1_abi::{BlockedMask, JobStopWord, PendingSignals};
+    let usr1 = PendingSignals(1u64 << (carrick_abi::LINUX_SIGUSR1 - 1));
+    let (kernel, context) = bootstrap(15_466);
+    let generation = publish(&context, 0x466);
+    let control = context.thread().control_slot();
+    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
+    custody.commit_registration();
+    custody.commit_native_signal_owner();
+    let native = carrick_el1_abi::NativePendingCustody::try_admit(Arc::clone(&custody)).unwrap();
+    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+    let short = Duration::from_millis(100);
+    // A signal the wait blocks, one it does not, and a group stop whose signal
+    // already left the queue.
+    for (case, pending, blocked, stop, ends) in [
+        ("blocked", usr1.0, usr1.0, JobStopWord::CLEAR, false),
+        ("caught", usr1.0, 0, JobStopWord::CLEAR, true),
+        ("group stop", 0, 0, JobStopWord::owed(1), true),
+    ] {
+        control.set_non_interrupting(BlockedMask(blocked));
+        assert!(
+            !native.replace_from_locked_queue(PendingSignals(0)),
+            "{case}: no wait is enrolled yet"
+        );
+        let fds = pipe_pair();
+        let continuation = host_fd_wait(&context, generation, fds[0]);
+        let mut registration = service.prepare_registration(&continuation);
+        let token = registration.wake_token();
+        service.enroll(&mut registration).unwrap();
+        assert!(
+            await_event_timeout(&service, token, short).is_none(),
+            "{case}: nothing ended the wait before the signal"
+        );
+        assert!(
+            native.replace_from_locked_queue(PendingSignals(pending)),
+            "{case}: the ring must see the host's wait"
+        );
+        native.replace_job_stop(stop);
+        kernel.notify_native_owner_waits();
+        let observed = await_event_timeout(&service, token, short).map(Result::unwrap);
+        drop(registration);
+        close_pair(fds);
+        native.replace_job_stop(JobStopWord::CLEAR);
+        assert_eq!(
+            observed,
+            ends.then_some(ContinuationEvent::Signal),
+            "{case}"
+        );
+        assert!(
+            !native.replace_from_locked_queue(PendingSignals(0)),
+            "{case}: an ended wait leaves the thread's control slot"
+        );
+    }
+}
+
+/// #4350: the doorbell samples a child wait like any other. A task wake would
+/// make it `Ready` and run the whole wait again for a blocked signal.
+#[test]
+fn serial_host_native_doorbell_does_not_restart_a_child_wait() {
+    use carrick_el1_abi::{BlockedMask, PendingSignals};
+    let usr1 = PendingSignals(1u64 << (carrick_abi::LINUX_SIGUSR1 - 1));
+    let (kernel, context) = bootstrap(15_467);
+    let generation = publish(&context, 0x467);
+    let control = context.thread().control_slot();
+    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
+    custody.commit_registration();
+    custody.commit_native_signal_owner();
+    let native = carrick_el1_abi::NativePendingCustody::try_admit(Arc::clone(&custody)).unwrap();
+    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    control.set_non_interrupting(BlockedMask(usr1.0));
+    let continuation = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::WaitOnHvpatchChild {
+            target: None,
+            sig_mask: WaitSigMask::NONE,
+            precheck: crate::kernel::ChildWaitPrecheck::for_test(context.task().wake_generation()),
+        },
+        capture(&context, generation),
+    )
+    .unwrap();
+    let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+    let mut registration = service.prepare_registration(&continuation);
+    let token = registration.wake_token();
+    service.enroll(&mut registration).unwrap();
+    assert!(native.replace_from_locked_queue(usr1));
+    kernel.notify_native_owner_waits();
+    let short = Duration::from_millis(100);
+    assert!(await_event_timeout(&service, token, short).is_none());
+    control.set_non_interrupting(BlockedMask(0));
+    kernel.notify_native_owner_waits();
+    let observed = await_event_timeout(&service, token, short).map(Result::unwrap);
+    native.replace_from_locked_queue(PendingSignals(0));
+    assert_eq!(observed, Some(ContinuationEvent::Signal));
+}
+
 #[test]
 fn serial_host_native_projected_sigkill_wakes_killable_owner_wait() {
     let (kernel, context) = bootstrap(15_465);
