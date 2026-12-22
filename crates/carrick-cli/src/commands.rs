@@ -422,7 +422,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Commands::Images { quiet } => {
-            let images = store.list_images();
+            let carrick_image::ImageListing { images, broken } = store.list_images();
             if quiet {
                 for img in &images {
                     println!("{}", img.id);
@@ -443,6 +443,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
+            crate::lifecycle::warn_broken_images(&broken);
         }
         Commands::Rmi { images } => {
             let mut had_err = false;
@@ -459,19 +460,33 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             }
-            let (count, bytes) = store.gc_blobs();
-            if count > 0 {
-                println!("Deleted {count} layer(s), reclaimed {}", human_size(bytes));
+            // The named images are gone by now, so a cleanup that stops is
+            // reported after them and fails the command, as a layer Docker
+            // cannot delete does.
+            let cleanup = crate::lifecycle::clean_up_layers(&store);
+            if let Ok(reclaimed) = &cleanup
+                && reclaimed.blobs > 0
+            {
+                println!(
+                    "Deleted {} layer(s), reclaimed {}",
+                    reclaimed.blobs,
+                    human_size(reclaimed.bytes)
+                );
             }
             if had_err {
+                if let Err(e) = cleanup {
+                    eprintln!("Error: {e:#}");
+                }
                 bail!("one or more images failed to be removed");
             }
+            cleanup?;
         }
         Commands::Prune => {
-            let (count, bytes) = store.gc_blobs();
+            let reclaimed = crate::lifecycle::clean_up_layers(&store)?;
             println!(
-                "Total reclaimed space: {} ({count} unreferenced layer(s))",
-                human_size(bytes)
+                "Total reclaimed space: {} ({} unreferenced layer(s))",
+                human_size(reclaimed.bytes),
+                reclaimed.blobs
             );
         }
         Commands::System { command } => match command {

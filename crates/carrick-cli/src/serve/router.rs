@@ -523,7 +523,8 @@ pub(crate) async fn route(
             )
         }
         (&Method::GET, "/images/json") => {
-            let (status, body) = crate::serve::handlers::list_images();
+            let (status, body) =
+                crate::serve::handlers::list_images(&carrick_image::ImageStore::default_for_user());
             json(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 body,
@@ -536,7 +537,10 @@ pub(crate) async fn route(
                 .strip_prefix("/images/")
                 .and_then(|s| s.strip_suffix("/json"))
                 .unwrap_or_default();
-            let (status, body) = crate::serve::handlers::inspect_image(name);
+            let (status, body) = crate::serve::handlers::inspect_image(
+                &carrick_image::ImageStore::default_for_user(),
+                name,
+            );
             json(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 body,
@@ -557,7 +561,10 @@ pub(crate) async fn route(
         }
         (&Method::DELETE, p) if p.strip_prefix("/images/").is_some_and(|s| !s.is_empty()) => {
             let name = p.strip_prefix("/images/").unwrap_or_default();
-            let (status, body) = crate::serve::handlers::remove_image(name);
+            let (status, body) = crate::serve::handlers::remove_image(
+                &carrick_image::ImageStore::default_for_user(),
+                name,
+            );
             json(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 body,
