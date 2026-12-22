@@ -374,6 +374,28 @@ program!(
     "mov x30, x17"
 );
 
+// x0 = word, x1 = the first value to wait for, x2 = last. Two CPUs take turns:
+// wait for my value, store the next one. Returns the turns that never came.
+program!(
+    TURNS,
+    spk_turns,
+    spk_turns_e,
+    "mov x4, #0",
+    "1: mov x6, #0",
+    "2: ldr x5, [x0]",
+    "cmp x5, x1",
+    "b.eq 3f",
+    "add x6, x6, #1",
+    "tbz x6, #25, 2b",
+    "add x4, x4, #1",
+    "3: add x5, x1, #1",
+    "str x5, [x0]",
+    "add x1, x1, #2",
+    "cmp x1, x2",
+    "b.lo 1b",
+    "mov x0, x4"
+);
+
 /// The branch at `at` and its 64 targets, each returning its own number.
 pub fn write_targets(ram: &Ram, at: u64) {
     ram.put32(at, 0x1400_0000 | 16);

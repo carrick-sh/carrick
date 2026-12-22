@@ -15,7 +15,7 @@ mod machine;
 #[path = "spike_smp/programs.rs"]
 mod programs;
 
-use machine::{Atomics, BASE, Engine, Flush, Native, PAGE, Ram, Runner};
+use machine::{Atomics, BASE, Engine, Flush, Native, PAGE, Ram, Runner, Today};
 use programs as p;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
@@ -336,20 +336,20 @@ fn spike_5_an_unmap_waits_for_the_peer() {
 /// CPU 0 retargets a branch, does the architecture's cache maintenance and
 /// publishes a version; CPU 1 reads the version, takes an ISB and calls it.
 /// Landing on a target older than the version is a stale block.
-fn rewrite(r: &dyn Runner, n: u64) -> (u64, String) {
+fn rewrite(r: &dyn Runner, runners: usize, n: u64) -> (u64, String) {
     r.ram().zero();
     p::write_targets(r.ram(), JIT);
     let t = Instant::now();
-    let out = r.pair([
-        (&p::REWRITE, vec![JIT, X, n]),
-        (&p::CALL_LATEST, vec![JIT, X, n]),
-    ]);
+    let mut work = vec![(&p::CALL_LATEST, vec![JIT, X, n]); runners];
+    work.insert(0, (&p::REWRITE, vec![JIT, X, n]));
+    let out = r.team(&work);
+    let [stale, calls] = [0, 1].map(|i| out[1..].iter().map(|cpu| cpu[i]).sum::<u64>());
     let us = t.elapsed().as_micros() as f64 / n as f64;
     (
-        out[1][0],
+        stale,
         format!(
-            "rewrites={n} calls={} stale={} us/rewrite={us:.2}",
-            out[1][1], out[1][0]
+            "rewrites={n} calls={calls} stale={stale} us/rewrite={us:.2} {}",
+            r.stops()
         ),
     )
 }
@@ -361,15 +361,78 @@ fn spike_6_rewritten_code_is_never_stale() {
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
-            let (stale, text) = rewrite(&*r, rounds(if load == "idle" { 50_000 } else { 1_000 }));
+            let (stale, text) =
+                rewrite(&*r, 1, rounds(if load == "idle" { 50_000 } else { 1_000 }));
             bad += stale;
             row("rewrite-vs-runner", load, r.name(), text);
         }
     });
-    let (stale, text) = rewrite(&Engine::new(Atomics::Native, Flush::Skip), rounds(20_000));
+    let (stale, text) = rewrite(
+        &Engine::new(Atomics::Native, Flush::Skip),
+        1,
+        rounds(20_000),
+    );
     row("rewrite-vs-runner", "idle", "BUG no flush", text);
     assert!(stale != 0, "the harness must catch a skipped code flush");
     assert_eq!(bad, 0);
+}
+
+/// Each rewrite makes the page data again. Two CPUs reach it as it becomes
+/// code, and mark it without waiting for the third, which still writes it.
+#[test]
+#[ignore = "spike #4398: needs a Linux arm64 host"]
+fn spike_6b_a_page_becoming_code_is_never_stale() {
+    let _alone = alone();
+    let engine = |marks, flush| {
+        let today = Today {
+            marks,
+            ..Today::default()
+        };
+        Box::new(Engine::new(Atomics::Native, flush).like_today(today))
+    };
+    let mut bad = 0;
+    idle_and_loaded(|load| {
+        let n = rounds(if load == "idle" { 50_000 } else { 1_000 });
+        let rows: [(Box<dyn Runner>, _, _); 5] = [
+            (Box::new(Native::new()), "native", true),
+            (engine(true, Flush::Rendezvous), "marks, IC stops", true),
+            (engine(false, Flush::Rendezvous), "no marks, IC stops", true),
+            (engine(true, Flush::NoWait), "marks, no stop", false),
+            (engine(false, Flush::NoWait), "no marks, no stop", false),
+        ];
+        for (r, name, must_hold) in rows {
+            let (stale, text) = rewrite(&*r, 2, n);
+            bad += stale * u64::from(must_hold);
+            row("becoming-code", load, name, text);
+        }
+    });
+    assert_eq!(bad, 0);
+}
+
+/// Two CPUs take turns on one word through the slow store path. A store that
+/// writes twice wipes out the other CPU's answer.
+#[test]
+#[ignore = "spike #4398: needs a Linux arm64 host"]
+fn spike_6c_a_slow_store_writes_once() {
+    let _alone = alone();
+    let n = rounds(5_000_000);
+    for (memcpy, name) in [(false, "engine"), (true, "today's memcpy")] {
+        let r = Engine::new(Atomics::Native, Flush::Rendezvous).like_today(Today {
+            memcpy,
+            slow_page: X,
+            ..Today::default()
+        });
+        r.ram().zero();
+        let out = r.pair([(&p::TURNS, vec![X, 0, n]), (&p::TURNS, vec![X, 1, n])]);
+        let lost = out[0][0] + out[1][0];
+        row(
+            "slow-store-turns",
+            "idle",
+            name,
+            format!("turns={n} lost={lost}"),
+        );
+        assert!(memcpy || lost == 0);
+    }
 }
 
 /// Message passing and store buffering. `weak` counts the outcome barriers
@@ -386,7 +449,7 @@ fn litmus(r: &dyn Runner, a: &p::Prog, b: &p::Prog, sb: bool, passes: u64) -> (u
                 r.ram().put(at, 0);
             }
         }
-        FLAGS.map(|at| r.ram().put(at, 0));
+        FLAGS.iter().for_each(|at| r.ram().put(*at, 0));
         r.pair([
             (a, vec![X, Y, RESULTS[0], FLAGS[0], FLAGS[1], SLOTS]),
             (b, vec![X, Y, RESULTS[1], FLAGS[1], FLAGS[0], SLOTS]),

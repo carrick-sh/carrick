@@ -143,7 +143,11 @@ pub trait Runner {
         "stops=0".into()
     }
     fn one(&self, prog: &Prog, args: Args) -> Regs;
-    fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2];
+    /// One CPU for each program, at most `CPUS`.
+    fn team(&self, work: &[(&Prog, Args)]) -> Vec<Regs>;
+    fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2] {
+        self.team(&work).try_into().unwrap()
+    }
     /// Stale reads, good reads and faults.
     fn unmap_race(&self, va: u64, frame: u64, flag: u64, n: u64) -> (u64, u64, u64);
 }
@@ -175,17 +179,17 @@ fn watchdog() -> impl Drop {
     Done(since)
 }
 
-fn both<T: Send>(f: impl Fn(usize) -> T + Sync) -> [T; 2] {
+fn all<T: Send>(cpus: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let _hung = watchdog();
-    let start = Barrier::new(2);
-    std::thread::scope(|s| {
-        let peer = s.spawn(|| {
-            start.wait();
-            f(1)
-        });
+    let start = Barrier::new(cpus);
+    let run = |i| {
         start.wait();
-        let mine = f(0);
-        [mine, peer.join().unwrap()]
+        f(i)
+    };
+    std::thread::scope(|s| {
+        let run = &run;
+        let cpus: Vec<_> = (0..cpus).map(|i| s.spawn(move || run(i))).collect();
+        cpus.into_iter().map(|cpu| cpu.join().unwrap()).collect()
     })
 }
 
@@ -229,8 +233,8 @@ impl Runner for Native {
         Self::call(prog, &args)
     }
 
-    fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2] {
-        both(|i| Self::call(work[i].0, &work[i].1))
+    fn team(&self, work: &[(&Prog, Args)]) -> Vec<Regs> {
+        all(work.len(), |i| Self::call(work[i].0, &work[i].1))
     }
 
     /// `mprotect` is what a process has for TLBI + DSB.
@@ -261,7 +265,7 @@ impl Runner for Native {
                 std::hint::spin_loop();
             }
         };
-        let out = both(|i| {
+        let out = all(2, |i| {
             if i == 1 {
                 return Self::call(&p::READER, &vec![va, flag]);
             }
@@ -311,6 +315,8 @@ pub enum Atomics {
     Today,
 }
 
+pub const CPUS: usize = 3;
+
 #[derive(Default)]
 struct Seat {
     /// Announced: about to be in the engine, or in it.
@@ -324,12 +330,14 @@ struct Seat {
 struct World {
     /// 0, or 1 + the CPU that stopped the others.
     gate: AtomicUsize,
-    seats: [Seat; 2],
+    seats: [Seat; CPUS],
     tlb: AtomicU64,
     code: AtomicU64,
+    /// Each frame's code generation, and whether it is tracked as code.
     frames: Vec<AtomicU64>,
     table: ExclusiveGranuleTable,
     stops: AtomicU64,
+    marks: AtomicU64,
     backed_out: AtomicU64,
     /// Stops that found another CPU past the gate. Must be 0.
     intruded: AtomicU64,
@@ -345,9 +353,10 @@ impl World {
             seats: Default::default(),
             tlb: AtomicU64::new(1),
             code: AtomicU64::new(1),
-            frames: (0..SIZE / PAGE).map(|_| AtomicU64::new(1)).collect(),
+            frames: (0..SIZE / PAGE).map(|_| AtomicU64::new(2)).collect(),
             table: ExclusiveGranuleTable::new(),
             stops: AtomicU64::new(0),
+            marks: AtomicU64::new(0),
             backed_out: AtomicU64::new(0),
             intruded: AtomicU64::new(0),
             look: flush != Flush::NoLook,
@@ -403,11 +412,24 @@ impl World {
         });
         fence(SeqCst);
         self.stops.fetch_add(1, SeqCst);
-        let peer = &self.seats[1 - me];
-        if peer.running.load(SeqCst) {
-            peer.control.kick();
-            Self::until(|| !peer.running.load(SeqCst));
+        for peer in self.peers(me) {
+            if peer.running.load(SeqCst) {
+                peer.control.kick();
+                Self::until(|| !peer.running.load(SeqCst));
+            }
         }
+    }
+
+    fn peers(&self, me: usize) -> impl Iterator<Item = &Seat> {
+        let others = self.seats.iter().enumerate().filter(move |(i, _)| *i != me);
+        others.map(|(_, seat)| seat)
+    }
+
+    /// Cancel every translation of one frame. It holds data again.
+    fn cancel(&self, frame: u64) {
+        let _ = self.frames[((frame - BASE) / PAGE) as usize]
+            .fetch_update(SeqCst, SeqCst, |v| Some((v & !IS_CODE) + 2));
+        self.code.fetch_add(1, SeqCst);
     }
 
     fn resume(&self) {
@@ -417,9 +439,25 @@ impl World {
 
 // ---------------------------------------------------------------- memory
 
+/// Low bit of a frame's generation.
+const IS_CODE: u64 = 1;
+
+/// Parts of today's memory owner to put back, for a test.
+#[derive(Clone, Copy, Default)]
+pub struct Today {
+    /// Mark a page as code when it first runs, without waiting for the other
+    /// CPUs, and lend no marked page for writing.
+    pub marks: bool,
+    /// Slow stores use `memcpy`.
+    pub memcpy: bool,
+    /// Never lend this page for writing: every store to it is a slow one.
+    pub slow_page: u64,
+}
+
 /// One CPU's view of the shared RAM.
 struct Mem<'w> {
     world: &'w World,
+    today: Today,
     me: usize,
     atomics: Atomics,
     domain: ExtentTableId,
@@ -499,7 +537,15 @@ impl Mem<'_> {
 
     fn wr(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
         let to = at(a, bytes.len())?;
-        if let Some(width) = width_of(to, bytes.len()) {
+        let frame = &self.world.frames[((to - BASE) / PAGE) as usize];
+        if frame.load(SeqCst) & IS_CODE != 0 {
+            frame.fetch_add(2, SeqCst);
+            self.world.code.fetch_add(1, SeqCst);
+        }
+        if self.today.memcpy {
+            // SAFETY: in range. Racing with other CPUs is the bug under test.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len()) };
+        } else if let Some(width) = width_of(to, bytes.len()) {
             let mut v = [0; 8];
             v[..bytes.len()].copy_from_slice(bytes);
             cell!(width, to, |c, T| c
@@ -607,7 +653,10 @@ impl Mem<'_> {
     }
 
     fn page<'r>(&self, frame: FrameGpa, writable: bool) -> Option<InlineRamPage<'r>> {
-        self.frame(frame)?;
+        let marked = self.frame(frame)?.load(SeqCst) & IS_CODE != 0;
+        if writable && (marked || frame.raw() == self.today.slow_page) {
+            return None;
+        }
         let ptr = NonNull::new(frame.raw() as *mut _)?;
         // SAFETY: RAM stays mapped for the process's life. Other CPUs do write
         // it: the engine only ever touches it with guest-width host accesses.
@@ -683,7 +732,8 @@ macro_rules! serve {
             self.kick_self();
         }
         fn code_generation(&self, f: FrameGpa) -> Option<CodeGeneration> {
-            Some(CodeGeneration(self.frame(f)?.load(SeqCst)))
+            let v = self.frame(f)?.load(SeqCst);
+            (!self.today.marks || v & IS_CODE != 0).then_some(CodeGeneration(v))
         }
         fn invalidate_code_frame(&mut self, f: FrameGpa) -> Result<bool, MemoryFault> {
             self.ic.push(f.raw());
@@ -720,6 +770,11 @@ impl<'run> InlineRunMemory<'run> for View<'_, '_> {
 
 impl GuestMemory for Mem<'_> {
     serve!();
+    fn mark_code_page(&mut self, f: FrameGpa) -> Option<CodeGeneration> {
+        let v = self.frame(f)?.fetch_or(IS_CODE, SeqCst);
+        self.world.marks.fetch_add(1, SeqCst);
+        Some(CodeGeneration(v | IS_CODE))
+    }
     fn enter_inline_run<R>(
         &mut self,
         f: impl for<'a, 'run> FnOnce(&'a mut (dyn InlineRunMemory<'run> + 'a)) -> R,
@@ -735,7 +790,8 @@ pub struct Engine {
     flush: Flush,
     /// CPU 1 leaves and enters again after every block.
     bounce: bool,
-    stops: [AtomicU64; 3],
+    today: Today,
+    stops: [AtomicU64; 4],
 }
 
 /// Blocks a stopped-world window may run before the others go on and its
@@ -785,8 +841,14 @@ impl Engine {
             atomics,
             flush,
             bounce: false,
+            today: Today::default(),
             stops: Default::default(),
         }
+    }
+
+    pub fn like_today(mut self, today: Today) -> Self {
+        self.today = today;
+        self
     }
 
     pub fn bouncing(mut self) -> Self {
@@ -798,6 +860,7 @@ impl Engine {
         let mut cpu = boot(CODE + PAGE * me as u64, args);
         let mut mem = Mem {
             world,
+            today: self.today,
             me,
             atomics: self.atomics,
             domain: ExtentTable::new().unwrap().identity(),
@@ -872,10 +935,9 @@ impl Engine {
                 world.tlb.fetch_add(1, SeqCst);
             }
             for frame in mem.ic.drain(..) {
-                world.frames[((frame - BASE) / PAGE) as usize].fetch_add(1, SeqCst);
-                world.code.fetch_add(1, SeqCst);
+                world.cancel(frame);
             }
-            let intruder = world.seats[1 - me].inside.load(SeqCst);
+            let intruder = world.peers(me).any(|peer| peer.inside.load(SeqCst));
             world.intruded.fetch_add(u64::from(intruder), SeqCst);
         };
         match self.flush {
@@ -891,7 +953,7 @@ impl Engine {
             }
             Flush::NoWait => {
                 bump(mem);
-                world.seats[1 - me].control.kick();
+                world.peers(me).for_each(|peer| peer.control.kick());
             }
             Flush::Skip => (mem.tlbi, mem.ic) = (false, Vec::new()),
         }
@@ -939,8 +1001,8 @@ impl Runner for Engine {
     }
 
     fn stops(&self) -> String {
-        let [stops, out, inside] = [0, 1, 2].map(|i| self.stops[i].load(SeqCst));
-        format!("stops={stops} backed_out={out} intruded={inside}")
+        let [marks, stops, out, inside] = [3, 0, 1, 2].map(|i| self.stops[i].load(SeqCst));
+        format!("marks={marks} stops={stops} backed_out={out} intruded={inside}")
     }
 
     fn one(&self, prog: &Prog, args: Args) -> Regs {
@@ -953,15 +1015,16 @@ impl Runner for Engine {
             .0
     }
 
-    fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2] {
+    fn team(&self, work: &[(&Prog, Args)]) -> Vec<Regs> {
         for (i, (prog, _)) in work.iter().enumerate() {
             self.ram().load(CODE + PAGE * i as u64, prog.words());
         }
         let world = World::new(self.flush, self.bounce);
-        let out = both(|i| self.cpu(&world, i, &work[i].1, false).0);
+        let out = all(work.len(), |i| self.cpu(&world, i, &work[i].1, false).0);
         self.stops[0].store(world.stops.load(SeqCst), SeqCst);
         self.stops[1].store(world.backed_out.load(SeqCst), SeqCst);
         self.stops[2].store(world.intruded.load(SeqCst), SeqCst);
+        self.stops[3].store(world.marks.load(SeqCst), SeqCst);
         out
     }
 
