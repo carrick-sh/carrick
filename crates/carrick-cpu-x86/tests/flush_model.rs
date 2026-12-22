@@ -63,6 +63,8 @@ struct Reader {
     masked: bool,
     op: ReaderOp,
     trace: Trace,
+    /// An arrival that an interrupt cut into, because nothing masked it.
+    outer: Option<(u64, Trace)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -222,6 +224,7 @@ fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
             masked: false,
             op: ReaderOp::Idle,
             trace: Trace::EMPTY,
+            outer: None,
         },
         askers: core::array::from_fn(|i| Asker {
             id: i + 1,
@@ -258,14 +261,24 @@ fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
             }
         }
 
-        let mut nexts = Vec::with_capacity(6);
-        push_host_steps(&s, &mut nexts);
-        push_reader_steps(&s, max_space, &mut nexts);
+        let (mut sure, mut maybe) = (Vec::with_capacity(6), Vec::with_capacity(4));
+        push_host_steps(
+            &s,
+            if s.reader.parked == 0 {
+                &mut maybe
+            } else {
+                &mut sure
+            },
+        );
+        push_reader_steps(&s, max_space, &mut sure, &mut maybe);
         for a in 0..N {
-            push_asker_steps(&s, a, &mut nexts);
+            push_asker_steps(&s, a, &mut sure);
         }
-
-        for ns in nexts {
+        let nexts = sure
+            .into_iter()
+            .map(|n| (n, true))
+            .chain(maybe.into_iter().map(|n| (n, false)));
+        for (ns, sure) in nexts {
             let nid = match seen.get(&ns) {
                 Some(&existing) => existing,
                 None => {
@@ -277,11 +290,14 @@ fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
                     nid
                 }
             };
-            reverse_edges[nid].push(id);
+            if sure {
+                reverse_edges[nid].push(id);
+            }
         }
     }
 
-    // Liveness: every reachable state can reach a state where all askers have finished.
+    // Liveness: from every reachable state, all askers finish by steps that are sure to come. The
+    // reader may stay where it is for ever, so a new arrival or a park doesn't count.
     let mut can_finish = vec![false; states.len()];
     let mut rev_q = VecDeque::new();
     for (id, s) in states.iter().enumerate() {
@@ -321,7 +337,12 @@ fn push_host_steps<const N: usize>(s: &State<N>, out: &mut Vec<State<N>>) {
     out.push(ns);
 }
 
-fn push_reader_steps<const N: usize>(s: &State<N>, max_space: u64, out: &mut Vec<State<N>>) {
+fn push_reader_steps<const N: usize>(
+    s: &State<N>,
+    max_space: u64,
+    out: &mut Vec<State<N>>,
+    maybe: &mut Vec<State<N>>,
+) {
     if s.reader.parked != 0 {
         return;
     }
@@ -338,10 +359,18 @@ fn push_reader_steps<const N: usize>(s: &State<N>, max_space: u64, out: &mut Vec
                 let mut ns = *s;
                 ns.reader.op = ReaderOp::Arrive(target);
                 ns.reader.trace.clear();
-                out.push(ns);
+                maybe.push(ns);
             }
         }
         ReaderOp::Arrive(target) => {
+            if s.reader.pending_ipi && !s.reader.masked {
+                let mut ns = *s;
+                ns.reader.pending_ipi = false;
+                ns.reader.outer = Some((target, ns.reader.trace));
+                ns.reader.op = ReaderOp::Answer;
+                ns.reader.trace.clear();
+                out.push(ns);
+            }
             let mut ns = *s;
             let mut trace = ns.reader.trace;
             let res = {
@@ -367,8 +396,13 @@ fn push_reader_steps<const N: usize>(s: &State<N>, max_space: u64, out: &mut Vec
             match res {
                 Err(Paused) => ns.reader.trace = trace,
                 Ok(()) => {
-                    ns.reader.op = ReaderOp::Idle;
-                    ns.reader.trace.clear();
+                    if let Some((target, trace)) = ns.reader.outer.take() {
+                        ns.reader.op = ReaderOp::Arrive(target);
+                        ns.reader.trace = trace;
+                    } else {
+                        ns.reader.op = ReaderOp::Idle;
+                        ns.reader.trace.clear();
+                    }
                 }
             }
             out.push(ns);
