@@ -21,7 +21,9 @@ mod overhead_budget;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
-use overhead_budget::{InstructionCounter, Moment, OverheadBudget, PaceProbe, Phase, RunTiming};
+use overhead_budget::{
+    Checks, InstructionCounter, Moment, OverheadBudget, PaceProbe, Phase, RunTiming,
+};
 
 /// Mark every descriptor >= 3 `FD_CLOEXEC` in the forked child so `execve`
 /// leaves only standard descriptors (0, 1, 2) open.
@@ -7819,13 +7821,15 @@ fn run_mounted_binary_within_on_cpus(
 }
 
 /// Run a mounted binary as [`run_mounted_binary_in_archive_with_census`] does,
-/// timing it for an [`OverheadBudget`]. A run still alive at `hang_timeout` is
-/// captured and killed, and has no timing.
+/// timing it for an [`OverheadBudget`] and counting its instructions if `checks`
+/// needs them. A run still alive at `hang_timeout` is captured and killed, and has
+/// no timing.
 fn run_mounted_binary_timed(
     elf: &std::path::Path,
     run_id: &str,
     census_dir: &std::path::Path,
     hang_timeout: Duration,
+    checks: Checks,
 ) -> (std::process::Output, Option<RunTiming>) {
     let dir = tempfile::tempdir().unwrap();
     let (mut command, scoped_run_id) = mounted_run_command(
@@ -7837,13 +7841,19 @@ fn run_mounted_binary_timed(
         &[],
         dir.path(),
     );
-    let counter = std::sync::Arc::new(std::sync::Mutex::new(InstructionCounter::for_next_exec()));
+    // Opened here, after the image load above: it counts the next process.
+    let counter = match checks {
+        Checks::Wait => None,
+        Checks::WaitAndWork => Some(std::sync::Arc::new(std::sync::Mutex::new(
+            InstructionCounter::for_next_exec(),
+        ))),
+    };
     let probe = PaceProbe::start();
     let mut child = command
         .spawn()
         .expect("run mounted x86 Linux binary through carrick");
     let lines = probe.time_lines(
-        &counter,
+        counter.as_ref(),
         child.stdout.take().expect("piped mounted run stdout"),
     );
     let mut stderr = child.stderr.take().expect("piped mounted run stderr");
@@ -7865,7 +7875,7 @@ fn run_mounted_binary_timed(
     let stdout = lines.bytes.join().unwrap().unwrap();
     let end = Moment {
         at_ms: probe.elapsed_ms(),
-        executed: counter.lock().unwrap().read(),
+        executed: counter.map(|counter| counter.lock().unwrap().read()),
     };
     let pace = probe.finish();
     let stderr = err.join().unwrap().unwrap();
@@ -9419,85 +9429,84 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
 /// receive timeout, a poll timeout or the other process's later write, so
 /// a lost wake prints a wrong line against the oracle instead of hanging.
 ///
-/// This row checks correctness only, so it runs on every KVM host. Its cost is
+/// On KVM the run is also held to the wait budget of
+/// [`CHILD_SOCKET_WAKE_BUDGET`], which needs no instruction counter, so every
+/// lane catches an added wait. The instructions are
 /// [`mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget`]'s,
-/// which needs a hardware instruction counter (#4336).
+/// on hosts that can count them (#4336).
 #[test]
 fn mounted_static_x86_child_socket_wake_matches_native() {
     compare_socket_fixture_with_native_limited(
         "x86_child_socket_wake.c",
-        RunLimit::Deadline(CHILD_SOCKET_WAKE_HANG_TIMEOUT),
+        RunLimit::Budget(&CHILD_SOCKET_WAKE_BUDGET, Checks::Wait),
     );
 }
 
-/// When `x86_child_socket_wake.c` counts as hung on KVM. It sleeps 3.5 s by
-/// design, so the usual five seconds failed it on a busy host with nothing
-/// wrong (#3642). This is not a cost bound.
-const CHILD_SOCKET_WAKE_HANG_TIMEOUT: Duration = Duration::from_secs(15);
+/// What `x86_child_socket_wake.c` may cost on KVM (#3642): the instructions each
+/// part of the run executes, and its wall time beyond the 3.5 s the fixture
+/// sleeps by design. The contract `kernel.x86.socket-wake-overhead` records how
+/// the budgets were set and what they can catch. They are KVM's: the soft CPU's
+/// cost is its interpreter's.
+const CHILD_SOCKET_WAKE_BUDGET: OverheadBudget = OverheadBudget {
+    hang_timeout: Duration::from_secs(15),
+    phases: &[
+        Phase {
+            name: "boot_and_connect",
+            ends_at: Some("child.connect"),
+            designed_sleep_ms: 200.0,
+            user_budget_m: 400.0,
+            kernel_budget_m: 170.0,
+        },
+        Phase {
+            name: "rows_b_a_c_d",
+            ends_at: Some("child.d.write"),
+            // 200 (a), 200 (c), 200 + 800 (d).
+            designed_sleep_ms: 1400.0,
+            user_budget_m: 60.0,
+            kernel_budget_m: 25.0,
+        },
+        Phase {
+            name: "fill_row_f",
+            ends_at: Some("child.f.filled"),
+            designed_sleep_ms: 0.0,
+            user_budget_m: 550.0,
+            kernel_budget_m: 280.0,
+        },
+        Phase {
+            name: "rows_f_e_g_h",
+            ends_at: Some("child.h.send"),
+            // 300 (f), 300 + 200 + 300 (e), 400 (g), 400 (h).
+            designed_sleep_ms: 1900.0,
+            user_budget_m: 75.0,
+            kernel_budget_m: 50.0,
+        },
+        Phase {
+            name: "exit_and_census",
+            ends_at: None,
+            designed_sleep_ms: 0.0,
+            user_budget_m: 60.0,
+            kernel_budget_m: 50.0,
+        },
+    ],
+    // What the 5 s cap this replaces left beyond the sleeps.
+    quiet_total_ms: 1500.0,
+};
 
-/// The overhead budget (#3642) of
-/// [`mounted_static_x86_child_socket_wake_matches_native`]'s run: the
-/// instructions each part of it executes, and its wall time beyond the 3.5 s the
-/// fixture sleeps by design. The contract `kernel.x86.socket-wake-overhead`
-/// records how the budgets were set and what they can catch. The budgeted run
-/// must pass the same correctness checks, or its cost means nothing.
+/// [`mounted_static_x86_child_socket_wake_matches_native`] with the instruction
+/// budgets of [`CHILD_SOCKET_WAKE_BUDGET`] as well. The budgeted run must pass the
+/// same correctness checks, or its cost means nothing.
 ///
-/// A host without a hardware instruction counter fails this row. A lane on such
-/// a host names it in `just test-kvm`'s filter (`_kvm_counter_tests`), and
-/// `just test-kvm-counter` runs it where there is a counter (#4336). The budgets
-/// are KVM's: the soft CPU's cost is its interpreter's.
+/// A host that cannot count instructions, the kernel's included, fails this row.
+/// A lane on such a host leaves it out of `just test-kvm` by name
+/// (`_kvm_counter_tests`); the Willow KVM lane runs it on every landing (#4336).
 #[test]
 fn mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget() {
     if using_soft_vcpu() {
         return;
     }
-    const BUDGET: OverheadBudget = OverheadBudget {
-        hang_timeout: CHILD_SOCKET_WAKE_HANG_TIMEOUT,
-        phases: &[
-            Phase {
-                name: "boot_and_connect",
-                ends_at: Some("child.connect"),
-                designed_sleep_ms: 200.0,
-                user_budget_m: 400.0,
-                kernel_budget_m: 170.0,
-            },
-            Phase {
-                name: "rows_b_a_c_d",
-                ends_at: Some("child.d.write"),
-                // 200 (a), 200 (c), 200 + 800 (d).
-                designed_sleep_ms: 1400.0,
-                user_budget_m: 60.0,
-                kernel_budget_m: 25.0,
-            },
-            Phase {
-                name: "fill_row_f",
-                ends_at: Some("child.f.filled"),
-                designed_sleep_ms: 0.0,
-                user_budget_m: 550.0,
-                kernel_budget_m: 280.0,
-            },
-            Phase {
-                name: "rows_f_e_g_h",
-                ends_at: Some("child.h.send"),
-                // 300 (f), 300 + 200 + 300 (e), 400 (g), 400 (h).
-                designed_sleep_ms: 1900.0,
-                user_budget_m: 75.0,
-                kernel_budget_m: 50.0,
-            },
-            Phase {
-                name: "exit_and_census",
-                ends_at: None,
-                designed_sleep_ms: 0.0,
-                user_budget_m: 60.0,
-                kernel_budget_m: 50.0,
-            },
-        ],
-        // What the 5 s cap this replaces left beyond the sleeps.
-        quiet_total_ms: 1500.0,
-    };
     compare_socket_fixture_with_native_limited(
         "x86_child_socket_wake.c",
-        RunLimit::Budget(&BUDGET),
+        RunLimit::Budget(&CHILD_SOCKET_WAKE_BUDGET, Checks::WaitAndWork),
     );
 }
 
@@ -9587,14 +9596,13 @@ fn compare_socket_fixture_with_native(fixture: &str) {
     compare_socket_fixture_with_native_limited(fixture, RunLimit::Deadline(Duration::from_secs(5)));
 }
 
-/// What bounds a fixture's mounted run.
+/// What bounds a fixture's mounted run on KVM. The soft CPU has its own deadline.
 #[derive(Clone, Copy)]
 enum RunLimit<'a> {
-    /// A run still alive this long after it started on KVM is hung. The soft
-    /// CPU has its own deadline.
+    /// A run still alive this long after it started is hung.
     Deadline(Duration),
-    /// The run is timed and its instructions counted against a budget.
-    Budget(&'a OverheadBudget),
+    /// The run is measured against a budget, which has its own hang timeout.
+    Budget(&'a OverheadBudget, Checks),
 }
 
 /// [`compare_socket_fixture_with_native`] with its mounted run held to `limit`.
@@ -9625,18 +9633,23 @@ fn compare_socket_fixture_with_native_limited(fixture: &str, limit: RunLimit<'_>
     // build. On tmpfs an fsync does not wait.
     let memory = tempfile::tempdir_in("/dev/shm").expect("a tmpfs at /dev/shm");
     let census_dir = memory.path().join("census");
+    let limit = if using_soft_vcpu() {
+        RunLimit::Deadline(Duration::from_secs(30))
+    } else {
+        limit
+    };
     let (guest, timed) = match limit {
-        RunLimit::Budget(budget) => {
-            let (guest, timing) =
-                run_mounted_binary_timed(&elf, "root-network", &census_dir, budget.hang_timeout);
+        RunLimit::Budget(budget, checks) => {
+            let (guest, timing) = run_mounted_binary_timed(
+                &elf,
+                "root-network",
+                &census_dir,
+                budget.hang_timeout,
+                checks,
+            );
             (guest, timing.map(|timing| (timing, budget)))
         }
-        RunLimit::Deadline(kvm) => {
-            let deadline = if using_soft_vcpu() {
-                Duration::from_secs(30)
-            } else {
-                kvm
-            };
+        RunLimit::Deadline(deadline) => {
             let (guest, _) = run_mounted_binary_within(
                 &elf,
                 "root-network",
