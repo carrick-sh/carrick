@@ -3,6 +3,7 @@
 
 pub mod fake_cpu;
 pub mod native;
+pub mod plant;
 pub mod programs;
 pub mod toy;
 
