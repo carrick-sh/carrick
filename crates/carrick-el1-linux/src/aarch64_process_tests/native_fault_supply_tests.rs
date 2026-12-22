@@ -5826,7 +5826,11 @@ fn registered_root_first_touch_is_owner_supplied() {
         fixture.leader.generation + 4,
     );
 
-    let venue = crate::cow_resolver::fault_venue(fixture.zone, fixture.slot, &fixture.task);
+    let venue = carrick_el1::substrate::sched::NativeEntryVenue::select_fault(
+        fixture.zone,
+        fixture.slot,
+        &fixture.task,
+    );
     let native = matches!(venue, Ok(NativeEntryVenue::NativeProcess(_)));
     let handle = crate::cow_resolver::admitted_fault_mm_handle(
         fixture.zone,
