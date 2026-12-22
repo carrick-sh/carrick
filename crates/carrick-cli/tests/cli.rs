@@ -981,3 +981,81 @@ fn minimal_aarch64_elf_with_load_segment() -> Vec<u8> {
     elf[0x1000..0x1004].copy_from_slice(b"\x1f\x20\x03\xd5");
     elf
 }
+
+/// Store `name` with one layer in `home`, and return its directory. The names
+/// here are Docker Hub's `library` images, tagged `1`.
+fn store_image(home: &std::path::Path, name: &str, blob: &str) -> std::path::PathBuf {
+    let dir = home.join("images/docker.io/library").join(name).join("1");
+    let blobs = home.join("blobs/sha256");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join(blob), b"layer").unwrap();
+    let summary = serde_json::json!({
+        "image": format!("docker.io/library/{name}:1"),
+        "digest": format!("sha256:{blob}"),
+        "image_dir": dir,
+        "config_size": 1,
+        "layers": [{
+            "digest": format!("sha256:{blob}"),
+            "media_type": "application/vnd.oci.image.layer.v1.tar",
+            "size": 5,
+            "path": blobs.join(blob),
+        }],
+    });
+    std::fs::write(dir.join("carrick-image.json"), summary.to_string()).unwrap();
+    dir
+}
+
+/// One damaged entry: every command that cleans up or lists says so, none
+/// deletes a layer, and removing the entry by the id they print clears it.
+#[test]
+fn a_damaged_image_stops_layer_cleanup_until_it_is_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let carrick = |args: &[&str]| {
+        let mut command = command();
+        command.env("CARRICK_HOME", home.path()).args(args);
+        command.assert()
+    };
+    store_image(home.path(), "good", "0a");
+    store_image(home.path(), "gone", "0c");
+    let torn = store_image(home.path(), "torn", "0b");
+    std::fs::write(torn.join("carrick-image.json"), b"{").unwrap();
+    let blob = |name: &str| home.path().join("blobs/sha256").join(name).exists();
+    let torn_path = torn.to_str().unwrap();
+
+    let listed = carrick(&["images"])
+        .success()
+        .stdout(contains("good").and(contains("torn").not()))
+        .stderr(contains(torn_path).and(contains("carrick rmi <id>")));
+    let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
+    let id = stderr
+        .lines()
+        .find(|line| line.contains(torn_path))
+        .and_then(|line| line.trim().split(':').next())
+        .unwrap()
+        .to_owned();
+
+    // The image that was named goes; the layers stay.
+    carrick(&["rmi", "gone:1"])
+        .code(1)
+        .stdout(contains("Untagged: docker.io/library/gone:1"))
+        .stderr(contains("no layers were deleted").and(contains(torn_path)));
+    for command in [&["prune"][..], &["system", "prune", "--force"]] {
+        carrick(command)
+            .code(1)
+            .stderr(contains("no layers were deleted").and(contains(torn_path)));
+    }
+    carrick(&["system", "df"])
+        .success()
+        .stdout(contains("unknown"))
+        .stderr(contains(torn_path));
+    assert!(blob("0a") && blob("0b") && blob("0c"));
+
+    carrick(&["rmi", &id])
+        .success()
+        .stdout(contains("Deleted 2 layer(s)"));
+    assert!(blob("0a") && !blob("0b") && !blob("0c"));
+    carrick(&["images"])
+        .success()
+        .stderr(contains(torn_path).not());
+}

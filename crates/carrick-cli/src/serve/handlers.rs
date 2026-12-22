@@ -21,6 +21,7 @@ pub(crate) fn version_json() -> String {
 }
 
 pub(crate) fn info_json() -> String {
+    let stored = carrick_image::ImageStore::default_for_user().list_images();
     let info = InfoResponse {
         id: "carrick".to_string(),
         name: "carrick".to_string(),
@@ -29,9 +30,7 @@ pub(crate) fn info_json() -> String {
         os_type: "linux".to_string(),
         architecture: "arm64".to_string(),
         containers: carrick_kernel::container::list().len() as i64,
-        images: carrick_image::ImageStore::default_for_user()
-            .list_images()
-            .len() as i64,
+        images: (stored.images.len() + stored.broken.len()) as i64,
     };
     serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string())
 }
@@ -1984,10 +1983,30 @@ async fn run_logs_task(
     }
 }
 
-/// `GET /images/json`: list all locally-stored images.
-pub(crate) fn list_images() -> (u16, String) {
-    let store = carrick_image::ImageStore::default_for_user();
-    let images = store.list_images();
+/// The label that says why a stored entry has no tags in `GET /images/json`.
+/// Docker's response has no field for it: Docker leaves such an image out and
+/// only its daemon log says so.
+const IMAGE_FAULT_LABEL: &str = "sh.carrick.image.fault";
+
+/// `GET /images/json`: list all locally-stored images. An entry that cannot be
+/// read or named is listed untagged, with the id `DELETE /images/{id}` takes.
+pub(crate) fn list_images(store: &carrick_image::ImageStore) -> (u16, String) {
+    let carrick_image::ImageListing { images, broken } = store.list_images();
+    let broken = broken.into_iter().map(|entry| ImageSummary {
+        id: format!("sha256:{}", entry.id),
+        parent_id: String::new(),
+        repo_tags: vec![],
+        repo_digests: vec![],
+        created: 0,
+        size: 0,
+        shared_size: -1,
+        virtual_size: 0,
+        labels: std::collections::HashMap::from([(
+            IMAGE_FAULT_LABEL.to_string(),
+            entry.fault.to_string(),
+        )]),
+        containers: -1,
+    });
     let summaries: Vec<ImageSummary> = images
         .into_iter()
         .map(|info| ImageSummary {
@@ -2002,6 +2021,7 @@ pub(crate) fn list_images() -> (u16, String) {
             labels: std::collections::HashMap::new(),
             containers: -1,
         })
+        .chain(broken)
         .collect();
 
     (
@@ -2011,8 +2031,7 @@ pub(crate) fn list_images() -> (u16, String) {
 }
 
 /// `DELETE /images/{name}`: remove an image by name, tag, or id.
-pub(crate) fn remove_image(spec: &str) -> (u16, String) {
-    let store = carrick_image::ImageStore::default_for_user();
+pub(crate) fn remove_image(store: &carrick_image::ImageStore, spec: &str) -> (u16, String) {
     match store.remove_image_by_spec(spec) {
         Ok(Some(name)) => {
             let resp = serde_json::json!([
@@ -2896,21 +2915,24 @@ pub(crate) fn inspect_exec(exec_id: &str) -> (u16, String) {
 }
 
 /// `GET /images/{name}/json`: inspect an image by name, tag, or id.
-pub(crate) fn inspect_image(spec: &str) -> (u16, String) {
-    let store = carrick_image::ImageStore::default_for_user();
+pub(crate) fn inspect_image(store: &carrick_image::ImageStore, spec: &str) -> (u16, String) {
+    let carrick_image::ImageListing { images, broken } = store.list_images();
     // Try as an ImageReference first, then as an id prefix.
     let info = if let Ok(image_ref) = carrick_image::ImageReference::parse(spec) {
-        store.list_images().into_iter().find(|i| {
+        images.into_iter().find(|i| {
             let tag = format!("{}:{}", i.repository, i.tag);
             let canonical = image_ref.canonical();
             tag == spec || canonical.ends_with(&tag) || format!("sha256:{}", i.id) == spec
         })
     } else {
-        store
-            .list_images()
-            .into_iter()
-            .find(|i| i.id.starts_with(spec))
+        images.into_iter().find(|i| i.id.starts_with(spec))
     };
+    let broken_id = spec.strip_prefix("sha256:").unwrap_or(spec);
+    if info.is_none()
+        && let Some(entry) = broken.iter().find(|entry| entry.id == broken_id)
+    {
+        return (500, error_json(&entry.to_string()));
+    }
     match info {
         Some(i) => {
             let resp = ImageInspectResponse {
@@ -3054,6 +3076,32 @@ mod lifecycle_transaction_tests {
         state.id = id.to_owned();
         state.name = Some(name.to_owned());
         state
+    }
+
+    #[test]
+    fn a_damaged_image_is_listed_and_removable_by_id() {
+        let home = tempfile::tempdir().expect("store");
+        let store = carrick_image::ImageStore::new(home.path());
+        let dir = home.path().join("images/docker.io/library/torn/1");
+        std::fs::create_dir_all(&dir).expect("entry directory");
+        std::fs::write(dir.join("carrick-image.json"), b"{").expect("torn summary");
+
+        let (status, body) = super::list_images(&store);
+        assert_eq!(status, 200);
+        let listed: serde_json::Value = serde_json::from_str(&body).expect("image list");
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(listed[0]["RepoTags"], serde_json::json!([]));
+        let fault = listed[0]["Labels"][super::IMAGE_FAULT_LABEL].as_str();
+        assert!(
+            fault.is_some_and(|f| f.contains("carrick-image.json")),
+            "{body}"
+        );
+
+        let id = listed[0]["Id"].as_str().expect("id");
+        assert_eq!(super::inspect_image(&store, id).0, 500);
+        assert_eq!(super::remove_image(&store, id).0, 200);
+        assert_eq!(super::list_images(&store), (200, "[]".to_string()));
+        assert_eq!(super::remove_image(&store, id).0, 404);
     }
 
     #[test]
