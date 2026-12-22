@@ -6066,7 +6066,6 @@ fn a_registered_home_is_switched_in_by_each_load_and_rests_between_them() {
             load.generation
         );
         assert!(zone.is_resident_home(SLOT, record.id));
-        assert!(zone.keeps_entry_home(SLOT, record));
         assert_eq!(zone.unswitched_home(SLOT), None);
         assert_eq!(zone.rest_home(SLOT), HomeRest::Rested(record));
         assert_eq!(zone.slot(SLOT).current(), None);
@@ -6134,7 +6133,8 @@ fn a_first_registration_without_ring_stock_is_withdrawn_and_counted() {
     zone.withdraw_first_registration(SLOT);
     assert_eq!(refusals(), 1);
     assert_eq!(zone.slot(SLOT).retained_home(), RetainedHome::None);
-    assert!(!zone.keeps_entry_home(SLOT, record));
+    assert_eq!(zone.seat_first_registration(SLOT, record), Ok(false));
+    assert!(!zone.is_resident_home(SLOT, record.id));
     assert_eq!(zone.rest_home(SLOT), HomeRest::None);
 }
 
