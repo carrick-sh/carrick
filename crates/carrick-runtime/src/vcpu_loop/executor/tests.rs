@@ -722,6 +722,10 @@ struct FakeFactory {
     invalidation_gate: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     invalidation_resume: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     fail_hardware_kick: Arc<AtomicBool>,
+    /// The IPC authority to sample at each dormant cancellation, and whether
+    /// its guest had been recorded as stopped by then.
+    stop_probe: Arc<parking_lot::Mutex<Option<Arc<carrick_kernel::el1_ipc::HostIpc>>>>,
+    stopped_at_cancel: Arc<parking_lot::Mutex<Vec<bool>>>,
     notify_hardware_kicks: Arc<AtomicBool>,
     hardware_kicks_armed: Arc<AtomicBool>,
     hardware_kick_channels: Arc<parking_lot::Mutex<BTreeMap<ExecutorId, TestKickChannel>>>,
@@ -812,6 +816,11 @@ impl TaskBindingResolver<FakeBinding> for FakeFactory {
         scheduler: &Scheduler,
         failure: ExecutionFailure,
     ) -> Result<usize, TrapError> {
+        if let Some(ipc) = self.stop_probe.lock().as_ref() {
+            self.stopped_at_cancel
+                .lock()
+                .push(ipc.region().guest_stopped());
+        }
         if let Some(dir) = self.directory.lock().as_ref() {
             dir.cancel_dormant(scheduler, failure)
         } else {
@@ -4362,6 +4371,27 @@ fn start_pool(
         ExecutorBoundaryAudit::production(),
     )
     .expect("start executor pool")
+}
+
+/// #2955: a vCPU stopped inside a ring section keeps the lock it held. The
+/// pool records the stop once every worker has joined and before its last
+/// cancellation, so no later teardown waits for that vCPU, and none earlier
+/// gives up on one that still runs.
+#[test]
+fn shutdown_records_the_guest_stop_between_the_joins_and_the_last_teardown() {
+    let (kernel, _root) = bootstrap(15_102);
+    let scheduler = Arc::new(Scheduler::new_with_policy(
+        Arc::clone(&kernel),
+        Arc::new(GuestCpuPolicy::new(1)),
+    ));
+    let factory = Arc::new(FakeFactory::default());
+    let ipc = kernel.ipc().expect("kernel IPC authority");
+    *factory.stop_probe.lock() = Some(Arc::clone(&ipc));
+    let pool = start_pool(scheduler, Arc::clone(&factory), 1);
+    assert!(!ipc.region().guest_stopped());
+    pool.shutdown().expect("clean shutdown");
+    assert!(ipc.region().guest_stopped());
+    assert_eq!(*factory.stopped_at_cancel.lock(), [false, true]);
 }
 
 // Exercise the real pool's failure/exit, owner-thread destruction and joins;

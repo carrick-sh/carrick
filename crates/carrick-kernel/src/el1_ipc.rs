@@ -1,5 +1,7 @@
 //! Kernel-owned storage for the shared host/EL1 IPC authority.
 
+#[cfg(test)]
+mod stopped_guest_tests;
 mod table;
 pub use table::{HostSlotReservation, HostTable};
 
@@ -1994,6 +1996,44 @@ mod tests {
                 &carrick_sched_core::OwedPasses::new(),
             );
             assert_eq!(carrier.zone.slot(slot).queued(), 1);
+        }
+
+        /// #2955: once every vCPU stopped, no waiter is left to wake and the
+        /// lane's lock may belong to a section that was cut off. The release
+        /// leaves the lane alone and returns.
+        #[test]
+        fn release_after_the_stop_leaves_a_lane_a_stopped_vcpu_holds() {
+            let carrier = carrier();
+            let owner = std::sync::Arc::new(HostIpc::new(1 << 20).expect("region"));
+            owner
+                .bind_carrier_zone(carrier.clone())
+                .unwrap_or_else(|_| panic!("first binding"));
+            let object = owner.create_pipe(65536).expect("pipe");
+            park_reader(&carrier, object);
+            let key = carrick_el1_abi::ipc::object_wait_key(object, pipe::WaitFor::Readable)
+                .expect("lane key");
+            let discard = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                ParkedContextWords,
+            >| {
+                let _ = owned.into_parts();
+            };
+            std::mem::forget(
+                carrier
+                    .zone
+                    .object_wait(key, &ShortLockSpin, &discard)
+                    .expect("hold lane"),
+            );
+            owner.region().stop_guest();
+            let (done, returned) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                release_last_writer(&owner, object);
+                let _ = done.send(());
+            });
+            // The bound only reports a release that spins.
+            returned
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the release waits for a lane a stopped vCPU holds");
         }
 
         /// Contention is "not now": a drain that finds the lane's queue
