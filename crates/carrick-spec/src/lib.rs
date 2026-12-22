@@ -1329,14 +1329,19 @@ mod tests {
         assert_eq!(deserialized, reference);
     }
 
+    /// What the production entry point makes of `input`.
+    fn parse(input: &str) -> Result<Reference, oci_client::ParseError> {
+        match ImageReference::parse(input) {
+            Ok(reference) => Ok(reference.inner),
+            Err(OciBootstrapError::ParseReference(error)) => Err(error),
+            Err(error) => panic!("{input:?}: {error}"),
+        }
+    }
+
     /// `input` parses to the same reference, or fails with the same error, as
     /// `oci_client`'s own parser.
     fn assert_parses_as_oci_client(input: &str) {
-        assert_eq!(
-            parse_reference(input),
-            input.parse::<Reference>(),
-            "{input:?}"
-        );
+        assert_eq!(parse(input), input.parse::<Reference>(), "{input:?}");
     }
 
     #[test]
@@ -1370,7 +1375,7 @@ mod tests {
     fn a_reference_is_ascii() {
         for input in ["ubuntu:\u{e9}", "ubuntu:a\u{e9}", "\u{e9}", "a/\u{e9}:b"] {
             assert_eq!(
-                parse_reference(input),
+                parse(input),
                 Err(oci_client::ParseError::ReferenceInvalidFormat),
                 "{input:?}"
             );
