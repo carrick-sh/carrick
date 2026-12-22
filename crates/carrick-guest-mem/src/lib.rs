@@ -1061,7 +1061,7 @@ pub trait GuestMemory {
     }
 
     /// Claim `[address, address+len)`, private anonymous memory about to be
-    /// mapped or discarded, before its old bytes go.
+    /// mapped, before the bytes under it go.
     fn claim_untouched(&mut self, address: u64, len: usize) -> UntouchedClaim {
         UntouchedClaim::unrecorded(address, len)
     }
@@ -1070,13 +1070,31 @@ pub trait GuestMemory {
     /// [`Self::protect_range`] with `PROT_NONE`, and the backend may record
     /// the pages untouched unless a host store reached them since the claim,
     /// so that a fork child need not inherit them.
-    fn hide_untouched_private_range(&mut self, claim: UntouchedClaim) -> Result<(), MemoryError> {
+    /// `owner_reserved`: publish as [`Self::protect_owner_reserved_range`].
+    fn hide_untouched_private_range(
+        &mut self,
+        claim: UntouchedClaim,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        if owner_reserved {
+            return self.protect_owner_reserved_range(claim.address(), claim.len(), 0);
+        }
         self.protect_range(claim.address(), claim.len(), 0)
     }
 
     /// A guest `mprotect`: [`Self::protect_range`] over memory that stays the
     /// same mapping's. Pages recorded as untouched stay so while inaccessible.
-    fn reprotect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
+    /// `owner_reserved`: publish as [`Self::protect_owner_reserved_range`].
+    fn reprotect_range(
+        &mut self,
+        address: u64,
+        len: usize,
+        prot: u64,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        if owner_reserved {
+            return self.protect_owner_reserved_range(address, len, prot);
+        }
         self.protect_range(address, len, prot)
     }
 

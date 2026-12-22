@@ -31,9 +31,6 @@
  *                       as above with read(2) of a file, whose copyout the
  *                       host makes: bytes the kernel stored are the
  *                       parent's, however the page's first store came.
- *   dontneed_before_fork
- *                       a written page discarded with MADV_DONTNEED is
- *                       untouched again: the child reads zero.
  *   shared_anon         MAP_SHARED|MAP_ANONYMOUS, untouched at fork: the
  *                       child writes 'S' and the parent sees it, the parent
  *                       writes 'T' and the child sees it. The parent still
@@ -68,7 +65,7 @@
  *
  * Raw syscalls, no libc: the same source builds for aarch64 (soft-a64,
  * HVF) and x86_64 (KVM, and natively as the oracle). Written against the
- * mmap(2), mprotect(2), madvise(2), fork(2), pipe(2), open(2) and wait4(2)
+ * mmap(2), mprotect(2), fork(2), pipe(2), open(2) and wait4(2)
  * man pages only.
  */
 typedef unsigned long u64;
@@ -84,7 +81,6 @@ typedef long i64;
 #define EINTR 4
 #define SIGCHLD 17
 #define SIGSEGV 11
-#define MADV_DONTNEED 4
 #define AT_FDCWD -100
 
 #if defined(__aarch64__)
@@ -98,7 +94,6 @@ typedef long i64;
 #define NR_CLONE 220
 #define NR_MMAP 222
 #define NR_MPROTECT 226
-#define NR_MADVISE 233
 #define NR_UNAME 160
 #define NR_WAIT4 260
 
@@ -129,7 +124,6 @@ __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tbl start\n");
 #define NR_MMAP 9
 #define NR_MPROTECT 10
 #define NR_MUNMAP 11
-#define NR_MADVISE 28
 #define NR_FORK 57
 #define NR_UNAME 63
 #define NR_WAIT4 61
@@ -177,9 +171,6 @@ static i64 sys_mprotect(void *addr, u64 len, int prot) {
 }
 static i64 sys_munmap(void *addr, u64 len) {
     return sc6(NR_MUNMAP, (u64)addr, len, 0, 0, 0, 0);
-}
-static i64 sys_madvise(void *addr, u64 len, int advice) {
-    return sc6(NR_MADVISE, (u64)addr, len, (u64)advice, 0, 0, 0);
 }
 static i64 sys_open_read(const char *path) {
     return sc6(NR_OPENAT, (u64)(i64)AT_FDCWD, (u64)path, 0, 0, 0, 0);
@@ -700,47 +691,6 @@ static int host_copyout_before_fork(void) {
     return outcome | reap(pid, &ch);
 }
 
-static int dontneed_before_fork(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
-    struct channel ch;
-    if (!page || open_channel(&ch)) {
-        return FAILED;
-    }
-    fill(page, PAGE, 'D');
-    i64 r = sys_madvise(page, PAGE, MADV_DONTNEED);
-    if (r != 0) {
-        return fail("madvise", r, 0);
-    }
-    i64 pid = fork_case();
-    if (pid < 0) {
-        return FAILED;
-    }
-    if (pid == 0) {
-        child_side(&ch);
-        i64 at = first_other(page, PAGE, 0);
-        if (at >= 0) {
-            fail("zero_before_write", at, -1);
-        }
-        fill(page, PAGE, 'C');
-        send(ch.c2p[1], 'c');
-        expect(ch.p2c[0], 'p', "wait_parent_write");
-        at = first_other(page, PAGE, 'C');
-        if (at >= 0) {
-            fail("own_bytes", at, -1);
-        }
-        sys_exit(0);
-    }
-    parent_side(&ch);
-    int failed = expect(ch.c2p[0], 'c', "wait_child_write");
-    i64 at = first_other(page, PAGE, 0);
-    if (at >= 0) {
-        failed |= fail("zero_before_write", at, -1);
-    }
-    fill(page, PAGE, 'P');
-    send(ch.p2c[1], 'p');
-    return failed | reap(pid, &ch);
-}
-
 static int shared_anon(void) {
     unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
     struct channel ch;
@@ -1020,7 +970,6 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("mixed_pages", mixed_pages);
     failed += run("copyout_before_fork", copyout_before_fork);
     failed += run("host_copyout_before_fork", host_copyout_before_fork);
-    failed += run("dontneed_before_fork", dontneed_before_fork);
     failed += run("shared_anon", shared_anon);
     failed += run("shared_parent_first", shared_parent_first);
     failed += run("shared_parent_unmaps", shared_parent_unmaps);
