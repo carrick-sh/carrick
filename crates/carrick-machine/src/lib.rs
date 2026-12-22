@@ -3,7 +3,7 @@
 //!
 //! Four things cross the VM boundary, and none carries data: the guest rings or halts, the host
 //! interrupts or kicks. Everything else is bytes in RAM.
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#![expect(unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod loader;
 mod ram;
