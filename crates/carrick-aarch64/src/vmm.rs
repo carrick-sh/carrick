@@ -1472,6 +1472,12 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
         Err(MemoryError::Unsupported)
     }
 
+    /// Whether [`Self::atomic_compare_exchange_user_u32`] admits, translates
+    /// and exchanges a user word itself. Otherwise the engine admits the word
+    /// as it does a copyout and calls
+    /// [`Self::translated_atomic_compare_exchange_u32`].
+    const EXCHANGES_USER_WORDS: bool = false;
+
     fn atomic_compare_exchange_user_u32(
         &mut self,
         va: u64,

@@ -3859,46 +3859,11 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         })
     }
 
-    fn compare_exchange_host_frame_u32(
-        &mut self,
-        address: u64,
-        expected: u32,
-        desired: u32,
-    ) -> Result<u32, MemoryError> {
-        match self
-            .vm
-            .atomic_compare_exchange_user_u32(address, expected, desired)
-        {
-            Err(MemoryError::Unsupported) => {
-                if address & 3 != 0
-                    || self.vm.protections().is_some_and(|p| {
-                        p.range_no_access(address, size_of::<u32>())
-                            || p.range_write_denied(address, size_of::<u32>())
-                    })
-                {
-                    return Err(MemoryError::OutOfBounds {
-                        address,
-                        length: size_of::<u32>(),
-                    });
-                }
-                self.commit_prepared_host_write(address, size_of::<u32>(), true)?;
-                let (va, ipa, len) = self.syscall_buffer_chunk(address, 0, size_of::<u32>())?;
-                if len != size_of::<u32>() {
-                    return Err(MemoryError::OutOfBounds {
-                        address,
-                        length: size_of::<u32>(),
-                    });
-                }
-                self.ensure_frame_cow_write(va, len, FrameCowWriteIntent::GuestVisible)?;
-                self.vm
-                    .translated_atomic_compare_exchange_u32(va, ipa.raw(), expected, desired)
-            }
-            other => other,
-        }
-    }
-
     /// Run `store`, which stores into `[address, address+len)` through the
     /// host's own mapping of the frames ([`carrick_guest_mem::HostStores`]).
+    /// It resolves each frame in here and, once that is admitted and before a
+    /// byte lands, records the store ([`Self::record_host_store`]): a refused
+    /// store leaves its page's leaf as it was.
     fn as_open_host_store<T>(
         &mut self,
         address: u64,
@@ -3907,9 +3872,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     ) -> Result<T, MemoryError> {
         let stores = self.page_tables.host_stores();
         stores.open(address, len);
-        let stored = self
-            .record_host_store(address, len)
-            .and_then(|()| store(self));
+        let stored = store(self);
         stores.close(address, len);
         stored
     }
@@ -3940,6 +3903,8 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         while copied < length {
             let (va, ipa, chunk_len) = self
                 .syscall_buffer_chunk(address, copied, length)
+                .map_err(|error| report_fault(0, error))?;
+            self.record_host_store(va, chunk_len)
                 .map_err(|error| report_fault(0, error))?;
             self.ensure_frame_cow_write(va, chunk_len, intent)
                 .map_err(|error| report_fault(1, error))?;
@@ -4884,8 +4849,38 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 })?;
             return prepared.atomic_compare_exchange_u32(expected, desired);
         }
-        self.as_open_host_store(address, size_of::<u32>(), |engine| {
-            engine.compare_exchange_host_frame_u32(address, expected, desired)
+        const LEN: usize = size_of::<u32>();
+        if V::EXCHANGES_USER_WORDS {
+            return self.as_open_host_store(address, LEN, |engine| {
+                // The backend admits the word and stores in one step.
+                engine.record_host_store(address, LEN)?;
+                engine
+                    .vm
+                    .atomic_compare_exchange_user_u32(address, expected, desired)
+            });
+        }
+        let refused = MemoryError::OutOfBounds {
+            address,
+            length: LEN,
+        };
+        if address & 3 != 0
+            || self.vm.protections().is_some_and(|p| {
+                p.range_no_access(address, LEN) || p.range_write_denied(address, LEN)
+            })
+        {
+            return Err(refused);
+        }
+        self.commit_prepared_host_write(address, LEN, true)?;
+        self.as_open_host_store(address, LEN, |engine| {
+            let (va, ipa, len) = engine.syscall_buffer_chunk(address, 0, LEN)?;
+            if len != LEN {
+                return Err(refused);
+            }
+            engine.record_host_store(va, len)?;
+            engine.ensure_frame_cow_write(va, len, FrameCowWriteIntent::GuestVisible)?;
+            engine
+                .vm
+                .translated_atomic_compare_exchange_u32(va, ipa.raw(), expected, desired)
         })
     }
 

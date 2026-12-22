@@ -2156,6 +2156,8 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         self.state.atomic_load_user_u32(&custody, va)
     }
 
+    const EXCHANGES_USER_WORDS: bool = true;
+
     fn atomic_compare_exchange_user_u32(
         &mut self,
         va: u64,
