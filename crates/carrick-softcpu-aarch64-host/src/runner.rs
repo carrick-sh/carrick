@@ -27,9 +27,9 @@ use carrick_hal::{InGuestFlag, ThreadedEngine, TrapError, VcpuRegistry};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
-    PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad,
-    StoppedSlotLoaded, StoppedSlotRefusal, StoppedSlotResidency, SynchronousFaultDelivery,
-    ZoneExitSettlement, ZoneSlotDriver, ZoneStopCause, check_exit_space,
+    LoadedThread, PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend,
+    StoppedSlotLoad, StoppedSlotLoaded, StoppedSlotRefusal, StoppedSlotResidency,
+    SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver, ZoneStopCause, check_exit_space,
     classify_synchronous_fault, deliver_synchronous_fault_to_owner,
     enter_mm_executor_then_register, publish_leased_first_address_space, publish_stopped_zone_slot,
     resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
@@ -374,6 +374,16 @@ impl SoftRootHome {
             (RetainedHome::None, settled) => settled,
         }
     }
+
+    /// Whether the ring schedules the root while it is loaded, so the ring
+    /// retires it too: a group's exit takes a registered root at its next
+    /// selection, and one that already left has nothing for the host to end.
+    const fn retires_in_ring(self) -> bool {
+        match self {
+            Self::Registered(_) | Self::Retired => true,
+            Self::Unregistered | Self::HostScheduled => false,
+        }
+    }
 }
 
 /// Whose exit a settled soft vCPU exit is.
@@ -613,13 +623,19 @@ impl SoftZone {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
         let settlement = settle_zone_exit(zone, SOFT_ZONE_SLOT);
-        check_exit_space(zone, SOFT_ZONE_SLOT, settlement, self.mm.raw(), cause)
-            .map_err(|foreign| foreign.to_string())?;
         if self.root_loaded {
             self.root_home = self
                 .root_home
                 .after_exit(zone.slot(SOFT_ZONE_SLOT).retained_home());
         }
+        let mm = self.mm.raw();
+        let loaded = if self.loaded_root_retired() {
+            LoadedThread::RetiredInRing { mm }
+        } else {
+            LoadedThread::Live { mm }
+        };
+        check_exit_space(zone, SOFT_ZONE_SLOT, settlement, loaded, cause)
+            .map_err(|foreign| foreign.to_string())?;
         Ok(match settlement {
             // The root exited in ring under its own load and nothing else is on
             // the vCPU: EL1 is idle, as it is with the root parked.
@@ -649,6 +665,12 @@ impl SoftZone {
     /// raw `exit` served in ring: the slot runs only the members it left.
     pub fn loaded_root_retired(&self) -> bool {
         self.root_loaded && self.root_home == SoftRootHome::Retired
+    }
+
+    /// The loaded thread is the run root, and the ring ends it: its closing
+    /// group's exit request is not the host's to serve.
+    fn loaded_retires_in_ring(&self) -> bool {
+        self.root_loaded && self.root_home.retires_in_ring()
     }
 
     /// Serve an idle exit EL1 took with the root parked in the zone: settle
@@ -1704,6 +1726,14 @@ where
     /// The EL1 zone slot the root's zone leases, if it runs in one.
     pub fn zone_slot(&self) -> Option<SlotId> {
         self.zone.as_ref().map(SoftZone::slot)
+    }
+
+    /// Whether the ring, not the host, retires the thread loaded on the seat
+    /// when its closing group asks it to exit.
+    pub fn loaded_retires_in_ring(&self) -> bool {
+        self.zone
+            .as_ref()
+            .is_some_and(SoftZone::loaded_retires_in_ring)
     }
 
     /// The seat's borrow (`None` only while the carrier retires).

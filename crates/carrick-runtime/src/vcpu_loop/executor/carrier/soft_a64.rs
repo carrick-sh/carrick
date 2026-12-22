@@ -356,15 +356,21 @@ impl<X: PoolExecutor> SoftA64Seat<X> {
         }
     }
 
-    /// Whether the loaded task retires before any entry: its closing group
-    /// asked it to exit, or its process was over before this load.
-    fn retires_loaded(&self, ingress: &LoadedHostIngress) -> bool {
+    /// Whether the host retires the loaded task before any entry: its process
+    /// was over before this load, or its closing group asked it to exit. The
+    /// request is the ring's to serve for a thread the ring schedules (#4258
+    /// §2.1 edge 1): the host enters, and EL1 retires it at its next
+    /// selection.
+    fn retires_loaded(&self, context: &KernelContext) -> bool {
         self.terminal_loaded
-            || ingress
-                .context
-                .thread()
-                .control_slot()
-                .terminal_requested(&ingress.context.lifecycle_page())
+            || (!self
+                .carrier
+                .as_ref()
+                .is_some_and(SoftSeatCarrier::loaded_retires_in_ring)
+                && context
+                    .thread()
+                    .control_slot()
+                    .terminal_requested(&context.lifecycle_page()))
     }
 
     /// Refuse an operation on a task the seat does not hold.
@@ -1143,11 +1149,7 @@ impl SoftA64ExitService {
             return Ok(exit);
         }
         let context = binding.fresh_context()?;
-        if context
-            .thread()
-            .control_slot()
-            .terminal_requested(&context.lifecycle_page())
-        {
+        if lane.seat().retires_loaded(&context) {
             return Self::settle_thread_exit(
                 lane,
                 binding,
@@ -4203,7 +4205,7 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
         if binding.pending_owner_zone()?.is_some() {
             return Ok(None);
         }
-        if !lane.seat().retires_loaded(ingress) {
+        if !lane.seat().retires_loaded(&ingress.context) {
             return Ok(None);
         }
         // A sibling woken out of a host continuation or zone wait by
@@ -4332,7 +4334,7 @@ impl<X: PoolExecutor> ParkedContextCodec<SoftA64Seat<X>, SoftA64TaskBinding>
         _task: SoftA64Task,
         ingress: &LoadedHostIngress,
     ) -> Result<Option<ExecutorExit>, TrapError> {
-        if !lane.seat().retires_loaded(ingress) {
+        if !lane.seat().retires_loaded(&ingress.context) {
             return Ok(None);
         }
         let _ = binding.retained().take();
@@ -6627,36 +6629,52 @@ mod switched_native_el0_tests {
         refusals: u64,
     }
 
+    fn resident_seat_identity(tid: u64, mm: u64, generation: u64) -> ThreadIdentity {
+        ThreadIdentity {
+            tid,
+            serial: 1000 + tid,
+            mm,
+            file_table: 1,
+            generation,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        }
+    }
+
+    /// EL1's first entry registers the loaded root and switches it in.
+    fn register_loaded_root(
+        soft: &SoftLane,
+        zone: &carrick_el1_abi::ZoneTables,
+        slot: SlotId,
+    ) -> carrick_el1_abi::RecordId {
+        let root = soft.root_ctx.thread().key();
+        let own = zone
+            .current_or_new(
+                slot,
+                ThreadIdentity {
+                    serial: root.serial.raw(),
+                    ..resident_seat_identity(
+                        root.tid.raw() as u64,
+                        soft.mm_raw,
+                        soft.generation.raw(),
+                    )
+                },
+            )
+            .expect("the root's record");
+        assert!(zone.mark_native_owned(own));
+        assert!(zone.keeps_entry_home(slot, zone.record_ref(own)));
+        own
+    }
+
     fn resident_seat_after(stop: ResidentStop) -> ResidentSeat {
         with_soft_lane("/soft-resident-root", SeatHolds::Root, |soft| {
             let zone = carrick_kernel::el1_zone::zone().expect("zone tables");
             let slot = SlotId::new(SOFT_A64_SEAT_SLOT as u8);
             let passes = OwedPasses::new();
-            let identity = |tid: u64, mm: u64, generation: u64| ThreadIdentity {
-                tid,
-                serial: 1000 + tid,
-                mm,
-                file_table: 1,
-                generation,
-                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                affinity: 1,
-                lifecycle_page: 0,
-                control_slot: 0,
-            };
-            // EL1's first entry registers the root and switches it in.
-            let root = soft.root_ctx.thread().key();
-            let own = zone
-                .current_or_new(
-                    slot,
-                    ThreadIdentity {
-                        serial: root.serial.raw(),
-                        ..identity(root.tid.raw() as u64, soft.mm_raw, soft.generation.raw())
-                    },
-                )
-                .expect("the root's record");
-            assert!(zone.mark_native_owned(own));
-            let own_ref = zone.record_ref(own);
-            assert!(zone.keeps_entry_home(slot, own_ref));
+            let identity = resident_seat_identity;
+            let own = register_loaded_root(soft, zone, slot);
 
             // The root waits in the ring; EL1 ran what the case names since.
             let seq = zone.next_seq(own);
@@ -6801,6 +6819,50 @@ mod switched_native_el0_tests {
             assert!(after.parked_in_ring && after.retained, "{stop:?} {after:?}");
             assert_eq!((after.refusals, after.host_parks), (1, 0), "{stop:?}");
             assert!(crate::vcpu_loop::zone::take_pending_adoption().is_none());
+        }
+    }
+
+    /// #4258 §2.1 edge 1: a closing group's exit request is served where the
+    /// root is scheduled. The host retires a root it schedules; EL1 retires
+    /// one the ring schedules, at its next selection, and settles the group's
+    /// status there. A root that already left by a raw `exit` in ring has
+    /// nothing left to end, and its exit left no address space on the slot.
+    #[test]
+    fn serial_host_soft_a64_a_closing_group_ends_the_root_where_it_is_scheduled() {
+        #[derive(Clone, Copy, Debug)]
+        enum Root {
+            HostScheduled,
+            RingScheduled,
+            RetiredInRing,
+        }
+        for (root, exit, host_retires) in [
+            (Root::HostScheduled, SoftZoneExit::Root, true),
+            (Root::RingScheduled, SoftZoneExit::Root, false),
+            (Root::RetiredInRing, SoftZoneExit::Retired, false),
+        ] {
+            let observed = with_soft_lane("/soft-closing-root", SeatHolds::Root, |soft| {
+                let zone = carrick_kernel::el1_zone::zone().expect("zone tables");
+                let slot = SlotId::new(SOFT_A64_SEAT_SLOT as u8);
+                if !matches!(root, Root::HostScheduled) {
+                    let own = register_loaded_root(soft, zone, slot);
+                    let running = soft.settle_exit();
+                    if matches!(root, Root::RingScheduled) {
+                        assert_eq!(running, Ok(SoftZoneExit::Root));
+                    } else {
+                        let _ = zone.release_current(
+                            slot,
+                            own,
+                            &carrick_sched_core::ShortLockSpin,
+                            &OwedPasses::new(),
+                        );
+                        let _ = zone.release_space(slot);
+                    }
+                }
+                let exit = soft.settle_exit();
+                soft.root_ctx.thread().control_slot().request_host_exit();
+                (exit, soft.lane.seat().retires_loaded(&soft.root_ctx))
+            });
+            assert_eq!(observed, (Ok(exit), host_retires), "{root:?}");
         }
     }
 
