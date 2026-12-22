@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 carrick-wire.workspace = true
+libc = "0.2"

@@ -1,7 +1,18 @@
 //! Guest memory, and the image files beside it.
 use crate::{CreateError, Gpa, MapError};
 use carrick_wire::Racy;
-use std::{fs::File, ptr::NonNull};
+use std::{
+    fs::File,
+    io,
+    os::fd::AsRawFd,
+    ptr::{NonNull, null_mut},
+};
+
+/// Hosts can back this much with one large page, if it is aligned.
+const BLOCK: u64 = 2 << 20;
+fn whole_blocks(n: u64) -> bool {
+    n.is_multiple_of(BLOCK)
+}
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
 /// never moves while this exists.
@@ -19,8 +30,20 @@ unsafe impl Sync for GuestRam {}
 pub struct OutsideRam;
 
 impl GuestRam {
+    /// Both must be whole 2 MiB blocks. The host only finds memory for what is touched.
     pub fn new(base: Gpa, len: u64) -> Result<GuestRam, CreateError> {
-        todo!()
+        let fits = base.0.checked_add(len).is_some();
+        if len == 0 || !fits || !whole_blocks(base.0) || !whole_blocks(len) {
+            return Err(CreateError::Host(io::ErrorKind::InvalidInput.into()));
+        }
+        let host = reserve(len as usize).map_err(CreateError::Host)?;
+        let ram = GuestRam { host, base, len };
+        keep_from_children(&ram).map_err(CreateError::Host)?;
+        Ok(ram)
+    }
+    /// For the hypervisor. Whoever hands it over keeps the `GuestRam` for as long.
+    pub fn mapping(&self) -> (NonNull<u8>, u64) {
+        (self.host, self.len)
     }
     pub fn base(&self) -> Gpa {
         self.base
@@ -33,12 +56,83 @@ impl GuestRam {
     }
     /// One check, and the answer can't go stale.
     pub fn bytes(&self, at: Gpa, len: u64) -> Result<Racy<'_>, OutsideRam> {
-        todo!()
+        let skip = at.0.checked_sub(self.base.0).ok_or(OutsideRam)?;
+        let left = self.len.checked_sub(skip).ok_or(OutsideRam)?;
+        if len > left {
+            return Err(OutsideRam);
+        }
+        // SAFETY: inside the mapping, which lives as long as `self`. Nothing makes a reference to
+        // its bytes.
+        Ok(unsafe { Racy::new(self.host.add(skip as usize), len as usize) })
     }
-    /// Call it after every write, because a soft CPU may have translated what was there.
-    pub fn wrote(&self, at: Gpa, len: u64) {
-        todo!()
+    /// Call it after every write, because a soft CPU may have translated what was there. Hardware
+    /// has nothing to be told; the soft engine (1.7) adds who is.
+    pub fn wrote(&self, _at: Gpa, _len: u64) {}
+}
+impl Drop for GuestRam {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `new`, and nobody can reach it any more.
+        unsafe { unmap(self.host.as_ptr(), self.len as usize) }
     }
+}
+
+/// `len` bytes of address space, aligned to a block and empty until touched.
+fn reserve(len: usize) -> io::Result<NonNull<u8>> {
+    let block = BLOCK as usize;
+    let whole = len.checked_add(block).ok_or(io::ErrorKind::OutOfMemory)?;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+    let start = map(whole, libc::PROT_READ | libc::PROT_WRITE, flags, -1)?;
+    let before = start.align_offset(block);
+    // SAFETY: gives back the ends of the mapping just made, and keeps the aligned middle.
+    unsafe {
+        let host = start.add(before);
+        unmap(start.as_ptr(), before);
+        unmap(host.add(len).as_ptr(), block - before);
+        Ok(host)
+    }
+}
+fn map(len: usize, protection: i32, flags: i32, file: i32) -> io::Result<NonNull<u8>> {
+    // SAFETY: a new mapping, at an address the host chooses.
+    let at = unsafe { libc::mmap(null_mut(), len, protection, flags, file, 0) };
+    if at == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    NonNull::new(at.cast()).ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+}
+/// # Safety
+/// The range is part of a mapping that nobody uses again.
+unsafe fn unmap(at: *mut u8, len: usize) {
+    if len != 0 {
+        // SAFETY: the caller's promise.
+        let done = unsafe { libc::munmap(at.cast(), len) };
+        debug_assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+}
+
+/// The embedder may fork. The child must not hold a copy of a running machine's memory.
+#[cfg(target_os = "macos")]
+fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
+    const VM_INHERIT_NONE: i32 = 2; // <mach/vm_inherit.h>
+    // SAFETY: changes only what a child gets.
+    match unsafe { libc::minherit(ram.host.as_ptr().cast(), ram.len as usize, VM_INHERIT_NONE) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+/// The embedder may fork. The child must not hold a copy of a running machine's memory.
+#[cfg(target_os = "linux")]
+fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
+    let advise = |what| {
+        // SAFETY: neither piece of advice changes a byte.
+        match unsafe { libc::madvise(ram.host.as_ptr().cast(), ram.len as usize, what) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    // Many hosts give large pages only on request. Without them, filling 2 MiB took 1.7 ms instead
+    // of 0.22 (#4400). A host that has none refuses, and works all the same.
+    let _ = advise(libc::MADV_HUGEPAGE);
+    advise(libc::MADV_DONTFORK)
 }
 
 /// A packed image, mapped read-only in this process and padded to 2 MiB.
@@ -52,10 +146,23 @@ unsafe impl Send for ImageFile {}
 unsafe impl Sync for ImageFile {}
 impl ImageFile {
     pub fn open(file: File) -> Result<ImageFile, MapError> {
-        todo!()
+        let len = file.metadata().map_err(MapError::Host)?.len();
+        if len == 0 || !whole_blocks(len) {
+            return Err(MapError::Host(io::ErrorKind::InvalidData.into()));
+        }
+        let (protection, flags) = (libc::PROT_READ, libc::MAP_SHARED);
+        let host =
+            map(len as usize, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
+        Ok(ImageFile { host, len })
     }
     /// For the hypervisor. Whoever hands it over keeps the `ImageFile` for as long.
     pub fn mapping(&self) -> (NonNull<u8>, u64) {
         (self.host, self.len)
+    }
+}
+impl Drop for ImageFile {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `open`, and nobody can reach it any more.
+        unsafe { unmap(self.host.as_ptr(), self.len as usize) }
     }
 }
