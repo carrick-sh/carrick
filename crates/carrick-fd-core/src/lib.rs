@@ -653,6 +653,12 @@ pub trait SlotBacking {
     ) -> Option<&dyn carrick_sched_core::object_wait::ipc_release::IpcLockRelease> {
         None
     }
+    /// Whether the holder of a contended table lock can still release it.
+    /// `false` refuses the acquisition (`Error::Contended`) whatever the
+    /// venue's lock policy says: a guest that stopped for good never will.
+    fn lock_holders_run(&self) -> bool {
+        true
+    }
     fn resolve(&self, extent: Extent) -> Option<(&[DescriptorSlot], &[AtomicU64])>;
     fn ofd(&self, index: usize) -> Option<&OfdRecord>;
     /// Raise the venue's descriptor ceiling to at least `fd` before `fd`
@@ -1559,6 +1565,12 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
         }
     }
 
+    /// Wait for a table's writer after the `attempt`-th failed try; `false`
+    /// gives up.
+    pub(crate) fn wait_for_holder(&self, attempt: u32) -> bool {
+        self.backing.lock_holders_run() && self.wait.wait(attempt)
+    }
+
     pub(crate) fn acquire(&self, index: usize) -> Result<Locked<'a>, Error> {
         let record = self.core.tables.get(index).ok_or(Error::StaleTable)?;
         let mut attempt: u32 = 0;
@@ -1579,7 +1591,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 return Ok(Locked { record, release });
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2050,7 +2062,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 return identity.ok_or(Error::BadFd);
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2083,7 +2095,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 return Ok(entry.is_some_and(|entry| entry.ofd == pin.key.index));
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2102,7 +2114,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 return snapshot?.ok_or(Error::BadFd);
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2134,7 +2146,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 return effects?.ok_or(Error::BadFd);
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2173,7 +2185,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 }
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }
@@ -2840,7 +2852,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 }
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(Error::Contended);
             }
         }

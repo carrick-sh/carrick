@@ -1310,7 +1310,7 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 }
             }
             attempt = attempt.saturating_add(1);
-            if !self.wait.wait(attempt) {
+            if !self.wait_for_holder(attempt) {
                 return Err(HandleError::Contended);
             }
         }

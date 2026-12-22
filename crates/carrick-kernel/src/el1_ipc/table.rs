@@ -259,7 +259,7 @@ impl HostTable {
                 }
             }
         };
-        result.unwrap_or_else(|_| {
+        owner.settle_teardown(result).unwrap_or_else(|_| {
             carrick_fatal::carrick_fatal!("ipc::table", "invalid retired descriptor resource")
         });
     }
@@ -268,15 +268,16 @@ impl HostTable {
 impl Drop for HostTable {
     fn drop(&mut self) {
         let mut retired = Vec::with_capacity(self.capacity.min(IPC_MAX_OFDS));
-        self.owner
+        let destroyed = self
+            .owner
             .region()
             .fd(HostLockWait)
             .destroy_table(self.id, |d| retired.push(d))
             .map_err(AdmissionError::from)
-            .and_then(|extent| self.owner.reclaim_descriptors(extent))
-            .unwrap_or_else(|_| {
-                carrick_fatal::carrick_fatal!("ipc::table", "invalid owned table retirement")
-            });
+            .and_then(|extent| self.owner.reclaim_descriptors(extent));
+        self.owner.settle_teardown(destroyed).unwrap_or_else(|_| {
+            carrick_fatal::carrick_fatal!("ipc::table", "invalid owned table retirement")
+        });
         for description in retired {
             Self::release(&self.owner, PhysicalRelease::Description(description));
         }

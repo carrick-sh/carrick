@@ -540,9 +540,9 @@ impl Drop for HostDescription {
         // Backing release can call host readiness callbacks: leave the
         // description lock before delivering them.
         if let Some(description) = description {
-            self.flags
-                .owner
-                .release(description.backing)
+            let owner = &self.flags.owner;
+            owner
+                .settle_teardown(owner.release(description.backing).map_err(Into::into))
                 .unwrap_or_else(|_| {
                     carrick_fatal::carrick_fatal!(
                         "ipc::description",
@@ -637,6 +637,10 @@ impl carrick_sched_core::object_wait::ipc_release::IpcLockRelease for HostIpc {
     }
 
     fn released(&self, index: carrick_sched_core::object_wait::ipc_release::IpcLockIndex) {
+        if self.region().guest_stopped() {
+            // No waiter is left, and a cut-off section may hold the queue.
+            return;
+        }
         let identity = self.carrier();
         if let Some(zone) = crate::el1_zone::zone() {
             if let Ok(source) = zone.ipc_lock_release_source(index, identity) {
@@ -1662,8 +1666,34 @@ impl HostIpc {
 
     /// Zone wake collection for a host-side object change: the
     /// process-global zone when it serves, else this region's carrier zone.
+    /// Once the guest stopped it delivers nothing: no waiter is left to run,
+    /// and a cut-off section may hold a lane's lock.
     fn object_wake_delivery(&self) -> crate::el1_zone::ObjectWakeDelivery {
+        if self.region().guest_stopped() {
+            return crate::el1_zone::ObjectWakeDelivery::to_a_stopped_guest();
+        }
         crate::el1_zone::ObjectWakeDelivery::for_carrier(self.carrier_zone.get().cloned())
+    }
+
+    /// Settle one step of a teardown. A step refused because its lock's holder
+    /// was cut off when the guest stopped leaves what the lock guards in the
+    /// region, which goes away whole with the run (`None`). Any other refusal
+    /// is still the caller's invariant to enforce.
+    fn settle_teardown<T>(
+        &self,
+        result: Result<T, AdmissionError>,
+    ) -> Result<Option<T>, AdmissionError> {
+        match result {
+            Err(AdmissionError::Shared(
+                IpcError::Contended | IpcError::Fd(fd::Error::Contended),
+            )) if self.region().guest_stopped() => {
+                tracing::warn!(
+                    "a vCPU stopped while it held an IPC lock: its contents stay in the region"
+                );
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
     }
 
     /// Final-description release, after leaving the descriptor table lock.

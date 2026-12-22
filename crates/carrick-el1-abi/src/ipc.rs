@@ -146,6 +146,7 @@ pub const IPC_FILE_LOCKS: usize = 2048;
 const IPC_READY: u64 = 1;
 /// Every vCPU of this guest has stopped for good ([`IpcRegion::stop_guest`]).
 /// The region stays attached: the host still tears the run down through it.
+/// A lock whose guest holder was cut off is refused, never waited for.
 const IPC_GUEST_STOPPED: u64 = 2;
 /// Leaf words of the owed-host-wake index: one bit per object.
 const HOST_WAKE_LEAF_WORDS: usize = IPC_MAX_OBJECTS / 64;
@@ -1447,7 +1448,10 @@ impl<'a> IpcRegion<'a> {
     }
 
     /// Host: no vCPU of this guest enters it again. A guest section that was
-    /// cut off by the stop never releases the lock it holds.
+    /// cut off by the stop never releases the lock it holds, so from here on
+    /// an acquisition that meets such a lock is refused with `Contended`
+    /// whatever its [`LockWait`] says. An object lock names its holder; the
+    /// table and storage locks do not, so any contention on those is refused.
     pub fn stop_guest(&self) {
         self.dir
             .header
@@ -1458,6 +1462,14 @@ impl<'a> IpcRegion<'a> {
     /// Whether [`Self::stop_guest`] was recorded.
     pub fn guest_stopped(&self) -> bool {
         self.dir.header.state.load(Ordering::Acquire) == IPC_GUEST_STOPPED
+    }
+
+    /// Whether the holder an object's lock word names was cut off by the stop.
+    fn holder_cut_off(&self, word: u32) -> bool {
+        matches!(
+            IpcLockHolder::from_word(word),
+            Some(IpcLockHolder::El1 { .. })
+        ) && self.guest_stopped()
     }
 
     /// Whether this lock incarnation's holder publishes after unlock.
@@ -1478,6 +1490,14 @@ impl<'a> IpcRegion<'a> {
     /// The shared descriptor authority, with this venue's lock policy.
     pub fn fd<W: LockWait>(&'a self, wait: W) -> IpcFdAuthority<'a, W> {
         self.dir.fd.bind(self, wait)
+    }
+
+    /// `wait` for a storage lock, whose word does not name its holder.
+    fn while_guest_runs<'r, W: LockWait>(&'r self, wait: &'r W) -> WhileGuestRuns<'r, W> {
+        WhileGuestRuns {
+            state: &self.dir.header.state,
+            wait,
+        }
     }
 
     fn descriptor_storage(&self) -> &'a DescriptorStorage {
@@ -1587,7 +1607,7 @@ impl<'a> IpcRegion<'a> {
         };
         let allocation = self
             .pipe_storage()
-            .allocate(footprint, wait)
+            .allocate(footprint, &self.while_guest_runs(wait))
             .map_err(pipe_storage_error)?;
         Ok(IpcPipeStorage {
             offset: ipc_ring_area(self.pool_len).start + allocation.offset,
@@ -1620,7 +1640,10 @@ impl<'a> IpcRegion<'a> {
             .and_then(|pages| pages.checked_mul(4096))
             .ok_or(IpcError::BadStorage)?;
         self.pipe_storage()
-            .release(&mut fd::storage::Allocation { offset, bytes }, wait)
+            .release(
+                &mut fd::storage::Allocation { offset, bytes },
+                &self.while_guest_runs(wait),
+            )
             .map_err(pipe_storage_error)?;
         *storage = IpcPipeStorage::default();
         Ok(())
@@ -1639,9 +1662,10 @@ impl<'a> IpcRegion<'a> {
         if capacity == 0 || capacity > i32::MAX as usize {
             return Err(fd::storage::StorageError::Invalid);
         }
-        let allocation = self
-            .descriptor_storage()
-            .allocate(descriptor_extent_bytes(capacity), wait)?;
+        let allocation = self.descriptor_storage().allocate(
+            descriptor_extent_bytes(capacity),
+            &self.while_guest_runs(wait),
+        )?;
         Ok(Extent {
             token: ipc_descriptor_area(self.pool_len).start + allocation.offset,
             capacity: capacity as u64,
@@ -1669,8 +1693,10 @@ impl<'a> IpcRegion<'a> {
             .next_multiple_of(IPC_POOL_ALIGN)
             .checked_next_power_of_two()
             .ok_or(fd::storage::StorageError::Invalid)?;
-        self.descriptor_storage()
-            .release(&mut fd::storage::Allocation { offset, bytes }, wait)?;
+        self.descriptor_storage().release(
+            &mut fd::storage::Allocation { offset, bytes },
+            &self.while_guest_runs(wait),
+        )?;
         *extent = Extent::default();
         Ok(())
     }
@@ -2097,13 +2123,13 @@ impl<'a> IpcRegion<'a> {
             } else {
                 0
             };
-        while record
-            .lock
-            .compare_exchange_weak(LOCK_FREE, held, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        while let Err(word) =
+            record
+                .lock
+                .compare_exchange_weak(LOCK_FREE, held, Ordering::Acquire, Ordering::Relaxed)
         {
             attempt = attempt.saturating_add(1);
-            if !wait.wait(attempt) {
+            if self.holder_cut_off(word) || !wait.wait(attempt) {
                 return Err(IpcError::Contended);
             }
         }
@@ -2154,18 +2180,14 @@ impl<'a> IpcRegion<'a> {
         wait: &W,
     ) -> Result<IpcObjectGuard<'a>, IpcError> {
         let mut attempt: u32 = 0;
-        while record
-            .lock
-            .compare_exchange_weak(
-                LOCK_FREE,
-                self.holder.word(),
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_err()
-        {
+        while let Err(word) = record.lock.compare_exchange_weak(
+            LOCK_FREE,
+            self.holder.word(),
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
             attempt = attempt.saturating_add(1);
-            if !wait.wait(attempt) {
+            if self.holder_cut_off(word) || !wait.wait(attempt) {
                 push(&self.dir.free_objects, index as usize, &record.next_free);
                 return Err(IpcError::Contended);
             }
@@ -2711,7 +2733,21 @@ impl<'a> IpcRegion<'a> {
     }
 }
 
+/// A caller's lock policy until the guest stops, then a refusal.
+struct WhileGuestRuns<'r, W> {
+    state: &'r AtomicU64,
+    wait: &'r W,
+}
+impl<W: LockWait> LockWait for WhileGuestRuns<'_, W> {
+    fn wait(&self, attempt: u32) -> bool {
+        self.state.load(Ordering::Acquire) != IPC_GUEST_STOPPED && self.wait.wait(attempt)
+    }
+}
+
 impl SlotBacking for IpcRegion<'_> {
+    fn lock_holders_run(&self) -> bool {
+        !self.guest_stopped()
+    }
     fn table_lock_release(
         &self,
     ) -> Option<&dyn carrick_sched_core::object_wait::ipc_release::IpcLockRelease> {

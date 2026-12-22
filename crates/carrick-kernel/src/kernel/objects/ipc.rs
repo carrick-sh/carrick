@@ -343,8 +343,12 @@ impl Binding {
 impl Drop for Binding {
     fn drop(&mut self) {
         // Withdraw before the owned table invalidates its generation. Already
-        // admitted operations keep their own pins through teardown.
-        self.map.withdraw(self.file_table.raw());
+        // admitted operations keep their own pins through teardown. A guest
+        // that stopped reads the map no more, and may have been cut off as
+        // its one writer (#2955).
+        if !self.owner.region().guest_stopped() {
+            self.map.withdraw(self.file_table.raw());
+        }
     }
 }
 
