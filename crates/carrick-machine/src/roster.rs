@@ -24,6 +24,9 @@ struct Count {
 }
 impl Roster {
     /// Give each seat to one thread.
+    ///
+    /// Every seat must reach [`run_cpu`] or [`Roster::abort`]. If a seat is dropped without either,
+    /// the other CPUs wait for ever in [`Roster::all_bound`].
     pub fn new(n: CpuCount) -> (Arc<Roster>, Vec<Seat>) {
         let roster = Roster {
             cpus: n,
