@@ -148,6 +148,7 @@ ecosystem = [
   "carrick-cli::a64_soft_run::soft_run_fork_child_writes_cow_and_parent_waits",
   "carrick-cli::a64_soft_run::soft_run_fork_child_execs_helper_and_parent_waits",
   "carrick-cli::a64_soft_run::soft_run_non_last_thread_raw_exit_during_fork",
+  "carrick-cli::a64_soft_run::soft_run_reads_finish_beside_a_sibling_that_keeps_forking (#4374: a private page a sibling's forks keep protecting still takes every read and epoll_pwait, in order; every fork returns beside three readers that never stop)",
   "carrick-cli::a64_soft_run::soft_run_vfork_exec_wait_libregrtest_shape (ARM root COW shape; child HostFile I/O, exec, pipe and wait4, including a multithreaded root; shared root MM remains #1393)",
 ]
 
