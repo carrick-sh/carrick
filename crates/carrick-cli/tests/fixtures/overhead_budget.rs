@@ -182,6 +182,13 @@ pub struct RunTiming {
 
 impl RunTiming {
     pub fn report(&self, budget: &OverheadBudget) -> OverheadReport {
+        // Some virtual counters open, run and always read zero. This is not
+        // asked of each phase: a harness thread that stamps a line late can
+        // leave a short phase nothing.
+        assert!(
+            self.end.executed.user_m > 0.0,
+            "no user instructions counted: the counter does not work on this host"
+        );
         let mut start = Moment {
             at_ms: 0.0,
             executed: Instructions {
@@ -200,16 +207,9 @@ impl RunTiming {
                         .map(|&(_, moment)| moment)
                         .unwrap_or_else(|| panic!("no {word:?} line in {:?}", self.markers))
                 });
-                let executed = end.executed.since(start.executed);
-                // Some virtual counters open, run and always read zero.
-                assert!(
-                    executed.user_m > 0.0,
-                    "no user instructions counted in {}: the counter does not work on this host",
-                    phase.name
-                );
                 let cost = PhaseCost {
                     phase,
-                    executed,
+                    executed: end.executed.since(start.executed),
                     wall_ms: end.at_ms - start.at_ms - phase.designed_sleep_ms,
                     dilation: self.pace.dilation(start.at_ms, end.at_ms),
                 };
@@ -532,9 +532,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "no user instructions counted in second")]
+    #[should_panic(expected = "no user instructions counted")]
     fn a_counter_that_reads_zero_fails() {
-        let executed = [(90.0, Some(30.0)), (90.0, Some(30.0))];
+        let executed = [(0.0, Some(0.0)), (0.0, Some(0.0))];
         report_executing(executed, 280.0, 1340.0, pace(2000.0, |_| 1.0));
     }
 

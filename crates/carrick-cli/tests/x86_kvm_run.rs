@@ -7788,12 +7788,13 @@ fn run_mounted_binary_timed(
             ),
         };
     }
+    // Drained first, so that no line is stamped after the end.
+    let stdout = lines.bytes.join().unwrap().unwrap();
     let end = Moment {
         at_ms: probe.elapsed_ms(),
         executed: counter.lock().unwrap().read(),
     };
     let pace = probe.finish();
-    let stdout = lines.bytes.join().unwrap().unwrap();
     let stderr = err.join().unwrap().unwrap();
     let output = std::process::Output {
         status: child.wait().expect("reap mounted run"),
