@@ -2577,3 +2577,88 @@ mod inline_pair_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod spike_census {
+    //! Spike #4398: how many of a program's load-exclusives start a window
+    //! the host can run whole. `SPIKE_ELFS=a:b cargo test -p
+    //! carrick-softcpu-aarch64 --release spike_census -- --ignored --nocapture`
+    extern crate std;
+    use super::*;
+    use std::{collections::BTreeMap, println, string::String};
+
+    fn why_not(words: &[u32], at: usize, page_end: usize) -> &'static str {
+        let decode = |k: usize| GuestInstruction::decode(ProgramCounter(4 * k as u64), words[k]);
+        for k in at + 1..(at + MAX_WINDOW).min(words.len()) {
+            let i = decode(k);
+            if is_store_exclusive(&i) {
+                return if k >= page_end {
+                    "crosses a page"
+                } else {
+                    "register or shape"
+                };
+            }
+            match i.class {
+                InstructionClass::Copy(_) | InstructionClass::Branch(BranchKind::Conditional) => {}
+                InstructionClass::Exit(ExitReason::Memory) => return "memory access inside",
+                InstructionClass::Exit(ExitReason::ClearExclusive | ExitReason::Hint(_)) => {
+                    return "no store: clrex or wfe";
+                }
+                InstructionClass::Branch(_) => return "no store: branch or return",
+                InstructionClass::Exit(_) => return "other exit inside",
+            }
+        }
+        "too long"
+    }
+
+    #[test]
+    #[ignore = "spike #4398: needs SPIKE_ELFS"]
+    fn spike_census_of_exclusive_windows() {
+        for path in std::env::var("SPIKE_ELFS").unwrap().split(':') {
+            let elf = std::fs::read(path).unwrap();
+            let u = |at: usize, n: usize| {
+                let mut v = [0u8; 8];
+                v[..n].copy_from_slice(&elf[at..at + n]);
+                u64::from_le_bytes(v) as usize
+            };
+            assert_eq!((&elf[..4], u(18, 2)), (&b"\x7fELF"[..], 183), "{path}");
+            let (table, size, count) = (u(40, 8), u(58, 2), u(60, 2));
+            let (mut loads, mut native, mut lse) = (0, 0, 0);
+            let mut rest = BTreeMap::<&str, u64>::new();
+            for s in (0..count).map(|k| table + k * size) {
+                // PROGBITS, executable.
+                if u(s + 4, 4) != 1 || u(s + 8, 8) & 4 == 0 {
+                    continue;
+                }
+                let (va, at, len) = (u(s + 16, 8), u(s + 24, 8), u(s + 32, 8));
+                let words: Vec<u32> = (0..len / 4).map(|k| u(at + 4 * k, 4) as u32).collect();
+                for (k, w) in words.iter().enumerate() {
+                    let pc = |k: usize| ProgramCounter((va + 4 * k) as u64);
+                    let head = GuestInstruction::decode(pc(k), *w);
+                    lse += u64::from(matches!(
+                        head.instruction,
+                        Instruction::AtomicRmw(_) | Instruction::AtomicCas(_)
+                    ));
+                    if !is_load_exclusive(&head) {
+                        continue;
+                    }
+                    loads += 1;
+                    let page = pc(k).0 / CODE_PAGE_BYTES;
+                    let window = exclusive_window(head, |pc| {
+                        let i = (pc.0 as usize - va) / 4;
+                        (pc.0 / CODE_PAGE_BYTES == page && i < words.len())
+                            .then(|| GuestInstruction::decode(pc, words[i]))
+                    });
+                    if window.is_some() {
+                        native += 1;
+                    } else {
+                        let page_end = k + (1024 - (va / 4 + k) % 1024);
+                        *rest.entry(why_not(&words, k, page_end)).or_default() += 1;
+                    }
+                }
+            }
+            let name: String = path.rsplit('/').next().unwrap().into();
+            println!("CENSUS {name:<24} ldxr={loads} native={native} lse={lse} rest={rest:?}");
+        }
+    }
+}
