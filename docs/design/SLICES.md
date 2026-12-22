@@ -219,9 +219,9 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 *Files:* `ref_`, `frames`, `tables`, `space`, `transfer`. *Depends on:* sync, arch, wire. *Detail:* `core.md` 2.3, 2.4 and 6.
 
 ```rust
-impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted, NoMemory>; }  // already zeroed
+impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // already zeroed
 impl<T> Ref<T>         { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
-impl<S: Sys> Space<S>  { pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>; }   // plus map, unmap and Transfer (D4.5)
+impl<S: Sys> Space<S>  { pub fn new(at: &mut At<Top>, memory: &'static Memory<S>) -> Result<Ref<Space<S>>, NoMemory>; }   // plus map, unmap and Transfer (D4.5)
 ```
 
 Hand frames out densely. Table pages are freed only with the space. `resolve` returns a fault.
@@ -248,7 +248,7 @@ Build `Members` with its whole phase table, though each process has one thread f
 
 ```rust
 impl<S: Sys> Stream<S> { pub fn write(&self, cx: &mut Cx<S>, from: &mut Transfer<'_, S>) -> Result<usize, StreamEnd>; }
-pub(crate) fn drain<S: Sys>(cpu: &mut ThisCpu<S>, at: &mut At<Drain>);   // replies, granted objects, dead objects, doorbell; until all are empty
+pub(crate) fn drain<S: Sys>(cpu: &ThisCpu<S>, at: &mut At<Drain>);   // replies, granted objects, dead objects, doorbell; until all are empty
 ```
 
 The control thread takes commands and never waits for a file. A program loads itself on its own first thread. The outbox is a ring in RAM, and only `ring` decides whether to exit.

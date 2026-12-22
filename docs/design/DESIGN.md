@@ -2,7 +2,7 @@
 
 For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided, and this version matches the charter at `3b9609b8e5`. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-Nothing here has been built, and the Rust hasn't been compiled. Sizes are my estimates, in non-test lines, as low to high. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+The signatures of 4.1 to 4.8 compile, in `crates/`, apart from the host's `ReplyTo`. Nothing else here has been built. Sizes are my estimates, in non-test lines, as low to high. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
@@ -48,7 +48,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 |---|---|---|---:|
 | `carrick-wire` | boot record, slots, `End`, `Racy`, image format, crash and trace records | nothing | 900–1,200 |
 | `carrick-sync` | lock order, `Gate`, observers, the thread's word | nothing | 800–1,100 |
-| `carrick-arch` | the guest CPU trait | nothing | 200–300 |
+| `carrick-arch` | the guest CPU trait | wire | 200–300 |
 | `carrick-mem` | `Ref`, frames, page maps, spaces, copies. Collections that can fail (600–900) | sync, arch, wire | 2,900–3,900 |
 | `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above | 3,700–5,000 |
 | `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire | 2,400–3,400 |
@@ -96,7 +96,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 ## 4. The interfaces
 
-The signatures leave out one thing. Above `carrick-arch`, types carry one parameter, `S: Sys`, which names the CPU (`S::A`) and the platform under `carrick-sync`: atomics, the lock, and the stack switch. That lets loom and the kernel run the same source. Where 4.5 to 4.8 say `A: Arch`, the code says `S: Sys`.
+The signatures leave out one thing. Above `carrick-arch`, types carry one parameter, `S: Sys`, which names the CPU (`S::A`) and the platform under `carrick-sync`: atomics, the lock, and the stack switch. That lets loom and the kernel run the same source. Where 4.5 to 4.8 say `A: Arch`, the code says `S: Sys`. **Where this section and `crates/` differ, the code wins.**
 
 ### 4.1 Shared bytes (`carrick-wire`)
 
@@ -116,7 +116,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 ```rust
 pub trait Backend: Sized + Send + Sync + 'static {
-    type Cpu: Cpu;  type Options;  // Cpu isn't Send
+    type Cpu: Cpu;  type Options;
     fn create(cfg: &VmConfig, own: Self::Options, bell: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError>;
     fn ram(&self) -> &Arc<GuestRam>;  // one mapping, never moved, and not inherited if the embedder forks
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;  // read-only, until the machine ends
@@ -125,6 +125,7 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn kick(&self, cpu: CpuId);  // if pending at entry, `run` returns before any guest instruction
 }
 pub trait Cpu {
+    fn seat(&self) -> &Seated;  // which can't leave its thread, so neither can the CPU
     fn run(&mut self, all: &Sealed) -> Stop;  // doorbells and idle are handled inside
     fn registers(&mut self) -> Result<RegisterFile, CpuError>;
 }
@@ -133,7 +134,7 @@ pub trait Bell: Send + Sync { fn ring(&self, cpu: CpuId); }  // on that CPU's th
 pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platform: [u64; 4] }
 ```
 
-`bind` uses up a `Seat`, and `Sealed` proves that every CPU exists. On a Mac `bind` also asks for a time-constraint thread, because alarms came 0.3 ms late without it and 0.03 ms with it. `platform` carries the interrupt controller's addresses to the CPU leaf.
+`bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac `bind` also asks for a time-constraint thread, because alarms came 0.3 ms late without it and 0.03 ms with it. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
 ### 4.3 The guest CPU (`carrick-arch`)
 
@@ -144,14 +145,15 @@ pub trait Arch: Sized + 'static {
     type Flush: Flush;  // must be waited for
     fn enter_user(regs: &mut Self::Regs) -> Trap;  // an ordinary call that returns
     fn save_extra(out: &mut Self::Extra);  fn load_extra(from: &Self::Extra);
-    unsafe fn switch(from: &mut SavedSp, to: SavedSp);
+    unsafe fn switch(from: *mut SavedSp, to: SavedSp);  // another CPU reads `from` before this returns
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
-    fn activate(root: &Self::Root);  fn activate_kernel();
+    unsafe fn new_root(table: Frame) -> Self::Root;  // fills in the kernel's part
+    unsafe fn activate(root: &Self::Root);  fn activate_kernel();
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
-    fn publish_code(frame: Frame);
-    fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
+    fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
+    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
-    fn cpu() -> &'static CpuHead;  // id, and the `pending` word: ALARM | WAKE | HOST
+    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and the kernel's own pointer
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
     fn wake(cpu: CpuId);  fn doorbell();  fn halt(code: HaltCode) -> !;
 }
@@ -168,8 +170,8 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 ### 4.4 Waiting (`carrick-sync`)
 
 ```rust
-pub trait State: Send {
-    type Want: Copy + Debug;  type Got: Send;  const NAME: &'static str;  const FIFO: bool = false;
+pub trait State: Send + 'static {
+    type Want: Copy + Debug + Send;  type Got: Send;  const NAME: &'static str;  const FIFO: bool = false;
     fn ready(&self, want: &Self::Want) -> bool;  // may look only at `self` and `want`
     fn take(&mut self, want: &Self::Want) -> Self::Got;
 }
@@ -178,10 +180,10 @@ impl<T: State, L: Level> Gate<T, L> {
     pub fn try_now<H: Level>(&self, at: &mut At<H>, want: &T::Want) -> Option<T::Got>;  // for non-blocking calls only
     pub fn wait<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want, until: Until) -> Result<T::Got, Ended>;
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got where T: Prompt;
-    pub fn enrol<O: Observer, H: Level>(&self, at: &mut At<H>, owner: &Ref<O>, node: fn(&O) -> &Node<T>, want: T::Want);
+    pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
 }  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
-pub trait Observer: Send + Sync { fn granted(&self, at: &mut At<Drain>); }
+pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 ```
 
@@ -192,7 +194,7 @@ pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 | Joins by | `wait` | `enrol`. While enrolled, the node keeps its owner alive |
 | When granted | goes on a run queue | goes on this CPU's drain list, linked through its own node |
 | Then runs | on its own stack | in `granted`, holding no lock. It may take any spinlock, in order. It can't sleep, wait or allocate |
-| Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock |
+| Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
@@ -204,7 +206,7 @@ pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 
 **One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2).
 
-`At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one.
+`At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one. Nor can it be lent from "no spinlock" to a spinlock's level: under one lock, that level says the lock is held already.
 
 ### 4.5 Memory and user copies (`carrick-mem`)
 
@@ -215,7 +217,8 @@ pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef { Ram(Counted), Image(Frame) }  // an image page is never written, counted or freed
 
 impl<A: Arch> Space<A> {
-    pub fn map(&self, at: &mut At<Top>, m: NewMapping<A>) -> Result<UserVa, MapError>;  // also unmap, protect
+    pub fn new(at: &mut At<Top>, memory: &'static Memory<A>) -> Result<Ref<Space<A>>, NoMemory>;
+    pub fn map(&self, at: &mut At<Top>, me: &Current, m: NewMapping<A>) -> Result<UserVa, MapError>;  // also unmap, protect
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current) -> Result<Ref<Space<A>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
@@ -240,13 +243,14 @@ pub enum Phase { Open, Narrowing(ThreadId), Ending(End), Closed(End) }  // in Ga
 impl<A: Arch> Process<A> {
     pub fn end<H: Level>(&self, at: &mut At<H>, how: How);  // anyone who holds a Ref; code is 0
     pub fn narrow(&self, at: &mut At<Top>, me: &Current) -> Result<Sole, Ended>;  // exec
-    pub fn commit_space(&self, s: &Sole, at: &mut At<Top>, cpu: &mut ThisCpu<A>, new: Ref<Space<A>>) -> OldSpace<A>;
+    pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&self, s: Sole, at: &mut At<Top>);
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
 }
 impl<A: Arch> Cx<'_, A> { pub fn end_process(&mut self, end: End); }  // only a process sets its own code
 ```
 
+- **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
 - **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
@@ -263,7 +267,7 @@ pub trait ThreadRole<A: Arch>: Send + Sync {
 pub trait ProcessRole<A: Arch>: Send + Sync {
     fn ending(&self, cx: &mut LastOut<A>, end: End);  // no `wait`, and no user memory
     fn ask(&self, at: &mut At<Top>, what: Ask);  // Interrupt or Finish
-    fn oom_weight(&self) -> u8;  fn audit(&self, idle: &AllIdle<A>) -> Result<(), Finding>;
+    fn oom_weight(&self) -> u8;  fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
 }
 pub trait Personality<A: Arch>: Send + Sync {
@@ -290,11 +294,11 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 pub enum StreamOp  { Open, Recv, Send, Accept, Option, Close }
 pub enum ControlOp { NextCommand, Report }
 pub struct Reply   { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
-enum InFlight<A: Arch> { Stream { stream: Ref<Stream>, half: Half }, Command { held: Held }, Report }
+pub enum InFlight<A: Arch> { Stream { stream: Ref<Stream>, half: Half }, Command { held: Held }, Report }
 impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
-    pub fn start(&mut self, slot: OwnedSlot, request: Request, owner: InFlight<A>);
-    pub fn ring(&mut self);  // one doorbell for everything started since the last
-    fn drain(&mut self, at: &mut At<Drain>);
+    pub fn start(&self, slot: OwnedSlot, request: Request, owner: InFlight<A>);
+    pub fn ring(&self);  // one doorbell for everything started since the last
+    fn drain(&self, at: &mut At<Drain>);
 }
 pub(crate) struct ReplyTo { /* host side */ }  // dropped unanswered, it answers with an error
 ```
