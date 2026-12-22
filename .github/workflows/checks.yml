@@ -13,7 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GUEST_CRATES: -p carrick-wire -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
+  GUEST_CRATES: -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
 
 jobs:
   checks:
