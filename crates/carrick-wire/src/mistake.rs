@@ -122,6 +122,11 @@ mod build {
 pub use build::*;
 
 /// The ordering that is needed, and the mistake that relaxes it.
+///
+/// ```
+/// use core::sync::atomic::Ordering::Release;
+/// assert_eq!(carrick_wire::order!(Release, TailRelaxed), Release);
+/// ```
 #[macro_export]
 macro_rules! order {
     ($right:expr, $name:ident) => {
