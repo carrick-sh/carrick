@@ -1,0 +1,582 @@
+//! The adapter, against this Mac's hypervisor. The guest is a few instructions for each test, and
+//! writes its numbers out, so it also checks the ones in `carrick_wire::arm64`.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_hvf::{Hvf, HvfCpu};
+use carrick_machine::*;
+use carrick_wire::{BootRecord, KernelNote, PROTOCOL, PersonalityName, arm64};
+use std::{
+    arch::global_asm,
+    fs::File,
+    io::Write,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+
+const BLOCK: u64 = 2 << 20;
+const RAM: u64 = 2 * BLOCK;
+/// Nothing here takes this long unless it is stuck.
+const STUCK: Duration = Duration::from_secs(20);
+
+// Every program starts with X0 at the data page and X1 as its CPU's number. The first words say
+// where each begins, because Apple's linker may move whatever has a name of its own.
+global_asm!(
+    ".balign 4096",
+    ".globl _guest",
+    "_guest:",
+    ".quad Lhalt - _guest, Lspin - _guest, Lring - _guest, Lidle - _guest",
+    ".quad Limage - _guest, Lclock - _guest",
+    // The only exception that anyone expects is an interrupt.
+    ".balign 2048",
+    "Lvectors:",
+    ".rept 5",
+    ".balign 128",
+    "hvc #0x99",
+    ".endr",
+    ".balign 128",
+    "b Lon_host",
+    ".rept 10",
+    ".balign 128",
+    "hvc #0x99",
+    ".endr",
+    ".balign 128",
+    //
+    "Lhalt:",
+    "mov x3, #3",
+    "2: hvc #0",
+    "subs x3, x3, #1",
+    "b.ne 2b",
+    "movz x19, #0x7788",
+    "movk x19, #0x5566, lsl #16",
+    "movk x19, #0x3344, lsl #32",
+    "movk x19, #0x1122, lsl #48",
+    "movz w0, #0x0304",
+    "movk w0, #0x0102, lsl #16",
+    "hvc #1",
+    //
+    "Lspin:",
+    "ldr x2, [x0, x1, lsl #3]",
+    "add x2, x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "b Lspin",
+    //
+    "Lring:",
+    "ldr x2, [x0, x1, lsl #3]",
+    "add x2, x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "hvc #0",
+    "b Lring",
+    // Sleeps, and counts the host's interrupts. CPU 0 sets up what all of them share: 16 interrupts
+    // from 64 on, one for each time that they are raised.
+    "Lidle:",
+    "adr x3, Lvectors",
+    "msr vbar_el1, x3",
+    "mov x2, #0x08000000",
+    "add x4, x0, #0x400",
+    "cbnz x1, 3f",
+    "mov w3, #0x12", // affinity routing, group 1
+    "str w3, [x2]",
+    "2: ldr w3, [x2]",
+    "tbnz w3, #31, 2b",
+    "mov w3, #-1", // group 1
+    "str w3, [x2, #0x88]",
+    "mov w3, #0xaaaaaaaa", // edges
+    "str w3, [x2, #0xc10]",
+    "mov w3, #0x80808080", // priority
+    "str w3, [x2, #0x440]",
+    "str w3, [x2, #0x444]",
+    "str w3, [x2, #0x448]",
+    "str w3, [x2, #0x44c]",
+    "dsb sy",
+    "mov x3, #1",
+    "stlr x3, [x4]",
+    "3: ldar x3, [x4]",
+    "cbz x3, 3b",
+    "mov x5, #0x0a000000", // find this CPU's redistributor, and wake it
+    "4: ldr x3, [x5, #8]",
+    "lsr x3, x3, #32",
+    "cmp x3, x1",
+    "b.eq 5f",
+    "add x5, x5, #0x20000",
+    "b 4b",
+    "5: ldr w3, [x5, #0x14]",
+    "and w3, w3, #0xfffffffd",
+    "str w3, [x5, #0x14]",
+    "6: ldr w3, [x5, #0x14]",
+    "tbnz w3, #2, 6b",
+    "mov x3, #7",
+    "msr s3_0_c12_c12_5, x3", // ICC_SRE_EL1
+    "isb",
+    "mov x3, #0xff",
+    "msr s3_0_c4_c6_0, x3", // ICC_PMR_EL1
+    "mov x3, #1",
+    "msr s3_0_c12_c12_7, x3", // ICC_IGRPEN1_EL1
+    "isb",
+    "add x5, x2, #0x6000", // this CPU's interrupt comes here
+    "add x5, x5, #0x200",
+    "str x1, [x5, x1, lsl #3]",
+    "lsl x3, x3, x1",
+    "str w3, [x2, #0x108]",
+    "dsb sy",
+    "add x5, x0, #0x200",
+    "mov x3, #1",
+    "str x3, [x5, x1, lsl #3]",
+    "7: wfi",
+    "msr daifclr, #2",
+    "isb",
+    "msr daifset, #2",
+    "b 7b",
+    "Lon_host:",
+    "mrs x9, s3_0_c12_c12_0", // ICC_IAR1_EL1
+    "add x10, x1, #64",
+    "cmp x9, x10",
+    "b.eq 2f",
+    "hvc #0x98",
+    "2: ldr x10, [x0, x1, lsl #3]",
+    "add x10, x10, #1",
+    "str x10, [x0, x1, lsl #3]",
+    "msr s3_0_c12_c12_1, x9", // ICC_EOIR1_EL1
+    "eret",
+    // Reads, runs and then writes the image whose address is in the first word.
+    "Limage:",
+    "ldr x9, [x0]",
+    "ldr x2, [x9, #0x1000]",
+    "str x2, [x0, #8]",
+    "blr x9",
+    "str x2, [x0, #16]",
+    "mov x3, #99",
+    "str x3, [x9, #0x1000]",
+    "mov x3, #1",
+    "str x3, [x0, #24]",
+    "hvc #1",
+    //
+    "Lclock:",
+    "isb",
+    "mrs x2, cntvct_el0",
+    "str x2, [x0]",
+    "hvc #1",
+    ".balign 4096",
+);
+unsafe extern "C" {
+    static guest: [u64; GUEST_LEN / 8];
+}
+const GUEST_LEN: usize = 8192;
+#[derive(Clone, Copy)]
+enum Program {
+    Halt,
+    Spin,
+    Ring,
+    Idle,
+    Image,
+    Clock,
+}
+impl Program {
+    fn start(self) -> u64 {
+        // SAFETY: the words above, which nothing changes.
+        CODE + unsafe { guest[self as usize] }
+    }
+}
+
+const CODE: u64 = RAM_BASE.0;
+// One page each.
+const TABLE: u64 = CODE + 0x4000;
+const DATA: u64 = CODE + 0x5000;
+/// For a kernel file.
+const KERNEL: u64 = CODE + 0x10_0000;
+
+#[derive(Default)]
+struct Rings(Mutex<Vec<(CpuId, ThreadId)>>, AtomicU64);
+impl Bell for Rings {
+    fn ring(&self, cpu: CpuId) {
+        if self.1.fetch_add(1, SeqCst) < 100 {
+            let here = thread::current().id();
+            self.0.lock().unwrap().push((cpu, here));
+        }
+    }
+}
+
+/// macOS lets a process have one machine at a time, and the tests share a process.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+struct Machine {
+    hvf: Arc<Hvf>,
+    facts: HostFacts,
+    rings: Arc<Rings>,
+    cpus: CpuCount,
+    _alone: MutexGuard<'static, ()>,
+}
+fn config(cpus: u32) -> VmConfig {
+    let cpus = CpuCount::new(cpus).unwrap();
+    VmConfig { cpus, ram: RAM }
+}
+fn create(cfg: &VmConfig) -> Result<(Hvf, HostFacts), CreateError> {
+    Hvf::create(cfg, (), Arc::new(Rings::default()))
+}
+impl Machine {
+    /// With the programs loaded. The guest sees the first GiB, where the interrupt controller is,
+    /// and the one that starts with RAM, each where it is.
+    fn new(cpus: u32) -> Machine {
+        let alone = alone();
+        let rings = Arc::new(Rings::default());
+        let (hvf, facts) = Hvf::create(&config(cpus), (), rings.clone()).unwrap();
+        let m = Machine {
+            hvf: Arc::new(hvf),
+            facts,
+            rings,
+            cpus: config(cpus).cpus,
+            _alone: alone,
+        };
+        // SAFETY: the two pages above.
+        let code =
+            unsafe { std::slice::from_raw_parts((&raw const guest).cast::<u8>(), GUEST_LEN) };
+        m.bytes(CODE, GUEST_LEN as u64).copy_from(code);
+        const DEVICE: u64 = 3 << 53 | 0x405;
+        const NORMAL: u64 = 0x701;
+        m.set(TABLE, DEVICE);
+        m.set(TABLE + (CODE >> 30) * 8, CODE | NORMAL);
+        m
+    }
+    fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
+        self.hvf.ram().bytes(Gpa(at), len).unwrap()
+    }
+    fn set(&self, at: u64, word: u64) {
+        self.bytes(at, 8).copy_from(&word.to_le_bytes());
+    }
+    fn get(&self, at: u64) -> u64 {
+        let mut word = [0; 8];
+        self.bytes(at, 8).copy_to(&mut word);
+        u64::from_le_bytes(word)
+    }
+    fn entry(&self, start: u64) -> EntryState {
+        let register = |register, value| RegisterValue {
+            register,
+            _pad: 0,
+            value,
+        };
+        EntryState {
+            pc: start,
+            record: DATA,
+            registers: vec![
+                register(arm64::MAIR_EL1, 0x00ff),
+                // 39 bits, 4 KiB pages, tables read through the caches, 36 physical bits.
+                register(arm64::TCR_EL1, 1 << 32 | 1 << 23 | 0x3500 | 25),
+                register(arm64::TTBR0_EL1, TABLE),
+                register(arm64::SCTLR_EL1, 0x30d5_1805), // translation and caches on
+            ],
+        }
+    }
+    /// For a machine with one CPU, on this thread.
+    fn bind(&self, start: u64) -> (HvfCpu, Sealed) {
+        let (roster, mut seats) = Roster::new(self.cpus);
+        let entry = self.entry(start);
+        let cpu = self.hvf.bind(seats.pop().unwrap(), &entry).unwrap();
+        (cpu, roster.all_bound().unwrap())
+    }
+    /// Runs every CPU on a thread of its own while `f` runs here. Each kick is counted, and the
+    /// last one ends it. Also returns how often each stopped.
+    fn while_running(&self, program: Program, f: impl FnOnce(&[AtomicU64])) {
+        let (roster, seats) = Roster::new(self.cpus);
+        let stops: Arc<Vec<AtomicU64>> = Arc::new(seats.iter().map(|_| 0.into()).collect());
+        let over = Arc::new(AtomicBool::new(false));
+        let entry = self.entry(program.start());
+        let (done, news) = channel::<()>();
+        for seat in seats {
+            let (vm, roster, entry) = (self.hvf.clone(), roster.clone(), entry.clone());
+            let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
+            thread::spawn(move || {
+                let _done = done;
+                run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                    assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+                    stops[id.0 as usize].fetch_add(1, SeqCst);
+                    if over.load(SeqCst) {
+                        Next::Leave
+                    } else {
+                        Next::Again
+                    }
+                });
+            });
+        }
+        drop(done);
+        f(&stops);
+        over.store(true, SeqCst);
+        (0..self.cpus.get()).for_each(|cpu| self.hvf.kick(CpuId(cpu)));
+        let end = news.recv_timeout(STUCK);
+        assert_eq!(end, Err(RecvTimeoutError::Disconnected));
+    }
+}
+/// Looks until it is so. It fails if that never happens.
+fn until(what: &str, so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !so() {
+        assert!(start.elapsed() < STUCK, "{what}");
+        std::hint::spin_loop();
+    }
+}
+/// A different short time on each call, up to 0.7 ms, so that rounds don't fall into step with the
+/// guest.
+fn pause(round: u64) {
+    let ticks = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50;
+    let start = now();
+    while now() - start < ticks {}
+}
+#[allow(deprecated, reason = "the replacement is one more crate, for one call")]
+fn now() -> u64 {
+    // SAFETY: always allowed.
+    unsafe { libc::mach_absolute_time() }
+}
+
+#[test]
+fn the_guest_rings_and_stops() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(Program::Halt.start());
+    let stop = cpu.run(&all);
+    assert!(
+        matches!(stop, Stop::Halted(HaltCode(0x0102_0304))),
+        "{stop:?}"
+    );
+    let here = thread::current().id();
+    assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
+    let RegisterFile(registers) = cpu.registers().unwrap();
+    let value = |n| registers.iter().find(|r| r.register == n).unwrap().value;
+    // X0, X1, X3 and X19.
+    let some = [0, 1, 3, 19].map(|n| value(arm64::X0 + n));
+    assert_eq!(some, [0x0102_0304, 0, 0, 0x1122_3344_5566_7788]);
+    assert_eq!(value(arm64::TTBR0_EL1), TABLE);
+    assert_eq!(value(arm64::FLAGS) & 0x3cf, arm64::START_FLAGS);
+    let program = Program::Halt.start()..=Program::Spin.start();
+    let pc = value(arm64::PC);
+    assert!(program.contains(&pc), "PC {pc:#x}");
+}
+
+#[test]
+fn a_kick_before_entry_runs_nothing() {
+    let m = Machine::new(1);
+    m.hvf.kick(CpuId(0));
+    let (mut cpu, all) = m.bind(Program::Spin.start());
+    assert!(matches!(cpu.run(&all), Stop::Kicked), "before `bind`");
+    for _ in 0..3 {
+        // Two merge, and none is left over.
+        m.hvf.kick(CpuId(0));
+        m.hvf.kick(CpuId(0));
+        assert!(matches!(cpu.run(&all), Stop::Kicked), "before `run`");
+        assert_eq!(m.get(DATA), 0, "the guest ran");
+    }
+    // Without a kick it does run, and stays in until the next one.
+    thread::scope(|s| {
+        s.spawn(|| {
+            until("the guest never ran", || m.get(DATA) > 1000);
+            m.hvf.kick(CpuId(0));
+        });
+        assert!(matches!(cpu.run(&all), Stop::Kicked));
+    });
+    assert!(m.get(DATA) > 1000);
+    // Nobody is there any more, and that is no error.
+    drop(cpu);
+    m.hvf.kick(CpuId(0));
+}
+
+/// Kicks every CPU at odd moments, and waits for each kick to arrive before the next.
+fn no_kick_is_lost(program: Program) {
+    let m = Machine::new(4);
+    m.while_running(program, |stops| {
+        for round in 1..=2000 {
+            for (cpu, stops) in stops.iter().enumerate() {
+                pause(round * 4 + cpu as u64);
+                let before = stops.load(SeqCst);
+                m.hvf.kick(CpuId(cpu as u32));
+                until("a kick was lost", || stops.load(SeqCst) > before);
+            }
+        }
+    });
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_works() {
+    no_kick_is_lost(Program::Spin);
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_rings() {
+    no_kick_is_lost(Program::Ring);
+}
+#[test]
+fn no_kick_is_lost_while_the_guest_sleeps() {
+    no_kick_is_lost(Program::Idle);
+}
+
+#[test]
+fn an_interrupt_wakes_a_sleeping_cpu() {
+    let m = Machine::new(4);
+    // Too early: nobody is there to take it, and that is no error.
+    m.hvf.interrupt(CpuId(0));
+    m.while_running(Program::Idle, |stops| {
+        let word = |cpu: usize| DATA + cpu as u64 * 8;
+        for cpu in 0..stops.len() {
+            until("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
+        }
+        for round in 1..=2000 {
+            for cpu in 0..stops.len() {
+                pause(round * 4 + cpu as u64);
+                let before = m.get(word(cpu));
+                m.hvf.interrupt(CpuId(cpu as u32));
+                until("an interrupt was lost", || m.get(word(cpu)) > before);
+            }
+        }
+        let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
+        assert_eq!(all, 0, "it left for the host");
+    });
+}
+
+/// 2 MiB with a function at the start, which puts 0x1234 into X2, and `word` at 0x1000.
+fn image(word: u64) -> (ImageFile, File) {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
+    let path = std::env::temp_dir().join(format!("carrick-hvf-{}", name.join("-")));
+    let mut bytes = vec![0; BLOCK as usize];
+    bytes[..8].copy_from_slice(&code(&[0xd282_4682, 0xd65f_03c0]));
+    bytes[0x1000..0x1008].copy_from_slice(&word.to_le_bytes());
+    let mut file = File::create_new(&path).unwrap();
+    file.write_all(&bytes).unwrap();
+    let files = [(); 2].map(|_| File::open(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let [mapped, kept] = files;
+    (ImageFile::open(mapped).unwrap(), kept)
+}
+fn code(instructions: &[u32]) -> Vec<u8> {
+    let bytes = instructions.iter().flat_map(|i| i.to_le_bytes());
+    bytes.collect()
+}
+
+#[test]
+fn a_mapped_image_runs_code_and_a_write_to_it_stops_the_machine() {
+    let m = Machine::new(1);
+    let (first, _) = image(1);
+    let (second, file) = image(0x5555_6666_7777_8888);
+    assert_eq!(m.hvf.map_image(first).unwrap(), m.facts.images_base);
+    let at = m.hvf.map_image(second).unwrap();
+    assert_eq!(at.0, m.facts.images_base.0 + BLOCK);
+
+    m.set(DATA, at.0);
+    let (mut cpu, all) = m.bind(Program::Image.start());
+    let Stop::Broken(BackendFault(why)) = cpu.run(&all) else {
+        panic!("the write was let through")
+    };
+    let place = format!("{:#x}", at.0 + 0x1000);
+    assert!(why.contains("wrote") && why.contains(&place), "{why}");
+    assert_eq!(m.get(DATA + 8), 0x5555_6666_7777_8888, "read");
+    assert_eq!(m.get(DATA + 16), 0x1234, "run");
+    assert_eq!(m.get(DATA + 24), 0, "it went on after the write");
+    let mut now = [0; 8];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut now, 0x1000).unwrap();
+    assert_eq!(u64::from_le_bytes(now), 0x5555_6666_7777_8888, "the file");
+}
+
+/// A kernel file with one segment.
+fn kernel(at: u64, text: &[u8]) -> KernelFile {
+    let note = KernelNote {
+        protocol: PROTOCOL,
+        machine: 183,
+        personalities: [PersonalityName::new("toy"); 4],
+        registers: [RegisterValue {
+            register: 0,
+            _pad: 0,
+            value: 0,
+        }; 12],
+    };
+    // SAFETY: plain numbers, without padding.
+    let note: [u8; size_of::<KernelNote>()] = unsafe { std::mem::transmute(note) };
+    let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+    elf.extend(code(&[183 << 16 | 2, 1, at as u32, (at >> 32) as u32]));
+    elf.extend(code(&[64, 0, 0, 0, 0, 56 << 16 | 64, 2, 0]));
+    let (first, notes) = (64 + 2 * 56, 20 + note.len());
+    for (kind, offset, len) in [(4, first, notes), (1, first + notes, text.len())] {
+        elf.extend(code(&[kind, 5]));
+        for n in [offset as u64, at, at, len as u64, len as u64, 4] {
+            elf.extend(n.to_le_bytes());
+        }
+    }
+    elf.extend(code(&[8, note.len() as u32, 1]));
+    elf.extend(b"carrick\0");
+    elf.extend(note);
+    elf.extend(text);
+    KernelFile::parse(&elf).unwrap()
+}
+
+/// Loading a kernel writes code through this process's data cache. The guest's CPU fetches from
+/// another one, which may still have what was there before.
+#[test]
+fn a_freshly_loaded_kernel_runs() {
+    let m = Machine::new(1);
+    // SAFETY: plain numbers.
+    let record: BootRecord = unsafe { std::mem::zeroed() };
+    let load = |n: u32| {
+        // mov x2, #n; str x2, [x0]; hvc #1; and back to the start.
+        let text = code(&[0xd280_0002 | n << 5, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]);
+        kernel(KERNEL, &text).load(m.hvf.ram(), record).unwrap()
+    };
+    let (mut cpu, all) = m.bind(load(1).pc);
+    for n in 1..=1000 {
+        load(n);
+        let stop = cpu.run(&all);
+        // Each kernel halts with the address of the data page as its code.
+        assert!(matches!(stop, Stop::Halted(_)), "{stop:?}");
+        assert_eq!(m.get(DATA), n as u64, "an old kernel ran");
+    }
+}
+
+#[test]
+fn guest_and_host_read_one_clock() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(Program::Clock.start());
+    let before = now();
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    let after = now();
+    let guest_time = m.get(DATA);
+    assert!((before..after).contains(&guest_time));
+
+    let (start, ticks) = (Instant::now(), now());
+    thread::sleep(Duration::from_millis(100));
+    let (ticks, time) = (now() - ticks, start.elapsed());
+    let ratio = ticks as f64 / time.as_secs_f64() / m.facts.counter_hz.get() as f64;
+    assert!((0.99..1.01).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn a_second_machine_is_refused_by_name() {
+    let m = Machine::new(1);
+    let second = create(&config(1)).err();
+    assert!(matches!(second, Some(CreateError::Busy)), "{second:?}");
+    // The first is none the worse for it, and makes room when it goes.
+    let (mut cpu, all) = m.bind(Program::Halt.start());
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    drop(cpu);
+    drop(m);
+    drop(Machine::new(1));
+}
+
+#[test]
+fn what_cannot_work_is_refused_at_once() {
+    let m = Machine::new(1);
+    assert!(m.facts.max_ram >= 32 << 30);
+    // A register that only another CPU's leaf knows.
+    let mut entry = m.entry(Program::Spin.start());
+    entry.registers[0].register = 0x7777;
+    let (_, mut seats) = Roster::new(m.cpus);
+    let Err(CpuError(why)) = m.hvf.bind(seats.pop().unwrap(), &entry) else {
+        panic!("it was accepted")
+    };
+    assert!(why.to_string().contains("0x7777"), "{why}");
+    drop(m);
+
+    let _alone = alone();
+    let huge = VmConfig {
+        ram: 1 << 52,
+        ..config(1)
+    };
+    let why = create(&huge).err();
+    assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
+}
