@@ -17,6 +17,8 @@ pub unsafe trait Platform: Sized + 'static {
     type Cell<T>: Slot<T>;
     type Lock: RawLock;
     /// What a CPU needs to run a thread again: its saved stack, and its place in a run queue.
+    /// A thread may be gone before [`Platform::queue`] returns while it still has `&Seat`, so
+    /// every field must be atomic or in an `UnsafeCell`.
     type Seat: Send + Sync;
 
     /// Leaves the thread's stack, and only then calls `park`. If that says yes, the thread sleeps
@@ -30,7 +32,7 @@ pub unsafe trait Platform: Sized + 'static {
         park: impl FnOnce() -> bool,
     );
     /// Puts a parked thread on a run queue. Once another CPU can run the thread it may end, and take
-    /// `seat` with it.
+    /// `seat` with it — even before this returns, while it still holds `&Seat`.
     ///
     /// # Safety
     /// Called exactly once for each `park` that said yes. No other call may use `seat` meanwhile.
@@ -43,6 +45,8 @@ pub unsafe trait Platform: Sized + 'static {
     /// `f` doesn't sleep, or the thread could go on with another CPU's list.
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
     /// This CPU's clock. A thread that moves to another CPU while it waits leaves the one it joined.
+    /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
+    /// on another CPU's clock names the wrong gate and stops the kernel.
     fn clock() -> &'static Timers<Self>;
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.

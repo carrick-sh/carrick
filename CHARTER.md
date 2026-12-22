@@ -62,6 +62,36 @@ commit.
     the host, so an edit on the host shows at the next one, even in a file that
     is already open. A page that a program has mapped may stay old. Only
     container images are cached.
+12. **At most twice as slow as Docker.** On KVM and on a Mac, a program takes at
+    most twice as long as it does on native Linux in Docker, on the same host.
+    Work counts, such as trips to the host for each call, are exact and block
+    every change. The comparison with Docker runs at the end of each slice, and
+    a slice that misses the target can't close. A shared host folder is compared
+    with the same folder shared into Docker.
+13. **Soft CPUs have a time limit instead.** They must finish the first proof,
+    the compile included, inside a limit that is set once there are
+    measurements.
+
+## How it is built
+
+A type or a test holds each of these. `docs/design/DESIGN.md` section 3 has them
+all.
+
+- **Numbers have types.** Every id, error code and address has its own, and so
+  has every size that isn't in bytes. Each type is defined once. What a program
+  sends becomes one at the door, and never travels on as a bare number.
+- **Bytes have types too.** Nobody slices or indexes into a byte field or a byte
+  array by hand, or reads a number at an offset they worked out themselves.
+  Every record, file header, message and buffer has one typed interface that
+  knows its layout, checks its bounds and gives back typed values.
+- **Kernel stacks are measured.** A test fails if any of them ever uses more
+  than 12 of its 16 KiB.
+- **Nothing is left behind.** After 2,000 rounds of a workload, such as a fork,
+  the kernel has exactly as much in use as after 1,000.
+- **Tools catch the bad habits that slip easily into Rust code:** numbers that
+  wrap or lose bits, hidden panics, swallowed cases, ignored results, unsafe
+  code without a reason. The tree has no findings, and a rule that mostly makes
+  noise is dropped.
 
 ## Known limits
 
@@ -99,4 +129,5 @@ straight after the proof.
 - If a slice needs a second owner, a shim or a retry, the design is wrong. Stop
   and fix the design.
 
-The old carrick stays on `main`, with one lane of work.
+The old carrick stays on `main`. Work on it stopped on 2026-12-22, until the owner
+says otherwise.

@@ -37,7 +37,8 @@ unsafe impl Platform for Fake {
         todo!()
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
-        todo!()
+        std::thread_local!(static LIST: DrainList = const { DrainList::new() });
+        LIST.with(f)
     }
     fn clock() -> &'static Timers<Fake> {
         todo!()
