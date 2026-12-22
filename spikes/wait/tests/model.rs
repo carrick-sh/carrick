@@ -1,9 +1,12 @@
 //! The real wait code under loom: every interleaving, and every value a relaxed load may return.
 //! `cargo test --test model` runs each scenario as designed, then each planted bug. Big scenarios
 //! are cut off at the number of forced switches in the table. `MODEL_FULL=1` removes the limit.
+#[macro_use]
+#[path = "support/atoms.rs"]
+mod atoms;
 use carrick_sync::level::{ObjectL, Top};
 use carrick_sync::*;
-use loom::sync::atomic::{AtomicU32, AtomicU64 as LoomU64};
+use loom::sync::atomic::AtomicU32;
 use loom::thread::{ThreadId, current, spawn};
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
@@ -14,9 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32 as Plain};
 // ---- the platform -------------------------------------------------------------------------------
 
 struct Loom;
-struct U64(LoomU64);
-struct Ptr<T>(loom::sync::atomic::AtomicPtr<T>);
-struct Mem<T>(loom::cell::UnsafeCell<T>);
 struct Lock(loom::sync::Mutex<()>);
 /// `saved` stands for the registers. A CPU that runs the thread reads them.
 struct Seat {
@@ -41,39 +41,10 @@ fn did(what: &str) -> bool {
     LOG.with(|l| l.borrow().contains(&(current().id(), what)))
 }
 
-impl AtomU64 for U64 {
-    fn new(v: u64) -> Self {
-        U64(LoomU64::new(v))
-    }
-    fn load(&self, o: Ordering) -> u64 {
-        self.0.load(o)
-    }
-    fn store(&self, v: u64, o: Ordering) {
-        self.0.store(v, o)
-    }
-    fn cas(&self, a: u64, b: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
-        self.0.compare_exchange(a, b, ok, err)
-    }
+macro_rules! through {
+    ($cell:expr, $f:expr) => { $cell.with_mut($f) };
 }
-impl<T> AtomPtr<T> for Ptr<T> {
-    fn new(v: *mut T) -> Self {
-        Ptr(loom::sync::atomic::AtomicPtr::new(v))
-    }
-    fn load(&self, o: Ordering) -> *mut T {
-        self.0.load(o)
-    }
-    fn store(&self, v: *mut T, o: Ordering) {
-        self.0.store(v, o)
-    }
-}
-impl<T> Slot<T> for Mem<T> {
-    fn new(v: T) -> Self {
-        Mem(loom::cell::UnsafeCell::new(v))
-    }
-    fn with<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        self.0.with_mut(f)
-    }
-}
+atoms!(loom::sync::atomic, loom::cell::UnsafeCell, through);
 impl RawLock for Lock {
     fn new() -> Self {
         Lock(loom::sync::Mutex::new(()))
@@ -89,7 +60,7 @@ impl Default for Seat {
     }
 }
 impl Platform for Loom {
-    type U64 = U64;
+    type U64 = Word;
     type Ptr<T> = Ptr<T>;
     type Cell<T> = Mem<T>;
     type Lock = Lock;

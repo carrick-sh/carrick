@@ -142,17 +142,19 @@ fn storm<const LATE: bool, const LINGER: u32, const BUG: u8>(time: Duration) -> 
 }
 
 const TIME: Duration = Duration::from_secs(15);
+/// Miri runs this too, slowly, to look for undefined behaviour.
+const ENOUGH: u64 = if cfg!(miri) { 1_000 } else { 1_000_000 };
 #[test]
 fn storm_as_designed() {
-    assert!(storm::<false, 0, 0>(TIME).unwrap() > 1_000_000)
+    assert!(storm::<false, 0, 0>(TIME).unwrap() > ENOUGH)
 }
 #[test]
 fn storm_queued_late() {
-    assert!(storm::<true, 0, 0>(TIME).unwrap() > 1_000_000)
+    assert!(storm::<true, 0, 0>(TIME).unwrap() > ENOUGH)
 }
 #[test]
 fn storm_lingering() {
-    assert!(storm::<true, 2000, 0>(TIME).unwrap() > 1_000_000)
+    assert!(storm::<true, 2000, 0>(TIME).unwrap() > ENOUGH)
 }
 /// Known answers: the storm must fail when the code is wrong.
 #[test]

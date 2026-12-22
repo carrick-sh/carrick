@@ -1,51 +1,21 @@
 //! The wait code on real threads. A guest thread is an OS thread, and its run queue is `unpark`.
+#[macro_use]
+#[path = "atoms.rs"]
+mod atoms;
 use carrick_sync::*;
-use std::cell::UnsafeCell;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::{self, Acquire, Release};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 
 /// `LATE`: queue granted threads after the lock opens. `LINGER`: how often to look at the word
 /// before leaving the CPU. `BUG`: a planted mistake.
 pub struct Os<const LATE: bool = false, const LINGER: u32 = 0, const AUDIT: bool = false, const BUG: u8 = 0>;
 
-pub struct Word(AtomicU64);
-impl AtomU64 for Word {
-    fn new(v: u64) -> Self {
-        Word(AtomicU64::new(v))
-    }
-    fn load(&self, o: Ordering) -> u64 {
-        self.0.load(o)
-    }
-    fn store(&self, v: u64, o: Ordering) {
-        self.0.store(v, o)
-    }
-    fn cas(&self, a: u64, b: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
-        self.0.compare_exchange(a, b, ok, err)
-    }
+macro_rules! through {
+    ($cell:expr, $f:expr) => { $f($cell.get()) };
 }
-pub struct Ptr<T>(AtomicPtr<T>);
-impl<T> AtomPtr<T> for Ptr<T> {
-    fn new(v: *mut T) -> Self {
-        Ptr(AtomicPtr::new(v))
-    }
-    fn load(&self, o: Ordering) -> *mut T {
-        self.0.load(o)
-    }
-    fn store(&self, v: *mut T, o: Ordering) {
-        self.0.store(v, o)
-    }
-}
-pub struct Mem<T>(UnsafeCell<T>);
-impl<T> Slot<T> for Mem<T> {
-    fn new(v: T) -> Self {
-        Mem(UnsafeCell::new(v))
-    }
-    fn with<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        f(self.0.get())
-    }
-}
+atoms!(std::sync::atomic, std::cell::UnsafeCell, through);
 pub struct Lock(SpinLock<Os>);
 impl RawLock for Lock {
     fn new() -> Self {
