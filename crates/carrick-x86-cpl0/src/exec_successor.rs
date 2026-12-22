@@ -339,10 +339,13 @@ mod tests {
     struct Machine<'a> {
         zone: &'a ZoneTables<ParkedContextWords>,
         accept: Cell<bool>,
+        refuse_settle: Cell<bool>,
         adopt_crossings: Cell<u32>,
         cancel_crossings: Cell<u32>,
         settles: Cell<u32>,
         parked: Cell<u32>,
+        /// The process root CR3 names; `None` on the maintenance root.
+        live: Cell<Option<RootGpa>>,
         admitted: Cell<Option<Mm>>,
         retired_context: Cell<Option<Mm>>,
         bind: Cell<Option<(u64, u64)>>,
@@ -381,11 +384,20 @@ mod tests {
             _: ReservationMm,
             _: carrick_el1_abi::ExecCommitEffects,
         ) -> Result<(), NativeProcessError> {
+            assert_eq!(
+                self.live.get(),
+                None,
+                "the carrier settles only on the maintenance root"
+            );
             self.settles.set(self.settles.get() + 1);
+            if self.refuse_settle.get() {
+                return Err(NativeProcessError::Quarantined);
+            }
             Ok(())
         }
         fn park_on_maintenance_root(&self) -> bool {
             self.parked.set(self.parked.get() + 1);
+            self.live.set(None);
             true
         }
         fn admit_context(&self, address: Mm) -> bool {
@@ -469,10 +481,12 @@ mod tests {
             Machine {
                 zone: self.zone(),
                 accept: Cell::new(accept),
+                refuse_settle: Cell::new(false),
                 adopt_crossings: Cell::new(0),
                 cancel_crossings: Cell::new(0),
                 settles: Cell::new(0),
                 parked: Cell::new(0),
+                live: Cell::new(Some(RootGpa::page_aligned(FrameGpa::new(0x6000)).unwrap())),
                 admitted: Cell::new(None),
                 retired_context: Cell::new(None),
                 space_retired: Cell::new(0),
@@ -615,11 +629,52 @@ mod tests {
         assert!(!fixture.zone().spaces.is_open(PREDECESSOR));
         assert_eq!(exec.machine.settles.get(), 1);
         assert_eq!(exec.machine.parked.get(), 1);
+        // The commit is complete only once this CPU runs the successor's
+        // space: a SIGKILL that raced the exec exits right after it, and an
+        // exit retires the space its CPU is on (#4358).
+        assert_eq!(exec.machine.live.get(), Some(adopted.address.root));
         assert_eq!(exec.machine.admitted.get(), Some(adopted.address));
         assert_eq!(exec.machine.retired_context.get(), Some(predecessor));
         // The predecessor's entry retired in ring: the drain crossed once,
         // so the carrier reclaims what waited on it (#3030).
         assert_eq!(exec.machine.space_retired.get(), 1);
+    }
+
+    /// The adoption was the point of no return, so an exec whose settle the
+    /// carrier refuses ends in its caller's exit. That exit retires the space
+    /// its CPU is on, which must be the successor's by then (#4358).
+    #[test]
+    fn a_refused_settle_leaves_the_cpu_on_the_successor() {
+        let fixture = Fixture::new();
+        let exec = fixture.exec(fixture.machine(true));
+        exec.machine.refuse_settle.set(true);
+        let slot = exec
+            .prepare_slot(ReservationMm::new(SUCCESSOR).unwrap())
+            .unwrap();
+        let manifest = sealed(slot.root_generation());
+        slot.prepare_adoption().unwrap();
+        let adopted = exec
+            .adopt(identity(), receipt(), &manifest, REPLACE, None)
+            .unwrap();
+        slot.commit();
+        let predecessor = AddressContext {
+            root: RootGpa::page_aligned(FrameGpa::new(0x6000)).unwrap(),
+            mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(PREDECESSOR).unwrap()),
+            generation: carrick_guest_arch::ContextGeneration::new(NonZeroU64::MIN),
+        };
+        assert!(
+            exec.finish(
+                carrick_el1_linux::native_process_runtime::NativeExecPredecessor::Owned(
+                    predecessor
+                ),
+                adopted.address,
+                carrick_el1_abi::ExecCommitEffects::COMPLETE,
+            )
+            .is_err()
+        );
+        assert_eq!(exec.machine.settles.get(), 1);
+        assert_eq!(fixture.zone().installed_space(fixture.slot), SUCCESSOR);
+        assert_eq!(exec.machine.live.get(), Some(adopted.address.root));
     }
 
     /// #2235: pre-admission exec import and post-admission boot insertion
