@@ -13,9 +13,10 @@
 
 #define HOST_INPUT 3
 
-/* dup(0) in a process holding only 0, 1 and 2. Nonzero: not HOST_INPUT. */
+/* dup3(0, HOST_INPUT, 0): the number is fixed even where the process inherited
+ * more descriptors than 0, 1 and 2. Nonzero: failed. */
 static int open_host_input(void) {
-    return sys1(23, 0) != HOST_INPUT;
+    return sys3(24, 0, HOST_INPUT, 0) != HOST_INPUT;
 }
 
 /* Return 0 once the kernel reports the root blocked in read(HOST_INPUT, ...),
