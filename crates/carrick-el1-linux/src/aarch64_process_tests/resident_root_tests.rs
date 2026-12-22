@@ -374,3 +374,101 @@ fn a_ring_owned_leaders_unmanaged_birth_is_refused_and_counted() {
     );
     assert_eq!(fixture.page.live(), 1, "nothing was born");
 }
+
+/// The ring's EL0 return boundary for the thread running on the seat: the
+/// production gate, admission and delivery of `arm_signal_user_return`.
+fn user_return(
+    fixture: &'static Fixture,
+    frame: &mut carrick_el1_abi::TrapFrame,
+) -> carrick_el1_abi::Action {
+    let current = fixture.zone.slot(fixture.slot).current().unwrap();
+    let identity = fixture.zone.record(current).identity();
+    // SAFETY: the native owner retains its lifecycle page and control slot.
+    let page = unsafe { &*(identity.lifecycle_page as *const ThreadLifecyclePage) };
+    // SAFETY: see above.
+    let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+    let mut service = fixture.process_service();
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut crate::sched::FakeCpu::default(), frame, &mut saved);
+    super::super::dispatch::arm_signal_user_return_entry(
+        BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        },
+        &fixture.task,
+        Aarch64EntryContext::saved(&saved),
+        fixture_ttbr0(fixture),
+        page,
+        control,
+        (frame.esr, frame.x[0]),
+        true,
+        &mut service,
+        |process| {
+            super::super::arm_signal::deliver_on_user_return_at(
+                &fixture.task,
+                control,
+                process,
+                frame,
+                |_, _| carrick_guest_arch::UserVa::new(0x7000),
+            )
+        },
+    )
+    .unwrap()
+}
+
+/// A default stop reaches a resident root like any ring-owned thread (#4258
+/// edge 2, on L7b.3b's owner): it parks in the ring on its registered record,
+/// and the seat stays the root's. A host-loaded leader would leave the stop
+/// pending for a host stop path that a native signal owner never reaches.
+#[test]
+fn a_default_stop_parks_the_resident_root_on_its_own_record() {
+    let fixture = slot_root();
+    super::publish_test_carrier_record(
+        fixture.zone,
+        carrick_core_abi::carrier_capabilities::ProcessFork::Native,
+    );
+    fixture.zone.spaces.set_idle_ttbr(0x30000);
+    let home = resident_root(fixture);
+    // SAFETY: the root runs on this slot; the test stands in for its vCPU.
+    unsafe {
+        *fixture.zone.record(home.id).ctx_mut() =
+            Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    }
+    let mut service = fixture.process_service();
+    let mut resume = fixture.process_service();
+    let mut cpu = crate::sched::FakeCpu::default();
+    let mut frame = svc_frame(0x40_0000);
+    frame.x[8] = 129;
+    // The caller stands in for an ancestor namespace, the only sender whose
+    // SIGSTOP Linux delivers to a namespace's init (pid_namespaces(7)).
+    frame.x[..2].copy_from_slice(&[fixture.leader.tid, 19]);
+    let _ = super::born_thread_entry_tests::call_on_slot(
+        fixture,
+        fixture.slot,
+        core::slice::from_ref(&fixture.task),
+        &mut service,
+        &mut resume,
+        &mut frame,
+        &mut cpu,
+    );
+    assert_eq!(frame.x[0], 0, "kill(getpid(), SIGSTOP)");
+    assert!(
+        fixture.control.job_stop().wants_checkpoint(),
+        "the ring's stop owner reaches the resident root"
+    );
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    let _ = fixture.task.linux.take_served_boundary();
+    let _ = user_return(fixture, &mut frame);
+    assert!(
+        matches!(fixture.zone.record(home.id).claim(), Claim::Parked { .. }),
+        "the stopped root parks in the ring: {:?}",
+        fixture.zone.record(home.id).claim()
+    );
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).retained_home(),
+        RetainedHome::Record(home)
+    );
+    assert_eq!(refusals(fixture), 0);
+}
