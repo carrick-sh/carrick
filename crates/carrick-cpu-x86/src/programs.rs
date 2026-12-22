@@ -156,24 +156,26 @@ pub fn fill_extra(extra: &mut Extra, mut value: impl FnMut() -> u64) {
     // The CPU says itself which control bits it has.
     X86::save_extra(extra);
     let mut state = *extra.vectors();
-    let mut put = |at: usize, bytes: &[u8]| state[at..at + bytes.len()].copy_from_slice(bytes);
     // How x87 rounds, all its registers in use, and which is the first.
     let round = value();
-    put(0, &(0x37f | round as u16 & 0xc00).to_le_bytes());
-    put(2, &((round >> 16) as u16 & 0x3800).to_le_bytes());
-    put(4, &[0xff]);
+    state.fcw = 0x37f | round as u16 & 0xc00;
+    state.fsw = (round >> 16) as u16 & 0x3800;
+    state.ftw = 0xff;
     // How the vector unit rounds, what it does with tiny numbers, and what has happened.
-    put(24, &(0x1f80 | (round >> 32) as u16 & 0xe07f).to_le_bytes());
+    state.mxcsr = u32::from(0x1f80u16 | (round >> 32) as u16 & 0xe07f);
     // x87's registers, of ten bytes each.
-    for n in 0..8 {
-        put(32 + 16 * n, &value().to_le_bytes());
-        put(40 + 16 * n, &(value() as u16).to_le_bytes());
+    for reg in &mut state.st {
+        reg.mantissa = value();
+        reg.exponent_sign = value() as u16;
     }
     // The lower halves of the vector registers, and the upper.
-    for at in (160..416).chain(576..832).step_by(8) {
-        put(at, &value().to_le_bytes());
+    for reg in &mut state.xmm {
+        *reg = [value(), value()];
     }
-    put(512, &[Extra::PARTS]);
+    for reg in &mut state.ymm_hi {
+        *reg = [value(), value()];
+    }
+    state.xstate_bv = u64::from(Extra::PARTS);
     extra.set_vectors(&state);
     (extra.fs_base, extra.gs_base) = (value() >> 17, value() >> 17);
     const SELECTORS: [u16; 4] = [0, 0x28, 0x2b, 0x33];

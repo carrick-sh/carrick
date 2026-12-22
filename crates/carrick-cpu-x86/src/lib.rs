@@ -20,7 +20,7 @@ mod trap;
 pub use cpu::{Flushing, Root, X86};
 pub use note::note;
 pub use pte::Pte;
-pub use regs::{Extra, Regs};
+pub use regs::{Extra, Regs, StReg, XSave};
 
 /// Where RAM starts, and the kernel file with it.
 const RAM: u64 = 4 << 30;
