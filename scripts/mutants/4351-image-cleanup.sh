@@ -83,9 +83,14 @@ mutant M14 "$entries" 'let pool = self.pool_blobs()?;
 mutant M15 "$entries" 'None | Some(FileType::Directory) => {}' \
     'None => {} Some(FileType::Directory) => files.push(name),' "$nested" "${image[@]}"
 mutant M16 "$commands" 'stopped = true;' '' a_refused_removal_runs_no_cleanup "${cli[@]}"
-mutant M17 "$lifecycle" 'Some(link @ NotRemovable::Link(_)) => link.to_string(),' \
-    'Some(NotRemovable::Link(_)) => "remove it with `carrick rmi <id>`.".into(),' \
+mutant M17 "$lifecycle" 'Some(refusal) => refusal.to_string(),' \
+    'Some(_) => "remove it with `carrick rmi <id>`.".into(),' \
     rmi_refuses_a_link_to_an_unmounted_disk "${cli[@]}"
-mutant M18 "$handlers" 'Err(e @ carrick_image::NotRemovable::Link(_)) => (409, error_json(&e.to_string())),' '' \
+mutant M18 "$handlers" 'Err(refusal) => (409,' 'Err(refusal) => (500,' \
     deleting_a_link_to_an_unmounted_disk_is_a_conflict "${api[@]}"
+inside=removing_an_image_keeps_the_damaged_entries_inside_it
+mutant M19 "$entries" 'if let Some(reason) = entry.not_removable {' \
+    'if let Some(reason) = entry.not_removable.filter(|_| false) {' "$inside" "${image[@]}"
+mutant M20 "$entries" 'if !names.next().is_none_or(is_platform) || names.next().is_some() {' \
+    'if false {' "$inside" "${image[@]}"
 exit "$status"

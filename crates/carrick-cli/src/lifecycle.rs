@@ -1314,10 +1314,10 @@ fn broken_image_advice(broken: &[carrick_image::BrokenEntry]) -> String {
     for entry in broken {
         let fix = match &entry.not_removable {
             None => "pull or load the image again, or remove it with `carrick rmi <id>`.".into(),
-            Some(link @ NotRemovable::Link(_)) => link.to_string(),
             Some(NotRemovable::Io(err)) => {
                 format!("make its directory accessible; `carrick rmi` fails with: {err}")
             }
+            Some(refusal) => refusal.to_string(),
         };
         fixes.entry(fix).or_default().push(&entry.id);
     }
