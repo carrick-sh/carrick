@@ -243,28 +243,32 @@ mod tests {
         ONE.lock().unwrap_or_else(|failed| failed.into_inner())
     }
 
+    fn write_code(ram: &carrick_machine::GuestRam, code: &[u8]) {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+        }
+        ram.bytes(RAM_BASE, code.len() as u64)
+            .unwrap()
+            .copy_from(code);
+        ram.wrote(RAM_BASE, code.len() as u64);
+        let (host, _) = ram.mapping();
+        // SAFETY: we just wrote `code.len()` bytes at the start of RAM.
+        unsafe { sys_icache_invalidate(host.as_ptr().cast(), code.len()) };
+    }
+
     /// Without `stop_listening` in `HvfCpu::drop`, kicking a dropped CPU calls `hv_vcpus_exit` on a
     /// handle that HVF may have handed to another CPU (on M4, `hv_vcpu_create` reuses 0, and
     /// `hv_vcpus_exit` on a destroyed CPU returns `HV_SUCCESS`).
     #[test]
     fn kick_to_a_dropped_cpu_does_not_hit_a_reused_handle() {
         let _alone = alone();
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
-        }
         let cpus = CpuCount::new(2).unwrap();
         let cfg = VmConfig { cpus, ram: 4 << 20 };
         let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
         let hvf = Arc::new(hvf);
         // `hvc #1`: with no stray kick, `hv_vcpu_run` returns `EXCEPTION`; a kick that reached
         // `cpu1` returns `CANCELED`.
-        hvf.ram()
-            .bytes(RAM_BASE, 4)
-            .unwrap()
-            .copy_from(&0xd400_0022u32.to_le_bytes());
-        let (host, _) = hvf.ram().mapping();
-        // SAFETY: we just wrote these 4 bytes at the start of RAM.
-        unsafe { sys_icache_invalidate(host.as_ptr().cast(), 4) };
+        write_code(hvf.ram(), &0xd400_0022u32.to_le_bytes());
         let entry = EntryState {
             pc: RAM_BASE.0,
             record: 0,
@@ -296,9 +300,6 @@ mod tests {
     #[test]
     fn exit_before_and_between_runs_is_kept() {
         let _alone = alone();
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
-        }
         let cpus = CpuCount::new(1).unwrap();
         let cfg = VmConfig { cpus, ram: 4 << 20 };
         let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
@@ -310,13 +311,7 @@ mod tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        hvf.ram()
-            .bytes(RAM_BASE, code.len() as u64)
-            .unwrap()
-            .copy_from(&code);
-        let (host, _) = hvf.ram().mapping();
-        // SAFETY: we just wrote these 16 bytes at the start of RAM.
-        unsafe { sys_icache_invalidate(host.as_ptr().cast(), code.len()) };
+        write_code(hvf.ram(), &code);
         let data = carrick_machine::Gpa(RAM_BASE.0 + 0x1000);
         let entry = EntryState {
             pc: RAM_BASE.0,
@@ -375,11 +370,7 @@ mod tests {
         let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
         let hvf = Arc::new(hvf);
         // `hvc #1`
-        hvf.ram()
-            .bytes(RAM_BASE, 4)
-            .unwrap()
-            .copy_from(&0xd400_0022u32.to_le_bytes());
-        hvf.ram().wrote(RAM_BASE, 4);
+        write_code(hvf.ram(), &0xd400_0022u32.to_le_bytes());
         let entry = EntryState {
             pc: RAM_BASE.0,
             record: 0,

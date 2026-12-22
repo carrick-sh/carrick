@@ -93,7 +93,7 @@ global_asm!(
     "mov w3, #0x80808080", // priority (SPIs 64..127)
     "add x5, x2, #0x440",
     "mov x6, #16",
-    "20: str w3, [x5]", // plain store: HVF cannot decode post-indexed MMIO writes
+    "20: str w3, [x5]", // plain store: a post-indexed store to the GIC stopped the machine on M4
     "add x5, x5, #4",
     "subs x6, x6, #1",
     "b.ne 20b",

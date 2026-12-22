@@ -37,6 +37,27 @@ fn ram_refuses_a_range_past_its_end() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn wrote_refuses_a_range_outside_ram() {
+    let ram = GuestRam::new(Gpa(BASE), 2 * BLOCK).unwrap();
+    let end = BASE + 2 * BLOCK;
+    for (at, len) in [(BASE, 2 * BLOCK), (end - 1, 1), (end, 0), (BASE, 0)] {
+        ram.wrote(Gpa(at), len);
+    }
+    for (at, len) in [
+        (BASE, 2 * BLOCK + 1),
+        (end - 1, 2),
+        (end, 1),
+        (end + 1, 0),
+        (BASE - 1, 1),
+        (BASE + 1, u64::MAX),
+    ] {
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ram.wrote(Gpa(at), len)));
+        assert!(hit.is_err(), "wrote({at:#x}, {len:#x}) did not panic");
+    }
+}
+
 #[test]
 fn ram_is_whole_aligned_blocks() {
     let ram = GuestRam::new(Gpa(BASE), 3 * BLOCK).unwrap();
