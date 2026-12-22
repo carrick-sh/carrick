@@ -8329,9 +8329,21 @@ mod tests {
         refused_preparation_read(4096, None);
     }
 
+    /// What stands between a read's first copy and its bytes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Contention {
+        /// The owner answers the preparation Busy.
+        Busy,
+        /// The page is prepared, then a host borrow holds the object.
+        ReadyThenHostBusy,
+        /// The page is prepared, then refuses the copy once more: a sibling's
+        /// fork write-protected it again in between (#4374).
+        ReadyThenProtectedAgain,
+    }
+
     /// One refused output, an owned yield, then the same operation completes.
     /// A Ready followed by host contention also requires a fresh preparation.
-    fn zero_progress_read_recovers(event: bool, ready_then_host_busy: bool) {
+    fn zero_progress_read_recovers(event: bool, contention: Contention) {
         use carrick_core::mm::transaction::{CopyoutPreparation, CopyoutRequest};
         use carrick_sched_core::object_wait::OperationToken;
         let mut w = world();
@@ -8367,7 +8379,7 @@ mod tests {
             object: IpcObjectHandle,
             request: Option<CopyoutRequest>,
             held: Option<carrick_el1_abi::ipc::IpcObjectGuard<'a>>,
-            ready_then_host_busy: bool,
+            contention: Contention,
             allowed: bool,
             preparations: usize,
             yields: usize,
@@ -8396,21 +8408,23 @@ mod tests {
             ) -> CopyoutPreparation {
                 assert!(self.region.lock_holder(self.object).is_none());
                 self.preparations += 1;
-                if self.ready_then_host_busy {
-                    match self.preparations {
-                        1 => self.held = Some(self.region.lock(self.object, &HostWait).unwrap()),
-                        2 => self.allowed = true,
-                        _ => panic!("preparation repeated without a new dependency"),
-                    }
-                    CopyoutPreparation::Ready(operation)
-                } else {
+                if self.contention == Contention::Busy {
                     assert_eq!(self.preparations, 1);
-                    crate::native_process_runtime::host_test_support::prepare_copyout_with_error(
+                    return crate::native_process_runtime::host_test_support::prepare_copyout_with_error(
                         request,
                         operation,
                         crate::native_process_runtime::NativeProcessError::Busy,
-                    )
+                    );
                 }
+                match self.preparations {
+                    1 if self.contention == Contention::ReadyThenHostBusy => {
+                        self.held = Some(self.region.lock(self.object, &HostWait).unwrap());
+                    }
+                    1 => {}
+                    2 => self.allowed = true,
+                    _ => panic!("preparation repeated without a new dependency"),
+                }
+                CopyoutPreparation::Ready(operation)
             }
             fn yield_owned_operation(
                 &mut self,
@@ -8430,7 +8444,7 @@ mod tests {
                     assert_eq!(guard.pipe().unwrap().unread_bytes(), 8192);
                 }
                 drop(guard);
-                self.allowed = !self.ready_then_host_busy;
+                self.allowed = self.contention != Contention::ReadyThenHostBusy;
                 carrick_core::mm::transaction::OwnedOperationYield::Ready(
                     to_sched_token(token).unwrap(),
                 )
@@ -8446,7 +8460,7 @@ mod tests {
                 object,
                 request: None,
                 held: None,
-                ready_then_host_busy,
+                contention,
                 allowed: false,
                 preparations: 0,
                 yields: 0,
@@ -8476,8 +8490,13 @@ mod tests {
                 .0,
                 RETURNED
             );
-            assert_eq!(user.yields, 1);
-            assert_eq!(user.preparations, if ready_then_host_busy { 2 } else { 1 });
+            // How a second refusal gets its fresh attempt is the owner's
+            // choice; that the read then completes is not.
+            if contention != Contention::ReadyThenProtectedAgain {
+                assert_eq!(user.yields, 1);
+                let host_busy = contention == Contention::ReadyThenHostBusy;
+                assert_eq!(user.preparations, if host_busy { 2 } else { 1 });
+            }
         }
         assert_eq!(frame.x[0], bytes.len() as u64);
         assert_eq!(w.mem.read(MM, 0x20000, bytes.len()), bytes);
@@ -8553,7 +8572,7 @@ mod tests {
             preparation_child(
                 "ipc::tests::serial_host::native_pipe_zero_progress_busy_yields_then_delivers_all_bytes",
                 false,
-                || zero_progress_read_recovers(false, false),
+                || zero_progress_read_recovers(false, Contention::Busy),
             );
         }
         #[test]
@@ -8561,7 +8580,7 @@ mod tests {
             preparation_child(
                 "ipc::tests::serial_host::native_eventfd_zero_progress_busy_yields_then_delivers_counter",
                 false,
-                || zero_progress_read_recovers(true, false),
+                || zero_progress_read_recovers(true, Contention::Busy),
             );
         }
         #[test]
@@ -8569,7 +8588,17 @@ mod tests {
             preparation_child(
                 "ipc::tests::serial_host::native_copyout_host_yield_clears_the_ready_progress_guard",
                 false,
-                || zero_progress_read_recovers(false, true),
+                || zero_progress_read_recovers(false, Contention::ReadyThenHostBusy),
+            );
+        }
+        /// #4374: two threads, one reading and one forking, reach this
+        /// ordinarily, so it cannot end the run.
+        #[test]
+        fn native_pipe_page_protected_again_after_its_preparation_still_delivers() {
+            preparation_child(
+                "ipc::tests::serial_host::native_pipe_page_protected_again_after_its_preparation_still_delivers",
+                false,
+                || zero_progress_read_recovers(false, Contention::ReadyThenProtectedAgain),
             );
         }
         #[test]
