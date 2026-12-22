@@ -1,0 +1,390 @@
+//! The bare guest: no kernel, only what each measurement needs. Everything
+//! here is neutral; `arch` holds the instructions that differ.
+#![no_std]
+#![no_main]
+
+#[path = "../src/abi.rs"]
+mod abi;
+#[cfg_attr(target_arch = "x86_64", path = "x86.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "arm.rs")]
+mod arch;
+
+use abi::*;
+use arch::now;
+use core::sync::atomic::{AtomicU64, Ordering::*};
+
+pub enum Irq {
+    Host,
+    Peer,
+    Flush,
+    Alarm,
+}
+
+pub fn shared() -> &'static Shared {
+    // SAFETY: the host maps and zeroes this for the machine's life.
+    unsafe { &*(SHARED as *const Shared) }
+}
+fn word(address: u64) -> &'static AtomicU64 {
+    // SAFETY: callers pass aligned addresses inside mapped guest memory.
+    unsafe { &*(address as *const AtomicU64) }
+}
+fn add(counter: &AtomicU64) {
+    counter.store(counter.load(Relaxed) + 1, Release);
+}
+
+/// Every interrupt lands here with interrupts off.
+pub fn on_irq(kind: Irq) {
+    let c = arch::me();
+    match kind {
+        Irq::Host => {
+            let since = c.idle_since.load(Relaxed);
+            let us = shared().ticks_per_us.load(Relaxed);
+            let place = match now().wrapping_sub(since) {
+                _ if since == 0 => 0,
+                waited if waited < us => 1,
+                waited if waited < 5 * us => 2,
+                _ => 3,
+            };
+            add(&c.landed[place]);
+            add(&c.taken);
+        }
+        Irq::Peer => add(&c.peer_irqs),
+        Irq::Flush => flush_here(c),
+        Irq::Alarm => c.alarm.store(now(), Release),
+    }
+}
+
+/// A fault: the flush test expects them on its window; any other is fatal.
+pub fn on_fault(vector: u64, code: u64, pc: u64, address: u64) {
+    let c = arch::me();
+    if address & !0xfff == WINDOW {
+        return add(&c.window_faults);
+    }
+    for (slot, value) in c.out.iter().zip([vector, code, pc, address]) {
+        slot.store(value, Relaxed);
+    }
+    arch::host(CALL_CRASH);
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {
+        on_fault(999, 0, 0, 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.start")]
+pub extern "C" fn start(id: u64) -> ! {
+    let c = &shared().cpu[id as usize];
+    arch::init(c);
+    loop {
+        arch::host(CALL_DONE);
+        let a: [u64; 6] = core::array::from_fn(|i| c.arg[i].load(Acquire));
+        let mut t = Test { c, rng: now() | 1, samples: 0 };
+        match c.cmd.load(Acquire) {
+            CMD_EXITS => t.exits(a[0], a[1]),
+            CMD_WAKE => t.wake(a[0], a[1] != 0),
+            CMD_REQUEST => t.request(a[0], a[1], a[2] != 0, a[3]),
+            CMD_RING => t.ring(a[0], a[1], a[2], a[3] != 0),
+            CMD_FLUSH => t.flush(a[0], a[1], a[2], a[3]),
+            CMD_TARGET => t.flush_target(a[0], a[1]),
+            CMD_ALARM => t.alarm(a[0], a[1]),
+            CMD_TOUCH => t.touch(a[0], a[1], a[2], a[3], a[4], a[5] != 0),
+            CMD_CHURN => t.churn(a[0], a[1], a[2], a[3], a[4]),
+            CMD_CLOCK => c.out[0].store(now(), Release),
+            _ => on_fault(998, 0, 0, 0),
+        }
+    }
+}
+
+struct Test {
+    c: &'static Slot,
+    rng: u64,
+    samples: u64,
+}
+
+fn spin(ticks: u64) {
+    let from = now();
+    while now().wrapping_sub(from) < ticks {
+        core::hint::spin_loop();
+    }
+}
+fn stopped() -> bool {
+    shared().stop.load(Relaxed) != 0
+}
+
+impl Test {
+    fn random(&mut self, below: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        if below == 0 { 0 } else { self.rng % below }
+    }
+    fn sample(&mut self, ticks: u64) {
+        if self.samples < SAMPLE_MAX {
+            word(SAMPLES + (self.c.id * SAMPLE_MAX + self.samples) * 8).store(ticks, Relaxed);
+            self.samples += 1;
+        }
+        self.c.out[7].store(self.samples, Release);
+    }
+
+    fn exits(&mut self, n: u64, kind: u64) {
+        for _ in 0..n {
+            let from = now();
+            if kind == 0 { arch::host(CALL_NOP) } else { arch::kernel_exit() }
+            self.sample(now() - from);
+        }
+    }
+
+    /// Row 1. Work for a random time, answer what the host published, or idle.
+    /// `broken` leaves interrupts on between the check and the idle
+    /// instruction, which is the classic way to lose a wake.
+    fn wake(&mut self, busy: u64, broken: bool) {
+        let c = self.c;
+        let mut seen = 0;
+        while !stopped() {
+            let ticks = self.random(busy);
+            spin(ticks);
+            let want = c.want.load(Acquire);
+            if want != seen {
+                seen = want;
+                c.seen.store(seen, Release);
+                continue;
+            }
+            let nothing = || c.want.load(SeqCst) == seen && !stopped();
+            arch::idle_while(c, nothing, broken);
+        }
+    }
+
+    /// Row 2. Post a request, ring the bell, wait for the service thread.
+    fn request(&mut self, n: u64, bell: u64, idle: bool, think: u64) {
+        let c = self.c;
+        for i in 1..=n {
+            let ticks = think + self.random(think);
+            spin(ticks);
+            let from = now();
+            c.post.store(i, SeqCst);
+            match bell {
+                0 => {} // the service thread is watching the word
+                1 => arch::host(CALL_BELL),
+                _ => arch::kernel_bell(),
+            }
+            while c.done.load(Acquire) != i {
+                if idle {
+                    arch::idle_while(c, || c.done.load(SeqCst) != i, false);
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            let end = now();
+            self.sample(end - from);
+            // The way there; the way back is the rest.
+            word(SAMPLES + ((c.id + 1) * SAMPLE_MAX + i - 1) * 8)
+                .store(c.picked_up.load(Relaxed).wrapping_sub(from), Relaxed);
+        }
+    }
+
+    /// Row 3. Pass a token round a ring of CPUs; the starter times each lap.
+    fn ring(&mut self, n: u64, next: u64, mode: u64, starts: bool) {
+        let (c, to) = (self.c, &shared().cpu[next as usize]);
+        let before = c.peer_irqs.load(Relaxed);
+        let arrived = |i| match mode {
+            RING_RUNNING => c.peer_irqs.load(Acquire) - before == i,
+            _ => c.token.load(SeqCst) == i,
+        };
+        let wait = |i| {
+            while !arrived(i) {
+                if mode == RING_SLEEP {
+                    c.sleeping.store(1, SeqCst);
+                    arch::idle_while(c, || !arrived(i), false);
+                    c.sleeping.store(0, Relaxed);
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let pass = |i| {
+            to.token.store(i, SeqCst);
+            if mode == RING_RUNNING || (mode == RING_SLEEP && to.sleeping.load(SeqCst) != 0) {
+                arch::interrupt(next, Irq::Peer);
+            }
+        };
+        shared().ready.fetch_add(1, SeqCst);
+        while shared().stop.load(Acquire) == 0 {} // all start together
+        for i in 1..=n {
+            if starts {
+                let from = now();
+                pass(i);
+                wait(i);
+                self.sample(now() - from);
+            } else {
+                wait(i);
+                pass(i);
+            }
+        }
+    }
+
+    /// Row 4, the CPU that changes the map: unmap, flush everyone (timed),
+    /// and only then put the new frame there.
+    fn flush(&mut self, n: u64, how: u64, cpus: u64, gap: u64) {
+        let s = shared();
+        let others = || s.cpu[..cpus as usize].iter().filter(|o| o.id != self.c.id);
+        while s.ready.load(Acquire) != cpus - 1 {}
+        for g in 1..=n {
+            let frame = FRAMES + (g & 1) * 4096;
+            word(frame).store(g, Relaxed);
+            word(WINDOW_PTE).store(0, SeqCst);
+            let from = now();
+            s.flush_want.store(g, SeqCst);
+            match how {
+                HOW_ALL => arch::interrupt_others(Irq::Flush),
+                HOW_EACH => others().for_each(|o| arch::interrupt(o.id, Irq::Flush)),
+                HOW_NMI => arch::nmi_others(),
+                HOW_HARDWARE => arch::flush_everywhere(WINDOW),
+                _ => {}
+            }
+            arch::flush_local(WINDOW);
+            if how <= HOW_WORD {
+                for o in others() {
+                    while o.flushed.load(Acquire) != g {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            let took = now() - from;
+            arch::map_page(word(WINDOW_PTE), frame);
+            s.published.store(g, SeqCst);
+            self.sample(took);
+            let ticks = gap + self.random(gap);
+            spin(ticks);
+        }
+        s.stop.store(1, SeqCst);
+        others().for_each(|o| arch::interrupt(o.id, Irq::Peer));
+    }
+
+    fn flush_target(&mut self, mode: u64, section: u64) {
+        let c = self.c;
+        c.out[0].store(0, Relaxed);
+        c.out[1].store(0, Relaxed);
+        shared().ready.fetch_add(1, SeqCst);
+        while !stopped() {
+            match mode {
+                AT_USER => arch::enter_user(c),
+                AT_KERNEL_ON => look(c),
+                AT_KERNEL_OFF => {
+                    arch::irqs_off();
+                    let from = now();
+                    while now().wrapping_sub(from) < section {
+                        look(c);
+                    }
+                    arch::irqs_on();
+                }
+                AT_KERNEL_POLL => {
+                    arch::irqs_off();
+                    look(c);
+                    if shared().flush_want.load(Acquire) != c.flushed.load(Relaxed) {
+                        flush_here(c);
+                    }
+                }
+                _ => {
+                    look(c);
+                    arch::idle_while(c, || !stopped(), false);
+                }
+            }
+        }
+        arch::irqs_on();
+    }
+
+    /// Set the CPU's own timer, idle, and record how late it fired.
+    fn alarm(&mut self, n: u64, longest: u64) {
+        let c = self.c;
+        let mut early = 0;
+        for _ in 0..n {
+            let ticks = longest / 8 + self.random(longest * 7 / 8);
+            c.alarm.store(0, Relaxed);
+            let due = now() + ticks;
+            arch::set_alarm(due);
+            while c.alarm.load(Acquire) == 0 {
+                arch::idle_while(c, || c.alarm.load(SeqCst) == 0, false);
+            }
+            let fired = c.alarm.load(Relaxed);
+            early += (fired < due) as u64;
+            self.sample(fired.saturating_sub(due));
+        }
+        c.out[0].store(early, Release);
+    }
+
+    /// Row 5. Write one word every `step` bytes of each selected 2 MiB block,
+    /// timing the block; then, untimed, check the rest of the block is zero.
+    fn touch(&mut self, base: u64, len: u64, step: u64, tag: u64, parity: u64, fresh: bool) {
+        let mut bad = 0;
+        for block in blocks(base, len, parity) {
+            let from = now();
+            for page in (block..block + BLOCK).step_by(step as usize) {
+                bad += (fresh && word(page).load(Relaxed) != 0) as u64;
+                word(page).store(page ^ tag, Relaxed);
+            }
+            self.sample(now() - from);
+            if fresh && step <= 4096 {
+                for at in (block..block + BLOCK).step_by(8) {
+                    bad += (at & 0xfff != 0 && word(at).load(Relaxed) != 0) as u64;
+                }
+            }
+        }
+        self.c.out[0].store(bad, Release);
+    }
+
+    /// Verify the selected blocks, again and again until stopped (at least
+    /// once), recording the longest any one block took: that is the stall.
+    fn churn(&mut self, base: u64, len: u64, step: u64, tag: u64, parity: u64) {
+        let (mut bad, mut worst, mut passes) = (0, 0, 0);
+        while passes == 0 || !stopped() {
+            for block in blocks(base, len, parity) {
+                let from = now();
+                for page in (block..block + BLOCK).step_by(step as usize) {
+                    bad += (word(page).load(Relaxed) != page ^ tag) as u64;
+                    word(page).store(page ^ tag, Relaxed);
+                }
+                worst = u64::max(worst, now() - from);
+            }
+            passes += 1;
+        }
+        for (slot, value) in self.c.out.iter().zip([bad, worst, passes]) {
+            slot.store(value, Release);
+        }
+    }
+}
+
+/// Parity 0 or 1 selects every other 2 MiB block; 2 selects all of them.
+fn blocks(base: u64, len: u64, parity: u64) -> impl Iterator<Item = u64> {
+    let all = (base..base + len).step_by(BLOCK as usize);
+    all.filter(move |b| parity == 2 || (b / BLOCK) & 1 == parity)
+}
+
+fn flush_here(c: &Slot) {
+    let want = shared().flush_want.load(Acquire);
+    arch::flush_local(WINDOW);
+    c.flushed.store(want, Release);
+}
+
+/// Read the window. A value older than one already published before the read
+/// came through a stale translation. Runs in user mode too.
+#[inline(always)]
+fn look(c: &Slot) {
+    let newest = shared().published.load(Acquire);
+    if newest != 0 {
+        let value = word(WINDOW).load(Acquire);
+        if value < newest {
+            add(&c.out[1]);
+        }
+        c.out[0].store(value, Relaxed);
+    }
+}
+
+pub extern "C" fn user_main(c: &Slot) -> ! {
+    while !stopped() {
+        look(c);
+    }
+    arch::leave_user()
+}
