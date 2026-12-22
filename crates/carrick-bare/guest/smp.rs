@@ -26,6 +26,7 @@ pub fn wake_reaches_target(cx: &mut Cx) {
         }
         WAKE_ROUND.store(rounds + 1, Release);
     } else {
+        cx.bump_done();
         let mut last = 0;
         loop {
             let now = WAKE_ROUND.load(Acquire);
@@ -62,6 +63,7 @@ pub fn idle_never_misses_wake(cx: &mut Cx) {
         }
         IDLE_DONE.store(1, Release);
     } else {
+        cx.bump_done();
         while IDLE_DONE.load(Acquire) == 0 {
             cx.spin(64);
             A::wake(FIRST);
@@ -154,7 +156,14 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             while FLUSH_EPOCH.load(Acquire) < round {
                 let _ = A::user_u32(user(FLUSH_VA), UserOp::Load);
             }
-            let got = A::user_u32(user(FLUSH_VA), UserOp::Load).expect("page is mapped");
+            // A reader whose table walk has not yet observed the new mapping retries, and still
+            // compares what it reads so a stale translation fails.
+            let got = loop {
+                if let Ok(got) = A::user_u32(user(FLUSH_VA), UserOp::Load) {
+                    break got;
+                }
+                core::hint::spin_loop();
+            };
             assert_eq!(got, round as u32, "stale translation on round {round}");
             cx.record_done(round as u32);
             FLUSH_ACK.fetch_add(1, AcqRel);

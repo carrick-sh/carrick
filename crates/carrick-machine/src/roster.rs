@@ -67,7 +67,7 @@ impl Roster {
         }
         self.changed.notify_all();
     }
-    /// The first CPU that couldn't be made, and why. It answers once.
+    /// The first CPU that couldn't be made, or panicked while running, and why. It answers once.
     pub fn failure(&self) -> Option<(CpuId, CpuError)> {
         self.now().failed.take()
     }
@@ -76,10 +76,18 @@ impl Roster {
         self.leave();
         self.wait(self.now(), |now| now.left < self.cpus.get());
     }
-    fn end_on_panic(&self) {
-        self.now().panicked = true;
+    fn end_on_panic(&self, id: CpuId) {
+        let mut now = self.now();
+        if !now.panicked {
+            now.panicked = true;
+            if now.failed.is_none() {
+                now.failed = Some((id, CpuError(io::Error::other("its thread panicked"))));
+            }
+        }
     }
-    fn is_panicked(&self) -> bool {
+    /// True once any CPU thread has panicked while running. Safe to ask from any thread, any
+    /// number of times.
+    pub fn is_panicked(&self) -> bool {
         self.now().panicked
     }
     fn leave(&self) {
@@ -133,9 +141,13 @@ pub enum Next {
 }
 
 /// A CPU thread's whole life. `on_stop` decides everything. A panic while binding aborts the
-/// start; a panic while running ends the machine on every backend (kicking every other CPU), waits
-/// until all CPUs have left before destroying any CPU (so no backend destroys a vCPU while peers
-/// run), and then resumes the panic on this thread.
+/// start; a panic while running records the CPU in [`Roster::failure`], sets the panicked flag,
+/// kicks every other CPU, waits until all CPUs have left before destroying any CPU (so no backend
+/// destroys a vCPU while peers run), and then resumes the panic on this thread.
+///
+/// Once another CPU has panicked, `Stop::Kicked` leaves without calling `on_stop`; every other
+/// stop is passed to `on_stop` once before leaving. Do not hold a CPU inside `on_stop` without
+/// checking [`Roster::is_panicked`], or the panicking thread waits for it.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -160,21 +172,22 @@ pub fn run_cpu<B: Backend>(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         loop {
             let stop = cpu.run(&sealed);
-            if roster.is_panicked() {
+            let panicked = roster.is_panicked();
+            if panicked && matches!(stop, Stop::Kicked) {
                 break;
             }
-            if on_stop(id, stop) != Next::Again {
+            if on_stop(id, stop) != Next::Again || panicked {
                 break;
             }
         }
     }));
     if outcome.is_err() {
-        roster.end_on_panic();
+        roster.end_on_panic(id);
         for other in (0..roster.cpus.get()).filter(|&other| other != id.0) {
-            vm.kick(CpuId(other));
+            let _ = catch_unwind(AssertUnwindSafe(|| vm.kick(CpuId(other))));
         }
     }
-    place.running = false;
+    drop(place);
     roster.all_left(sealed);
     drop(cpu);
     if let Err(payload) = outcome {

@@ -1,34 +1,23 @@
-//! What the host and the bare guest agree on.
-#![no_std]
+//! What the host and the bare guest agree on, and the host's side of a test.
+#![cfg_attr(target_os = "none", no_std)]
 #![deny(clippy::todo)]
 use carrick_wire::{Atomics, MAX_CPUS};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::*;
+
 /// In the first free page of RAM. The host asks for one test from [`TESTS`], and each
 /// participating CPU records completed rounds in `done[cpu]` (with summary counts in `out`).
 ///
-/// | Test | Minimum CPUs | Expected halt | `done[cpu]` |
-/// |---|---|---|---|
-/// | `user_registers_survive_a_trap` | 1 | `DONE` | CPU 0: `>= rounds` interrupted; peers: `>= 1` wakes sent |
-/// | `kernel_switch_keeps_registers` | 1 | `DONE` | each CPU: switches completed (`out[0]` total `>= rounds`) |
-/// | `copy_stops_at_a_hole` | 1 | `DONE` | every CPU: `rounds` |
-/// | `a_forged_frame_cannot_raise_privilege` | 1 | `DONE` | every CPU: `rounds` |
-/// | `stack_overflow_is_caught` | 1 | `FATAL` (intentional) | CPU 0: `rounds`; crash `"a kernel stack overflowed"`, `out[1]` = `stack.lowest()` |
-/// | `user_access_before_any_space_is_refused` | 1 | `DONE` | every CPU: `rounds` |
-/// | `null_write_before_any_space_faults` | 1 | `FATAL` (intentional) | CPU 0: `rounds`; crash `"a fault in the kernel"` at address `0` |
-/// | `concurrent_map_stack_loses_no_table` | 2 | `DONE` | every CPU: `rounds` |
-/// | `wake_reaches_the_target` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
-/// | `idle_never_misses_a_wake` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
-/// | `flush_never_late` | 2 | `DONE` | every CPU: `rounds` |
-/// | `control_flush_without_flush` | 2 | `FATAL` (intentional) | written until panic (`words` non-empty, no crash record) |
-/// | `space_switch_drops_old_mapping` | 1 | `DONE` | every CPU: `rounds` |
-/// | `rewritten_code_runs_new` | 1 | `DONE` | every CPU: `rounds` |
-/// | `control_code_without_publish` | 1 | `FATAL` (on non-coherent icache) | written until panic (`words` non-empty, no crash record) |
+/// The expected halt and counting rule for each test live beside its name in [`TESTS`].
 #[repr(C)]
 pub struct Shared {
     /// A place in [`TESTS`].
     pub test: AtomicU32,
-    /// How often to repeat it. Each test says what counts as once.
+    /// How often to repeat it. Each test's rule in [`TESTS`] says what counts as once.
     pub rounds: AtomicU32,
     /// What it wants to report.
     pub out: [AtomicU64; 8],
@@ -42,21 +31,95 @@ const _: () = assert!(size_of::<Shared>() == 8 + 64 + 4 * MAX_CPUS + 4 + 500);
 // SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
 
-/// Every test, in the guest's order.
-pub const TESTS: &[&str] = &[
-    "user_registers_survive_a_trap",
-    "kernel_switch_keeps_registers",
-    "copy_stops_at_a_hole",
-    "a_forged_frame_cannot_raise_privilege",
-    "stack_overflow_is_caught",
-    "user_access_before_any_space_is_refused",
-    "null_write_before_any_space_faults",
-    "concurrent_map_stack_loses_no_table",
-    "wake_reaches_the_target",
-    "idle_never_misses_a_wake",
-    "flush_never_late",
-    "control_flush_without_flush",
-    "space_switch_drops_old_mapping",
-    "rewritten_code_runs_new",
-    "control_code_without_publish",
+/// How `passes` verifies completed rounds for a test that expects `HaltCode::DONE`.
+/// Every CPU must also report `done[cpu] > 0`, with no exceptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountRule {
+    /// Every CPU completes at least `rounds` in `done[cpu]`.
+    EachCpu,
+    /// CPU 0 completes at least `rounds` in `done[0]`; helpers count at least once in `done[cpu]`.
+    FirstCpu,
+    /// All CPUs share one pot whose total is in `out[0]` (`>= rounds`); every CPU counts at least
+    /// once in `done[cpu]`.
+    TotalInOut0,
+}
+
+/// What a test in [`TESTS`] is expected to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestRule {
+    /// Halts with `DONE`, no words, no crash records, and satisfies the [`CountRule`].
+    Done(CountRule),
+    /// Intentionally halts with `FATAL`.
+    Fatal,
+}
+
+/// One entry in [`TESTS`]: its name and the rule it must meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestSpec {
+    pub name: &'static str,
+    pub rule: TestRule,
+}
+
+/// Every test, in the guest's order, with its rule beside its name.
+pub const TESTS: &[TestSpec] = &[
+    TestSpec {
+        name: "user_registers_survive_a_trap",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "kernel_switch_keeps_registers",
+        rule: TestRule::Done(CountRule::TotalInOut0),
+    },
+    TestSpec {
+        name: "copy_stops_at_a_hole",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "a_forged_frame_cannot_raise_privilege",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "stack_overflow_is_caught",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "user_access_before_any_space_is_refused",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "null_write_before_any_space_faults",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "concurrent_map_stack_loses_no_table",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "wake_reaches_the_target",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "idle_never_misses_a_wake",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "flush_never_late",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_flush_without_flush",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "space_switch_drops_old_mapping",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "rewritten_code_runs_new",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_code_without_publish",
+        rule: TestRule::Fatal,
+    },
 ];

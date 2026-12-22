@@ -66,6 +66,8 @@ impl KernelFile {
         for s in &self.segments {
             ram.bytes(s.at, s.len)?;
             write(ram, s.at, &s.bytes)?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            forget_old_code(ram, s.at, s.bytes.len());
             end = end.max(s.at.0 + s.len);
         }
         // RAM is whole pages, so where the record fits, its page does.
@@ -90,6 +92,29 @@ impl KernelFile {
                 .filter(|r| r.register != 0)
                 .collect(),
         })
+    }
+}
+/// An arm64 Mac's CPUs may still have what was there before in their instruction caches, and the
+/// guest can't say otherwise before its first instruction. x86-64 hardware keeps the caches in
+/// step itself, and the guest handles code it writes later through `publish_code`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn forget_old_code(ram: &GuestRam, at: Gpa, len: usize) {
+    if len == 0 {
+        return;
+    }
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+    }
+    let (host, ram_len) = ram.mapping();
+    let skip = at.0.checked_sub(ram.base().0).expect("segment inside RAM");
+    assert!(
+        len as u64 <= ram_len.saturating_sub(skip),
+        "segment inside RAM"
+    );
+    // SAFETY: `write` just checked and copied `len` bytes at `at` inside this mapping.
+    unsafe {
+        let start = host.add(skip as usize);
+        sys_icache_invalidate(start.as_ptr().cast(), len);
     }
 }
 fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) -> Result<(), OutsideRam> {
