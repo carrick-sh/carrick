@@ -70,9 +70,11 @@ scenarios! {
     take_lets_somebody_go_wait = take_lets_somebody_go(1), None;
     take_lets_somebody_go_any = take_lets_somebody_go(2), None;
     head_any_leaves = head_any_leaves(), Some(3);
+    moved_to_a_ready_gate = moved_to_a_ready_gate(), None;
 }
 stops! {
     one_watch_twice = one_watch_twice(), "I6: a place joined two queues";
+    one_watch_granted_and_listed_again = one_watch_granted_and_listed_again(), "I1: two gates won one wait";
 }
 
 // ---- things to wait for -------------------------------------------------------------------------
@@ -1090,7 +1092,7 @@ fn thread_joins_behind_a_dead_head<const ONE: bool>() {
     assert!(!join(big));
     join(k);
 }
-/// Safe code may list one watch twice. The kernel stops, and nothing may race.
+/// Safe code may list one watch twice. The kernel stops.
 fn one_watch_twice<const ONE: bool>() {
     let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
     let t = go!([g] add(&g));
@@ -1098,6 +1100,62 @@ fn one_watch_twice<const ONE: bool>() {
     let x = pin!(Watch::new(&**g, &me, 1));
     let _ = wait_any(&mut top(), &me, &[x.as_ref(), x.as_ref()], FOREVER);
     join(t);
+}
+/// Not ready, but it says so only when a gate has claimed the thread that asks.
+struct Slow;
+impl State for Slow {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a slow answer";
+    fn ready(&self, _: &()) -> bool {
+        while !did_anyone("a gate claims a thread") {
+            loom::thread::yield_now()
+        }
+        false
+    }
+    fn take(&mut self, _: &()) {}
+}
+/// `x` is granted between its two joins, and nothing may race with that grant. The exploration ends
+/// at its first stop, so `Slow` puts the grant there in the first order. It waits under its own
+/// gate's lock, which works only with many locks.
+fn one_watch_granted_and_listed_again<const ONE: bool>() {
+    if ONE {
+        return one_watch_granted_and_listed_again::<false>();
+    }
+    let (w, g, slow) = (World::<false>::new(), gate(Tokens::<false>(0)), gate(Slow));
+    let t = go!([g] add(&g));
+    let me = w.me(0);
+    let (x, y) = (
+        pin!(Watch::new(&**g, &me, 1)),
+        pin!(Watch::new(&**slow, &me, ())),
+    );
+    let set = [
+        x.as_ref() as std::pin::Pin<&dyn Watched<_>>,
+        y.as_ref(),
+        x.as_ref(),
+    ];
+    let _ = wait_any(&mut top(), &me, &set, FOREVER);
+    join(t);
+}
+/// A waiter is moved to a gate that has what it wants already. It goes at once.
+fn moved_to_a_ready_gate<const ONE: bool>() {
+    let (w, f, g) = (
+        World::<ONE>::new(),
+        gate(Tokens::<false>(0)),
+        gate(Tokens::<false>(1)),
+    );
+    let t = go!([w, f, g](f.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap(), g).0);
+    // SAFETY: the scenario keeps both until every thread has stopped.
+    let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
+        unsafe { (&*std::ptr::from_ref(&**f), &*std::ptr::from_ref(&**g)) };
+    let r = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |n| Some(*n), |_| ());
+    let moved = r.unwrap().1;
+    if moved == 0 {
+        // It hadn't joined yet.
+        add(&f)
+    }
+    assert_eq!(join(t), 1);
+    assert_eq!(left(&g), 1 - moved);
 }
 /// `y` won the first time, and nobody fetched it. The second time `x` is there at once.
 fn old_result_of_a_watch_that_never_joined<const ONE: bool>() {
