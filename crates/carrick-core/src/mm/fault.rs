@@ -1,7 +1,7 @@
 //! Shared lazy-supply identities and exact reservation fault admission.
 use carrick_core_abi::{
     EL1_FRAME_GRANT_TARGET_SIZE, FrameGrantMailbox, FrameGrantRequest, ReservationIncarnation,
-    ReservationMm,
+    ReservationMm, ReservationProtection,
 };
 use carrick_mmu_core::aarch64::LeafAccess;
 use carrick_sched_core::spaces::notification::SpaceAccess;
@@ -95,8 +95,8 @@ pub fn root_mapping_incarnation<
 
 /// Whether a delegated MM's root lets this prepared page be committed:
 /// NotDelegated when the MM has no admitted root (its host arming decided), else
-/// whether a node covers `page` and, for plain anonymous memory, permits
-/// `access`. A busy root names its reservation producer, never a Linux protection decline.
+/// whether a node covers `page` and permits `access`, whoever backs the page.
+/// A busy root names its reservation producer, never a Linux protection decline.
 pub fn root_fault_admission<
     Policy: crate::mm::reservation::ReservationPolicy,
     Geometry: crate::mm::reservation::ReservationGeometry,
@@ -126,20 +126,17 @@ pub fn root_fault_admission<
         Err(crate::mm::reservation::Refusal::Busy) => return RootFaultAdmission::Busy,
         Err(_) => return RootFaultAdmission::Unavailable,
     };
-    let bits = match access {
-        LeafAccess::Read => 1,
-        LeafAccess::Write => 2,
-        LeafAccess::Execute => 4,
+    let access = match access {
+        LeafAccess::Read => ReservationProtection::READ,
+        LeafAccess::Write => ReservationProtection::WRITE,
+        LeafAccess::Execute => ReservationProtection::EXECUTE,
     };
     match model.mapping(page) {
         Some(mapping) => {
-            if !mapping.anonymous
-                || carrick_core_abi::ReservationProtection::from_bits(bits)
-                    .is_some_and(|access| mapping.protection.permits(access))
-            {
-                RootFaultAdmission::Allowed
-            } else {
+            if mapping.refuses(access) {
                 RootFaultAdmission::Declined
+            } else {
+                RootFaultAdmission::Allowed
             }
         }
         None => RootFaultAdmission::Unmapped,
@@ -192,6 +189,14 @@ pub fn select_fault_window<
     use crate::mm::reservation::Refusal;
     if root.owed_return_at(va.raw() & !4095) {
         return Err(FaultWindowRefusal::OwedReturn);
+    }
+    // The mapping's own denial comes first: no plan covers a host-backed page,
+    // but its protection still answers the access.
+    if root
+        .mapping(va.raw() & !4095)
+        .is_some_and(|mapping| mapping.refuses(protection))
+    {
+        return Err(Refusal::Limit.into());
     }
     let plan = root.transfer_fault_plan(va.raw() & !4095, max_len.raw(), protection)?;
     let mapping = root.mapping(plan.range.start()).ok_or(Refusal::Stale)?;
