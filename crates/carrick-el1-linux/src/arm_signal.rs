@@ -374,7 +374,7 @@ pub(crate) fn checkpoint_saved_user_return<'a, X: super::aarch64_process::ForkSt
             Ok(None)
         }
         Some(carrick_personality_linux::dispatch::CompletionRoute::Suspended) => Ok(Some(
-            super::native_process_runtime::NativeResume::Left(process.take_root_exit()),
+            super::native_process_runtime::NativeResume::Left(None),
         )),
         Some(_) => Err(super::native_process_runtime::NativeFailure::Quarantined
             .run_failure_reason()

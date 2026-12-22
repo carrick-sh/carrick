@@ -387,22 +387,28 @@ impl X86ExecMachine for ServiceExecMachine {
         predecessor: ReservationMm,
         successor: ReservationMm,
         effects: carrick_el1_abi::ExecCommitEffects,
-    ) -> Result<(), NativeProcessError> {
+    ) -> bool {
         let mut settlement =
             carrick_el1_abi::NativeExecSettlement::new(predecessor, successor, effects);
         Self::cross(
             carrick_el1_abi::GRANT_OP_EXEC_SETTLE,
             &raw mut settlement as u64,
         );
-        match settlement.take(predecessor, successor) {
-            Some(Ok(())) => Ok(()),
-            _ => Err(NativeProcessError::Quarantined),
-        }
+        matches!(settlement.take(predecessor, successor), Some(Ok(())))
     }
     fn park_on_maintenance_root(&self) -> bool {
         carrick_x86_carrier::native_execution::park_on_maintenance_root(
             carrick_x86_carrier::native_execution::source(self.slot),
         )
+    }
+    fn install_context(&self, address: Mm) {
+        use carrick_guest_arch::MmuBackend;
+        if carrick_el1::isa::x86::X86Backend
+            .install_context(address)
+            .is_err()
+        {
+            fatal();
+        }
     }
     fn admit_context(&self, address: Mm) -> bool {
         anonymous::admit_context(address)
