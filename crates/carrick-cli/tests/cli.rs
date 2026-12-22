@@ -1035,11 +1035,20 @@ fn a_damaged_image_stops_layer_cleanup_until_it_is_removed() {
         .unwrap()
         .to_owned();
 
-    // The image that was named goes; the layers stay.
+    // The image that was named goes, so the command did what it was asked. The
+    // layers stay, and it says so.
+    carrick(&["rmi", "gone:1"])
+        .success()
+        .stdout(contains("Untagged: docker.io/library/gone:1"))
+        .stderr(
+            contains("Warning: no layers were deleted")
+                .and(contains(torn_path))
+                .and(contains("still running")),
+        );
+    // An image that was not removed still fails the command.
     carrick(&["rmi", "gone:1"])
         .code(1)
-        .stdout(contains("Untagged: docker.io/library/gone:1"))
-        .stderr(contains("no layers were deleted").and(contains(torn_path)));
+        .stderr(contains("Warning: no layers were deleted"));
     for command in [&["prune"][..], &["system", "prune", "--force"]] {
         carrick(command)
             .code(1)
