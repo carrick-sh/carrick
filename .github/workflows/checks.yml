@@ -35,7 +35,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::todo
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      - run: cargo clippy --locked --target x86_64-unknown-none -p carrick-cpu-x86 -- -D warnings -A clippy::todo
+      - run: cargo clippy --locked --target x86_64-unknown-none -p carrick-cpu-x86 -p carrick-bare -- -D warnings -A clippy::todo
       - run: cargo test --locked --workspace --all-targets
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
