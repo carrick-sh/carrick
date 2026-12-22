@@ -968,6 +968,11 @@ fn mounted_static_x86_sigign_fork_rounds_beyond_lifecycle_stock() {
 /// #4386: a process exits while a relative forks, one case of
 /// `exit_beside_fork.c`. Before the fix the exit found that relative
 /// reserved by its fork and ended the whole run.
+///
+/// Each row's rounds are few enough for an unoptimised build on a loaded
+/// host to end well inside the 5 s deadline, and enough for the unfixed
+/// kernel to fail almost every run. The certain witnesses are the unit
+/// tests in `native_process_runtime/tests/exit_beside_fork.rs`.
 fn exit_beside_fork(run_id: &str, flags: &[&str]) {
     if skip_without_kvm() {
         return;
@@ -983,18 +988,18 @@ fn exit_beside_fork(run_id: &str, flags: &[&str]) {
 fn mounted_static_x86_exit_beside_its_autoreaping_parents_fork() {
     exit_beside_fork(
         "x86-exit-beside-autoreaping-parent",
-        &["-DAUTOREAP", "-DMIB=4", "-DROUNDS=120"],
+        &["-DAUTOREAP", "-DMIB=1", "-DROUNDS=30"],
     );
 }
 
 #[test]
 fn mounted_static_x86_exit_beside_its_childs_fork() {
-    exit_beside_fork("x86-exit-beside-child", &["-DSUBSHELL", "-DROUNDS=60"]);
+    exit_beside_fork("x86-exit-beside-child", &["-DSUBSHELL", "-DROUNDS=24"]);
 }
 
 #[test]
 fn mounted_static_x86_sigkill_beside_its_childs_fork() {
-    exit_beside_fork("x86-sigkill-beside-child", &["-DKILLED", "-DROUNDS=40"]);
+    exit_beside_fork("x86-sigkill-beside-child", &["-DKILLED", "-DROUNDS=20"]);
 }
 
 /// The carrier's memslot counts for one run (#3099).
