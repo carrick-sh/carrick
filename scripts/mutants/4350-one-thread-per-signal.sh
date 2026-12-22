@@ -12,6 +12,7 @@ sched=crates/carrick-sched-core/src/lib.rs
 ipc=crates/carrick-el1-linux/src/ipc.rs
 signals=crates/carrick-el1-linux/src/native_process_signals.rs
 runtime=crates/carrick-el1-linux/src/native_process_runtime.rs
+service=crates/carrick-el1-linux/src/native_process_runtime/service.rs
 active=
 
 restore() {
@@ -71,6 +72,33 @@ mutant unreachable_is_chosen "$signals" carrick-el1-linux \
     "$one::a_thread_the_ring_can_reach" \
     '        if self.reach.reaches(record, &self.control) {' \
     '        if true || self.reach.reaches(record, &self.control) {'
+
+# A thread the host loads is passed over while the ring has no record of it.
+mutant no_record_is_unreachable "$runtime" carrick-el1-linux \
+    a_thread_on_its_way_through_the_host_takes_its_signal \
+    '        if control.has_host_wait() || !signal_record_exists(self, record) {
+            return true;' \
+    '        if control.has_host_wait() || !signal_record_exists(self, record) {
+            return control.has_host_wait();'
+
+# It is passed over while the host has its record.
+mutant loaded_by_host_is_unreachable "$runtime" carrick-el1-linux \
+    a_thread_on_its_way_through_the_host_takes_its_signal \
+    '        !record.has_native_execution_owner()
+            || ' \
+    '        '
+
+# A ring thread the host claimed is chosen, though it may sleep there unseen.
+mutant claimed_ring_thread_is_chosen "$runtime" carrick-el1-linux \
+    a_thread_on_its_way_through_the_host_takes_its_signal \
+    '            || !matches!(record.claim(), carrick_sched_core::Claim::Host { .. })' \
+    '            || true'
+
+# A wait in ring is left alone when the host loads the thread.
+mutant loaded_ring_wait_goes_on "$service" carrick-el1-linux \
+    a_signal_ends_a_pipe_read_of_a_thread_the_host_loads \
+    '            if !member.has_adapter_operation() {' \
+    '            if !member.is_native_owned() || !member.has_adapter_operation() {'
 
 # A thread that blocks the signal it was given keeps it.
 mutant blocked_keeps_it "$signals" carrick-el1-linux \
