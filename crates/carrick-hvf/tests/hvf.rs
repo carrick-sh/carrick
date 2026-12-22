@@ -1,9 +1,14 @@
 //! The adapter, against this Mac's hypervisor. The guest is a few instructions for each test, and
 //! writes its numbers out, so it also checks the ones in `carrick_wire::arm64`.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_elf::{
+    Address, FileHeader, FileKind, FileOffset, Ident, Segment, SegmentFlags, SegmentKind,
+};
 use carrick_hvf::{Hvf, HvfCpu};
 use carrick_machine::*;
-use carrick_wire::{BootRecord, KernelNote, PROTOCOL, PersonalityName, arm64};
+use carrick_wire::{
+    BootRecord, Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of,
+};
 use std::{
     arch::global_asm,
     fs::File,
@@ -518,33 +523,53 @@ fn a_mapped_image_runs_code_and_a_write_to_it_stops_the_machine() {
 
 /// A kernel file with one segment.
 fn kernel(at: u64, text: &[u8]) -> KernelFile {
-    let note = KernelNote {
+    let note = ElfNote::new(KernelNote {
         protocol: PROTOCOL,
-        machine: 183,
+        machine: Hvf::MACHINE.0.into(),
         personalities: [PersonalityName::new("toy"); 4],
         registers: [RegisterValue {
             register: 0,
             _pad: 0,
             value: 0,
         }; 12],
+    });
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: Hvf::MACHINE,
+        version: 1,
+        entry: Address(at),
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: 2,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
     };
-    // SAFETY: plain numbers, without padding.
-    let note: [u8; size_of::<KernelNote>()] = unsafe { std::mem::transmute(note) };
-    let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
-    elf.extend(code(&[183 << 16 | 2, 1, at as u32, (at >> 32) as u32]));
-    elf.extend(code(&[64, 0, 0, 0, 0, 56 << 16 | 64, 2, 0]));
-    let (first, notes) = (64 + 2 * 56, 20 + note.len());
-    for (kind, offset, len) in [(4, first, notes), (1, first + notes, text.len())] {
-        elf.extend(code(&[kind, 5]));
-        for n in [offset as u64, at, at, len as u64, len as u64, 4] {
-            elf.extend(n.to_le_bytes());
-        }
-    }
-    elf.extend(code(&[8, note.len() as u32, 1]));
-    elf.extend(b"carrick\0");
-    elf.extend(note);
-    elf.extend(text);
-    KernelFile::parse(&elf, Hvf::ELF_MACHINE).unwrap()
+    let segment = |kind, offset: usize, len: usize| Segment {
+        kind,
+        flags: SegmentFlags(5),
+        offset: FileOffset(offset as u64),
+        address: Address(at),
+        physical: Address(at),
+        file_len: len as u64,
+        memory_len: len as u64,
+        align: 4,
+    };
+    let first = size_of::<FileHeader>() + 2 * size_of::<Segment>();
+    let after = first + size_of::<ElfNote>();
+    let elf = [
+        bytes_of(&header),
+        bytes_of(&segment(SegmentKind::NOTE, first, size_of::<ElfNote>())),
+        bytes_of(&segment(SegmentKind::LOAD, after, text.len())),
+        bytes_of(&note),
+        text,
+    ]
+    .concat();
+    KernelFile::parse(&elf, Hvf::MACHINE).unwrap()
 }
 
 /// Loading a kernel writes code through this process's data cache. The guest's CPU fetches from
@@ -552,8 +577,8 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
 #[test]
 fn a_freshly_loaded_kernel_runs() {
     let m = Machine::new(1);
-    // SAFETY: plain numbers.
-    let record: BootRecord = unsafe { std::mem::zeroed() };
+    let zero = [0; size_of::<BootRecord>()];
+    let record: BootRecord = Cursor::new(&zero).take().unwrap();
     let load = |n: u32| {
         // mov x2, #n; str x2, [x0]; hvc #1; and back to the start.
         let text = code(&[0xd280_0002 | n << 5, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]);

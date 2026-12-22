@@ -3,7 +3,7 @@ use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Kick, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{io, num::NonZeroU64, ptr::NonNull, sync::Arc};
@@ -27,7 +27,7 @@ const HOST_INTERRUPT: u32 = 64;
 impl Backend for Hvf {
     type Cpu = HvfCpu;
     type Options = ();
-    const ELF_MACHINE: u32 = 183;
+    const MACHINE: Machine = Machine::AARCH64;
 
     fn create(cfg: &VmConfig, _: (), bell: Arc<dyn Bell>) -> Result<(Hvf, HostFacts), CreateError> {
         let bits = ask(hv_vm_config_get_max_ipa_size)?;

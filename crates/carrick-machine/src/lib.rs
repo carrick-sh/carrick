@@ -15,6 +15,7 @@ pub use loader::*;
 pub use ram::*;
 pub use roster::*;
 
+pub use carrick_elf::Machine;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue};
 use std::{io, num::NonZeroU64, sync::Arc};
 
@@ -23,8 +24,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     type Cpu: Cpu;
     /// What only this backend needs.
     type Options;
-    /// The ELF `e_machine` number that this backend's guests use (e.g. 62 for x86-64, 183 for arm64).
-    const ELF_MACHINE: u32;
+    /// What a file for this backend's guests says that it's for.
+    const MACHINE: Machine;
 
     fn create(
         cfg: &VmConfig,

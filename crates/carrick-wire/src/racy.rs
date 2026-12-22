@@ -1,4 +1,5 @@
 //! Memory that a program, another CPU or the host may be writing right now.
+use crate::{Record, bytes::filled, bytes_of};
 use core::{
     cell::Cell,
     marker::PhantomData,
@@ -92,13 +93,31 @@ impl<'a> Racy<'a> {
             }
         }
     }
-    /// What lies `at` bytes in. `None` if it isn't aligned, or doesn't fit.
-    pub fn view<T: Atomics>(&self, at: usize) -> Option<&'a T> {
-        if at.checked_add(size_of::<T>())? > self.len {
+    /// A copy of the record that lies `at` bytes in, however it's aligned. `None` if it doesn't fit.
+    ///
+    /// The bytes may change while it copies, so the record can be part old and part new. But what
+    /// you check is what you use.
+    pub fn read<T: Record>(&self, at: usize) -> Option<T> {
+        let there = self.part(at, size_of::<T>())?;
+        Some(filled(|to| there.copy_to(to)))
+    }
+    /// `None` if it doesn't fit, and then it hasn't written anything.
+    #[must_use]
+    pub fn write<T: Record>(&self, at: usize, record: &T) -> Option<()> {
+        self.part(at, size_of::<T>())?.copy_from(bytes_of(record));
+        Some(())
+    }
+    /// The `len` bytes that lie `at` bytes in. `None` if they aren't all inside.
+    pub fn part(&self, at: usize, len: usize) -> Option<Racy<'a>> {
+        if at.checked_add(len)? > self.len {
             return None;
         }
-        // SAFETY: inside.
-        let there = unsafe { self.at.add(at) }.cast::<T>();
+        // SAFETY: inside, so whatever holds for all of it holds for the part.
+        Some(unsafe { Racy::new(self.at.add(at), len) })
+    }
+    /// What lies `at` bytes in. `None` if it isn't aligned, or doesn't fit.
+    pub fn view<T: Atomics>(&self, at: usize) -> Option<&'a T> {
+        let there = self.part(at, size_of::<T>())?.at.cast::<T>();
         if !there.is_aligned() {
             return None;
         }
