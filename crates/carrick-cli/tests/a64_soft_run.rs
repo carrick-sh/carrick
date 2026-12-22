@@ -3642,6 +3642,25 @@ fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
     );
 }
 
+/// #4394: a 64 MiB process forks, rewrites its memory and forks again, so
+/// the second fork needs a kernel record for every page. AArch64's heap grows
+/// for them; x86's could not (`x86_kvm_run.rs` has the same program).
+#[test]
+fn soft_run_forks_again_after_rewriting_its_memory() {
+    let rootfs = fixture_rootfs_with_flags(
+        "fork_rewritten_memory.c",
+        "fork_rewritten_memory",
+        &["-O2", "-fno-stack-protector"],
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_rewritten_memory", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice()),
+        (Some(0), &b"ok\n"[..]),
+        "stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+}
+
 /// #3415: fork(2) with anonymous pages neither process has touched. A
 /// private page is each process's own on its first store (the child's store
 /// into a page the parent never touched SIGSEGVed the native child), and a

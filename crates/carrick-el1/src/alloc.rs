@@ -31,8 +31,8 @@ fn current_el1_slot() -> Option<usize> {
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 fn current_el1_slot() -> Option<usize> {
-    // The CPL0 image has a retained bootstrap extent but does not yet map the
-    // ARM mailbox/zone aperture used for dynamic metadata grants.
+    // CPL0 asks for no metadata grant: its whole heap is mapped at boot
+    // (`X86_CPL0_BOOTSTRAP_METADATA_SIZE`, #4394).
     None
 }
 
@@ -163,14 +163,21 @@ impl Default for MetadataStorage {
     }
 }
 
-fn bootstrap_metadata_base() -> u64 {
+/// The arena the kernel's heap boots with: its base and size.
+fn bootstrap_metadata_arena() -> (u64, usize) {
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     {
-        carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_BASE
+        (
+            carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_BASE,
+            carrick_el1_abi::X86_CPL0_BOOTSTRAP_METADATA_SIZE as usize,
+        )
     }
     #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
     {
-        carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE
+        (
+            carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE,
+            carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
+        )
     }
 }
 
@@ -312,11 +319,8 @@ impl MetadataStorage {
     pub fn ensure_bootstrap_admitted(&self) {
         let mut state = self.lock.lock_irqsave();
         if state.core.diagnostics().active_extents == 0 {
-            let _ = state.core.admit_extent(
-                bootstrap_metadata_base(),
-                carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
-                ExtentKind::Bootstrap,
-            );
+            let (base, size) = bootstrap_metadata_arena();
+            let _ = state.core.admit_extent(base, size, ExtentKind::Bootstrap);
         }
         core::mem::drop(state);
     }
@@ -590,11 +594,8 @@ impl MetadataStorage {
         let mut state = self.lock.lock_irqsave();
         #[cfg(target_os = "none")]
         if state.core.diagnostics().active_extents == 0 {
-            let _ = state.core.admit_extent(
-                bootstrap_metadata_base(),
-                carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
-                ExtentKind::Bootstrap,
-            );
+            let (base, size) = bootstrap_metadata_arena();
+            let _ = state.core.admit_extent(base, size, ExtentKind::Bootstrap);
         }
         #[cfg(any(target_os = "none", test))]
         let _mailbox_sync = self
@@ -1054,6 +1055,33 @@ mod tests {
         // SAFETY: `second` came from this allocator with this layout.
         unsafe { storage.dealloc(second, block) };
         assert_eq!(gauge.live_bytes.load(Relaxed), 0);
+    }
+
+    /// #4394: x86 asks the host for no grant, so the heap it boots with is all
+    /// it has. A process that has rewritten its memory since its last fork
+    /// needs a record per page in its next one, and so does its child, in
+    /// segments kept at most half full. For 64 MiB that is 16 segments, more
+    /// than the heap AArch64 boots with.
+    #[test]
+    fn the_x86_heap_holds_the_page_records_of_two_64_mib_processes() {
+        use carrick_core_abi::mm::residency::{
+            FRAME_GRANT_RESIDENCY_SLOTS, GRANT_PAGE_SIZE, ResidencySegment,
+        };
+        const HEAP: usize = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize;
+        const PAGES: usize = (64 << 20) / GRANT_PAGE_SIZE as usize;
+        let storage = MetadataStorage::new();
+        let mut backing = vec![0u128; HEAP / 16];
+        storage
+            .admit_bootstrap_region(backing.as_mut_ptr() as u64, HEAP)
+            .unwrap();
+        let segments = (2 * 2 * PAGES).div_ceil(FRAME_GRANT_RESIDENCY_SLOTS);
+        let segment = Layout::new::<ResidencySegment>();
+        for held in 0..segments {
+            assert!(
+                storage.allocate(segment).is_some(),
+                "{held} of {segments} segments fit"
+            );
+        }
     }
 
     /// #3085: a miss that posts a grant (or meets a peer's in flight) is

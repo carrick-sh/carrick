@@ -38,6 +38,11 @@
 # class below the worst-case class), each answering None in at most two
 # inspections; #3272 (exact small classes plus an ordered large set) is the
 # owner's budget decision that would flip them. Every budget below is unchanged.
+# #4394: x86 posts no grant, so its heap was the 9 MiB it boots with while
+# AArch64 grows by 64 MiB more. x86 now maps that much at boot, and the host
+# backs a page when it is first used. A process that rewrote 64 MiB since its
+# last fork could not fork again; the two `ecosystem` rows run that program.
+# Every budget below is unchanged.
 schema_version = 1
 id = "kernel.el1.metadata-allocation"
 title = "EL1 elastic metadata allocation, bounded reclamation, authenticated extent grants, and exact-once return"
@@ -116,6 +121,7 @@ vm_free = [
   "carrick-el1::alloc::tests::test_dynamic_growth_and_exact_once_return",
   "carrick-el1::alloc::tests::test_grant_refusal_preserves_state_and_allows_subsequent_retry",
   "carrick-el1::alloc::tests::test_bounded_operations_and_bytes_at_scales_1_8_32_128",
+  "carrick-el1::alloc::tests::the_x86_heap_holds_the_page_records_of_two_64_mib_processes",
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused (shared ABI identity now includes OnCpuRequested; image header acceptance/rejection only, no new el1-metadata-allocation semantic or signed acceptance claim)",
   "carrick-conformance-contract::personality_boundary::tests::executable_publication_has_one_neutral_owner",
   "carrick-core-abi::executable_publication::{tests::publication_is_bounded_and_acknowledges_cancellation_before_reuse,layout_manifest::portal_executable_publication,layout_manifest::portal_executable_slot}",
@@ -126,6 +132,10 @@ vm_free = [
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused",
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
+]
+ecosystem = [
+  "carrick-cli::x86_kvm_run::mounted_static_x86_forks_again_after_rewriting_its_memory",
+  "carrick-cli::a64_soft_run::soft_run_forks_again_after_rewriting_its_memory",
 ]
 
 [bindings.unresolved]

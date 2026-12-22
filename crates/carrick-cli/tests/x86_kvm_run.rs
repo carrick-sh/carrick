@@ -965,6 +965,44 @@ fn mounted_static_x86_sigign_fork_rounds_beyond_lifecycle_stock() {
     fork_rounds_beyond_stock(&["-DAUTOREAP", "-DIGNORE_SIGCHLD"]);
 }
 
+/// #4394: a 64 MiB process forks, rewrites its memory and forks again. The
+/// second fork needs more kernel records than the heap x86 booted with could
+/// hold, and that heap could not grow, so it answered ENOMEM.
+#[test]
+fn mounted_static_x86_forks_again_after_rewriting_its_memory() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("fork-rewritten-memory");
+    compile_assembly_with_flags(
+        "fork_rewritten_memory.c",
+        &elf,
+        &["-O2", "-fno-stack-protector"],
+    );
+    let answer = |output: std::process::Output| {
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("run native x86 Linux oracle");
+    let (run, _) = run_mounted_binary_within(
+        &elf,
+        "x86-fork-rewritten-memory",
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(60),
+        &[],
+    );
+    assert_eq!(answer(native), (Some(0), "ok\n".to_owned()));
+    assert_eq!(answer(run), (Some(0), "ok\n".to_owned()));
+}
+
 /// The carrier's memslot counts for one run (#3099).
 #[derive(Debug)]
 struct Memslots {
