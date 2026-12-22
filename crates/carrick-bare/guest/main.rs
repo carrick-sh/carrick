@@ -17,6 +17,8 @@ mod overflow;
 #[cfg(target_os = "none")]
 mod registers;
 #[cfg(target_os = "none")]
+mod review;
+#[cfg(target_os = "none")]
 mod smp;
 #[cfg(target_os = "none")]
 mod support;
@@ -90,6 +92,23 @@ const TESTS: &[Test] = &[
     (
         "x86_flush_waits_out_masked_section",
         x86_probes::flush_waits_out_masked_section,
+    ),
+    (
+        "stack_at_is_where_map_stack_put_it",
+        review::stack_at_is_where_map_stack_put_it,
+    ),
+    ("below_a_stack_is_nothing", review::below_a_stack_is_nothing),
+    (
+        "a_cpu_flushes_its_own_range",
+        review::a_cpu_flushes_its_own_range,
+    ),
+    (
+        "control_own_range_not_flushed",
+        review::control_own_range_not_flushed,
+    ),
+    (
+        "a_broken_law_reaches_the_host",
+        review::a_broken_law_reaches_the_host,
     ),
 ];
 

@@ -221,3 +221,52 @@ fn control_code_without_publish() {
         assert!(end.words.contains("old code"), "{cpus} CPUs: {end}");
     }
 }
+
+// ---- review probes for #4433 --------------------------------------------------------------------
+
+#[test]
+fn stack_at_is_where_map_stack_put_it() {
+    run("stack_at_is_where_map_stack_put_it", 1, 1);
+}
+
+#[test]
+fn below_a_stack_is_nothing() {
+    for (which, why) in [
+        (1, "a kernel stack overflowed"),
+        (2, "a kernel stack overflowed"),
+        (3, "a fault in the kernel"),
+    ] {
+        let end = run_expecting_fatal("below_a_stack_is_nothing", 1, which);
+        assert_eq!(end.crashes.len(), 1, "{end}");
+        assert_eq!(end.crashes[0].site[4], end.out[0], "{end}");
+        assert_eq!(end.crashes[0].why, why, "{end}");
+    }
+}
+
+#[test]
+fn a_cpu_flushes_its_own_range() {
+    run("a_cpu_flushes_its_own_range", 1, 100);
+}
+
+#[test]
+fn control_own_range_not_flushed() {
+    let end = run_expecting_fatal("control_own_range_not_flushed", 1, 100);
+    assert!(end.words.contains("stale"), "{end}");
+}
+
+#[test]
+fn a_broken_law_reaches_the_host() {
+    for (how, law) in [
+        (1, "R1: a law of its own"),
+        (2, "R2: something is there"),
+        (3, "R3: it stops"),
+    ] {
+        let end = run_expecting_fatal("a_broken_law_reaches_the_host", 1, how);
+        println!(
+            "used {} of the stack before, {} after",
+            end.out[6], end.out[7]
+        );
+        assert!(end.words.ends_with(law), "{end}");
+        assert!(end.words.contains("guest/review.rs:"), "{end}");
+    }
+}

@@ -205,6 +205,10 @@ impl Space {
         self.entry(user(at))
             .store(Pte::encode(Entry::Absent), SeqCst);
     }
+    pub fn unmap_entry(&self, at: u64) {
+        self.entry(user(at))
+            .store(Pte::encode(Entry::Absent), SeqCst);
+    }
     #[cfg(target_arch = "x86_64")]
     pub fn flush_page(&self, at: u64) {
         A::flush(
@@ -274,6 +278,9 @@ fn panic(info: &PanicInfo) -> ! {
         let _ = Words.write_str("\n");
     }
     let _ = write!(Words, "{info}");
+    let before = crate::review::BEFORE.load(Relaxed);
+    shared().out[6].store(before, Relaxed);
+    shared().out[7].store(crate::review::deepest(), Relaxed);
     // `Words::write_str` cannot panic, so release explicitly before halting.
     WORDS_LOCK.store(false, Release);
     A::halt(HaltCode::FATAL)

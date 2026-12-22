@@ -384,3 +384,61 @@ fn control_flush_tell_nobody() {
     assert_eq!(skipped, 0, "control must not ask KVM to flush");
     assert!(late > 0, "control saw 0 stale reads; test is blind");
 }
+
+// ---- review probes for #4433 --------------------------------------------------------------------
+
+#[test]
+fn stack_at_is_where_map_stack_put_it() {
+    let end = passes::<Kvm>(&guest(), opts(), "stack_at_is_where_map_stack_put_it", 1, 1);
+    println!("first {:#x} last {:#x}", end.out[0], end.out[1]);
+}
+
+#[test]
+fn below_a_stack_is_nothing() {
+    let elf = guest();
+    for (which, why) in [
+        (1, "a kernel stack overflowed"),
+        (2, "a kernel stack overflowed"),
+        (3, "a fault in the kernel"),
+    ] {
+        let end = run::<Kvm>(&elf, opts(), "below_a_stack_is_nothing", 1, which);
+        println!("{which}: {end}");
+        assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+        assert_eq!(end.crashes.len(), 1, "{end}");
+        assert_eq!(end.crashes[0].site[4], end.out[0], "{end}");
+        assert_eq!(end.crashes[0].why, why, "{end}");
+    }
+}
+
+#[test]
+fn a_cpu_flushes_its_own_range() {
+    passes::<Kvm>(&guest(), opts(), "a_cpu_flushes_its_own_range", 1, 200);
+}
+
+#[test]
+fn control_own_range_not_flushed() {
+    let end = run::<Kvm>(&guest(), opts(), "control_own_range_not_flushed", 1, 200);
+    println!("{end}");
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.words.contains("stale"), "{end}");
+}
+
+#[test]
+fn a_broken_law_reaches_the_host() {
+    let elf = guest();
+    for (how, law) in [
+        (1, "R1: a law of its own"),
+        (2, "R2: something is there"),
+        (3, "R3: it stops"),
+    ] {
+        let end = run::<Kvm>(&elf, opts(), "a_broken_law_reaches_the_host", 1, how);
+        println!(
+            "used {} of the stack before, {} after: {}",
+            end.out[6], end.out[7], end.words
+        );
+        assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+        assert!(end.crashes.is_empty(), "{end}");
+        assert!(end.words.ends_with(law), "{end}");
+        assert!(end.words.contains("guest/review.rs:"), "{end}");
+    }
+}
