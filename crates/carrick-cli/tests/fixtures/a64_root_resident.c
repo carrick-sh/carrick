@@ -1,7 +1,7 @@
 /*
  * Static AArch64 witnesses that the soft A64 run root stays on its
  * registered ring record beside a live worker (#4225, #3948 L7b.4). One
- * source, six binaries; the mode is the binary's own name:
+ * source, nine binaries; the mode is the binary's own name:
  *
  *   /root_resident_wait       Two live threads ping-pong 16 turns on one
  *                             futex word: the root parks each turn while
@@ -37,7 +37,29 @@
  *                             prints RESIDENT_LEADER_EXIT_OK and calls
  *                             exit_group(11). The process exits 11.
  *
- * Exits 20..59 name the failed check. No sleeps, no sched_yield.
+ *   /root_resident_stop       The root stops a forked child, waits for its
+ *                             stop, continues it, waits for that, and reaps
+ *                             it. It then plays 4 turns with the worker,
+ *                             joins it, prints RESIDENT_STOP_OK and exits 0.
+ *
+ *   /root_resident_stop_kill  The same, but the root kills the stopped child
+ *                             and reaps it by signal 9. It prints
+ *                             RESIDENT_STOP_KILL_OK.
+ *
+ *   /root_resident_read_stop  The root blocks in a host read of stdin with an
+ *                             SA_RESTART handler for SIGCHLD. The worker sees
+ *                             that read, stops the root's child, sees the
+ *                             read again once the handler has run, continues
+ *                             the child and sees the read a third time. It
+ *                             prints C, upon which the harness writes the
+ *                             byte. The root prints RESIDENT_READ_STOP_OK and
+ *                             exits 0.
+ *
+ * The stopped group is never the root's own: a run root is PID 1, and Linux
+ * drops a SIGSTOP or SIGKILL a member of its PID namespace sends it
+ * (pid_namespaces(7)).
+ *
+ * Exits 20..69 name the failed check. No sleeps, no sched_yield.
  */
 
 typedef unsigned long u64;
@@ -45,13 +67,18 @@ typedef long i64;
 typedef unsigned int u32;
 
 #define NR_READ 63
+#define NR_PIPE2 59
 #define NR_WRITE 64
 #define NR_EXIT 93
 #define NR_EXIT_GROUP 94
 #define NR_FUTEX 98
+#define NR_KILL 129
+#define NR_RT_SIGACTION 134
+#define NR_RT_SIGPROCMASK 135
 #define NR_GETPID 172
 #define NR_CLONE 220
 #define NR_MMAP 222
+#define NR_WAIT4 260
 
 #define CLONE_VM 0x00000100UL
 #define CLONE_FS 0x00000200UL
@@ -66,6 +93,24 @@ typedef unsigned int u32;
 #define FUTEX_WAKE 1UL
 #define EINTR 4
 #define EAGAIN 11
+
+#define SIGKILL 9
+#define SIGCHLD 17
+#define SIGCONT 18
+#define SIGSTOP 19
+#define SIGCHLD_BIT (1UL << (SIGCHLD - 1))
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SA_SIGINFO 0x00000004UL
+#define SA_RESTORER 0x04000000UL
+#define SA_RESTART 0x10000000UL
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
+
+#define WUNTRACED 2
+#define WCONTINUED 8
+#define STATUS_STOPPED ((SIGSTOP << 8) | 0x7f)
+#define STATUS_CONTINUED 0xffff
 
 #define TURNS 16
 
@@ -175,6 +220,10 @@ static volatile u32 done = 0;
 static volatile u32 never_woken = 0;
 static volatile u32 released = 0;
 static volatile u32 mode = 0;
+static volatile u32 child_stops = 0;
+static volatile u32 child_continues = 0;
+static int child_pipe[2];
+static volatile i64 child = 0;
 __attribute__((aligned(16))) static unsigned char worker_stack[32768];
 
 enum {
@@ -183,7 +232,10 @@ enum {
     MODE_EXIT_GROUP = 3,
     MODE_READ_EXIT = 4,
     MODE_READ = 5,
-    MODE_LEADER_EXIT = 6
+    MODE_LEADER_EXIT = 6,
+    MODE_STOP = 7,
+    MODE_STOP_KILL = 8,
+    MODE_READ_STOP = 9
 };
 
 /* A few calls, so the worker runs while the root is parked. */
@@ -195,9 +247,106 @@ static void run_a_little(void) {
     }
 }
 
+static void signal_child(u64 signal) {
+    if (sys3(NR_KILL, (u64)child, signal, 0) != 0) {
+        die(50);
+    }
+}
+
+/* The next change of the root's child is `want`. */
+static void wait_for_child(u64 options, int want) {
+    int status = -1;
+    if (sys4(NR_WAIT4, (u64)child, (u64)&status, options, 0) != child) {
+        die(51);
+    }
+    if (status != want) {
+        die(52);
+    }
+}
+
+/* A child that waits in a pipe read until release_child(). */
+static void fork_child(void) {
+    if (sys3(NR_PIPE2, (u64)child_pipe, 0, 0) != 0) {
+        die(53);
+    }
+    i64 pid = sys6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        char c = 0;
+        i64 got = sys3(NR_READ, (u64)child_pipe[0], (u64)&c, 1);
+        die(got == 1 && c == 'G' ? 0 : 54);
+    }
+    if (pid < 0) {
+        die(55);
+    }
+    child = pid;
+}
+
+static void release_child(void) {
+    char c = 'G';
+    if (sys3(NR_WRITE, (u64)child_pipe[1], (u64)&c, 1) != 1) {
+        die(56);
+    }
+}
+
+struct kernel_sigaction {
+    u64 sa_handler;
+    u64 sa_flags;
+    u64 sa_restorer;
+    u64 sa_mask;
+};
+
+extern void sigchld_restorer(void);
+__asm__(
+    ".global sigchld_restorer\n"
+    "sigchld_restorer:\n"
+    "mov x8, #139\n"
+    "svc #0\n"
+    "brk #0\n");
+
+static void on_sigchld(int signal, const int *info, void *context) {
+    (void)context;
+    int code = info[2]; /* si_code */
+    if (signal != SIGCHLD) {
+        die(57);
+    }
+    if (code == CLD_STOPPED) {
+        store_and_wake(&child_stops, child_stops + 1);
+    } else if (code == CLD_CONTINUED) {
+        store_and_wake(&child_continues, child_continues + 1);
+    }
+}
+
+static void mask_sigchld(u64 how) {
+    u64 set = SIGCHLD_BIT;
+    if (sys4(NR_RT_SIGPROCMASK, how, (u64)&set, 0, 8) != 0) {
+        die(58);
+    }
+}
+
+/* SIGCHLD runs on_sigchld on the root alone: the worker is born blocking it,
+ * and the root unblocks it once the worker exists. */
+static void handle_sigchld(void) {
+    struct kernel_sigaction act;
+    act.sa_handler = (u64)&on_sigchld;
+    act.sa_flags = SA_SIGINFO | SA_RESTART | SA_RESTORER;
+    act.sa_restorer = (u64)&sigchld_restorer;
+    act.sa_mask = 0;
+    if (sys4(NR_RT_SIGACTION, SIGCHLD, (u64)&act, 0, 8) != 0) {
+        die(59);
+    }
+    mask_sigchld(SIG_BLOCK);
+}
+
+static void see_the_roots_host_read(void) {
+    int unseen = observe_root_in_host_read();
+    if (unseen != 0) {
+        die(24 + (u64)unseen);
+    }
+}
+
 static __attribute__((noreturn, used)) void worker_entry(void) {
     u32 m = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
-    if (m == MODE_WAIT || m == MODE_READ) {
+    if (m == MODE_WAIT || m == MODE_READ || m == MODE_STOP || m == MODE_STOP_KILL) {
         for (;;) {
             wait_while(&turn, 0);
             if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
@@ -211,11 +360,17 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         run_a_little();
         sys1(NR_EXIT_GROUP, 7);
     } else if (m == MODE_READ_EXIT) {
-        int unseen = observe_root_in_host_read();
-        if (unseen != 0) {
-            die(24 + (u64)unseen);
-        }
+        see_the_roots_host_read();
         sys1(NR_EXIT_GROUP, 9);
+    } else if (m == MODE_READ_STOP) {
+        see_the_roots_host_read();
+        signal_child(SIGSTOP);
+        wait_while(&child_stops, 0);
+        see_the_roots_host_read();
+        signal_child(SIGCONT);
+        wait_while(&child_continues, 0);
+        see_the_roots_host_read();
+        say("C\n");
     } else if (m == MODE_LEADER_EXIT) {
         wait_while(&released, 0);
         run_a_little();
@@ -282,9 +437,11 @@ static int run(const char *name) {
             : str_eq(name, "root_resident_exit_group") ? MODE_EXIT_GROUP
             : str_eq(name, "root_resident_read_exit")  ? MODE_READ_EXIT
             : str_eq(name, "root_resident_read")       ? MODE_READ
-            : str_eq(name, "root_resident_leader_exit")
-                ? MODE_LEADER_EXIT
-                : 0;
+            : str_eq(name, "root_resident_leader_exit") ? MODE_LEADER_EXIT
+            : str_eq(name, "root_resident_stop")        ? MODE_STOP
+            : str_eq(name, "root_resident_stop_kill")   ? MODE_STOP_KILL
+            : str_eq(name, "root_resident_read_stop")   ? MODE_READ_STOP
+                                                        : 0;
     if (m == 0) {
         die(40);
     }
@@ -298,8 +455,15 @@ static int run(const char *name) {
         }
         fresh = (volatile unsigned char *)page;
     }
-    if ((m == MODE_READ || m == MODE_READ_EXIT) && open_host_input() != 0) {
+    if ((m == MODE_READ || m == MODE_READ_EXIT || m == MODE_READ_STOP) &&
+        open_host_input() != 0) {
         die(47);
+    }
+    if (m == MODE_STOP || m == MODE_STOP_KILL || m == MODE_READ_STOP) {
+        fork_child();
+    }
+    if (m == MODE_READ_STOP) {
+        handle_sigchld();
     }
     __atomic_store_n(&mode, m, __ATOMIC_RELEASE);
     if (spawn_worker() <= 0) {
@@ -318,6 +482,22 @@ static int run(const char *name) {
         say("RESIDENT_EXIT_OK\n");
         return 0;
     }
+    if (m == MODE_STOP || m == MODE_STOP_KILL) {
+        signal_child(SIGSTOP);
+        wait_for_child(WUNTRACED, STATUS_STOPPED);
+        if (m == MODE_STOP) {
+            signal_child(SIGCONT);
+            wait_for_child(WCONTINUED, STATUS_CONTINUED);
+            release_child();
+            wait_for_child(0, 0);
+        } else {
+            signal_child(SIGKILL);
+            wait_for_child(0, SIGKILL);
+        }
+        play_and_join(4);
+        say(m == MODE_STOP ? "RESIDENT_STOP_OK\n" : "RESIDENT_STOP_KILL_OK\n");
+        return 0;
+    }
     if (m == MODE_EXIT_GROUP) {
         wait_while(&never_woken, 0);
         die(44);
@@ -331,6 +511,21 @@ static int run(const char *name) {
     if (m == MODE_READ_EXIT) {
         (void)sys3(NR_READ, HOST_INPUT, (u64)&c, 1);
         die(46);
+    }
+    if (m == MODE_READ_STOP) {
+        mask_sigchld(SIG_UNBLOCK);
+        /* Never EINTR: SA_RESTART restarts a read (signal(7)). */
+        if (sys3(NR_READ, HOST_INPUT, (u64)&c, 1) != 1 || c != 'R') {
+            die(48);
+        }
+        if (child_stops != 1 || child_continues != 1) {
+            die(49);
+        }
+        release_child();
+        wait_for_child(0, 0);
+        join_worker();
+        say("RESIDENT_READ_STOP_OK\n");
+        return 0;
     }
     i64 got = sys3(NR_READ, HOST_INPUT, (u64)&c, 1);
     *fresh = (unsigned char)c;

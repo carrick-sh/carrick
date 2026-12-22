@@ -3249,8 +3249,9 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
     // `SIGSEGV`/`SIGBUS` guard handler installs: the soft root's MM is
     // admitted, so its owner can deliver a caught signal, #2814), the
     // delegated root's `brk` (214), and the terminal `exit_group` (94) in the
-    // ring; the root's control slot serves the guard's `sigaltstack` (132)
-    // and `rt_sigprocmask` (135). Nothing is refused.
+    // ring. The resident root's `ppoll` (73) of its standard descriptors is
+    // the ring's too (#4258, M1). The root's control slot serves the guard's
+    // `sigaltstack` (132) and `rt_sigprocmask` (135). Nothing is refused.
     assert_counted_enosys(&receipt.counted_enosys, &[], "musl hello");
     assert_eq!(
         served.map(|served| served
@@ -3258,6 +3259,7 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
             .map(|(nr, _, count)| (nr, count))
             .collect::<Vec<_>>()),
         Some(vec![
+            (73, 1),
             (94, 1),
             (96, 1),
             (132, 3),

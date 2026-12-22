@@ -10,6 +10,9 @@
 #   S  a root without ring thread stock keeps waiting for its registration.
 #   L  the leader's raw exit goes to a host thread a resident root lacks.
 #   U  an entry or fault is served on a registered home no load switched in.
+#   J  the committed root still counts as host-loaded, so a stop leaves the
+#      ring.
+#   F  the first touch of a page the host mapped names no supplier.
 #
 # Unit rows run on any Linux host. On Linux arm64 the production CLI rows
 # (`carrick debug soft-run`) must go red for P and N too.
@@ -21,7 +24,8 @@ runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
 process=crates/carrick-el1-linux/src/aarch64_process.rs
 native=crates/carrick-el1-linux/src/native_process_runtime.rs
 sched=crates/carrick-sched-core/src/lib.rs
-files=("$seat" "$rule" "$runner" "$process" "$native" "$sched")
+fault=crates/carrick-el1/src/fault.rs
+files=("$seat" "$rule" "$runner" "$process" "$native" "$sched" "$fault")
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 if [[ -n $(git status --porcelain --untracked-files=no -- "${files[@]}") ]]; then
@@ -38,6 +42,9 @@ runtime_tests() {
 }
 el1_tests() {
     cargo test --locked -p carrick-el1-linux --lib resident_root_tests -- --test-threads=1
+}
+fault_tests() {
+    cargo test --locked -p carrick-el1 --lib fault::
 }
 cli_rows() {
     CARRICK_SOFT_A64_TESTS=a64_soft_run CARRICK_SOFT_A64_LOG_DIR="$logs/$1-cli" \
@@ -77,7 +84,7 @@ mutant() {
     restore
 }
 
-for suite in runtime_tests el1_tests; do
+for suite in runtime_tests el1_tests fault_tests; do
     if "$suite" > "$logs/base-$suite.log" 2>&1; then
         echo "baseline $suite: green"
     else
@@ -131,5 +138,16 @@ mutant U "$sched" \
     '(s.current().is_none() && matches!(s.retained_home(), RetainedHome::Record(_))).then(' \
     '(s.current().is_none() && matches!(s.retained_home(), RetainedHome::Record(_)) && false).then(' \
     el1_tests an_unswitched_registered_home_is_never_entered_or_supplied
+
+mutant J "$native" \
+    '        leader.host_loaded = false;' \
+    '' \
+    el1_tests a_default_stop_parks_the_resident_root_on_its_own_record
+
+mutant F "$fault" \
+    '                    owner.outcome.set(OwnerFaultSupplyOutcome::HostOwned);
+                    supply.note(FaultVerdict::HostOwned);' \
+    '                    supply.note(FaultVerdict::WindowRefused);' \
+    fault_tests owner_first_touch_of_a_host_mapped_page_names_the_host
 
 exit "$failed"
