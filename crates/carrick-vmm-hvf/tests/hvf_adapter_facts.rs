@@ -25,6 +25,12 @@
 //! - **A waiting guest.** A guest `wfi` with nothing pending does not spin the
 //!   host CPU. With the in-kernel GIC HVF parks it inside the run until a
 //!   kick; without the GIC HVF traps it to the host.
+//! - **What ends an idle vCPU's sleep** (#4384, not yet run on m4). With the
+//!   in-kernel GIC, an SGI another vCPU sends, and the vCPU's own virtual
+//!   timer, each complete a parked `wfi` in the guest, with no host kick.
+//! - **Guest-set TSO** (#4384, not yet run on m4). Guest EL1 can set
+//!   `ACTLR_EL1.EnTSO` itself, reads it back, and its loads and stores are
+//!   then ordered as x86-TSO orders them.
 //!
 //! The contract mirrors `trap_engine_hvf.rs`: every test is `#[ignore]`d so a
 //! bare `cargo test` never selects it; `HV_DENIED` is a failure, never a skip;
@@ -68,6 +74,8 @@ const CMP_X0_X2: u32 = 0xeb02_001f; // subs xzr, x0, x2
 const BNE_BACK_2: u32 = 0x54ff_ffc1; // b.ne .-8
 const B_BACK_1: u32 = 0x17ff_ffff; // b .-4
 const WFI: u32 = 0xd503_207f; // wfi
+const HVC3: u32 = 0xd400_0062; // hvc #3
+const B_SELF: u32 = 0x1400_0000; // b .
 
 /// `hvc #0` at entry (one completed run), then a counting loop from
 /// `GPA + 4` that leaves through `hvc #1` once `x0 == x2`.
@@ -90,6 +98,191 @@ impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
 const _: fn() = || {
     let _ = <applevisor::vcpu::Vcpu as AmbiguousIfSend<_>>::some_item;
 };
+
+// Guest programs too long for hand-encoded words. Each is copied into guest
+// memory, so it is position independent and touches no symbol.
+core::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    // Idle as Carrick's EL1 does (`dsb sy; wfi`, IRQs masked). A `wfi` may
+    // complete for no reason, so only a pending group-1 INTID ends the loop:
+    // x0 = that INTID (left pending, not acknowledged), x1 = `wfi`s taken.
+    "_carrick_fact_idle:",
+    "mov x1, #0",
+    "1: dsb sy",
+    "wfi",
+    "add x1, x1, #1",
+    "mrs x0, s3_0_c12_c12_2", // ICC_HPPIR1_EL1
+    "cmp x0, #1023",
+    "b.eq 1b",
+    "hvc #2",
+    "b .",
+    "_carrick_fact_idle_end:",
+    // Send the SGI in x3 (an ICC_SGI1R_EL1 word).
+    "_carrick_fact_send_sgi:",
+    "dsb sy",
+    "msr s3_0_c12_c11_5, x3", // ICC_SGI1R_EL1
+    "isb",
+    "hvc #1",
+    "b .",
+    "_carrick_fact_send_sgi_end:",
+    // Arm the virtual timer CNTFRQ/10 ticks (100 ms) ahead with CNTV_CTL =
+    // x6, then idle. At the exit x5 = the deadline, x7 = the counter after
+    // the wake and x8 = CNTV_CTL (ISTATUS is bit 2).
+    "_carrick_fact_timer_idle:",
+    "mrs x4, cntfrq_el0",
+    "mov x5, #10",
+    "udiv x4, x4, x5",
+    "isb",
+    "mrs x5, cntvct_el0",
+    "add x5, x5, x4",
+    "msr cntv_cval_el0, x5",
+    "msr cntv_ctl_el0, x6",
+    "isb",
+    "mov x1, #0",
+    "1: dsb sy",
+    "wfi",
+    "add x1, x1, #1",
+    "mrs x0, s3_0_c12_c12_2",
+    "cmp x0, #1023",
+    "b.eq 1b",
+    "isb",
+    "mrs x7, cntvct_el0",
+    "mrs x8, cntv_ctl_el0",
+    "msr cntv_ctl_el0, xzr",
+    "isb",
+    "hvc #2",
+    "b .",
+    "_carrick_fact_timer_idle_end:",
+    // Set EnTSO from EL1: x0 = ACTLR_EL1 before, x2 = its readback.
+    "_carrick_fact_set_tso:",
+    "mrs x0, actlr_el1",
+    "orr x1, x0, #2",
+    "msr actlr_el1, x1",
+    "isb",
+    "mrs x2, actlr_el1",
+    "hvc #0",
+    "b .",
+    "_carrick_fact_set_tso_end:",
+    // Two-CPU litmus tests. In: x0 = role, x2 = iterations, x9 != 0 to set
+    // EnTSO here first, x10 = data page, x11 = 0 for message passing, 1 for
+    // store buffering. Out: x12 = relaxed outcomes, x13 = ACTLR_EL1 at the
+    // end. Every variable has its own cache lines:
+    //   x14 = X, x15 = Y, x16 = own barrier word, x17 = the peer's.
+    "_carrick_fact_litmus:",
+    "cbz x9, 1f",
+    "mrs x1, actlr_el1",
+    "orr x1, x1, #2",
+    "msr actlr_el1, x1",
+    "1: dsb sy",
+    "isb",
+    "mov x14, x10",
+    "add x15, x10, #0x400",
+    "add x16, x10, #0x800",
+    "add x17, x10, #0xc00",
+    "add x19, x10, #0x1000",
+    "add x20, x19, #0x400",
+    "mov x12, #0",
+    "mov x3, #0",
+    "cbz x0, 2f",
+    "mov x4, x16",
+    "mov x16, x17",
+    "mov x17, x4",
+    "2: cbnz x11, 20f",
+    "cbnz x0, 10f",
+    // Message passing, writer: X = k, then Y = k, with plain stores. Each
+    // side first owns the line the other will touch second.
+    "3: add x3, x3, #1",
+    "str x3, [x15, #8]",
+    "stlr x3, [x16]",
+    "4: ldar x4, [x17]",
+    "cmp x4, x3",
+    "b.lo 4b",
+    "str x3, [x14]",
+    "str x3, [x15]",
+    "cmp x3, x2",
+    "b.lo 3b",
+    "b 30f",
+    // Message passing, reader: wait for Y = k with plain loads, then load X.
+    // Relaxed: Y is new and X is still old, which TSO forbids.
+    "10: add x3, x3, #1",
+    "str x3, [x14, #8]",
+    "stlr x3, [x16]",
+    "11: ldar x4, [x17]",
+    "cmp x4, x3",
+    "b.lo 11b",
+    "12: ldr x5, [x15]",
+    "cmp x5, x3",
+    "b.lo 12b",
+    "ldr x6, [x14]",
+    "cmp x6, x3",
+    "cinc x12, x12, lo",
+    "cmp x3, x2",
+    "b.lo 10b",
+    "b 30f",
+    // Store buffering: store own variable, load the peer's. Relaxed: both
+    // loads are old. x86-TSO allows it, so it never decides the fact; it
+    // shows that the two CPUs still race with EnTSO set.
+    "20: mov x7, x14",
+    "mov x8, x15",
+    "cbz x0, 21f",
+    "mov x7, x15",
+    "mov x8, x14",
+    "mov x4, x19",
+    "mov x19, x20",
+    "mov x20, x4",
+    "21: add x3, x3, #1",
+    "lsl x21, x3, #1",
+    "sub x22, x21, #1",
+    "stlr x22, [x16]",
+    "22: ldar x4, [x17]",
+    "cmp x4, x22",
+    "b.lo 22b",
+    "str x3, [x7]",
+    "ldr x5, [x8]",
+    "str x5, [x19]",
+    "stlr x21, [x16]",
+    "23: ldar x4, [x17]",
+    "cmp x4, x21",
+    "b.lo 23b",
+    "ldr x6, [x20]",
+    "cmp x5, x3",
+    "ccmp x6, x3, #2, lo", // both old: LO; else C set, so not LO
+    "cinc x12, x12, lo",
+    "cmp x3, x2",
+    "b.lo 21b",
+    "30: dsb sy",
+    "mrs x13, actlr_el1",
+    "hvc #1",
+    "b .",
+    "_carrick_fact_litmus_end:",
+);
+
+unsafe extern "C" {
+    static carrick_fact_idle: u32;
+    static carrick_fact_idle_end: u32;
+    static carrick_fact_send_sgi: u32;
+    static carrick_fact_send_sgi_end: u32;
+    static carrick_fact_timer_idle: u32;
+    static carrick_fact_timer_idle_end: u32;
+    static carrick_fact_set_tso: u32;
+    static carrick_fact_set_tso_end: u32;
+    static carrick_fact_litmus: u32;
+    static carrick_fact_litmus_end: u32;
+    fn sys_icache_invalidate(start: *mut c_void, len: usize);
+}
+
+/// The words between two `global_asm!` labels above.
+macro_rules! guest_program {
+    ($start:ident, $end:ident) => {{
+        let (start, end) = (&raw const $start, &raw const $end);
+        // SAFETY: both labels bound one contiguous run of this image's text.
+        unsafe {
+            let words = usize::try_from(end.offset_from(start)).expect("program length");
+            std::slice::from_raw_parts(start, words)
+        }
+    }};
+}
 
 /// Run `body` in a fresh child process (one VM per process), bounded by
 /// `limit`. A child that outlives the bound is killed and reaped, and the
@@ -156,6 +349,7 @@ fn isolated(name: &str, limit: Duration, body: fn()) {
 /// One process's VM with one page of guest code at `GPA`.
 struct RawVm {
     memory: *mut c_void,
+    size: usize,
 }
 
 impl RawVm {
@@ -164,6 +358,16 @@ impl RawVm {
     /// # Safety
     /// One VM per process: call once, from a fresh fact child.
     unsafe fn new(code: &[u32], gic: bool) -> Self {
+        // SAFETY: the caller's contract.
+        unsafe { Self::with_programs(&[(0, code)], SIZE, gic) }
+    }
+
+    /// As [`Self::new`], with `size` bytes at `GPA` and each program at its
+    /// own byte offset.
+    ///
+    /// # Safety
+    /// As [`Self::new`].
+    unsafe fn with_programs(programs: &[(usize, &[u32])], size: usize, gic: bool) -> Self {
         unsafe {
             let rc = hv::hv_vm_create(std::ptr::null_mut());
             assert_eq!(
@@ -194,26 +398,37 @@ impl RawVm {
             }
             let memory = libc::mmap(
                 std::ptr::null_mut(),
-                SIZE,
+                size,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_ANON | libc::MAP_PRIVATE,
                 -1,
                 0,
             );
             assert_ne!(memory, libc::MAP_FAILED);
-            for (index, word) in code.iter().enumerate() {
-                memory.cast::<u32>().add(index).write(*word);
+            for (offset, code) in programs {
+                assert!(
+                    offset + size_of_val(*code) <= size,
+                    "program at {offset:#x}"
+                );
+                for (index, word) in code.iter().enumerate() {
+                    memory
+                        .byte_add(*offset)
+                        .cast::<u32>()
+                        .add(index)
+                        .write(*word);
+                }
             }
+            sys_icache_invalidate(memory, size);
             assert_eq!(
                 hv::hv_vm_map(
                     memory,
                     GPA,
-                    SIZE,
+                    size,
                     hv::HV_MEMORY_READ | hv::HV_MEMORY_WRITE | hv::HV_MEMORY_EXEC,
                 ),
                 HV_SUCCESS
             );
-            Self { memory }
+            Self { memory, size }
         }
     }
 
@@ -221,8 +436,8 @@ impl RawVm {
     /// Every vCPU of this VM is already destroyed on its owner thread.
     unsafe fn destroy(self) {
         unsafe {
-            assert_eq!(hv::hv_vm_unmap(GPA, SIZE), HV_SUCCESS);
-            assert_eq!(libc::munmap(self.memory, SIZE), 0);
+            assert_eq!(hv::hv_vm_unmap(GPA, self.size), HV_SUCCESS);
+            assert_eq!(libc::munmap(self.memory, self.size), 0);
             assert_eq!(hv::hv_vm_destroy(), HV_SUCCESS);
         }
     }
@@ -270,6 +485,20 @@ impl Cpu {
         // SAFETY: owner-thread register read of a live vCPU.
         let rc = unsafe { hv::hv_vcpu_get_reg(self.id, reg, &mut value) };
         assert_eq!(rc, HV_SUCCESS, "hv_vcpu_get_reg({reg:?}) rc={rc:#x}");
+        value
+    }
+
+    fn set_sys(&self, reg: hv::hv_sys_reg_t, value: u64) {
+        // SAFETY: owner-thread system register write of a live vCPU.
+        let rc = unsafe { hv::hv_vcpu_set_sys_reg(self.id, reg, value) };
+        assert_eq!(rc, HV_SUCCESS, "hv_vcpu_set_sys_reg({reg:?}) rc={rc:#x}");
+    }
+
+    fn get_sys(&self, reg: hv::hv_sys_reg_t) -> u64 {
+        let mut value = 0;
+        // SAFETY: owner-thread system register read of a live vCPU.
+        let rc = unsafe { hv::hv_vcpu_get_sys_reg(self.id, reg, &mut value) };
+        assert_eq!(rc, HV_SUCCESS, "hv_vcpu_get_sys_reg({reg:?}) rc={rc:#x}");
         value
     }
 
@@ -719,5 +948,410 @@ fn hvf_fact_guest_wfi_does_not_spin_the_host_with_gic() {
         "hvf_fact_guest_wfi_does_not_spin_the_host_with_gic",
         Duration::from_secs(10),
         || wfi_wait(true),
+    );
+}
+
+/// Give a new vCPU affinity `index` and enable `intid` alone in group 1, as
+/// `gic.rs` brings up a carrier vCPU. Owner thread, before the first run.
+fn enable_private_interrupt(cpu: &Cpu, index: u16, intid: u32) {
+    use hv::hv_gic_icc_reg_t as Icc;
+    use hv::hv_gic_redistributor_reg_t as R;
+    // MPIDR before any redistributor access (hv_gic.h).
+    cpu.set_sys(
+        hv::hv_sys_reg_t::MPIDR_EL1,
+        carrick_guest_arch::Mpidr::for_index(index).raw(),
+    );
+    let all = u64::from(u32::MAX);
+    let bit = 1_u64 << intid;
+    for (reg, value) in [
+        (R::ICENABLER0, all & !bit),
+        (R::ICPENDR0, all),
+        (R::ICACTIVER0, all),
+        (R::IGROUPR0, bit),
+        (R::ISENABLER0, bit),
+    ] {
+        // SAFETY: owner thread of a live vCPU of this GIC VM.
+        let rc = unsafe { hv::hv_gic_set_redistributor_reg(cpu.id, reg, value) };
+        assert_eq!(rc, HV_SUCCESS, "{reg:?} rc={rc:#x}");
+    }
+    for (reg, value) in [
+        (Icc::PMR_EL1, u64::from(carrick_el1_abi::GIC_PRIORITY_MASK)),
+        (Icc::IGRPEN1_EL1, 1),
+    ] {
+        // SAFETY: as above.
+        let rc = unsafe { hv::hv_gic_set_icc_reg(cpu.id, reg, value) };
+        assert_eq!(rc, HV_SUCCESS, "{reg:?} rc={rc:#x}");
+    }
+}
+
+/// One run bounded by a host kick `bound` after it starts. The answer cannot
+/// be confused with the bound: a run the kick ended returns `CANCELED`.
+fn run_bounded(cpu: &Cpu, bound: Duration) -> Stop {
+    let id = cpu.id;
+    let (done, waiting) = mpsc::channel::<()>();
+    let kicker = std::thread::spawn(move || {
+        if waiting.recv_timeout(bound) == Err(mpsc::RecvTimeoutError::Timeout) {
+            assert_eq!(kick(id), HV_SUCCESS, "the bounding kick");
+        }
+    });
+    let stop = cpu.run();
+    drop(done);
+    kicker.join().expect("bounding kicker");
+    stop
+}
+
+/// How an idle run ended, and whether `intid` ended it in the guest.
+fn idle_class(stop: Stop, intid: u32) -> &'static str {
+    match (stop.reason, stop.ec, stop.imm) {
+        (hv::hv_exit_reason_t::EXCEPTION, EC_HVC64, 2) if stop.x0 == u64::from(intid) => {
+            "wakes-in-guest"
+        }
+        (hv::hv_exit_reason_t::EXCEPTION, EC_HVC64, 2) => "wakes-for-another-interrupt",
+        (hv::hv_exit_reason_t::VTIMER_ACTIVATED, ..) => "exits-to-host-for-vtimer",
+        (hv::hv_exit_reason_t::EXCEPTION, EC_WFX, _) => "wfi-traps-to-host",
+        (hv::hv_exit_reason_t::CANCELED, ..) => "sleeps-until-kick",
+        _ => "other",
+    }
+}
+
+fn yes_no(answer: bool) -> &'static str {
+    if answer { "yes" } else { "no" }
+}
+
+/// How long a control must stay asleep, and the bound on a wake.
+const IDLE_CONTROL: Duration = Duration::from_millis(300);
+const IDLE_BOUND: Duration = Duration::from_secs(3);
+
+/// The control every idle fact runs first: the same program with nothing to
+/// wake it sleeps until the kick. Without it a `wfi` that never sleeps would
+/// pass for one an interrupt ended.
+fn assert_sleeps_unprompted(what: &str, stop: Stop, intid: u32) {
+    let class = idle_class(stop, intid);
+    println!("HVF_FACT {what} control class={class} {stop:?}");
+    assert_eq!(
+        class, "sleeps-until-kick",
+        "{what}: the control did not sleep, so the fact is unmeasured: {stop:?}"
+    );
+    assert!(stop.elapsed >= IDLE_CONTROL / 2, "{what}: {stop:?}");
+}
+
+/// Does an SGI from another vCPU end an idle vCPU's `wfi`, with no host kick?
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-adapter-facts"]
+fn hvf_fact_idle_wfi_is_ended_by_a_peer_sgi() {
+    const SENDER_AT: usize = 0x400;
+    isolated(
+        "hvf_fact_idle_wfi_is_ended_by_a_peer_sgi",
+        Duration::from_secs(20),
+        || {
+            let intid = carrick_el1_abi::GIC_RESCHED_INTID;
+            let idle = guest_program!(carrick_fact_idle, carrick_fact_idle_end);
+            let send = guest_program!(carrick_fact_send_sgi, carrick_fact_send_sgi_end);
+            // SAFETY: fresh fact child, one VM.
+            let vm = unsafe { RawVm::with_programs(&[(0, idle), (SENDER_AT, send)], SIZE, true) };
+            let cpu = Cpu::create();
+            enable_private_interrupt(&cpu, 0, intid);
+            let target =
+                carrick_guest_arch::sgi_target_of(cpu.get_sys(hv::hv_sys_reg_t::MPIDR_EL1));
+            // The sender exists before the control, so the two runs differ
+            // only in the SGI.
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let sender = std::thread::spawn(move || {
+                let cpu = Cpu::create();
+                enable_private_interrupt(&cpu, 1, intid);
+                cpu.set(hv::hv_reg_t::PC, GPA + SENDER_AT as u64);
+                cpu.set(hv::hv_reg_t::X3, (u64::from(intid) << 24) | target);
+                ready_tx.send(()).expect("sender ready");
+                go_rx.recv().expect("send order");
+                // The idle vCPU is asleep by now; were it not, the pending
+                // SGI would still have to end its `wfi`.
+                std::thread::sleep(Duration::from_millis(100));
+                let sent = Instant::now();
+                let stop = cpu.run();
+                cpu.destroy();
+                (sent, stop)
+            });
+            ready_rx.recv().expect("sender ready");
+
+            assert_sleeps_unprompted("idle_sgi", run_bounded(&cpu, IDLE_CONTROL), intid);
+
+            cpu.set(hv::hv_reg_t::PC, GPA);
+            go_tx.send(()).expect("send order");
+            let cpu_before = thread_cpu_ns();
+            let stop = run_bounded(&cpu, IDLE_BOUND);
+            let woke = Instant::now();
+            let cpu_ns = thread_cpu_ns() - cpu_before;
+            let (sent, sender_stop) = sender.join().expect("sender");
+            let class = idle_class(stop, intid);
+            let answer = class == "wakes-in-guest";
+            println!(
+                "HVF_FACT idle_sgi answer={} class={class} intid={} wfis={} \
+                 send_to_return={:?} thread_cpu_ns={cpu_ns} sender={sender_stop:?} {stop:?}",
+                yes_no(answer),
+                stop.x0,
+                cpu.get(hv::hv_reg_t::X1),
+                woke.saturating_duration_since(sent),
+            );
+            assert_hvc(sender_stop, 1, "the sender's own run");
+            assert!(
+                answer,
+                "an SGI did not end the idle wfi in the guest: {stop:?}"
+            );
+            cpu.destroy();
+            // SAFETY: both vCPUs were destroyed on their own threads.
+            unsafe { vm.destroy() };
+        },
+    );
+}
+
+/// Does the vCPU's own virtual timer end its idle `wfi`, with no host kick?
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-adapter-facts"]
+fn hvf_fact_idle_wfi_is_ended_by_the_virtual_timer() {
+    isolated(
+        "hvf_fact_idle_wfi_is_ended_by_the_virtual_timer",
+        Duration::from_secs(20),
+        || {
+            const ENABLE: u64 = 1;
+            const IMASK: u64 = 2;
+            const ISTATUS: u64 = 4;
+            let intid = carrick_el1_abi::GIC_VTIMER_INTID;
+            let program = guest_program!(carrick_fact_timer_idle, carrick_fact_timer_idle_end);
+            // SAFETY: fresh fact child, one VM, one owner-thread vCPU.
+            let vm = unsafe { RawVm::new(program, true) };
+            let cpu = Cpu::create();
+            enable_private_interrupt(&cpu, 0, intid);
+
+            // The same expiring timer with its interrupt masked: the control
+            // sleeps past the 100 ms deadline.
+            cpu.set(hv::hv_reg_t::X6, ENABLE | IMASK);
+            assert_sleeps_unprompted("idle_vtimer", run_bounded(&cpu, IDLE_CONTROL), intid);
+
+            cpu.set(hv::hv_reg_t::PC, GPA);
+            cpu.set(hv::hv_reg_t::X6, ENABLE);
+            let cpu_before = thread_cpu_ns();
+            let stop = run_bounded(&cpu, IDLE_BOUND);
+            let cpu_ns = thread_cpu_ns() - cpu_before;
+            let deadline = cpu.get(hv::hv_reg_t::X5);
+            let woke = cpu.get(hv::hv_reg_t::X7);
+            let ctl = cpu.get(hv::hv_reg_t::X8);
+            let class = idle_class(stop, intid);
+            let expired = ctl & ISTATUS != 0 && woke >= deadline;
+            let answer = class == "wakes-in-guest" && expired;
+            println!(
+                "HVF_FACT idle_vtimer answer={} class={class} intid={} wfis={} \
+                 deadline={deadline} counter_after={woke} cntv_ctl={ctl:#x} \
+                 thread_cpu_ns={cpu_ns} {stop:?}",
+                yes_no(answer),
+                stop.x0,
+                cpu.get(hv::hv_reg_t::X1),
+            );
+            assert!(
+                answer,
+                "the virtual timer did not end the idle wfi in the guest: {stop:?}"
+            );
+            cpu.destroy();
+            // SAFETY: the only vCPU was destroyed on this thread.
+            unsafe { vm.destroy() };
+        },
+    );
+}
+
+/// `ACTLR_EL1.EnTSO` (applevisor-sys: "the ACTLR_EL1.EnTSO bit (index 1)").
+const EN_TSO: u64 = 1 << 1;
+/// Offsets in the TSO fact's guest memory.
+const TSO_SIZE: usize = 0x10000;
+const LITMUS_AT: usize = 0x400;
+const VECTORS_AT: usize = 0x1000;
+const TABLE_AT: usize = 0x4000;
+const DATA_AT: usize = 0x8000;
+/// `hvc` immediate of every exception vector.
+const HVC_VECTOR: u64 = 3;
+
+/// Turn on stage 1 with one identity-mapped 1 GiB Normal write-back block.
+/// With translation off every data access is Device memory, which the CPU
+/// keeps in order whatever EnTSO says, and the litmus would prove nothing.
+fn enable_cacheable_identity_map(cpu: &Cpu) {
+    use hv::hv_sys_reg_t as S;
+    cpu.set_sys(S::MAIR_EL1, 0xff);
+    // T0SZ=25 (39-bit VA, so the walk starts at level 1), 4 KiB granule,
+    // write-back inner-shareable walks, TTBR1 disabled.
+    cpu.set_sys(
+        S::TCR_EL1,
+        25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23),
+    );
+    cpu.set_sys(S::TTBR0_EL1, GPA + TABLE_AT as u64);
+    cpu.set_sys(S::VBAR_EL1, GPA + VECTORS_AT as u64);
+    // RES1 bits, then I, C and M.
+    cpu.set_sys(S::SCTLR_EL1, 0x30d0_0800 | (1 << 12) | (1 << 2) | 1);
+}
+
+/// Who sets EnTSO before the litmus runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tso {
+    Off,
+    Host,
+    Guest,
+}
+
+/// What one two-vCPU litmus run counted, and the EnTSO bit each CPU read
+/// from its own `ACTLR_EL1` at the end.
+#[derive(Clone, Copy, Debug)]
+struct Litmus {
+    relaxed: u64,
+    en_tso: [bool; 2],
+}
+
+fn litmus(vm: &RawVm, tso: Tso, store_buffering: bool, iterations: u64) -> Litmus {
+    // SAFETY: the data area is in the VM's live mapping and no vCPU exists.
+    unsafe {
+        vm.memory
+            .byte_add(DATA_AT)
+            .cast::<u8>()
+            .write_bytes(0, TSO_SIZE - DATA_AT);
+    }
+    let cpus = [0_u64, 1].map(|role| {
+        std::thread::spawn(move || {
+            let cpu = Cpu::create();
+            enable_cacheable_identity_map(&cpu);
+            if tso == Tso::Host {
+                cpu.set_sys(hv::hv_sys_reg_t::ACTLR_EL1, EN_TSO);
+            }
+            cpu.set(hv::hv_reg_t::PC, GPA + LITMUS_AT as u64);
+            cpu.set(hv::hv_reg_t::X0, role);
+            cpu.set(hv::hv_reg_t::X2, iterations);
+            cpu.set(hv::hv_reg_t::X9, u64::from(tso == Tso::Guest));
+            cpu.set(hv::hv_reg_t::X10, GPA + DATA_AT as u64);
+            cpu.set(hv::hv_reg_t::X11, u64::from(store_buffering));
+            // A host interrupt never ends the run: only the program's `hvc`,
+            // a fault's vector or the fact's watchdog does.
+            let stop = cpu.run();
+            assert_hvc(stop, 1, "the litmus program");
+            let out = (cpu.get(hv::hv_reg_t::X12), cpu.get(hv::hv_reg_t::X13));
+            cpu.destroy();
+            out
+        })
+    });
+    let [first, second] = cpus.map(|cpu| cpu.join().expect("litmus vCPU"));
+    Litmus {
+        // The message-passing reader is CPU 1; both CPUs count the same
+        // store-buffering outcomes.
+        relaxed: second.0,
+        en_tso: [first.1 & EN_TSO != 0, second.1 & EN_TSO != 0],
+    }
+}
+
+/// Can guest EL1 turn on `ACTLR_EL1.EnTSO` itself, and does it take effect?
+///
+/// The effect is judged by message passing: weak ordering lets a reader see
+/// the second store without the first, and x86-TSO forbids it. Store
+/// buffering cannot judge it, because TSO allows that outcome too; it is
+/// reported to show the CPUs still race once message passing reads zero.
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-adapter-facts"]
+fn hvf_fact_guest_el1_can_enable_tso_through_actlr() {
+    isolated(
+        "hvf_fact_guest_el1_can_enable_tso_through_actlr",
+        Duration::from_secs(120),
+        || {
+            const ITERATIONS: u64 = 2_000_000;
+            let set = guest_program!(carrick_fact_set_tso, carrick_fact_set_tso_end);
+            let program = guest_program!(carrick_fact_litmus, carrick_fact_litmus_end);
+            let mut vectors = [0_u32; 0x800 / 4];
+            for slot in vectors.chunks_exact_mut(0x80 / 4) {
+                slot[0] = HVC3;
+                slot[1] = B_SELF;
+            }
+            // One level-1 block: valid, AttrIndx 0, inner shareable, AF, EL1 RW.
+            let table = [0x701_u32, 0];
+            // SAFETY: fresh fact child, one VM.
+            let vm = unsafe {
+                RawVm::with_programs(
+                    &[
+                        (0, set),
+                        (LITMUS_AT, program),
+                        (VECTORS_AT, &vectors),
+                        (TABLE_AT, &table),
+                    ],
+                    TSO_SIZE,
+                    false,
+                )
+            };
+
+            // 1. The write itself: does it trap, fault or read back?
+            let (class, before, readback, host_view) = {
+                let cpu = Cpu::create();
+                enable_cacheable_identity_map(&cpu);
+                let stop = run_bounded(&cpu, IDLE_BOUND);
+                let class = match (stop.reason, stop.ec, stop.imm) {
+                    (hv::hv_exit_reason_t::EXCEPTION, EC_HVC64, 0) => "completes",
+                    (hv::hv_exit_reason_t::EXCEPTION, EC_HVC64, HVC_VECTOR) => "faults-in-guest",
+                    (hv::hv_exit_reason_t::EXCEPTION, ..) => "traps-to-host",
+                    _ => "other",
+                };
+                println!(
+                    "HVF_FACT entso_write class={class} esr_el1={:#x} elr_el1={:#x} {stop:?}",
+                    cpu.get_sys(hv::hv_sys_reg_t::ESR_EL1),
+                    cpu.get_sys(hv::hv_sys_reg_t::ELR_EL1),
+                );
+                let seen = (
+                    class,
+                    stop.x0,
+                    cpu.get(hv::hv_reg_t::X2),
+                    cpu.get_sys(hv::hv_sys_reg_t::ACTLR_EL1),
+                );
+                cpu.destroy();
+                seen
+            };
+            let took = class == "completes" && readback & EN_TSO != 0;
+            println!(
+                "HVF_FACT entso_readback answer={} actlr_before={before:#x} \
+                 guest_readback={readback:#x} host_view={host_view:#x}",
+                yes_no(took),
+            );
+
+            // 2. The effect, against two controls: no TSO, and the host's own
+            // `hv_vcpu_set_sys_reg`, which Carrick uses for Rosetta today.
+            let mut counts = Vec::new();
+            for tso in [Tso::Off, Tso::Host, Tso::Guest] {
+                if tso == Tso::Guest && !took {
+                    continue;
+                }
+                let mp = litmus(&vm, tso, false, ITERATIONS);
+                let sb = litmus(&vm, tso, true, ITERATIONS);
+                println!(
+                    "HVF_FACT entso_litmus tso={tso:?} iterations={ITERATIONS} \
+                     mp_relaxed={} sb_relaxed={} en_tso_at_end={:?}/{:?}",
+                    mp.relaxed, sb.relaxed, mp.en_tso, sb.en_tso
+                );
+                counts.push(mp.relaxed);
+            }
+            let detects = counts[0] > 0 && counts[1] == 0;
+            let effect = match counts.get(2) {
+                None => "untested",
+                Some(_) if !detects => "inconclusive",
+                Some(0) => "yes",
+                Some(_) => "no",
+            };
+            println!(
+                "HVF_FACT entso answer={} write={class} readback={} effect={effect}",
+                if took && effect == "inconclusive" {
+                    "inconclusive"
+                } else {
+                    yes_no(effect == "yes")
+                },
+                yes_no(took),
+            );
+            // SAFETY: every vCPU was destroyed on its own thread.
+            unsafe { vm.destroy() };
+            assert!(took, "guest EL1 cannot set ACTLR_EL1.EnTSO ({class})");
+            assert!(
+                detects,
+                "the litmus does not tell weak ordering from host-set TSO \
+                 (message-passing counts {counts:?}), so the effect is unmeasured"
+            );
+            assert_eq!(effect, "yes", "guest-set EnTSO did not order the guest");
+        },
     );
 }
