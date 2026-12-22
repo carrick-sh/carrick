@@ -1,6 +1,6 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
 use crate::{
-    At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, State, check,
+    At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, Spin, State, check,
     drain::{nothing_woken, queue_woken},
     list::Place,
 };
@@ -208,7 +208,8 @@ impl<P: Platform> Word<P> {
         let (Ok(old) | Err(old)) = self.update(order, |b| Some(Bits(b.0 & !(0xfe << 8))));
         Alerts(old.alerts().0 & !Alerts::KILL.0)
     }
-    /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for.
+    /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
+    /// thread's gates can't move or go away, so this may follow its word to them.
     ///
     /// # Safety
     /// Every CPU is idle, and stays so. The caller has seen what each did before.
@@ -381,19 +382,20 @@ impl<P: Platform> Word<P> {
     /// It was asleep, and we have claimed it.
     fn woken(&self) {
         // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,
-        // so it can't end. The pointer is to the whole word.
-        P::drain_list(|list| unsafe { list.push_woken(NonNull::from(self).cast()) })
+        // so it can't end. The pointer is to the whole word. Pushing doesn't sleep.
+        unsafe { P::drain_list(|list| list.push_woken(NonNull::from(self).cast())) }
     }
     /// # Safety
     /// The errand of a thread that was claimed asleep, and not queued since.
     unsafe fn queue(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         note!("queues a thread");
-        // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs.
-        P::queue(unsafe { &(*errand.cast::<Self>().as_ptr()).seat }, at)
+        // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs. The
+        // claim that won pushed it once, after a `park` that said yes.
+        unsafe { P::queue(&(*errand.cast::<Self>().as_ptr()).seat, at) }
     }
 
     /// This thread is about to wait in this place too.
-    pub(crate) fn remember<T: State, L: Level>(&self, place: &Place<T, L, P>) {
+    pub(crate) fn remember<T: State, L: Spin>(&self, place: &Place<T, L, P>) {
         let look: NonNull<dyn Look> = NonNull::from(place);
         // SAFETY: only this thread changes its places, and this one is in no queue yet.
         unsafe {
@@ -404,7 +406,9 @@ impl<P: Platform> Word<P> {
 
     pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
         nothing_woken::<P>();
-        P::switch_away(&self.seat, at, || self.park());
+        // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after
+        // `park` queues it.
+        unsafe { P::switch_away(&self.seat, at, || self.park()) };
     }
 
     /// Woken -> Running. Says who won, and the alerts that were due.

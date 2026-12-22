@@ -26,13 +26,19 @@ use std::{
 /// Its name, with many locks and with one, and how many forced switches the quick run allows.
 type Scenario = (&'static str, [fn(); 2], Option<usize>);
 fn scenario(name: &str) -> Scenario {
+    let stops = objects::STOPS.iter().map(|(s, _)| s);
     let mut all = threads::ALL
         .iter()
         .chain(objects::ALL)
-        .chain(objects::STOPS)
-        .chain(locks::ALL);
+        .chain(locks::ALL)
+        .chain(stops);
     *all.find(|s| s.0 == name)
         .unwrap_or_else(|| panic!("no scenario {name}"))
+}
+/// The words with which a scenario must stop the kernel, if it must.
+fn last_words(name: &str) -> Option<&'static str> {
+    let mut stops = objects::STOPS.iter();
+    stops.find(|(s, _)| s.0 == name).map(|(_, why)| *why)
 }
 
 /// Explores one scenario in this process. The first failure tells its story and exits, because loom
@@ -116,7 +122,12 @@ fn holds(name: &str, one: bool) {
 /// The fewest forced switches that show a mistake give the shortest story.
 fn caught(mistake: &str, one: bool, scenarios: &[&str]) {
     for name in scenarios {
-        let found = (0..=4).find_map(|k| Some((k, explore(name, one, mistake, Some(k)).err()?)));
+        let wrong = |k| match (explore(name, one, mistake, Some(k)), last_words(name)) {
+            (Err(e), Some(why)) if e.starts_with(why) => None,
+            (Ok(_), Some(_)) => Some("the kernel didn't stop".to_string()),
+            (r, _) => r.err(),
+        };
+        let found = (0..=4).find_map(|k| Some((k, wrong(k)?)));
         let Some((k, why)) = found else {
             panic!("SURVIVED: {mistake} in {name}")
         };
@@ -137,22 +148,21 @@ macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $bound:expr;
 use scenarios;
 
 /// Scenarios that must stop the kernel, and with which words.
-macro_rules! stops { ($($name:ident = $f:ident(), $why:expr;)*) => {
-    pub const STOPS: &[super::Scenario] = &[$((
-        stringify!($name),
-        [|| $f::<false>(), || $f::<true>()],
-        None,
+macro_rules! stops { ($($name:ident = $f:ident($($arg:expr),*), $why:expr;)*) => {
+    pub const STOPS: &[(super::Scenario, &str)] = &[$((
+        (stringify!($name), [|| $f::<false>($($arg),*), || $f::<true>($($arg),*)], None),
+        $why,
     )),*];
-    mod stops { $(#[test] fn $name() {
-        for one in [false, true] {
-            crate::model::stopped(stringify!($name), one, $why)
-        }
-    })* }
+    mod stops { $(#[test] fn $name() { crate::model::stopped(stringify!($name)) })* }
 } }
 use stops;
-fn stopped(name: &str, one: bool, why: &str) {
-    let said = explore(name, one, "-", None).expect_err("it didn't stop");
-    assert!(said.starts_with(why), "{name}: {said}");
+fn stopped(name: &str) {
+    let why = last_words(name).unwrap();
+    for one in [false, true] {
+        let said = explore(name, one, "-", None).expect_err("it didn't stop");
+        assert!(said.starts_with(why), "{name}: {said}");
+        println!("STOPS {name}: {why}");
+    }
 }
 
 /// Each planted mistake, and the scenarios that must catch it. `one`: with one lock under them all.
@@ -190,23 +200,25 @@ planted! {
     Barge: fifo_quits;
     NextReadLate: wake_all, objects_in_a_row;
     NoNudge: user_mode;
-    WokenNeverQueued: nested;
+    WokenNeverQueued: threads_queue_after_the_outer_lock;
+    TickLooksAtOne: clock_says_what_is_next;
     LooksThenClears: signal;
 
     UnlockRelaxed: spinlock;
     LocksOneGateTwice: requeue_same_gate;
-    LocksTheOneLockTwice one: nested, object_granted_once;
+    LocksTheOneLockTwice one: threads_queue_after_the_outer_lock, object_granted_once;
 
     SettleSkipsAnObject: object_granted_once;
-    ObjectRunsTwice: object_granted_again_while_listed, object_on_three_cpus;
-    ResultGivenTwice: object_withdrawn_while_granted;
+    ObjectLinkedTwice: object_withdrawn_from_another_cpus_list, object_on_three_cpus;
+    ObjectRunsTwice: object_withdrawn_while_granted;
     ResultDropped: object_withdrawn_while_granted;
     NodeTakesNoCount: object_kept_alive_while_enrolled;
     WithdrawFreesALinkedNode: object_withdrawn_and_dropped;
     CountNeverGivenBack: object_granted_once;
-    ErrandTakesTheNewCount: object_granted_again_while_listed;
-    ErrandLocksTheGate: object_outlives_its_gate;
-    EnrolWithoutLaw: object_enrols_as_it_becomes_ready;
+    ErrandTakesTheNewCount: object_withdrawn_from_another_cpus_list;
+    AnErrandFollowsItsGate: gate_dropped_after_the_grant;
+    ACheckFollowsItsGate: gate_moved_with_a_node_in_it;
+    ObjectNobodyChecks: object_enrols_as_it_becomes_ready;
     ObjectChecksThenEnrols: object_enrols_as_it_becomes_ready;
     ClearsAfterGranted: object_enrols_again_from_granted;
     DrainsOnce: object_before_idle;

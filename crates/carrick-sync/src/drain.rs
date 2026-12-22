@@ -2,13 +2,19 @@
 use crate::{At, Drain, Level, Platform, check};
 use core::{cell::Cell, ptr::NonNull};
 
-/// A link, and what to do with whatever holds it.
+/// The link, and what to do with whatever holds it.
 pub struct Errand {
+    /// Belongs to the list that the errand is on.
     pub next: Cell<Option<NonNull<Errand>>>,
+    /// Called once for each `push`, on the CPU whose list it was, with no lock held. The errand is
+    /// off the list by then, so `run` may free it, or let another CPU push it again.
+    ///
+    /// # Safety
+    /// It gets the pointer that was given to [`DrainList::push`], and nobody else calls it.
     pub run: unsafe fn(NonNull<Errand>, &mut At<'_, Drain>),
 }
 
-/// Errands in the order they came. Each is linked through itself, so adding one never allocates.
+/// Errands in the order they came.
 struct Errands {
     first: Cell<Option<NonNull<Errand>>>,
     last: Cell<Option<NonNull<Errand>>>,
@@ -68,7 +74,8 @@ impl Errands {
 /// What one CPU has to do for others, soon. Nobody else touches it.
 ///
 /// Threads that it has woken are queued when it opens its last spinlock. Granted objects, and objects
-/// whose last reference went, run at its next drain point.
+/// whose last reference went, run at its next drain point. Each is linked through itself, so adding
+/// one never allocates.
 pub struct DrainList {
     woken: Errands,
     errands: Errands,
@@ -136,11 +143,14 @@ pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
     }
     if let Some(mut at) = at.unlocked() {
         // Taken whole: queueing one takes a lock, and so ends up here again.
-        let woken = P::drain_list(|list| take(&list.woken));
+        // SAFETY: `take` doesn't sleep.
+        let woken = unsafe { P::drain_list(|list| take(&list.woken)) };
         woken.run(&mut at);
     }
 }
 /// Before a thread leaves its CPU.
 pub(crate) fn nothing_woken<P: Platform>() {
-    P::drain_list(|list| check(list.woken.is_empty(), "I5: a woken thread was never queued"))
+    // SAFETY: looking doesn't sleep.
+    let none = unsafe { P::drain_list(|list| list.woken.is_empty()) };
+    check(none, "I5: a woken thread was never queued")
 }

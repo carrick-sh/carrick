@@ -2,13 +2,14 @@
 //! its result in the same lock hold.
 use crate::{
     Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node, Observer,
-    Platform, TimerL, Top, Waits, check,
+    Platform, Spin, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
     word::Source,
 };
 use core::{
     convert::Infallible,
     fmt::{self, Debug},
+    marker::PhantomData,
     pin::{Pin, pin},
     ptr,
 };
@@ -39,9 +40,9 @@ pub struct Until {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(pub u64);
 
-pub struct Gate<T: State, L: Level, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
+pub struct Gate<T: State, L: Spin, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
 
-pub(crate) struct Waiting<T: State, L: Level, P: Platform> {
+pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
     state: T,
     queue: Queue<T, L, P>,
     /// For planted mistakes: skip the law once, and a waiter that was claimed and has no result yet.
@@ -51,8 +52,8 @@ pub(crate) struct Waiting<T: State, L: Level, P: Platform> {
     owed: Option<ptr::NonNull<Place<T, L, P>>>,
 }
 // SAFETY: it points at places that are reached only under the gate's lock.
-unsafe impl<T: State, L: Level, P: Platform> Send for Waiting<T, L, P> {}
-impl<T: State, L: Level, P: Platform> Drop for Waiting<T, L, P> {
+unsafe impl<T: State, L: Spin, P: Platform> Send for Waiting<T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
     fn drop(&mut self) {
         check(
             self.queue.is_empty(),
@@ -61,7 +62,7 @@ impl<T: State, L: Level, P: Platform> Drop for Waiting<T, L, P> {
     }
 }
 
-impl<T: State, L: Level, P: Platform> Waiting<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// It is there, and nobody else is first in line.
     pub(crate) fn may_go(&self, want: &T::Want) -> bool {
         self.state.ready(want) && (!T::FIFO || self.queue.is_empty() || wrong!(Barge))
@@ -159,6 +160,25 @@ impl<T: State, L: Level, P: Platform> Waiting<T, L, P> {
         );
     }
 
+    /// For the idle check: what does whoever waits in `place` wait for, and should it have gone on?
+    ///
+    /// # Safety
+    /// `place` is in this queue.
+    pub(crate) unsafe fn look(&self, place: &Place<T, L, P>, out: &mut dyn fmt::Write) -> Waits {
+        // SAFETY: the caller's, and whoever can reach `self` holds the lock.
+        let (_, want) = unsafe { place.waiter() };
+        let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+        let overlooked = self.state.ready(&want) && (!T::FIFO || first);
+        let ready = if overlooked { ", which is there" } else { "" };
+        // If the report has no room for the text, the answer still counts.
+        let _ = write!(out, "{} ({want:?}){ready}", T::NAME);
+        if overlooked {
+            Waits::Overlooked
+        } else {
+            Waits::Rightly
+        }
+    }
+
     /// The law, stated apart from the code that restores it.
     #[cfg(test)]
     fn holds(&self) -> bool {
@@ -237,7 +257,7 @@ enum First<G> {
     Queued,
 }
 
-impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn new(state: T) -> Self {
         Gate(Locked::new(Waiting {
             state,
@@ -440,12 +460,14 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
         })
     }
 
-    /// An object joins the queue. Until it is granted or withdrawn, the node keeps `owner` alive.
-    /// Nothing keeps the gate alive: dropping one with a node in it stops the kernel. `node` finds
-    /// the node inside the owner, and must be on no other gate.
+    /// An object joins the queue. The node keeps `owner` alive until it is withdrawn, or
+    /// [`Observer::granted`] has returned. `node` finds it inside the owner. It must be waiting for
+    /// nothing, here or at another gate. If the gate is ready for it already, it is granted at once.
     ///
-    /// If the gate is ready for it already, it is granted at once. In [`Observer::granted`], enrol
-    /// last: another CPU may make the next call before this one has returned.
+    /// Nothing keeps the gate alive, so its owner must withdraw the node first. The kernel stops if
+    /// a gate is dropped with a node in it. It also stops if one was moved, at the next `withdraw`
+    /// or `check` of a node that was in it. Once the node is granted, the gate may go: nothing
+    /// looks for it again.
     pub fn enrol<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -456,12 +478,30 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
         node(owner).enrol::<O, H>(at, owner.clone(), self, want)
     }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
-    /// been called yet, the result comes back here instead.
+    /// been called yet, the result comes back here instead. One step decides which of the two gets
+    /// it.
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }
-
-    /// For the idle check. It doesn't restore the law, which would hide what is wrong.
+    /// For the idle check. Is anybody at fault that this node waits here? Says in `out` what it
+    /// waits for. The answer is only about this moment, unless every CPU is idle.
+    pub fn check<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        node: &Node<T, L, P>,
+        out: &mut dyn fmt::Write,
+    ) -> Waits {
+        let home = self;
+        #[cfg(test)]
+        let home = if wrong!(ACheckFollowsItsGate) {
+            // SAFETY: none. That's the mistake.
+            unsafe { &*node.home() }
+        } else {
+            home
+        };
+        home.0.hold(at, |w, at| node.check(w, home, at, out))
+    }
+    /// The same for a thread's place.
     ///
     /// # Safety
     /// `place` is in this queue.
@@ -471,20 +511,9 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, Drain>,
         out: &mut dyn fmt::Write,
     ) -> Waits {
-        self.0.hold(at, |w, _| {
-            // SAFETY: we hold the lock, and it is in our queue.
-            let (_, want) = unsafe { place.waiter() };
-            let first = w.queue.first().is_some_and(|f| ptr::eq(f, place));
-            let overlooked = w.state.ready(&want) && (!T::FIFO || first);
-            let ready = if overlooked { ", which is there" } else { "" };
-            // If the report has no room for the text, the answer still counts.
-            let _ = write!(out, "{} ({want:?}){ready}", T::NAME);
-            if overlooked {
-                Waits::Overlooked
-            } else {
-                Waits::Rightly
-            }
-        })
+        // It doesn't restore the law, and neither does `check`. That would hide what is wrong.
+        // SAFETY: the caller's.
+        self.0.hold(at, |w, _| unsafe { w.look(place, out) })
     }
 
     /// For a thread that is armed already: claims it for this gate, or queues it. True if its wait
@@ -517,7 +546,7 @@ impl<T: State, L: Level, P: Platform> Gate<T, L, P> {
     }
 }
 #[cfg(test)]
-impl<T: State, L: Level, P: Platform> Waiting<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// Would somebody who goes now overtake a live waiter?
     fn overtakes(&self) -> bool {
         // SAFETY: we hold the lock, and it is in our queue.
@@ -533,7 +562,7 @@ impl<T: State, L: Level, P: Platform> Waiting<T, L, P> {
     }
 }
 
-/// The clock is a gate too: a timer claims its thread under the clock's lock.
+/// Each CPU's clock is a gate too: a timer claims its thread under the clock's lock.
 pub struct Clock {
     now: Instant,
 }
@@ -552,9 +581,29 @@ impl State for Clock {
     fn take(&mut self, _: &Instant) {}
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
+impl<P: Platform> Waiting<Clock, TimerL, P> {
+    /// The queue is in the order they came, so this looks at all of them, as `settle` does.
+    fn earliest(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut next = self.queue.first();
+        while let Some(place) = next {
+            // SAFETY: we hold the lock, and it is in our queue.
+            let (_, deadline) = unsafe { place.waiter() };
+            earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
+            next = if wrong!(TickLooksAtOne) {
+                None
+            } else {
+                self.queue.after(place)
+            };
+        }
+        earliest
+    }
+}
 impl<P: Platform> Timers<P> {
-    /// Everything that is due by `now` is granted.
-    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Instant) {
+    /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
+    /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
+    /// one has.
+    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         if wrong!(TimerClaimsLate) {
             // Take the timer off the queue, and claim its thread once the lock is open.
@@ -573,9 +622,13 @@ impl<P: Platform> Timers<P> {
                 unsafe { (*word).claim(source) };
                 crate::drain::queue_woken::<H, P>(at);
             }
-            return;
+            return None;
         }
-        self.with(at, |c, _| c.now = c.now.max(now))
+        self.0.hold(at, |w, at| {
+            w.state.now = w.state.now.max(now);
+            w.settle(at);
+            w.earliest()
+        })
     }
 }
 
@@ -601,7 +654,7 @@ fn sleep<H: MaySleep, P: Platform>(
 }
 
 /// Unlinks it under the lock of the gate that it calls home, which a requeue may have changed.
-fn leave<T: State, L: Level, P: Platform, H: Level>(
+fn leave<T: State, L: Spin, P: Platform, H: Level>(
     place: Pin<&Place<T, L, P>>,
     at: &mut At<'_, H>,
 ) -> Option<T::Got> {
@@ -649,18 +702,21 @@ fn end<P: Platform>(me: &Current<'_, P>, got: bool, timed: bool) -> Result<(), E
     }
 }
 
-/// One of several things that a thread waits for. It keeps its own result.
-pub struct Watch<'g, T: State, L: Level, P: Platform> {
+/// One of several things that a thread waits for. It keeps its own result, and stays on the thread
+/// that made it.
+pub struct Watch<'g, T: State, L: Spin, P: Platform> {
     gate: &'g Gate<T, L, P>,
     want: T::Want,
     place: Place<T, L, P>,
+    word: PhantomData<(&'g Word<P>, *mut ())>,
 }
-impl<'g, T: State, L: Level, P: Platform> Watch<'g, T, L, P> {
+impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
         Watch {
             gate,
             want,
             place: Place::new(),
+            word: PhantomData,
         }
     }
     pub fn got(self: Pin<&Self>) -> Option<T::Got> {
@@ -674,7 +730,7 @@ impl<'g, T: State, L: Level, P: Platform> Watch<'g, T, L, P> {
 }
 /// A [`Watch`] with its type forgotten.
 pub trait Watched<P: Platform>: sealed::Watched<P> {}
-impl<T: State, L: Level, P: Platform> Watched<P> for Watch<'_, T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Watched<P> for Watch<'_, T, L, P> {}
 mod sealed {
     use super::*;
     pub trait Watched<P: Platform> {
@@ -686,7 +742,7 @@ mod sealed {
         fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool;
     }
 }
-impl<T: State, L: Level, P: Platform> Watch<'_, T, L, P> {
+impl<T: State, L: Spin, P: Platform> Watch<'_, T, L, P> {
     /// Keeps the result, and says whether there is one.
     fn keep(&self, got: Option<T::Got>) -> bool {
         let some = got.is_some();
@@ -695,7 +751,7 @@ impl<T: State, L: Level, P: Platform> Watch<'_, T, L, P> {
         some
     }
 }
-impl<T: State, L: Level, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
+impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
     unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool {
         // SAFETY: the caller's.
         unsafe {

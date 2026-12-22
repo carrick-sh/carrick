@@ -14,7 +14,8 @@ pub struct Racy<'a> {
 
 impl<'a> Racy<'a> {
     /// # Safety
-    /// The bytes stay mapped, readable and writable for `'a`, and no reference to them exists.
+    /// The bytes stay mapped, readable and writable for `'a`. No reference to them exists, except to
+    /// [`Atomics`].
     pub const unsafe fn new(at: NonNull<u8>, len: usize) -> Racy<'a> {
         Racy {
             at,
@@ -42,8 +43,17 @@ impl<'a> Racy<'a> {
     pub fn move_to(&self, to: &Racy<'_>) {
         todo!()
     }
-    /// `None` if it isn't aligned, or doesn't fit.
-    pub fn word(&self, at: usize) -> Option<&'a AtomicU32> {
+    /// What lies `at` bytes in. `None` if it isn't aligned, or doesn't fit.
+    pub fn view<T: Atomics>(&self, at: usize) -> Option<&'a T> {
         todo!()
     }
 }
+
+/// Memory that both sides may use at once, because every byte of it belongs to an atomic.
+///
+/// # Safety
+/// So it is, padding included, and `repr(C)` or `repr(transparent)` fixes the layout. Whatever the
+/// other side writes is a value.
+pub unsafe trait Atomics: Sync {}
+// SAFETY: it is one.
+unsafe impl Atomics for AtomicU32 {}

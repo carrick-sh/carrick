@@ -89,6 +89,8 @@ mod for_tests {
         NoNudge,
         /// Opening the last lock doesn't queue the threads that were woken under it.
         WokenNeverQueued,
+        /// The clock's next deadline is that of the first in its queue, which came first.
+        TickLooksAtOne,
         /// Not in this crate: a personality that looks at its signals, and then clears the alert.
         LooksThenClears,
 
@@ -102,9 +104,9 @@ mod for_tests {
         // Objects.
         SettleSkipsAnObject,
         /// A grant links the errand though it is on a list already.
-        ObjectRunsTwice,
+        ObjectLinkedTwice,
         /// `withdraw` returns the result, and `granted` gets it too.
-        ResultGivenTwice,
+        ObjectRunsTwice,
         /// `withdraw` says there was no result, and drops it.
         ResultDropped,
         /// The node keeps nobody alive.
@@ -115,9 +117,11 @@ mod for_tests {
         /// An errand that was left behind gives back the count of the new wait.
         ErrandTakesTheNewCount,
         /// The errand takes the lock of a gate that may have gone.
-        ErrandLocksTheGate,
+        AnErrandFollowsItsGate,
+        /// The idle check looks for the gate where the node joined it. It may have moved since.
+        ACheckFollowsItsGate,
         /// An object that joins a gate that is ready for it isn't noticed.
-        EnrolWithoutLaw,
+        ObjectNobodyChecks,
         /// The state is looked at in one hold, and the node joins in the next.
         ObjectChecksThenEnrols,
         /// The errand resets its node after `granted`, which may have enrolled it again.

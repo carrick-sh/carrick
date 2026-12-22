@@ -1,24 +1,41 @@
 //! Frames of RAM, and who counts them.
-use crate::{MemObject, Pool, Space, Sys};
+use crate::{MemObject, Pool, Space, Stacks, Sys};
 use carrick_arch::Frame;
 use carrick_sync::{At, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::BootRecord;
+use carrick_wire::{BootRecord, StartError};
 use core::marker::PhantomData;
 
 /// Memory ran out. Always possible, and never fatal by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoMemory;
+impl From<NoMemory> for StartError {
+    fn from(_: NoMemory) -> Self {
+        StartError::NoMemory
+    }
+}
 
-/// The machine's memory. The kernel has the only one, and it lives as long as the machine.
+/// The machine's memory. There is one, at [`Sys::memory`].
 pub struct Memory<S: Sys> {
     pub frames: Frames<S>,
+    pub stacks: Stacks<S>,
     pub(crate) spaces: Pool<Space<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
 }
 impl<S: Sys> Memory<S> {
     /// # Safety
-    /// Everything from the record's `free_base` to the end of RAM is unused.
+    /// Called once in the life of the machine. Everything from the record's `free_base` to the end
+    /// of RAM is unused. The result goes where [`Sys::memory`] finds it before it is used, and never
+    /// moves again.
     pub unsafe fn new(record: &'static BootRecord) -> Memory<S> {
+        todo!()
+    }
+    /// For what lives as long as the machine, such as a personality. It is never freed, and no test
+    /// counts it as a leak.
+    pub fn keep<T: Send + Sync + 'static, H: MaySleep>(
+        &'static self,
+        at: &mut At<'_, H>,
+        v: T,
+    ) -> Result<&'static T, NoMemory> {
         todo!()
     }
 }

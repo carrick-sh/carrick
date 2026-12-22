@@ -64,7 +64,7 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
             gone: Cell::new(false),
         }
     }
-    fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let alive = || assert!(!self.gone.get(), "a lock was used after it went away");
         alive();
         let lock = if ONE { &KERNEL } else { &self.own };
@@ -166,7 +166,11 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
     type Cell<T> = Mem<T>;
     type Lock = Lock<ONE>;
     type Seat = Seat;
-    fn switch_away<H: MaySleep>(seat: &Seat, at: &mut At<'_, H>, wait: impl FnOnce() -> bool) {
+    unsafe fn switch_away<H: MaySleep>(
+        seat: &Seat,
+        at: &mut At<'_, H>,
+        wait: impl FnOnce() -> bool,
+    ) {
         no_lock_is_held("a thread sleeps");
         drain_with(&mut at.lend());
         // SAFETY: loom checks it.
@@ -178,7 +182,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         }
         CPU.with(|c| c.set(seat.moves_to.get()));
     }
-    fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
         seat.run_queue.fetch_add(1, AcqRel);
         assert!(!seat.queued.swap(true, SeqCst), "I5: queued twice");
@@ -196,7 +200,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
             t.unpark()
         }
     }
-    fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
         LIST.with(f)
     }
     fn clock() -> &'static Timers<Self> {
@@ -295,7 +299,7 @@ impl<const ONE: bool> World<ONE> {
     }
     /// The first CPU's clock reaches 5. Only `clock_of_another_cpu` uses the second.
     pub fn tick(&self) {
-        self.clocks[0].tick(&mut top(), Instant(5))
+        self.clocks[0].tick(&mut top(), Instant(5));
     }
     pub fn clock(&self, cpu: usize) -> &Timers<Loom<ONE>> {
         &self.clocks[cpu]
@@ -309,6 +313,19 @@ pub struct Grave<T>(ManuallyDrop<Box<ManuallyDrop<T>>>);
 impl<T> Grave<T> {
     pub fn new(v: T) -> Self {
         Grave(ManuallyDrop::new(Box::new(ManuallyDrop::new(v))))
+    }
+    /// It moves to another address. Every byte that it leaves behind is 1, so a lock there says that
+    /// it has gone.
+    pub fn moved(self) -> Self {
+        let mut old = ManuallyDrop::new(self);
+        // SAFETY: both are used once, and `begin` frees the memory.
+        unsafe {
+            let at: *mut ManuallyDrop<T> = Box::into_raw(ManuallyDrop::take(&mut old.0));
+            let value = ManuallyDrop::into_inner(at.read());
+            at.cast::<u8>().write_bytes(1, size_of::<T>());
+            GRAVES.with(|g| g.borrow_mut().push((at.cast(), Layout::new::<T>())));
+            Grave::new(value)
+        }
     }
 }
 impl<T> Deref for Grave<T> {

@@ -13,7 +13,7 @@ use std::sync::{
 scenarios! {
     object_granted_once = granted_once(), None;
     object_withdrawn_while_granted = withdrawn_while_granted(), None;
-    object_granted_again_while_listed = granted_again_while_listed(), None;
+    object_withdrawn_from_another_cpus_list = withdrawn_from_another_cpus_list(), None;
     object_withdrawn_and_dropped = withdrawn_and_dropped(), None;
     object_enrols_again_from_granted = enrols_again_from_granted(), None;
     object_kept_alive_while_enrolled = kept_alive_while_enrolled(), None;
@@ -21,9 +21,10 @@ scenarios! {
     object_enrols_as_it_becomes_ready = enrols_as_it_becomes_ready(), None;
     object_beside_a_thread = beside_a_thread(), Some(4);
     object_first_in_line = first_in_line(), Some(4);
-    object_outlives_its_gate = outlives_its_gate(), None;
+    gate_dropped_after_the_grant = gate_dropped_after_the_grant(), None;
     object_moves_between_gates = moves_between_gates(), None;
     object_timer = timer(), None;
+    clock_says_what_is_next = clock_says_what_is_next(), None;
     objects_in_a_row = in_a_row(), None;
     object_before_idle = before_idle(), None;
     object_on_three_cpus = on_three_cpus(), Some(4);
@@ -34,7 +35,11 @@ stops! {
         "O4: a gate went away while something waited for it";
     object_enrolled_twice = enrolled_twice(), "O2: a node was enrolled twice";
     object_withdrawn_from_the_wrong_gate = wrong_gate(),
-        "O4: a node was withdrawn from a gate that it isn't in";
+        "O4: a node waits at another address than this gate's";
+    gate_moved_with_a_node_in_it = gate_moved(false),
+        "O4: a node waits at another address than this gate's";
+    gate_moved_and_then_withdrawn_from = gate_moved(true),
+        "O4: a node waits at another address than this gate's";
     object_requeued = requeued(), "an object can't be moved to another gate";
 }
 
@@ -121,7 +126,7 @@ fn withdrawn_while_granted<const ONE: bool>() {
 }
 /// O3: withdrawn while the errand is on another CPU's list, then enrolled and granted again before it
 /// has run.
-fn granted_again_while_listed<const ONE: bool>() {
+fn withdrawn_from_another_cpus_list<const ONE: bool>() {
     let bag = gate(Tokens(0));
     let (taker, log) = Taker::<ONE>::new(&bag, 1);
     Taker::enrol(&taker, &mut top());
@@ -279,7 +284,7 @@ fn open<const ONE: bool>(g: &G<Event, ONE>, n: u32) {
     g.with(&mut top(), |e, _| e.0 = Some(n))
 }
 /// O4: after the withdraw nobody waits for the gate, so it goes. The errand is still on a list.
-fn outlives_its_gate<const ONE: bool>() {
+fn gate_dropped_after_the_grant<const ONE: bool>() {
     let g = gate(Event(None));
     let (loner, log) = Loner::<ONE>::new(None);
     g.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
@@ -342,6 +347,22 @@ fn timer<const ONE: bool>() {
     w.clock(0).tick(&mut top(), Instant(9));
     drain();
     assert_eq!(log.calls(), early + 1, "O1: the second timer");
+}
+
+/// The alarm is set for the earliest deadline that is left, not for the oldest wait.
+fn clock_says_what_is_next<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let _alarms = [9, 5].map(|t| {
+        let alarm = Ref::new(Alarm::<ONE> {
+            node: Node::new(),
+            log: Arc::default(),
+        });
+        w.clock(0)
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(t));
+        alarm
+    });
+    let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Instant(now)));
+    assert_eq!(next, [Some(Instant(5)), Some(Instant(9)), None]);
 }
 
 /// Passes on what it gets.
@@ -430,6 +451,31 @@ fn gate_dropped<const ONE: bool>() {
     g.enrol(&mut top(), &loner, |l: &Loner<ONE>| &l.node, ());
     drop(g)
 }
+/// O4: safe code can move a gate that it owns. The queue moves with it, so a grant still works. But
+/// the node remembers the old address, and nobody may look there.
+fn gate_moved<const ONE: bool>(withdraw: bool) {
+    let g = Grave::new(Gate::<Bag, ObjectL, Loom<ONE>>::new(Tokens(0)));
+    let nodes = [(); 2].map(|_| Ref::new(Still::<ONE>(Node::new())));
+    for n in &nodes {
+        g.enrol(&mut top(), n, |s: &Still<ONE>| &s.0, 1)
+    }
+    let g = g.moved();
+    g.with(&mut top(), |t, _| t.0 = 1);
+    let mut out = std::string::String::new();
+    let first = g.check(&mut top(), &nodes[0].0, &mut out);
+    assert_eq!(first, Waits::Overlooked, "it has its token");
+    if withdraw {
+        let _ = g.withdraw(&mut top(), &nodes[1].0);
+    } else {
+        let _ = g.check(&mut top(), &nodes[1].0, &mut out);
+    }
+}
+/// It does nothing with what it gets.
+struct Still<const ONE: bool>(Node<Bag, ObjectL, Loom<ONE>>);
+impl<const ONE: bool> Observer<Bag> for Still<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, _: &mut At<'_, Drain>, _: u32) {}
+}
 fn enrolled_twice<const ONE: bool>() {
     let bag = gate(Tokens(0));
     let (taker, _) = Taker::<ONE>::new(&bag, 1);
@@ -467,8 +513,7 @@ fn idle_check<const ONE: bool>() {
     let blind = Ref::new(Blind::<ONE> { node: Node::new() });
     let check = || {
         let mut out = std::string::String::new();
-        // SAFETY: there is no other CPU.
-        let waits = unsafe { blind.node.check(&mut top().lend(), &mut out) };
+        let waits = g.check(&mut top(), &blind.node, &mut out);
         (waits, out, enrolled_here())
     };
     assert_eq!(check(), (Waits::No, "".into(), 0));

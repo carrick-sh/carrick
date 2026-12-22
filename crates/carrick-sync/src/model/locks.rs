@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 scenarios! {
     spinlock = spinlock(), None;
-    nested = nested(), None;
+    threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), None;
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(4);
@@ -22,11 +22,8 @@ fn spinlock<const ONE: bool>() {
     let l = Arc::new(SpinLock::<Loom<ONE>>::new());
     let data = Arc::new(Mem::new(0));
     let bump = |l: &SpinLock<Loom<ONE>>, d: &Mem<u32>| {
-        // SAFETY: loom checks it.
-        l.hold_with(
-            |_| loom::thread::yield_now(),
-            || d.with(|d| unsafe { *d += 1 }),
-        )
+        // SAFETY: nothing else is held, and loom checks who uses `data`.
+        unsafe { l.hold_with(|_| loom::thread::yield_now(), || d.with(|d| *d += 1)) }
     };
     let t = go!([l, data] bump(&l, &data));
     bump(&l, &data);
@@ -42,7 +39,7 @@ impl Law for Count {
 }
 /// A grant and a kill while another spinlock is held. The threads are queued once that opens, and
 /// then they want it.
-fn nested<const ONE: bool>() {
+fn threads_queue_after_the_outer_lock<const ONE: bool>() {
     let (w, g, never) = (
         World::<ONE>::new(),
         gate(Tokens::<false>(0)),

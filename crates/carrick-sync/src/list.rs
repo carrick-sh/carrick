@@ -1,7 +1,7 @@
 //! A gate's queue, in the order they came. A thread's place in it is on the thread's own stack, and
 //! an object's is in the object. Each is linked through itself.
 use crate::{
-    At, AtomPtr, Drain, Gate, Level, Node, Platform, Slot, State, Waits, Word, check,
+    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
     word::{Look, Source},
 };
 use core::{
@@ -12,25 +12,25 @@ use core::{
 };
 
 /// Who waits in a place.
-pub(crate) enum Who<T: State, L: Level, P: Platform> {
+pub(crate) enum Who<T: State, L: Spin, P: Platform> {
     /// And what a claim for this place would mean to the thread.
     Thread(*const Word<P>, Source),
     Object(*const Node<T, L, P>),
 }
-impl<T: State, L: Level, P: Platform> Clone for Who<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Clone for Who<T, L, P> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T: State, L: Level, P: Platform> Copy for Who<T, L, P> {}
+impl<T: State, L: Spin, P: Platform> Copy for Who<T, L, P> {}
 
-pub(crate) struct Place<T: State, L: Level, P: Platform> {
+pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
     home: P::Ptr<Gate<T, L, P>>,
     inner: P::Cell<Inner<T, L, P>>,
     _pin: PhantomPinned,
 }
-pub(crate) struct Inner<T: State, L: Level, P: Platform> {
+pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     prev: *const Place<T, L, P>,
     next: *const Place<T, L, P>,
     linked: bool,
@@ -44,7 +44,7 @@ pub(crate) struct Inner<T: State, L: Level, P: Platform> {
     gone: bool,
 }
 
-impl<T: State, L: Level, P: Platform> Place<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     pub fn new() -> Self {
         let inner = Inner {
             prev: ptr::null(),
@@ -88,7 +88,7 @@ impl<T: State, L: Level, P: Platform> Place<T, L, P> {
         self.home.store(home.cast_mut(), Relaxed)
     }
 }
-impl<T: State, L: Level, P: Platform> Drop for Place<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Drop for Place<T, L, P> {
     fn drop(&mut self) {
         self.inner.with(|i| {
             // SAFETY: we have the only reference.
@@ -101,7 +101,7 @@ impl<T: State, L: Level, P: Platform> Drop for Place<T, L, P> {
         })
     }
 }
-impl<T: State, L: Level, P: Platform> Look for Place<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
     unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
         // SAFETY: the caller's. A gate stays for as long as somebody waits for it.
         unsafe { (*self.home()).look(self, at, out) }
@@ -112,13 +112,13 @@ impl<T: State, L: Level, P: Platform> Look for Place<T, L, P> {
     }
 }
 
-pub(crate) struct Queue<T: State, L: Level, P: Platform> {
+pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
     first: *const Place<T, L, P>,
     last: *const Place<T, L, P>,
 }
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
 /// gate's lock, which guards the queue.
-impl<T: State, L: Level, P: Platform> Queue<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub fn new() -> Self {
         Queue {
             first: ptr::null(),

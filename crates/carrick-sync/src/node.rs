@@ -1,10 +1,9 @@
 //! Objects that wait. They have no thread, so a grant leaves an errand for the CPU that made it.
 use crate::{
-    At, Drain, Errand, Gate, Level, Locked, Platform, State, Waits, check,
+    At, Drain, Errand, Gate, Level, Locked, Platform, Spin, State, Waits, check,
     gate::Waiting,
     level::NodeL,
     list::{Place, Who},
-    word::Look,
 };
 use core::{
     cell::Cell,
@@ -44,7 +43,7 @@ pub unsafe trait Keep<O>: Clone + Send + Deref<Target = O> {
 /// The errand may be left behind on another CPU's list, which nobody else can touch, and the gate may
 /// go away meanwhile. So what the errand needs is under a lock of the node's own.
 #[repr(C)]
-pub struct Node<T: State, L: Level, P: Platform> {
+pub struct Node<T: State, L: Spin, P: Platform> {
     /// First, so that a pointer to it is a pointer to the node.
     errand: Errand,
     place: Place<T, L, P>,
@@ -53,9 +52,9 @@ pub struct Node<T: State, L: Level, P: Platform> {
 // SAFETY: `place` is reached under the lock of the gate that has it in its queue, or else under
 // `stage`'s. The errand belongs to the CPU that has it on its list, and otherwise to whoever holds
 // `stage`'s lock.
-unsafe impl<T: State, L: Level, P: Platform> Send for Node<T, L, P> {}
+unsafe impl<T: State, L: Spin, P: Platform> Send for Node<T, L, P> {}
 // SAFETY: as above.
-unsafe impl<T: State, L: Level, P: Platform> Sync for Node<T, L, P> {}
+unsafe impl<T: State, L: Spin, P: Platform> Sync for Node<T, L, P> {}
 
 /// Where a node is. Every stage but `Free` holds one count on the node's owner. The README has the
 /// steps between them.
@@ -103,7 +102,7 @@ impl<T: State> Count<T> {
     }
 }
 
-impl<T: State, L: Level, P: Platform> Node<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     pub fn new() -> Self {
         Node {
             errand: Errand {
@@ -134,7 +133,7 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
         let old = gate.hold(at, |w, at| {
             #[cfg(test)]
             {
-                w.lawless = looked || wrong!(EnrolWithoutLaw)
+                w.lawless = looked || wrong!(ObjectNobodyChecks)
             }
             self.stage.hold(at, |stage, _| {
                 let (next, old) = match replace(stage, Stage::Free) {
@@ -146,7 +145,7 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
                 // SAFETY: it was in no queue. The count keeps the owner where it is, and the node
                 // with it, until the node has left this queue.
                 unsafe { w.queue_up(gate, &self.place, Who::Object(self), want) };
-                P::drain_list(|list| list.count(1));
+                enrolled::<P>(1);
                 old
             })
         });
@@ -174,7 +173,7 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
                         (Stage::Withdrawn(count), None, None)
                     }
                     #[cfg(test)]
-                    Stage::Granted(count, got) if wrong!(ResultGivenTwice) => {
+                    Stage::Granted(count, got) if wrong!(ObjectRunsTwice) => {
                         // SAFETY: none. That's the mistake.
                         let copy = unsafe { ptr::read(&got) };
                         (Stage::Granted(count, got), None, Some(copy))
@@ -202,13 +201,10 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
     }
     /// With both locks held.
     fn leave(&self, w: &mut Waiting<T, L, P>, gate: &Gate<T, L, P>) {
-        check(
-            ptr::eq(self.place.home(), gate),
-            "O4: a node was withdrawn from a gate that it isn't in",
-        );
+        self.must_be_in(gate);
         // SAFETY: it is in this queue, and we hold the lock.
         unsafe { w.leave(&self.place) };
-        P::drain_list(|list| list.count(-1));
+        enrolled::<P>(-1);
     }
 
     /// The gate has taken it out of its queue, and hands over the result.
@@ -220,14 +216,12 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
                 _ => panic!("O1: a node was granted that didn't wait"),
             };
             *stage = Stage::Granted(count, got);
-            P::drain_list(|list| {
-                list.count(-1);
-                if !listed || wrong!(ObjectRunsTwice) {
-                    // SAFETY: it is on no list, and the count keeps it valid until it has run. The
-                    // pointer is to the whole node.
-                    unsafe { list.push(NonNull::from(self).cast()) }
-                }
-            })
+            enrolled::<P>(-1);
+            if !listed || wrong!(ObjectLinkedTwice) {
+                // SAFETY: it is on no list, and the count keeps it valid until it has run. The
+                // pointer is to the whole node. Pushing doesn't sleep.
+                unsafe { P::drain_list(|list| list.push(NonNull::from(self).cast())) }
+            }
         })
     }
 
@@ -238,7 +232,7 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
         // still there.
         let node = unsafe { errand.cast::<Self>().as_ref() };
         #[cfg(test)]
-        if wrong!(ErrandLocksTheGate) {
+        if wrong!(AnErrandFollowsItsGate) {
             // SAFETY: none. That's the mistake.
             unsafe { &*node.place.home() }.hold(at, |_, _| ())
         }
@@ -269,33 +263,51 @@ impl<T: State, L: Level, P: Platform> Node<T, L, P> {
         }
     }
 
-    /// Is anybody at fault that this node waits? Says in `out` what it waits for.
-    ///
-    /// # Safety
-    /// Every CPU is idle, and stays so. The caller has seen what each did before.
-    pub unsafe fn check(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
-        let waits = self.stage.hold(at, |stage, _| match stage {
+    /// With the lock of `gate` held, whose queue `w` is.
+    pub(crate) fn check(
+        &self,
+        w: &Waiting<T, L, P>,
+        gate: &Gate<T, L, P>,
+        at: &mut At<'_, L>,
+        out: &mut dyn fmt::Write,
+    ) -> Waits {
+        self.stage.hold(at, |stage, _| match stage {
             Stage::Free | Stage::Withdrawn(_) => Waits::No,
-            Stage::Waiting(_) | Stage::Again(_) => Waits::Rightly,
-            Stage::Granted(..) => Waits::Overlooked,
-        });
-        match waits {
-            Waits::No => {}
-            // SAFETY: it is in a queue, and nobody runs who could take it out.
-            Waits::Rightly => return unsafe { self.place.look(at, out) },
-            Waits::Overlooked => {
-                let _ = write!(out, "nothing: it was granted, and it never ran");
+            Stage::Waiting(_) | Stage::Again(_) => {
+                self.must_be_in(gate);
+                // SAFETY: it is in this queue, and we hold the lock.
+                unsafe { w.look(&self.place, out) }
             }
-        }
-        waits
+            Stage::Granted(..) => {
+                // If the report has no room for the text, the answer still counts.
+                let _ = write!(out, "nothing: it was granted, and it never ran");
+                Waits::Overlooked
+            }
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn home(&self) -> *const Gate<T, L, P> {
+        self.place.home()
+    }
+    /// Its home is compared, and never followed: that gate may have been moved, or be gone.
+    fn must_be_in(&self, gate: &Gate<T, L, P>) {
+        check(
+            ptr::eq(self.place.home(), gate),
+            "O4: a node waits at another address than this gate's",
+        )
     }
 }
-impl<T: State, L: Level, P: Platform> Default for Node<T, L, P> {
+/// This CPU's count of enrolled nodes changes by `by`.
+fn enrolled<P: Platform>(by: isize) {
+    // SAFETY: counting doesn't sleep.
+    unsafe { P::drain_list(|list| list.count(by)) }
+}
+impl<T: State, L: Spin, P: Platform> Default for Node<T, L, P> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<T: State, L: Level, P: Platform> Drop for Node<T, L, P> {
+impl<T: State, L: Spin, P: Platform> Drop for Node<T, L, P> {
     fn drop(&mut self) {
         let free = self.stage.last_look(|stage| matches!(stage, Stage::Free));
         check(free, "O2: an object went away while its node was in use")

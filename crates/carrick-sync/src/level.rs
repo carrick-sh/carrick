@@ -7,7 +7,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// A place in the one order in which locks are taken. Only this crate makes them.
+/// A place in the one order in which locks are taken.
 pub trait Level: sealed::Sealed + 'static {
     const RANK: u8;
 }
@@ -20,7 +20,12 @@ pub trait MaySleep: Level {}
 #[diagnostic::on_unimplemented(message = "nothing may wait here for a program or the host")]
 pub trait MayWaitForever: MaySleep {}
 
-/// The level with rank `N`. Use the names below.
+/// A spinlock's level: it comes after [`Drain`]. A lock at any other level would let its holder
+/// sleep.
+#[diagnostic::on_unimplemented(message = "`{Self}` isn't the level of a spinlock")]
+pub trait Spin: Level {}
+
+/// The level with rank `N`. Use the names below: no other can be a lock's.
 pub struct Rank<const N: u8>;
 impl<const N: u8> sealed::Sealed for Rank<N> {}
 impl<const N: u8> Level for Rank<N> {
@@ -60,8 +65,8 @@ pub type TimerL = Rank<85>;
 pub type CpuL = Rank<90>;
 /// The frame allocator.
 pub type HeapL = Rank<95>;
-/// One waiting object's own state. The last of all: whoever holds it takes nothing else, and calls
-/// nothing.
+/// A waiting object's own result. The last of all: whoever holds it calls nothing, and takes nothing
+/// else.
 pub(crate) type NodeL = Rank<100>;
 
 impl MaySleep for Top {}
@@ -73,6 +78,14 @@ impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}
 impl MayWaitForever for NameL {}
 impl MayWaitForever for SizeL {}
+
+macro_rules! spin {
+    ($($level:ty)*) => {$(
+        impl Spin for $level {}
+        const _: () = assert!(<$level>::RANK > Drain::RANK);
+    )*};
+}
+spin!(FamilyL SignalsL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.
