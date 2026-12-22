@@ -771,15 +771,10 @@ fn arm_fork_split_tables_never_inherit_leaf_upper_bits() {
 /// The word alone does not say whether that frame holds bytes the parent
 /// stored (a written page made `PROT_NONE`) or none (first-touch arming of a
 /// fresh page), so only the host's untouched tag lets the child take its own
-/// first touch. A private page without it keeps the word, on which the
-/// child's `mprotect` or first touch is refused: never zeros for the
-/// parent's bytes. Inside a shared mapping with no host source the child
-/// shares the frame: the output published valid with the mapping's
-/// protection, under shared frame custody, as a touched page's is; a shared
-/// mapping that grants no access, or one with a host source, keeps the word.
-/// Past every mapping (an untouched `[heap]` page) it is inherited as it is.
-/// A block partly inside a shared mapping is split in the child only, and
-/// the parent keeps every word.
+/// first touch. Every other word, whatever the mapping, is inherited as it
+/// is, on which the child's `mprotect` or first touch is served the parent's
+/// page or refused: never zeros for the parent's bytes. No absent word names
+/// custody, and the parent keeps every word.
 #[test]
 fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
     const VALID: u64 = 1;
