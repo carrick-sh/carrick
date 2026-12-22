@@ -2813,10 +2813,8 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
 
 /// #4174: multi-threaded hashing-shaped guest workload (root + 3 concurrent
 /// workers) exercising demand-paged anonymous `mmap`/`munmap` churn,
-/// host-forwarded `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &req,
-/// fresh_rem)` into a freshly `mmap`'d untouched page (which hits
-/// `OutputSuspended` inside `resume_retained_forward` ->
-/// `fold_continuation_completion`), `getrandom` / `clock_getres` into fresh
+/// `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &req, fresh_rem)` into a
+/// freshly `mmap`'d untouched page, `getrandom` / `clock_getres` into fresh
 /// untouched pages (`OwnerMemorySupply`), and `pipe2` + `write` + `read` into
 /// fresh pages while siblings synchronize via `FUTEX_WAIT_PRIVATE` /
 /// `FUTEX_WAKE_PRIVATE`.
@@ -2824,7 +2822,10 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
 /// Before #4174's shared-layer fix, `forward.rs` routed `OutputSuspended` and
 /// other non-blocking owner-memory outcomes straight into
 /// `block_on_continuation`, killing worker 0 with `SnapshotRestoreFailed` /
-/// `"dispatch outcome is not blocking"`.
+/// `"dispatch outcome is not blocking"`. The root's sleeps were the last to
+/// reach that path: since #4258 L7b.4 the ring schedules the root too, so
+/// every thread sleeps in ring and none is forwarded. The host path keeps its
+/// own witness in `forward/tests.rs`.
 #[test]
 fn soft_run_threaded_hashing_owner_wait_and_output_suspended() {
     let record = assert_thread_fixture(
@@ -2835,9 +2836,9 @@ fn soft_run_threaded_hashing_owner_wait_and_output_suspended() {
     );
     println!("threaded_hashing_owner_wait summary: {record}");
     let forwarded_clock_nanosleep = forwarded_syscall_count(&record, 115);
-    assert!(
-        forwarded_clock_nanosleep >= 4,
-        "expected >= 4 forwarded TIMER_ABSTIME CLOCK_REALTIME sleeps (root + workers), got {forwarded_clock_nanosleep}: {record}"
+    assert_eq!(
+        forwarded_clock_nanosleep, 0,
+        "every TIMER_ABSTIME CLOCK_REALTIME sleep, the root's included, is served in ring: {record}"
     );
     let forwarded_getrandom = forwarded_syscall_count(&record, 278);
     assert!(
@@ -3909,6 +3910,6 @@ fn soft_run_root_resident_host_read_returns_to_its_registered_record() {
     assert_eq!(
         forwarded_syscall_count(&record, 63),
         1,
-        "the root's read(0) is the run's one host read: {record}"
+        "the root's read is the run's one host read: {record}"
     );
 }

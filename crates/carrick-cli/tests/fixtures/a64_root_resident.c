@@ -19,16 +19,16 @@
  *                             running worker calls exit_group(7). The
  *                             process exits 7.
  *
- *   /root_resident_read_exit  The root blocks in read(0) on a stdin nobody
- *                             writes, a real host wait. The worker reads
+ *   /root_resident_read_exit  The root blocks in a host read of a stdin
+ *                             nobody writes, off its seat. The worker reads
  *                             /proc/self/task/<root>/syscall until it names
  *                             that read, then calls exit_group(9). The
  *                             process exits 9.
  *
- *   /root_resident_read       The root blocks in read(0) beside a parked
- *                             worker until the harness writes one byte. Its
- *                             first act after the read is a store to an
- *                             untouched page, before any other call; it
+ *   /root_resident_read       The root blocks in a host read of stdin beside
+ *                             a parked worker until the harness writes one
+ *                             byte. Its first act after the read is a store
+ *                             to an untouched page, before any other call; it
  *                             then plays 4 turns with the worker, joins it,
  *                             prints RESIDENT_READ_OK and exits 0.
  *
@@ -211,7 +211,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         run_a_little();
         sys1(NR_EXIT_GROUP, 7);
     } else if (m == MODE_READ_EXIT) {
-        int unseen = observe_root_in_stdin_read();
+        int unseen = observe_root_in_host_read();
         if (unseen != 0) {
             die(24 + (u64)unseen);
         }
@@ -298,6 +298,9 @@ static int run(const char *name) {
         }
         fresh = (volatile unsigned char *)page;
     }
+    if ((m == MODE_READ || m == MODE_READ_EXIT) && open_host_input() != 0) {
+        die(47);
+    }
     __atomic_store_n(&mode, m, __ATOMIC_RELEASE);
     if (spawn_worker() <= 0) {
         die(42);
@@ -326,10 +329,10 @@ static int run(const char *name) {
     }
     char c = 0;
     if (m == MODE_READ_EXIT) {
-        (void)sys3(NR_READ, 0, (u64)&c, 1);
+        (void)sys3(NR_READ, HOST_INPUT, (u64)&c, 1);
         die(46);
     }
-    i64 got = sys3(NR_READ, 0, (u64)&c, 1);
+    i64 got = sys3(NR_READ, HOST_INPUT, (u64)&c, 1);
     *fresh = (unsigned char)c;
     if (got != 1 || *fresh != 'R') {
         die(23);
