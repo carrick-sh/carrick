@@ -17,6 +17,7 @@ carrick-cpu-x86 = { path = "crates/carrick-cpu-x86" }
 carrick-hvf = { path = "crates/carrick-hvf" }
 carrick-kernel = { path = "crates/carrick-kernel" }
 carrick-kvm = { path = "crates/carrick-kvm" }
+carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }

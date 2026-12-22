@@ -53,3 +53,14 @@ jobs:
       - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
       # Checking needs no linker, so this is enough to see that the host crates build on a Mac.
       - run: cargo check --locked --target aarch64-apple-darwin --workspace --all-targets
+
+  # Real Linux on real arm64: what its numbers are, and what it answers.
+  native-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-linux-abi

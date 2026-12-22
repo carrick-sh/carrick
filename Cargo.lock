@@ -66,14 +66,6 @@ name = "carrick-cpu-model"
 version = "0.0.0"
 
 [[package]]
-name = "carrick-cpu-x86"
-version = "0.0.0"
-dependencies = [
- "carrick-arch",
- "carrick-wire",
-]
-
-[[package]]
 name = "carrick-hvf"
 version = "0.0.0"
 dependencies = [
@@ -81,6 +73,14 @@ dependencies = [
  "carrick-machine",
  "carrick-wire",
  "libc",
+]
+
+[[package]]
+name = "carrick-cpu-x86"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-wire",
 ]
 
 [[package]]
@@ -119,6 +119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-linux-abi"
+version = "0.0.0"
+dependencies = [
+ "carrick-wire",
+ "libc",
+]
+
+[[package]]
 name = "carrick-machine"
 version = "0.0.0"
 dependencies = [
@@ -139,7 +147,6 @@ dependencies = [
 name = "carrick-sync"
 version = "0.0.0"
 dependencies = [
- "carrick-wire",
  "loom",
 ]
 
