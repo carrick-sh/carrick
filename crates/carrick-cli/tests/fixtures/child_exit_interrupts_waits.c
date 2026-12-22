@@ -5,7 +5,7 @@
  * Each case runs in its own forked process and prints its name when it
  * passes; `root` then repeats the first one in the run's root, unless built
  * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
- * statuses 18..46 name the failed check.
+ * statuses 18..51 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the
@@ -38,6 +38,10 @@
  *                  goes on with the time it had left: it ends before
  *                  STOP_ROUNDS rounds, not after the last one. A ppoll that
  *                  cannot write its time left (ppoll-const) returns EINTR.
+ *   timed-stop-eintr
+ *                  the timed waits Linux does not restart: epoll_wait,
+ *                  sigtimedwait and semtimedop each return EINTR at the stop
+ *                  and continue.
  *
  * A handler that finds the parent short of its wait forks the next child, so
  * no case depends on when a child exits. The children's sleeps only let the
@@ -54,7 +58,8 @@ enum {
     NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
     NR_FUTEX = 202, NR_CLOCK_GETTIME = 228, NR_EXIT_GROUP = 231,
     NR_PIPE2 = 293, NR_KILL = 62, NR_PPOLL = 271, NR_PSELECT6 = 270,
-    NR_POLL = 7
+    NR_POLL = 7, NR_SEMGET = 64, NR_SEMCTL = 66, NR_SIGTIMEDWAIT = 128,
+    NR_SEMTIMEDOP = 220, NR_EPOLL_PWAIT = 281, NR_EPOLL_CREATE1 = 291
 };
 static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     i64 ret;
@@ -74,7 +79,9 @@ enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
     NR_FUTEX = 98, NR_CLOCK_GETTIME = 113, NR_EXIT_GROUP = 94,
-    NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73, NR_PSELECT6 = 72
+    NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73, NR_PSELECT6 = 72,
+    NR_SEMGET = 190, NR_SEMCTL = 191, NR_SIGTIMEDWAIT = 137, NR_SEMTIMEDOP = 192,
+    NR_EPOLL_PWAIT = 22, NR_EPOLL_CREATE1 = 20
 };
 static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     register u64 x8 __asm__("x8") = nr;
@@ -458,6 +465,28 @@ static i64 poll_300ms(void) {
     return sys(NR_POLL, (u64)&quiet_pipe, 1, 300, 0);
 }
 #endif
+/* Each of these gets 10 s, and must end with EINTR long before that. */
+static i64 interrupted_waits(void) {
+    u64 limit[2] = {10, 0};
+    unsigned char event[16];
+    i64 epoll = sys(NR_EPOLL_CREATE1, 0, 0, 0, 0);
+    check(epoll >= 0, 47);
+    check(sys6(NR_EPOLL_PWAIT, (u64)epoll, (u64)event, 1, 10000, 0, 8) == -EINTR, 48);
+
+    u64 usr1 = 1UL << (10 - 1);
+    check(sys(NR_SIGTIMEDWAIT, (u64)&usr1, 0, (u64)limit, 8) == -EINTR, 49);
+
+    struct {
+        unsigned short number;
+        short change, flags;
+    } take = {0, -1, 0};
+    i64 semaphore = sys(NR_SEMGET, 0, 1, 0600, 0);
+    check(semaphore >= 0, 50);
+    i64 got = sys(NR_SEMTIMEDOP, (u64)semaphore, (u64)&take, 1, (u64)limit);
+    sys(NR_SEMCTL, (u64)semaphore, 0, 0, 0);
+    check(got == -EINTR, 51);
+    return 0;
+}
 static void timed_stop(const char *label, i64 (*wait)(void), u64 at_least) {
     i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
     if (pid == 0) {
@@ -503,6 +532,10 @@ static void stop_pselect6(void) {
 static void stop_poll(void) { timed_stop("timed-stop-poll rounds=", poll_300ms, 299); }
 #endif
 
+static void stop_eintr(void) {
+    timed_stop("timed-stop-eintr rounds=", interrupted_waits, 0);
+}
+
 static void open_pipes(void) {
     check(sys(NR_PIPE2, (u64)in, 0, 0, 0) == 0, 18);
     check(sys(NR_PIPE2, (u64)other, 0, 0, 0) == 0, 18);
@@ -541,6 +574,7 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("timed-stop-ppoll\n", stop_ppoll);
     run("timed-stop-ppoll-const\n", stop_ppoll_const);
     run("timed-stop-pselect6\n", stop_pselect6);
+    run("timed-stop-eintr\n", stop_eintr);
 #if defined(__x86_64__)
     run("timed-stop-poll\n", stop_poll);
 #endif

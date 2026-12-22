@@ -5606,7 +5606,7 @@ fn an_interrupted_futex_wait_is_retained_before_any_cpu_can_take_the_thread() {
             &ShortLockSpin,
             &mut WakeEffects::default(),
             &OwedPasses::new(),
-            |park| retain(park),
+            retain,
         )
     };
     let mut retained = 0;

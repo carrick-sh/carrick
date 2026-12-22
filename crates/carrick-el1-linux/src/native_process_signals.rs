@@ -119,13 +119,26 @@ enum SignalTarget {
     },
 }
 
-/// One caught process-directed signal and the one thread it is given to
-/// (#4350). The thread is the only one whose waits, checkpoint and pending
-/// word show the signal, so it ends exactly one thread's wait.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct GivenSignal {
-    signal: Signal,
-    member: SignalMemberKey,
+/// One live thread, as the signal owner sees it.
+struct SignalMember<'a, T> {
+    record: carrick_sched_core::RecordRef,
+    projection: Weak<NativeSignalProjection<'a, T>>,
+    /// The caught process-directed signals this thread takes (#4350). It is the
+    /// only one whose waits, checkpoint and pending word show them, so each
+    /// ends exactly one thread's wait. No signal is in two threads' sets
+    /// ([`SignalResources::give`]).
+    given: SignalSet,
+}
+
+impl<T> SignalMember<'_, T> {
+    /// The signals this thread could run a handler for now.
+    fn takeable(&self) -> SignalSet {
+        self.projection
+            .upgrade()
+            .map_or(SignalSet::EMPTY, |projection| {
+                projection.takeable(self.record)
+            })
+    }
 }
 
 struct SignalResources<'a, T> {
@@ -133,14 +146,14 @@ struct SignalResources<'a, T> {
     inbox: SignalInbox<TaskKey, T>,
     /// Thread-directed signals (`tkill`, `tgkill`, a thread's own faults).
     member_pending: Vec<(carrick_sched_core::RecordRef, PendingSignals<T>)>,
-    /// Who takes each caught signal in `inbox`. A caught signal without a row
-    /// is open: no thread could take it, and every thread sees it.
-    given: Vec<GivenSignal>,
     forced_faults: Vec<(carrick_sched_core::RecordRef, Signal)>,
-    projections: Vec<(
-        carrick_sched_core::RecordRef,
-        Weak<NativeSignalProjection<'a, T>>,
-    )>,
+    /// The process's threads, by record.
+    members: Vec<SignalMember<'a, T>>,
+    /// Every signal that is in a thread's `given`. A signal of `inbox` outside
+    /// it is open: nobody could take it, and every thread sees it. One that a
+    /// thread was given before it left stays here, and is chosen for again at
+    /// the next [`SignalShared::settle`].
+    given: SignalSet,
     job_control: GroupJobControl<SignalMemberKey>,
     wanted_members: Vec<SignalMemberKey>,
     /// True whenever any live member's `job_stop` word may be non-`CLEAR`.
@@ -150,12 +163,8 @@ struct SignalResources<'a, T> {
 
 impl<'a, T> SignalResources<'a, T> {
     fn member_key_for(&self, record: carrick_sched_core::RecordRef) -> Option<SignalMemberKey> {
-        let index = self
-            .projections
-            .binary_search_by_key(&record, |(current, _)| *current)
-            .ok()?;
-        self.projections[index]
-            .1
+        self.members[self.member_index(record)?]
+            .projection
             .upgrade()
             .map(|projection| projection.member_key)
     }
@@ -164,24 +173,26 @@ impl<'a, T> SignalResources<'a, T> {
         &mut self,
         record: carrick_sched_core::RecordRef,
     ) -> Option<SignalMemberKey> {
-        let index = self
-            .projections
-            .binary_search_by_key(&record, |(current, _)| *current)
-            .ok()?;
-        let (_, weak) = self.projections.remove(index);
-        weak.upgrade().map(|projection| projection.member_key)
+        let index = self.member_index(record)?;
+        let member = self.members.remove(index);
+        member
+            .projection
+            .upgrade()
+            .map(|projection| projection.member_key)
     }
 
     fn materialize_job_members(&mut self) {
         if self.job_control.phase() != JobPhase::Running {
             return;
         }
-        self.projections
-            .retain(|(_, weak)| weak.strong_count() != 0);
-        let live_keys = self
-            .projections
-            .iter()
-            .filter_map(|(_, weak)| weak.upgrade().map(|projection| projection.member_key));
+        self.members
+            .retain(|member| member.projection.strong_count() != 0);
+        let live_keys = self.members.iter().filter_map(|member| {
+            member
+                .projection
+                .upgrade()
+                .map(|projection| projection.member_key)
+        });
         let _ = self.job_control.replace_members_while_running(live_keys);
     }
 
@@ -193,8 +204,8 @@ impl<'a, T> SignalResources<'a, T> {
             return;
         }
         let mut any_nonzero = false;
-        for (record, weak) in &self.projections {
-            let Some(projection) = weak.upgrade() else {
+        for member in &self.members {
+            let Some(projection) = member.projection.upgrade() else {
                 continue;
             };
             let word = if self.job_control.reach() != JobReach::Ring {
@@ -205,7 +216,6 @@ impl<'a, T> SignalResources<'a, T> {
                     MemberStop::Parked(_) => JobStopWord::CLEAR,
                     MemberStop::Clear => {
                         if self.wanted_members.contains(&projection.member_key) {
-                            let _ = record;
                             JobStopWord::wanted()
                         } else {
                             JobStopWord::CLEAR
@@ -261,12 +271,12 @@ impl<'a, T> SignalResources<'a, T> {
             return;
         }
         let mut wanted = Vec::new();
-        for (record, weak) in &self.projections {
-            let Some(projection) = weak.upgrade() else {
+        for member in &self.members {
+            let Some(projection) = member.projection.upgrade() else {
                 continue;
             };
             let blocked = projection.blocked_mask();
-            if self.member_wants_stop(*record, blocked) {
+            if self.member_wants_stop(member.record, blocked) {
                 wanted.push(projection.member_key);
             }
         }
@@ -337,20 +347,32 @@ impl<'a, T> SignalResources<'a, T> {
     }
 }
 
-impl<T> SignalResources<'_, T> {
+impl<'a, T> SignalResources<'a, T> {
+    fn member_index(&self, record: carrick_sched_core::RecordRef) -> Option<usize> {
+        self.members
+            .binary_search_by_key(&record, |member| member.record)
+            .ok()
+    }
+
     /// The pending signals `record` may act on: its own, and the process's
     /// except those given to another thread.
     fn present_for(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
-        let mut process = self.inbox.pending().present();
-        if !self.given.is_empty() {
-            let own = self.member_key_for(record);
-            for given in &self.given {
-                if Some(given.member) != own {
-                    process = process.without(given.signal);
-                }
-            }
-        }
-        process.union(self.member_pending_set(record))
+        let own = if self.given.is_empty() {
+            SignalSet::EMPTY
+        } else {
+            self.member_index(record)
+                .map_or(SignalSet::EMPTY, |index| self.members[index].given)
+        };
+        self.present_with(record, own)
+    }
+
+    /// [`Self::present_for`] the thread on `record`, which was given `own`.
+    fn present_with(&self, record: carrick_sched_core::RecordRef, own: SignalSet) -> SignalSet {
+        self.inbox
+            .pending()
+            .present()
+            .difference(self.given.difference(own))
+            .union(self.member_pending_set(record))
     }
 
     /// The process signals a handler will take. Every other disposition acts
@@ -370,28 +392,38 @@ impl<T> SignalResources<'_, T> {
         caught
     }
 
+    /// Whether more than one thread could take a signal. A process with one
+    /// thread leaves every signal open: that thread is all who see it.
+    fn has_choice(&self) -> bool {
+        self.members.len() > 1
+    }
+
     /// Drop each choice that no longer holds and choose for every caught
     /// signal without one.
     fn choose_takers(&mut self) -> Choice {
-        let mut choice = Choice::default();
-        let mut open = self.caught_process_signals();
-        if open.is_empty() && self.given.is_empty() {
-            return choice;
+        if !self.has_choice() && self.given.is_empty() {
+            return Choice::default();
         }
-        let mut given = core::mem::take(&mut self.given);
-        given.retain(|row| {
-            let holds = open.contains(row.signal) && self.can_take(row.member, row.signal);
-            if holds {
-                open = open.without(row.signal);
+        let caught = self.caught_process_signals();
+        let mut held = SignalSet::EMPTY;
+        for member in &mut self.members {
+            if !member.given.is_empty() {
+                let holds = member.given.intersect(caught).intersect(member.takeable());
+                member.given = holds;
+                held = held.union(holds);
             }
-            choice.changed |= !holds;
-            holds
-        });
-        self.given = given;
+        }
+        let mut choice = Choice {
+            changed: held != self.given,
+            given: false,
+        };
+        self.given = held;
+        let mut open = caught.difference(held);
         while let Some(signal) = open.lowest().and_then(Signal::from_number) {
             open = open.without(signal);
             if let Some(member) = self.choose(signal) {
-                self.given.push(GivenSignal { signal, member });
+                member.given = member.given.with(signal);
+                self.given = self.given.with(signal);
                 choice.changed = true;
                 choice.given = true;
             }
@@ -403,40 +435,35 @@ impl<T> SignalResources<'_, T> {
     /// it can, else the oldest that can (member keys grow with age). A thread
     /// that already holds a signal it hasn't taken comes after one that
     /// doesn't. Measured on Linux 6.12 (#4350).
-    fn choose(&self, signal: Signal) -> Option<SignalMemberKey> {
-        self.projections
-            .iter()
-            .filter_map(|(record, projection)| Some((*record, projection.upgrade()?)))
-            .filter(|(record, projection)| projection.can_take(*record, signal))
-            .map(|(_, projection)| projection.member_key)
-            .min_by_key(|key| (self.given.iter().any(|given| given.member == *key), *key))
+    fn choose(&mut self, signal: Signal) -> Option<&mut SignalMember<'a, T>> {
+        let mut first = None;
+        for (index, member) in self.members.iter().enumerate() {
+            let Some(projection) = member.projection.upgrade() else {
+                continue;
+            };
+            let rank = (!member.given.is_empty(), projection.member_key);
+            if projection.takeable(member.record).contains(signal)
+                && first.is_none_or(|(best, _)| rank < best)
+            {
+                first = Some((rank, index));
+            }
+        }
+        first.map(|(_, index)| &mut self.members[index])
     }
 
-    /// Give `signal` to `first` if that thread can take it.
-    fn give_first(&mut self, signal: Signal, first: carrick_sched_core::RecordRef) {
-        if !matches!(
-            self.actions.action(signal).disposition,
-            Disposition::Handler(_)
-        ) {
-            return;
-        }
-        let Some(member) = self
-            .member_key_for(first)
-            .filter(|key| self.can_take(*key, signal))
-        else {
+    /// Give `record` those of the caught `signals` it can take, whoever had
+    /// them before.
+    fn give(&mut self, record: carrick_sched_core::RecordRef, signals: SignalSet) {
+        let Some(index) = self.member_index(record) else {
             return;
         };
-        self.given.retain(|given| given.signal != signal);
-        self.given.push(GivenSignal { signal, member });
-    }
-
-    /// Whether `member` could run a handler for `signal` now.
-    fn can_take(&self, member: SignalMemberKey, signal: Signal) -> bool {
-        self.projections.iter().any(|(record, projection)| {
-            projection.upgrade().is_some_and(|projection| {
-                projection.member_key == member && projection.can_take(*record, signal)
-            })
-        })
+        let signals = signals.intersect(self.members[index].takeable());
+        for member in &mut self.members {
+            member.given = member.given.difference(signals);
+        }
+        let member = &mut self.members[index];
+        member.given = member.given.union(signals);
+        self.given = self.given.union(signals);
     }
 
     fn member_pending_set(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
@@ -590,18 +617,17 @@ impl<'a, T> SignalShared<'a, T> {
     /// sees it waits for this lock, so each thread costs at most one more pass.
     fn settle(&self, resources: &mut SignalResources<'a, T>, update: ProjectionUpdate) -> Settled {
         let mut settled = Settled::default();
-        let mut update = update;
-        let mut choice = resources.choose_takers();
+        let mut update = Some(update);
         loop {
-            settled.given |= choice.given;
+            let choice = resources.choose_takers();
             if choice.changed {
-                update = ProjectionUpdate::All;
+                update = Some(ProjectionUpdate::All);
             }
-            settled.host_wait |= self.refresh_summary(resources, update);
-            choice = resources.choose_takers();
-            if !choice.changed {
+            settled.given |= choice.given;
+            let Some(update) = update.take() else {
                 return settled;
-            }
+            };
+            settled.host_wait |= self.refresh_summary(resources, update);
         }
     }
 
@@ -614,18 +640,16 @@ impl<'a, T> SignalShared<'a, T> {
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
     ) {
-        let mut open = blocked.select(resources.caught_process_signals());
-        for given in &resources.given {
-            open = open.without(given.signal);
-        }
-        if open.is_empty() {
+        if !resources.has_choice() {
             return;
         }
-        while let Some(signal) = open.lowest().and_then(Signal::from_number) {
-            open = open.without(signal);
-            resources.give_first(signal, tid);
+        let open = blocked
+            .select(resources.caught_process_signals())
+            .difference(resources.given);
+        if !open.is_empty() {
+            resources.give(tid, open);
+            self.refresh_summary(resources, ProjectionUpdate::All);
         }
-        self.refresh_summary(resources, ProjectionUpdate::All);
     }
 
     /// Publish what the queues hold. `true`: the host holds a wait of a thread
@@ -636,11 +660,15 @@ impl<'a, T> SignalShared<'a, T> {
         resources: &mut SignalResources<'a, T>,
         update: ProjectionUpdate,
     ) -> bool {
-        let process = resources.inbox.pending().present().bits();
-        resources
-            .given
-            .retain(|given| process & given.signal.bit() != 0);
+        let queued = resources.inbox.pending().present();
+        if !resources.given.difference(queued).is_empty() {
+            for member in &mut resources.members {
+                member.given = member.given.intersect(queued);
+            }
+            resources.given = resources.given.intersect(queued);
+        }
         let resources = &*resources;
+        let process = queued.bits();
         let mut present = process;
         for (_, pending) in &resources.member_pending {
             present |= pending.present().bits();
@@ -659,20 +687,19 @@ impl<'a, T> SignalShared<'a, T> {
         let mut host_wait = false;
         match update {
             ProjectionUpdate::All => {
-                for (record, projection) in &resources.projections {
+                for member in &resources.members {
                     #[cfg(test)]
                     self.projection_visits.fetch_add(1, Ordering::Relaxed);
-                    host_wait |= self.publish_projection(resources, *record, projection);
+                    host_wait |= self.publish_projection(resources, member);
                 }
             }
             ProjectionUpdate::Member(record) => {
-                if let Ok(index) = resources.projections.binary_search_by(|(candidate, _)| {
+                if let Ok(index) = resources.members.binary_search_by(|member| {
                     #[cfg(test)]
                     self.projection_visits.fetch_add(1, Ordering::Relaxed);
-                    candidate.cmp(&record)
+                    member.record.cmp(&record)
                 }) {
-                    host_wait =
-                        self.publish_projection(resources, record, &resources.projections[index].1);
+                    host_wait = self.publish_projection(resources, &resources.members[index]);
                 }
             }
             ProjectionUpdate::None => {}
@@ -690,24 +717,17 @@ impl<'a, T> SignalShared<'a, T> {
     fn publish_projection(
         &self,
         resources: &SignalResources<'a, T>,
-        record: carrick_sched_core::RecordRef,
-        projection: &Weak<NativeSignalProjection<'a, T>>,
+        member: &SignalMember<'a, T>,
     ) -> bool {
-        let Some(projection) = projection.upgrade() else {
+        let Some(projection) = member.projection.upgrade() else {
             return false;
         };
-        let pending = resources.present_for(record).bits();
-        let mut given = SignalSet::EMPTY;
-        for row in &resources.given {
-            if row.member == projection.member_key {
-                given = given.with(row.signal);
-            }
-        }
+        let pending = resources.present_with(member.record, member.given).bits();
         #[cfg(test)]
         self.projection_stores.fetch_add(1, Ordering::Relaxed);
         projection
             .control
-            .replace_given(carrick_el1_abi::PendingSignals(given.bits()));
+            .replace_given(carrick_el1_abi::PendingSignals(member.given.bits()));
         let host_wait = projection
             .control
             .replace_from_locked_queue(carrick_el1_abi::PendingSignals(pending));
@@ -784,10 +804,13 @@ impl<T> NativeSignalProjection<'_, T> {
     pub fn blocked_mask(&self) -> SigBlockMask {
         self.control.blocked_mask()
     }
-    /// Whether this thread, on `record`, could run a handler for `signal` now.
-    fn can_take(&self, record: carrick_sched_core::RecordRef, signal: Signal) -> bool {
-        self.control.blocked_after_publication().0 & signal.bit() == 0
-            && self.reach.reaches(record, &self.control)
+    /// The signals this thread, on `record`, could run a handler for now.
+    fn takeable(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
+        if self.reach.reaches(record, &self.control) {
+            SignalSet::from_bits(!self.control.blocked_after_publication().0)
+        } else {
+            SignalSet::EMPTY
+        }
     }
     pub fn rehome(&self, record: carrick_sched_core::RecordRef) {
         let Some(owner) = self.owner.upgrade() else {
@@ -795,20 +818,21 @@ impl<T> NativeSignalProjection<'_, T> {
         };
         let mut state = owner.lock();
         let Some(index) = state
-            .projections
+            .members
             .iter()
-            .position(|(_, projection)| projection.as_ptr() == core::ptr::from_ref(self))
+            .position(|member| member.projection.as_ptr() == core::ptr::from_ref(self))
         else {
             return;
         };
-        if state.projections[index].0 == record {
+        if state.members[index].record == record {
             return;
         }
-        let (previous, projection) = state.projections.remove(index);
+        let mut member = state.members.remove(index);
+        let previous = core::mem::replace(&mut member.record, record);
         let index = state
-            .projections
-            .partition_point(|(current, _)| *current < record);
-        state.projections.insert(index, (record, projection));
+            .members
+            .partition_point(|member| member.record < record);
+        state.members.insert(index, member);
         let pending = state.take_member_pending(previous);
         state.restore_member_pending(record, pending);
         for (current, _) in &mut state.forced_faults {
@@ -854,9 +878,9 @@ impl<T> NativeForkSignals<T> {
                     actions: self.actions,
                     inbox: self.inbox,
                     member_pending: Vec::new(),
-                    given: Vec::new(),
                     forced_faults: Vec::new(),
-                    projections: Vec::new(),
+                    members: Vec::new(),
+                    given: SignalSet::EMPTY,
                     job_control: GroupJobControl::new(JobReach::Deferred),
                     wanted_members: Vec::new(),
                     job_words_dirty: core::sync::atomic::AtomicBool::new(false),
@@ -878,9 +902,9 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                     actions: ActionTable::default(),
                     inbox: SignalInbox::new(key),
                     member_pending: Vec::new(),
-                    given: Vec::new(),
                     forced_faults: Vec::new(),
-                    projections: Vec::new(),
+                    members: Vec::new(),
+                    given: SignalSet::EMPTY,
                     job_control: GroupJobControl::new(JobReach::Deferred),
                     wanted_members: Vec::new(),
                     job_words_dirty: core::sync::atomic::AtomicBool::new(false),
@@ -914,14 +938,19 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         });
         let mut resources = self.resources.lock();
         resources
-            .projections
-            .retain(|(_, projection)| projection.strong_count() != 0);
+            .members
+            .retain(|member| member.projection.strong_count() != 0);
         let index = resources
-            .projections
-            .partition_point(|(current, _)| *current < record);
-        resources
-            .projections
-            .insert(index, (record, Arc::downgrade(&projection)));
+            .members
+            .partition_point(|member| member.record < record);
+        resources.members.insert(
+            index,
+            SignalMember {
+                record,
+                projection: Arc::downgrade(&projection),
+                given: SignalSet::EMPTY,
+            },
+        );
         let (member_stop, effects) = if resources.job_control.phase() == JobPhase::Running {
             (MemberStop::Clear, JobEffects::NONE)
         } else {
@@ -929,6 +958,14 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         };
         self.resources
             .refresh_summary(&mut resources, ProjectionUpdate::Member(record));
+        if !resources.inbox.pending().is_empty() {
+            // A signal queued for a process with one thread gets its taker
+            // here, with the second one. That owes nobody a wake: the older
+            // thread has seen the signal, and the new one hasn't run yet.
+            let _ = self
+                .resources
+                .settle(&mut resources, ProjectionUpdate::None);
+        }
         (projection, member_stop, effects)
     }
     /// Update cached [`JobReach`] and return the non-interrupting mask under
@@ -1418,7 +1455,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             SignalTarget::Process { first } => {
                 let outcome = resources.inbox.pending_mut().enqueue(signal, info);
                 if let Some(first) = first {
-                    resources.give_first(signal, first);
+                    let caught = resources.caught_process_signals();
+                    resources.give(first, caught.intersect(SignalSet::EMPTY.with(signal)));
                 }
                 outcome
             }
@@ -1895,8 +1933,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         drop(resources.take_member_pending(tid));
         resources.forced_faults.retain(|(record, _)| *record != tid);
         resources
-            .projections
-            .retain(|(record, projection)| *record != tid || projection.strong_count() != 0);
+            .members
+            .retain(|member| member.record != tid || member.projection.strong_count() != 0);
         let host_wait = self
             .resources
             .settle(&mut resources, ProjectionUpdate::Member(tid))
@@ -1929,8 +1967,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         res.actions = res.actions.clone_for_exec();
         res.member_pending.retain(|(record, _)| *record == survivor);
         res.forced_faults.retain(|(record, _)| *record == survivor);
-        res.projections
-            .retain(|(record, projection)| *record == survivor && projection.strong_count() != 0);
+        res.members
+            .retain(|member| member.record == survivor && member.projection.strong_count() != 0);
         if let Some(survivor_key) = res.member_key_for(survivor) {
             let old_caller = res.job_control.exec_caller().unwrap_or(survivor_key);
             let _ = res.job_control.exec_committed(old_caller, survivor_key);
@@ -2441,9 +2479,9 @@ mod tests {
             !signals
                 .resources
                 .lock()
-                .projections
+                .members
                 .iter()
-                .any(|(record, _)| *record == leaver)
+                .any(|member| member.record == leaver)
         );
     }
 
@@ -2537,6 +2575,13 @@ mod tests {
 
         impl Group {
             fn new() -> Self {
+                let mut group = Self::with_no_thread();
+                for thread in [MAIN, ELDER, YOUNGER] {
+                    group.join(thread);
+                }
+                group
+            }
+            fn with_no_thread() -> Self {
                 let task = key(41, 11);
                 let signals = fresh::<u32>(task);
                 for signal in [FIRST, SECOND] {
@@ -2551,26 +2596,23 @@ mod tests {
                     id: carrick_sched_core::RecordId::from_raw(raw).unwrap(),
                     incarnation: 1,
                 });
-                let projections = core::array::from_fn(|index| {
-                    let control: &'static ThreadControlSlot = controls[index];
-                    let custody =
-                        carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
-                    Some(
-                        signals.project_member(
-                            records[index],
-                            carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(custody))
-                                .unwrap(),
-                            reach,
-                        ),
-                    )
-                });
                 Self {
                     signals,
                     controls,
                     records,
-                    projections,
+                    projections: [const { None }; 3],
                     reach,
                 }
+            }
+            fn join(&mut self, thread: usize) {
+                let control: &'static ThreadControlSlot = self.controls[thread];
+                let custody =
+                    carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+                self.projections[thread] = Some(self.signals.project_member(
+                    self.records[thread],
+                    carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(custody)).unwrap(),
+                    self.reach,
+                ));
             }
             fn block(&self, thread: usize, signals: u64) {
                 self.controls[thread].init_blocked(BlockedMask(signals));
@@ -2585,7 +2627,7 @@ mod tests {
                     .signal_host_wait
             }
             /// The threads whose wait `signal` ends, asked in the order given.
-            fn woken(&self, order: [usize; 3]) -> Vec<usize> {
+            fn woken<const N: usize>(&self, order: [usize; N]) -> Vec<usize> {
                 let mut woken: Vec<_> = order
                     .into_iter()
                     .filter(|thread| {
@@ -2729,6 +2771,40 @@ mod tests {
             assert_eq!(remaining, SignalSet::EMPTY.with(FIRST));
             assert_eq!(group.woken([YOUNGER, ELDER, MAIN]), [ELDER]);
             assert_eq!(group.take(ELDER), Some((FIRST, Some(1))));
+        }
+
+        /// One thread has nothing to choose, so its signals stay open. The
+        /// second thread brings the choice, and the older one keeps them.
+        #[test]
+        fn the_only_thread_and_then_the_older_of_two() {
+            let mut group = Group::with_no_thread();
+            group.join(MAIN);
+            group.kill(FIRST, 1, None);
+            assert_eq!(group.woken([MAIN]), [MAIN]);
+            assert_eq!(group.controls[MAIN].given_signals().0, 0);
+            group.join(YOUNGER);
+            assert_eq!(group.shown(FIRST), [MAIN]);
+            assert_eq!(group.controls[MAIN].given_signals().0, FIRST.bit());
+            assert_eq!(group.take(MAIN), Some((FIRST, Some(1))));
+        }
+
+        /// With nobody to hand it to, the signal is everyone's again.
+        #[test]
+        fn a_thread_that_exits_leaves_it_open_when_nobody_can_take_it() {
+            let mut group = Group::new();
+            group.kill(FIRST, 1, None);
+            group.block(ELDER, FIRST.bit());
+            group.block(YOUNGER, FIRST.bit());
+            assert_eq!(group.shown(FIRST), [MAIN]);
+            let leaver = group.projections[MAIN].take().unwrap();
+            let _ = group.signals.member_left(group.records[MAIN]);
+            drop(leaver);
+            let _ = group.signals.discard_thread_pending(group.records[MAIN]);
+            for thread in [ELDER, YOUNGER] {
+                assert_eq!(group.controls[thread].pending().load().0, FIRST.bit());
+            }
+            group.block(YOUNGER, 0);
+            assert_eq!(group.woken([ELDER, YOUNGER, MAIN]), [YOUNGER]);
         }
 
         #[test]

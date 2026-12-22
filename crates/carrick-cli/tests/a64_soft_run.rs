@@ -3829,7 +3829,7 @@ fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
             "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
              default\nignored\nblocked\none\nhanded-on\nfutex-timed-sibling\n\
              timed-stop-futex\ntimed-stop-nanosleep\ntimed-stop-ppoll\n\
-             timed-stop-ppoll-const\ntimed-stop-pselect6\n"
+             timed-stop-ppoll-const\ntimed-stop-pselect6\ntimed-stop-eintr\n"
         ),
         "native oracle"
     );

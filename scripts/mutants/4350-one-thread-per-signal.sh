@@ -9,6 +9,7 @@ logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
 sched=crates/carrick-sched-core/src/lib.rs
+ipc=crates/carrick-el1-linux/src/ipc.rs
 signals=crates/carrick-el1-linux/src/native_process_signals.rs
 runtime=crates/carrick-el1-linux/src/native_process_runtime.rs
 active=
@@ -56,26 +57,41 @@ one=one_thread_takes_a_signal
 # Every thread that could take the signal sees it, as before #4350.
 mutant every_thread_sees_it "$signals" carrick-el1-linux \
     "$one::the_main_thread_if_it_can_and_nobody_else" \
-    '        if !self.given.is_empty() {' \
-    '        if false && !self.given.is_empty() {'
+    '            .difference(self.given.difference(own))' \
+    '            .difference(SignalSet::EMPTY.difference(own))'
 
 # The youngest thread is asked first.
 mutant youngest_first "$signals" carrick-el1-linux \
     "$one::the_oldest_sibling_when_the_main_thread_blocks_it" \
-    '.min_by_key(|key| (self.given.iter().any(|given| given.member == *key), *key))' \
-    '.min_by_key(|key| (self.given.iter().any(|given| given.member == *key), core::cmp::Reverse(*key)))'
+    'let rank = (!member.given.is_empty(), projection.member_key);' \
+    'let rank = (!member.given.is_empty(), core::cmp::Reverse(projection.member_key));'
 
 # A thread the ring cannot reach is chosen all the same.
 mutant unreachable_is_chosen "$signals" carrick-el1-linux \
     "$one::a_thread_the_ring_can_reach" \
-    '            .filter(|(record, projection)| projection.can_take(*record, signal))' \
-    '            .filter(|(_, projection)| !projection.blocked_mask().select(SignalSet::EMPTY.with(signal)).is_empty())'
+    '        if self.reach.reaches(record, &self.control) {' \
+    '        if true || self.reach.reaches(record, &self.control) {'
 
 # A thread that blocks the signal it was given keeps it.
 mutant blocked_keeps_it "$signals" carrick-el1-linux \
     "$one::a_thread_that_blocks_it_first_hands_it_on" \
-    '            let holds = open.contains(row.signal) && self.can_take(row.member, row.signal);' \
-    '            let holds = open.contains(row.signal);'
+    '.intersect(caught).intersect(member.takeable());' \
+    '.intersect(caught);'
+
+# Signals queued for a process with one thread stay both threads' when it
+# starts a second one.
+mutant second_thread_shares "$signals" carrick-el1-linux \
+    "$one::the_only_thread_and_then_the_older_of_two" \
+    '        if !resources.inbox.pending().is_empty() {
+            // A signal queued' \
+    '        if false && !resources.inbox.pending().is_empty() {
+            // A signal queued'
+
+# A thread's signals leave with it, and no other thread's word shows them.
+mutant left_behind_unseen "$signals" carrick-el1-linux \
+    "$one::a_thread_that_exits_leaves_it_open_when_nobody_can_take_it" \
+    '            changed: held != self.given,' \
+    '            changed: false && held != self.given,'
 
 # A thread that exits before it takes the signal leaves it with nobody.
 mutant exit_keeps_it "$signals" carrick-el1-linux \
@@ -95,6 +111,12 @@ mutant timeout_starts_again "$runtime" carrick-el1-linux \
             InterruptedRerun::RestartSyscall(RestartBlock::Futex { deadline }),' \
     '            RestartClass::Never,
             if deadline.raw() == 0 { InterruptedRerun::RestartSyscall(RestartBlock::Futex { deadline }) } else { InterruptedRerun::Entry },'
+
+# An interrupted ppoll leaves its caller's timeout alone and starts it again.
+mutant ppoll_starts_again "$ipc" carrick-el1-linux \
+    an_interrupted_readiness_wait_keeps_the_time_it_has_left \
+    '        (!restarted && frame.poll_timeout_kind() == PollTimeoutKind::Timespec)' \
+    '        (false && !restarted && frame.poll_timeout_kind() == PollTimeoutKind::Timespec)'
 
 # The restart record is written after the thread can already run.
 mutant record_after_run "$sched" carrick-sched-core \
