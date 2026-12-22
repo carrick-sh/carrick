@@ -21,6 +21,8 @@
 //!
 //! An idle CPU has no space, so nobody wakes it for this.
 use super::{CPUS, Cpu, DIRECT, here, interrupts, kernel_root, mask, unmask, window};
+#[cfg(feature = "programs")]
+use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
 use carrick_wire::{
     BootRecord,
@@ -116,16 +118,34 @@ pub(super) fn answer() {
     here().active.seen.store(seen, SeqCst);
 }
 
-/// Has the host parked this CPU, and will it drop everything before the CPU goes on? The host swaps
-/// the word as it lets the CPU run, so either answer holds.
+#[cfg(feature = "programs")]
+static SKIPPED_PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Has the host parked this CPU, and will it drop everything before the CPU goes on?
 fn left_to_host(cpu: &Cpu) -> bool {
-    const ASKED: u8 = StealTime::PARKED | StealTime::FLUSH;
-    let parked = &cpu.steal.parked;
+    let skipped = HOST_HELPS.load(Relaxed) && cpu.steal.flush_if_parked();
+    #[cfg(feature = "programs")]
+    if skipped {
+        SKIPPED_PARKED.fetch_add(1, Relaxed);
+    }
+    skipped
+}
+
+#[cfg(feature = "programs")]
+pub(crate) fn host_helps() -> bool {
     HOST_HELPS.load(Relaxed)
-        && match parked.compare_exchange(StealTime::PARKED, ASKED, SeqCst, SeqCst) {
-            Ok(_) | Err(ASKED) => true,
-            Err(_) => false,
-        }
+}
+#[cfg(feature = "programs")]
+pub(crate) fn is_parked(cpu: CpuId) -> bool {
+    CPUS[cpu.0 as usize].steal.parked.load(SeqCst) & StealTime::PARKED != 0
+}
+#[cfg(feature = "programs")]
+pub(crate) fn skipped_parked() -> u64 {
+    SKIPPED_PARKED.load(Relaxed)
+}
+#[cfg(feature = "programs")]
+pub(crate) fn flush_local_only(range: VaRange) {
+    drop_here(range);
 }
 
 /// The CPUs that were interrupted, one bit for each, and what they have to reach.

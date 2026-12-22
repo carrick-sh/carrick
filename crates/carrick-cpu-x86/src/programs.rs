@@ -1,7 +1,7 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Extra, Regs, X86};
-use carrick_arch::{Arch, SavedSp, Trap};
+use carrick_arch::{Arch, CpuId, SavedSp, Trap, VaRange};
 use core::arch::{asm, global_asm};
 
 /// The kernel that the tests stand in for.
@@ -116,7 +116,7 @@ pub fn called(regs: &mut Regs) -> Trap {
     regs.rflags &= !(CARRY | PARITY | CARRY_4 | ZERO | SIGN | OVERFLOW);
     let result = regs.rsi;
     let set = [
-        (PARITY, (result as u8).count_ones() % 2 == 0),
+        (PARITY, (result as u8).count_ones().is_multiple_of(2)),
         (ZERO, result == 0),
         (SIGN, result >> 63 == 1),
     ];
@@ -228,4 +228,40 @@ pub fn kernel_is_kept_out() -> bool {
     // SAFETY: reads the flags.
     unsafe { asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags)) };
     flags & ALLOWED == 0
+}
+
+program!(
+    /// Reads `published` (at `[rsi]`), orders the load with `lfence`, then reads `[rdi]` (the page
+    /// under test). Counts any read smaller than `published` at `[rsi + 8]` (late) and every read
+    /// at `[rsi + 16]`. Stops when `[rsi + 24]` becomes non-zero.
+    flush_reader,
+    "1:",
+    "mov rax, [rsi]",
+    "lfence",
+    "mov rcx, [rdi]",
+    "cmp rcx, rax",
+    "jae 2f",
+    "lock inc qword ptr [rsi + 8]",
+    "2:",
+    "lock inc qword ptr [rsi + 16]",
+    "cmp qword ptr [rsi + 24], 0",
+    "je 1b",
+    "syscall",
+);
+
+/// Whether the hypervisor reports parked CPUs and flushes them when asked.
+pub fn host_flushes_parked() -> bool {
+    crate::cpu::spaces::host_helps()
+}
+/// Whether the hypervisor currently reports `cpu` as parked.
+pub fn is_parked(cpu: CpuId) -> bool {
+    crate::cpu::spaces::is_parked(cpu)
+}
+/// How many times `Arch::flush` skipped a parked CPU by asking the hypervisor.
+pub fn skipped_parked() -> u64 {
+    crate::cpu::spaces::skipped_parked()
+}
+/// Drops only this CPU's translation for `range` (for the control row).
+pub fn flush_local_only(range: VaRange) {
+    crate::cpu::spaces::flush_local_only(range);
 }

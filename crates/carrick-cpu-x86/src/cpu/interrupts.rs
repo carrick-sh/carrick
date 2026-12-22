@@ -43,7 +43,9 @@ pub(super) fn on_interrupt(cause: u64) {
         SPURIOUS => return,
         _ => panic!("nobody sends interrupt {cause:#x}"),
     };
-    here().head.pending.fetch_or(what, SeqCst);
+    if what != 0 {
+        here().head.pending.fetch_or(what, SeqCst);
+    }
     write_msr(END, 0);
 }
 

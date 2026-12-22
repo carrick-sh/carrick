@@ -32,7 +32,10 @@ fn a_page_gives_a_program_what_it_says() {
             assert_eq!(bit(raw, 1), write);
             assert!(bit(raw, 2), "programs may use it");
             assert_eq!(raw >> 3 & 3, 0, "cached as RAM is");
-            assert!(bit(raw, 5) && bit(raw, 6), "the CPU has nothing to write back");
+            assert!(
+                bit(raw, 5) && bit(raw, 6),
+                "the CPU has nothing to write back"
+            );
             assert!(!bit(raw, 7), "the same kind of memory");
             assert!(!bit(raw, 8), "gone when the space changes");
             assert_eq!(raw >> 12 & 0xff_ffff_ffff, FRAME.0);

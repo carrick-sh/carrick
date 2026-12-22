@@ -2,7 +2,7 @@
 mod crash;
 mod interrupts;
 mod segments;
-mod spaces;
+pub(crate) mod spaces;
 
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
@@ -241,11 +241,7 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         "a fault in the kernel"
     };
     let cause = frame.cause << 32 | frame.error;
-    crash::write(
-        cpu.head.id,
-        [frame.rip, frame.sp, rbp, cause, address],
-        why,
-    );
+    crash::write(cpu.head.id, [frame.rip, frame.sp, rbp, cause, address], why);
     X86::halt(HaltCode::FATAL)
 }
 fn fault_address() -> u64 {
@@ -347,13 +343,13 @@ unsafe impl Arch for X86 {
         let place = place + MAX_CPUS;
         // SAFETY: the assembler made it, and all its uses are atomic.
         let entry = unsafe { &stacks_2[place / PLACES] };
-        let (table, spare) = match entry.load(Acquire) {
-            0 => {
-                let new = table.start().0 | pte::PRESENT | pte::WRITE | pte::ACCESSED;
-                entry.store(new, Release);
-                (table, None)
-            }
-            there => (Frame(there / PAGE as u64), Some(table)),
+        let new = table.start().0 | pte::PRESENT | pte::WRITE | pte::ACCESSED;
+        let (table, spare) = match entry.compare_exchange(0, new, AcqRel, Acquire) {
+            Ok(_) => (table, None),
+            Err(there) => (
+                Frame((there & 0x000f_ffff_ffff_f000) / PAGE as u64),
+                Some(table),
+            ),
         };
         // SAFETY: a table is one frame of entries, and all its uses are atomic.
         let entries = unsafe { window(table.start()).cast::<[AtomicU64; 512]>().as_ref() };

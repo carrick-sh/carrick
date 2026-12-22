@@ -3,8 +3,10 @@ use carrick_arch::{Access, Trap, UserFault, UserVa};
 
 /// The CPU numbers its exceptions from 0 to 31, and interrupts follow up to 255. This one is ours.
 pub(crate) const SYSCALL: u64 = 256;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) const DOUBLE_FAULT: u64 = 8;
 pub(crate) const PAGE_FAULT: u64 = 14;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) fn is_interrupt(cause: u64) -> bool {
     (32..SYSCALL).contains(&cause)
 }
