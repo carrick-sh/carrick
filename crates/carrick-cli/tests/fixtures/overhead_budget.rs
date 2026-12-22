@@ -454,6 +454,7 @@ pub fn exits_within(child: &Child, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     const BUDGET: OverheadBudget = OverheadBudget {
         hang_timeout: Duration::from_secs(1),
@@ -606,6 +607,31 @@ mod tests {
         assert!((d - 1000.0 / REFERENCE_UNIT_MS).abs() < 1e-6, "{d}");
     }
 
+    /// A child's stdout that lets the child go on only when it is asked for more.
+    /// The child waits for a line of input after each one it prints, and the
+    /// harness asks for the next line only when it has stamped the last. So what
+    /// each stamp must include does not depend on how late a thread runs.
+    struct Lockstep {
+        stdout: std::process::ChildStdout,
+        stdin: std::process::ChildStdin,
+        start: Instant,
+        /// When the harness asked for each read.
+        asked_ms: Arc<Mutex<Vec<f64>>>,
+    }
+
+    impl Read for Lockstep {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let mut asked_ms = self.asked_ms.lock().unwrap();
+            asked_ms.push(ms(self.start.elapsed()));
+            if asked_ms.len() > 1 {
+                // The child stops listening before its last lines.
+                let _ = self.stdin.write_all(b"\n");
+            }
+            drop(asked_ms);
+            self.stdout.read(buffer)
+        }
+    }
+
     /// The live clocks and counter, on a child whose own child does the work.
     #[test]
     fn a_live_run_is_timed_and_counted_by_line() {
@@ -621,31 +647,51 @@ mod tests {
         let mut child = std::process::Command::new("sh")
             .args([
                 "-c",
-                &format!("echo a 1; echo a 2; sleep 0.2; echo b; ({work}); echo c"),
+                &format!("echo a 1; read go; echo b 1; read go; ({work}); echo b 2; echo c"),
             ])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let lines = probe.time_lines(Some(&counter), child.stdout.take().unwrap());
+        let asked_ms = Arc::new(Mutex::new(Vec::new()));
+        let lockstep = Lockstep {
+            stdout: child.stdout.take().unwrap(),
+            stdin: child.stdin.take().unwrap(),
+            start: probe.start,
+            asked_ms: Arc::clone(&asked_ms),
+        };
+        let lines = probe.time_lines(Some(&counter), lockstep);
         assert!(exits_within(&child, Duration::from_secs(60)));
         let end_ms = probe.elapsed_ms();
-        assert_eq!(lines.bytes.join().unwrap().unwrap(), b"a 1\na 2\nb\nc\n");
+        assert_eq!(lines.bytes.join().unwrap().unwrap(), b"a 1\nb 1\nb 2\nc\n");
         assert!(child.wait().unwrap().success());
         let markers = std::mem::take(&mut *lines.markers.lock().unwrap());
         let [(a_name, a), (b_name, b), (c_name, c)] = &markers[..] else {
             panic!("{markers:?}")
         };
         assert_eq!([a_name, b_name, c_name], ["a", "b", "c"]);
-        assert!(b.at_ms - a.at_ms >= 199.0, "{markers:?}");
-        // The loop runs in a subshell: 20,000 turns of an interpreter.
+        // Each line is stamped between the read that brought it and the next one,
+        // so `b` is its first line's time, not its second's.
+        let asked_ms = asked_ms.lock().unwrap();
+        let in_order = [
+            asked_ms[0],
+            a.at_ms,
+            asked_ms[1],
+            b.at_ms,
+            asked_ms[2],
+            c.at_ms,
+        ];
+        assert!(in_order.is_sorted(), "{in_order:?}");
+        // The loop runs in a subshell: 20,000 turns of an interpreter. It starts
+        // only once `b` is stamped.
         let between =
             |from: &Moment, to: &Moment| to.executed.unwrap().since(from.executed.unwrap());
-        let slept = between(a, b);
+        let idle = between(a, b);
         let worked = between(b, c);
         assert!(worked.user_m > 5.0, "{worked:?}");
         // Forking and reaping that subshell is the kernel's work.
         assert!(worked.kernel_m > 0.0, "{worked:?}");
-        assert!(slept.user_m < worked.user_m / 2.0, "{slept:?} {worked:?}");
+        assert!(idle.user_m < worked.user_m / 2.0, "{idle:?} {worked:?}");
         let d = probe.finish().dilation(0.0, end_ms);
         assert!(d.is_finite() && d >= 1.0, "{d}");
     }
