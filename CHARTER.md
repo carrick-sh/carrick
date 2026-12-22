@@ -80,6 +80,10 @@ all.
 - **Numbers have types.** Every id, error code and address has its own, and so
   has every size that isn't in bytes. Each type is defined once. What a program
   sends becomes one at the door, and never travels on as a bare number.
+- **Bytes have types too.** Nobody slices or indexes into a byte field or a byte
+  array by hand, or reads a number at an offset they worked out themselves.
+  Every record, file header, message and buffer has one typed interface that
+  knows its layout, checks its bounds and gives back typed values.
 - **Kernel stacks are measured.** A test fails if any of them ever uses more
   than 12 of its 16 KiB.
 - **Nothing is left behind.** After 2,000 rounds of a workload, such as a fork,
