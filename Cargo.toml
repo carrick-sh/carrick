@@ -13,9 +13,11 @@ carrick-arch = { path = "crates/carrick-arch" }
 carrick-bare = { path = "crates/carrick-bare" }
 carrick-cpu-arm64 = { path = "crates/carrick-cpu-arm64" }
 carrick-cpu-model = { path = "crates/carrick-cpu-model" }
+carrick-cpu-x86 = { path = "crates/carrick-cpu-x86" }
 carrick-hvf = { path = "crates/carrick-hvf" }
 carrick-kernel = { path = "crates/carrick-kernel" }
 carrick-kvm = { path = "crates/carrick-kvm" }
+carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
@@ -26,3 +28,11 @@ carrick-wire = { path = "crates/carrick-wire" }
 todo = "warn"
 # `clippy.toml` lists the types. The crates that may not use them warn on it.
 disallowed_types = "allow"
+
+# The model of `carrick-sync` runs for minutes, so its tests are worth optimising.
+[profile.dev.package.loom]
+opt-level = 3
+[profile.dev.package.generator]
+opt-level = 3
+[profile.dev.package.carrick-sync]
+opt-level = 3

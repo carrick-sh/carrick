@@ -200,6 +200,22 @@ impl Space {
         let page = Entry::Page(frame, rights);
         self.entry(user(at)).store(Pte::encode(page), Release);
     }
+    #[cfg(target_arch = "x86_64")]
+    pub fn unmap(&self, at: u64) {
+        self.entry(user(at))
+            .store(Pte::encode(Entry::Absent), SeqCst);
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn flush_page(&self, at: u64) {
+        A::flush(
+            &self.root,
+            VaRange {
+                start: user(at),
+                pages: 1,
+            },
+        )
+        .wait();
+    }
     /// Puts code at `at`, `times` over, where programs may run it and not write it. Returns the
     /// address after it, where more can follow.
     pub fn map_code(&self, at: u64, code: &[u8], times: u64) -> u64 {
@@ -231,6 +247,18 @@ impl Space {
 }
 pub fn user(at: u64) -> UserVa {
     UserVa::new(at).expect("a program's address")
+}
+
+/// Runs user code until a non-`Pending` trap arrives (boot leaves `CpuHead::HOST` set on x86-64).
+pub fn enter_user(regs: &mut Regs) -> Trap {
+    loop {
+        match A::enter_user(regs) {
+            Trap::Pending => {
+                A::cpu().pending.swap(0, SeqCst);
+            }
+            other => return other,
+        }
+    }
 }
 
 #[panic_handler]

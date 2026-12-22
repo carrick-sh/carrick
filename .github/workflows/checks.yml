@@ -33,6 +33,9 @@ jobs:
       - run: cargo fmt --all --check
       # A crate denies `todo` itself once its piece has landed.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::todo
+      # The shared bare tests boot this file.
+      - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
+      - run: cargo clippy --locked --target x86_64-unknown-none -p carrick-cpu-x86 -p carrick-bare -- -D warnings -A clippy::todo
       - run: cargo test --locked --workspace --all-targets
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
@@ -42,7 +45,7 @@ jobs:
       - run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES
+      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
       - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
       # On the host both are empty, so they are linted for their real target.
       - run: cargo clippy --locked --target aarch64-unknown-none-softfloat -p carrick-cpu-arm64 -p carrick-bare -- -D warnings -A clippy::todo
@@ -61,3 +64,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
+      - run: cargo test --locked -p carrick-linux-abi
