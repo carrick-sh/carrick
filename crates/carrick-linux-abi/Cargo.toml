@@ -1,6 +1,6 @@
 [package]
 name = "carrick-linux-abi"
-description = "Linux's numbers, static ELF reader, launch payload and exit status"
+description = "Linux's numbers and exit status"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-carrick-arch.workspace = true
 carrick-wire.workspace = true
 
 [dev-dependencies]

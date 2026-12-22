@@ -133,14 +133,7 @@ impl Answer {
     pub const fn register(self) -> u64 {
         match self.0 {
             AnswerInner::Ok(count) => count.get() as u64,
-            AnswerInner::Err(errno) => {
-                #[expect(
-                    clippy::cast_sign_loss,
-                    reason = "two's-complement encoding of -errno for the Linux syscall register"
-                )]
-                let raw = (-(errno.code() as i64)) as u64;
-                raw
-            }
+            AnswerInner::Err(errno) => (errno.code() as u64).wrapping_neg(),
         }
     }
 }

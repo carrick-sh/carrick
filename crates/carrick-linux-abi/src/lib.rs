@@ -30,7 +30,8 @@
     clippy::expect_used,
     clippy::unreachable,
     clippy::unimplemented,
-    clippy::large_stack_frames
+    clippy::large_stack_frames,
+    clippy::arithmetic_side_effects
 )]
 
 mod call;
