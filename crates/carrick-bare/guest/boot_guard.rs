@@ -94,6 +94,7 @@ pub fn concurrent_map_stack(cx: &mut Cx) {
 
         // SAFETY: `place` is unique to this CPU and round, and `pages`/`table` are fresh.
         let (stack, spare) = unsafe { A::map_stack(place, pages, table) };
+        assert_eq!(A::stack_at(place), stack.lowest(), "place {place}");
         if spare.is_none() {
             WINNERS.fetch_add(1, AcqRel);
         }

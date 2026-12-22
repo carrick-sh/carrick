@@ -162,4 +162,24 @@ pub const TESTS: &[TestSpec] = &[
         name: "x86_flush_waits_out_masked_section",
         rule: TestRule::Done(CountRule::EachCpu),
     },
+    TestSpec {
+        name: "stack_at_is_where_map_stack_put_it",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "below_a_stack_is_nothing",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "a_cpu_flushes_its_own_range",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "control_own_range_not_flushed",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "a_broken_law_reaches_the_host",
+        rule: TestRule::Fatal,
+    },
 ];
