@@ -256,11 +256,15 @@ fn an_unswitched_registered_home_is_never_entered_or_supplied() {
         HomeRetention::FirstRegistration,
         fixture.leader.generation,
     );
-    // The home parked in the entry that registered it: only the idle loop may
-    // switch it in, and until then the slot has no thread to serve.
+    // The home parked: only the idle loop may switch it in, and until then
+    // the slot has no thread to serve.
     let zone = fixture.zone;
     let home = zone.current_or_new(fixture.slot, fixture.leader).unwrap();
     assert!(zone.mark_native_owned(home));
+    assert_eq!(
+        zone.seat_first_registration(fixture.slot, zone.record_ref(home)),
+        Ok(true)
+    );
     const UADDR: u64 = 0x2000;
     let guard = zone
         .lock(
@@ -273,7 +277,7 @@ fn an_unswitched_registered_home_is_never_entered_or_supplied() {
         .unwrap();
     zone.publish_park(home, seq);
     drop(guard);
-    assert!(zone.keeps_entry_home(fixture.slot, zone.record_ref(home)));
+    zone.clear_current(fixture.slot);
 
     assert_eq!(
         NativeEntryVenue::select_fault(zone, fixture.slot, &fixture.task),

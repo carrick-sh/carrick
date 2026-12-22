@@ -12,6 +12,8 @@
 #   U  an entry or fault is served on a registered home no load switched in.
 #   J  the committed root still counts as host-loaded, so a stop leaves the
 #      ring.
+#   R  the first registration names the slot's home without switching it in, so
+#      a wait in that same call parks the root on a record nobody registered.
 #   F  the first touch of a page the host mapped names no supplier.
 #
 # Unit rows run on any Linux host. On Linux arm64 the production CLI rows
@@ -143,6 +145,11 @@ mutant J "$native" \
     '        leader.host_loaded = false;' \
     '' \
     el1_tests a_default_stop_parks_the_resident_root_on_its_own_record
+
+mutant R "$sched" \
+    '        } else if self.seat_home(slot, record) {' \
+    '        } else if { s.set_retained_home(RetainedHome::Record(record)); true } {' \
+    el1_tests a_first_call_that_waits_parks_the_registered_root
 
 mutant F "$fault" \
     '                    owner.outcome.set(OwnerFaultSupplyOutcome::HostOwned);
