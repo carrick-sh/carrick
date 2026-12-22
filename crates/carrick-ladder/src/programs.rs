@@ -163,9 +163,15 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 }
 
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
+///
+/// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
+/// leak into panic location strings.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let file_name = format!("{}.rs", spec.name);
     let src = source_path(spec);
+    let local_src = work_dir.join(&file_name);
+    fs::copy(&src, &local_src)?;
     let out_file = work_dir.join(format!("{}.{}.elf", spec.name, arch.name()));
     let output = Command::new(rustc)
         .current_dir(work_dir)
@@ -186,7 +192,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             "-C",
             "link-arg=--strip-all",
         ])
-        .arg(&src)
+        .arg(&file_name)
         .arg("-o")
         .arg(&out_file)
         .output()?;

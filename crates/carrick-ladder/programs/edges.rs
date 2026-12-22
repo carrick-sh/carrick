@@ -53,6 +53,7 @@ unsafe fn sc(num: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     ret
 }
 
+#[inline(never)]
 fn out(msg: &[u8]) {
     let mut off = 0usize;
     while off < msg.len() {
@@ -67,6 +68,7 @@ fn out(msg: &[u8]) {
     }
 }
 
+#[inline(never)]
 fn line(name: &[u8], val: i64) {
     out(name);
     out(b" ");
@@ -79,20 +81,28 @@ fn line(name: &[u8], val: i64) {
         val as u64
     };
     if u == 0 {
-        i -= 1;
-        buf[i] = b'0';
+        i = i.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b'0';
+        }
     } else {
         while u > 0 {
-            i -= 1;
-            buf[i] = b'0' + (u % 10) as u8;
+            i = i.saturating_sub(1);
+            if let Some(slot) = buf.get_mut(i) {
+                *slot = b'0' + (u % 10) as u8;
+            }
             u /= 10;
         }
     }
     if neg {
-        i -= 1;
-        buf[i] = b'-';
+        i = i.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b'-';
+        }
     }
-    out(&buf[i..]);
+    if let Some(digits) = buf.get(i..) {
+        out(digits);
+    }
     out(b"\n");
 }
 
