@@ -1,4 +1,4 @@
-//! Page tables, translations and user copies.
+//! Page tables, translations and user copies (1.1c).
 use carrick_arch::*;
 
 /// Bit 0: there is something. Bit 1: a table. Bit 2: may write. Bit 3: may run. The frame's number starts
@@ -21,7 +21,7 @@ impl PteFormat for FakePte {
         }
     }
 }
-pub struct FakeRoot(Frame);
+pub struct FakeRoot(pub(super) Frame);
 impl FakeRoot {
     pub(super) fn new(table: Frame) -> FakeRoot {
         FakeRoot(table)
@@ -33,4 +33,20 @@ impl Flush for FakeFlush {
     fn wait(self) {
         todo!()
     }
+}
+
+/// This CPU's user addresses mean this from now on. `None`: nothing.
+pub(super) fn activate(root: Option<Frame>) {
+    todo!()
+}
+pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
+    todo!()
+}
+/// # Safety
+/// As for [`Arch::copy_user`].
+pub(super) unsafe fn copy(to: *mut u8, from: *const u8, len: usize) -> usize {
+    todo!()
+}
+pub(super) fn word(at: UserVa, op: UserOp) -> Result<u32, Refused> {
+    todo!()
 }

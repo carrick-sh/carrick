@@ -6,7 +6,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     ptr::{NonNull, null_mut},
-    sync::Mutex,
+    sync::{Mutex, OnceLock, Weak},
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
@@ -24,7 +24,16 @@ pub fn most_ram(reach: u64) -> u64 {
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
 /// never moves while this exists.
+/// Who has to hear that the host has changed guest memory: a soft CPU, which may have translated what
+/// was there.
+pub trait CodeWatch: Send + Sync {
+    /// The bytes are in place already. No translation of the old ones may start after this returns.
+    fn wrote(&self, at: Gpa, len: u64);
+}
+
 pub struct GuestRam {
+    /// Weak, because the engine has the memory.
+    watch: OnceLock<Weak<dyn CodeWatch>>,
     host: NonNull<u8>,
     base: Gpa,
     len: u64,
@@ -45,7 +54,7 @@ impl GuestRam {
             return Err(CreateError::Host(io::ErrorKind::InvalidInput.into()));
         }
         let host = reserve(len as usize).map_err(CreateError::Host)?;
-        let ram = GuestRam { host, base, len };
+        let ram = GuestRam { host, base, len, watch: OnceLock::new() };
         keep_from_children(&ram).map_err(CreateError::Host)?;
         Ok(ram)
     }
@@ -75,12 +84,16 @@ impl GuestRam {
     }
     /// Call it after every write, because a soft CPU may have translated what was there. Hardware
     /// has nothing to be told; the soft engine (1.7) adds who is.
-    pub fn wrote(&self, _at: Gpa, _len: u64) {}
-}
-impl Drop for GuestRam {
-    fn drop(&mut self) {
-        // SAFETY: the mapping made in `new`, and nobody can reach it any more.
-        unsafe { unmap(self.host.as_ptr(), self.len as usize) }
+    pub fn wrote(&self, at: Gpa, len: u64) {
+        debug_assert!(self.bytes(at, len).is_ok());
+        if let Some(who) = self.watch.get().and_then(Weak::upgrade) {
+            who.wrote(at, len)
+        }
+    }
+    /// `Backend::create` calls it, before anybody writes. Only the first call counts.
+    pub fn tell(&self, who: Weak<dyn CodeWatch>) {
+        let first = self.watch.set(who).is_ok();
+        debug_assert!(first, "one machine, one engine");
     }
 }
 

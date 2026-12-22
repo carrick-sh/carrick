@@ -3,9 +3,11 @@
 //! What belongs to a CPU is in the machine's record of that CPU. A host thread knows only which CPU it
 //! has now, because `switch` hands the CPU to another one.
 mod memory;
-mod run;
+mod programs;
+mod threads;
 pub use memory::*;
-pub use run::*;
+pub use programs::*;
+
 
 use carrick_arch::*;
 use carrick_mem::{Memory, Sys};
@@ -46,6 +48,85 @@ struct FakeCpuRecord {
 }
 // SAFETY: the list is only used by the host thread that has this CPU.
 unsafe impl Sync for FakeCpuRecord {}
+
+pub struct FakeCpu;
+// SAFETY: `window` is a sum, `cpu` is this host thread's own, and a flush empties every CPU's cache.
+unsafe impl Arch for FakeCpu {
+    type Regs = FakeRegs;
+    type Extra = ();
+    type Pte = FakePte;
+    type Root = FakeRoot;
+    type Flush = FakeFlush;
+    // 1.1c
+    fn enter_user(regs: &mut FakeRegs) -> Trap {
+        programs::run(regs)
+    }
+    fn save_extra(_: &mut ()) {}
+    fn load_extra(_: &()) {}
+    unsafe fn activate(root: &FakeRoot) {
+        memory::activate(Some(root.0))
+    }
+    fn activate_kernel() {
+        memory::activate(None)
+    }
+    fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
+        memory::flush(root, range)
+    }
+    fn publish_code(_: Frame) {}
+    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's.
+        unsafe { memory::copy(to, from, len) }
+    }
+    fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
+        memory::word(at, op)
+    }
+    // 1.1d
+    unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
+        // SAFETY: the caller's.
+        unsafe { threads::switch(from, to) }
+    }
+    fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp {
+        threads::prepare(s, entry, arg)
+    }
+    fn halt(code: HaltCode) -> ! {
+        threads::halt(code)
+    }
+    // 1.1a: everything below
+    const STACKS: usize = 1024;
+    unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>) {
+        todo!()
+    }
+    fn stack_at(place: usize) -> NonNull<u8> {
+        todo!()
+    }
+    fn own_stack_use() -> StackUse {
+        StackUse { deepest: 0, len: KernelStack::LEN }
+    }
+    unsafe fn new_root(table: Frame) -> FakeRoot {
+        FakeRoot::new(table)
+    }
+    fn window(frame: Frame) -> NonNull<u8> {
+        todo!()
+    }
+    fn cpu() -> &'static CpuHead {
+        &here().head
+    }
+    fn now() -> Ticks {
+        todo!()
+    }
+    fn alarm(at: Option<Ticks>) {
+        todo!()
+    }
+    fn idle() {
+        todo!()
+    }
+    fn wake(cpu: CpuId) {
+        todo!()
+    }
+    fn doorbell() {
+        todo!()
+    }
+}
 
 /// The machine for `carrick-mem` and streams. Every lock is a real one of its own, so a missing one
 /// shows. Each CPU has one thread for its whole life: when that sleeps, the CPU is idle.
