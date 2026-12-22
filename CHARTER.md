@@ -29,13 +29,15 @@ commit.
 2. **The host supplies devices, and carries out file and socket operations.**
    They cross one clean, typed, asynchronous interface. It has no Linux in it,
    and it is the same interface an embedder implements.
-3. **Rust library first.** An embedder supplies CPUs, memory, files, network,
-   terminal, clock and entropy through small traits. It gets back a machine that
-   it can run, stop and inspect. The CLI is the first embedder.
+3. **Rust library first.** An embedder supplies files, network, terminal, clock
+   and entropy through small traits, and limits the memory a machine may use. It
+   gets back a machine that it can run, stop and inspect. The CLI is the first embedder.
 4. **One VM, many containers.** PID, mount, network, IPC, user, UTS and cgroup
    namespaces are part of the object model from the start.
 5. **x86-64 and arm64 are equals.** So are hardware virtualization (KVM, HVF)
-   and the soft CPU. More than one CPU from the first day, on every backend.
+   and the soft CPU. More than one CPU from the first day, on every backend. A
+   soft machine may run its CPUs one at a time while it is being built, but it
+   counts as proven only when they run in parallel.
 6. **Personalities run side by side.** One machine and one guest kernel can hold
    Linux and NT containers at once. A personality belongs to a process, never to
    the machine. The core never asks which one it is serving.
@@ -53,9 +55,13 @@ commit.
 10. **A host change in flight finishes first.** If a program is killed while the
     host is making a change for it, such as a rename, the program waits for the
     answer. Other programs keep running, and the machine can always be stopped.
-11. **Shared host folders are always correct.** An edit on the host shows in the
-    guest at once. Only container images are cached. Caching more is decided
-    later, and only from measurements.
+    An embedder may give up on a folder that hangs for good: every program
+    waiting on it gets an I/O error, and nobody learns whether the change
+    happened. Only an explicit choice does this, never a timer.
+11. **Shared host folders are always correct.** Every read, stat and open asks
+    the host, so an edit on the host shows at the next one, even in a file that
+    is already open. A page that a program has mapped may stay old. Only
+    container images are cached.
 
 ## Known limits
 
@@ -70,8 +76,12 @@ Both of these, on x86-64 and arm64, on a hardware backend and a soft one:
 - **Threaded process stress:** fork, exec, exit, threads, futexes, signals and
   pipes on several CPUs, matching native Linux under load. It includes every
   race the old design failed.
-- **A real shell session:** an unmodified distribution image runs a shell,
-  pipelines, coreutils and a package install.
+- **A real shell session:** an unmodified distribution image runs a shell with
+  job control, pipelines and coreutils, installs packages from the internet, and
+  compiles and runs a program.
+
+The soft backends count only when their CPUs run in parallel. Host folders come
+straight after the proof.
 
 ## Later, but not designed out
 
