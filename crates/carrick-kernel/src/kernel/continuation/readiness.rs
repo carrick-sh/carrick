@@ -1110,6 +1110,13 @@ pub enum NativeWaitSource {
         record: carrick_el1_abi::RecordRef,
         recheck: Arc<dyn Fn() + Send + Sync>,
     },
+    /// A wait the host holds for a thread whose signals the ring queues
+    /// (#4350). While enrolled it is counted in the thread's control slot, so
+    /// a sender in ring knows to ring the doorbell. `recheck` samples the
+    /// wait's own readiness, its signal mask included.
+    HostWait {
+        recheck: Arc<dyn Fn() + Send + Sync>,
+    },
 }
 impl std::fmt::Debug for NativeWaitSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1119,6 +1126,7 @@ impl std::fmt::Debug for NativeWaitSource {
                 .debug_tuple("RecordRetirement")
                 .field(record)
                 .finish(),
+            Self::HostWait { .. } => formatter.write_str("HostWait"),
         }
     }
 }
@@ -1144,7 +1152,8 @@ pub struct NativeOwnerWaitRegistration {
 }
 impl NativeOwnerWaitRegistration {
     pub fn enroll(context: &KernelContext, source: NativeWaitSource) -> Option<Self> {
-        if matches!(&source, NativeWaitSource::Cancellation)
+        let counted = matches!(&source, NativeWaitSource::HostWait { .. });
+        if (counted || matches!(&source, NativeWaitSource::Cancellation))
             && !context.thread().control_slot().native_signal_owner()
         {
             return None;
@@ -1160,11 +1169,23 @@ impl NativeOwnerWaitRegistration {
             .entry(context.thread().key())
             .or_default()
             .push(Arc::downgrade(&interest));
+        // Registered first: a sender that sees the count finds the interest.
+        // The enrolling caller samples the signals after this returns.
+        if counted {
+            context.thread().control_slot().enrol_host_wait();
+        }
         Some(Self { registry, interest })
     }
 }
 impl Drop for NativeOwnerWaitRegistration {
     fn drop(&mut self) {
+        if matches!(self.interest.source, NativeWaitSource::HostWait { .. }) {
+            self.interest
+                .context
+                .thread()
+                .control_slot()
+                .leave_host_wait();
+        }
         let mut waits = self.registry.waits.lock();
         let key = self.interest.context.thread().key();
         if let Some(entries) = waits.get_mut(&key) {
@@ -1278,6 +1299,22 @@ impl Kernel {
         let mut notified = std::collections::BTreeSet::new();
         for interest in contexts {
             let context = &interest.context;
+            if let NativeWaitSource::HostWait { recheck } = &interest.source {
+                // Only this wait is sampled, against its own mask. A task wake
+                // would also restart the thread's child waits. A group stop
+                // ends the wait too, after its signal has left the queue.
+                if context.exact_thread_is_live()
+                    && (context.thread().projected_native_pending().0 != 0
+                        || context
+                            .thread()
+                            .control_slot()
+                            .job_stop()
+                            .wants_checkpoint())
+                {
+                    recheck();
+                }
+                continue;
+            }
             if context.exact_thread_is_live()
                 && context.thread().control_slot().native_signal_owner()
                 && (owner_wait_cancellation(context).is_some()

@@ -234,6 +234,10 @@ pub struct JobEffects {
     pub reach_members: bool,
     /// Ring the owner-wait doorbell (`mark_native_signal_work`) for `HostParked` members (`T0`, `T1`).
     pub owner_doorbell: bool,
+    /// The host holds a wait of a member that can see the signal just queued
+    /// (#4350): ring the owner-wait doorbell, so the host reads that member's
+    /// signals against its wait.
+    pub signal_host_wait: bool,
     /// Re-sync `slot.non_interrupting()` across members (`JobReach` changed).
     pub sync_non_interrupting: bool,
     /// Clear `Wanted` words across live members (`T5'`, `T7x` while `Running`, refused `T1`).
@@ -253,6 +257,7 @@ impl JobEffects {
         wake_job_channel: false,
         reach_members: false,
         owner_doorbell: false,
+        signal_host_wait: false,
         sync_non_interrupting: false,
         clear_wanted_words: false,
         notify_parent: None,
@@ -265,6 +270,7 @@ impl JobEffects {
         !self.wake_job_channel
             && !self.reach_members
             && !self.owner_doorbell
+            && !self.signal_host_wait
             && !self.sync_non_interrupting
             && !self.clear_wanted_words
             && self.notify_parent.is_none()
@@ -277,6 +283,7 @@ impl JobEffects {
         self.wake_job_channel |= other.wake_job_channel;
         self.reach_members |= other.reach_members;
         self.owner_doorbell |= other.owner_doorbell;
+        self.signal_host_wait |= other.signal_host_wait;
         self.sync_non_interrupting |= other.sync_non_interrupting;
         self.clear_wanted_words |= other.clear_wanted_words;
         if self.notify_parent.is_none() {

@@ -1728,24 +1728,27 @@ impl CarrierWaitService {
                 }
             }
         }
-        if let ReadinessProbe::Zone { record, .. } = &probe
-            && let Some(kernel) = signal.kernel.upgrade()
+        if let Some(kernel) = signal.kernel.upgrade()
             && let Ok(context) = kernel.context(signal.task.id, signal.thread.tid)
             && context.task().key() == signal.task
             && context.thread().key() == signal.thread
         {
             let callback_weak = weak.clone();
-            let enrollment = super::NativeOwnerWaitRegistration::enroll(
-                &context,
-                super::NativeWaitSource::RecordRetirement {
+            let recheck = Arc::new(move || {
+                if let Some(inner) = callback_weak.upgrade() {
+                    let _ = inner.recheck_token(token, HostFdSample::ReactorPolls);
+                }
+            });
+            // A record wait ends in ring, signals included; every other wait
+            // is the host's to end. `enroll` samples once after this returns.
+            let source = match &probe {
+                ReadinessProbe::Zone { record, .. } => super::NativeWaitSource::RecordRetirement {
                     record: *record,
-                    recheck: Arc::new(move || {
-                        if let Some(inner) = callback_weak.upgrade() {
-                            let _ = inner.recheck_token(token, HostFdSample::ReactorPolls);
-                        }
-                    }),
+                    recheck,
                 },
-            );
+                _ => super::NativeWaitSource::HostWait { recheck },
+            };
+            let enrollment = super::NativeOwnerWaitRegistration::enroll(&context, source);
             if let Some(enrollment) = enrollment {
                 self.inner
                     .attach_subscription(token, ProducerSubscription::NativeOwner(enrollment));

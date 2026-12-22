@@ -30,7 +30,7 @@
 //!
 //! # Dekker pairs (memory ordering)
 //!
-//! Two store-then-load pairs need a total order, because acquire/release
+//! Three store-then-load pairs need a total order, because acquire/release
 //! alone permits both sides to miss each other's store:
 //!
 //! 1. Signal delivery vs `rt_sigprocmask`: the sender does
@@ -46,11 +46,18 @@
 //!    All `SeqCst`. A claimer that sees a closed gate backs out inside
 //!    [`ThreadLifecyclePage::claim`], so the forker only ever waits on a
 //!    window that cannot block.
+//! 3. Native signal vs host wait (#4350): the ring stores a member's
+//!    `native_pending` then reads `host_waits`; the host adds its wait to
+//!    `host_waits` then reads `native_pending`. All `SeqCst`. Either the ring
+//!    sees the wait and rings the owner-wait doorbell, or the host's probe
+//!    sees the signal. The API is
+//!    [`NativePendingCustody::replace_from_locked_queue`] and
+//!    [`ThreadControlSlot::enrol_host_wait`].
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Protocol revision, folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 25;
+pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 26;
 
 pub use carrick_core::lifecycle::{ClaimedEntry, ExitAdmission, Lifecycle, MemberControlCustody};
 pub use carrick_core_abi::lifecycle::*;
@@ -480,11 +487,13 @@ impl<'a> NativePendingCustody<'a> {
             .map_err(|_| NativePendingAlreadyAdmitted)?;
         Ok(Self { control })
     }
-    pub fn replace_from_locked_queue(&self, pending: PendingSignals) {
-        self.control
-            .control()
-            .native_pending
-            .replace_from_locked_queue(pending);
+    /// Publish the member's pending set, then report whether the host holds a
+    /// wait of this thread. The ring owes that wait a doorbell when the store
+    /// added a signal: the host reads the set itself, against its wait's mask.
+    pub fn replace_from_locked_queue(&self, pending: PendingSignals) -> bool {
+        let control = self.control.control();
+        control.native_pending.replace_from_locked_queue(pending);
+        control.host_waits.load(Ordering::SeqCst) != 0
     }
     /// Publish this member's ring job-control participation word (`SeqCst`,
     /// ordered after `native_pending` when setting `Wanted`). Skip the store
@@ -631,6 +640,9 @@ impl ClearChildTidState {
 pub struct ThreadControlSlot {
     /// Namespace-visible identity, published before this incarnation is runnable.
     visible_tid: AtomicU32,
+    /// Waits the host holds for this thread that a native signal may end. The
+    /// host's wait service is the only writer; the ring reads it.
+    host_waits: AtomicU32,
     fault_address: AtomicU64,
     fault_code: AtomicU32,
     /// 0 = empty, signal number = awaiting owner, high bit = default verdict.
@@ -961,6 +973,7 @@ impl ThreadControlSlot {
             release_waiter: carrick_core::lifecycle::MemberReleaseWaiter::new(),
             credentials: PublishedCredentials::new(),
             visible_tid: AtomicU32::new(0),
+            host_waits: AtomicU32::new(0),
             fault_address: AtomicU64::new(0),
             fault_code: AtomicU32::new(0),
             fault_signal: AtomicU32::new(0),
@@ -1033,6 +1046,23 @@ impl ThreadControlSlot {
     }
     pub fn graph_unregister_receipt(&self) -> bool {
         self.host_exit_requested.custody().unregister_receipt()
+    }
+
+    /// The host enrolled a wait of this thread. The caller reads the thread's
+    /// native pending signals after this, once: a signal posted before it
+    /// could not see the wait.
+    pub fn enrol_host_wait(&self) {
+        self.host_waits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The wait [`enrol_host_wait`](Self::enrol_host_wait) added is over.
+    pub fn leave_host_wait(&self) {
+        let left = self
+            .host_waits
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |waits| {
+                waits.checked_sub(1)
+            });
+        debug_assert!(left.is_ok(), "a host wait left a slot it never joined");
     }
 
     /// Publish once for this exclusively reserved slot incarnation. Repeated
@@ -1149,6 +1179,7 @@ impl ThreadControlSlot {
         self.credentials.clear();
         self.fault_signal.store(0, Ordering::Relaxed);
         self.zone_id.store(0, Ordering::Relaxed);
+        self.host_waits.store(0, Ordering::Relaxed);
         self.retired_thread.store(0, Ordering::Relaxed);
         self.retired_task.store(0, Ordering::Relaxed);
         self.retired_birth.clear(Ordering::Relaxed);
@@ -2284,6 +2315,7 @@ impl LifecycleHatches {
 // the CPL0 image's admitted layout identity.
 carrick_core_abi::shared_layout!(ThreadControlSlot {
     visible_tid,
+    host_waits,
     fault_address,
     fault_code,
     fault_signal,
@@ -3461,7 +3493,7 @@ pub(crate) mod stock_interleave {
 }
 
 /// Layout facts folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 59] = [
+pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 60] = [
     THREAD_LIFECYCLE_PROTOCOL_VERSION,
     core::mem::offset_of!(PoolEntry, birth) as u64,
     core::mem::offset_of!(ThreadLifecyclePage, terminal) as u64,
@@ -3479,6 +3511,7 @@ pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 59] = [
     core::mem::size_of::<PoolEntry>() as u64,
     core::mem::size_of::<ThreadControlSlot>() as u64,
     ::core::mem::offset_of!(ThreadControlSlot, visible_tid) as u64,
+    ::core::mem::offset_of!(ThreadControlSlot, host_waits) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, alt_seq) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, robust_head) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, clear_child_tid) as u64,
@@ -3561,6 +3594,7 @@ const _: () = {
     assert!(core::mem::size_of::<ThreadControlSlot>() == 512);
     assert!(core::mem::align_of::<ThreadControlSlot>() == 64);
     assert!(core::mem::offset_of!(ThreadControlSlot, visible_tid) == 0);
+    assert!(core::mem::offset_of!(ThreadControlSlot, host_waits) == 4);
     assert!(core::mem::offset_of!(ThreadControlSlot, fault_address) == 8);
     assert!(core::mem::offset_of!(ThreadControlSlot, fault_code) == 16);
     assert!(core::mem::offset_of!(ThreadControlSlot, fault_signal) == 20);
@@ -3831,6 +3865,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
         let _exhaustive = |value: &Self| {
             let Self {
                 visible_tid: _,
+                host_waits: _,
                 fault_address: _,
                 fault_code: _,
                 fault_signal: _,
@@ -3872,6 +3907,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.visible_tid,
             base_offset + ::core::mem::offset_of!(Self, visible_tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_waits,
+            base_offset + ::core::mem::offset_of!(Self, host_waits) as u64,
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -4681,6 +4721,37 @@ mod tests {
         drop(custody);
         control.reset_for_host_birth(BlockedMask(0)).unwrap();
         assert_eq!(control.pending().load(), PendingSignals(0));
+    }
+
+    /// #4350: the store reads the host's waits after it publishes, so it
+    /// reports exactly the waits a signal still owes a doorbell.
+    #[test]
+    fn a_native_pending_store_reports_the_hosts_wait_until_it_ends() {
+        let control = ThreadControlSlot::new();
+        let custody = Arc::new(MemberControlCustody::retain(&control).unwrap());
+        let native = NativePendingCustody::try_admit(custody.clone()).unwrap();
+        assert!(!native.replace_from_locked_queue(PendingSignals(0x100)));
+        control.enrol_host_wait();
+        control.enrol_host_wait();
+        assert!(native.replace_from_locked_queue(PendingSignals(0x100)));
+        control.leave_host_wait();
+        assert!(
+            native.replace_from_locked_queue(PendingSignals(0x100)),
+            "one of two waits is still enrolled"
+        );
+        control.leave_host_wait();
+        assert!(!native.replace_from_locked_queue(PendingSignals(0x100)));
+
+        // The next thread of this slot inherits no wait.
+        control.enrol_host_wait();
+        drop(native);
+        drop(custody);
+        control.reset_for_host_birth(BlockedMask(0)).unwrap();
+        let next_birth = NativePendingCustody::try_admit(Arc::new(
+            MemberControlCustody::retain(&control).unwrap(),
+        ))
+        .unwrap();
+        assert!(!next_birth.replace_from_locked_queue(PendingSignals(0x100)));
     }
 
     #[test]
@@ -5531,6 +5602,7 @@ mod layout_manifest {
         // Exhaustive pattern makes newly added fields require a manifest entry.
         let _ = |ThreadControlSlot {
                      visible_tid: _,
+                     host_waits: _,
                      fault_address: _,
                      fault_code: _,
                      fault_signal: _,
@@ -5569,6 +5641,7 @@ mod layout_manifest {
                      job_stop: _,
                  }: ThreadControlSlot| {};
         field!(ThreadControlSlot, visible_tid, AtomicU32, 0, 4, 4);
+        field!(ThreadControlSlot, host_waits, AtomicU32, 4, 4, 4);
         field!(ThreadControlSlot, fault_address, AtomicU64, 8, 8, 8);
         field!(ThreadControlSlot, fault_code, AtomicU32, 16, 4, 4);
         field!(ThreadControlSlot, fault_signal, AtomicU32, 20, 4, 4);
