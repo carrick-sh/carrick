@@ -1065,8 +1065,9 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     // fault path resolves (an untouched heap or host-mapped page), or name a
     // page the parent stored to before PROT_NONE, which the child is refused
     // and never served as zeros (#4317).
+    // MUTANT M1: copy the untouched private word into the child as it is.
     if B::is_reservation_placeholder(descriptor) {
-        return Ok((descriptor, 0));
+        return Ok((descriptor, descriptor));
     }
     if B::is_absent_unowned(descriptor) {
         return Ok((descriptor, descriptor));
