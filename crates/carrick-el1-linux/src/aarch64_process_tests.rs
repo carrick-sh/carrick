@@ -21758,9 +21758,30 @@ fn arm_kill_nonleader_recipient(blocked: bool) {
     );
 }
 
+/// Who signals a thread between its last signal check and its futex park.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum EnrollmentSender {
+    Tgkill,
+    /// A child's exit, stop or continue, whose `SIGCHLD` goes to the process
+    /// (#4362).
+    Child,
+}
+
 #[cfg(test)]
 #[test]
 fn tgkill_during_futex_enrollment_returns_eintr() {
+    signal_during_futex_enrollment_returns_eintr(EnrollmentSender::Tgkill);
+}
+
+#[cfg(test)]
+#[test]
+fn a_childs_signal_during_futex_enrollment_returns_eintr() {
+    signal_during_futex_enrollment_returns_eintr(EnrollmentSender::Child);
+}
+
+#[cfg(test)]
+fn signal_during_futex_enrollment_returns_eintr(from: EnrollmentSender) {
     use crate::sched::LinuxSchedEntry;
     use carrick_personality_linux::signal::{
         ProcessSignals, SignalInfo, SignalRequest, SignalThreadSelector,
@@ -21769,6 +21790,10 @@ fn tgkill_during_futex_enrollment_returns_eintr() {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    let signal = match from {
+        EnrollmentSender::Tgkill => Signal::from_number(10).unwrap(),
+        EnrollmentSender::Child => Signal::CHLD,
+    };
     let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
     let source = BornInZoneSource {
         zone: fixture.zone,
@@ -21825,7 +21850,7 @@ fn tgkill_during_futex_enrollment_returns_eintr() {
             .unwrap();
         entry
             .rt_sigaction(
-                Signal::from_number(10).unwrap(),
+                signal,
                 Some(Action {
                     disposition: Disposition::Handler(HandlerAddress(0x700000)),
                     ..Default::default()
@@ -21950,14 +21975,17 @@ fn tgkill_during_futex_enrollment_returns_eintr() {
             }
         };
         entry.publication_wait_probe = Some(&probe);
-        entry
-            .tgkill(
-                SignalThreadSelector::from_abi(41),
-                SignalThreadSelector::from_abi(41),
-                SignalRequest::Deliver(Signal::from_number(10).unwrap()),
-                SignalInfo::Generated(None),
-            )
-            .unwrap();
+        match from {
+            EnrollmentSender::Tgkill => entry
+                .tgkill(
+                    SignalThreadSelector::from_abi(41),
+                    SignalThreadSelector::from_abi(41),
+                    SignalRequest::Deliver(signal),
+                    SignalInfo::Generated(None),
+                )
+                .unwrap(),
+            EnrollmentSender::Child => entry.signal_own_process_as_a_child(signal),
+        }
         entry.publication_wait_probe = None;
         if !notified.swap(true, Ordering::AcqRel) {
             sent_tx.send(()).unwrap();

@@ -328,6 +328,8 @@ pub(super) struct PendingSignalWakes {
     interrupts: Vec<RecordRef>,
     wake_channels: Vec<Arc<WaitChannel>>,
     fatal_signal_work: bool,
+    /// The host holds a wait the signal may end ([`JobEffects::signal_host_wait`]).
+    host_wait: bool,
     job_effects: Vec<(TaskKey, JobEffects)>,
 }
 
@@ -336,6 +338,7 @@ impl PendingSignalWakes {
         self.interrupts.is_empty()
             && self.wake_channels.is_empty()
             && !self.fatal_signal_work
+            && !self.host_wait
             && self.job_effects.is_empty()
     }
 }
@@ -448,6 +451,43 @@ fn collect_signal_member_wakes<'a, M: Clone, C: ProcessContext>(
     {
         wakes.wake_channels.push(channel);
     }
+}
+
+/// Queue the signal a child's exit, stop or continue sends its parent, and
+/// collect the parent's waits it ends, as `kill()` does (#4362). The caller
+/// holds `graph`, so the parent it chose is still the child's, and publishes
+/// `wakes` after releasing it.
+#[inline(never)]
+fn signal_parent_of_child<'a, M: Clone, C: ProcessContext>(
+    graph: &Graph<'a, M, C>,
+    parent: TaskKey,
+    zone: &'a ZoneTables<C>,
+    signal: carrick_signal_core::policy::Signal,
+    info: carrick_personality_linux::abi::signal::LinuxSiginfo,
+    wakes: &mut PendingSignalWakes,
+) -> Result<(), NativeFailure> {
+    let row = graph.owner.task(parent).map_err(|_| NativeFailure::Stale)?;
+    let signals = row.native().resources().signals();
+    let (_, effects) = signals
+        .enqueue_with_effects(
+            parent,
+            signal,
+            Some(info),
+            row.metadata().namespace_pid == 1,
+        )
+        .map_err(|_| NativeFailure::Stale)?;
+    // An exit signal that is a job-control signal owes only this, as before.
+    wakes.host_wait |= effects.signal_host_wait;
+    collect_signal_member_wakes(
+        graph,
+        parent,
+        signals,
+        zone,
+        SignalWakeScope::Enqueued(None),
+        &[],
+        wakes,
+    );
+    Ok(())
 }
 
 fn interrupt_member_wait<
@@ -656,7 +696,8 @@ fn notify_job_parent_raw<
     slot: SlotId,
     service: &mut S,
 ) -> Result<(), NativeFailure> {
-    let (parent_channel, host_wait) = {
+    let mut wakes = PendingSignalWakes::default();
+    {
         let graph = runtime.graph.lock();
         let Ok(child_row) = graph.owner.task(child) else {
             return Ok(());
@@ -694,7 +735,6 @@ fn notify_job_parent_raw<
                 synchronous_wait: true,
             },
         );
-        let mut host_wait = false;
         if decision.notify {
             let (code, status) = match notification {
                 carrick_sched_core::process::job_control::ChildJobNotification::Stopped(sig) => {
@@ -712,59 +752,22 @@ fn notify_job_parent_raw<
                 code,
                 status,
             );
-            // `SIGCHLD` is no job-control signal: a host wait is the only
-            // effect its enqueue can owe.
-            host_wait = parent_signals
-                .enqueue_with_effects(
-                    parent_key,
-                    chld,
-                    Some(info),
-                    parent_row.metadata().namespace_pid == 1,
-                )
-                .is_ok_and(|(_, effects)| effects.signal_host_wait);
+            signal_parent_of_child(&graph, parent_key, zone, chld, info, &mut wakes)?;
         }
-        let parent_channel = parent_resources.channel.clone();
-        let parent_interrupts: Vec<RecordRef> = if decision.notify {
-            parent_resources
-                .members
+        // The parent's own waits rerun even under `SA_NOCLDSTOP`.
+        if let Some(channel) = &parent_resources.channel
+            && !wakes
+                .wake_channels
                 .iter()
-                .filter(|m| {
-                    let mask = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
-                        carrick_signal_core::SignalSet::from_bits(m.control.blocked().0),
-                    );
-                    parent_signals.has_deliverable_with_init(
-                        m.record,
-                        mask,
-                        parent_row.metadata().namespace_pid == 1,
-                    )
-                })
-                .map(|m| m.record)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let ipc_channels = if decision.notify {
-            graph.pending.ipc_channels(&parent_key)
-        } else {
-            Vec::new()
-        };
-        ((parent_channel, parent_interrupts, ipc_channels), host_wait)
-    };
-    if host_wait {
+                .any(|other| Arc::ptr_eq(other, channel))
+        {
+            wakes.wake_channels.push(channel.clone());
+        }
+    }
+    if wakes.host_wait || wakes.fatal_signal_work {
         service.ring_host_waits();
     }
-    let (channel, interrupts, ipc_channels) = parent_channel;
-    for ch in ipc_channels {
-        publish_signal_channel(
-            zone,
-            slot,
-            service,
-            &ch,
-            #[cfg(test)]
-            None,
-        )?;
-    }
-    for record in interrupts {
+    for record in wakes.interrupts {
         interrupt_member_wait(
             runtime,
             zone,
@@ -775,7 +778,7 @@ fn notify_job_parent_raw<
             None,
         )?;
     }
-    if let Some(channel) = channel {
+    for channel in wakes.wake_channels {
         publish_signal_channel(
             zone,
             slot,
@@ -8347,6 +8350,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if wakes.fatal_signal_work {
             self.current.linux.mark_native_signal_work();
         }
+        if wakes.host_wait {
+            self.service.ring_host_waits();
+        }
         for record in wakes.interrupts {
             self.interrupt_signal_record(record);
         }
@@ -8377,6 +8383,32 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Deliver `signal` to this entry's own process as a child's exit does.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn signal_own_process_as_a_child(
+        &mut self,
+        signal: carrick_signal_core::policy::Signal,
+    ) {
+        let mut wakes = PendingSignalWakes::default();
+        signal_parent_of_child(
+            &self.runtime.graph.lock(),
+            self.key,
+            self.source.zone,
+            signal,
+            carrick_syscall_abi::LinuxSiginfo::child_exit(
+                signal.number(),
+                43,
+                0,
+                carrick_syscall_abi::LINUX_CLD_EXITED,
+                0,
+            ),
+            &mut wakes,
+        )
+        .unwrap();
+        self.publish_signal_wakes(wakes).unwrap();
     }
 
     // Dependency: owned interrupt cancellation. Parked object operations retain
@@ -13229,7 +13261,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait_status: LinuxWaitStatus,
         child_pid: u32,
     ) -> Result<(), NativeFailure> {
-        let (channels, autoreaped_receipt, notified) = {
+        let mut wakes = PendingSignalWakes::default();
+        let (autoreaped_receipt, notified) = {
             let mut graph = self.runtime.graph.lock();
             // Keep readiness and current-parent selection in one graph
             // projection: an adopter parked on this pending receipt owns
@@ -13251,7 +13284,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .vfork_loans
                 .end(self.key, vfork_loans::LoanEnd::Return)
                 .map(|verdict| verdict.loan().lender());
-            let mut channels = Vec::new();
+            let channels = &mut wakes.wake_channels;
             for key in [parent, adopter, vfork_parent].into_iter().flatten() {
                 if let Some(channel) = graph
                     .owner
@@ -13266,19 +13299,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let autoreaped_receipt = graph.owner.publish_exit_retirement(retirement);
             // Hold a delivery failure until the guard is released: automatic
             // removal custody is disposed outside graph custody on every path.
-            let notified = target.map_or(Ok(JobEffects::NONE), |target| {
+            let notified = target.map_or(Ok(()), |target| {
                 let notification = target.prepare();
                 let Some(signal) = notification.signal else {
-                    return Ok(JobEffects::NONE);
+                    return Ok(());
                 };
-                let signals = graph
-                    .owner
-                    .task(notification.parent)
-                    .map_err(|_| NativeFailure::Stale)?
-                    .native()
-                    .resources()
-                    .signals
-                    .clone();
                 let signal = carrick_signal_core::policy::Signal::from_number(signal.raw())
                     .ok_or(NativeFailure::Invalid)?;
                 let (code, status) = if let Some(term) = wait_status.term_signal() {
@@ -13303,21 +13328,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     code,
                     status,
                 );
-                signals
-                    .enqueue_with_effects(notification.parent, signal, Some(info), false)
-                    .map(|(_, effects)| effects)
-                    .map_err(|_| NativeFailure::Stale)
+                signal_parent_of_child(
+                    &graph,
+                    notification.parent,
+                    self.source.zone,
+                    signal,
+                    info,
+                    &mut wakes,
+                )
             });
-            (channels, autoreaped_receipt, notified)
+            (autoreaped_receipt, notified)
         };
-        // Of the effects only the parent's host wait is applied; an exit
-        // signal that is a job-control signal keeps its previous handling.
-        if notified?.signal_host_wait {
-            self.service.ring_host_waits();
-        }
-        for channel in channels {
-            self.publish_channel(&channel)?;
-        }
+        notified?;
+        self.publish_signal_wakes(wakes)?;
         drop(autoreaped_receipt);
         Ok(())
     }
