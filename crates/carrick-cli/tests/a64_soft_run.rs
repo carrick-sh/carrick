@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use assert_cmd::Command;
 
+mod exec_witness_rows;
+
 fn el1_elf() -> PathBuf {
     let path = std::env::var_os("CARRICK_A64_ELF")
         .map(PathBuf::from)
@@ -3526,5 +3528,87 @@ fn soft_run_shared_ro_file_futex_never_blocks() {
             counted_futex,
             "unrouted read-only MAP_SHARED futex must be counted in counted_enosys: {record}"
         );
+    }
+}
+
+/// #4352: the execve witnesses of `fixtures/exec_witness.c` on soft A64. The
+/// child forms run on main; the root form needs #3948 L7b.5. Filter
+/// `soft_exec`.
+mod soft_exec {
+    use super::*;
+    use crate::exec_witness_rows::{CC_FLAGS, Ends, FILES, arguments, judge};
+
+    crate::exec_witness_rows!(crate::soft_exec::check);
+
+    pub(super) fn check(form: &str, case: &str, ends: Ends, race: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let rootfs = fixture_rootfs_with_flags("exec_witness.c", "exec_witness", &CC_FLAGS);
+        for (name, contents, mode) in FILES {
+            let path = rootfs.path().join(name);
+            // nosemgrep: carrick-test-executable-write-then-exec -- the guest's execve reads it through carrick's loader; no host process ever executes it
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut failures = Vec::new();
+        for (round, arguments) in arguments(form, case, race).iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str| dir.path().join(name);
+            let run_id = format!("4352-{form}-{case}-{round}-{}", std::process::id());
+            let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
+                .args(["debug", "soft-run", "--rootfs"])
+                .arg(rootfs.path())
+                .arg("--el1-elf")
+                .arg(el1_elf())
+                .arg("--summary-out")
+                .arg(file("summary"))
+                .arg("--stall-report")
+                .arg(file("stall"))
+                .env("CARRICK_RUN_ID", &run_id)
+                .args(["--", "/exec_witness"])
+                .args(arguments)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::fs::File::create(file("stdout")).unwrap())
+                .stderr(std::fs::File::create(file("stderr")).unwrap())
+                .spawn()
+                .expect("run carrick debug soft-run");
+            // An open, empty standard input for the whole run.
+            let stdin = child.stdin.take();
+            let started = std::time::Instant::now();
+            let status = loop {
+                match child.try_wait().expect("wait for carrick") {
+                    Some(status) => break Some(status),
+                    None if started.elapsed() >= THREAD_RUN_BOUND => break None,
+                    None => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            let threads = status
+                .is_none()
+                .then(|| stalled_threads(child.id(), Duration::from_millis(500)));
+            if status.is_none() {
+                child.kill().expect("kill the stalled carrick");
+                child.wait().expect("reap the stalled carrick");
+            }
+            drop(stdin);
+            let text = |name: &str| {
+                String::from_utf8_lossy(&std::fs::read(file(name)).unwrap_or_default()).into_owned()
+            };
+            let stdout = text("stdout");
+            let verdict = match status {
+                None => Err(format!(
+                    "{form} {case}: hung for {THREAD_RUN_BOUND:?}, stdout {stdout:?}"
+                )),
+                Some(status) => judge(form, case, race, ends, status.code(), &stdout),
+            };
+            if let Err(error) = verdict {
+                failures.push(format!(
+                    "run {run_id}: {error}; stderr {}; record {}; stall {} {}",
+                    text("stderr"),
+                    text("summary"),
+                    text("stall"),
+                    threads.unwrap_or_default(),
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
