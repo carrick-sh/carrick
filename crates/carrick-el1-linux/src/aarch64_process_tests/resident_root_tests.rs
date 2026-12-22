@@ -351,8 +351,19 @@ fn a_ring_owned_leaders_unmanaged_birth_is_refused_and_counted() {
     fixture.page.publish_ring_leader();
     let mut frame = clone_thread_frame();
     let mut cpu = crate::sched::FakeCpu::default();
-    let route = arm_call_with_cpu(fixture, fixture.control, &mut service, &mut frame, &mut cpu);
-    assert!(route.is_err(), "{route:?}");
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arm_call_with_cpu(fixture, fixture.control, &mut service, &mut frame, &mut cpu)
+    }));
+    // Neither an errno nor a forwarded call: the refusal ends the run.
+    let failure = refused
+        .expect_err("a ring-owned leader's unmanaged birth is refused")
+        .downcast::<crate::native_run_failure::NativeRunFailurePanic>()
+        .expect("the refusal is a typed run failure");
+    assert_eq!(
+        failure.reason,
+        carrick_core_abi::NativeRunFailureReason::NativeStale,
+        "{failure:?}"
+    );
     assert_eq!(
         fixture
             .zone
