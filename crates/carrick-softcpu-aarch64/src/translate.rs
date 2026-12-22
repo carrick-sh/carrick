@@ -14,8 +14,8 @@ use crate::state::{
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
     ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, OperandRegister, PairMemory, RegisterBranch,
-    ScalarMemory, decode_instruction,
+    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PairMemory,
+    RegisterBranch, ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
 
@@ -232,6 +232,9 @@ pub(crate) struct InlineAccessPolicy {
     /// `DCZID_EL0.DZP == 0` (`el == El1 || sctlr.dze()`): whether `DC ZVA` is
     /// permitted to run inline rather than trapping `EC=0x18`.
     pub(crate) dze_allowed: bool,
+    /// Spike #4398: run whole `LDXR`...`STXR` windows and LSE atomics as host
+    /// atomics on the translated address.
+    pub(crate) native_atomics: bool,
 }
 
 impl InlineAccessPolicy {
@@ -239,13 +242,15 @@ impl InlineAccessPolicy {
         enabled: false,
         align_check: true,
         dze_allowed: false,
+        native_atomics: false,
     };
 
-    pub(crate) fn for_cpu(cpu: &CpuState, inline_memory: bool) -> Self {
+    pub(crate) fn for_cpu(cpu: &CpuState, inline_memory: bool, native_atomics: bool) -> Self {
         Self {
             enabled: inline_memory && crate::mmu::enabled(cpu),
             align_check: cpu.el1.sctlr.alignment_check(),
             dze_allowed: cpu.pstate.el == ExceptionLevel::El1 || cpu.el1.sctlr.dze(),
+            native_atomics,
         }
     }
 }
@@ -263,6 +268,8 @@ pub struct GuestBlock {
     start: ProgramCounter,
     instructions: Vec<GuestInstruction>,
     inline_policy: InlineAccessPolicy,
+    /// Native exclusive windows as `(first instruction, count)`.
+    windows: Vec<(usize, usize)>,
 }
 
 impl GuestBlock {
@@ -275,9 +282,21 @@ impl GuestBlock {
     }
 
     pub fn terminator(&self) -> Option<&GuestInstruction> {
+        if let Some(&(first, count)) = self.windows.last()
+            && first + count == self.instructions.len()
+        {
+            return None;
+        }
         self.instructions
             .last()
             .filter(|i| i.class.terminates() && self.inline_op(i).is_none())
+    }
+
+    /// Whether a native exclusive window starts at `pc`.
+    pub(crate) fn window_at(&self, pc: ProgramCounter) -> bool {
+        self.windows
+            .iter()
+            .any(|&(first, _)| self.instructions[first].pc == pc)
     }
     fn inline_op(&self, i: &GuestInstruction) -> Option<InlineMemory> {
         self.inline_policy
@@ -327,13 +346,35 @@ pub(crate) fn split_block_for_run(
             start,
             instructions,
             inline_policy,
+            windows: Vec::new(),
         };
     }
+    let mut windows = Vec::new();
     let mut pc = start;
     let page = start.0 / CODE_PAGE_BYTES;
     while instructions.len() < limits.max_instructions.max(1) && pc.0 / CODE_PAGE_BYTES == page {
         let Some(word) = fetch(pc) else { break };
         let instruction = GuestInstruction::decode_at_level(pc, word, el);
+        if inline_policy.enabled && inline_policy.native_atomics && is_load_exclusive(&instruction)
+        {
+            let window = exclusive_window(instruction, |pc| {
+                (pc.0 / CODE_PAGE_BYTES == page)
+                    .then(|| fetch(pc))
+                    .flatten()
+                    .map(|word| GuestInstruction::decode_at_level(pc, word, el))
+            });
+            if let Some(window) = window {
+                if !instructions.is_empty()
+                    && instructions.len() + window.len() > limits.max_instructions
+                {
+                    break;
+                }
+                windows.push((instructions.len(), window.len()));
+                pc = ProgramCounter(pc.0.wrapping_add(4 * window.len() as u64));
+                instructions.extend(window);
+                continue;
+            }
+        }
         instructions.push(instruction);
         if instruction.class.terminates()
             && !(inline_policy.enabled && inline_op(&instruction, inline_policy).is_some())
@@ -346,6 +387,92 @@ pub(crate) fn split_block_for_run(
         start,
         instructions,
         inline_policy,
+        windows,
+    }
+}
+
+/// The most instructions in a native window. DDI0487 B2.9.5 only promises
+/// forward progress for short, contiguous, memory-free exclusive loops.
+const MAX_WINDOW: usize = 16;
+
+pub(crate) fn is_load_exclusive(i: &GuestInstruction) -> bool {
+    matches!(
+        i.instruction,
+        Instruction::AtomicTransfer(AtomicTransfer {
+            kind: AtomicTransferKind::LoadExclusive { .. },
+            ..
+        })
+    )
+}
+
+pub(crate) fn is_store_exclusive(i: &GuestInstruction) -> bool {
+    matches!(
+        i.instruction,
+        Instruction::AtomicTransfer(AtomicTransfer {
+            kind: AtomicTransferKind::StoreExclusive { .. },
+            ..
+        })
+    )
+}
+
+/// The window from `head` (a load-exclusive) to its store-exclusive, when all
+/// of it can run on the host unchanged but for the base register: only
+/// register instructions and conditional branches that leave the window lie
+/// between the two, and the base register survives.
+fn exclusive_window(
+    head: GuestInstruction,
+    mut next: impl FnMut(ProgramCounter) -> Option<GuestInstruction>,
+) -> Option<Vec<GuestInstruction>> {
+    let Instruction::AtomicTransfer(load) = head.instruction else {
+        return None;
+    };
+    let base = gpr_number(load.base);
+    let clobbers = |r: u32| r != 31 && base == Some(r);
+    if clobbers(head.word & 31) || (load.second.is_some() && clobbers((head.word >> 10) & 31)) {
+        return None;
+    }
+    let mut window = Vec::from([head]);
+    let mut targets = Vec::new();
+    loop {
+        if window.len() == MAX_WINDOW {
+            return None;
+        }
+        let pc = ProgramCounter(head.pc.0.wrapping_add(4 * window.len() as u64));
+        let i = next(pc)?;
+        window.push(i);
+        match i.instruction {
+            Instruction::AtomicTransfer(AtomicTransfer {
+                kind: AtomicTransferKind::StoreExclusive { status, .. },
+                size,
+                first,
+                second,
+                base: store_base,
+            }) => {
+                let status = gpr_number(status)?;
+                let same = size == load.size
+                    && second.is_some() == load.second.is_some()
+                    && store_base == load.base;
+                let overlaps = base == Some(status)
+                    || gpr_number(first) == Some(status)
+                    || second.and_then(gpr_number) == Some(status);
+                let leaves = targets
+                    .iter()
+                    .all(|t: &ProgramCounter| t.0 <= head.pc.0 || t.0 > pc.0);
+                return (same && !overlaps && leaves).then_some(window);
+            }
+            Instruction::SimdCopy(_) | Instruction::SimdCompute(_) => return None,
+            _ => {}
+        }
+        match i.class {
+            InstructionClass::Copy(CopyKind::Verbatim | CopyKind::NoOperation) => {
+                let compare = matches!(i.instruction, Instruction::ConditionalCompare(_));
+                if !compare && clobbers(i.word & 31) {
+                    return None;
+                }
+            }
+            InstructionClass::Branch(BranchKind::Conditional) => targets.push(branch_target(&i)?),
+            _ => return None,
+        }
     }
 }
 
@@ -364,6 +491,11 @@ enum InlineMemory {
     /// non-code RAM via `INLINE_WRITE_TLB`. Admitted ONLY when
     /// `policy.dze_allowed` (`el == El1 || sctlr.dze()`).
     DataCacheZero(OperandRegister),
+    /// Spike #4398: an LSE read-modify-write, run as the host's own.
+    Lse {
+        base: OperandRegister,
+        size: MemorySize,
+    },
 }
 
 // Admit integer loads and stores (sign-extending loads included) at an
@@ -437,6 +569,14 @@ fn inline_op(i: &GuestInstruction, policy: InlineAccessPolicy) -> Option<InlineM
         Instruction::DataCacheZero(rt) if policy.dze_allowed => {
             Some(InlineMemory::DataCacheZero(rt))
         }
+        Instruction::AtomicRmw(a) if policy.native_atomics => Some(InlineMemory::Lse {
+            base: a.base,
+            size: a.size,
+        }),
+        Instruction::AtomicCas(c) if policy.native_atomics => Some(InlineMemory::Lse {
+            base: c.base,
+            size: c.size,
+        }),
         _ => None,
     }
 }
@@ -452,6 +592,7 @@ pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
             enabled: true,
             align_check: false,
             dze_allowed: false,
+            native_atomics: false,
         },
     )
     .and_then(|op| match op {
@@ -470,7 +611,7 @@ pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
         InlineMemory::Scalar(_) | InlineMemory::Pair(_) | InlineMemory::AcquireRelease(_) => {
             Some(false)
         }
-        InlineMemory::DataCacheZero(_) => None,
+        InlineMemory::DataCacheZero(_) | InlineMemory::Lse { .. } => None,
     })
 }
 
@@ -1258,6 +1399,12 @@ impl Emitter {
                 (op.base, 0, bytes, bytes, None, None, None)
             }
             InlineMemory::DataCacheZero(rt_op) => (rt_op, 0, 1, 1, None, None, None),
+            // Rs (bits 20:16) is named besides Rt and Rn.
+            InlineMemory::Lse { base, size } => {
+                let bytes = size.bytes() as i64;
+                let rs = Some((i.word >> 16) & 31);
+                (base, 0, bytes, bytes, rs, None, None)
+            }
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
@@ -1282,6 +1429,7 @@ impl Emitter {
                 kind: AtomicTransferKind::StoreRelease,
                 ..
             }) | InlineMemory::DataCacheZero(_)
+                | InlineMemory::Lse { .. }
         );
         let tlb_slot = if store {
             frame::INLINE_WRITE_TLB
@@ -1340,7 +1488,10 @@ impl Emitter {
         // Normal-only `SoftTlbPlane` invariant plus `span_miss` below so
         // same-page unaligned Normal RAM accesses execute inline while
         // page-crossing accesses always exit atomically to `handler.rs`.
-        let needs_align_check = matches!(op, InlineMemory::AcquireRelease(_)) || policy.align_check;
+        let needs_align_check = matches!(
+            op,
+            InlineMemory::AcquireRelease(_) | InlineMemory::Lse { .. }
+        ) || policy.align_check;
         let alignment_miss =
             if !matches!(op, InlineMemory::DataCacheZero(_)) && needs_align_check && element > 1 {
                 w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
@@ -1415,7 +1566,9 @@ impl Emitter {
                 w.push((i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5))
             }
             // LDAR/STLR have no immediate offset; replace only Rn (bits 9:5).
-            InlineMemory::AcquireRelease(_) => w.push((i.word & !(0x1f << 5)) | (address << 5)),
+            InlineMemory::AcquireRelease(_) | InlineMemory::Lse { .. } => {
+                w.push((i.word & !(0x1f << 5)) | (address << 5));
+            }
             InlineMemory::DataCacheZero(_) => {
                 for off in (0..DC_ZVA_BYTES).step_by(16) {
                     w.push(encode::stp(31, 31, address, off as i32));
@@ -1456,6 +1609,114 @@ impl Emitter {
         self.words[skip] = encode::b(4 * (self.words.len() - skip) as i64);
         Ok(())
     }
+
+    /// Spike #4398: run a whole `LDXR`...`STXR` window as host exclusives.
+    ///
+    /// Alignment and the write-TLB probe come first, so nothing but the
+    /// guest's own instructions runs between the host's load-exclusive and
+    /// store-exclusive: the host's monitor is the guest's. A probe miss exits
+    /// at the load, before anything happened. Only `address` differs from the
+    /// guest's registers inside the window, and every way out restores it.
+    fn exclusive_window(&mut self, window: &[GuestInstruction]) -> Result<(), TranslateError> {
+        let head = window[0];
+        let Instruction::AtomicTransfer(load) = head.instruction else {
+            return Err(TranslateError::Encoding(head.word));
+        };
+        let named = window.iter().fold(0u32, |set, i| {
+            [0, 5, 10, 16]
+                .iter()
+                .fold(set, |set, at| set | 1 << ((i.word >> at) & 31))
+        });
+        let address = (0..29)
+            .rev()
+            .find(|r| named & (1 << r) == 0)
+            .ok_or(TranslateError::Encoding(head.word))?;
+        let rn = gpr_number(load.base).unwrap_or(SP);
+        let mut free = [9, 10, 11, 12]
+            .into_iter()
+            .filter(|r| *r != rn && *r != address);
+        let (Some(temp), Some(entry)) = (free.next(), free.next()) else {
+            return Err(TranslateError::Encoding(head.word));
+        };
+        let bytes = load.size.bytes() as u32 * if load.second.is_some() { 2 } else { 1 };
+        let w = &mut self.words;
+        w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
+        w.push(encode::str(entry, SP, frame::SCRATCH_2));
+        if rn == SP {
+            w.push(encode::ldr(address, SP, frame::GUEST_SP));
+        } else {
+            w.push(encode::add_imm(address, rn, 0));
+        }
+        let misaligned = (bytes > 1).then(|| {
+            w.push(encode::ubfx(temp, address, 0, bytes.trailing_zeros()));
+            w.push(0);
+            w.len() - 1
+        });
+        w.push(encode::ldr(entry, SP, frame::INLINE_WRITE_TLB));
+        let no_tlb = w.len();
+        w.push(0);
+        w.push(encode::ubfx(
+            temp,
+            address,
+            12,
+            carrick_softmmu::SOFT_TLB_BITS,
+        ));
+        w.push(encode::add_shift(entry, entry, temp, 4));
+        w.push(encode::ldr(
+            temp,
+            entry,
+            carrick_softmmu::SoftTlbEntry::TAG_OFFSET as u32,
+        ));
+        let invalid = w.len();
+        w.push(0);
+        w.push(encode::eor(temp, address, temp));
+        w.push(encode::ubfx(temp, temp, 12, 52));
+        let other_page = w.len();
+        w.push(0);
+        w.push(encode::ldr(
+            temp,
+            entry,
+            carrick_softmmu::SoftTlbEntry::ADDEND_OFFSET as u32,
+        ));
+        w.push(encode::add(address, address, temp));
+        w.push(encode::ldr(entry, SP, frame::SCRATCH_2));
+        w.push(encode::ldr(temp, SP, frame::SCRATCH + 8));
+        let mut side_exits = Vec::new();
+        for (at, i) in window.iter().enumerate() {
+            if at == 0 || at == window.len() - 1 {
+                w.push((i.word & !(0x1f << 5)) | (address << 5));
+            } else if i.class == InstructionClass::Branch(BranchKind::Conditional) {
+                side_exits.push((w.len(), *i));
+                w.push(0);
+            } else if i.class == InstructionClass::Copy(CopyKind::NoOperation) {
+                w.push(0xd503_201f);
+            } else {
+                w.push(i.word);
+            }
+        }
+        w.push(encode::ldr(address, SP, frame::SCRATCH));
+        let skip = w.len();
+        w.push(0);
+        let slow = w.len();
+        w[no_tlb] = encode::cbz(entry, false, slow - no_tlb);
+        w[invalid] = encode::tbnz(temp, 0, slow - invalid);
+        w[other_page] = encode::cbz(temp, true, slow - other_page);
+        if let Some(site) = misaligned {
+            w[site] = encode::cbz(temp, true, slow - site);
+        }
+        w.push(encode::ldr(entry, SP, frame::SCRATCH_2));
+        w.push(encode::ldp(address, temp, SP, frame::SCRATCH as i32));
+        self.exit(BlockExit::Handler(head));
+        for (site, i) in side_exits {
+            let target = branch_target(&i).ok_or(TranslateError::Encoding(i.word))?;
+            self.words[site] = relocate_conditional(&i, 4 * (self.words.len() - site) as i64)
+                .ok_or(TranslateError::Encoding(i.word))?;
+            self.words.push(encode::ldr(address, SP, frame::SCRATCH));
+            self.continuation(target);
+        }
+        self.words[skip] = encode::b(4 * (self.words.len() - skip) as i64);
+        Ok(())
+    }
 }
 
 /// Translate a guest block into host words. Pure and deterministic.
@@ -1486,7 +1747,19 @@ pub(crate) fn emit_block_for_run(
     let body = e.words.len();
     let mut terminator = None;
     let mut inline_memory = false;
-    for i in &guest.instructions {
+    let mut windows = guest.windows.iter().copied().peekable();
+    let mut skip = 0;
+    for (at, i) in guest.instructions.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if let Some((first, count)) = windows.next_if(|w| w.0 == at) {
+            e.exclusive_window(&guest.instructions[first..first + count])?;
+            inline_memory = true;
+            skip = count - 1;
+            continue;
+        }
         if let Some(op) = guest.inline_op(i) {
             e.inline_memory(i, op, guest.inline_policy)?;
             inline_memory = true;
@@ -1591,12 +1864,14 @@ mod inline_pair_tests {
         enabled: true,
         align_check: false,
         dze_allowed: true,
+        native_atomics: false,
     };
 
     const POLICY_ALIGNED: InlineAccessPolicy = InlineAccessPolicy {
         enabled: true,
         align_check: true,
         dze_allowed: true,
+        native_atomics: false,
     };
 
     fn admitted(word: u32) -> bool {
@@ -2231,6 +2506,7 @@ mod inline_pair_tests {
             enabled: true,
             align_check: false,
             dze_allowed: false,
+            native_atomics: false,
         };
         let decoded = GuestInstruction::decode_at_level(
             ProgramCounter(0x1000),

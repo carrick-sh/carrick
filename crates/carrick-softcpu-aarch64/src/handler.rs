@@ -1345,6 +1345,8 @@ struct ExclusiveReservation {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
+    /// Spike #4398: the next load-exclusive takes the handler.
+    pub(crate) whole_window: bool,
 }
 
 impl ExclusiveMonitor {
@@ -1424,7 +1426,7 @@ fn undefined(cpu: &mut CpuState) -> Outcome {
     Outcome::Fault
 }
 
-fn operand(cpu: &CpuState, r: OperandRegister) -> u64 {
+pub(crate) fn operand(cpu: &CpuState, r: OperandRegister) -> u64 {
     cpu.read_operand(r).0
 }
 

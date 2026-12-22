@@ -156,6 +156,8 @@ pub struct HostBlockRunner {
     inline_memory: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     chain_blocks: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    native_atomics: bool,
     /// Lazily allocated `[regime_slot][el1][simd]` target table banks: up to 4
     /// pooled translation regimes (ASIDs, #4038) × EL0/EL1 (`SVC`/`ERET` drops
     /// zero links) × scalar/SIMD. Each regime slot is allocated only when used.
@@ -198,10 +200,18 @@ impl HostBlockRunner {
                     != Some(std::ffi::OsStr::new("0")),
             chain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CHAIN").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
+            native_atomics: false,
             links: [const { None }; 4],
             active_slot: 0,
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
         })
+    }
+
+    /// Spike #4398: run exclusive windows and LSE atomics as host atomics.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub fn with_native_atomics(mut self, enabled: bool) -> Self {
+        self.native_atomics = enabled;
+        self
     }
 
     /// Override the environment setting for an explicit on/off differential.
@@ -285,6 +295,11 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn inline_memory(&self) -> bool {
         self.inline_memory
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn native_atomics(&self) -> bool {
+        self.native_atomics
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]

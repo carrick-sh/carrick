@@ -16,7 +16,7 @@ use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
 use crate::translate::{
     BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InlineAccessPolicy,
     InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
-    is_inline_memory_op, split_block_for_run,
+    is_inline_memory_op, is_load_exclusive, is_store_exclusive, split_block_for_run,
 };
 use alloc::{sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
@@ -386,6 +386,12 @@ pub trait ExecuteBlock {
     /// Whether to cache stage-1 translations on providers with a local seat.
     fn retain_stage1(&self) -> bool {
         true
+    }
+
+    /// Spike #4398: whether this host runs exclusive windows and LSE atomics
+    /// as its own.
+    fn native_atomics(&self) -> bool {
+        false
     }
 
     fn inline_memory(&self) -> bool {
@@ -1722,7 +1728,7 @@ impl MeasuredMemory<'_, '_, '_> {
         let bank = &self.inline_banks[slot][idx];
         BlockMemory::new(
             Some(bank.read.view()),
-            (allow_write && !monitor.is_open()).then(|| bank.write.view()),
+            (allow_write && !monitor.is_open() && !monitor.whole_window).then(|| bank.write.view()),
         )
     }
 
@@ -2086,6 +2092,10 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
         let retain_stage1 = executor.retain_stage1() && self.memory.stage1_is_local();
         let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
         let inline_memory = retain_stage1 && executor.inline_memory();
+        let native_atomics = inline_memory && executor.native_atomics();
+        // The window whose write translation the last exit filled: a second
+        // miss there means the page can't be lent, and takes the handler.
+        let mut filled: Option<(ProgramCounter, u64)> = None;
         let mut blocks = 0;
         let mut work = RunWork::default();
 
@@ -2300,81 +2310,82 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             let uncached;
             let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
             let cached = cache.get_hashed(&key, key_hash);
-            let (resident, (block, executable)) =
-                if let Some(resident) = cached.filter(|r| Some(r.identity) == code) {
+            let (resident, (block, executable)) = if let Some(resident) =
+                cached.filter(|r| Some(r.identity) == code)
+            {
+                (Some(resident), resident.prepared())
+            } else {
+                if chaining
+                    && !can_persist
+                    && let Some(stale) = cached
+                    && executor.unlink(Some(stale.identity.frame))
+                {
+                    work.chain.record_link_drop(Some(LinkDropCause::Code));
+                }
+                let Ok(first) = read_word(memory, pa) else {
+                    break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0)));
+                };
+                let mut fetched_whole_block = true;
+                let inline_policy = InlineAccessPolicy::for_cpu(cpu, inline_memory, native_atomics);
+                let guest =
+                    split_block_for_run(cpu.pc, limits, cpu.pstate.el, inline_policy, |pc| {
+                        let word = if pc == cpu.pc {
+                            Some(first)
+                        } else {
+                            fetch_address(cpu, memory, pc)
+                                .ok()
+                                .and_then(|pa| read_word(memory, pa).ok())
+                        };
+                        fetched_whole_block &= word.is_some();
+                        word
+                    });
+                if retain_blocks
+                    && fetched_whole_block
+                    && memory.inner.code_generation(frame).is_none()
+                    && tried_mark_frame != Some(frame)
+                {
+                    // Exit `enter_inline_run` so all EL0/EL1 RAII inline TLB
+                    // leases drop and flush every borrowed host pointer BEFORE
+                    // `mark_code_page` transitions `frame` from writable data
+                    // to code-tracked.
+                    break RunStep::MarkCodePage(frame);
+                }
+                work.decoded_blocks += 1;
+                work.emitted_blocks += 1;
+                let block = match emit_block_for_run(&guest, chaining) {
+                    Ok(block) => block,
+                    Err(error) => break RunStep::Done(Stop::Translate(error)),
+                };
+                let executable = match executor.prepare(&block) {
+                    Ok(code) => code,
+                    Err(error) => break RunStep::Done(Stop::Execute(error)),
+                };
+                let prepared = (block, executable);
+                let identity = if retain_blocks && fetched_whole_block {
+                    memory
+                        .code_generation(frame)
+                        .map(|generation| CodeIdentity { frame, generation })
+                } else {
+                    None
+                };
+                if let Some(identity) = identity {
+                    let bytes = prepared.1.code_bytes();
+                    let resident = cache.insert_hashed(
+                        key,
+                        key_hash,
+                        Arc::new(ResidentBlock {
+                            identity,
+                            el1: key.el1,
+                            prepared,
+                        }),
+                        bytes,
+                    );
                     (Some(resident), resident.prepared())
                 } else {
-                    if chaining
-                        && !can_persist
-                        && let Some(stale) = cached
-                        && executor.unlink(Some(stale.identity.frame))
-                    {
-                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                    }
-                    let Ok(first) = read_word(memory, pa) else {
-                        break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0)));
-                    };
-                    let mut fetched_whole_block = true;
-                    let inline_policy = InlineAccessPolicy::for_cpu(cpu, inline_memory);
-                    let guest =
-                        split_block_for_run(cpu.pc, limits, cpu.pstate.el, inline_policy, |pc| {
-                            let word = if pc == cpu.pc {
-                                Some(first)
-                            } else {
-                                fetch_address(cpu, memory, pc)
-                                    .ok()
-                                    .and_then(|pa| read_word(memory, pa).ok())
-                            };
-                            fetched_whole_block &= word.is_some();
-                            word
-                        });
-                    if retain_blocks
-                        && fetched_whole_block
-                        && memory.inner.code_generation(frame).is_none()
-                        && tried_mark_frame != Some(frame)
-                    {
-                        // Exit `enter_inline_run` so all EL0/EL1 RAII inline TLB
-                        // leases drop and flush every borrowed host pointer BEFORE
-                        // `mark_code_page` transitions `frame` from writable data
-                        // to code-tracked.
-                        break RunStep::MarkCodePage(frame);
-                    }
-                    work.decoded_blocks += 1;
-                    work.emitted_blocks += 1;
-                    let block = match emit_block_for_run(&guest, chaining) {
-                        Ok(block) => block,
-                        Err(error) => break RunStep::Done(Stop::Translate(error)),
-                    };
-                    let executable = match executor.prepare(&block) {
-                        Ok(code) => code,
-                        Err(error) => break RunStep::Done(Stop::Execute(error)),
-                    };
-                    let prepared = (block, executable);
-                    let identity = if retain_blocks && fetched_whole_block {
-                        memory
-                            .code_generation(frame)
-                            .map(|generation| CodeIdentity { frame, generation })
-                    } else {
-                        None
-                    };
-                    if let Some(identity) = identity {
-                        let bytes = prepared.1.code_bytes();
-                        let resident = cache.insert_hashed(
-                            key,
-                            key_hash,
-                            Arc::new(ResidentBlock {
-                                identity,
-                                el1: key.el1,
-                                prepared,
-                            }),
-                            bytes,
-                        );
-                        (Some(resident), resident.prepared())
-                    } else {
-                        uncached = prepared;
-                        (None, (&uncached.0, &uncached.1))
-                    }
-                };
+                    uncached = prepared;
+                    (None, (&uncached.0, &uncached.1))
+                }
+            };
             if chaining
                 && let Some(handle) = active_handle
                 && let Some(resident) = resident
@@ -2490,6 +2501,33 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 BlockExit::Handler(i) => {
                     // The generated block retires the prefix before the handler.
                     work.retired_instructions += i.pc().0.wrapping_sub(block.guest().start().0) / 4;
+                    if native_atomics
+                        && !monitor.whole_window
+                        && block.guest().window_at(i.pc())
+                        && let crate::Instruction::AtomicTransfer(t) = i.instruction()
+                    {
+                        // The load didn't run. Lend its page for writing (the
+                        // store-exclusive needs that) and run the window again.
+                        monitor.clear();
+                        let va = handler::operand(cpu, t.base);
+                        let site = (i.pc(), va & !(CODE_PAGE_BYTES - 1));
+                        if filled != Some(site)
+                            && memory
+                                .translate_stage1_with_type(
+                                    cpu,
+                                    GuestVa::new(va),
+                                    LeafAccess::Write,
+                                    AccessClass::Ordinary,
+                                )
+                                .is_ok()
+                        {
+                            filled = Some(site);
+                            cpu.pc = i.pc();
+                            continue;
+                        }
+                        filled = None;
+                    }
+                    let monitor_was_open = monitor.is_open();
                     if i.class() == InstructionClass::Exit(ExitReason::Memory)
                         || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
                     {
@@ -2501,6 +2539,17 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     let prev_code_epoch = memory.inner.code_epoch();
                     let prev_tlb_gen = memory.inner.tlb_generation();
                     let outcome = handler::execute(cpu, monitor, memory, &i);
+                    if native_atomics {
+                        // A store-exclusive the handler met with no reservation
+                        // belongs to a load a native window ran and left by a
+                        // side exit. It failed, which is allowed once; the next
+                        // load goes through the handler so its store can pass.
+                        if is_store_exclusive(&i) && !monitor_was_open {
+                            monitor.whole_window = true;
+                        } else if is_load_exclusive(&i) && monitor.is_open() {
+                            monitor.whole_window = false;
+                        }
+                    }
                     let cur_tlb_gen = memory.inner.tlb_generation();
                     if cur_tlb_gen != prev_tlb_gen {
                         // A memory write during `handler::execute` altered
