@@ -3642,6 +3642,58 @@ fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
     );
 }
 
+/// #4386: a process exits while a relative forks, one case of
+/// `exit_beside_fork.c`, against the native run of the same binary. Before
+/// the fix the exit found that relative reserved by its fork and ended the
+/// whole run.
+fn soft_run_exit_beside_fork_matches_native(flags: &[&str]) {
+    let flags = [&["-O2", "-fno-stack-protector"], flags].concat();
+    let rootfs = fixture_rootfs_with_flags("exit_beside_fork.c", "exit_beside_fork", &flags);
+    let native = Command::new(rootfs.path().join("exit_beside_fork"))
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run the fixture on native Linux");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(0), &b"ok\n"[..]),
+        "native: {native:?}"
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/exit_beside_fork", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "stderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        record["carrier_error"].is_null(),
+        "the run ended without a carrier error: {record}"
+    );
+}
+
+#[test]
+fn soft_run_exit_beside_its_autoreaping_parents_fork() {
+    soft_run_exit_beside_fork_matches_native(&["-DAUTOREAP", "-DMIB=1", "-DROUNDS=60"]);
+}
+
+#[test]
+fn soft_run_exit_beside_its_childs_fork() {
+    soft_run_exit_beside_fork_matches_native(&["-DSUBSHELL", "-DROUNDS=30"]);
+}
+
+#[test]
+fn soft_run_sigkill_beside_its_childs_fork() {
+    soft_run_exit_beside_fork_matches_native(&["-DKILLED", "-DROUNDS=20"]);
+}
+
+/// The first process ends the run, so its one exit is the only chance to
+/// meet a fork: likely, not certain. `exit_waits_for_a_sibling_then_for_a_birth_aarch64`
+/// drives the same exit deterministically.
+#[test]
+fn soft_run_first_process_exits_beside_its_childrens_forks() {
+    soft_run_exit_beside_fork_matches_native(&["-DFIRST_EXITS", "-DCHILDREN=4"]);
+}
+
 /// #3415: fork(2) with anonymous pages neither process has touched. A
 /// private page is each process's own on its first store (the child's store
 /// into a page the parent never touched SIGSEGVed the native child), and a

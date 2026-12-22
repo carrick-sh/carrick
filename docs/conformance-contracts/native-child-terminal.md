@@ -62,3 +62,29 @@ reproduces `retire MM notification source before entry` before the correction.
 ARM and x86 use the same `retire_closed_space` drain and sched-core owner.
 This witness does not attribute the separate signed EntryBinding or tgkill
 failures, or replace the director's signed population comparison.
+
+## An exit beside a relative's fork (#4386)
+
+A fork reserves the forking process in the process graph for as long as it
+prepares the child's MM. An exit must reserve four kinds of process: itself,
+each child, the process that adopts its orphans, and a parent that reaps
+automatically (`SIGCHLD` ignored, sigaction(2)). Linux orders the two on its
+own locks, so neither call may fail or end the run because of the other.
+
+The exit admits its topology, settles its close and publishes in one graph
+hold (`try_publish_exit`). If the topology is reserved, nothing has changed
+yet: no published status, no reparented child, no `SEM_UNDO` applied, no MM
+retired. The exit enrols on that reservation's release under the same hold,
+samples its channel, and parks only if the channel has not moved. The fork
+publishes the release after it commits or rolls back.
+
+Work is bounded without a retry count. A waiting exit claims the process it
+waits for, and a claimed process starts no new fork until that exit ends, so
+each relative blocks one exit at most once. A claim holds back forks only:
+the claimed process still reaps with `wait4`. A fork that holds a reservation
+never parks, so held-back fork, waiting exit, running fork has no cycle.
+
+`exit_beside_fork.c` repeats each overlap in a real guest and compares it
+with native Linux: an ignoring parent that forks without waiting, a subshell
+that exits while its background child forks, the same killed by `SIGKILL`,
+and a container's first process that exits while its children fork.

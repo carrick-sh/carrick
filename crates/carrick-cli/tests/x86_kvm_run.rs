@@ -965,6 +965,47 @@ fn mounted_static_x86_sigign_fork_rounds_beyond_lifecycle_stock() {
     fork_rounds_beyond_stock(&["-DAUTOREAP", "-DIGNORE_SIGCHLD"]);
 }
 
+/// #4386: a process exits while a relative forks, one case of
+/// `exit_beside_fork.c`. Before the fix the exit found that relative
+/// reserved by its fork and ended the whole run.
+fn exit_beside_fork(run_id: &str, flags: &[&str]) {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("exit-beside-fork");
+    let flags = [&["-O2", "-fno-stack-protector"], flags].concat();
+    compile_assembly_with_flags("exit_beside_fork.c", &elf, &flags);
+    compare_mounted_binary_with_native(&elf, b"ok\n", 0, run_id);
+}
+
+#[test]
+fn mounted_static_x86_exit_beside_its_autoreaping_parents_fork() {
+    exit_beside_fork(
+        "x86-exit-beside-autoreaping-parent",
+        &["-DAUTOREAP", "-DMIB=4", "-DROUNDS=120"],
+    );
+}
+
+#[test]
+fn mounted_static_x86_exit_beside_its_childs_fork() {
+    exit_beside_fork("x86-exit-beside-child", &["-DSUBSHELL", "-DROUNDS=60"]);
+}
+
+#[test]
+fn mounted_static_x86_sigkill_beside_its_childs_fork() {
+    exit_beside_fork("x86-sigkill-beside-child", &["-DKILLED", "-DROUNDS=40"]);
+}
+
+/// The container's first process ends the run, so its one exit is the only
+/// chance to meet a fork: four forking children make that likely, not
+/// certain. The unit witness `exit_waits_for_a_sibling_then_for_a_birth_x86`
+/// drives the same exit deterministically.
+#[test]
+fn mounted_static_x86_first_process_exits_beside_its_childrens_forks() {
+    exit_beside_fork("x86-first-exit", &["-DFIRST_EXITS", "-DCHILDREN=4"]);
+}
+
 /// The carrier's memslot counts for one run (#3099).
 #[derive(Debug)]
 struct Memslots {
