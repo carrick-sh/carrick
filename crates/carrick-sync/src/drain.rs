@@ -1,0 +1,156 @@
+//! What a CPU still has to do for others: threads to queue, and objects to run.
+use crate::{At, Drain, Level, Platform, check};
+use core::{cell::Cell, ptr::NonNull};
+
+/// The link, and what to do with whatever holds it.
+pub struct Errand {
+    /// Belongs to the list that the errand is on.
+    pub next: Cell<Option<NonNull<Errand>>>,
+    /// Called once for each `push`, on the CPU whose list it was, with no lock held. The errand is
+    /// off the list by then, so `run` may free it, or let another CPU push it again.
+    ///
+    /// # Safety
+    /// It gets the pointer that was given to [`DrainList::push`], and nobody else calls it.
+    pub run: unsafe fn(NonNull<Errand>, &mut At<'_, Drain>),
+}
+
+/// Errands in the order they came.
+struct Errands {
+    first: Cell<Option<NonNull<Errand>>>,
+    last: Cell<Option<NonNull<Errand>>>,
+}
+impl Errands {
+    const fn new() -> Self {
+        Errands {
+            first: Cell::new(None),
+            last: Cell::new(None),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.first.get().is_none()
+    }
+    /// # Safety
+    /// `errand` is on no list, and stays valid until its `run` is called.
+    unsafe fn push(&self, errand: NonNull<Errand>) {
+        // SAFETY: the caller's.
+        unsafe { errand.as_ref() }.next.set(None);
+        match self.last.replace(Some(errand)) {
+            // SAFETY: it is on this list, so it is valid.
+            Some(last) => unsafe { last.as_ref() }.next.set(Some(errand)),
+            None => self.first.set(Some(errand)),
+        }
+    }
+    /// Off the list before it runs: then it may join another CPU's, or be gone.
+    fn pop(&self) -> Option<NonNull<Errand>> {
+        let errand = self.first.get()?;
+        // SAFETY: it is on this list, so it is valid.
+        let next = unsafe { errand.as_ref() }.next.take();
+        self.first.set(next);
+        if next.is_none() {
+            self.last.set(None)
+        }
+        Some(errand)
+    }
+    fn run(&self, at: &mut At<'_, Drain>) -> bool {
+        let mut ran = false;
+        #[cfg(test)]
+        while wrong!(NextReadLate) && !self.is_empty() {
+            let errand = self.first.get().unwrap();
+            // SAFETY: none. That's the mistake.
+            unsafe {
+                (errand.as_ref().run)(errand, at);
+                self.first.set(errand.as_ref().next.take());
+            }
+        }
+        while let Some(errand) = self.pop() {
+            // SAFETY: `push` was promised that it is valid until now, and it is on no list.
+            unsafe { (errand.as_ref().run)(errand, at) };
+            ran = true;
+        }
+        ran
+    }
+}
+
+/// What one CPU has to do for others, soon. Nobody else touches it.
+///
+/// Threads that it has woken are queued when it opens its last spinlock. Granted objects, and objects
+/// whose last reference went, run at its next drain point. Each is linked through itself, so adding
+/// one never allocates.
+pub struct DrainList {
+    woken: Errands,
+    errands: Errands,
+    enrolled: Cell<isize>,
+}
+impl DrainList {
+    pub const fn new() -> Self {
+        DrainList {
+            woken: Errands::new(),
+            errands: Errands::new(),
+            enrolled: Cell::new(0),
+        }
+    }
+    /// # Safety
+    /// `errand` is on no list, and stays valid until its `run` is called.
+    pub unsafe fn push(&self, errand: NonNull<Errand>) {
+        // SAFETY: the caller's.
+        unsafe { self.errands.push(errand) }
+    }
+    /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
+    /// already.
+    pub fn run(&self, at: &mut At<'_, Drain>) -> bool {
+        #[cfg(test)]
+        if wrong!(DrainsOnce) {
+            return take(&self.errands).run(at);
+        }
+        self.errands.run(at)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.errands.is_empty() && self.woken.is_empty()
+    }
+    /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
+    /// sum over all CPUs is how many nodes wait.
+    pub fn enrolled(&self) -> isize {
+        self.enrolled.get()
+    }
+    pub(crate) fn count(&self, by: isize) {
+        self.enrolled.set(self.enrolled.get() + by)
+    }
+    /// # Safety
+    /// As for `push`, and it is a thread that this CPU has just claimed.
+    pub(crate) unsafe fn push_woken(&self, thread: NonNull<Errand>) {
+        // SAFETY: the caller's.
+        unsafe { self.woken.push(thread) }
+    }
+}
+impl Default for DrainList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+/// The whole list, which is empty afterwards.
+fn take(list: &Errands) -> Errands {
+    Errands {
+        first: Cell::new(list.first.take()),
+        last: Cell::new(list.last.take()),
+    }
+}
+
+/// Queues the threads that this CPU has woken, unless it still holds a spinlock. Whatever opens the
+/// last one calls this again.
+pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
+    if wrong!(WokenNeverQueued) {
+        return;
+    }
+    if let Some(mut at) = at.unlocked() {
+        // Taken whole: queueing one takes a lock, and so ends up here again.
+        // SAFETY: `take` doesn't sleep.
+        let woken = unsafe { P::drain_list(|list| take(&list.woken)) };
+        woken.run(&mut at);
+    }
+}
+/// Before a thread leaves its CPU.
+pub(crate) fn nothing_woken<P: Platform>() {
+    // SAFETY: looking doesn't sleep.
+    let none = unsafe { P::drain_list(|list| list.woken.is_empty()) };
+    check(none, "I5: a woken thread was never queued")
+}

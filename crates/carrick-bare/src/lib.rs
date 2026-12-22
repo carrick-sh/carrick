@@ -122,4 +122,44 @@ pub const TESTS: &[TestSpec] = &[
         name: "control_code_without_publish",
         rule: TestRule::Fatal,
     },
+    TestSpec {
+        name: "a_parked_cpu_is_flushed",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_parked_cpu_not_flushed",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_flush_tell_nobody",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "flush_waits_for_readers",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_selectors",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_last_word",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_local_table",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_step_over_syscall",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_flush_storm",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "x86_flush_waits_out_masked_section",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
 ];
