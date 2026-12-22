@@ -8629,7 +8629,7 @@ mod tests {
             .write_gpa_bytes(life.page.raw() + 0x28, &[0x5e])
             .unwrap();
         assert!(!window.is_zero(life));
-        assert!(window.clear(life));
+        assert!(window.clear(life).is_cleared());
         assert!(window.is_zero(life));
 
         // A window straddling the aperture's end, and one below it.

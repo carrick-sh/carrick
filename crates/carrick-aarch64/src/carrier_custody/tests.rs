@@ -1436,7 +1436,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
     // SAFETY: the backing buffer is the record's host span.
     unsafe { (backing.host() as *mut u8).add(0x10).write(0x9c) };
     assert!(!window.is_zero(life));
-    assert!(window.clear(life));
+    assert!(window.clear(life).is_cleared());
     assert!(window.is_zero(life));
     assert_eq!(
         ledger.retained_metadata(life.page, 64),

@@ -7992,9 +7992,9 @@ fn refused_borrower_exec_releases_control_custody_for<
 /// #3799 / #3860 P0-1: a borrowing vfork child whose prepared exec is refused
 /// (before or after adoption) must release its `PendingService` control-slot
 /// custody before `exec_past_no_return` runs `exit_with_signal` ->
-/// `release_exit_mm` -> `return_vfork_lifecycle`; otherwise
-/// `LifecycleWindow::clear` refuses with `Inventory` and kills the carrier with
-/// `vfork_loan_mismatch` (`0xce`) (x86).
+/// `release_exit_mm` -> `return_vfork_lifecycle`; otherwise the record comes
+/// back referenced by its own borrower and stays out of the stock until that
+/// custody drops (#4378) (x86).
 #[cfg(test)]
 #[test]
 fn a_refused_borrower_exec_releases_control_custody_before_exit_x86() {

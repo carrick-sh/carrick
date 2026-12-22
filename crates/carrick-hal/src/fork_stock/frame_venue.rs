@@ -62,7 +62,7 @@ pub unsafe trait ForkFrameVenue {
 /// use carrick_el1_abi::ForkLifecycleLoan;
 /// use carrick_hal::fork_stock::frame_venue::{ForkFrameVenue, lifecycle_window};
 /// fn probe(venue: &impl ForkFrameVenue, life: ForkLifecycleLoan) -> bool {
-///     lifecycle_window(venue, life).is_some_and(|window| window.clear(life))
+///     lifecycle_window(venue, life).is_some_and(|window| window.clear(life).is_cleared())
 /// }
 /// ```
 ///

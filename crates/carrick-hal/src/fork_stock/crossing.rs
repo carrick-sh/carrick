@@ -208,8 +208,8 @@ pub trait VforkLifecycleStock {
 /// `kind` on the authenticated `execution`, in place. Every carrier serves
 /// the record through this one function: a lend is granted or refused with
 /// its typed refusal, and a return of a foreign, spent or unknown loan is
-/// refused `Stale` (a record that will not clear, `Inventory`), with the
-/// loan as it was.
+/// refused `Stale` (a record the carrier doesn't keep, `Inventory`), with
+/// the loan as it was.
 pub fn answer_vfork_lifecycle<S: VforkLifecycleStock + ?Sized>(
     stock: &mut S,
     execution: GrantExecution,
@@ -442,8 +442,9 @@ pub unsafe fn serve_settle<T: super::ChildAddressTags, C>(
 
 /// Lend a borrowing vfork child's lifecycle-only loan on `owner` (op 3,
 /// `VforkLend`, #3799), cold-qualified over the lifecycle window `venue`
-/// retains, with a refusal named on the refusal probe. The carrier checks
-/// its control capacity first.
+/// retains, with a refusal named on the refusal probe. Records earlier vfork
+/// children left referenced come back first (#4378). The carrier checks its
+/// control capacity before the call.
 ///
 /// # Safety
 ///
@@ -454,6 +455,11 @@ pub unsafe fn serve_vfork_lend<T: super::ChildAddressTags, C>(
     execution: GrantExecution,
     borrower: VforkBorrower,
 ) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+    owner.settle_departed_lifecycles(|life| {
+        // SAFETY: the caller's contract; the stock owns a departed record.
+        unsafe { lifecycle_window(venue, life) }
+            .is_some_and(|window| window.clear(life).is_cleared())
+    });
     owner
         .lend_lifecycle_qualified(execution, borrower, |life| {
             // SAFETY: the caller's contract, as in `serve_loan`.
@@ -465,8 +471,9 @@ pub unsafe fn serve_vfork_lend<T: super::ChildAddressTags, C>(
 }
 
 /// Return the vfork lifecycle loan the guest names `raw` on `owner` (op 3,
-/// `VforkReturn`): its lifecycle window in `venue` is cleared before the
-/// record goes back to the stock.
+/// `VforkReturn`): its record is cleared through the lifecycle window in
+/// `venue` before it goes back to the stock, or departs while a CPU still
+/// references it.
 ///
 /// # Safety
 ///
@@ -480,7 +487,8 @@ pub unsafe fn serve_vfork_return<T: super::ChildAddressTags, C>(
 ) -> Result<(), ForkStockServiceError> {
     owner.return_lent_lifecycle_named(raw, execution, borrower, |life| {
         // SAFETY: as above.
-        unsafe { lifecycle_window(venue, life) }.is_some_and(|window| window.clear(life))
+        unsafe { lifecycle_window(venue, life) }
+            .map_or(super::LifecycleClear::Foreign, |window| window.clear(life))
     })
 }
 

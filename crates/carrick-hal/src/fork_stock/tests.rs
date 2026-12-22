@@ -1766,7 +1766,7 @@ fn kvm_lifecycle_window_cycles_exceed_stock_with_cleared_records() {
                     cleared.borrow_mut().extend_from_slice(pages);
                     true
                 },
-                |life| window.clear(life),
+                |life| window.clear(life).is_cleared(),
                 |_| done(true),
                 &mut sink(),
             )
@@ -1808,14 +1808,14 @@ fn lifecycle_window_clear_refuses_graph_referenced_control_and_defers_reclaim() 
     // While the process graph still holds `MemberControlCustody` on the child's
     // loaned control slot, `window.clear` refuses to zero it and `reclaim`
     // defers the child rather than clobbering a referenced control slot.
-    assert!(!window.clear(granted.lifecycle));
+    assert_eq!(window.clear(granted.lifecycle), LifecycleClear::Referenced);
     let deferred = stock
         .reclaim(
             &mut NoTableLedger,
             mm(PARENT_MM),
             absent,
             |_| true,
-            |life| window.clear(life),
+            |life| window.clear(life).is_cleared(),
             |_| done(true),
             &mut sink(),
         )
@@ -1835,7 +1835,7 @@ fn lifecycle_window_clear_refuses_graph_referenced_control_and_defers_reclaim() 
             mm(PARENT_MM),
             absent,
             |_| true,
-            |life| window.clear(life),
+            |life| window.clear(life).is_cleared(),
             |_| done(true),
             &mut sink(),
         )
@@ -1883,7 +1883,7 @@ fn kvm_unclearable_lifecycle_record_is_never_reissued_dirty() {
     );
     // Withdrawn, so even a later clear cannot bring the record back.
     assert!(!stock.lifecycle_available());
-    assert!(window.clear(granted.lifecycle));
+    assert!(window.clear(granted.lifecycle).is_cleared());
     assert_eq!(
         x86_loan(&mut stock, window, 303),
         Err(ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle))
@@ -1928,7 +1928,7 @@ fn kvm_live_children_beyond_lifecycle_records_are_counted_refusals() {
             mm(PARENT_MM),
             absent,
             |_| true,
-            |life| window.clear(life),
+            |life| window.clear(life).is_cleared(),
             |_| done(true),
             &mut sink(),
         )
@@ -1995,7 +1995,7 @@ fn kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve() {
                 mm(PARENT_MM),
                 absent,
                 |_| true,
-                |life| window.clear(life),
+                |life| window.clear(life).is_cleared(),
                 |_| done(true),
                 &mut sink(),
             )
@@ -2114,7 +2114,7 @@ fn lifecycle_windows_prove_reserve_records_cold_and_clear_them_for_reuse() {
             mm(PARENT_MM),
             absent,
             |_| true,
-            |life| windows.clear(life),
+            |life| windows.clear(life).is_cleared(),
             |_| done(true),
             &mut sink(),
         )
@@ -2138,7 +2138,7 @@ fn lifecycle_window_refuses_records_outside_the_window() {
     )
     .unwrap()[0];
     assert!(!window.is_zero(outside));
-    assert!(!window.clear(outside));
+    assert_eq!(window.clear(outside), LifecycleClear::Foreign);
 }
 
 /// Fork the next child while the previous one is quarantined but still

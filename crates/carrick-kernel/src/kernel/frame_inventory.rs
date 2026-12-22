@@ -3099,7 +3099,7 @@ mod tests {
                 )
                 .unwrap_or_else(|refusal| panic!("cycle {cycle}: {refusal:?}"));
             // The guest initializes its census in the loaned record.
-            assert!(window.clear(loan.lifecycle));
+            assert!(window.clear(loan.lifecycle).is_cleared());
             unsafe {
                 let page = metadata
                     .0
@@ -3206,7 +3206,7 @@ mod tests {
                     carrick_el1_abi::ReservationMm::new(PARENT).expect("parent"),
                     |mm| carrick_hal::fork_stock::SlotAbsence::scan(mm, []),
                     |_| true,
-                    |life| window.clear(life),
+                    |life| window.clear(life).is_cleared(),
                     |absence| {
                         release_unpublished_child_mm(
                             &spaces,

@@ -17,9 +17,16 @@
 //! lender's lane, which aborts an unpublished child, or the borrowing child
 //! itself, which runs on it until its exec commits), naming that borrower,
 //! can return the loan. A numeric MM alone never authenticates: a later
-//! incarnation reusing it is refused. The record returns to the reusable
-//! stock only once it is proven cleared; a record that can't be cleared
-//! stays lent, never reissued.
+//! incarnation reusing it is refused.
+//!
+//! The record returns to the reusable stock only once it is proven cleared.
+//! A CPU may still reference one of its control slots as the child leaves
+//! (a parent finishing its clone, a signal sender): the loan ends all the
+//! same, as `exit` completes on Linux while another holder keeps the task
+//! struct. The record is then *departed*: it is never lent, and the drain
+//! that reclaims an ordinary child's record, or the next lend, clears it
+//! once that reference drops (#4378). A record outside the carrier's window
+//! can never be cleared: that return is refused and the loan stays.
 //!
 //! While a loan is live its lender's MM is pinned: the stock's reclaim
 //! defers a quarantined lender (the borrower still runs on it, on a slot or
@@ -36,7 +43,7 @@ use carrick_guest_arch::{AddressContext, RootGpa};
 
 use super::{
     ChildAddressTags, ChildCustodyAccess, ExecutionIdentity, ForkControlCapacity, ForkStock,
-    ForkStockServiceError, GrantExecution, MmKey,
+    ForkStockServiceError, GrantExecution, LifecycleClear, MmKey,
 };
 
 /// One lifecycle-only loan's identity. Only [`ForkStock::lend_lifecycle`]
@@ -72,6 +79,14 @@ pub(super) struct LentLifecycle {
     lender: AddressContext<RootGpa>,
     lender_key: MmKey,
     borrower: VforkBorrower,
+    lifecycle: ForkLifecycleLoan,
+    pub(super) control: ForkControlCapacity,
+}
+
+/// The record and control window of a vfork child that left while a CPU
+/// still referenced one of its control slots. No loan names it any more.
+#[derive(Debug)]
+pub(super) struct DepartedLifecycle {
     lifecycle: ForkLifecycleLoan,
     pub(super) control: ForkControlCapacity,
 }
@@ -169,16 +184,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// exec. A lender retired meanwhile (quarantined) still takes its
     /// borrower's return: that return is what lets its reclaim proceed.
     /// `clear_lifecycle` clears the record; only a cleared record returns to
-    /// the reusable stock. A refusal changes nothing: a foreign id, MM,
-    /// root, incarnation, binding or borrower is
-    /// [`ForkStockServiceError::LoanMismatch`], a record that can't be
-    /// cleared [`ForkStockServiceError::ExposedDirtyTable`] (it stays lent).
+    /// the reusable stock, and one a CPU still references departs: its loan
+    /// ends and [`Self::settle_departed_lifecycles`] clears it later. A
+    /// refusal changes nothing: a foreign id, MM, root, incarnation, binding
+    /// or borrower is [`ForkStockServiceError::LoanMismatch`], a record the
+    /// carrier doesn't keep [`ForkStockServiceError::ExposedDirtyTable`].
     pub fn return_lent_lifecycle(
         &mut self,
         id: LifecycleLoanId,
         execution: GrantExecution,
         borrower: VforkBorrower,
-        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
+        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> LifecycleClear,
     ) -> Result<(), ForkStockServiceError> {
         let on = ExecutionIdentity::of(execution).map(|id| id.key);
         let lent = self
@@ -191,20 +207,53 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         {
             return Err(ForkStockServiceError::LoanMismatch);
         }
-        if !clear_lifecycle(lent.lifecycle) {
-            return Err(ForkStockServiceError::ExposedDirtyTable);
-        }
-        let lent = self
+        let cleared = match clear_lifecycle(lent.lifecycle) {
+            LifecycleClear::Cleared => true,
+            LifecycleClear::Referenced => false,
+            LifecycleClear::Foreign => return Err(ForkStockServiceError::ExposedDirtyTable),
+        };
+        let LentLifecycle {
+            lifecycle, control, ..
+        } = self
             .lent_lifecycles
             .remove(&id)
             .ok_or(ForkStockServiceError::LoanMismatch)?;
-        self.lifecycles.push(lent.lifecycle);
-        if lent.control.is_exclusive() {
-            self.controls.push(lent.control);
+        let departed = DepartedLifecycle { lifecycle, control };
+        if cleared {
+            self.restock(departed);
+        } else {
+            self.departed_lifecycles.push(departed);
+            self.counters.departed_lifecycles = self.counters.departed_lifecycles.saturating_add(1);
         }
         self.counters.lifecycle_loan_returns =
             self.counters.lifecycle_loan_returns.saturating_add(1);
         Ok(())
+    }
+
+    /// Clear every departed record no CPU references any more into the
+    /// reusable stock, and return how many came back. The rest stay departed.
+    pub fn settle_departed_lifecycles(
+        &mut self,
+        mut clear_lifecycle: impl FnMut(ForkLifecycleLoan) -> bool,
+    ) -> usize {
+        let mut settled = 0;
+        for departed in core::mem::take(&mut self.departed_lifecycles) {
+            if clear_lifecycle(departed.lifecycle) {
+                self.restock(departed);
+                settled += 1;
+            } else {
+                self.departed_lifecycles.push(departed);
+            }
+        }
+        settled
+    }
+
+    /// A cleared record and its control window are reusable stock again.
+    fn restock(&mut self, DepartedLifecycle { lifecycle, control }: DepartedLifecycle) {
+        self.lifecycles.push(lifecycle);
+        if control.is_exclusive() {
+            self.controls.push(control);
+        }
     }
 
     /// Return the live loan a guest names by its wire id `raw`, exactly as
@@ -215,7 +264,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         raw: NonZeroU64,
         execution: GrantExecution,
         borrower: VforkBorrower,
-        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
+        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> LifecycleClear,
     ) -> Result<(), ForkStockServiceError> {
         let id = self
             .lent_lifecycle_id(raw)
