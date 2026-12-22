@@ -89,6 +89,13 @@ mutant ReleaseDropsClaims $T \
   "        row.claims.clear();
         let waiters = core::mem::take(&mut row.waiters);" \
   $U::a_held_back_fork_waits_for_every_claimant "a release ends no claim"
+# A waiting exit keeps no room for members it doesn't have.
+mutant CloseKeepsRoomForEveryThread $R \
+  "                let mut outstanding = Vec::new();
+                let mut pool = Vec::new();" \
+  "                let mut outstanding = Vec::with_capacity(carrick_el1_abi::THREAD_POOL_ENTRIES);
+                let mut pool = Vec::new();" \
+  $W::exit_waits_for_a_forking_child_aarch64 "keeps no room for members"
 
 git diff --stat >> "$S"
 cat "$S"
