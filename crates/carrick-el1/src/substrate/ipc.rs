@@ -251,8 +251,13 @@ pub fn transfer_with_io<U: UserCopy>(
             let result = if shut {
                 Ok(0)
             } else if op.call.contains(IpcCallFlags::PEEK) {
-                // MSG_PEEK copies without consuming: nothing changes.
-                p.peek_with(op.progress.remaining(), &mut deliver)
+                // MSG_PEEK copies without consuming: nothing changes, so a
+                // peek that goes on after a refused page skips what it has.
+                usize::try_from(base)
+                    .map_err(|_| pipe::Error::Invalid)
+                    .and_then(|copied| {
+                        p.peek_with(copied, op.progress.remaining(), &mut deliver)
+                    })
             } else {
                 let step = p.read_with(op.progress.remaining(), &mut deliver);
                 owe_stream(&mut owe, Some(step.wake));
@@ -383,7 +388,7 @@ pub fn splice_pipes(
     let mut to = destination.pipe()?;
     let mut wake_destination = WakeSet::default();
     let mut refused = None;
-    let moved = from.peek_with(op.progress.remaining(), |chunk| {
+    let moved = from.peek_with(0, op.progress.remaining(), |chunk| {
         let step = to.try_write(chunk);
         wake_destination.readers |= step.wake.readers;
         wake_destination.writers |= step.wake.writers;

@@ -191,7 +191,10 @@ pub struct Pipe<'a, R: BorrowMut<PipeRecord> = PipeRecord, V: RevisionStorage = 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadAction {
     CopyAndConsume,
-    Peek,
+    /// Copy what follows the first `skip` queued bytes.
+    Peek {
+        skip: usize,
+    },
     Consume,
 }
 
@@ -613,15 +616,19 @@ impl<R: BorrowMut<PipeRecord>, V: RevisionStorage> Pipe<'_, R, V> {
         self.read_action(max, copy, ReadAction::CopyAndConsume)
     }
 
-    /// Copy without consuming. The caller retains the object lock through a
-    /// following `consume`, committing only the prefix accepted by a splice
-    /// destination. A tee omits that commit entirely.
+    /// Copy without consuming, from `skip` bytes past the first queued one: a
+    /// peek that goes on after a short copy skips what it already copied.
+    /// `Ok(0)` when no byte is queued past them. The caller retains the
+    /// object lock through a following `consume`, committing only the prefix
+    /// accepted by a splice destination. A tee omits that commit entirely.
     pub fn peek_with(
         &mut self,
+        skip: usize,
         max: usize,
         copy: impl FnMut(&[u8]) -> usize,
     ) -> Result<usize, Error> {
-        self.read_action(max, copy, ReadAction::Peek).result
+        self.read_action(max, copy, ReadAction::Peek { skip })
+            .result
     }
 
     /// Commit an already delivered prefix under the same exclusive ownership
@@ -650,21 +657,38 @@ impl<R: BorrowMut<PipeRecord>, V: RevisionStorage> Pipe<'_, R, V> {
                 Err(Error::WouldBlock(WaitFor::Readable))
             });
         }
-        if action != ReadAction::Peek && !self.revision_available() {
+        let (peek, mut skip) = match action {
+            ReadAction::Peek { skip } => (true, skip),
+            ReadAction::CopyAndConsume | ReadAction::Consume => (false, 0),
+        };
+        if !peek && !self.revision_available() {
             return Step::quiet(Err(Error::RevisionExhausted));
         }
         let page_size = s.page_size as usize;
         let pages = s.capacity_pages as usize;
-        let total = max.min(s.unread as usize);
+        let total = max.min((s.unread as usize).saturating_sub(skip));
+        if total == 0 {
+            return Step::quiet(Ok(0));
+        }
         let mut head = s.head as usize;
         let mut used = s.used;
         let mut done = 0;
         while done < total {
-            let page = self.slots[head];
-            let (offset, len) = (page.offset as usize, page.len as usize);
+            let mut slot = self.slots[head];
+            let (offset, len) = (slot.offset as usize, slot.len as usize);
             if len == 0 || offset + len > page_size {
                 return Step::quiet(Err(Error::Corrupt));
             }
+            if skip >= len {
+                skip -= len;
+                head = (head + 1) % pages;
+                used -= 1;
+                continue;
+            }
+            let passed = core::mem::take(&mut skip);
+            slot.offset += passed as u32;
+            slot.len -= passed as u32;
+            let (offset, len) = (offset + passed, len - passed);
             let n = len.min(total - done);
             let start = head * page_size + offset;
             let delivered = copy(&self.bytes[start..start + n]).min(n);
@@ -676,10 +700,9 @@ impl<R: BorrowMut<PipeRecord>, V: RevisionStorage> Pipe<'_, R, V> {
                 self.work.visits += 1;
             }
             done += delivered;
-            let mut slot = self.slots[head];
             slot.offset += delivered as u32;
             slot.len -= delivered as u32;
-            if action != ReadAction::Peek {
+            if !peek {
                 self.slots[head] = slot;
             }
             if slot.len == 0 {
@@ -690,7 +713,7 @@ impl<R: BorrowMut<PipeRecord>, V: RevisionStorage> Pipe<'_, R, V> {
                 break;
             }
         }
-        if action != ReadAction::Peek {
+        if !peek {
             let s = self.state.borrow_mut();
             s.head = head as u64;
             s.used = used;
@@ -699,10 +722,10 @@ impl<R: BorrowMut<PipeRecord>, V: RevisionStorage> Pipe<'_, R, V> {
         if done == 0 {
             Step::quiet(Err(Error::Fault))
         } else {
-            if action != ReadAction::Peek {
+            if !peek {
                 self.advance_revision();
             }
-            Step::changed(done, false, action != ReadAction::Peek)
+            Step::changed(done, false, !peek)
         }
     }
 

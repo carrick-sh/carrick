@@ -982,7 +982,7 @@ pub(crate) fn take_pipe_bytes(pipe: &PipeRef, length: usize) -> PipeDrain<'_> {
     let result = guard
         .pipe()
         .unwrap_or_else(|_| carrick_fatal::carrick_fatal!("ipc::pipe", "wrong object kind"))
-        .peek_with(bytes.len(), |chunk| {
+        .peek_with(0, bytes.len(), |chunk| {
             bytes[copied..copied + chunk.len()].copy_from_slice(chunk);
             copied += chunk.len();
             chunk.len()
@@ -1055,7 +1055,7 @@ pub(crate) fn transfer_in_memory_pipes(
     let result = src
         .pipe()
         .unwrap_or_else(|_| carrick_fatal::carrick_fatal!("ipc::pipe", "wrong source kind"))
-        .peek_with(count, |chunk| {
+        .peek_with(0, count, |chunk| {
             let mut pipe = dst.pipe().unwrap_or_else(|_| {
                 carrick_fatal::carrick_fatal!("ipc::pipe", "wrong destination kind")
             });

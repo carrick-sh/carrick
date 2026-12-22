@@ -578,6 +578,35 @@ fn el1_ipc_reback_refusal_preserves_live_record_and_bytes() {
 }
 
 #[test]
+fn a_peek_that_goes_on_skips_what_it_already_copied() {
+    let mut bytes = [0; 16384];
+    let mut slots = [Page::default(); 4];
+    let mut p = Pipe::with_capacity(&mut bytes, &mut slots, 4096, 16384).unwrap();
+    let sent: [u8; 9000] = core::array::from_fn(|i| (i % 251) as u8);
+    assert_eq!(p.try_write(&sent).result, Ok(9000));
+    // Start inside a page, as a partly read pipe does.
+    let mut out = [0; 100];
+    assert_eq!(p.try_read(&mut out).result, Ok(100));
+    let before = *p.st();
+    for skip in [0, 1, 3995, 3996, 3997, 8092, 8899] {
+        let mut at = skip;
+        assert_eq!(
+            p.peek_with(skip, usize::MAX, |chunk| {
+                assert_eq!(chunk, &sent[100 + at..100 + at + chunk.len()]);
+                at += chunk.len();
+                chunk.len()
+            }),
+            Ok(8900 - skip)
+        );
+        assert_eq!(at, 8900);
+    }
+    for skip in [8900, 8901, usize::MAX] {
+        assert_eq!(p.peek_with(skip, 1, |_| panic!("nothing past it")), Ok(0));
+    }
+    assert_eq!(*p.st(), before);
+}
+
+#[test]
 fn el1_ipc_peek_then_commit_preserves_undelivered_suffix() {
     let mut bytes = [0; 8192];
     let mut slots = [Page::default(); 2];
@@ -586,7 +615,7 @@ fn el1_ipc_peek_then_commit_preserves_undelivered_suffix() {
     let before = *p.st();
     let mut copied = 0;
     assert_eq!(
-        p.peek_with(5000, |chunk| {
+        p.peek_with(0, 5000, |chunk| {
             let n = chunk.len().min(4000 - copied);
             copied += n;
             n
@@ -594,7 +623,7 @@ fn el1_ipc_peek_then_commit_preserves_undelivered_suffix() {
         Ok(4000)
     );
     assert_eq!(*p.st(), before);
-    assert_eq!(p.peek_with(5000, |_| 0), Err(Error::Fault));
+    assert_eq!(p.peek_with(0, 5000, |_| 0), Err(Error::Fault));
     assert_eq!(*p.st(), before);
     assert_eq!(p.consume(5001).result, Err(Error::Invalid));
     assert_eq!(*p.st(), before);
@@ -810,7 +839,7 @@ fn b_prep_revision_survives_views_and_reback_and_refuses_wrap_before_effects() {
             .with_revision(&mut revision);
         let initial = pipe.readiness_snapshot(End::Reader).unwrap();
         assert_eq!(pipe.try_write(b"x").result, Ok(1));
-        assert_eq!(pipe.peek_with(1, |_| 1), Ok(1));
+        assert_eq!(pipe.peek_with(0, 1, |_| 1), Ok(1));
         initial
     };
     let mut larger_bytes = [0; 2 * PIPE_BUF];
@@ -827,7 +856,7 @@ fn b_prep_revision_survives_views_and_reback_and_refuses_wrap_before_effects() {
             .replace_storage(&mut larger_bytes, &mut larger_pages)
             .unwrap();
         let before = pipe.readiness_snapshot(End::Reader).unwrap();
-        assert_eq!(pipe.peek_with(1, |_| 1), Ok(1));
+        assert_eq!(pipe.peek_with(0, 1, |_| 1), Ok(1));
         assert_eq!(pipe.readiness_snapshot(End::Reader).unwrap(), before);
         assert_eq!(pipe.write_with(1, |_, _| 0).result, Err(Error::Fault));
         assert_eq!(pipe.readiness_snapshot(End::Reader).unwrap(), before);

@@ -4960,6 +4960,76 @@ mod tests {
         }
     }
 
+    /// recv(2) MSG_PEEK whose second page is refused goes on from the bytes
+    /// it already copied: the queue still holds them, so a second look from
+    /// its head would repeat them. The bytes stay queued for the next read.
+    #[test]
+    fn el1_stream_peek_refused_midway_continues_where_it_stopped() {
+        use carrick_el1_abi::ipc::StreamEnd;
+        const LEN: u64 = 3 * PAGE - 100;
+        let mut w = world();
+        let t = w.table(w.a_tid);
+        let object = w.region.create_stream(&HostWait).unwrap();
+        let [first, second] = [StreamEnd::First, StreamEnd::Second].map(|end| {
+            w.host()
+                .open(
+                    t,
+                    Fd(0),
+                    Description::new(
+                        IpcBacking::Stream { object, end }.encode(),
+                        AccessMode::ReadWrite,
+                        BLOCK,
+                    ),
+                    false,
+                )
+                .unwrap()
+                .0
+        });
+        let sent: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        w.mem.write(MM, 0x10000, &sent);
+        let mut frame = syscall(SYS_WRITE, first, 0x10000, LEN, A_SVC);
+        assert_eq!((w.call(&mut frame), frame.x[0]), (RETURNED, LEN));
+        w.mem.map(MM, 0x20000, 3 * PAGE);
+        let mask = accepting_mask();
+        let mut cpu = core::mem::take(&mut w.cpu);
+        for flags in [carrick_abi::LINUX_MSG_PEEK as u64, 0] {
+            w.mem.write(MM, 0x20000, &vec![0xee; LEN as usize]);
+            let mut user = NativeOwner::new(&w, 0x20000 + PAGE, &mask);
+            user.taken_back = true;
+            let mut sched = Sched {
+                handoff: None,
+                zone: &w.zone,
+                slot: SLOT,
+                task: &w.task,
+                cpu: &mut cpu,
+                user: &HardwareUserWord,
+                counters: w.counters,
+            };
+            let venue = IpcVenue {
+                region: *w.region,
+                tables: &w.tables,
+            };
+            let mut frame = syscall(linux::SYS_RECVFROM, second, 0x20000, LEN, A_SVC);
+            (frame.x[3], frame.x[4], frame.x[5]) = (flags, 0, 0);
+            let (served, _) = serve_ipc_with_signals(
+                &mut sched,
+                &mut frame,
+                &venue,
+                &mut user,
+                true,
+                &mut || false,
+            );
+            assert_eq!((served, frame.x[0]), (RETURNED, LEN), "flags {flags:#x}");
+            let got = w.mem.read(MM, 0x20000, LEN as usize);
+            assert_eq!(
+                got.iter().zip(&sent).position(|(got, sent)| got != sent),
+                None,
+                "flags {flags:#x}"
+            );
+            assert_eq!(user.preparations, 1, "one page was refused");
+        }
+    }
+
     /// #1671 review P0-1: a refused events copy-out that meets a full
     /// operation arena is contention, "not now": the call parks on the
     /// arena's slot release with its pin dropped (Busy once), a retirement
