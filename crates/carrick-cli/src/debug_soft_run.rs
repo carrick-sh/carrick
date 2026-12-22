@@ -124,7 +124,8 @@ impl IpcRingWaits {
 }
 
 /// The zone's counts of a ring-resident root (#4258 L7b.4): the first five
-/// are zero for the whole run of a resident root.
+/// are zero for the whole run of a resident root, and the sixth unless its
+/// process ends while the host has it.
 #[derive(Debug, serde::Serialize)]
 struct RootResidency {
     /// The leader's member moved onto another lane record.
@@ -137,6 +138,8 @@ struct RootResidency {
     resident_head_refusals: u64,
     /// A home retention or a retained home's load was refused.
     retained_home_refusals: u64,
+    /// Loads of a thread whose process was already ending.
+    retained_home_terminals: u64,
     /// Run-queue heads the resident seat drained in place.
     resident_head_drains: u64,
     /// Threads an executor took off a run queue: to serve, and to load
@@ -527,6 +530,7 @@ fn root_residency(
         resident_unmanaged_births: count(&counters.resident_unmanaged_births),
         resident_head_refusals: count(&counters.resident_head_refusals),
         retained_home_refusals: count(&counters.retained_home_refusals),
+        retained_home_terminals: count(&counters.retained_home_terminals),
         resident_head_drains: count(&counters.resident_head_drains),
         service_adoptions: count(&counters.service_adoptions),
         foreign_adoptions: count(&counters.foreign_adoptions),
