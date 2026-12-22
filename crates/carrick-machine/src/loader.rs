@@ -2,14 +2,6 @@
 use crate::{GuestRam, OutsideRam, RegisterValue};
 use carrick_wire::{BootRecord, Gpa, KernelNote, PROTOCOL};
 
-/// The host's own instruction set, as ELF numbers it. A guest never runs another one.
-const MACHINE: u32 = if cfg!(target_arch = "x86_64") {
-    62
-} else if cfg!(target_arch = "aarch64") {
-    183
-} else {
-    panic!("carrick has no kernel for this instruction set")
-};
 /// The record gets a page of its own.
 const PAGE: u64 = 4096;
 
@@ -25,7 +17,9 @@ struct Segment {
     len: u64,
 }
 impl KernelFile {
-    pub fn parse(elf: &[u8]) -> Result<KernelFile, BadKernel> {
+    /// Parses a 64-bit little-endian ELF kernel built for `machine` (from
+    /// [`Backend::ELF_MACHINE`](crate::Backend::ELF_MACHINE)).
+    pub fn parse(elf: &[u8], machine: u32) -> Result<KernelFile, BadKernel> {
         let headers = headers(elf).ok_or(BadKernel::NotElf)?;
         let notes = headers.iter().filter(|h| h.kind == NOTE);
         let note = notes
@@ -34,13 +28,19 @@ impl KernelFile {
             .ok_or(BadKernel::NoNote)?;
         let note = read_note(note)?;
         // The note and the file's own header must both agree.
-        let ours = MACHINE;
+        let ours = machine;
         for theirs in [note.machine, u16_at(elf, 18).map_or(0, u32::from)] {
             if theirs != ours {
                 return Err(BadKernel::Machine { ours, theirs });
             }
         }
+        // Overlapping LOAD headers could otherwise copy the same file bytes many times over.
+        let mut total = 0u64;
         let segment = |h: &Header| {
+            total = total.checked_add(h.file_len)?;
+            if total > elf.len() as u64 {
+                return None;
+            }
             let bytes = h.bytes(elf)?.to_vec();
             let (at, len) = (Gpa(h.physical), h.memory_len);
             (len >= bytes.len() as u64).then_some(Segment { at, bytes, len })

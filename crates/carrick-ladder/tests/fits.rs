@@ -36,6 +36,7 @@ mod hvf {
     impl Backend for Hvf {
         type Cpu = HvfCpu;
         type Options = ();
+        const ELF_MACHINE: u32 = 183;
         fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Hvf, HostFacts), CreateError> {
             todo!("hv_vm_create, hv_gic_create. platform: distributor, redistributors, first SPI")
         }
