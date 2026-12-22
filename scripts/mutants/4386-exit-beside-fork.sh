@@ -1,8 +1,11 @@
 #!/bin/bash
 # #4386: each mutant undoes one claim of "an exit waits for a relative's fork
 # reservation" and is KILLED only when its named witness fails with the
-# expected message. Anything else is SURVIVED-or-INVALID.
+# expected message. Anything else is SURVIVED-or-INVALID. It edits the sources
+# of the worktree it runs in. Name mutants as arguments to run only those, one
+# worktree and one MUTANT_DIR per shard.
 set -u
+ONLY=" $* "; RAN=0
 cd "$(git rev-parse --show-toplevel)" || exit 2
 D=${MUTANT_DIR:-${TMPDIR:-/tmp}/4386-mutants}; rm -rf "$D"; mkdir -p "$D"; S=$D/summary
 R=crates/carrick-el1-linux/src/native_process_runtime.rs
@@ -10,6 +13,8 @@ T=crates/carrick-el1-linux/src/native_process_runtime/reservation_wait.rs
 W=native_process_runtime::host_test_support::exit_beside_fork_tests
 U=native_process_runtime::reservation_wait::tests
 mutant() { # name, file, from, to, named witness, expected message (grep -E)
+  [ "$ONLY" = "  " ] || [[ $ONLY == *" $1 "* ]] || return 0
+  RAN=$((RAN + 1))
   cp "$2" "$D/backup"
   python3 - "$2" "$3" "$4" <<'EOF' || { echo "mutant $1 SURVIVED-or-INVALID (no unique match)" >> "$S"; return; }
 import sys
@@ -87,5 +92,6 @@ mutant ReleaseDropsClaims $T \
 
 git diff --stat >> "$S"
 cat "$S"
+[ "$ONLY" = "  " ] || [ $RAN -eq $# ] || { echo "MUTANTS FAIL: unknown name"; exit 1; }
 if grep -q "SURVIVED\|^clean [1-9]" "$S"; then echo "MUTANTS FAIL"; exit 1; fi
 echo "MUTANTS PASS"
