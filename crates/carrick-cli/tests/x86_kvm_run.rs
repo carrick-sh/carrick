@@ -6158,13 +6158,16 @@ fn mounted_static_x86_fork_untouched_anonymous_pages_match_native() {
     );
     assert_eq!(native.status.code(), Some(0));
     // The differences allowed: x86 refuses to fork a space holding a page
-    // that was stored to and is now PROT_NONE (#2875, #4317), and to map
-    // shared anonymous memory at a high hint. Anything else there, the
-    // parent's bytes included, changes this list.
+    // that was stored to and is now PROT_NONE (#2875, #4317), to make a
+    // touched shared page PROT_NONE at all, and to map shared anonymous
+    // memory at a high hint. Anything else there, the parent's bytes
+    // included, changes this list.
     let mut expected = String::from_utf8_lossy(&native.stdout).into_owned();
     for (case, refusal) in [
         ("shared_hinted", "parent mmap_hinted got=-38"),
         ("shared_hinted_none", "parent mmap_hinted got=-38"),
+        ("shared_data_none", "parent mprotect_none got=-38"),
+        ("shared_fixed_data_none", "parent mprotect_none got=-38"),
         ("prot_none_data", "parent fork got=-5"),
         ("prot_none_image_data", "parent fork got=-5"),
         ("prot_none_toggled", "parent fork got=-5"),
