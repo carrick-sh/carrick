@@ -1,0 +1,19 @@
+# A spike (#4403) with its own workspace. Nothing else builds on it.
+[workspace]
+
+[package]
+name = "carrick-sync"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dev-dependencies]
+loom = "0.7.3" # MIT
+
+[profile.test]
+opt-level = 3
+debug = 1
+
+[profile.release]
+debug = 1
