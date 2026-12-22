@@ -107,6 +107,21 @@ struct JournalSlot {
     end_prot: AtomicU64,
 }
 
+/// Mutant switch.
+#[cfg(target_os = "none")]
+pub fn mutant() -> u32 { 0 }
+/// Mutant switch.
+#[cfg(not(target_os = "none"))]
+pub fn mutant() -> u32 {
+    unsafe extern "C" { fn getenv(name: *const u8) -> *const u8; }
+    unsafe {
+        let p = getenv(b"MUTANT\0".as_ptr());
+        if p.is_null() { return 0; }
+        let (mut n, mut i) = (0u32, 0);
+        while *p.add(i) != 0 { n = n * 10 + u32::from(*p.add(i) - b'0'); i += 1; }
+        n
+    }
+}
 /// Encoding version for `SpaceEntry::active_editor`, folded into the image
 /// ABI layout hash so a guest image and host that disagree refuse to boot.
 pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 2;
@@ -482,10 +497,11 @@ impl EditorWord {
 
     /// `holder` takes the editor for `class`. A fork that holds it was not
     /// turned away for good.
-    const fn taken_by(self, holder: EditorHolder, class: IntentClass) -> Self {
+    fn taken_by(self, holder: EditorHolder, class: IntentClass) -> Self {
         let taken = self.with_holder(holder);
         match class {
-            IntentClass::Fork => Self(taken.0 & !FORK_TURNED_AWAY),
+            IntentClass::Fork if mutant() != 10 => Self(taken.0 & !FORK_TURNED_AWAY),
+            IntentClass::Fork => taken,
             IntentClass::Copy => taken,
         }
     }
@@ -1244,7 +1260,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
     /// claim goes back to `slot`, so this guard's release leaves the word
     /// reserved for the next hold.
     pub fn keep_copy_turn(&mut self, slot: &mut ForkIntentSlot) {
-        if let Some(intent) = self.clear_intent.take() {
+        if mutant() != 6 && let Some(intent) = self.clear_intent.take() {
             *slot = ForkIntentSlot::from_claim(ForkIntentClaim {
                 index: self.index,
                 key: self.key,
@@ -1979,6 +1995,7 @@ impl AddressSpaces {
                             check_intent_live(entry, index, key, &existing, venue.zone);
                         }
                         if class == IntentClass::Fork
+                            && mutant() != 2
                             && !current.fork_turned_away()
                             && let Err(actual) = entry.active_editor.compare_exchange(
                                 current.raw(),
@@ -2023,7 +2040,7 @@ impl AddressSpaces {
                     } else {
                         EditorRefusalKind::OrdinaryHolder
                     };
-                    if class == IntentClass::Copy && current.fork_turned_away() {
+                    if class == IntentClass::Copy && (current.fork_turned_away() || mutant() == 1) {
                         refused_kind = Some(kind);
                         break;
                     }
@@ -2107,6 +2124,7 @@ impl AddressSpaces {
             return Err(IntendingEditRefusal::Gate);
         }
         if class == IntentClass::Copy
+            && mutant() != 3
             && let Some(claim) = slot.take_claim()
         {
             editor.clear_fork_intent(claim);

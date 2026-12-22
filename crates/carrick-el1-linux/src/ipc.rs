@@ -633,7 +633,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                 let timed_out = reason == Some(carrick_sched_core::Handback::Timeout)
                     && op.kind == IpcOpKind::EpollWait;
                 if interrupted || timed_out {
-                    user.end_copy_turn();
+                    if carrick_sched_core::spaces::mutant() != 4 { user.end_copy_turn(); }
                     finish(sched, token, &venue.region);
                     if timed_out {
                         set_result(frame, 0);
@@ -2690,7 +2690,7 @@ fn run<E: IpcExecution, M: UserCopy>(
     // An operation that parked on its owner with the next turn kept goes on
     // in that delivery: the turn ends with the hold it is for.
     let mut held = None;
-    if resumed && user.retains_copy_turn() {
+    if resumed && user.retains_copy_turn() && carrick_sched_core::spaces::mutant() != 5 {
         held = held_window(region, &token, &op);
         if held.is_none() {
             user.end_copy_turn();

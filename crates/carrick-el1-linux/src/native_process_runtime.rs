@@ -9426,7 +9426,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return;
         };
         match written {
-            Err(error) if fork_intent_policy(error) == ForkIntentPolicy::Keep => self
+            Err(error) if carrick_sched_core::spaces::mutant() == 7 || (carrick_sched_core::spaces::mutant() != 8 && fork_intent_policy(error) == ForkIntentPolicy::Keep) => self
                 .runtime
                 .graph
                 .lock()

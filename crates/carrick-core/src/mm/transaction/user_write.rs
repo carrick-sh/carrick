@@ -397,7 +397,7 @@ impl<
             result => result?,
         };
         let from = continuation.offset();
-        let whole = matches!(write, HeldWrite::Source(_));
+        let whole = matches!(write, HeldWrite::Source(_)) || carrick_sched_core::spaces::mutant() == 9;
         self.select_window(
             &editor,
             continuation,

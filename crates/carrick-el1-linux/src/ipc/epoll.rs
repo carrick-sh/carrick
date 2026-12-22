@@ -123,7 +123,7 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
         op.deadline.get().map_or(Wait::Forever, Wait::Until)
     };
     let record = sched.zone().slot(sched.slot()).current();
-    let delivered = if user.retains_copy_turn() {
+    let delivered = if user.retains_copy_turn() && carrick_sched_core::spaces::mutant() != 5 {
         resume_delivery(sched, frame, venue, user, token, op)
     } else {
         finish(sched, token, &venue.region);
