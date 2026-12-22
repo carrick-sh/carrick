@@ -279,7 +279,10 @@ impl<P: Platform> Word<P> {
             (!refused).then(|| accepts.to(Phase::Arming))
         });
         note!("arms");
-        armed.map(|_| ()).map_err(|b| b.alerts().both(accept))
+        armed
+            .map(|_| ())
+            // Acquire: what the poster did before. The alerts stay until this thread takes them.
+            .map_err(|_| Bits(self.word.load(Acquire)).alerts().both(accept))
     }
 
     /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.

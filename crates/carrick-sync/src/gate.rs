@@ -541,6 +541,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         place: Pin<&Place<T, L, P>>,
         want: T::Want,
     ) -> bool {
+        // SAFETY: it is in no queue, and it is this thread's own.
+        unsafe { place.inner(|i| i.got = None) };
         self.hold(at, |w, _| {
             if !w.may_go(&want) {
                 // SAFETY: it is pinned, and the caller's.

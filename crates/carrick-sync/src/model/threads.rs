@@ -80,7 +80,7 @@ impl Prompt for Event {}
 
 /// One futex hash bucket. A wake is a budget that lasts for one lock hold.
 #[derive(Default)]
-struct Bucket {
+pub struct Bucket {
     key: u32,
     budget: u32,
     woken: u32,
@@ -112,11 +112,11 @@ impl Bucket {
         self.woken
     }
 }
-type Futex<const ONE: bool> = G<Bucket, ONE>;
-fn wake<const ONE: bool>(f: &Futex<ONE>, key: u32, n: u32) -> u32 {
+pub type Futex<const ONE: bool> = G<Bucket, ONE>;
+pub fn wake<const ONE: bool>(f: &Futex<ONE>, key: u32, n: u32) -> u32 {
     f.pulse(&mut top(), |b| b.arm(key, n), Bucket::done)
 }
-fn requeue<const ONE: bool>(from: &Futex<ONE>, a: u32, to: &Futex<ONE>, b: u32, n: u32) -> u32 {
+pub fn requeue<const ONE: bool>(from: &Futex<ONE>, a: u32, to: &Futex<ONE>, b: u32, n: u32) -> u32 {
     // SAFETY: the scenario keeps both until every thread has stopped, which is all that is needed.
     let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
         unsafe { (&*std::ptr::from_ref(&***from), &*std::ptr::from_ref(&***to)) };
@@ -126,9 +126,9 @@ fn requeue<const ONE: bool>(from: &Futex<ONE>, a: u32, to: &Futex<ONE>, b: u32, 
 }
 
 /// One slot: a writer waits for it to be empty, a reader for the flag.
-struct Pass {
-    full: bool,
-    flag: bool,
+pub struct Pass {
+    pub full: bool,
+    pub flag: bool,
 }
 impl State for Pass {
     type Want = bool;

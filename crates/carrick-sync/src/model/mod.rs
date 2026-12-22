@@ -4,6 +4,7 @@
 //!
 //! Large scenarios stop at the number of forced switches in their table. `MODEL_FULL=1` lifts that.
 mod locks;
+mod mine;
 mod objects;
 mod platform;
 mod threads;
@@ -31,6 +32,7 @@ fn scenario(name: &str) -> Scenario {
         .iter()
         .chain(objects::ALL)
         .chain(locks::ALL)
+        .chain(mine::ALL)
         .chain(stops);
     *all.find(|s| s.0 == name)
         .unwrap_or_else(|| panic!("no scenario {name}"))
@@ -195,7 +197,7 @@ planted! {
     ClaimRelaxed: wake_one;
     PostRelaxed: kill, signal;
     PostWithoutRelease: alert_carries;
-    AttentionRelaxed: alert_carries;
+    AttentionRelaxed: attention_alone_carries;
     ParkStores: wake_one, timeout, kill;
     CheckThenEnrol: wake_one, futex;
     TimerClaimsLate: next_wait;
