@@ -5,9 +5,12 @@ use super::{
     threads::{Event, FOREVER, Pass, Peeks, SOON, Tokens, add, left},
 };
 use crate::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering::SeqCst},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    vec::Vec,
 };
 
 scenarios! {
@@ -44,6 +47,7 @@ scenarios! {
     head_object_withdrawn = head_object_withdrawn(), Some(4);
     timers_moved_by_hand = timers_moved_by_hand(), None;
     timers_in_any_order = timers_in_any_order(), None;
+    equal_timers_in_the_order_they_came = equal_timers_in_the_order_they_came(), None;
     timers_set_and_cancelled = timers_set_and_cancelled(), None;
     earlier_timer_while_ticking = earlier_timer_while_ticking(), None;
 }
@@ -996,6 +1000,55 @@ fn timers_in_any_order<const ONE: bool>() {
                 "{order:?} at {now}"
             );
         }
+    }
+}
+/// A timer that says which one it is when it fires.
+struct Numbered<const ONE: bool> {
+    node: Node<Clock, TimerL, Loom<ONE>>,
+    number: usize,
+    fired: Arc<Mutex<Vec<usize>>>,
+}
+impl<const ONE: bool> Observer<Clock> for Numbered<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
+        this.fired.lock().unwrap().push(this.number);
+    }
+}
+/// Those with equal deadlines fire first come, first served, wherever the others stand.
+fn equal_timers_in_the_order_they_came<const ONE: bool>() {
+    for deadlines in [
+        [5, 5, 5, 5],
+        [3, 5, 5, 5],
+        [5, 3, 5, 5],
+        [5, 5, 3, 5],
+        [5, 5, 5, 3],
+        [9, 5, 5, 5],
+        [5, 9, 5, 5],
+        [5, 5, 9, 5],
+        [5, 9, 5, 9],
+        [9, 5, 9, 5],
+    ] {
+        let w = World::<ONE>::new();
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        for (number, deadline) in deadlines.into_iter().enumerate() {
+            let timer = Ref::new(Numbered::<ONE> {
+                node: Node::new(),
+                number,
+                fired: fired.clone(),
+            });
+            w.clock(0).enrol(
+                &mut top(),
+                &timer,
+                |t: &Numbered<ONE>| &t.node,
+                Ticks(deadline),
+            );
+        }
+        // All of them are due, so the queue's order is the order in which they fire.
+        w.clock(0).tick(&mut top(), Ticks(9));
+        drain();
+        let mut want: Vec<usize> = (0..deadlines.len()).collect();
+        want.sort_by_key(|number| deadlines[*number]); // keeps the order of equal ones
+        assert_eq!(*fired.lock().unwrap(), want, "{deadlines:?}");
     }
 }
 /// The one in the middle, the first and the last are cancelled in turn, and set again elsewhere.

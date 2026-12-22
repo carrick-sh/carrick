@@ -60,7 +60,7 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
 }
 
 /// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
-fn as_instant<T: State>(want: &T::Want) -> Option<Ticks> {
+fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
     (core::any::TypeId::of::<T>() == core::any::TypeId::of::<Clock>()).then(|| {
         // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
         unsafe { *ptr::from_ref(want).cast::<Ticks>() }
@@ -104,7 +104,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
     unsafe fn link(&mut self, place: &Place<T, L, P>, want: T::Want) {
-        if let Some(deadline) = as_instant::<T>(&want)
+        if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
             // Check the front first so an earlier deadline is O(1); otherwise scan from the back
@@ -112,7 +112,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let before_first = self.queue.first().is_some_and(|f| {
                 // SAFETY: we hold the lock, and `f` is in our queue.
                 let (_, its) = unsafe { f.waiter() };
-                as_instant::<T>(&its).is_some_and(|d| deadline < d)
+                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
             });
             let prev = if before_first {
                 None
@@ -123,7 +123,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 while let Some(p) = prev {
                     // SAFETY: we hold the lock, and `p` is in our queue.
                     let (_, its) = unsafe { p.waiter() };
-                    if as_instant::<T>(&its).is_some_and(|d| d <= deadline) {
+                    if as_ticks::<T>(&its).is_some_and(|d| {
+                        d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
+                    }) {
                         break;
                     }
                     prev = self.queue.before(p);
@@ -163,7 +165,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(&want) {
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
-                    let sorted = as_instant::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
+                    let sorted = as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
                     if fifo || sorted {
                         break;
                     }
