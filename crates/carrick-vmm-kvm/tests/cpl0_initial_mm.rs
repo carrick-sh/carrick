@@ -7684,6 +7684,10 @@ fn loaded_lane_shutdown_kick_between_check_and_entry_is_sticky() {
 /// `serial_host`: the signal is process-directed host state
 /// (`PROC_PENDING`), so any concurrent pool run in this binary could take
 /// it at its own boundary.
+fn publish_host_sigterm() {
+    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+}
+
 #[test]
 fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_the_ring() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7703,7 +7707,7 @@ fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_th
                 // Entry 1 starts the root; entry 2 follows its `R` write, so
                 // its handler is installed and only the spin remains.
                 if hook_calls.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
-                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                    publish_host_sigterm();
                 }
             },
         );
@@ -7754,7 +7758,7 @@ fn serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reach
                 // Entry 1 precedes the root's first ring-served syscall
                 // (`rt_sigaction`), so `ingress.target` is `None` here.
                 if hook_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                    publish_host_sigterm();
                 }
             },
         );
@@ -7810,7 +7814,7 @@ fn serial_host_single_cpu_child_write_and_exit_finish_under_pending_host_sigterm
                 // `wait4`, so `loaded_ring_owner_control` is `None` right before
                 // the child's second `write(1, "C", 1)` and `exit_group(0)`.
                 if hook_calls.fetch_add(1, Ordering::AcqRel) + 1 == 6 {
-                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                    publish_host_sigterm();
                 }
             },
         );
