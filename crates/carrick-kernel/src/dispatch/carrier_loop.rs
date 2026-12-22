@@ -1093,6 +1093,17 @@ pub enum ZoneStopCause {
     RootExit,
 }
 
+/// The thread an executor loaded on its slot, as far as the address space the
+/// slot holds depends on it. Each names the loaded thread's address space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadedThread {
+    /// It is still its process's thread.
+    Live { mm: u64 },
+    /// A resident thread that left its living process by a raw `exit` in ring
+    /// (#4258): the ring vacated the slot after it.
+    RetiredInRing { mm: u64 },
+}
+
 /// [`check_exit_space`] found an address space on the slot that is not the
 /// exiting thread's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -1111,20 +1122,22 @@ pub struct ForeignExitSpace {
 /// Whether `slot` holds the address space of the thread whose exit
 /// `settlement` found, for every ARM carrier: anything else would let the
 /// host resolve a fault, serve a call or requeue a context in the wrong one.
-/// `loaded` is the address space of the thread the executor loaded.
 ///
 /// A thread EL1 switched in runs in its own address space, the one its record
 /// names. That is `loaded` for a thread of the loaded process, and another for
 /// a forked child (#4324). With no thread on the vCPU, the slot either holds
-/// none or still the one the requeued thread left.
+/// none or still the one the requeued thread left. A thread that retired in
+/// ring left nothing: EL1 idles there on its maintenance root.
 pub fn check_exit_space(
     zone: &ZoneTables,
     slot: SlotId,
     settlement: ZoneExitSettlement,
-    loaded: u64,
+    loaded: LoadedThread,
     cause: ZoneStopCause,
 ) -> Result<(), ForeignExitSpace> {
     let installed = zone.installed_space(slot);
+    let (LoadedThread::Live { mm: loaded_mm } | LoadedThread::RetiredInRing { mm: loaded_mm }) =
+        loaded;
     let (expected, may_be_vacant) = match settlement {
         ZoneExitSettlement::Held {
             current: Some(current),
@@ -1133,6 +1146,14 @@ pub fn check_exit_space(
             zone.record(current).identity().mm,
             cause == ZoneStopCause::Terminal,
         ),
+        ZoneExitSettlement::Held {
+            current: None,
+            own: None,
+        } if cause != ZoneStopCause::RootExit
+            && matches!(loaded, LoadedThread::RetiredInRing { .. }) =>
+        {
+            (0, true)
+        }
         ZoneExitSettlement::Released
         | ZoneExitSettlement::Resident
         | ZoneExitSettlement::Held {
@@ -1141,12 +1162,12 @@ pub fn check_exit_space(
         | ZoneExitSettlement::Held {
             current: None,
             own: None,
-        } => (loaded, cause != ZoneStopCause::Running),
+        } => (loaded_mm, cause != ZoneStopCause::Running),
         ZoneExitSettlement::Held {
             current: None,
             own: Some(_),
         } => (0, true),
-        ZoneExitSettlement::Requeued { .. } => (loaded, true),
+        ZoneExitSettlement::Requeued { .. } => (loaded_mm, true),
     };
     if installed == expected || (may_be_vacant && installed == 0) {
         return Ok(());
@@ -1812,7 +1833,8 @@ mod tests {
 
     /// The address space an exit may find on its slot, by whose exit it is
     /// (#4324). The forked child's rows are red under a rule that expects the
-    /// loaded thread's space whoever is switched in.
+    /// loaded thread's space whoever is switched in, and the retired leader's
+    /// under one that expects it whoever is left (#4258).
     #[test]
     fn an_exit_finds_the_exiting_threads_own_address_space() {
         use ZoneStopCause::{RootExit, Running, Terminal};
@@ -1845,34 +1867,44 @@ mod tests {
         }
         let held = |current: Option<_>, own| ZoneExitSettlement::Held { current, own };
         let requeued = ZoneExitSettlement::Requeued { own };
-        // (settlement, cause, the spaces the slot may hold)
-        let rows: [(ZoneExitSettlement, ZoneStopCause, &[u64]); 13] = [
-            (ZoneExitSettlement::Released, Running, &[LOADED]),
-            (ZoneExitSettlement::Released, Terminal, &[LOADED, 0]),
-            (held(None, None), Running, &[LOADED]),
-            (held(None, None), RootExit, &[LOADED, 0]),
-            (held(None, Some(own)), Running, &[0]),
-            (held(None, Some(own)), Terminal, &[0]),
-            (requeued, Running, &[LOADED, 0]),
-            (held(Some(sibling), Some(own)), Running, &[LOADED]),
-            (held(Some(sibling), Some(own)), Terminal, &[LOADED, 0]),
-            (held(Some(sibling), Some(own)), RootExit, &[LOADED, 0]),
-            (held(Some(child), Some(own)), Running, &[CHILD]),
-            (held(Some(child), Some(own)), Terminal, &[CHILD, 0]),
+        let live = LoadedThread::Live { mm: LOADED };
+        let retired = LoadedThread::RetiredInRing { mm: LOADED };
+        // (settlement, the loaded thread, cause, the spaces the slot may hold)
+        let rows: [(ZoneExitSettlement, LoadedThread, ZoneStopCause, &[u64]); 19] = [
+            (ZoneExitSettlement::Released, live, Running, &[LOADED]),
+            (ZoneExitSettlement::Released, live, Terminal, &[LOADED, 0]),
+            (held(None, None), live, Running, &[LOADED]),
+            (held(None, None), live, RootExit, &[LOADED, 0]),
+            (held(None, Some(own)), live, Running, &[0]),
+            (held(None, Some(own)), live, Terminal, &[0]),
+            (requeued, live, Running, &[LOADED, 0]),
+            (held(Some(sibling), Some(own)), live, Running, &[LOADED]),
+            (held(Some(sibling), Some(own)), live, Terminal, &[LOADED, 0]),
+            (held(Some(sibling), Some(own)), live, RootExit, &[LOADED, 0]),
+            (held(Some(child), Some(own)), live, Running, &[CHILD]),
+            (held(Some(child), Some(own)), live, Terminal, &[CHILD, 0]),
             // A forked child's exit is never the run root's.
-            (held(Some(child), Some(own)), RootExit, &[LOADED, 0]),
+            (held(Some(child), Some(own)), live, RootExit, &[LOADED, 0]),
+            // The leader retired in ring: the slot idles with no space, or
+            // runs the members it left behind.
+            (held(None, None), retired, Running, &[0]),
+            (held(None, None), retired, Terminal, &[0]),
+            (held(None, None), retired, RootExit, &[LOADED, 0]),
+            (held(Some(sibling), None), retired, Running, &[LOADED]),
+            (held(Some(child), None), retired, Running, &[CHILD]),
+            (held(Some(sibling), None), retired, RootExit, &[LOADED, 0]),
         ];
         for installed in [0, LOADED, CHILD, OTHER] {
             let _ = zone.release_space(slot);
             if installed != 0 {
                 assert!(zone.install_space(slot, installed).is_some());
             }
-            for (settlement, cause, allowed) in rows {
-                let checked = check_exit_space(zone, slot, settlement, LOADED, cause);
+            for (settlement, loaded, cause, allowed) in rows {
+                let checked = check_exit_space(zone, slot, settlement, loaded, cause);
                 assert_eq!(
                     checked.is_ok(),
                     allowed.contains(&installed),
-                    "{settlement:?} {cause:?} with {installed} installed: {checked:?}"
+                    "{settlement:?} {loaded:?} {cause:?} with {installed} installed: {checked:?}"
                 );
             }
         }
