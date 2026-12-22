@@ -213,26 +213,34 @@ pub const fn segv_code(cause: carrick_guest_arch::SegvCause) -> i32 {
 pub struct FaultExit {
     /// The owner's release a forwarded fault waits on before it reruns.
     pub owner_wait: Option<carrick_el1_abi::PortalOwnerWait>,
-    /// Why the shared fault policy declined the fault, when it did. The
-    /// forwarded fault carries this cause, never its syndrome's (#3170).
-    pub declined: Option<carrick_guest_arch::SegvCause>,
+    /// The cause the shared fault policy gave the fault, when it answered it.
+    /// The forwarded fault carries this cause, never its syndrome's (#3170).
+    pub answered: Option<carrick_guest_arch::FaultCause>,
 }
 
 impl FaultExit {
     /// Record the shared policy's outcome for a fault this dispatch forwards.
     pub fn after(&mut self, outcome: carrick_el1::fault::OwnerFaultSupplyOutcome) {
-        if let carrick_el1::fault::OwnerFaultSupplyOutcome::PolicyDeclined(cause) = outcome {
-            self.declined = Some(cause);
+        use carrick_el1::fault::OwnerFaultSupplyOutcome;
+        use carrick_guest_arch::FaultCause;
+        match outcome {
+            OwnerFaultSupplyOutcome::PolicyDeclined(cause) => {
+                self.answered = Some(FaultCause::Declined(cause));
+            }
+            OwnerFaultSupplyOutcome::HostOwned => self.answered = Some(FaultCause::HostOwned),
+            OwnerFaultSupplyOutcome::Wait(_)
+            | OwnerFaultSupplyOutcome::Unavailable
+            | OwnerFaultSupplyOutcome::Settle
+            | OwnerFaultSupplyOutcome::Selected
+            | OwnerFaultSupplyOutcome::CowSelected => {}
         }
     }
 
-    /// The fault as its native exit forwards it: a declined fault carries the
+    /// The fault as its native exit forwards it: an answered fault carries the
     /// policy's cause in place of the hardware's.
     pub fn forwarded(self, fault: carrick_guest_arch::FaultInfo) -> carrick_guest_arch::FaultInfo {
         carrick_guest_arch::FaultInfo {
-            cause: self
-                .declined
-                .map_or(fault.cause, carrick_guest_arch::FaultCause::Declined),
+            cause: self.answered.unwrap_or(fault.cause),
             ..fault
         }
     }
