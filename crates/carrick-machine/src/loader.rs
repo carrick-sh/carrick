@@ -1,6 +1,6 @@
 //! The kernel file: an ordinary ELF file with one note.
-use crate::{GuestRam, OutsideRam, RegisterValue};
-use carrick_elf::{BadElf, Elf, Machine, Segment, SegmentKind};
+use crate::{GuestRam, Machine, OutsideRam, RegisterValue};
+use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{BootRecord, Cursor, Gpa, KernelNote, PROTOCOL, bytes_of};
 
 /// The record gets a page of its own.
@@ -9,53 +9,54 @@ const PAGE: u64 = 4096;
 pub struct KernelFile {
     note: KernelNote,
     entry: u64,
-    segments: Vec<LoadSegment>,
+    segments: Vec<Segment>,
 }
-struct LoadSegment {
+struct Segment {
     at: Gpa,
     /// What the file has. The rest of `len` is zero.
     bytes: Vec<u8>,
     len: u64,
 }
 impl KernelFile {
-    /// Parses a 64-bit little-endian ELF kernel built for `machine` (from
-    /// [`Backend::ELF_MACHINE`](crate::Backend::ELF_MACHINE)).
-    pub fn parse(file: &[u8], machine: u32) -> Result<KernelFile, BadKernel> {
-        let ours = Machine(u16::try_from(machine).map_err(|_| BadKernel::NotElf)?);
-        let elf = Elf::parse(file, ours).map_err(|err| match err {
-            BadElf::AnotherMachine(theirs) => BadKernel::Machine {
-                ours: machine,
-                theirs: u32::from(theirs.0),
-            },
-            BadElf::TooShort | BadElf::NotElf64 | BadElf::BadSegments => BadKernel::NotElf,
+    /// Parses a kernel file for `ours`, which is [`Backend::MACHINE`](crate::Backend::MACHINE).
+    pub fn parse(file: &[u8], ours: Machine) -> Result<KernelFile, BadKernel> {
+        let another = |theirs| BadKernel::Machine {
+            ours: ours.0.into(),
+            theirs,
+        };
+        let elf = Elf::parse(file, ours).map_err(|bad| match bad {
+            BadElf::AnotherMachine(theirs) => another(theirs.0.into()),
+            BadElf::TooShort | BadElf::NotElf64 | BadElf::BadSegments => BadKernel::Elf(bad),
         })?;
-        let note = find_note(&elf).ok_or(BadKernel::NoNote)?;
-        let note = read_note(note)?;
-        if note.machine != machine {
-            return Err(BadKernel::Machine {
-                ours: machine,
-                theirs: note.machine,
-            });
+        let notes = elf.segments().filter(|s| s.kind == SegmentKind::NOTE);
+        let note = notes
+            .filter_map(|s| elf.notes(&s))
+            .flatten()
+            .find(|note| note.owner == b"carrick\0")
+            .ok_or(BadKernel::NoNote)?;
+        let note = read_note(note.contents)?;
+        // The note and the file's own header must both agree.
+        if note.machine != u32::from(ours.0) {
+            return Err(another(note.machine));
         }
         // Overlapping LOAD headers could otherwise copy the same file bytes many times over.
-        let mut total = 0u64;
-        let segment = |seg: Segment| {
-            total = total.checked_add(seg.file_len)?;
-            if total > file.len() as u64 {
-                return None;
-            }
-            let bytes = elf.contents(&seg)?.to_vec();
-            let (at, len) = (Gpa(seg.physical.0), seg.memory_len);
-            (len >= bytes.len() as u64).then_some(LoadSegment { at, bytes, len })
-        };
-        let load = elf.segments().filter(|seg| seg.kind == SegmentKind::LOAD);
+        let mut left = file.len() as u64;
+        let load = elf.segments().filter(|s| s.kind == SegmentKind::LOAD);
+        let segments = load.map(|s| {
+            left = left.checked_sub(s.file_len)?;
+            let bytes = elf.contents(&s)?.to_vec();
+            (s.memory_len >= s.file_len).then_some(Segment {
+                at: Gpa(s.physical.0),
+                bytes,
+                len: s.memory_len,
+            })
+        });
         Ok(KernelFile {
             note,
             entry: elf.header().entry.0,
-            segments: load
-                .map(segment)
+            segments: segments
                 .collect::<Option<_>>()
-                .ok_or(BadKernel::NotElf)?,
+                .ok_or(BadKernel::BadSegment)?,
         })
     }
     pub fn note(&self) -> &KernelNote {
@@ -69,6 +70,8 @@ impl KernelFile {
         for s in &self.segments {
             ram.bytes(s.at, s.len)?;
             write(ram, s.at, &s.bytes)?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            forget_old_code(ram, s.at, s.bytes.len());
             end = end.max(s.at.0 + s.len);
         }
         // RAM is whole pages, so where the record fits, its page does.
@@ -91,35 +94,29 @@ impl KernelFile {
         })
     }
 }
-
-fn find_note<'a>(elf: &Elf<'a>) -> Option<&'a [u8]> {
-    const OWNER: &[u8] = b"carrick\0";
-    elf.segments()
-        .filter(|seg| seg.kind == SegmentKind::NOTE)
-        .filter_map(|seg| elf.notes(&seg))
-        .flatten()
-        .find(|note| note.owner == OWNER)
-        .map(|note| note.contents)
-}
-
-/// The protocol comes first, because another one may have another size.
-fn read_note(contents: &[u8]) -> Result<KernelNote, BadKernel> {
-    let mut cur = Cursor::new(contents);
-    let theirs: u32 = cur.take().ok_or(BadKernel::NoNote)?;
-    if theirs != PROTOCOL {
-        return Err(BadKernel::Protocol {
-            ours: PROTOCOL,
-            theirs,
-        });
+/// An arm64 Mac's CPUs may still have what was there before in their instruction caches, and the
+/// guest can't say otherwise before its first instruction. x86-64 hardware keeps the caches in
+/// step itself, and the guest handles code it writes later through `publish_code`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn forget_old_code(ram: &GuestRam, at: Gpa, len: usize) {
+    if len == 0 {
+        return;
     }
-    let mut whole = Cursor::new(contents);
-    let note: KernelNote = whole.take().ok_or(BadKernel::NoNote)?;
-    if !whole.is_empty() {
-        return Err(BadKernel::NoNote);
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
     }
-    Ok(note)
+    let (host, ram_len) = ram.mapping();
+    let skip = at.0.checked_sub(ram.base().0).expect("segment inside RAM");
+    assert!(
+        len as u64 <= ram_len.saturating_sub(skip),
+        "segment inside RAM"
+    );
+    // SAFETY: `write` just checked and copied `len` bytes at `at` inside this mapping.
+    unsafe {
+        let start = host.add(skip as usize);
+        sys_icache_invalidate(start.as_ptr().cast(), len);
+    }
 }
-
 fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) -> Result<(), OutsideRam> {
     let len = bytes.len() as u64;
     ram.bytes(at, len)?.copy_from(bytes);
@@ -129,16 +126,40 @@ fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) -> Result<(), OutsideRam> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadKernel {
-    NotElf,
+    /// We can't read it. If it's for another machine, that is `Machine`.
+    Elf(BadElf),
+    /// There's no note of ours, or it has another size than the protocol says.
     NoNote,
-    Protocol { ours: u32, theirs: u32 },
-    Machine { ours: u32, theirs: u32 },
+    Protocol {
+        ours: u32,
+        theirs: u32,
+    },
+    /// In the file's header, or in the note.
+    Machine {
+        ours: u32,
+        theirs: u32,
+    },
+    /// It isn't all in the file, has more there than in memory, or shares it with others so often
+    /// that they add up to more than the file.
+    BadSegment,
     TooBig,
 }
 impl From<OutsideRam> for BadKernel {
     fn from(_: OutsideRam) -> BadKernel {
         BadKernel::TooBig
     }
+}
+
+/// The protocol comes first, because another one may have another size.
+fn read_note(note: &[u8]) -> Result<KernelNote, BadKernel> {
+    let theirs = Cursor::new(note).take().ok_or(BadKernel::NoNote)?;
+    if theirs != PROTOCOL {
+        let ours = PROTOCOL;
+        return Err(BadKernel::Protocol { ours, theirs });
+    }
+    let mut all = Cursor::new(note);
+    let note = all.take().ok_or(BadKernel::NoNote)?;
+    all.is_empty().then_some(note).ok_or(BadKernel::NoNote)
 }
 
 /// What every CPU starts with. Its own number goes into the second argument register.

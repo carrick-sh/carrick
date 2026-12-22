@@ -3,7 +3,7 @@ use crate::{KvmCpu, ioctl, kick::Kick, request};
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
 use carrick_wire::{MAX_CPUS, x86};
 use kvm_bindings::{
@@ -56,7 +56,7 @@ fn supports_parked_flush(features_eax: u32) -> bool {
 impl Backend for Kvm {
     type Cpu = KvmCpu;
     type Options = KvmOptions;
-    const ELF_MACHINE: u32 = 62;
+    const MACHINE: Machine = Machine::X86_64;
 
     fn create(
         cfg: &VmConfig,
