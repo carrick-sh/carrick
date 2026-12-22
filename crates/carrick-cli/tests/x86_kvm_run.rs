@@ -3277,6 +3277,50 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #4362 (x86 ISA witness): a child's exit interrupts its parent's pipe read
+/// and futex wait. The same source and cases as the ARM row
+/// `soft_run_a_childs_exit_interrupts_its_parents_waits`. On main the first
+/// case hung: `SIGCHLD` was queued and the read went on.
+#[test]
+fn mounted_static_x86_a_childs_exit_interrupts_its_parents_waits() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("child-exit-interrupts-waits");
+    compile_assembly_with_flags(
+        "child_exit_interrupts_waits.c",
+        &elf,
+        &["-ffreestanding", "-fno-stack-protector", "-O2"],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run the native oracle");
+    assert_eq!(
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout).as_ref()
+        ),
+        (
+            Some(0),
+            "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
+             default\nignored\nblocked\none\nroot\n"
+        ),
+        "native oracle"
+    );
+    let guest = run_mounted_binary(&elf, "child-exit-interrupts-waits", false);
+    assert_eq!(
+        (guest.status.code(), String::from_utf8_lossy(&guest.stdout)),
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout)
+        ),
+        "the case after the last line failed (exits named in the fixture); stderr={}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #4359 (x86 half of #4350): signals another thread sends in ring reach a
 /// root blocked in a host read. The same source and steps as the ARM row
 /// `soft_run_ring_signals_end_the_roots_host_read`. The first `tgkill` stays
