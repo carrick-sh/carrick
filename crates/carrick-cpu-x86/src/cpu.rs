@@ -1,259 +1,441 @@
-//! x86-64: x2APIC, TSC deadline timer, IDT, one TSS per CPU for user mode.
-use crate::{Irq, abi::*, on_fault, on_irq};
-use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+//! From the first instruction to the kernel, the ways in and out of user mode, and [`Arch`].
+mod crash;
+mod interrupts;
+mod segments;
+mod spaces;
 
-const HOST: u8 = 0x40; // the host raises this one by MSI
-const PEER: u8 = 0x41;
-const FLUSH: u8 = 0x42;
-const ALARM: u8 = 0x43;
-const LEAVE: u8 = 0x80;
-const NMI: u64 = 2;
+use crate::{Extra, Pte, Regs, pte, trap};
+use carrick_arch::*;
+use carrick_wire::{
+    BootRecord, MAX_CPUS,
+    x86::{DOORBELL_PORT, HALT_PORT, StealTime},
+};
+use core::{
+    arch::{asm, global_asm},
+    mem::offset_of,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+};
+use interrupts::{mask, unmask};
+use segments::{TaskState, USER_CODE, USER_DATA};
+use spaces::Active;
+pub use spaces::{Flushing, Root};
 
-// One 16-byte stub per vector pushes a zero error code where the CPU doesn't
-// push one, then the vector. The CPU aligned the stack to 16 beforehand.
+/// This CPU, as [`Arch`] sees it.
+pub struct X86;
+
+/// The kernel sees guest address `n` at `DIRECT + n`.
+const DIRECT: u64 = 0xffff_8000_0000_0000;
+fn window(at: Gpa) -> NonNull<u8> {
+    debug_assert!(at.0 < 512 << 30, "outside the window");
+    NonNull::new((DIRECT + at.0) as *mut u8).expect("the window isn't at zero")
+}
+
+/// What this CPU's entry code and other CPUs need to find. GS is its address.
+#[repr(C, align(128))]
+struct Cpu {
+    head: CpuHead,
+    /// While a program runs: where its registers go, and the kernel stack to return on.
+    regs: AtomicU64,
+    kernel_sp: AtomicU64,
+    /// For two instructions, on the way in.
+    program_sp: AtomicU64,
+    /// The top of its trap stack.
+    trap_stack: u64,
+    tss: TaskState,
+    active: Active,
+    steal: StealTime,
+}
+static CPUS: [Cpu; MAX_CPUS] = {
+    const fn cpu(id: usize) -> Cpu {
+        let trap_stack = (STACKS + id * SLOT + TRAP_STACK_END) as u64;
+        Cpu {
+            head: CpuHead::new(CpuId(id as u32)),
+            regs: AtomicU64::new(0),
+            kernel_sp: AtomicU64::new(0),
+            program_sp: AtomicU64::new(0),
+            trap_stack,
+            tss: TaskState::new(trap_stack),
+            active: Active::new(),
+            steal: StealTime::zeroed(),
+        }
+    }
+    let mut all = [const { cpu(0) }; MAX_CPUS];
+    let mut id = 1;
+    while id < MAX_CPUS {
+        all[id] = cpu(id);
+        id += 1;
+    }
+    all
+};
+fn here() -> &'static Cpu {
+    let mine: *const Cpu;
+    // SAFETY: `boot` set it to this CPU's entry before anything else, and every way into the kernel
+    // sets it again.
+    unsafe {
+        asm!("rdgsbase {}", out(reg) mine, options(nomem, nostack, preserves_flags));
+        &*mine
+    }
+}
+
+/// Kernel stacks have an area to themselves. Each place is half empty, so that whoever runs off the
+/// lower end of a stack faults, and doesn't reach the next one with one long step. The first
+/// [`MAX_CPUS`] places are the CPUs' own.
+const STACKS: usize = 0xffff_8080_0000_0000;
+const SLOT: usize = 2 * KernelStack::LEN;
+/// As `map.s` lays out a CPU's place.
+const TRAP_STACK_END: usize = 3 * PAGE;
+/// How many places one table of the last level covers, and how many there are.
+const PLACES: usize = 512 * PAGE / SLOT;
+const ALL_PLACES: usize = 512 * PLACES;
+
+/// The bits of the flags register that a program can set for itself: the six conditions, single
+/// steps, the direction of string instructions, a nested task, alignment checks and the test for
+/// CPUID. The rest say which level may use ports and whether interrupts come. They never come from
+/// here.
+const USER_FLAGS: u64 = 1 << 21 | 1 << 18 | 1 << 14 | 1 << 11 | 1 << 10 | 1 << 8 | 0xd5;
+const INTERRUPTS: u64 = 1 << 9;
+const ALWAYS_SET: u64 = 1 << 1;
+
+/// What `enter_user_asm` returns.
+#[repr(C)]
+struct Stopped {
+    /// The number of an exception or interrupt, or [`trap::SYSCALL`].
+    cause: u64,
+    error: u64,
+}
+const REFUSED: u64 = 1 << 32;
+
 global_asm!(
-    ".balign 16",
-    "stubs:",
-    ".set v, 0",
-    ".rept 256",
-    ".balign 16",
-    ".if !((v == 8) || (v >= 10 && v <= 14) || (v == 17) || (v == 21))",
-    "push 0",
-    ".endif",
-    "push v",
-    "jmp trap",
-    ".set v, v + 1",
-    ".endr",
-    "trap:",
-    "push rax; push rcx; push rdx; push rsi; push rdi",
-    "push r8; push r9; push r10; push r11",
-    "mov rdi, rsp",
-    "call {on_trap}",
-    "pop r11; pop r10; pop r9; pop r8",
-    "pop rdi; pop rsi; pop rdx; pop rcx; pop rax",
-    "add rsp, 16",
-    "iretq",
-    // enter_user(rdi = slot, rsi = user stack, rdx = &tss.rsp0, rcx = entry)
-    "enter_user_asm:",
-    "push rbx; push rbp; push r12; push r13; push r14; push r15",
-    "sub rsp, 8", // the CPU aligns to 16 before it pushes a frame
-    "mov [rdx], rsp",
-    "push 0x1b; push rsi; push 0x202; push 0x23; push rcx",
-    "iretq",
-    // `int LEAVE` from user mode: the CPU is back on the saved kernel stack.
-    "leave:",
-    "add rsp, 48",
-    "sti",
-    "pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx",
-    "ret",
-    on_trap = sym on_trap,
+    include_str!("cpu/entry.s"),
+    CPU_STACKS = const STACKS,
+    SLOT = const SLOT,
+    SLOT_SHIFT = const SLOT.trailing_zeros(),
+    CPU_REGS = const offset_of!(Cpu, regs),
+    CPU_KERNEL_SP = const offset_of!(Cpu, kernel_sp),
+    CPU_PROGRAM_SP = const offset_of!(Cpu, program_sp),
+    CPU_TRAP_STACK = const offset_of!(Cpu, trap_stack),
+    REGS_RSP = const offset_of!(Regs, rsp),
+    REGS_RIP = const offset_of!(Regs, rip),
+    REGS_RFLAGS = const offset_of!(Regs, rflags),
+    USER_CODE = const USER_CODE,
+    USER_DATA = const USER_DATA,
+    SYSCALL = const trap::SYSCALL,
+    REFUSED = const REFUSED,
+    boot = sym boot,
+    on_kernel_trap = sym on_kernel_trap,
+);
+/// A block or page of the kernel's. It stays cached when the space changes, it is never executed
+/// unless it says so, and the CPU has nothing to write back to it.
+const GLOBAL: u64 = 1 << 8;
+const BLOCK: u64 = 1 << 7;
+const KERNEL: u64 =
+    pte::PRESENT | pte::WRITE | pte::ACCESSED | pte::DIRTY | GLOBAL | pte::NO_EXECUTE;
+global_asm!(
+    include_str!("cpu/map.s"),
+    DIRECT = const DIRECT,
+    RAM = const crate::RAM,
+    CODE_BLOCKS = const crate::CODE_BLOCKS,
+    TABLE = const pte::PRESENT | pte::WRITE | pte::ACCESSED,
+    DATA_BLOCK = const KERNEL | BLOCK,
+    CODE_BLOCK = const (KERNEL | BLOCK) & !(pte::WRITE | pte::NO_EXECUTE),
+    STACK_PAGE = const KERNEL,
 );
 unsafe extern "C" {
-    static stubs: u8;
-    static leave: u8;
-    fn enter_user_asm(c: &Slot, stack: u64, rsp0: *mut u64, entry: u64);
+    static recovery: u8;
+    static recovery_end: u8;
+    static kernel_root: [AtomicU64; 512];
+    static stacks_2: [AtomicU64; 512];
+    fn enter_user_asm(regs: *mut Regs, flags: u64) -> Stopped;
+    fn switch_asm(from: *mut SavedSp, to: SavedSp);
+    fn thread_start();
+    fn copy_user_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
+    fn user_load_asm(at: u64) -> u64;
+    fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
+}
+unsafe extern "Rust" {
+    /// The kernel. Every CPU calls it at once, on a stack of its own, with interrupts on.
+    fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> !;
 }
 
-#[repr(C)]
-struct Frame {
-    saved: [u64; 9],
-    vector: u64,
-    code: u64,
-    rip: u64,
-}
-
-extern "C" fn on_trap(frame: &Frame) {
-    let kind = match frame.vector as u8 {
-        HOST => Irq::Host,
-        PEER => Irq::Peer,
-        FLUSH => Irq::Flush,
-        ALARM => Irq::Alarm,
-        _ if frame.vector == NMI => return on_irq(Irq::Flush),
-        0xff => return, // spurious: no end-of-interrupt
-        _ => {
-            let address: u64;
-            // SAFETY: reads the fault address.
-            unsafe { asm!("mov {}, cr2", out(reg) address) };
-            let address = if frame.vector == 14 { address } else { 0 };
-            return on_fault(frame.vector, frame.code, frame.rip, address);
-        }
+fn read_msr(register: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: only this crate's fixed registers, and reading them has no side effect.
+    unsafe {
+        asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nomem, nostack))
     };
-    on_irq(kind);
-    wrmsr(0x80b, 0); // x2APIC end of interrupt
-}
-
-#[repr(C, align(16))]
-struct Tables {
-    gdt: [u64; 7],
-    _pad: u64,
-    /// The TSS starts 4 bytes in, so `rsp0` (TSS offset 4) is aligned.
-    tss: [u64; 14],
-}
-static mut CPUS: [Tables; MAX_CPUS] = [const { Tables { gdt: [0; 7], _pad: 0, tss: [0; 14] } }; MAX_CPUS];
-static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
-
-fn wrmsr(msr: u32, value: u64) {
-    // SAFETY: only this file's fixed MSRs.
-    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32) }
-}
-fn rdmsr(msr: u32) -> u64 {
-    let (low, high): (u32, u32);
-    // SAFETY: only this file's fixed MSRs.
-    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high) };
     (high as u64) << 32 | low as u64
 }
+fn write_msr(register: u32, value: u64) {
+    let (low, high) = (value as u32, (value >> 32) as u32);
+    // SAFETY: only this crate's fixed registers, with values it owns.
+    unsafe { asm!("wrmsr", in("ecx") register, in("eax") low, in("edx") high, options(nostack)) }
+}
 
-/// The host starts each CPU in long mode with GS at its slot.
-pub fn init(c: &'static Slot) {
-    // SAFETY: each CPU writes its own tables; all write the same IDT bytes.
+extern "C" fn boot(record: Gpa, id: u32) -> ! {
+    static READY: AtomicBool = AtomicBool::new(false);
+    let cpu = &CPUS[id as usize];
+    if id == 0 {
+        segments::init_gates();
+        READY.store(true, Release);
+    }
+    while !READY.load(Acquire) {
+        core::hint::spin_loop();
+    }
+    segments::load(id as usize, &cpu.tss);
+    // SAFETY: no kernel code uses GS for anything else. XCR0 gets the three parts that `Extra` has.
     unsafe {
-        let t = &raw mut CPUS[c.id as usize];
-        let tss = &raw mut (*t).tss as u64 + 4;
-        (*t).gdt = [
-            0,
-            0x00af_9b00_0000_ffff, // 0x08 kernel code
-            0x00cf_9300_0000_ffff, // 0x10 kernel data
-            0x00cf_f300_0000_ffff, // 0x18 user data
-            0x00af_fb00_0000_ffff, // 0x20 user code
-            0x67 | (tss & 0xff_ffff) << 16 | 0x89 << 40 | (tss >> 24 & 0xff) << 56,
-            tss >> 32,
-        ];
-        *((tss + 0x66) as *mut u16) = 0x68; // no I/O bitmap
-        for v in 0..256 {
-            let at = if v == LEAVE as u64 { &raw const leave as u64 } else { &raw const stubs as u64 + v * 16 };
-            let dpl = if v == LEAVE as u64 { 3 } else { 0 };
-            IDT[v as usize] =
-                [at & 0xffff | 0x08 << 16 | (0x8e | dpl << 5) << 40 | (at >> 16 & 0xffff) << 48, at >> 32];
+        asm!("wrgsbase {}", in(reg) cpu);
+        asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
+    }
+    // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
+    let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    crash::init(record);
+    spaces::init(record);
+    interrupts::init();
+    unmask();
+    // SAFETY: this is the call it was declared for.
+    unsafe { kernel_main(record, CpuId(id)) }
+}
+
+/// What `kernel_trap` pushed, on top of what the CPU did.
+#[repr(C)]
+struct Interrupted {
+    saved: [u64; 9],
+    cause: u64,
+    error: u64,
+    rip: u64,
+    code: u64,
+    flags: u64,
+    sp: u64,
+    stack: u64,
+}
+extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
+    const FIRST_INTERRUPT: u64 = 32;
+    if frame.cause >= FIRST_INTERRUPT {
+        return interrupts::on_interrupt(frame.cause);
+    }
+    let address = fault_address();
+    // Only a program's own page may be missing.
+    if frame.cause == trap::PAGE_FAULT && address < UserVa::END {
+        let (start, end) = (&raw const recovery, &raw const recovery_end);
+        let len = (end as usize - start as usize) / size_of::<[u64; 2]>();
+        // SAFETY: the assembler wrote the table, and nothing changes it.
+        let table = unsafe { core::slice::from_raw_parts(start.cast::<[u64; 2]>(), len) };
+        if let Some(row) = table.iter().find(|row| row[0] == frame.rip) {
+            frame.rip = row[1];
+            return;
         }
-        let gdtr = [(6 * 8 + 7) << 48, &raw const (*t).gdt as u64];
-        let idtr = [0xfff << 48, &raw const IDT as u64];
-        asm!("lgdt [{}]", "lidt [{}]", "ltr {:x}",
-            in(reg) (&raw const gdtr as u64) + 6, in(reg) (&raw const idtr as u64) + 6, in(reg) 0x28);
     }
-    wrmsr(0x1b, rdmsr(0x1b) | 0xc00); // x2APIC on
-    wrmsr(0x80f, 0x1ff);
-    wrmsr(0x808, 0);
-    wrmsr(0x832, 1 << 18 | ALARM as u64); // timer: TSC deadline mode
-    wrmsr(0x4b56_4d03, &raw const c.steal as u64 | 1); // KVM's steal-time record
-    irqs_on();
+    // What lands on a trap stack may have come between two instructions that change GS, but the
+    // stack says whose it is.
+    let place = (&raw const *frame as usize).wrapping_sub(STACKS);
+    let cpu = match CPUS.get(place / SLOT) {
+        Some(cpu) if place % SLOT < TRAP_STACK_END => cpu,
+        _ => here(),
+    };
+    let overflow = matches!(frame.cause, trap::PAGE_FAULT | trap::DOUBLE_FAULT)
+        && (address as usize).wrapping_sub(STACKS) < ALL_PLACES * SLOT;
+    let why = if overflow {
+        "a kernel stack overflowed"
+    } else {
+        "a fault in the kernel"
+    };
+    let cause = frame.cause << 32 | frame.error;
+    crash::write(
+        cpu.head.id,
+        [frame.rip, frame.sp, rbp, cause, address],
+        why,
+    );
+    X86::halt(HaltCode::FATAL)
+}
+fn fault_address() -> u64 {
+    let address: u64;
+    // SAFETY: reads CR2.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+    address
 }
 
-pub fn me() -> &'static Slot {
-    let id: u64;
-    // SAFETY: GS is this CPU's slot, whose first word is its id.
-    unsafe { asm!("mov {}, gs:[0]", out(reg) id, options(nostack, pure, readonly)) };
-    &crate::shared().cpu[id as usize]
-}
-pub fn now() -> u64 {
-    let (low, high): (u32, u32);
-    // SAFETY: LFENCE keeps the read from moving before earlier loads.
-    unsafe { asm!("lfence; rdtsc", out("eax") low, out("edx") high, options(nostack)) };
-    (high as u64) << 32 | low as u64
-}
-pub fn irqs_on() {
-    // SAFETY: the IDT is live. The NOP ends STI's one-instruction shadow.
-    unsafe { asm!("sti; nop") }
-}
-pub fn irqs_off() {
-    // SAFETY: always allowed in kernel mode.
-    unsafe { asm!("cli") }
-}
-/// Idle only if `nothing` is still true with interrupts off. STI takes effect
-/// after the next instruction, so no interrupt fits between it and HLT.
-pub fn idle_while(c: &Slot, nothing: impl Fn() -> bool, broken: bool) {
-    if !broken {
-        irqs_off();
+// SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the
+// argument for flushes.
+unsafe impl Arch for X86 {
+    type Regs = Regs;
+    type Extra = Extra;
+    type Pte = Pte;
+    type Root = Root;
+    type Flush = Flushing;
+
+    fn enter_user(regs: &mut Regs) -> Trap {
+        // The way back to a program can't fault, so an address that would make it is caught here.
+        // The program sees what a jump there gives it.
+        if UserVa::new(regs.rip).is_none() {
+            return Trap::Fault(UserFault::OutOfReach {
+                va: regs.rip,
+                access: Access::Execute,
+            });
+        }
+        mask();
+        if here().head.pending.load(SeqCst) != 0 {
+            unmask();
+            return Trap::Pending;
+        }
+        let flags = regs.rflags & USER_FLAGS | INTERRUPTS | ALWAYS_SET;
+        // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
+        let Stopped { cause, error } = unsafe { enter_user_asm(regs, flags) };
+        regs.rflags &= USER_FLAGS;
+        // Another fault, in a copy, would change it.
+        let address = fault_address();
+        const INTERRUPTS: core::ops::Range<u64> = 32..256;
+        if INTERRUPTS.contains(&cause) {
+            interrupts::on_interrupt(cause);
+            unmask();
+            return Trap::Pending;
+        }
+        unmask();
+        trap::from_user(cause, error, address).unwrap_or_else(|| {
+            let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
+            crash::write(here().head.id, site, "a program broke the machine");
+            Self::halt(HaltCode::FATAL)
+        })
     }
-    if nothing() {
-        c.idle_since.store(now(), SeqCst);
-        // SAFETY: an interrupt ends HLT.
-        unsafe { if broken { asm!("hlt") } else { asm!("sti; hlt") } }
-        c.idle_since.store(0, SeqCst);
+    fn save_extra(out: &mut Extra) {
+        // SAFETY: writes the 832 bytes of the vector state, which are aligned. The kernel's own code
+        // never uses it. No interrupt sees the program's GS.
+        unsafe {
+            asm!("xsave64 [{}]", in(reg) out, in("eax") Extra::PARTS as u32, in("edx") 0);
+            asm!("rdfsbase {}", out(reg) out.fs_base);
+            asm!("cli; swapgs; rdgsbase {}; swapgs; sti", out(reg) out.gs_base);
+        }
     }
-    irqs_on();
-}
-pub fn host(code: u64) {
-    // SAFETY: port 0x10 leaves for the host's CPU thread.
-    unsafe { asm!("out 0x10, eax", in("eax") code as u32) }
-}
-pub fn kernel_bell() {
-    // SAFETY: port 0x20 is an ioeventfd: the hypervisor signals it itself.
-    unsafe { asm!("out 0x20, eax", in("eax") 0) }
-}
-/// An exit the hypervisor finishes without its userspace.
-pub fn kernel_exit() {
-    core::arch::x86_64::__cpuid(0);
-}
-/// One write reaches any set of the first 16 CPUs (x2APIC logical cluster 0).
-pub fn interrupt(mask: u64, kind: Irq) {
-    wrmsr(0x830, mask << 32 | 1 << 11 | vector(kind));
-}
-pub fn nmi(mask: u64) {
-    wrmsr(0x830, mask << 32 | 1 << 11 | 0b100 << 8);
-}
-fn vector(kind: Irq) -> u64 {
-    match kind {
-        Irq::Host => HOST as u64,
-        Irq::Peer => PEER as u64,
-        Irq::Flush => FLUSH as u64,
-        Irq::Alarm => ALARM as u64,
+    fn load_extra(from: &Extra) {
+        // The CPU refuses an address that isn't canonical.
+        let canonical = |base: u64| (base as i64) << 16 >> 16;
+        // SAFETY: `Extra` holds only what the CPU can load, and is aligned. The kernel's own code
+        // never uses any of it. No interrupt sees the program's GS.
+        unsafe {
+            asm!("xrstor64 [{}]", in(reg) from, in("eax") Extra::PARTS as u32, in("edx") 0);
+            asm!("wrfsbase {}", in(reg) canonical(from.fs_base));
+            asm!("cli; swapgs; wrgsbase {}; swapgs; sti", in(reg) canonical(from.gs_base));
+        }
     }
-}
-pub fn set_alarm(due: u64) {
-    wrmsr(0x6e0, due);
-}
-pub fn flush_local(address: u64) {
-    // SAFETY: only drops a cached translation.
-    unsafe { asm!("invlpg [{}]", in(reg) address) }
-}
-/// Has the host parked this CPU's thread? If so, ask KVM to flush it before it
-/// runs again. Either answer is final: KVM swaps the word as it resumes the CPU.
-pub fn parked(c: &Slot, mark: bool) -> bool {
-    let word = &c.steal.0[4];
-    match word.load(SeqCst) {
-        1 if mark => word.compare_exchange(1, 3, SeqCst, SeqCst).is_ok(),
-        state => state & 1 != 0,
+
+    unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
+        // SAFETY: the caller's promise.
+        unsafe { switch_asm(from, to) }
     }
-}
-pub fn flush_everywhere(_: u64) {}
-pub fn map_page(entry: &AtomicU64, frame: u64) {
-    entry.store(frame | 0x67, SeqCst); // present, write, user, accessed, dirty
-}
-pub fn facts() -> [u64; 0] {
-    []
-}
-pub fn table(pa: u64) -> u64 {
-    pa | 7
-}
-pub fn private_page(pa: u64) -> u64 {
-    pa | 0x63 // not global
-}
-/// Without process-context ids, which this machine doesn't offer, every switch
-/// drops all translations that aren't global.
-pub fn switch_space(root: u64, _id: u64) {
-    let top = if root == TABLES { TABLES + 0x10_0000 } else { root + 0x4000 };
-    // SAFETY: every root maps the kernel alike.
-    unsafe { asm!("mov cr3, {}", in(reg) top) }
-}
-pub fn flush_ids(_: u64) {}
-pub fn map_code(entry: &AtomicU64, frame: u64) {
-    entry.store(frame | 0x61, SeqCst); // read-only, executable
-}
-pub fn publish_code(_: u64) {} // caches are coherent with stores
-pub fn publish_all_code() {}
-pub fn forget_fetched_code() {
-    core::arch::x86_64::__cpuid(0); // serializes
-}
-pub fn enter_user(c: &Slot) {
-    let stack = STACKS + c.id * STACK_SIZE + STACK_SIZE / 2 - 8;
-    // SAFETY: rsp0 is this CPU's own; returns when user code runs `int LEAVE`.
-    unsafe {
-        let rsp0 = (&raw mut CPUS[c.id as usize].tss).cast::<u64>().add(1);
-        enter_user_asm(c, stack, rsp0, crate::user_main as *const () as u64);
+    fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp {
+        // r15, r14, r13, r12, rbp, rbx and the return address, as `switch_asm` pops them, then the
+        // zero that `thread_start` wants.
+        let start = thread_start as *const () as usize;
+        let saved = [0, 0, 0, arg, 0, entry as usize, start, 0];
+        // SAFETY: the top of a stack that nobody is on.
+        unsafe {
+            let top = s.lowest().as_ptr().add(KernelStack::LEN);
+            let top = top.cast::<[usize; 8]>().sub(1);
+            top.write(saved);
+            SavedSp(top as usize)
+        }
     }
-}
-pub fn leave_user() -> ! {
-    // SAFETY: the one gate user mode may call; never returns here.
-    unsafe { asm!("int 0x80", options(noreturn)) }
+    const STACKS: usize = ALL_PLACES - MAX_CPUS;
+    unsafe fn map_stack(
+        place: usize,
+        pages: [Frame; KernelStack::PAGES],
+        table: Frame,
+    ) -> (KernelStack, Option<Frame>) {
+        assert!(
+            place < Self::STACKS,
+            "there is no room for so many kernel stacks"
+        );
+        let place = place + MAX_CPUS;
+        // SAFETY: the assembler made it, and all its uses are atomic.
+        let entry = unsafe { &stacks_2[place / PLACES] };
+        let (table, spare) = match entry.load(Acquire) {
+            0 => {
+                let new = table.start().0 | pte::PRESENT | pte::WRITE | pte::ACCESSED;
+                entry.store(new, Release);
+                (table, None)
+            }
+            there => (Frame(there / PAGE as u64), Some(table)),
+        };
+        // SAFETY: a table is one frame of entries, and all its uses are atomic.
+        let entries = unsafe { window(table.start()).cast::<[AtomicU64; 512]>().as_ref() };
+        let first = place % PLACES * (SLOT / PAGE) + KernelStack::PAGES;
+        for (entry, page) in entries[first..].iter().zip(pages) {
+            entry.store(page.start().0 | KERNEL, Release);
+        }
+        let lowest = STACKS + place * SLOT + (SLOT - KernelStack::LEN);
+        let lowest = NonNull::new(lowest as *mut u8).expect("the area isn't at zero");
+        // SAFETY: mapped just now, out of frames that are nobody else's.
+        (unsafe { KernelStack::new(lowest) }, spare)
+    }
+
+    unsafe fn new_root(table: Frame) -> Root {
+        // SAFETY: the caller's promise about `table`. The kernel's first table never changes.
+        unsafe { Root::new(table) }
+    }
+    unsafe fn activate(root: &Root) {
+        spaces::activate(root)
+    }
+    fn activate_kernel() {
+        spaces::activate_kernel()
+    }
+    fn flush(root: &Root, range: VaRange) -> Flushing {
+        spaces::flush(root, range)
+    }
+    fn publish_code(_: Frame) {
+        // This CPU's caches follow its stores, and so do the other CPUs'.
+    }
+    fn window(frame: Frame) -> NonNull<u8> {
+        window(frame.start())
+    }
+
+    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_user_asm(to, from, len) }
+    }
+    fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
+        // SAFETY: a program's address, which can't be the kernel's. A refusal comes back.
+        let was = unsafe {
+            match op {
+                UserOp::Load => user_load_asm(at.get()),
+                UserOp::CompareAndSwap { old, new } => user_swap_asm(at.get(), old, new),
+            }
+        };
+        if was == REFUSED {
+            Err(Refused)
+        } else {
+            Ok(was as u32)
+        }
+    }
+
+    fn cpu() -> &'static CpuHead {
+        &here().head
+    }
+    fn now() -> Ticks {
+        Ticks(interrupts::now())
+    }
+    fn alarm(at: Option<Ticks>) {
+        interrupts::set_alarm(at.map(|at| at.0))
+    }
+    fn idle() {
+        interrupts::idle()
+    }
+    fn wake(cpu: CpuId) {
+        // Whoever made it non-zero has sent an interrupt, or is that CPU itself.
+        let to = &CPUS[cpu.0 as usize].head.pending;
+        if to.fetch_or(CpuHead::WAKE, SeqCst) == 0 {
+            interrupts::wake(cpu);
+        }
+    }
+    fn doorbell() {
+        // SAFETY: leaves for the host, which comes back past the OUT. The CPU finishes every store
+        // before it.
+        unsafe { asm!("out {}, al", const DOORBELL_PORT, in("al") 0u8) }
+    }
+    fn halt(code: HaltCode) -> ! {
+        loop {
+            // SAFETY: leaves for the host, which doesn't come back.
+            unsafe { asm!("out {}, eax", const HALT_PORT, in("eax") code.0) }
+        }
+    }
 }
