@@ -1,0 +1,1358 @@
+//! Builds, traces, runs, and sorts `conformance-probes/` programs from `origin/main` by the
+//! earliest slice in `docs/design/DESIGN.md` and `docs/design/SLICES.md` that has all their calls.
+//!
+//! Linux-only. Writes structured JSON data and renders `docs/design/linux-tests.md` from that data.
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("sort_probes runs on Linux only");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux::main();
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use serde::{Deserialize, Serialize};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        env, fs,
+        io::Write,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+    const STRACE_TIMEOUT: Duration = Duration::from_secs(20);
+    const BUILD_BATCH: usize = 64;
+
+    /// Startup calls made by static musl + Rust `std` on every probe (verified on `clockgetres`).
+    const BASELINE_CALLS: &[&str] = &[
+        "arch_prctl",
+        "brk",
+        "execve",
+        "exit",
+        "exit_group",
+        "mmap",
+        "mprotect",
+        "munmap",
+        "poll",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "set_tid_address",
+        "sigaltstack",
+        "write",
+    ];
+
+    /// Old-carrick internals judged by what they actually do (never name alone).
+    const CARRICK_INTERNALS: &[&str] = &["carrierwindowaccess"];
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct DynamicResult {
+        exit_codes: Vec<i32>,
+        repeatable: bool,
+        diff_lines: Vec<String>,
+        lines: usize,
+        sample_err: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct ProbeRow {
+        name: String,
+        build_ok: bool,
+        build_err: String,
+        calls: BTreeMap<String, u64>,
+        extra_calls: Vec<String>,
+        slice: String,
+        slice_reasons: Vec<String>,
+        repeatable: bool,
+        exit_codes: Vec<i32>,
+        diff_lines: Vec<String>,
+        dynamic_run: Option<DynamicResult>,
+        needs: Vec<String>,
+        action: String,
+        reason: String,
+        arm_only: bool,
+        has_arm_code: bool,
+        lines: usize,
+        output_digest: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Report {
+        arch: String,
+        target: String,
+        dynamic_target: String,
+        runs_per_probe: usize,
+        baseline_calls: Vec<String>,
+        probes: Vec<ProbeRow>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct TraceInfo {
+        counts: BTreeMap<String, u64>,
+        clone_flags: Vec<String>,
+        kill_sigs: Vec<String>,
+        prctl_ops: Vec<String>,
+        socket_domains: Vec<String>,
+        fcntl_cmds: Vec<String>,
+        ioctl_cmds: Vec<String>,
+        open_writes: bool,
+        needs_proc: bool,
+        needs_sys: bool,
+        needs_dev_pty: bool,
+        needs_net_inet: bool,
+        timed_out: bool,
+    }
+
+    impl TraceInfo {
+        fn empty() -> Self {
+            TraceInfo {
+                counts: BTreeMap::new(),
+                clone_flags: Vec::new(),
+                kill_sigs: Vec::new(),
+                prctl_ops: Vec::new(),
+                socket_domains: Vec::new(),
+                fcntl_cmds: Vec::new(),
+                ioctl_cmds: Vec::new(),
+                open_writes: false,
+                needs_proc: false,
+                needs_sys: false,
+                needs_dev_pty: false,
+                needs_net_inet: false,
+                timed_out: false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RunOut {
+        code: i32,
+        stdout: String,
+        stderr: String,
+    }
+
+    struct Args {
+        probes_dir: PathBuf,
+        data_path: PathBuf,
+        markdown_path: PathBuf,
+        target: String,
+        dynamic_target: String,
+        only: Option<BTreeSet<String>>,
+        runs: usize,
+        render_only: bool,
+    }
+
+    fn default_targets() -> (&'static str, &'static str) {
+        match env::consts::ARCH {
+            "x86_64" => ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"),
+            "aarch64" => ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"),
+            other => panic!("unsupported arch {other}"),
+        }
+    }
+
+    fn parse_args() -> Args {
+        let (def_target, def_dyn) = default_targets();
+        let mut probes_dir = PathBuf::from("conformance-probes");
+        let mut data_path = PathBuf::from("crates/carrick-ladder/native/linux-tests.json");
+        let mut markdown_path = PathBuf::from("docs/design/linux-tests.md");
+        let mut target = def_target.to_owned();
+        let mut dynamic_target = def_dyn.to_owned();
+        let mut only = None;
+        let mut runs = 20usize;
+        let mut render_only = false;
+
+        let mut it = env::args().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--probes" => probes_dir = PathBuf::from(it.next().expect("--probes value")),
+                "--data" => data_path = PathBuf::from(it.next().expect("--data value")),
+                "--markdown" => markdown_path = PathBuf::from(it.next().expect("--markdown value")),
+                "--target" => target = it.next().expect("--target value"),
+                "--dynamic-target" => dynamic_target = it.next().expect("--dynamic-target value"),
+                "--only" => {
+                    let list = it.next().expect("--only value");
+                    only = Some(list.split(',').map(|s| s.trim().to_owned()).collect());
+                }
+                "--runs" => {
+                    runs = it
+                        .next()
+                        .expect("--runs value")
+                        .parse()
+                        .expect("usize runs")
+                }
+                "--render-only" => render_only = true,
+                other => panic!("unknown arg: {other}"),
+            }
+        }
+        Args {
+            probes_dir,
+            data_path,
+            markdown_path,
+            target,
+            dynamic_target,
+            only,
+            runs,
+            render_only,
+        }
+    }
+
+    pub fn main() {
+        let args = parse_args();
+        if args.render_only {
+            let text = fs::read_to_string(&args.data_path).expect("read data JSON");
+            let report: Report = serde_json::from_str(&text).expect("parse data JSON");
+            render_markdown(&report, &args.markdown_path);
+            print_summary(&report);
+            return;
+        }
+
+        let bin_src_dir = args.probes_dir.join("src/bin");
+        let mut names: Vec<String> = fs::read_dir(&bin_src_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", bin_src_dir.display()))
+            .filter_map(|e| {
+                let p = e.ok()?.path();
+                if p.extension()? == "rs" {
+                    Some(p.file_stem()?.to_str()?.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        if let Some(only) = &args.only {
+            names.retain(|n| only.contains(n));
+        }
+
+        eprintln!(
+            "Found {} probes; building with {}",
+            names.len(),
+            args.target
+        );
+        let build_errs = build_all(&args.probes_dir, &args.target, &names);
+        let musl_bin_dir = args
+            .probes_dir
+            .join("target")
+            .join(&args.target)
+            .join("release");
+
+        let vdso_names: Vec<String> = names
+            .iter()
+            .filter(|n| {
+                let src =
+                    fs::read_to_string(bin_src_dir.join(format!("{n}.rs"))).unwrap_or_default();
+                let low = src.to_ascii_lowercase();
+                low.contains("vdso") || low.contains("at_sysinfo_ehdr")
+            })
+            .cloned()
+            .collect();
+        let dyn_errs = if !vdso_names.is_empty() {
+            eprintln!(
+                "Building {} vDSO-referencing probes with {}",
+                vdso_names.len(),
+                args.dynamic_target
+            );
+            build_all(&args.probes_dir, &args.dynamic_target, &vdso_names)
+        } else {
+            BTreeMap::new()
+        };
+        let dyn_bin_dir = args
+            .probes_dir
+            .join("target")
+            .join(&args.dynamic_target)
+            .join("release");
+        let vdso_set: BTreeSet<String> = vdso_names.into_iter().collect();
+
+        let total = names.len();
+        let mut rows = Vec::with_capacity(total);
+        let names_arc = Arc::new(names);
+        let workers = 4.min(total.max(1));
+        let next_idx = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let names = names_arc.clone();
+            let next_idx = next_idx.clone();
+            let musl_bin_dir = musl_bin_dir.clone();
+            let dyn_bin_dir = dyn_bin_dir.clone();
+            let bin_src_dir = bin_src_dir.clone();
+            let build_errs = build_errs.clone();
+            let dyn_errs = dyn_errs.clone();
+            let vdso_set = vdso_set.clone();
+            let runs = args.runs;
+            handles.push(thread::spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
+                    if i >= names.len() {
+                        break;
+                    }
+                    let name = &names[i];
+                    let row = evaluate_probe(
+                        name,
+                        &bin_src_dir,
+                        &musl_bin_dir,
+                        &dyn_bin_dir,
+                        build_errs.get(name).map(String::as_str),
+                        dyn_errs.get(name).map(String::as_str),
+                        vdso_set.contains(name),
+                        runs,
+                    );
+                    eprintln!(
+                        "[{:3}/{total}] {:32} slice={:<13} act={:<6} rep={} rc={:?}",
+                        i + 1,
+                        row.name,
+                        row.slice,
+                        row.action,
+                        row.repeatable,
+                        row.exit_codes
+                    );
+                    local.push(row);
+                }
+                local
+            }));
+        }
+        for h in handles {
+            rows.extend(h.join().expect("worker panicked"));
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        mark_duplicates(&mut rows);
+
+        let report = Report {
+            arch: env::consts::ARCH.to_owned(),
+            target: args.target,
+            dynamic_target: args.dynamic_target,
+            runs_per_probe: args.runs,
+            baseline_calls: BASELINE_CALLS.iter().map(|s| (*s).to_owned()).collect(),
+            probes: rows,
+        };
+        if let Some(parent) = args.data_path.parent() {
+            fs::create_dir_all(parent).expect("create data parent dir");
+        }
+        let json = serde_json::to_string_pretty(&report).expect("serialize report");
+        fs::write(&args.data_path, format!("{json}\n")).expect("write data JSON");
+        render_markdown(&report, &args.markdown_path);
+        print_summary(&report);
+    }
+
+    fn build_all(probes_dir: &Path, target: &str, names: &[String]) -> BTreeMap<String, String> {
+        let mut errs = BTreeMap::new();
+        let manifest = probes_dir.join("Cargo.toml");
+        for chunk in names.chunks(BUILD_BATCH) {
+            let mut cmd = Command::new("cargo");
+            cmd.args(["build", "--release", "--target", target, "--manifest-path"])
+                .arg(&manifest);
+            for n in chunk {
+                cmd.args(["--bin", n]);
+            }
+            let out = cmd.output().expect("run cargo build");
+            if out.status.success() {
+                continue;
+            }
+            for n in chunk {
+                let single = Command::new("cargo")
+                    .args(["build", "--release", "--target", target, "--manifest-path"])
+                    .arg(&manifest)
+                    .args(["--bin", n])
+                    .output()
+                    .expect("run single cargo build");
+                if !single.status.success() {
+                    let stderr = String::from_utf8_lossy(&single.stderr);
+                    let first = stderr
+                        .lines()
+                        .find(|l| l.contains("error"))
+                        .or_else(|| stderr.lines().next())
+                        .unwrap_or("build failed");
+                    errs.insert(n.clone(), first.trim().to_owned());
+                }
+            }
+        }
+        errs
+    }
+
+    fn unique_cwd(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("carrick-sort-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cwd");
+        dir
+    }
+
+    fn run_with_timeout(mut cmd: Command, timeout: Duration) -> RunOut {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return RunOut {
+                    code: -998,
+                    stdout: String::new(),
+                    stderr: format!("spawn failed: {e}"),
+                };
+            }
+        };
+        let mut stdout = child.stdout.take().expect("stdout pipe");
+        let mut stderr = child.stderr.take().expect("stderr pipe");
+        let t_out = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let t_err = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let start = Instant::now();
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break status.code().unwrap_or_else(|| {
+                        use std::os::unix::process::ExitStatusExt;
+                        -status.signal().unwrap_or(99)
+                    });
+                }
+                Ok(None) if start.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -999;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break -997,
+            }
+        };
+        RunOut {
+            code,
+            stdout: t_out.join().unwrap_or_default(),
+            stderr: t_err.join().unwrap_or_default(),
+        }
+    }
+
+    /// Runs `exe` inside its own user, mount (fresh `/tmp`), and network (`lo` up) namespace so
+    /// probes never collide over `/tmp` paths or TCP/UDP ports.
+    fn isolated_cmd(cwd: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["--user", "--map-root-user", "--mount", "--net", "sh", "-c"]);
+        if let Some(tf) = trace_file {
+            cmd.arg(
+                "mount -t tmpfs tmpfs /tmp && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
+            );
+            cmd.arg("sh").arg(tf).arg(exe);
+        } else {
+            cmd.arg("mount -t tmpfs tmpfs /tmp && ip link set lo up && exec \"$1\"");
+            cmd.arg("sh").arg(exe);
+        }
+        cmd.current_dir(cwd);
+        cmd
+    }
+
+    fn parse_strace(text: &str, timed_out: bool) -> TraceInfo {
+        let mut info = TraceInfo::empty();
+        info.timed_out = timed_out;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty()
+                || line.starts_with("---")
+                || line.starts_with("+++")
+                || line.starts_with('<')
+            {
+                continue;
+            }
+            let rest = if let Some((head, tail)) = line.split_once(char::is_whitespace) {
+                if head.chars().all(|c| c.is_ascii_digit()) {
+                    tail.trim_start()
+                } else {
+                    line
+                }
+            } else {
+                continue;
+            };
+            if rest.starts_with("---") || rest.starts_with("+++") || rest.starts_with('<') {
+                continue;
+            }
+            let Some((name, after)) = rest.split_once('(') else {
+                continue;
+            };
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            *info.counts.entry(name.to_owned()).or_insert(0) += 1;
+            let args = after.rsplit_once(')').map_or(after, |(a, _)| a);
+            match name {
+                "clone" | "clone3" => info.clone_flags.push(args.to_owned()),
+                "kill" | "tgkill" | "tkill" => info.kill_sigs.push(args.to_owned()),
+                "prctl" => info.prctl_ops.push(args.to_owned()),
+                "socket" | "socketpair" => {
+                    info.socket_domains.push(args.to_owned());
+                    if args.contains("AF_INET") || args.contains("AF_INET6") {
+                        info.needs_net_inet = true;
+                    }
+                }
+                "fcntl" => info.fcntl_cmds.push(args.to_owned()),
+                "ioctl" => info.ioctl_cmds.push(args.to_owned()),
+                "open" | "openat" | "openat2" => {
+                    let mut path = "";
+                    if let Some(q1) = args.find('"')
+                        && let Some(q2) = args[q1 + 1..].find('"')
+                    {
+                        path = &args[q1 + 1..q1 + 1 + q2];
+                        if path.starts_with("/proc") {
+                            info.needs_proc = true;
+                        }
+                        if path.starts_with("/sys") {
+                            info.needs_sys = true;
+                        }
+                        if path.starts_with("/dev/pt") {
+                            info.needs_dev_pty = true;
+                        }
+                    }
+                    let is_special_dev =
+                        matches!(path, "/dev/null" | "/dev/zero") || path.starts_with("/dev/pt");
+                    if !is_special_dev
+                        && (args.contains("O_WRONLY")
+                            || args.contains("O_RDWR")
+                            || args.contains("O_CREAT")
+                            || args.contains("O_TRUNC")
+                            || args.contains("O_APPEND"))
+                    {
+                        info.open_writes = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        info
+    }
+
+    fn run_many(exe: &Path, runs: usize) -> (bool, Vec<i32>, Vec<String>, usize, String, String) {
+        let seq = runs / 2;
+        let par = runs - seq;
+        let mut outs = Vec::with_capacity(runs);
+        for _ in 0..seq {
+            let cwd = unique_cwd("seq");
+            outs.push(run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT));
+            let _ = fs::remove_dir_all(&cwd);
+        }
+        let mut hs = Vec::new();
+        for _ in 0..par {
+            let exe = exe.to_path_buf();
+            hs.push(thread::spawn(move || {
+                let cwd = unique_cwd("par");
+                let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
+                let _ = fs::remove_dir_all(&cwd);
+                r
+            }));
+        }
+        for h in hs {
+            outs.push(h.join().expect("run thread panicked"));
+        }
+        let mut codes: Vec<i32> = outs.iter().map(|o| o.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let ref_lines: Vec<&str> = outs[0].stdout.lines().collect();
+        let mut diff = BTreeSet::new();
+        for o in &outs[1..] {
+            let cur: Vec<&str> = o.stdout.lines().collect();
+            if cur.len() != ref_lines.len() {
+                diff.insert("<line-count>".to_owned());
+            }
+            for (i, (a, b)) in ref_lines.iter().zip(cur.iter()).enumerate() {
+                if a != b {
+                    let key = a.split('=').next().unwrap_or("");
+                    if !key.is_empty() && a.contains('=') {
+                        diff.insert(key.to_owned());
+                    } else {
+                        diff.insert(format!("line{}", i + 1));
+                    }
+                }
+            }
+        }
+        let repeatable = diff.is_empty() && codes.len() == 1;
+        let sample_err = outs
+            .iter()
+            .find(|o| o.code != 0)
+            .map(|o| o.stderr.lines().next().unwrap_or("").trim().to_owned())
+            .unwrap_or_default();
+        let digest = carrick_ladder::native::sha256_hex(outs[0].stdout.as_bytes());
+        (
+            repeatable,
+            codes,
+            diff.into_iter().collect(),
+            ref_lines.len(),
+            sample_err,
+            digest,
+        )
+    }
+
+    fn slice_rank(s: &str) -> u8 {
+        match s {
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
+            "5" => 5,
+            "6" => 6,
+            "7" => 7,
+            "8" => 8,
+            "later" => 9,
+            "check by hand" => 10,
+            _ => 10,
+        }
+    }
+
+    fn bump(cur: &mut &'static str, reasons: &mut Vec<String>, target: &'static str, why: String) {
+        if slice_rank(target) > slice_rank(cur) {
+            *cur = target;
+        }
+        if slice_rank(target) >= 2 {
+            reasons.push(format!("{target}: {why}"));
+        }
+    }
+
+    /// Maps each traced syscall (and its arguments for staged calls) to the earliest slice in
+    /// `DESIGN.md §7` and `SLICES.md`. Ambiguous staged calls become `check by hand`.
+    fn classify_slice(info: &TraceInfo) -> (String, Vec<String>) {
+        let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
+        let mut slice = "1";
+        let mut reasons = Vec::new();
+
+        for (call, &count) in &info.counts {
+            match call.as_str() {
+                "execve" => {
+                    if count > 1 {
+                        bump(&mut slice, &mut reasons, "3", format!("execve x{count}"));
+                    }
+                }
+                "poll" | "ppoll" => {
+                    if count > 1 {
+                        bump(&mut slice, &mut reasons, "5", format!("{call} x{count}"));
+                    }
+                }
+                "rt_sigaction" => {
+                    if count > 5 {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "5",
+                            format!("rt_sigaction x{count}"),
+                        );
+                    }
+                }
+                "rt_sigprocmask" => {
+                    if count > 1
+                        && !info.counts.contains_key("fork")
+                        && !info.counts.contains_key("clone")
+                        && !info.counts.contains_key("clone3")
+                    {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "5",
+                            format!("rt_sigprocmask x{count}"),
+                        );
+                    }
+                }
+                "clone" | "clone3" => {
+                    let mut decided = false;
+                    for a in &info.clone_flags {
+                        if a.contains("CLONE_THREAD") || a.contains("CLONE_VFORK") {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "4",
+                                format!("{call} (thread/vfork)"),
+                            );
+                            decided = true;
+                        } else if a.contains("SIGCHLD") || a.contains("flags=") {
+                            bump(&mut slice, &mut reasons, "2", format!("{call} (fork-like)"));
+                            decided = true;
+                        }
+                    }
+                    if !decided {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "check by hand",
+                            format!("{call} args unclear"),
+                        );
+                    }
+                }
+                "kill" | "tgkill" | "tkill" => {
+                    for a in &info.kill_sigs {
+                        if a.contains("SIGKILL") && call == "kill" {
+                            bump(&mut slice, &mut reasons, "2", "kill(SIGKILL)".to_owned());
+                        } else {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "5",
+                                format!("{call} (non-SIGKILL)"),
+                            );
+                        }
+                    }
+                }
+                "prctl" => {
+                    for a in &info.prctl_ops {
+                        if a.contains("PR_SET_CHILD_SUBREAPER")
+                            || a.contains("PR_GET_CHILD_SUBREAPER")
+                        {
+                            bump(&mut slice, &mut reasons, "2", "prctl(subreaper)".to_owned());
+                        } else if a.contains("PR_SET_SECCOMP")
+                            || a.contains("PR_CAPBSET")
+                            || a.contains("PR_SET_NO_NEW_PRIVS")
+                            || a.contains("PR_CAP_")
+                        {
+                            bump(&mut slice, &mut reasons, "later", format!("prctl({a})"));
+                        } else {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "check by hand",
+                                format!("prctl({a})"),
+                            );
+                        }
+                    }
+                }
+                "fcntl" => {
+                    for a in &info.fcntl_cmds {
+                        if a.contains("SETLK") || a.contains("GETLK") || a.contains("OFD_") {
+                            bump(&mut slice, &mut reasons, "7", "fcntl(lock)".to_owned());
+                        } else if a.contains("F_SETPIPE_SZ")
+                            || a.contains("F_GETPIPE_SZ")
+                            || a.contains("F_DUPFD")
+                            || a.contains("F_GETFD")
+                            || a.contains("F_SETFD")
+                            || a.contains("F_GETFL")
+                            || a.contains("F_SETFL")
+                        {
+                            bump(&mut slice, &mut reasons, "2", "fcntl(fd/pipe)".to_owned());
+                        } else {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "check by hand",
+                                format!("fcntl({a})"),
+                            );
+                        }
+                    }
+                }
+                "socket" | "socketpair" => {
+                    let mut decided = false;
+                    for a in &info.socket_domains {
+                        if a.contains("AF_UNIX") || a.contains("AF_LOCAL") {
+                            bump(&mut slice, &mut reasons, "7", format!("{call}(AF_UNIX)"));
+                            decided = true;
+                        } else if a.contains("AF_INET") || a.contains("AF_INET6") {
+                            bump(&mut slice, &mut reasons, "8", format!("{call}(AF_INET)"));
+                            decided = true;
+                        } else if a.contains("AF_NETLINK")
+                            || a.contains("AF_PACKET")
+                            || a.contains("AF_VSOCK")
+                            || a.contains("AF_ALG")
+                        {
+                            bump(&mut slice, &mut reasons, "later", format!("{call}({a})"));
+                            decided = true;
+                        }
+                    }
+                    if !decided {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "check by hand",
+                            format!("{call} domain unclear"),
+                        );
+                    }
+                }
+                "bind" | "listen" | "accept" | "accept4" | "connect" | "sendto" | "recvfrom"
+                | "sendmsg" | "recvmsg" | "getsockopt" | "setsockopt" | "getsockname"
+                | "getpeername" | "shutdown" | "sendmmsg" | "recvmmsg" => {
+                    if info.needs_net_inet {
+                        bump(&mut slice, &mut reasons, "8", call.clone());
+                    } else if info
+                        .socket_domains
+                        .iter()
+                        .any(|a| a.contains("AF_UNIX") || a.contains("AF_LOCAL"))
+                    {
+                        bump(&mut slice, &mut reasons, "7", call.clone());
+                    } else {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "check by hand",
+                            format!("{call} without socket domain"),
+                        );
+                    }
+                }
+                "ioctl" => {
+                    for a in &info.ioctl_cmds {
+                        if a.contains("TC") || a.contains("TIOC") {
+                            bump(&mut slice, &mut reasons, "7", "ioctl(tty/pty)".to_owned());
+                        } else if a.contains("FIONBIO") || a.contains("FIONREAD") {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "2",
+                                "ioctl(FIONBIO/FIONREAD)".to_owned(),
+                            );
+                        } else {
+                            bump(
+                                &mut slice,
+                                &mut reasons,
+                                "check by hand",
+                                format!("ioctl({a})"),
+                            );
+                        }
+                    }
+                }
+                "open" | "openat" | "openat2" => {
+                    if info.open_writes {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "6",
+                            format!("{call}(write/create)"),
+                        );
+                    } else if info.needs_dev_pty {
+                        bump(&mut slice, &mut reasons, "7", format!("{call}(/dev/pt*)"));
+                    } else if info.needs_proc || info.needs_sys {
+                        bump(
+                            &mut slice,
+                            &mut reasons,
+                            "5",
+                            format!("{call}(/proc or /sys)"),
+                        );
+                    } else {
+                        bump(&mut slice, &mut reasons, "3", format!("{call}(read-only)"));
+                    }
+                }
+                c if baseline.contains(c) => {}
+                "fork" | "wait4" | "waitpid" | "pipe" | "pipe2" | "read" | "getpid" | "getppid"
+                | "dup" | "dup2" | "dup3" | "close" => {
+                    bump(&mut slice, &mut reasons, "2", call.clone());
+                }
+                "execveat" | "stat" | "lstat" | "fstat" | "newfstatat" | "access" | "faccessat"
+                | "faccessat2" | "readlink" | "readlinkat" | "lseek" | "pread64" | "getdents"
+                | "getdents64" | "getcwd" | "chdir" | "fchdir" | "statx" | "readv" | "writev"
+                | "preadv" | "pwritev" => {
+                    bump(&mut slice, &mut reasons, "3", call.clone());
+                }
+                "vfork" | "futex" | "futex_waitv" | "gettid" | "set_robust_list"
+                | "clock_gettime" | "clock_getres" | "clock_nanosleep" | "nanosleep"
+                | "sched_yield" | "sched_getaffinity" | "sched_setaffinity" | "madvise"
+                | "rseq" | "membarrier" | "mremap" => {
+                    bump(&mut slice, &mut reasons, "4", call.clone());
+                }
+                "rt_sigreturn" | "rt_sigsuspend" | "rt_sigtimedwait" | "rt_sigpending"
+                | "rt_sigqueueinfo" | "rt_tgsigqueueinfo" | "setitimer" | "getitimer" | "alarm"
+                | "timerfd_create" | "timerfd_settime" | "timerfd_gettime" | "epoll_create"
+                | "epoll_create1" | "epoll_ctl" | "epoll_wait" | "epoll_pwait" | "epoll_pwait2"
+                | "select" | "pselect6" | "eventfd" | "eventfd2" | "signalfd" | "signalfd4"
+                | "getrusage" | "prlimit64" | "getrlimit" | "setrlimit" | "uname" | "sysinfo"
+                | "getuid" | "geteuid" | "getgid" | "getegid" | "getgroups" | "setgroups"
+                | "getpriority" | "setpriority" | "umask" | "getpgid" | "setpgid" | "getpgrp"
+                | "getsid" | "setsid" | "waitid" | "pidfd_open" | "pidfd_send_signal"
+                | "pidfd_getfd" | "times" | "pause" | "restart_syscall" | "getrandom"
+                | "setuid" | "setgid" | "setreuid" | "setregid" | "setresuid" | "setresgid"
+                | "getresuid" | "getresgid" | "setfsuid" | "setfsgid" => {
+                    bump(&mut slice, &mut reasons, "5", call.clone());
+                }
+                "mkdir" | "mkdirat" | "rmdir" | "unlink" | "unlinkat" | "rename" | "renameat"
+                | "renameat2" | "symlink" | "symlinkat" | "link" | "linkat" | "chmod"
+                | "fchmod" | "fchmodat" | "fchmodat2" | "chown" | "lchown" | "fchown"
+                | "fchownat" | "truncate" | "ftruncate" | "utime" | "utimes" | "utimensat"
+                | "futimesat" | "fsync" | "fdatasync" | "sync" | "syncfs" | "statfs"
+                | "fstatfs" | "mknod" | "mknodat" | "fallocate" | "copy_file_range" | "splice"
+                | "vmsplice" | "tee" | "sendfile" | "memfd_create" | "setxattr" | "lsetxattr"
+                | "fsetxattr" | "getxattr" | "lgetxattr" | "fgetxattr" | "listxattr"
+                | "llistxattr" | "flistxattr" | "removexattr" | "lremovexattr" | "fremovexattr"
+                | "pwrite64" | "pwritev2" | "preadv2" | "creat" | "msync" | "mincore" | "mlock"
+                | "munlock" | "mlockall" | "munlockall" | "mlock2" | "sync_file_range"
+                | "chroot" | "fadvise64" => {
+                    bump(&mut slice, &mut reasons, "6", call.clone());
+                }
+                "flock" => {
+                    bump(&mut slice, &mut reasons, "7", call.clone());
+                }
+                "adjtimex"
+                | "clock_adjtime"
+                | "cachestat"
+                | "inotify_init"
+                | "inotify_init1"
+                | "inotify_add_watch"
+                | "inotify_rm_watch"
+                | "fanotify_init"
+                | "fanotify_mark"
+                | "io_uring_setup"
+                | "io_uring_enter"
+                | "io_uring_register"
+                | "msgget"
+                | "msgctl"
+                | "msgsnd"
+                | "msgrcv"
+                | "semget"
+                | "semctl"
+                | "semop"
+                | "semtimedop"
+                | "shmget"
+                | "shmctl"
+                | "shmat"
+                | "shmdt"
+                | "seccomp"
+                | "pkey_alloc"
+                | "pkey_free"
+                | "pkey_mprotect"
+                | "name_to_handle_at"
+                | "open_by_handle_at"
+                | "ptrace"
+                | "unshare"
+                | "setns"
+                | "mount"
+                | "umount2"
+                | "pivot_root"
+                | "timer_create"
+                | "timer_settime"
+                | "timer_gettime"
+                | "timer_delete"
+                | "timer_getoverrun"
+                | "mq_open"
+                | "mq_unlink"
+                | "mq_timedsend"
+                | "mq_timedreceive"
+                | "mq_notify"
+                | "mq_getsetattr"
+                | "memfd_secret"
+                | "process_vm_readv"
+                | "process_vm_writev"
+                | "kcmp"
+                | "bpf"
+                | "perf_event_open"
+                | "userfaultfd"
+                | "landlock_create_ruleset"
+                | "landlock_add_rule"
+                | "landlock_restrict_self"
+                | "capget"
+                | "capset"
+                | "reboot"
+                | "syslog"
+                | "settimeofday"
+                | "clock_settime"
+                | "acct"
+                | "quotactl"
+                | "swapon"
+                | "swapoff"
+                | "personality"
+                | "modify_ldt"
+                | "ioperm"
+                | "iopl"
+                | "kexec_load"
+                | "kexec_file_load"
+                | "init_module"
+                | "finit_module"
+                | "delete_module"
+                | "add_key"
+                | "request_key"
+                | "keyctl"
+                | "setdomainname"
+                | "sethostname"
+                | "vhangup"
+                | "migrate_pages"
+                | "move_pages"
+                | "mbind"
+                | "set_mempolicy"
+                | "get_mempolicy"
+                | "open_tree"
+                | "move_mount"
+                | "fsopen"
+                | "fsconfig"
+                | "fsmount"
+                | "fspick"
+                | "mount_setattr"
+                | "statmount"
+                | "listmount"
+                | "close_range"
+                | "io_cancel"
+                | "io_setup"
+                | "io_submit"
+                | "io_getevents"
+                | "io_destroy"
+                | "sched_setattr"
+                | "sched_getattr"
+                | "sched_setparam"
+                | "sched_getparam"
+                | "sched_setscheduler"
+                | "sched_getscheduler"
+                | "sched_get_priority_max"
+                | "sched_get_priority_min"
+                | "sched_rr_get_interval" => {
+                    bump(&mut slice, &mut reasons, "later", call.clone());
+                }
+                other => {
+                    bump(
+                        &mut slice,
+                        &mut reasons,
+                        "check by hand",
+                        format!("unclassified syscall {other}"),
+                    );
+                }
+            }
+        }
+        reasons.sort();
+        reasons.dedup();
+        (slice.to_owned(), reasons)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_probe(
+        name: &str,
+        bin_src_dir: &Path,
+        musl_bin_dir: &Path,
+        dyn_bin_dir: &Path,
+        build_err: Option<&str>,
+        dyn_err: Option<&str>,
+        is_vdso: bool,
+        runs: usize,
+    ) -> ProbeRow {
+        let src = fs::read_to_string(bin_src_dir.join(format!("{name}.rs"))).unwrap_or_default();
+        let has_arm_code = src.contains("aarch64");
+        let arm_only = has_arm_code && src.contains("requires aarch64");
+
+        if let Some(err) = build_err {
+            return ProbeRow {
+                name: name.to_owned(),
+                build_ok: false,
+                build_err: err.to_owned(),
+                calls: BTreeMap::new(),
+                extra_calls: Vec::new(),
+                slice: "check by hand".to_owned(),
+                slice_reasons: vec!["build failed".to_owned()],
+                repeatable: false,
+                exit_codes: Vec::new(),
+                diff_lines: Vec::new(),
+                dynamic_run: None,
+                needs: if arm_only {
+                    vec!["aarch64".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                action: if CARRICK_INTERNALS.contains(&name) {
+                    "leave".to_owned()
+                } else {
+                    "change".to_owned()
+                },
+                reason: format!("build failed: {err}"),
+                arm_only,
+                has_arm_code,
+                lines: 0,
+                output_digest: String::new(),
+            };
+        }
+
+        let exe = musl_bin_dir.join(name);
+        let trace_cwd = unique_cwd("trace");
+        let trace_file = trace_cwd.join("trace.log");
+        let tr = run_with_timeout(
+            isolated_cmd(&trace_cwd, &exe, Some(&trace_file)),
+            STRACE_TIMEOUT,
+        );
+        let trace_text = fs::read_to_string(&trace_file).unwrap_or_default();
+        let _ = fs::remove_dir_all(&trace_cwd);
+        let info = parse_strace(&trace_text, tr.code == -999);
+
+        let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
+        let extra_calls: Vec<String> = info
+            .counts
+            .keys()
+            .filter(|c| !baseline.contains(c.as_str()))
+            .cloned()
+            .collect();
+
+        let (mut slice, mut slice_reasons) = classify_slice(&info);
+        if info.timed_out {
+            slice = "check by hand".to_owned();
+            slice_reasons.push("strace timed out".to_owned());
+        }
+
+        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest) = run_many(&exe, runs);
+
+        let dynamic_run = if is_vdso {
+            if let Some(err) = dyn_err {
+                Some(DynamicResult {
+                    exit_codes: Vec::new(),
+                    repeatable: false,
+                    diff_lines: Vec::new(),
+                    lines: 0,
+                    sample_err: format!("dynamic build failed: {err}"),
+                })
+            } else {
+                let dexe = dyn_bin_dir.join(name);
+                let (drep, dcodes, ddiff, dlines, derr, _) = run_many(&dexe, runs);
+                Some(DynamicResult {
+                    exit_codes: dcodes,
+                    repeatable: drep,
+                    diff_lines: ddiff,
+                    lines: dlines,
+                    sample_err: derr,
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut needs = Vec::new();
+        if arm_only {
+            needs.push("aarch64".to_owned());
+        }
+        if info.needs_proc {
+            needs.push("/proc".to_owned());
+        }
+        if info.needs_sys {
+            needs.push("/sys".to_owned());
+        }
+        if info.needs_dev_pty {
+            needs.push("/dev/pts".to_owned());
+        }
+        if info.needs_net_inet {
+            needs.push("network".to_owned());
+        }
+        if is_vdso {
+            needs.push("dynamic libc (vDSO)".to_owned());
+        }
+        if sample_err.contains("non-loopback IPv4") {
+            needs.push("non-loopback IPv4".to_owned());
+        }
+        if (info.counts.contains_key("clone") || info.counts.contains_key("clone3"))
+            && info.clone_flags.iter().any(|a| a.contains("CLONE_THREAD"))
+        {
+            needs.push("multi-thread".to_owned());
+        }
+
+        let (action, reason) = if name.starts_with("perf_") {
+            ("leave", "benchmark (perf_*)".to_owned())
+        } else if CARRICK_INTERNALS.contains(&name) {
+            ("leave", "old carrick internal (carrier window)".to_owned())
+        } else if !repeatable {
+            (
+                "change",
+                format!(
+                    "output varies across {runs} isolated runs: {:?}",
+                    diff_lines
+                ),
+            )
+        } else if exit_codes != [0] {
+            if sample_err.is_empty() {
+                (
+                    "change",
+                    format!("exits {exit_codes:?} under isolated static musl"),
+                )
+            } else {
+                ("change", format!("exits {exit_codes:?}: {sample_err}"))
+            }
+        } else if arm_only {
+            ("keep", "aarch64-only probe".to_owned())
+        } else {
+            ("keep", String::new())
+        };
+
+        ProbeRow {
+            name: name.to_owned(),
+            build_ok: true,
+            build_err: String::new(),
+            calls: info.counts,
+            extra_calls,
+            slice,
+            slice_reasons,
+            repeatable,
+            exit_codes,
+            diff_lines,
+            dynamic_run,
+            needs,
+            action: action.to_owned(),
+            reason,
+            arm_only,
+            has_arm_code,
+            lines,
+            output_digest: digest,
+        }
+    }
+
+    fn mark_duplicates(rows: &mut [ProbeRow]) {
+        let mut first_seen: BTreeMap<(Vec<String>, String), String> = BTreeMap::new();
+        for row in rows.iter_mut() {
+            if !row.build_ok || !row.repeatable || row.lines == 0 || row.action == "leave" {
+                continue;
+            }
+            let key = (row.extra_calls.clone(), row.output_digest.clone());
+            if let Some(orig) = first_seen.get(&key) {
+                row.action = "leave".to_owned();
+                row.reason = format!("duplicate of {orig}");
+            } else {
+                first_seen.insert(key, row.name.clone());
+            }
+        }
+    }
+
+    fn render_markdown(report: &Report, path: &Path) {
+        let mut out = String::new();
+        out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
+        out.push_str(&format!(
+            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (`{}`, dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp` and `lo` up).\n\n",
+            report.arch,
+            report.target,
+            report.dynamic_target,
+            report.runs_per_probe,
+            report.runs_per_probe / 2,
+            report.runs_per_probe - report.runs_per_probe / 2
+        ));
+        out.push_str("Machine-readable data lives in `crates/carrick-ladder/native/linux-tests.json`; re-render with `--render-only`.\n\n");
+        out.push_str(
+            "Startup calls from static musl + Rust `std` (omitted from each row's `Extra calls`): ",
+        );
+        out.push_str(
+            &report
+                .baseline_calls
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str(".\n\n");
+
+        let mut by_slice: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_action: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in &report.probes {
+            *by_slice.entry(p.slice.as_str()).or_insert(0) += 1;
+            *by_action.entry(p.action.as_str()).or_insert(0) += 1;
+        }
+        out.push_str("## Summary\n\n| Slice | Count |\n|---|---:|\n");
+        for s in [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "later",
+            "check by hand",
+        ] {
+            if let Some(&c) = by_slice.get(s) {
+                out.push_str(&format!("| {s} | {c} |\n"));
+            }
+        }
+        out.push_str("\n| Action | Count |\n|---|---:|\n");
+        for a in ["keep", "change", "leave"] {
+            out.push_str(&format!(
+                "| {a} | {} |\n",
+                by_action.get(a).copied().unwrap_or(0)
+            ));
+        }
+
+        for sl in ["2", "3"] {
+            let list: Vec<&str> = report
+                .probes
+                .iter()
+                .filter(|p| p.slice == sl && p.action != "leave")
+                .map(|p| p.name.as_str())
+                .collect();
+            out.push_str(&format!(
+                "\n## Slice {sl} query ({} programs)\n\n",
+                list.len()
+            ));
+            if list.is_empty() {
+                out.push_str("*(none)*\n");
+            } else {
+                out.push_str(
+                    &list
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                out.push('\n');
+            }
+        }
+
+        out.push_str("\n## All programs\n\n");
+        out.push_str("| Program | Extra calls | Slice | Repeatable | Dynamic (vDSO) | Needs | Action | Reason |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        for p in &report.probes {
+            let calls = if p.extra_calls.is_empty() {
+                "*(baseline)*".to_owned()
+            } else {
+                p.extra_calls
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rep = if !p.build_ok {
+                "build failed".to_owned()
+            } else if p.repeatable {
+                format!("yes (rc={:?})", p.exit_codes)
+            } else {
+                format!(
+                    "no (rc={:?}; diff: {})",
+                    p.exit_codes,
+                    p.diff_lines.join(", ")
+                )
+            };
+            let dyn_s = match &p.dynamic_run {
+                None => "—".to_owned(),
+                Some(d) if d.exit_codes.is_empty() => format!("build failed ({})", d.sample_err),
+                Some(d) if d.repeatable => format!("yes (rc={:?})", d.exit_codes),
+                Some(d) => format!(
+                    "no (rc={:?}; diff: {})",
+                    d.exit_codes,
+                    d.diff_lines.join(", ")
+                ),
+            };
+            let needs = if p.needs.is_empty() {
+                "—".to_owned()
+            } else {
+                p.needs.join(", ")
+            };
+            let reason = if p.reason.is_empty() {
+                if !p.slice_reasons.is_empty() && p.slice == "check by hand" {
+                    p.slice_reasons.join("; ")
+                } else {
+                    "—".to_owned()
+                }
+            } else {
+                p.reason.replace('|', "\\|")
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
+                p.name, calls, p.slice, rep, dyn_s, needs, p.action, reason
+            ));
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create markdown parent dir");
+        }
+        let mut f = fs::File::create(path).expect("create markdown");
+        f.write_all(out.as_bytes()).expect("write markdown");
+    }
+
+    fn print_summary(report: &Report) {
+        let mut by_slice: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_action: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in &report.probes {
+            *by_slice.entry(p.slice.as_str()).or_insert(0) += 1;
+            *by_action.entry(p.action.as_str()).or_insert(0) += 1;
+        }
+        eprintln!("TOTAL={}", report.probes.len());
+        eprintln!("SLICES={by_slice:?}");
+        eprintln!("ACTIONS={by_action:?}");
+    }
+}
