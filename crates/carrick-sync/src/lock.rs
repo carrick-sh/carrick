@@ -1,154 +1,122 @@
-//! Locks. Each is a closure, so `?` can't skip the release.
-use crate::{
-    At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, State, Until,
-};
-use core::{
-    marker::PhantomData,
-    sync::atomic::Ordering::{Acquire, Relaxed, Release},
-};
+//! Lock order checked by the compiler, and a lock whose law runs before it opens (`core.md` 5).
+use crate::word::Batch;
+use crate::{AtomU64, Platform, RawLock, Slot, bug};
+use core::marker::PhantomData;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-/// What must hold whenever a lock opens. A lock with nothing to restore says so.
-pub trait Law {
-    fn settle<L: Level>(&mut self, at: &mut At<'_, L>);
+pub trait Level {
+    const RANK: u8;
+}
+pub trait MaySleep: Level {}
+pub trait MayWaitForever: MaySleep {}
+
+/// "The latest lock I hold is L." Only this crate makes one below `Top`.
+pub struct At<'c, L: Level>(PhantomData<(&'c mut (), *mut L)>);
+impl At<'_, level::Top> {
+    /// Kernel entry, with nothing held.
+    pub fn top() -> Self {
+        At(PhantomData)
+    }
 }
 
-/// A spinlock and what it guards.
-pub struct Locked<T, L: Level, P: Platform> {
+pub mod level {
+    use super::*;
+    macro_rules! levels { ($($name:ident = $rank:literal $(: $($t:ident),+)?;)*) => { $(
+        pub struct $name;
+        impl Level for $name { const RANK: u8 = $rank; }
+        $($(impl $t for $name {})+)?
+    )* } }
+    levels! {
+        Top = 0: MaySleep, MayWaitForever;
+        LayoutL = 20: MaySleep;
+        SignalsL = 40;
+        MembersL = 50;
+        ObjectL = 60;
+        TimerL = 85; // not in the design, which keeps timers under the CPU's own lock (90)
+    }
+}
+
+pub(crate) trait Law<P: Platform> {
+    /// Restore what must hold when the lock opens. Threads to run go into `run`.
+    fn settle(&mut self, run: &mut Batch<P>);
+}
+
+pub(crate) struct Locked<V, L, P: Platform> {
     raw: P::Lock,
-    value: P::Cell<T>,
+    value: P::Cell<V>,
     level: PhantomData<fn() -> L>,
 }
-// SAFETY: `value` is reached only while `raw` is held.
-unsafe impl<T: Send, L: Level, P: Platform> Send for Locked<T, L, P> {}
-// SAFETY: as above.
-unsafe impl<T: Send, L: Level, P: Platform> Sync for Locked<T, L, P> {}
+// SAFETY: `value` is only reached inside `raw.hold`.
+unsafe impl<V: Send, L, P: Platform> Sync for Locked<V, L, P> {}
+unsafe impl<V: Send, L, P: Platform> Send for Locked<V, L, P> {}
 
-/// These two have bodies already, from `spikes/wait`: the compiler only checks the lock order in a
-/// closure that something calls.
-impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
-    pub fn new(value: T) -> Self {
-        Locked {
-            raw: P::Lock::new(),
-            value: P::Cell::new(value),
-            level: PhantomData,
-        }
+impl<V: Law<P>, L: Level, P: Platform> Locked<V, L, P> {
+    pub fn new(v: V) -> Self {
+        Locked { raw: P::Lock::new(), value: P::Cell::new(v), level: PhantomData }
     }
-    pub fn with<H: Level, R>(
-        &self,
-        at: &mut At<'_, H>,
-        f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
-    ) -> R {
-        let mut inner = at.take::<L>();
-        if P::Lock::ONE {
-            todo!("if `H` is a spinlock's level, this lock is held already")
-        }
-        self.raw.hold(|| {
-            self.value.with(|v| {
+
+    pub fn with<H: Level, R>(&self, _at: &mut At<H>, f: impl FnOnce(&mut V, &mut At<L>) -> R) -> R {
+        const { assert!(H::RANK < L::RANK, "lock taken out of order") };
+        let mut run = Batch::new();
+        let r = self.raw.hold(|| {
+            let r = self.value.with(|v| {
                 // SAFETY: we hold `raw`.
                 let v = unsafe { &mut *v };
-                let r = f(v, &mut inner);
-                v.settle(&mut inner);
+                let r = f(v, &mut At(PhantomData));
+                v.settle(&mut run);
                 r
-            })
-        })
+            });
+            if !P::queue_late() {
+                run.queue()
+            }
+            r
+        });
+        run.queue();
+        r
+    }
+
+    /// Two locks of one level, in address order. If they are the same lock, `f` gets `None`.
+    pub fn with_pair<H: Level, R>(&self, b: &Self, _at: &mut At<H>, f: impl FnOnce(&mut V, Option<&mut V>, &mut Batch<P>) -> R) -> R {
+        const { assert!(H::RANK < L::RANK, "lock taken out of order") };
+        let mut run = Batch::new();
+        let r = {
+            let body = || {
+                self.value.with(|x| {
+                    // SAFETY: we hold both locks, and `x` and `y` are different values.
+                    let x = unsafe { &mut *x };
+                    if core::ptr::eq(self, b) {
+                        let r = f(x, None, &mut run);
+                        x.settle(&mut run);
+                        return r;
+                    }
+                    b.value.with(|y| {
+                        let y = unsafe { &mut *y };
+                        let r = f(x, Some(y), &mut run);
+                        x.settle(&mut run);
+                        y.settle(&mut run);
+                        r
+                    })
+                })
+            };
+            if core::ptr::eq(self, b) && P::bug() != bug::LOCKS_ONE_GATE_TWICE {
+                self.raw.hold(body)
+            } else if core::ptr::from_ref(self) < core::ptr::from_ref(b) {
+                self.raw.hold(|| b.raw.hold(body))
+            } else {
+                b.raw.hold(|| self.raw.hold(body))
+            }
+        };
+        run.queue();
+        r
     }
 }
 
-/// A lock whose holder may sleep for ever. First come, first served.
-pub struct Mutex<T, L: MayWaitForever, P: Platform> {
-    turn: Gate<Turn, ObjectL, P>,
-    value: P::Cell<T>,
-    level: PhantomData<fn() -> L>,
-}
-// SAFETY: `value` is reached only by whoever has the turn.
-unsafe impl<T: Send, L: MayWaitForever, P: Platform> Send for Mutex<T, L, P> {}
-// SAFETY: as above.
-unsafe impl<T: Send, L: MayWaitForever, P: Platform> Sync for Mutex<T, L, P> {}
-
-impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
-    pub fn new(value: T) -> Self {
-        todo!()
-    }
-    pub fn with<H: MayWaitForever, R>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        until: Until,
-        f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
-    ) -> Result<R, Ended> {
-        let inner = at.take::<L>();
-        todo!()
-    }
-}
-
-/// A lock whose holder is prompt, so taking it can't fail. First come, first served.
-pub struct RwMutex<T, L: MaySleep, P: Platform> {
-    turn: Gate<Turn, ObjectL, P>,
-    value: P::Cell<T>,
-    level: PhantomData<fn() -> L>,
-}
-// SAFETY: `value` is reached only by whoever has a turn, and shared turns only read it.
-unsafe impl<T: Send, L: MaySleep, P: Platform> Send for RwMutex<T, L, P> {}
-// SAFETY: as above.
-unsafe impl<T: Send + Sync, L: MaySleep, P: Platform> Sync for RwMutex<T, L, P> {}
-
-/// Only at `LayoutL`, the one level whose holder may sleep but can't wait for ever.
-impl<T, P: Platform> RwMutex<T, LayoutL, P> {
-    pub fn new(value: T) -> Self {
-        todo!()
-    }
-    pub fn read<H: MaySleep, R>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        f: impl FnOnce(&T, &mut At<'_, LayoutL>) -> R,
-    ) -> R {
-        let inner = at.take::<LayoutL>();
-        todo!()
-    }
-    pub fn write<H: MaySleep, R>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        f: impl FnOnce(&mut T, &mut At<'_, LayoutL>) -> R,
-    ) -> R {
-        let inner = at.take::<LayoutL>();
-        todo!()
-    }
-}
-
-/// Who holds a sleeping lock.
-struct Turn {
-    readers: u32,
-    writer: bool,
-}
-#[derive(Clone, Copy, Debug)]
-enum Share {
-    Read,
-    Write,
-}
-impl State for Turn {
-    type Want = Share;
-    type Got = ();
-    const NAME: &'static str = "a sleeping lock";
-    const FIFO: bool = true;
-    fn ready(&self, want: &Share) -> bool {
-        todo!()
-    }
-    fn take(&mut self, want: &Share) {
-        todo!()
-    }
-}
-impl Prompt for Turn {}
-
-/// Test and set. In a queued lock, the host could stop the CPU that is next in line.
+/// Test and set. `relax` is told how long it has been spinning.
 pub struct SpinLock<P: Platform>(P::U64);
 impl<P: Platform> SpinLock<P> {
     pub fn new() -> Self {
         SpinLock(P::U64::new(0))
     }
-    /// `relax` is told how long it has been spinning.
     pub fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
         let mut n = 0;
         while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
@@ -158,7 +126,7 @@ impl<P: Platform> SpinLock<P> {
             }
         }
         let r = f();
-        self.0.store(0, Release);
+        self.0.store(0, if P::bug() == bug::UNLOCK_RELAXED { Relaxed } else { Release });
         r
     }
 }
