@@ -538,7 +538,9 @@ impl Frames {
                             "::retire_cancelled_pool_member::",
                             "::retire_thread_verdict::",
                             "::retire_thread_identity::",
+                            "::remove_thread_identity::",
                             "::lifecycle_admission_settled::",
+                            "::take_settled_close_wake::",
                         ])))
                     .max(
                         self.required("::park_service::")?
@@ -748,7 +750,9 @@ impl Frames {
                             "::retire_cancelled_pool_member::",
                             "::retire_thread_verdict::",
                             "::retire_thread_identity::",
+                            "::remove_thread_identity::",
                             "::lifecycle_admission_settled::",
+                            "::take_settled_close_wake::",
                         ])))
                     .max(
                         self.required("::park_service::")?
