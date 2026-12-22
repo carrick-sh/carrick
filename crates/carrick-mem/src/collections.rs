@@ -1,18 +1,22 @@
 //! Collections that can run out of memory without stopping the kernel (ALLOC).
 //!
 //! Only what allocates takes a token. So make room at a level that may sleep, then use it under a
-//! lock.
-use crate::NoMemory;
+//! lock. The memory comes from [`Sys::memory`], and goes back there at the next drain point.
+use crate::{NoMemory, Sys};
 use carrick_sync::{At, MaySleep};
 use core::{marker::PhantomData, ops::Deref};
 
 /// A growable array.
-pub struct Array<T> {
+pub struct Array<T, S: Sys> {
     items: PhantomData<T>,
+    from: PhantomData<fn() -> S>,
 }
-impl<T> Array<T> {
-    pub const fn new() -> Array<T> {
-        Array { items: PhantomData }
+impl<T, S: Sys> Array<T, S> {
+    pub const fn new() -> Array<T, S> {
+        Array {
+            items: PhantomData,
+            from: PhantomData,
+        }
     }
     /// Room for `n` more, so that the next `n` calls of `push` can't fail.
     pub fn reserve<H: MaySleep>(&mut self, at: &mut At<'_, H>, n: usize) -> Result<(), NoMemory> {
@@ -26,12 +30,12 @@ impl<T> Array<T> {
         todo!()
     }
 }
-impl<T> Default for Array<T> {
+impl<T, S: Sys> Default for Array<T, S> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<T> Deref for Array<T> {
+impl<T, S: Sys> Deref for Array<T, S> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         todo!()
@@ -39,26 +43,29 @@ impl<T> Deref for Array<T> {
 }
 
 /// An ordered map.
-pub struct Map<K: Ord, V> {
+pub struct Map<K: Ord, V, S: Sys> {
     entries: PhantomData<(K, V)>,
+    from: PhantomData<fn() -> S>,
 }
 /// An entry with its memory, but not yet in a map.
-pub struct Vacant<K: Ord, V> {
+pub struct Vacant<K: Ord, V, S: Sys> {
     entry: PhantomData<(K, V)>,
+    from: PhantomData<fn() -> S>,
 }
-impl<K: Ord, V> Vacant<K, V> {
+impl<K: Ord, V, S: Sys> Vacant<K, V, S> {
     pub fn new<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
         todo!()
     }
 }
-impl<K: Ord, V> Map<K, V> {
-    pub const fn new() -> Map<K, V> {
+impl<K: Ord, V, S: Sys> Map<K, V, S> {
+    pub const fn new() -> Map<K, V, S> {
         Map {
             entries: PhantomData,
+            from: PhantomData,
         }
     }
     /// Can't fail. Returns what was there.
-    pub fn insert(&mut self, room: Vacant<K, V>, key: K, v: V) -> Option<V> {
+    pub fn insert(&mut self, room: Vacant<K, V, S>, key: K, v: V) -> Option<V> {
         todo!()
     }
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -68,22 +75,23 @@ impl<K: Ord, V> Map<K, V> {
         todo!()
     }
 }
-impl<K: Ord, V> Default for Map<K, V> {
+impl<K: Ord, V, S: Sys> Default for Map<K, V, S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// Bytes that never change.
-pub struct Bytes {
-    bytes: PhantomData<[u8]>,
+pub struct Bytes<S: Sys> {
+    bytes: PhantomData<[u8; 0]>,
+    from: PhantomData<fn() -> S>,
 }
-impl Bytes {
-    pub fn new<H: MaySleep>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes, NoMemory> {
+impl<S: Sys> Bytes<S> {
+    pub fn new<H: MaySleep>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
         todo!()
     }
 }
-impl Deref for Bytes {
+impl<S: Sys> Deref for Bytes<S> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         todo!()

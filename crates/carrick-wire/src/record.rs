@@ -1,0 +1,74 @@
+//! What a kernel leaves for whoever reads the wreckage: one ring of events and one crash record for
+//! each CPU. The host may read both at any time.
+use crate::Atomics;
+use core::{
+    mem::offset_of,
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64},
+};
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    EnterUser = 1,
+    LeaveUser,
+    Switch,
+    Wake,
+    Idle,
+    FlushSent,
+    FlushDone,
+    RequestSent,
+    ReplySeen,
+    Fatal,
+}
+
+/// One event. A number in `event` that isn't an [`Event`] means that nothing was written yet.
+#[repr(C)]
+pub struct Entry {
+    pub time: AtomicU64,
+    pub event: AtomicU32,
+    /// The low half of the kernel's own number for the thread.
+    pub thread: AtomicU32,
+    pub a: AtomicU64,
+    pub b: AtomicU64,
+}
+/// One CPU's latest events. Interrupt handlers don't trace, so it has one writer.
+#[repr(C, align(128))]
+pub struct TraceRing {
+    /// How many were ever written. The next goes to this number, modulo the length. It is raised
+    /// after the entry is written, so the one at `next` may be half done, and no other.
+    pub next: AtomicU64,
+    _pad: [AtomicU64; 15],
+    pub entries: [Entry; 2048],
+}
+
+/// Why this CPU's kernel gave up. The CPU leaf fills it for a fault in the kernel, and the panic
+/// handler for a panic. The host reads the other registers from the CPU itself.
+#[repr(C, align(512))]
+pub struct CrashRecord {
+    /// Zero until the rest is written. A fault has a text too.
+    pub text_len: AtomicU32,
+    _pad: AtomicU32,
+    /// The thread that runs here. The kernel writes it at every switch, so a fault finds it.
+    pub thread: AtomicU64,
+    /// The program counter, the stack pointer, the frame pointer, and the CPU's own words for the
+    /// cause and the address. All zero for a panic.
+    pub site: [AtomicU64; 5],
+    /// UTF-8, cut short if it doesn't fit.
+    pub text: [AtomicU8; 456],
+}
+
+// SAFETY: every field is an atomic, and the assertions below leave no room for padding.
+unsafe impl Atomics for TraceRing {}
+// SAFETY: as above.
+unsafe impl Atomics for CrashRecord {}
+const _: () = {
+    assert!(size_of::<Entry>() == 32);
+    assert!(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
+    assert!(offset_of!(Entry, thread) == 12);
+    assert!(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
+    assert!(size_of::<TraceRing>() == 128 + 2048 * 32);
+    assert!(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, entries) == 128);
+    assert!(size_of::<CrashRecord>() == 512);
+    assert!(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
+    assert!(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);
+};
