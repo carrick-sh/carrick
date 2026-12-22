@@ -11,6 +11,7 @@ export CARRICK_REQUIRE_KVM=1 CARRICK_VCPU=hardware
 main=crates/carrick-cli/src/main.rs
 spec=crates/carrick-spec/src/lib.rs
 gate=crates/carrick-cli/tests/fixtures/overhead_budget.rs
+staging=crates/carrick-x86-cpl0-host/src/cpl0_boot.rs
 spec_tests=(cargo --locked test -p carrick-spec --lib)
 cli_tests=(cargo --locked test -p carrick-cli --no-default-features
     --features syscall-shim,platform-linux --test x86_kvm_run --)
@@ -53,9 +54,9 @@ mutant() {
 # M1: main's own parser back, and with it the Unicode regex every start compiled.
 parser='s/inner: parse_reference(input)?,/inner: input.parse::<Reference>()?,/'
 mutant M1 "$spec" "$parser" 'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
-# M2: 4 s of waiting before the guest boots. Load excuses part of a fixed wait,
-# so it is far longer than the budget.
-mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_secs(4));\n&/' \
+# M2: 8 s of waiting before the guest boots. Load excuses part of a fixed wait,
+# so it is far longer than the budget, and still ends before the hang timeout.
+mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_secs(8));\n&/' \
     'OVER total wait' "$live" -- "${cli_tests[@]}" "$live"
 # M3: a Unicode class back in the tag.
 mutant M3 "$spec" 's/\[a-zA-Z0-9_\.-\]{{0,127}}/[\\\\w.-]{{0,127}}/; s/\.unicode(false)/.unicode(true)/' \
@@ -77,7 +78,10 @@ mutant M8 "$gate" 's/\.inherit(true)/.inherit(false)/' \
 # M9: load excuses instructions as well as waiting.
 mutant M9 "$gate" 's/self.executed.user_m > self.phase.user_budget_m/self.executed.user_m \/ self.dilation > self.phase.user_budget_m/' \
     'left == right` failed' each_phase_is_held_to_its_own_instructions_at_any_load -- "${cli_tests[@]}" overhead_budget
+# M10: the initial guest image staged a byte at a time.
+mutant M10 "$staging" 's/^    staged.extend_from_slice(bytes);/    for byte in bytes { staged.extend_from_slice(core::slice::from_ref(byte)); }/' \
+    'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
 
 "${spec_tests[@]}" > "$logs/after-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/after-cli.log" 2>&1
-echo "Green on the restored tree, 9 mutants killed. Logs in $logs"
+echo "Green on the restored tree, 10 mutants killed. Logs in $logs"
