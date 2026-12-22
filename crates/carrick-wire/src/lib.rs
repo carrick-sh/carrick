@@ -4,6 +4,7 @@
 #![no_std]
 #![expect(unused_variables, reason = "the bodies are still `todo!()`")]
 
+pub mod arm64;
 mod boot;
 mod end;
 mod racy;

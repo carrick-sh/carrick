@@ -1,0 +1,26 @@
+//! The guest's own arm64 CPU: how a program is entered and left, how kernel threads switch, page
+//! tables, interrupts, flushes, and the first instructions of a kernel file.
+//!
+//! It needs an ARMv8.1 CPU (atomic instructions, and a kernel that can't touch programs' memory by
+//! accident) with a GICv3. What only describes the CPU builds everywhere, the rest only for it.
+#![no_std]
+#![deny(clippy::todo)]
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+mod cpu;
+mod note;
+mod pte;
+mod regs;
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+mod trap;
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub use cpu::{Arm64, Flushing, Root};
+pub use note::note;
+pub use pte::Pte;
+pub use regs::{Extra, Regs};
+
+/// Where RAM starts, and the kernel file with it.
+const RAM: u64 = 4 << 30;
+/// How much of the file is code and constants, in blocks of 2 MiB. `kernel.ld` checks it.
+const CODE_BLOCKS: u64 = 2;
