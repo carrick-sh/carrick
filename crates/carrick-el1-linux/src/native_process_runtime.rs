@@ -324,8 +324,11 @@ fn signal_record_exists<C: ProcessContext>(zone: &ZoneTables<C>, record: RecordR
 }
 
 /// The ring reaches a thread it runs, queues or parks, and one whose wait the
-/// host holds and counts in its control slot. A thread the host took for
-/// anything else can't be made to act on a signal from here.
+/// host holds and counts in its control slot. A thread the host loads has no
+/// record, or one the host claimed, while it runs or is on its way through the
+/// host: it reads its signals before it sleeps, so it is reached too. A ring
+/// thread the host claimed may sleep there uncounted (#4359), and can't be
+/// made to act on a signal from here.
 impl<C: ProcessContext> super::native_process_signals::SignalReach for ZoneTables<C> {
     fn reaches(
         &self,
@@ -333,12 +336,12 @@ impl<C: ProcessContext> super::native_process_signals::SignalReach for ZoneTable
         control: &carrick_el1_abi::NativePendingCustody<'_>,
     ) -> bool {
         let record = control.zone_record().unwrap_or(record);
-        control.has_host_wait()
-            || signal_record_exists(self, record)
-                && !matches!(
-                    self.record(record.id).claim(),
-                    carrick_sched_core::Claim::Host { .. }
-                )
+        if control.has_host_wait() || !signal_record_exists(self, record) {
+            return true;
+        }
+        let record = self.record(record.id);
+        !record.has_native_execution_owner()
+            || !matches!(record.claim(), carrick_sched_core::Claim::Host { .. })
     }
 }
 

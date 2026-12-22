@@ -1099,9 +1099,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 // the exact space-cause key as their replay token.
                 return Ok(());
             }
-            if !member.is_native_owned() || !member.has_adapter_operation() {
+            if !member.has_adapter_operation() {
                 return Ok(());
             }
+            let ring_thread = member.is_native_owned();
             let completion =
                 |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>| {
                     crate::sched::object_wait::deliver_completion(self.zone, slot, owned)
@@ -1140,6 +1141,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             drop(queue);
             service.send_owed_passes(passes);
             if let Some(owned) = owned {
+                if !ring_thread {
+                    // The host loads this thread, so it resumes it too (#4366).
+                    crate::sched::object_wait::deliver_completion(self.zone, slot, owned);
+                    return Ok(());
+                }
                 // The interrupted waiter of an in-zone object is the ring's
                 // own: publish its exact detached transfer here and place it,
                 // as the anonymous-edit arm above does. A carrier completion
