@@ -7,7 +7,8 @@ use carrick_el1_abi::{BornInZoneSource, CurrentTask, SlotId, ThreadControlSlot};
 use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerForkMmu};
 use carrick_mmu_core::x86::owner_mmu::X86Mmu;
 use carrick_personality_linux::lifecycle::{
-    LifecycleOutcome, LinuxWaitStatus, ProcessForkChildTid, ProcessNative,
+    LifecycleOutcome, LinuxWaitOptions, LinuxWaitStatus, ProcessForkChildTid, ProcessNative,
+    ProcessWaitPid,
 };
 use carrick_personality_linux::signal::ProcessSignals;
 use carrick_sched_core::process::TaskKey;
@@ -66,27 +67,30 @@ impl<C: ProcessContext + 'static> Family<C> {
     fn new<B: OwnerForkMmu>(
         make_words: fn(super::AddressContext<super::RootGpa>) -> C,
     ) -> (Self, Cpu) {
-        let fixture: &'static NativeSignalFixture<C> =
-            Box::leak(Box::new(NativeSignalFixture::<C>::with_identity_for::<B>(
-                true,
-                |_| {
-                    (
-                        carrick_el1_abi::ExecutionBinding {
-                            task: carrick_core_abi::EntryTaskKey::from_raw(7001),
-                            generation: carrick_core_abi::SnapshotGeneration::INITIAL,
-                            mm: carrick_core_abi::EntryMmKey::from_raw(1),
-                            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(1),
-                        },
-                        carrick_core_abi::EntryTaskKey::from_raw(7001),
-                        carrick_core_abi::BirthSerial::of_task(
-                            super::TaskSerial::from_registry_allocation(core::num::NonZeroU64::MIN),
-                        ),
-                        5,
-                    )
-                },
-                make_words,
-                None,
-            )));
+        Self::of(NativeSignalFixture::<C>::with_identity_for::<B>(
+            true,
+            |_| {
+                (
+                    carrick_el1_abi::ExecutionBinding {
+                        task: carrick_core_abi::EntryTaskKey::from_raw(7001),
+                        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+                        mm: carrick_core_abi::EntryMmKey::from_raw(1),
+                        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(1),
+                    },
+                    carrick_core_abi::EntryTaskKey::from_raw(7001),
+                    carrick_core_abi::BirthSerial::of_task(
+                        super::TaskSerial::from_registry_allocation(core::num::NonZeroU64::MIN),
+                    ),
+                    5,
+                )
+            },
+            make_words,
+            None,
+        ))
+    }
+
+    fn of(fixture: NativeSignalFixture<C>) -> (Self, Cpu) {
+        let fixture: &'static NativeSignalFixture<C> = Box::leak(Box::new(fixture));
         fixture.runtime.give_fixture_root_a_cwd();
         let root = fixture.runtime.graph.lock().root_key;
         (
@@ -210,8 +214,11 @@ impl<C: ProcessContext + 'static> Family<C> {
 
     /// Switch `key` in on `cpu`. False: nothing is runnable there.
     fn select(&self, cpu: Cpu, key: TaskKey) -> bool {
+        self.select_record(cpu, key, self.record(key))
+    }
+
+    fn select_record(&self, cpu: Cpu, key: TaskKey, record: RecordRef) -> bool {
         let zone = self.fixture.zone;
-        let record = self.record(key);
         match zone.switch_in(cpu.slot, &OwedPasses::new()) {
             None => return false,
             Some(selected) => assert_eq!(selected, record.id),
@@ -251,6 +258,11 @@ impl<C: ProcessContext + 'static> Family<C> {
                 )
                 .unwrap();
         });
+    }
+
+    fn children(&self, key: TaskKey) -> usize {
+        let graph = self.fixture.runtime.graph.lock();
+        graph.owner.task(key).unwrap().children().len()
     }
 
     fn parent(&self, key: TaskKey) -> Option<TaskKey> {
@@ -507,6 +519,179 @@ fn exit_waits_for_the_birth_reserving<C, B>(
     }
 }
 
+/// The exit that waits for `reserved` holds back that process's next fork,
+/// and nothing else: its `wait4` still reaps. Otherwise a parent that forks
+/// in a loop could reserve itself again before each woken exit runs. The
+/// end of the exit wakes the fork, which then completes.
+fn waiting_exit_holds_back_the_next_fork<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    reserved: Reserved,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let Scene {
+        family,
+        exiting: (exit_cpu, exiting),
+        forking: (fork_cpu, forking),
+        ..
+    } = scene::<C, B>(make_words, reserved);
+    family.pin(forking, u32::from(fork_cpu.slot.raw()));
+    // An adopter that doesn't reap automatically has a zombie to wait for.
+    let zombie = (reserved == Reserved::Adopter).then(|| {
+        let zombie = family.fork(fork_cpu, forking);
+        let pid = family.namespace_pid(zombie);
+        let cpu = family.place(3, zombie);
+        family.on(cpu, zombie, |entry| {
+            assert!(matches!(
+                entry.exit_group(3),
+                LifecycleOutcome::Transferred { .. }
+            ));
+            assert_eq!(entry.take_run_failure(), None);
+        });
+        assert!(family.zombie_status(zombie).is_some());
+        pid
+    });
+    let _ = super::take_vfork_venue();
+    let semaphore = family.take_semaphore_with_undo(exiting);
+    super::on_next_prepare_mm(Box::new(move || {
+        family.die_and_park(exit_cpu, exiting, Death::ExitGroup, semaphore);
+    }));
+    let first = family.fork(fork_cpu, forking);
+    family.place(4, first);
+    let exit_record = family.record(exiting);
+    assert!(!family.is_parked(exit_record), "the release wakes the exit");
+
+    if let Some(zombie) = zombie {
+        let reaped = family.on(fork_cpu, forking, |entry| {
+            entry.wait4(
+                ProcessWaitPid::from_syscall_argument(u64::MAX),
+                super::UserVa::new(0x1000),
+                LinuxWaitOptions::WNOHANG,
+                super::UserVa::new(0),
+            )
+        });
+        assert!(
+            matches!(reaped, LifecycleOutcome::Returned { result, .. } if result.raw() == i64::from(zombie)),
+            "a waiting exit holds back forks only"
+        );
+    }
+
+    // The exit is runnable but hasn't run: the next fork must not overtake
+    // it, however often it is tried.
+    let children = family.children(forking);
+    let held = family.on(fork_cpu, forking, |entry| {
+        let outcome = entry.fork(ProcessForkChildTid::NONE);
+        assert!(entry.take_handoff_receipt().is_some());
+        assert_eq!(entry.take_run_failure(), None);
+        outcome
+    });
+    assert!(matches!(held, LifecycleOutcome::Transferred { .. }));
+    let fork_record = family.record(forking);
+    assert!(
+        family.is_parked(fork_record),
+        "the fork waits for the exit it would have blocked"
+    );
+    assert_eq!(family.children(forking), children);
+
+    family.finish_exit(
+        exit_cpu,
+        exiting,
+        Death::ExitGroup.status(),
+        reserved == Reserved::AutoreapingParent,
+    );
+    let Claim::Queued { slot, .. } = family.fixture.zone.record(fork_record.id).claim() else {
+        panic!("the end of the exit wakes the fork it held back");
+    };
+    let fork_cpu = Cpu { slot, ..fork_cpu };
+    assert!(family.select(fork_cpu, forking));
+    family.on(fork_cpu, forking, |entry| {
+        assert!(matches!(
+            entry.resume_pending_lifecycle(),
+            Some(LifecycleOutcome::Redispatch)
+        ));
+    });
+    let born = family.fork(fork_cpu, forking);
+    assert_eq!(family.parent(born), Some(forking));
+}
+
+/// The two waits of one exit, in order: `exit_group` first waits for a live
+/// sibling thread, and the exit that thread's retirement wakes then meets a
+/// forking child. Each wait has its own wake, and only the last one lets the
+/// exit publish.
+fn exit_waits_for_a_sibling_then_for_a_birth<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let (family, root_cpu) = Family::of(super::native_exec_fixture_for::<C, B>(make_words));
+    let root = family.root;
+    let sibling = super::add_service_sibling(family.fixture, None);
+    let sibling_cpu = Cpu {
+        task: sibling.task,
+        slot: sibling.slot,
+    };
+    sibling_cpu
+        .task
+        .publish_visible_pid(family.namespace_pid(root));
+    let child = family.fork(root_cpu, root);
+    let fork_cpu = family.place(2, child);
+    let root_record = family.fixture.record;
+    let step = Rc::new(Cell::new(0));
+    super::on_next_prepare_mm(Box::new({
+        let step = step.clone();
+        move || {
+            // The caller parks for its sibling, not for the birth.
+            family.on(root_cpu, root, |entry| {
+                assert!(matches!(
+                    entry.exit_group(5),
+                    LifecycleOutcome::Transferred { .. }
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                assert_eq!(entry.take_root_exit(), None);
+                assert!(entry.take_handoff_receipt().is_some());
+            });
+            assert!(family.is_parked(root_record));
+            step.set(1);
+            // The cancelled sibling retires, which wakes the caller.
+            family.on(sibling_cpu, root, |entry| {
+                assert!(matches!(
+                    entry.retire_closing_entry(),
+                    Ok(super::super::NativeResume::Left(None))
+                ));
+            });
+            assert!(!family.is_parked(root_record), "the last sibling wakes it");
+            assert!(family.select_record(root_cpu, root, root_record));
+            // The rerun meets the birth and waits again, for that.
+            family.on(root_cpu, root, |entry| {
+                assert!(matches!(
+                    entry.resume_pending_lifecycle(),
+                    Some(LifecycleOutcome::Transferred { .. })
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                assert_eq!(entry.take_root_exit(), None);
+                assert!(entry.take_handoff_receipt().is_some());
+            });
+            assert!(family.is_parked(root_record), "it waits for the birth");
+            assert!(family.is_live(root));
+            step.set(2);
+        }
+    }));
+    let born = family.fork(fork_cpu, child);
+    assert_eq!(step.get(), 2);
+    assert_eq!(family.parent(born), Some(child));
+    assert!(!family.is_parked(root_record), "the release wakes it");
+    assert!(family.select_record(root_cpu, root, root_record));
+    let exited = family.on(root_cpu, root, |entry| {
+        assert!(entry.resume_pending_lifecycle().is_some());
+        assert_eq!(entry.take_run_failure(), None);
+        entry.take_root_exit()
+    });
+    assert_eq!(exited, Some(LinuxWaitStatus::exited(5)));
+    assert!(!family.is_live(root));
+}
+
 macro_rules! both_isas {
     ($contract:ident, $reserved:expr, $x86:ident, $aarch64:ident) => {
         #[test]
@@ -547,3 +732,33 @@ both_isas!(
     exit_waits_for_a_forking_autoreaping_parent_x86,
     exit_waits_for_a_forking_autoreaping_parent_aarch64
 );
+both_isas!(
+    waiting_exit_holds_back_the_next_fork,
+    Reserved::Child,
+    waiting_exit_holds_back_its_childs_next_fork_x86,
+    waiting_exit_holds_back_its_childs_next_fork_aarch64
+);
+both_isas!(
+    waiting_exit_holds_back_the_next_fork,
+    Reserved::Adopter,
+    waiting_exit_holds_back_its_adopters_next_fork_x86,
+    waiting_exit_holds_back_its_adopters_next_fork_aarch64
+);
+both_isas!(
+    waiting_exit_holds_back_the_next_fork,
+    Reserved::AutoreapingParent,
+    waiting_exit_holds_back_its_autoreaping_parents_next_fork_x86,
+    waiting_exit_holds_back_its_autoreaping_parents_next_fork_aarch64
+);
+
+#[test]
+fn exit_waits_for_a_sibling_then_for_a_birth_x86() {
+    exit_waits_for_a_sibling_then_for_a_birth::<super::ParkedContextWords, X86Mmu>(words);
+}
+
+#[test]
+fn exit_waits_for_a_sibling_then_for_a_birth_aarch64() {
+    exit_waits_for_a_sibling_then_for_a_birth::<Aarch64ParkedContext, Aarch64Mmu>(
+        super::terminal_park_tests::arm_syscall_words,
+    );
+}
