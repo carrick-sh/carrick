@@ -379,6 +379,7 @@ fn spike_6_rewritten_code_is_never_stale() {
 
 /// Each rewrite makes the page data again. Two CPUs reach it as it becomes
 /// code, and mark it without waiting for the third, which still writes it.
+/// IC IVAU may stop the others or not: only a CPU's own ISB must see the change.
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6b_a_page_becoming_code_is_never_stale() {
@@ -393,16 +394,16 @@ fn spike_6b_a_page_becoming_code_is_never_stale() {
     let mut bad = 0;
     idle_and_loaded(|load| {
         let n = rounds(if load == "idle" { 50_000 } else { 1_000 });
-        let rows: [(Box<dyn Runner>, _, _); 5] = [
-            (Box::new(Native::new()), "native", true),
-            (engine(true, Flush::Rendezvous), "marks, IC stops", true),
-            (engine(false, Flush::Rendezvous), "no marks, IC stops", true),
-            (engine(true, Flush::NoWait), "marks, no stop", false),
-            (engine(false, Flush::NoWait), "no marks, no stop", false),
+        let rows: [(Box<dyn Runner>, _); 5] = [
+            (Box::new(Native::new()), "native"),
+            (engine(true, Flush::Rendezvous), "marks, IC stops"),
+            (engine(false, Flush::Rendezvous), "no marks, IC stops"),
+            (engine(true, Flush::NoWait), "marks, no stop"),
+            (engine(false, Flush::NoWait), "no marks, no stop"),
         ];
-        for (r, name, must_hold) in rows {
+        for (r, name) in rows {
             let (stale, text) = rewrite(&*r, 2, n);
-            bad += stale * u64::from(must_hold);
+            bad += stale;
             row("becoming-code", load, name, text);
         }
     });

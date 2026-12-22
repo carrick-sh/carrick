@@ -2361,13 +2361,9 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     Err(error) => break RunStep::Done(Stop::Execute(error)),
                 };
                 let prepared = (block, executable);
-                let identity = if retain_blocks && fetched_whole_block {
-                    memory
-                        .code_generation(frame)
-                        .map(|generation| CodeIdentity { frame, generation })
-                } else {
-                    None
-                };
+                // The generation from before the fetch: one read now could
+                // belong to words another CPU wrote since (#4397's bug 1).
+                let identity = code.filter(|_| fetched_whole_block);
                 if let Some(identity) = identity {
                     let bytes = prepared.1.code_bytes();
                     let resident = cache.insert_hashed(
