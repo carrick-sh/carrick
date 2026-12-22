@@ -64,8 +64,13 @@ mod imp {
             let peer = CpuId(1);
             let before_skipped = programs::skipped_parked();
             let rounds = cx.rounds() as u64;
-            let mut fair = 0u64;
-            for g in 1..=rounds {
+            let (mut g, mut fair) = (0u64, 0u64);
+            while if wait_parked {
+                g < rounds
+            } else {
+                fair < rounds
+            } {
+                g += 1;
                 if wait_parked {
                     while programs::is_parked(peer) {
                         core::hint::spin_loop();
@@ -110,6 +115,7 @@ mod imp {
                 Relaxed,
             );
             cx.shared.out[4].store(fair, Relaxed);
+            cx.shared.out[5].store(g, Relaxed);
             cx.record_done(rounds as u32);
         } else if cx.cpu == CpuId(1) {
             let space = loop {

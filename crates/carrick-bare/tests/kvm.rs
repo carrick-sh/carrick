@@ -381,19 +381,14 @@ fn control_parked_cpu_not_flushed() {
 fn control_flush_tell_nobody() {
     let rounds = 500;
     let end = passes_pinned("control_flush_tell_nobody", rounds);
-    let [ran, late, reads, skipped, fair, ..] = end.out;
+    let [ran, late, reads, skipped, fair, total, ..] = end.out;
     println!(
-        "control_flush_tell_nobody: rounds={ran} late={late} reads={reads} skipped={skipped} fair={fair}"
+        "control_flush_tell_nobody: rounds={ran} total={total} fair={fair} late={late} reads={reads} skipped={skipped}"
     );
     assert_eq!(ran, u64::from(rounds));
+    assert_eq!(fair, u64::from(rounds));
     assert!(reads > 0, "reader never ran");
     assert_eq!(skipped, 0, "control must not ask KVM to flush");
-    if fair == 0 && late == 0 {
-        println!(
-            "control_flush_tell_nobody: NO FAIR CHANCE (reader ran 0 uninterrupted rounds of {ran})"
-        );
-        return;
-    }
     assert!(
         late > 0,
         "control saw 0 stale reads in {fair} fair rounds; test is blind"
