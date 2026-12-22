@@ -3745,6 +3745,8 @@ pub(crate) mod tests {
     pub(crate) struct CrashCaptureTestEngine {
         pub(crate) next_syscall: Option<carrick_hal::RawSyscall>,
         pub(crate) next_syscall_error: Option<TrapError>,
+        /// What EL1 does on this vCPU before the next stop.
+        pub(crate) while_in_guest: Option<Box<dyn FnOnce() + Send>>,
         pub(crate) native_owner: Option<Arc<carrick_el1_linux::native_process_runtime::host_test_support::NativeOwnerSignalFixture>>,
         pub(crate) native_owner_cancellations: usize,
         pub(crate) cancel_native_owner_wait_observer: Option<Box<dyn FnMut() + Send>>,
@@ -4178,6 +4180,9 @@ pub(crate) mod tests {
 
     impl carrick_hal::SyscallTrap for CrashCaptureTestEngine {
         fn next_syscall(&mut self) -> Result<Option<carrick_hal::RawSyscall>, TrapError> {
+            if let Some(guest) = self.while_in_guest.take() {
+                guest();
+            }
             if let Some(error) = self.next_syscall_error.take() {
                 return Err(error);
             }

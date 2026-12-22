@@ -16227,7 +16227,7 @@ mod tests {
     /// -> `binding.rs` `zone_exit` classification -> `reconcile_zone_exit` ->
     /// shared `zone::settle_switched_current`).
     ///
-    /// Covers all four switched-current stops on one loaded HVF slot:
+    /// Covers the switched-current stops on one loaded HVF slot:
     /// 1. Ring-owned member stopped on `Ok(None)` (non-fault EL0 preemption):
     ///    requeued onto the slot's ring run queue behind its peer with live EL0
     ///    registers preserved, zero host adoptions, zero forward refusals.
@@ -16239,6 +16239,8 @@ mod tests {
     ///    deliver the fault signal.
     /// 4. Ring-owned member stopped on `Ok(Some(raw))` syscall forward: fails
     ///    closed with `NativeMemberForwardUnsupported` and zero host adoption.
+    /// 5. A forked child stopped on `Ok(None)` in its own address space, not
+    ///    the loaded process's: requeued exactly as in 1 (#4324).
     #[test]
     fn serial_host_hvf_reconcile_zone_exit_requeues_native_el0_and_refuses_native_el0_fault() {
         use carrick_abi::syscall::nr;
@@ -16252,6 +16254,7 @@ mod tests {
             NativeEl0FaultRefuses,
             HostEl0FaultHandsBack,
             NativeSyscallRefuses,
+            ForkedChildEl0Requeues,
         }
 
         for (case, seed) in [
@@ -16259,6 +16262,7 @@ mod tests {
             (Case::NativeEl0FaultRefuses, 72_942_i32),
             (Case::HostEl0FaultHandsBack, 72_943_i32),
             (Case::NativeSyscallRefuses, 72_944_i32),
+            (Case::ForkedChildEl0Requeues, 72_945_i32),
         ] {
             let host_globals = carrick_test_support::HostGlobalsLease::acquire();
             let region = Box::leak(Box::new(carrick_test_support::TestEl1Region::zeroed()));
@@ -16277,15 +16281,27 @@ mod tests {
                     .publish_closed(mm_raw, 0x8000_0000, 0x8000_0000)
                     .unwrap();
                 zone.spaces.open(space_index);
+                // The address space the switched thread runs in.
+                let switched_mm = if matches!(case, Case::ForkedChildEl0Requeues) {
+                    let child = mm_raw + 0x1000;
+                    let index = zone
+                        .spaces
+                        .publish_closed(child, 0x9000_0000, 0x9000_0000)
+                        .unwrap();
+                    zone.spaces.open(index);
+                    child
+                } else {
+                    mm_raw
+                };
                 let slot = SlotId::new(0);
                 let passes = carrick_sched_core::OwedPasses::new();
                 zone.drive(slot, 1, &passes);
                 zone.publish_slot(slot, mm_raw, Some(0), 0, &passes);
 
-                let make_identity = |tid: u64, serial: u64, generation_raw: u64| ThreadIdentity {
+                let make_identity = |tid, serial, mm, generation_raw| ThreadIdentity {
                     tid,
                     serial,
-                    mm: mm_raw,
+                    mm,
                     file_table: 1,
                     generation: generation_raw,
                     affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
@@ -16300,6 +16316,7 @@ mod tests {
                         make_identity(
                             root.thread().key().tid.raw() as u64,
                             root.thread().key().serial.raw(),
+                            mm_raw,
                             generation.raw(),
                         ),
                     )
@@ -16312,6 +16329,7 @@ mod tests {
                     .alloc_record(make_identity(
                         (seed + 10) as u64,
                         (seed + 110) as u64,
+                        switched_mm,
                         if switched_is_native { 0 } else { 1 },
                     ))
                     .unwrap();
@@ -16319,7 +16337,12 @@ mod tests {
                     assert!(zone.mark_native_owned(switched));
                 }
                 let peer = zone
-                    .alloc_record(make_identity((seed + 20) as u64, (seed + 120) as u64, 0))
+                    .alloc_record(make_identity(
+                        (seed + 20) as u64,
+                        (seed + 120) as u64,
+                        mm_raw,
+                        0,
+                    ))
                     .unwrap();
                 assert!(zone.mark_native_owned(peer));
                 assert!(zone.requeue_preempted(slot, switched, &passes).is_queued());
@@ -16358,8 +16381,20 @@ mod tests {
                 state.zone_mm = Some(mm_raw);
                 state.service_kernel_context = Some(root.retain_exact());
 
-                let task = executor::tests::task_state(&root, seed as u64);
+                let mut task = executor::tests::task_state(&root, seed as u64);
+                task.asid_generation = process.asid_generation();
                 let binding = executor::tests::hvpatch_test_binding(&root, &task, seed as u64);
+                // The loaded task's stage-1 lease: a settled thread gets its
+                // own roots back from it.
+                let binding = Arc::new(
+                    continuation::HvpatchTaskBinding::new_with_stage1_mm(
+                        binding.identity(),
+                        Arc::clone(binding.quantum()),
+                        Box::new(()),
+                        process.stage1_mm_lease().unwrap(),
+                    )
+                    .unwrap(),
+                );
                 let mut gprs = [0u64; 31];
                 gprs[0] = 0xdead_beef_cafe_4142;
                 gprs[1] = 0x1122_3344_5566_7788;
@@ -16408,6 +16443,13 @@ mod tests {
                 };
                 match case {
                     Case::NativeEl0Requeues => {}
+                    // The executor installed the loaded thread's space; EL1
+                    // installs the child's before it runs the child.
+                    Case::ForkedChildEl0Requeues => {
+                        engine.while_in_guest = Some(Box::new(move || {
+                            assert!(zone.install_space(slot, switched_mm).is_some());
+                        }));
+                    }
                     Case::NativeEl0FaultRefuses | Case::HostEl0FaultHandsBack => {
                         engine.next_syscall_error = Some(TrapError::el0_fault(
                             0x9200_0007,
@@ -16460,7 +16502,7 @@ mod tests {
 
                 let outcome = job.poll_with_engine_typed(&mut engine, &mut control);
                 match case {
-                    Case::NativeEl0Requeues => {
+                    Case::NativeEl0Requeues | Case::ForkedChildEl0Requeues => {
                         let exit = outcome.expect("native EL0 preemption must requeue cleanly");
                         assert!(
                             matches!(
