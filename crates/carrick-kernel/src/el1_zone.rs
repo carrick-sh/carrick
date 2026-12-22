@@ -46,6 +46,8 @@ pub(crate) struct ObjectWakeDelivery {
     carrier: Option<CarrierZone>,
     /// The venue that collected: `handed` and `slots` belong to it.
     collected_in_carrier: bool,
+    /// Every vCPU stopped for good: nothing is collected.
+    guest_stopped: bool,
 }
 impl ObjectWakeDelivery {
     pub(crate) fn new() -> Self {
@@ -58,6 +60,14 @@ impl ObjectWakeDelivery {
             slots: [0; carrick_el1_abi::ZONE_SLOTS / 64],
             carrier,
             collected_in_carrier: false,
+            guest_stopped: false,
+        }
+    }
+    /// Delivers nothing and takes no zone lock (#2955).
+    pub(crate) fn to_a_stopped_guest() -> Self {
+        Self {
+            guest_stopped: true,
+            ..Self::new()
         }
     }
     pub(crate) fn collect(&mut self, wake: carrick_el1_abi::ipc::IpcWake) {
@@ -67,7 +77,11 @@ impl ObjectWakeDelivery {
             slots,
             carrier,
             collected_in_carrier,
+            guest_stopped,
         } = self;
+        if *guest_stopped {
+            return;
+        }
         let collected = if let Some(zone) = zone() {
             collect_object_wake(
                 zone,
