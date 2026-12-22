@@ -14,7 +14,7 @@
  *                     with delay index n (default 0).
  *   exec_witness succ <case> <args>   the exec's successor image.
  *   exec_witness                      the native oracle: every case in every
- *                                     form it allows, one line each.
+ *                                     form it allows, summed up.
  *
  * The process under test P execs this binary as `succ <case>`. The successor
  * checks the state it inherited, prints `S <case>` (not under the oracle, to
@@ -333,7 +333,7 @@ static int eq(const char *a, const char *b) {
 }
 struct line {
     u64 n;
-    char text[512];
+    char text[1024];
 };
 static void put_s(struct line *l, const char *s) {
     while (*s && l->n < sizeof(l->text)) {
@@ -1510,7 +1510,13 @@ static i64 run_child(const struct test_case *c, int form, i64 index) {
     delay_index = index;
     store(&vfork_flag, 0);
     if (form == VFORK) {
-        child = spawn(CLONE_VFORK_FLAGS, stack_new(), run_pred, 0);
+        /* Touch the child's stack first: these rows test the exec, not a
+         * vfork child's first touch of a shared page. */
+        volatile char *top = stack_new();
+        for (u64 page = 0; page < 16; page++) {
+            top[-(i64)(page * 4096) - 8] = 0;
+        }
+        child = spawn(CLONE_VFORK_FLAGS, (void *)top, run_pred, 0);
         if (c->pred == p_vfork_fail && load(&vfork_flag) != 1) {
             struct line l;
             l.n = 0;
@@ -1573,12 +1579,16 @@ static void oracle_root(const struct test_case *c, i64 index, i64 *status_out) {
     *status_out = shell_status(status);
 }
 #define ORACLE_DIR "/tmp/exec-witness"
+/* One line per race (each end and how often it came), one line per bad row,
+ * then the good rows of each set of forms, so a relay that keeps only a few
+ * lines loses nothing. */
 static __attribute__((noreturn)) void oracle(void) {
     static const int form_bits[4] = {ROOT, FORK, VFORK, TFORK};
-    static const char *const form_names[4] = {"root", "fork", "vfork", "tfork"};
+    static const char *const form_names[4] = {" root", " fork", " vfork", " tfork"};
+    static int good[CASES];
     struct line l;
     i32 in[2] = {-1, -1};
-    int bad = 0;
+    i64 rows = 0, bad = 0;
     file_dir = (char *)ORACLE_DIR;
     sc(NR_MKDIRAT, AT_FDCWD, (i64)file_dir, 0755, 0, 0, 0);
     write_file("xw_not_elf", "not an ELF, no interpreter line\n", 0755);
@@ -1590,21 +1600,22 @@ static __attribute__((noreturn)) void oracle(void) {
     i64 zero = sc(NR_FCNTL, in[0], 0, 0, 0, 0, 0); /* F_DUPFD */
     CHECK(zero == 0, zero);
     for (u64 i = 0; i < CASES; i++) {
+        const struct test_case *c = &cases[i];
+        int racing = c->also || c->pred == p_two_execs || c->pred == p_vs_stop
+                     || c->pred == p_vs_stop_threads || c->pred == p_vs_clone
+                     || c->pred == p_vs_fork;
+        l.n = 0;
+        put_s(&l, racing ? "R " : "BAD ");
+        put_s(&l, c->name);
         for (int f = 0; f < 4; f++) {
-            const struct test_case *c = &cases[i];
+            static u32 seen[256];
+            int ok = 1;
             if (!(c->forms & form_bits[f])) {
                 continue;
             }
-            int racing = c->also || c->pred == p_two_execs || c->pred == p_vs_stop
-                         || c->pred == p_vs_stop_threads || c->pred == p_vs_clone
-                         || c->pred == p_vs_fork;
-            l.n = 0;
-            put_s(&l, "O ");
-            put_s(&l, c->name);
-            put_s(&l, " ");
-            put_s(&l, form_names[f]);
-            put_s(&l, " status=");
-            int ok = 1;
+            for (int k = 0; k < 256; k++) {
+                seen[k] = 0;
+            }
             for (i64 round = 0; round < (racing ? RACE_ROUNDS : 1); round++) {
                 i64 status = 0;
                 write_file("xw_shared", "....................", 0644);
@@ -1613,15 +1624,58 @@ static __attribute__((noreturn)) void oracle(void) {
                 } else {
                     status = run_child(c, form_bits[f], round);
                 }
-                put_d(&l, status);
-                put_s(&l, ",");
+                seen[status & 0xff]++;
                 ok = ok && allowed(c, status);
             }
-            put_s(&l, ok ? " ok\n" : " BAD\n");
-            bad |= !ok;
+            rows++;
+            bad += !ok;
+            good[i] |= ok ? form_bits[f] : 0;
+            if (ok && !racing) {
+                continue;
+            }
+            put_s(&l, form_names[f]);
+            for (int k = 0; k < 256; k++) {
+                if (seen[k]) {
+                    put_s(&l, " ");
+                    put_d(&l, k);
+                    put_s(&l, "x");
+                    put_d(&l, seen[k]);
+                }
+            }
+            put_s(&l, ok ? "," : " BAD,");
+        }
+        put_s(&l, "\n");
+        if (racing || good[i] != c->forms) {
             flush_to(&l, 1);
         }
     }
+    for (int set = 1; set < 16; set++) {
+        int any = 0;
+        l.n = 0;
+        put_s(&l, "ok");
+        for (int f = 0; f < 4; f++) {
+            put_s(&l, (set & form_bits[f]) ? form_names[f] : "");
+        }
+        put_s(&l, ":");
+        for (u64 i = 0; i < CASES; i++) {
+            if (good[i] == set) {
+                any = 1;
+                put_s(&l, " ");
+                put_s(&l, cases[i].name);
+            }
+        }
+        put_s(&l, "\n");
+        if (any) {
+            flush_to(&l, 1);
+        }
+    }
+    l.n = 0;
+    put_s(&l, "O rows=");
+    put_d(&l, rows);
+    put_s(&l, " bad=");
+    put_d(&l, bad);
+    put_s(&l, "\n");
+    flush_to(&l, 1);
     quit(bad ? 98 : 42);
 }
 

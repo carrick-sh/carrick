@@ -55,8 +55,9 @@ macro_rules! exec_witness_rows {
         ]);
         $crate::exec_witness_rows!(@form $check, tfork, [
             two_execs race, vs_exit_group or 7, plain one, parked_futex one,
-            parked_pipe one, children one, nonleader one, pending_process one,
-            cloexec one, fail_threads one, map_shared one, chain one, succ_forks one,
+            parked_pipe one, children one, nonleader one, pending_thread one,
+            pending_process one, in_handler one, cloexec one, fail_threads one,
+            map_shared one, chain one, succ_forks one,
         ]);
     };
     (@form $check:path, $form:ident, [$($case:ident $kind:ident $($status:literal)?,)*]) => {
