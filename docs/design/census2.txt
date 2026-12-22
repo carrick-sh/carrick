@@ -1,0 +1,47 @@
+Hit:6 https://deb.debian.org/debian-security trixie-security InRelease
+Reading package lists...
+E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 913 (apt-get)
+E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?
+Hit:6 https://deb.debian.org/debian-security trixie-security InRelease
+Reading package lists...
+Setting up strace (6.13+ds-1) ...
+Processing triggers for man-db (2.13.1-1) ...
+Processing triggers for libc-bin (2.41-12+deb13u6) ...
+/usr/bin/strace
+/usr/bin/strace
+0
+RC inst_nginx 0
+Setting up nginx (1.26.3-3+deb13u12) ...
+Upgrading binary: nginx.
+Processing triggers for man-db (2.13.1-1) ...
+RC inst_tmux 0
+Processing triggers for debianutils (5.23.2) ...
+Processing triggers for libc-bin (2.41-12+deb13u6) ...
+RC inst_pg 0
+Processing triggers for man-db (2.13.1-1) ...
+Processing triggers for libc-bin (2.41-12+deb13u6) ...
+RC purge 0
+RC dpkgl 0
+RC vim 0
+RC manpy 0
+RC pip 0
+CENSUS distinct 150 total 555456
+PROG dpkgl distinct 27 calls 184
+PROG inst_nginx distinct 119 calls 50553
+PROG inst_pg distinct 146 calls 384961
+PROG inst_tmux distinct 108 calls 45057
+PROG manpy distinct 65 calls 28629
+PROG pip distinct 71 calls 16488
+PROG purge distinct 94 calls 28692
+PROG vim distinct 43 calls 892
+ALL newfstatat:74952 read:68827 close:61914 openat:55873 write:41143 lseek:32436 mmap:28194 ioctl:25164 fstat:21017 readlink:17858 recvmsg:9482 rmdir:7959 rt_sigprocmask:7445 rt_sigaction:7136 mprotect:7112 brk:6548 rename:6328 sync_file_range:5514 wait4:4261 fsync:3837 fcntl:3712 utimensat:3186 getdents64:3086 set_robust_list:3044 pread64:2654 pwrite64:2642 munmap:2594 fchmod:2454 fchown:2372 dup2:2126 exit_group:2100 access:1978 clone:1920 futex:1823 rt_sigreturn:1751 pselect6:1538 unlink:1413 pipe2:1365 statfs:1277 execve:1230 prlimit64:1178 getrandom:1156 rseq:1124 arch_prctl:1086 set_tid_address:1086 getpid:1047 mkdir:1038 prctl:864 geteuid:814 getuid:677 getgid:590 getegid:524 chmod:522 symlink:507 fstatfs:474 connect:459 socket:413 getsockopt:362 getcwd:338 statx:281 umask:280 flock:267 chown:235 chdir:219 vfork:177 ftruncate:176 setsockopt:152 msync:120 poll:119 ppoll:115 pwritev:108 sendmsg:105 getppid:90 faccessat2:88 unlinkat:78 name_to_handle_at:74 lchown:64 getsockname:63 dup:54 kill:51 uname:48 fadvise64:46 bind:45 clone3:45 recvfrom:43 gettid:43 sendto:41 seccomp:40 getpeername:38 madvise:38 exit:38 sched_getaffinity:36 fchownat:30 copy_file_range:27 setresgid:26 setresuid:26 dup3:26 link:26 setgroups:24 mkdirat:24 sigaltstack:20 fdatasync:18 capget:16 close_range:16 getgroups:15 fchmodat:14 getresuid:13 getresgid:13 epoll_create1:13 clock_gettime:10 setsid:10 alarm:10 epoll_ctl:10 flistxattr:10 open:8 signalfd4:8 capset:8 fallocate:6 renameat2:5 renameat:5 mknodat:4 inotify_init1:4 inotify_add_watch:4 waitid:4 epoll_pwait2:4 shmget:4 shmat:4 shmdt:4 shmctl:4 sendfile:4 mremap:4 getpgrp:3 setregid:3 setreuid:3 fsetxattr:3 symlinkat:2 fchdir:2 writev:2 setuid:2 listen:2 readlinkat:2 listxattr:2 clock_nanosleep:1 getpriority:1 setpriority:1 timerfd_create:1 timerfd_settime:1 pidfd_open:1 setgid:1 setitimer:1
+ARGS paths 38 /sys/fs/selinux:627 /proc/filesystems:627 /dev/null:108 /dev/urandom:96 /proc/self/fd:81 /proc/sys/kernel/cap_last_cap:59 /proc/self/exe:55 /dev/pts/N:54 /proc/sys/kernel/ngroups_max:53 /proc/meminfo:41 /proc/:39 /proc/N/root:37 /proc/self/maps:20 /proc/self/fd/N:20 /dev/log:15 /dev/tty:10 /proc/N/status:10 /proc/sys/vm/overcommit_memory:8 /proc/self/stat:8 /proc/N/mountinfo:5 /proc/self/mountinfo:5 /dev/ptmx:4 /proc/sys/fs/nr_open:4 /proc/cmdline:3 /proc/self/status:3 /proc/sys/kernel/random/boot_id:2 /sys/fs/smackfs/:2 /dev/shm/PostgreSQL.14206076:2 /dev/shm/PostgreSQL.553922722:2 /dev/shm/PostgreSQL.2083473114:2 /dev/shm/PostgreSQL.1663162538:2 /dev/shm/PostgreSQL.1502819628:2 /dev/shm/PostgreSQL.3585645932:2 /dev/shm/PostgreSQL.1598894932:2 /proc/N/cmdline:2 /proc/N/cgroup:2 /proc/N/comm:1 /proc/self/loginuid:1
+ARGS ioctl 12 TCGETS:16170 FS_IOC_FIEMAP:8783 TIOCGWINSZ:70 FIOCLEX:62 FIONBIO:36 BTRFS_IOC_CLONE:16 TIOCSCTTY:9 TIOCGPTN:8 TIOCSPTLCK:4 TIOCGPGRP:4 FS_IOC_GETFLAGS:1 FS_IOC_SETFLAGS:1
+ARGS fcntl 8 F_SETFD:2382 F_GETFD:630 F_DUPFD:243 F_GETFL:189 F_DUPFD_CLOEXEC:83 F_SETLK:75 F_SETFL:65 F_SETLKW:45
+ARGS prctl 11 PR_CAPBSET_READ:611 PR_GET_SECUREBITS:59 PR_GET_NO_NEW_PRIVS:59 PR_CAP_AMBIENT:59 PR_GET_NAME:36 PR_SET_NO_NEW_PRIVS:9 PR_SET_MM:8 PR_GET_SECCOMP:8 PR_SET_NAME:7 PR_SET_PDEATHSIG:4 PR_SET_KEEPCAPS:4
+ARGS futex 4 FUTEX_WAKE_PRIVATE:1368 FUTEX_WAIT_BITSET_PRIVATE:359 FUTEX_WAIT_PRIVATE:60 FUTEX_WAIT_BITSET:36
+ARGS socket 7 AF_UNIX,SOCK_STREAM:361 AF_NETLINK,SOCK_RAW:16 AF_UNIX,SOCK_DGRAM:15 AF_INET,SOCK_STREAM:7 AF_INET,SOCK_DGRAM:6 AF_INET6,SOCK_DGRAM:5 AF_INET6,SOCK_STREAM:3
+ARGS setsockopt 7 SOL_SOCKET,SO_RCVBUF:36 SOL_SOCKET,SO_RCVBUFFORCE:36 SOL_SOCKET,SO_SNDBUF:36 SOL_SOCKET,SO_SNDBUFFORCE:36 SOL_IP,IP_RECVERR:4 SOL_SOCKET,SO_REUSEADDR:2 SOL_TCP,TCP_NODELAY:2
+ARGS getsockopt 9 SOL_SOCKET,SO_RCVBUF:72 SOL_SOCKET,SO_SNDBUF:72 SOL_SOCKET,SO_PEERCRED:66 SOL_SOCKET,SO_PEERSEC:36 SOL_SOCKET,SO_PEERGROUPS:36 SOL_SOCKET,SO_PEERPIDFD:36 SOL_SOCKET,SO_ACCEPTCONN:36 SOL_SOCKET,SO_ERROR:6 SOL_SOCKET,SO_TYPE:2
+ALLDONE
+
