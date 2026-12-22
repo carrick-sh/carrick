@@ -8459,7 +8459,6 @@ fn non_leader_exec_adopts_after_leader_drain_for<
             let vacate_observed = Arc::new(core::sync::atomic::AtomicBool::new(false));
             let vacate_observed_hook = vacate_observed.clone();
             let leader_control = fixture.control;
-            let leader_page = fixture.page;
             let leader_zone = fixture.zone;
             let leader_slot = fixture.slot;
             let leader_runtime = fixture.runtime.clone();
@@ -8485,14 +8484,8 @@ fn non_leader_exec_adopts_after_leader_drain_for<
                     0,
                     "vacate_terminal_space must run before release_terminal_space clears installed_space"
                 );
-                let graph = leader_runtime.graph.lock();
-                let ready_during_vacate = graph
-                    .pending
-                    .exit(&process_key)
-                    .expect("pending exec must stay open while losing leader vacates")
-                    .ready_or_record(leader_page, false);
                 assert!(
-                    !ready_during_vacate,
+                    !pending_exec_is_ready(&leader_runtime, process_key),
                     "winning exec owner must not observe readiness before vacate_terminal_space completes"
                 );
                 vacate_observed_hook.store(true, Ordering::Release);
@@ -8527,14 +8520,7 @@ fn non_leader_exec_adopts_after_leader_drain_for<
                 "entryless losing member must invoke vacate_terminal_space"
             );
             assert!(
-                fixture
-                    .runtime
-                    .graph
-                    .lock()
-                    .pending
-                    .exit(&process_key)
-                    .expect("pending exec must remain until owner resumes")
-                    .ready_or_record(fixture.page, false),
+                pending_exec_is_ready(&fixture.runtime, process_key),
                 "winning exec owner must observe readiness only after vacate_terminal_space and publication complete"
             );
             assert_eq!(
@@ -8721,11 +8707,34 @@ fn non_leader_exec_adopts_after_leader_drain_for<
     assert!(core::ptr::eq(resources.control, sibling.control));
 }
 
+/// Whether the pending exec may go on now, read as its owner reads it: the
+/// registry's rows, then the graph.
+#[cfg(test)]
+fn pending_exec_is_ready<M: Clone, C: ProcessContext>(
+    runtime: &NativeProcessRuntime<'_, M, C>,
+    process: TaskKey,
+) -> bool {
+    let rows = runtime.registry.get().unwrap().state.lock();
+    let graph = runtime.graph.lock();
+    let page = graph.owner.task(process).unwrap().native().resources().page;
+    let pending = graph
+        .pending
+        .exit(&process)
+        .expect("the exec must stay pending until its owner resumes");
+    let others = rows.others(
+        core::ptr::from_ref(runtime.zone).addr(),
+        process,
+        pending.caller.control(),
+        page,
+    );
+    pending.ready_or_record(page, others, false)
+}
+
 /// #3435: when a winning exec thread is already past `enter_registered` and
 /// observes `ready_or_record == true` in `park_exec_closing` immediately after
 /// a drained sibling publishes `host_retirement` under the graph lock—before
-/// the losing vCPU finishes `retire_thread_identity`—`complete_exec_prepared`
-/// folds the sibling receipt before validating sole membership.
+/// the losing vCPU finishes `retire_thread_identity`—`prove_exec_alone` folds
+/// the sibling receipt before it proves sole membership.
 #[cfg(test)]
 #[test]
 fn arm_native_exec_folds_drained_sibling_receipt_before_validation() {

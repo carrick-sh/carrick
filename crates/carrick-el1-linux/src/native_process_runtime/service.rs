@@ -4755,27 +4755,28 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// Prove every fallible graph and scheduler condition before the consuming
-    /// host adoption crossing. The exec-draining lifecycle gate and sole-member
-    /// check keep these rows stable until `commit_exec_successor` publishes.
+    /// host adoption crossing. The closed gate and the proof that this caller
+    /// is `alone` keep these rows stable until `commit_exec_successor`
+    /// publishes.
     #[inline(never)]
     fn validate_exec_successor(
         &self,
         address: AddressContext<RootGpa>,
+        alone: &SoleNativeMember,
     ) -> Result<Box<ValidatedExecSuccessor<'a>>, NativeFailure> {
         let registry = self.runtime.registry.get().ok_or(NativeFailure::Stale)?;
         let state = registry.state.lock();
         let record_key = NativeProcessRegistry::<M, C>::record_key(self.source.zone, self.record);
-        let old_key = *state.records.get(&record_key).ok_or(NativeFailure::Stale)?;
+        let old_key = alone.caller();
         let old_member = state.members.get(&old_key).ok_or(NativeFailure::Stale)?;
         if old_member.process != self.key || old_member.record != self.record {
             return Err(NativeFailure::Stale);
         }
-        let (old_group, keys) = state
+        let (old_group, _) = state
             .by_process
             .get(&(old_key.carrier, self.key))
             .ok_or(NativeFailure::Stale)?;
-        if keys.as_slice() != [old_key]
-            || self.control.visible_tid() != Some(self.calling_tid)
+        if self.control.visible_tid() != Some(self.calling_tid)
             // The record names its task key, the entry's own binding task;
             // the calling tid is the namespace view, another domain.
             || self.source.zone.record(self.record.id).identity().tid != self.binding.task.raw()
@@ -4820,9 +4821,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if old_key != new_key && state.members.contains_key(&new_key) {
             return Err(NativeFailure::Stale);
         }
-        if resources.members.len() != 1
-            || resources.members[0].record != self.record
-            || resources.address != self.caller_address
+        if resources.address != self.caller_address
             || row
                 .threads
                 .threads
@@ -4978,6 +4977,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         request: ServiceRequest,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         mut pending: Box<PendingService<'a>>,
+        alone: &SoleNativeMember,
     ) -> Result<NativeResume, NativeProcessError> {
         let manifest = match pending.reply.take() {
             Some(PendingServiceReply::Exec(manifest)) => manifest,
@@ -5017,18 +5017,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             control,
             mut exec_successor,
         } = pending.into_exec_custody();
-        // Fold any exact host-retirement receipts published by drained
-        // siblings under the graph lock before validating sole membership
-        // (#3435).
-        if let Some(registry) = self.runtime.registry.get() {
-            let fold_wakes = registry.fold_host_receipts(self.runtime, self.key);
-            if !fold_wakes.is_empty()
-                && let Err(error) = self.publish_signal_wakes(fold_wakes)
-            {
-                self.run_failure = Some(error.run_failure_reason().at_caller());
-            }
-        }
-        let validated = match self.validate_exec_successor(expected_address) {
+        let validated = match self.validate_exec_successor(expected_address, alone) {
             Ok(validated) => validated,
             Err(error) => {
                 let _ = error;
@@ -5042,23 +5031,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ));
             }
         };
-        let sole_member = {
-            let graph = self.runtime.graph.lock();
-            graph
-                .owner
-                .task(self.key)
-                .is_ok_and(|row| row.native().resources().members.len() == 1)
-        };
-        if !sole_member {
-            return Ok(self.cancel_refused_exec(
-                receipt,
-                ExecServiceCustody {
-                    claim,
-                    control,
-                    exec_successor,
-                },
-            ));
-        }
         let (resources_borrowed, custody, prepared_fds) = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {
@@ -5075,17 +5047,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     ));
                 }
             };
-            if resources.members.len() != 1 {
-                drop(graph);
-                return Ok(self.cancel_refused_exec(
-                    receipt,
-                    ExecServiceCustody {
-                        claim,
-                        control,
-                        exec_successor,
-                    },
-                ));
-            }
             // #3799 step 7: read the row's loan here, under the graph lock
             // this block already holds and before the descriptor stage takes
             // the shared fd-map guard. The order is graph, then fd map: a
@@ -5402,6 +5363,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             },
         );
         let ready = {
+            // Lock order: bucket, registry, graph. A member that leaves after
+            // this look publishes under the bucket this lane holds.
+            let rows = self
+                .runtime
+                .registry
+                .get()
+                .ok_or(NativeProcessError::Stale)?
+                .state
+                .lock();
             let graph = self.runtime.graph.lock();
             let page = graph
                 .owner
@@ -5410,10 +5380,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .native()
                 .resources()
                 .page;
+            let others = rows.others(
+                core::ptr::from_ref(zone).addr(),
+                self.key,
+                self.control,
+                page,
+            );
             graph.pending.exit(&self.key).is_some_and(|pending| {
                 pending.exec().is_some()
                     && core::ptr::eq(pending.caller.control(), self.control)
-                    && pending.ready_or_record(page, true)
+                    && pending.ready_or_record(page, others, true)
             })
         };
         if ready {
@@ -5591,6 +5567,28 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
 
+    /// Every other member has left, the last ones perhaps by a host receipt
+    /// whose row is still filed (#3435). Fold those and take the registry's
+    /// proof that only this caller is left. Without it the member indexes
+    /// disagree, which is the carrier's fault and never the guest's.
+    #[inline(never)]
+    fn prove_exec_alone(&mut self) -> Result<SoleNativeMember, NativeProcessError> {
+        let registry = self
+            .runtime
+            .registry
+            .get()
+            .ok_or(NativeProcessError::Stale)?;
+        let fold_wakes = registry.fold_host_receipts(self.runtime, self.key);
+        if !fold_wakes.is_empty() {
+            self.publish_signal_wakes(fold_wakes)?;
+        }
+        registry
+            .sole_member(self.runtime, self.key, self.record)
+            .ok_or(NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::ExecAdoption,
+            ))
+    }
+
     #[inline(never)]
     fn finish_exec_closing_ready(
         &mut self,
@@ -5599,17 +5597,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if self.settle_exec_owed_fork_abort()? {
             return Ok(NativeResume::Left(None));
         }
+        let alone = self.prove_exec_alone()?;
         let (pending, settled) = self
             .runtime
             .graph
             .lock()
             .pending
-            .remove_settled_exec(&self.key, page)
+            .remove_settled_exec(&self.key, page, &alone)
             .ok_or(NativeProcessError::Stale)?;
         page.clear_exit_wait();
         page.await_exec_binding_after_close()
             .map_err(|_| NativeProcessError::Stale)?;
-        let result = self.complete_exec_prepared(pending.request, pending.receipt, pending.pending);
+        let result =
+            self.complete_exec_prepared(pending.request, pending.receipt, pending.pending, &alone);
         if matches!(result, Ok(NativeResume::NoPending)) {
             // Only a committed successor reopens admission. A refused exec is
             // converted into process closing and must never resurrect the
