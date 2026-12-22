@@ -24,7 +24,7 @@ const ENGINE: &[&str] = &["carrick-machine", "carrick-cpu-model", "carrick-wire"
 #[rustfmt::skip]
 const TABLE: &[Row] = &[
     ("carrick-wire", &[], NONE),
-    ("carrick-sync", &[], NONE),
+    ("carrick-sync", &["carrick-wire"], NONE),
     ("carrick-arch", &["carrick-wire"], NONE),
     ("carrick-mem", &["carrick-sync", "carrick-arch", "carrick-wire"], NONE),
     ("carrick-kernel", &["carrick-mem", "carrick-sync", "carrick-arch", "carrick-wire"], NONE),
@@ -122,8 +122,8 @@ fn layers_catches_each_mistake() {
         )]))
     };
     assert_eq!(
-        one("carrick-sync", "carrick-wire"),
-        ["carrick-sync may not use carrick-wire"]
+        one("carrick-wire", "carrick-sync"),
+        ["carrick-wire may not use carrick-sync"]
     );
     assert_eq!(one("carrick-mem", "libc"), ["carrick-mem may not use libc"]);
     assert_eq!(

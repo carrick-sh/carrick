@@ -277,6 +277,12 @@ fn fault_address() -> u64 {
     address
 }
 
+/// The lowest byte of a stack. The CPUs' own come first.
+fn lowest(place: usize) -> NonNull<u8> {
+    NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8)
+        .expect("the area isn't at zero")
+}
+
 // SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the
 // argument for flushes.
 unsafe impl Arch for X86 {
@@ -426,10 +432,13 @@ unsafe impl Arch for X86 {
         for (entry, page) in entries[first..].iter().zip(pages) {
             entry.store(page.start().0 | KERNEL, Release);
         }
-        let lowest = STACKS + place * SLOT + (SLOT - KernelStack::LEN);
-        let lowest = NonNull::new(lowest as *mut u8).expect("the area isn't at zero");
+        let lowest = lowest(place);
         // SAFETY: mapped just now, out of frames that are nobody else's.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+
+    fn stack_at(place: usize) -> NonNull<u8> {
+        lowest(place + MAX_CPUS)
     }
 
     unsafe fn new_root(table: Frame) -> Root {

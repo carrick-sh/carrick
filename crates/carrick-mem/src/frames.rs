@@ -2,8 +2,8 @@
 use crate::{MemObject, Pool, Space, Stacks, Sys};
 use carrick_arch::Frame;
 use carrick_sync::{At, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{BootRecord, StartError};
-use core::marker::PhantomData;
+use carrick_wire::{Gpa, StartError};
+use core::{marker::PhantomData, ops::Range};
 
 /// Memory ran out. Always possible, and never fatal by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,10 +23,10 @@ pub struct Memory<S: Sys> {
 }
 impl<S: Sys> Memory<S> {
     /// # Safety
-    /// Called once in the life of the machine. Everything from the record's `free_base` to the end
-    /// of RAM is unused. The result goes where [`Sys::memory`] finds it before it is used, and never
-    /// moves again.
-    pub unsafe fn new(record: &'static BootRecord) -> Memory<S> {
+    /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
+    /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
+    /// never moves again.
+    pub unsafe fn new(free: Range<Gpa>) -> Memory<S> {
         todo!()
     }
     /// For what lives as long as the machine, such as a personality. It is never freed, and no test

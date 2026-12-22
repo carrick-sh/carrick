@@ -315,7 +315,7 @@ mod imp {
                     spaces[i].root(),
                     VaRange {
                         start: user(STORM_VA),
-                        pages,
+                        pages: Pages(pages),
                     },
                 )
                 .wait();
@@ -373,7 +373,7 @@ mod imp {
             }
             let range = VaRange {
                 start: user(MASKED_VA),
-                pages: 1,
+                pages: Pages(1),
             };
             for round in 0..rounds {
                 let old = frames[(round & 1) as usize];

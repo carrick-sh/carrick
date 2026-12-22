@@ -64,7 +64,13 @@ mod imp {
             let peer = CpuId(1);
             let before_skipped = programs::skipped_parked();
             let rounds = cx.rounds() as u64;
-            for g in 1..=rounds {
+            let (mut g, mut fair) = (0u64, 0u64);
+            while if wait_parked {
+                g < rounds
+            } else {
+                fair < rounds
+            } {
+                g += 1;
                 if wait_parked {
                     while programs::is_parked(peer) {
                         core::hint::spin_loop();
@@ -73,6 +79,8 @@ mod imp {
                         core::hint::spin_loop();
                     }
                 }
+                let rv0 = programs::steal_version(peer);
+                let reads0 = words[2].load(SeqCst);
                 let frame = frames[(g & 1) as usize];
                 first_word(frame).store(g, SeqCst);
                 space.unmap(WINDOW);
@@ -81,13 +89,18 @@ mod imp {
                 } else {
                     programs::flush_local_only(VaRange {
                         start: user(WINDOW),
-                        pages: 1,
+                        pages: Pages(1),
                     });
                 }
                 space.map(WINDOW, frame, READ_ONLY);
                 words[0].store(g, SeqCst);
                 if !wait_parked {
                     cx.spin(1000);
+                }
+                let reads1 = words[2].load(SeqCst);
+                let rv1 = programs::steal_version(peer);
+                if rv0 & 1 == 0 && rv0 == rv1 && reads1 > reads0 {
+                    fair += 1;
                 }
             }
             words[3].store(1, SeqCst);
@@ -101,6 +114,8 @@ mod imp {
                 programs::skipped_parked().saturating_sub(before_skipped),
                 Relaxed,
             );
+            cx.shared.out[4].store(fair, Relaxed);
+            cx.shared.out[5].store(g, Relaxed);
             cx.record_done(rounds as u32);
         } else if cx.cpu == CpuId(1) {
             let space = loop {
@@ -213,7 +228,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         }
         let range = VaRange {
             start: user(WAIT_VA_SECOND),
-            pages: 1,
+            pages: Pages(1),
         };
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];

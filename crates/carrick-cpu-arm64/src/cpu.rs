@@ -245,6 +245,12 @@ fn die(frame: u64, sp: u64) -> ! {
     Arm64::halt(HaltCode::FATAL)
 }
 
+/// The lowest byte of a stack. The CPUs' own come first.
+fn lowest(place: usize) -> NonNull<u8> {
+    NonNull::new((STACKS + place * SLOT + (SLOT - STACK)) as *mut u8)
+        .expect("the area isn't at zero")
+}
+
 impl Arm64 {
     const ALL_PLACES: usize = 512 * PLACES;
 }
@@ -302,10 +308,13 @@ unsafe impl Arch for Arm64 {
             entry.store(page.start().0 | KERNEL | pte::VALID, Relaxed);
         }
         arm::finish_flush(); // so that every CPU's next look finds them
-        let lowest = STACKS + place * SLOT + (SLOT - STACK);
-        let lowest = NonNull::new(lowest as *mut u8).expect("the area isn't at zero");
+        let lowest = lowest(place);
         // SAFETY: mapped above with nothing below it, never unmapped, and `place` is unique.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+
+    fn stack_at(place: usize) -> NonNull<u8> {
+        lowest(place + MAX_CPUS)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {
@@ -398,7 +407,7 @@ unsafe impl Arch for Arm64 {
         unsafe { arm::switch_space(Gpa(&raw const no_user as u64 - DIRECT), ID) }
     }
     fn flush(_: &Root, range: VaRange) -> Flushing {
-        arm::start_flush(ID, range.start.get(), range.pages);
+        arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
     fn publish_code(frame: Frame) {

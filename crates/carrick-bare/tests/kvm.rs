@@ -174,6 +174,19 @@ fn control_flush_without_flush() {
 }
 
 #[test]
+fn a_cpu_flushes_its_own_range() {
+    passes::<Kvm>(&guest(), opts(), "a_cpu_flushes_its_own_range", 1, 200);
+}
+
+#[test]
+fn control_own_range_not_flushed() {
+    let end = run::<Kvm>(&guest(), opts(), "control_own_range_not_flushed", 1, 200);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.crashes.is_empty(), "{end}");
+    assert!(end.words.contains("stale translation"), "{end}");
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
     let elf = guest();
     for cpus in [1, 2, 4] {
@@ -381,10 +394,16 @@ fn control_parked_cpu_not_flushed() {
 fn control_flush_tell_nobody() {
     let rounds = 500;
     let end = passes_pinned("control_flush_tell_nobody", rounds);
-    let [ran, late, reads, skipped, ..] = end.out;
-    println!("control_flush_tell_nobody: rounds={ran} late={late} reads={reads} skipped={skipped}");
+    let [ran, late, reads, skipped, fair, total, ..] = end.out;
+    println!(
+        "control_flush_tell_nobody: rounds={ran} total={total} fair={fair} late={late} reads={reads} skipped={skipped}"
+    );
     assert_eq!(ran, u64::from(rounds));
+    assert_eq!(fair, u64::from(rounds));
     assert!(reads > 0, "reader never ran");
     assert_eq!(skipped, 0, "control must not ask KVM to flush");
-    assert!(late > 0, "control saw 0 stale reads; test is blind");
+    assert!(
+        late > 0,
+        "control saw 0 stale reads in {fair} fair rounds; test is blind"
+    );
 }

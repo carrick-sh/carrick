@@ -2,7 +2,7 @@
 //! its result in the same lock hold.
 use crate::{
     Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node, Observer,
-    Platform, Spin, TimerL, Top, Waits, Word, check,
+    Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
     word::{Source, say},
 };
@@ -32,13 +32,10 @@ pub trait Prompt: State {}
 /// The deadline is absolute, so waiting again after an interruption doesn't start it over.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Until {
-    pub deadline: Option<Instant>,
+    pub deadline: Option<Ticks>,
     /// Alerts that end the wait. A kill always does.
     pub accept: Alerts,
 }
-/// A point on the platform's clock, in the platform's own unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Instant(pub u64);
 
 pub struct Gate<T: State, L: Spin, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
 
@@ -62,11 +59,11 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
     }
 }
 
-/// `Some` if `T` is [`Clock`], whose `Want` is [`Instant`].
-fn as_instant<T: State>(want: &T::Want) -> Option<Instant> {
+/// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
+fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
     (core::any::TypeId::of::<T>() == core::any::TypeId::of::<Clock>()).then(|| {
-        // SAFETY: `T` is `Clock`, so `T::Want` is `Instant`.
-        unsafe { *ptr::from_ref(want).cast::<Instant>() }
+        // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
+        unsafe { *ptr::from_ref(want).cast::<Ticks>() }
     })
 }
 
@@ -107,7 +104,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
     unsafe fn link(&mut self, place: &Place<T, L, P>, want: T::Want) {
-        if let Some(deadline) = as_instant::<T>(&want)
+        if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
             // Check the front first so an earlier deadline is O(1); otherwise scan from the back
@@ -115,7 +112,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let before_first = self.queue.first().is_some_and(|f| {
                 // SAFETY: we hold the lock, and `f` is in our queue.
                 let (_, its) = unsafe { f.waiter() };
-                as_instant::<T>(&its).is_some_and(|d| deadline < d)
+                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
             });
             let prev = if before_first {
                 None
@@ -126,7 +123,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 while let Some(p) = prev {
                     // SAFETY: we hold the lock, and `p` is in our queue.
                     let (_, its) = unsafe { p.waiter() };
-                    if as_instant::<T>(&its).is_some_and(|d| d <= deadline) {
+                    if as_ticks::<T>(&its).is_some_and(|d| {
+                        d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
+                    }) {
                         break;
                     }
                     prev = self.queue.before(p);
@@ -166,7 +165,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(&want) {
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
-                    let sorted = as_instant::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
+                    let sorted = as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
                     if fifo || sorted {
                         break;
                     }
@@ -441,7 +440,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, H>,
         me: &Current<'_, P>,
         want: T::Want,
-        deadline: Option<Instant>,
+        deadline: Option<Ticks>,
         accept: Alerts,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
@@ -649,26 +648,26 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
 
 /// Each CPU's clock is a gate too: a timer claims its thread under the clock's lock.
 pub struct Clock {
-    now: Instant,
+    now: Ticks,
 }
 impl Clock {
-    pub const fn new(now: Instant) -> Clock {
+    pub const fn new(now: Ticks) -> Clock {
         Clock { now }
     }
 }
 impl State for Clock {
-    type Want = Instant;
+    type Want = Ticks;
     type Got = ();
     const NAME: &'static str = "the clock";
-    fn ready(&self, deadline: &Instant) -> bool {
+    fn ready(&self, deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &Instant) {}
+    fn take(&mut self, _: &Ticks) {}
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
     /// The queue is sorted by deadline, so the head holds the earliest.
-    fn earliest(&self) -> Option<Instant> {
+    fn earliest(&self) -> Option<Ticks> {
         let first = self.queue.first()?;
         // SAFETY: we hold the lock, and it is in our queue.
         Some(unsafe { first.waiter().1 })
@@ -678,7 +677,7 @@ impl<P: Platform> Timers<P> {
     /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
     /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
     /// one has.
-    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Instant) -> Option<Instant> {
+    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Ticks) -> Option<Ticks> {
         #[cfg(test)]
         if wrong!(TimerClaimsLate) {
             // Take the timer off the queue, and claim its thread once the lock is open.
@@ -714,7 +713,7 @@ impl<P: Platform> Timers<P> {
 fn sleep<H: MaySleep, P: Platform>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
-    deadline: Option<Instant>,
+    deadline: Option<Ticks>,
 ) {
     let Some(deadline) = deadline else {
         return me.word().sleep(at);
@@ -764,7 +763,7 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
     got: Option<R>,
-    deadline: Option<Instant>,
+    deadline: Option<Ticks>,
 ) -> Result<R, Ended> {
     let (won, due) = me.word().disarm();
     check(
