@@ -8331,7 +8331,28 @@ fn arm_native_non_leader_exec_adopts_after_leader_host_thread_drain() {
     non_leader_exec_adopts_after_leader_drain_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words, EntrylessRetirement::HostThread);
+    >(
+        arm_words,
+        EntrylessRetirement::HostThread,
+        EntrylessRetirement::HostThread,
+    );
+}
+
+/// #4258 edge 1: the group closes on a ring-owned leader that is off its seat
+/// in a host wait. Closing expects the ring to retire it, and the host does.
+/// The host's receipt must end the drain; otherwise the closing thread waits
+/// for a ring retirement that can't come.
+#[cfg(test)]
+#[test]
+fn arm_native_close_takes_the_hosts_receipt_for_a_ring_owned_leader() {
+    non_leader_exec_adopts_after_leader_drain_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_words,
+        EntrylessRetirement::Ring,
+        EntrylessRetirement::HostThread,
+    );
 }
 
 /// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
@@ -8343,7 +8364,11 @@ fn arm_native_non_leader_exec_adopts_after_leader_drain() {
     non_leader_exec_adopts_after_leader_drain_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words, EntrylessRetirement::Ring);
+    >(
+        arm_words,
+        EntrylessRetirement::HostThread,
+        EntrylessRetirement::Ring,
+    );
 }
 
 /// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
@@ -8355,17 +8380,31 @@ fn native_non_leader_exec_adopts_after_leader_drain() {
     non_leader_exec_adopts_after_leader_drain_for::<
         ParkedContextWords,
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
-    >(words, EntrylessRetirement::Ring);
+    >(
+        words,
+        EntrylessRetirement::HostThread,
+        EntrylessRetirement::Ring,
+    );
 }
 
+/// `closing` is the owner the group's closing expects to retire the leader;
+/// `retirement_mode` is the one that does.
 #[cfg(test)]
 fn non_leader_exec_adopts_after_leader_drain_for<
     C: ProcessContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
+    closing: EntrylessRetirement,
     retirement_mode: EntrylessRetirement,
 ) {
+    struct EntrylessModeGuard(EntrylessRetirement);
+    impl Drop for EntrylessModeGuard {
+        fn drop(&mut self) {
+            ENTRYLESS_RETIREMENT.with(|mode| mode.set(self.0));
+        }
+    }
+    let _mode_guard = EntrylessModeGuard(ENTRYLESS_RETIREMENT.with(|mode| mode.replace(closing)));
     let fixture = native_exec_fixture_for::<C, B>(make_words);
     let sibling = add_ring_born_exec_sibling(&fixture);
     let sibling_source = BornInZoneSource {
@@ -8445,17 +8484,7 @@ fn non_leader_exec_adopts_after_leader_drain_for<
         zone: fixture.zone,
         slot: fixture.slot,
     };
-    struct EntrylessModeGuard(EntrylessRetirement);
-    impl Drop for EntrylessModeGuard {
-        fn drop(&mut self) {
-            ENTRYLESS_RETIREMENT.with(|mode| mode.set(self.0));
-        }
-    }
-    let _mode_guard = (retirement_mode == EntrylessRetirement::Ring).then(|| {
-        EntrylessModeGuard(
-            ENTRYLESS_RETIREMENT.with(|mode| mode.replace(EntrylessRetirement::Ring)),
-        )
-    });
+    ENTRYLESS_RETIREMENT.with(|mode| mode.set(retirement_mode));
     let mut leader_service = fixture.service();
     assert_eq!(
         leader_service.entryless_retirement(fixture.page),
