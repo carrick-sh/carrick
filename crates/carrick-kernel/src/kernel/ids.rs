@@ -360,10 +360,10 @@ pub(crate) fn allocate_file_description_id() -> Result<FileDescriptionId, Object
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn birth_zone() -> std::sync::Arc<
+    pub(in crate::kernel) fn birth_zone() -> std::sync::Arc<
         carrick_hal::birth_serial::test_support::OwnedBirthZone<carrick_sched_core::ThreadCtx>,
     > {
         let layout = std::alloc::Layout::new::<carrick_sched_core::ZoneTables>();

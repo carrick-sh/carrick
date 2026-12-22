@@ -579,6 +579,71 @@ impl RegistryLock {
 mod tests {
     use super::*;
 
+    /// #2955: a vCPU stopped for good may have been cut off in the carrier's
+    /// id table. A run that ends gives its numbers back to that table, and
+    /// must not wait for the lock.
+    #[test]
+    fn a_kernel_drop_leaves_an_id_table_a_stopped_vcpu_holds() {
+        let source = crate::kernel::ids::tests::birth_zone();
+        let bootstrap = crate::kernel::RootBootstrap::for_reference_model(
+            41,
+            carrick_hal::ThreadId::from_guest_supplied_tid(41),
+            "stopped-guest-root".into(),
+        )
+        .unwrap()
+        .with_birth_source(source.clone());
+        let (kernel, root) = crate::kernel::Kernel::bootstrap_root(bootstrap).unwrap();
+        let (held, holds) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let () = source
+                .zone
+                .namespace()
+                .with_view(&carrick_sched_core::ShortLockSpin, |_| {
+                    held.send(()).unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                });
+        });
+        holds.recv().unwrap();
+        kernel.stop_guest_execution();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop((root, kernel));
+            let _ = done.send(());
+        });
+        // The bound only reports a teardown that spins.
+        returned
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the teardown waits for an id table a stopped vCPU holds");
+    }
+
+    /// Teardown still gives its numbers back to a table nobody holds.
+    #[test]
+    fn a_kernel_drop_after_the_stop_returns_its_ids_to_a_free_table() {
+        let source = crate::kernel::ids::tests::birth_zone();
+        let bootstrap = crate::kernel::RootBootstrap::for_reference_model(
+            41,
+            carrick_hal::ThreadId::from_guest_supplied_tid(41),
+            "stopped-guest-root".into(),
+        )
+        .unwrap()
+        .with_birth_source(source.clone());
+        let (kernel, root) = crate::kernel::Kernel::bootstrap_root(bootstrap).unwrap();
+        let reserved = || {
+            source
+                .zone
+                .namespace()
+                .with_view(&carrick_sched_core::ShortLockSpin, |ids| {
+                    ids.counts().reserved_numbers
+                })
+        };
+        assert_eq!(reserved(), 1);
+        kernel.stop_guest_execution();
+        drop((root, kernel));
+        assert_eq!(reserved(), 0);
+    }
+
     #[test]
     fn transferred_registry_claims_survive_host_handle_cleanup() {
         let registry = IdRegistry::with_range_for_tests(1, 8);
