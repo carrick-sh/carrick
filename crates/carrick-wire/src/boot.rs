@@ -87,6 +87,29 @@ const _: () = {
     assert!(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
 };
 
+/// The note with the header that an ELF file wants before it. A kernel file has one, in the section
+/// `.note.carrick`.
+#[repr(C, packed(4))]
+pub struct ElfNote {
+    owner_len: u32,
+    len: u32,
+    kind: u32,
+    owner: [u8; 8],
+    note: KernelNote,
+}
+impl ElfNote {
+    pub const fn new(note: KernelNote) -> ElfNote {
+        ElfNote {
+            owner_len: 8,
+            len: size_of::<KernelNote>() as u32,
+            kind: 1,
+            owner: *b"carrick\0",
+            note,
+        }
+    }
+}
+const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
+
 /// A register's number means something only to a leaf and to the adapters for the same CPU.
 /// Zero is an unused place.
 #[repr(C)]

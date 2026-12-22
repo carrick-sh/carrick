@@ -238,6 +238,17 @@ fn ram_and_image_are_unmapped_on_drop() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ram_asks_for_large_pages() {
+    let Ok(thp) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
+        println!("skipping: kernel has no transparent huge pages");
+        return;
+    };
+    if thp.contains("[never]") {
+        println!(
+            "skipping: transparent huge pages are disabled ({})",
+            thp.trim()
+        );
+        return;
+    }
     let ram = GuestRam::new(Gpa(BASE), BLOCK).unwrap();
     let (host, _) = ram.mapping();
     let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();

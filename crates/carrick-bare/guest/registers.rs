@@ -1,0 +1,63 @@
+//! What a program has in its registers, before and after the kernel ran.
+use crate::support::*;
+use carrick_arch::*;
+
+/// Every register reaches the program as the kernel set it, and comes out as the program left it,
+/// however often it was interrupted on the way.
+///
+/// It goes on until as many rounds as the host asked for were interrupted inside the program, by
+/// the alarm or by another CPU. It reports how many rounds that took.
+static REGISTERS_DONE: AtomicBool = AtomicBool::new(false);
+
+pub fn survive_a_trap(cx: &mut Cx) {
+    if cx.cpu != FIRST {
+        while !REGISTERS_DONE.load(Acquire) {
+            A::wake(FIRST);
+            cx.bump_done();
+            cx.spin(1000);
+        }
+        return;
+    }
+    const CODE: u64 = 0x40_0000;
+    const TIMES: u64 = 1000;
+    let space = Space::new();
+    let end = space.map_code(CODE, programs::count(), TIMES);
+    space.map_code(end, programs::call(), 1);
+    space.activate();
+    let (mut rounds, mut interrupted, mut usual) = (0, 0, u64::MAX);
+    while interrupted < cx.rounds() {
+        let mut regs = Regs::start(user(CODE), user(0));
+        programs::fill(&mut regs, || cx.chance.next());
+        let mut want = regs.clone();
+        programs::counted(&mut want, TIMES);
+        let how = programs::called(&mut want);
+        // Nobody saves this until another thread runs, so the kernel has to leave it alone.
+        let (mut extra, mut now) = (Extra::default(), Extra::default());
+        programs::fill_extra(&mut extra, || cx.chance.next());
+        A::load_extra(&extra);
+        // Aim for the middle of the program, which takes as long as the shortest round so far.
+        let start = A::now().0;
+        A::alarm(Some(Ticks(start + cx.chance.below(usual.min(1000)))));
+        let mut inside = false;
+        let stopped = loop {
+            match A::enter_user(&mut regs) {
+                Trap::Pending => {
+                    A::cpu().pending.swap(0, SeqCst);
+                    inside |= regs.pc() != CODE;
+                }
+                other => break other,
+            }
+        };
+        usual = usual.min(A::now().0 - start).max(1);
+        assert_eq!(stopped, how, "round {rounds}");
+        let wrong = programs::first_difference(&regs, &want);
+        assert_eq!(wrong, None, "round {rounds}");
+        A::save_extra(&mut now);
+        assert!(now == extra, "round {rounds}: the kernel used vector state");
+        interrupted += inside as u32;
+        rounds += 1;
+        cx.shared.out[0].store(rounds, Relaxed);
+        cx.record_done(interrupted);
+    }
+    REGISTERS_DONE.store(true, Release);
+}

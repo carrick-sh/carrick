@@ -3,6 +3,7 @@ use crate::{Backend, Cpu, CpuCount, CpuError, CpuId, EntryState, Stop};
 use std::{
     io,
     marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
@@ -22,6 +23,7 @@ struct Count {
     /// The first CPU that couldn't be made. It never counts as bound, so `bound` stays short.
     failed: Option<(CpuId, CpuError)>,
     aborted: bool,
+    panicked: bool,
 }
 impl Roster {
     /// Give each seat to one thread.
@@ -65,7 +67,7 @@ impl Roster {
         }
         self.changed.notify_all();
     }
-    /// The first CPU that couldn't be made, and why. It answers once.
+    /// The first CPU that couldn't be made, or panicked while running, and why. It answers once.
     pub fn failure(&self) -> Option<(CpuId, CpuError)> {
         self.now().failed.take()
     }
@@ -73,6 +75,20 @@ impl Roster {
     pub fn all_left(&self, _: Sealed) {
         self.leave();
         self.wait(self.now(), |now| now.left < self.cpus.get());
+    }
+    fn end_on_panic(&self, id: CpuId) {
+        let mut now = self.now();
+        if !now.panicked {
+            now.panicked = true;
+            if now.failed.is_none() {
+                now.failed = Some((id, CpuError(io::Error::other("its thread panicked"))));
+            }
+        }
+    }
+    /// True once any CPU thread has panicked while running. Safe to ask from any thread, any
+    /// number of times.
+    pub fn is_panicked(&self) -> bool {
+        self.now().panicked
     }
     fn leave(&self) {
         self.now().left += 1;
@@ -124,9 +140,14 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything. A panic goes on to the caller: while
-/// running, the other CPUs keep running (nobody tells them to stop), and the panicking CPU is
-/// dropped while the others run. The other CPUs don't wait for it at teardown.
+/// A CPU thread's whole life. `on_stop` decides everything. A panic while binding aborts the
+/// start; a panic while running records the CPU in [`Roster::failure`], sets the panicked flag,
+/// kicks every other CPU, waits until all CPUs have left before destroying any CPU (so no backend
+/// destroys a vCPU while peers run), and then resumes the panic on this thread.
+///
+/// Once another CPU has panicked, `Stop::Kicked` leaves without calling `on_stop`; every other
+/// stop is passed to `on_stop` once before leaving. Do not hold a CPU inside `on_stop` without
+/// checking [`Roster::is_panicked`], or the panicking thread waits for it.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -148,8 +169,30 @@ pub fn run_cpu<B: Backend>(
         return;
     };
     place.running = true;
-    while on_stop(id, cpu.run(&sealed)) == Next::Again {}
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            let stop = cpu.run(&sealed);
+            let panicked = roster.is_panicked();
+            if panicked && matches!(stop, Stop::Kicked) {
+                break;
+            }
+            if on_stop(id, stop) != Next::Again || panicked {
+                break;
+            }
+        }
+    }));
+    if outcome.is_err() {
+        roster.end_on_panic(id);
+        for other in (0..roster.cpus.get()).filter(|&other| other != id.0) {
+            let _ = catch_unwind(AssertUnwindSafe(|| vm.kick(CpuId(other))));
+        }
+    }
+    drop(place);
     roster.all_left(sealed);
+    drop(cpu);
+    if let Err(payload) = outcome {
+        resume_unwind(payload);
+    }
 }
 /// Tells the others if this thread panics.
 struct Place<'a> {
