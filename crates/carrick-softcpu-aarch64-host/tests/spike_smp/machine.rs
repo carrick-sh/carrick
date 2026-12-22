@@ -442,12 +442,14 @@ impl World {
 /// Low bit of a frame's generation.
 const IS_CODE: u64 = 1;
 
-/// Parts of today's memory owner to put back, for a test.
+/// Parts of today's engine and memory owner to put back, for a test.
 #[derive(Clone, Copy, Default)]
 pub struct Today {
     /// Mark a page as code when it first runs, without waiting for the other
     /// CPUs, and lend no marked page for writing.
     pub marks: bool,
+    /// Read a block's code generation after its fetch.
+    pub late_tag: bool,
     /// Slow stores use `memcpy`.
     pub memcpy: bool,
     /// Never lend this page for writing: every store to it is a slow one.
@@ -872,7 +874,8 @@ impl Engine {
         };
         let mut runner = HostBlockRunner::new()
             .unwrap()
-            .with_native_atomics(self.atomics == Atomics::Native);
+            .with_native_atomics(self.atomics == Atomics::Native)
+            .with_late_code_tag(self.today.late_tag);
         let mut cache = DispatchCache::default();
         let mut monitor = ExclusiveMonitor::default();
         let mut tenure = Tenure::new(HandoffRule::default());

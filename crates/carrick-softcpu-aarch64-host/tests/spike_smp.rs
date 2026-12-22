@@ -384,27 +384,36 @@ fn spike_6_rewritten_code_is_never_stale() {
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6b_a_page_becoming_code_is_never_stale() {
     let _alone = alone();
-    let engine = |marks, flush| {
+    let engine = |marks, late_tag, flush| {
         let today = Today {
             marks,
+            late_tag,
             ..Today::default()
         };
         Box::new(Engine::new(Atomics::Native, flush).like_today(today))
     };
     let mut bad = 0;
     idle_and_loaded(|load| {
-        let n = rounds(if load == "idle" { 50_000 } else { 1_000 });
-        let rows: [(Box<dyn Runner>, _); 5] = [
+        let n = rounds(if load == "idle" { 1_000_000 } else { 1_000 });
+        let rows: [(Box<dyn Runner>, _); 6] = [
             (Box::new(Native::new()), "native"),
-            (engine(true, Flush::Rendezvous), "marks, IC stops"),
-            (engine(false, Flush::Rendezvous), "no marks, IC stops"),
-            (engine(true, Flush::NoWait), "marks, no stop"),
-            (engine(false, Flush::NoWait), "no marks, no stop"),
+            (engine(true, false, Flush::Rendezvous), "marks, IC stops"),
+            (
+                engine(false, false, Flush::Rendezvous),
+                "no marks, IC stops",
+            ),
+            (engine(true, false, Flush::NoWait), "marks, no stop"),
+            (engine(false, false, Flush::NoWait), "no marks, no stop"),
+            (engine(false, true, Flush::NoWait), "BUG late version tag"),
         ];
         for (r, name) in rows {
             let (stale, text) = rewrite(&*r, 2, n);
-            bad += stale;
             row("becoming-code", load, name, text);
+            if name.starts_with("BUG") {
+                assert!(load == "loaded" || stale != 0, "{name} wasn't caught");
+            } else {
+                bad += stale;
+            }
         }
     });
     assert_eq!(bad, 0);
@@ -416,7 +425,7 @@ fn spike_6b_a_page_becoming_code_is_never_stale() {
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6c_a_slow_store_writes_once() {
     let _alone = alone();
-    let n = rounds(5_000_000);
+    let n = rounds(50_000_000);
     for (memcpy, name) in [(false, "engine"), (true, "today's memcpy")] {
         let r = Engine::new(Atomics::Native, Flush::Rendezvous).like_today(Today {
             memcpy,

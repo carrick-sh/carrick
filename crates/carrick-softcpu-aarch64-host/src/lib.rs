@@ -158,6 +158,8 @@ pub struct HostBlockRunner {
     chain_blocks: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     native_atomics: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    late_code_tag: bool,
     /// Lazily allocated `[regime_slot][el1][simd]` target table banks: up to 4
     /// pooled translation regimes (ASIDs, #4038) × EL0/EL1 (`SVC`/`ERET` drops
     /// zero links) × scalar/SIMD. Each regime slot is allocated only when used.
@@ -201,6 +203,7 @@ impl HostBlockRunner {
             chain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CHAIN").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
             native_atomics: false,
+            late_code_tag: false,
             links: [const { None }; 4],
             active_slot: 0,
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
@@ -211,6 +214,13 @@ impl HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     pub fn with_native_atomics(mut self, enabled: bool) -> Self {
         self.native_atomics = enabled;
+        self
+    }
+
+    /// Spike #4398: put back the late generation read, for a test.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub fn with_late_code_tag(mut self, enabled: bool) -> Self {
+        self.late_code_tag = enabled;
         self
     }
 
@@ -300,6 +310,11 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn native_atomics(&self) -> bool {
         self.native_atomics
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn late_code_tag(&self) -> bool {
+        self.late_code_tag
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]

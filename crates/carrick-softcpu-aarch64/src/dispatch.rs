@@ -394,6 +394,12 @@ pub trait ExecuteBlock {
         false
     }
 
+    /// Spike #4398, a deliberate bug: read a block's generation after its
+    /// fetch, as the engine did before.
+    fn late_code_tag(&self) -> bool {
+        false
+    }
+
     fn inline_memory(&self) -> bool {
         false
     }
@@ -2363,7 +2369,14 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 let prepared = (block, executable);
                 // The generation from before the fetch: one read now could
                 // belong to words another CPU wrote since (#4397's bug 1).
-                let identity = code.filter(|_| fetched_whole_block);
+                let tag = if retain_blocks && executor.late_code_tag() {
+                    memory
+                        .code_generation(frame)
+                        .map(|generation| CodeIdentity { frame, generation })
+                } else {
+                    code
+                };
+                let identity = tag.filter(|_| fetched_whole_block);
                 if let Some(identity) = identity {
                     let bytes = prepared.1.code_bytes();
                     let resident = cache.insert_hashed(
