@@ -29,8 +29,9 @@ use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
     PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad,
     StoppedSlotRefusal, SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver,
-    classify_synchronous_fault, deliver_synchronous_fault_to_owner,
-    enter_mm_executor_then_register, publish_leased_first_address_space, publish_stopped_zone_slot,
+    ZoneStopCause, check_exit_space, classify_synchronous_fault,
+    deliver_synchronous_fault_to_owner, enter_mm_executor_then_register,
+    publish_leased_first_address_space, publish_stopped_zone_slot,
     resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
     settle_zone_exit, take_settled_native_fault_verdict,
 };
@@ -551,49 +552,35 @@ impl SoftZone {
     /// Settle slot 0 at a vCPU exit, as an HVF executor does
     /// ([`settle_zone_exit`]).
     pub fn settle_exit(&self) -> Result<SoftZoneExit, String> {
-        self.settle_exit_for_stop(false)
+        self.settle_exit_for_stop(ZoneStopCause::Running)
     }
 
-    /// Settle slot 0 at a vCPU exit. When `native_root_exit` is true, EL1
-    /// crossed `NativeRootExit` and abandoned its stack, so slot 0 may
-    /// already have released its installed space to `0`.
-    pub fn settle_exit_for_stop(&self, native_root_exit: bool) -> Result<SoftZoneExit, String> {
+    /// Settle slot 0 at a vCPU exit that stopped for `cause`, and check that
+    /// the slot holds the exiting thread's address space
+    /// ([`check_exit_space`]).
+    pub fn settle_exit_for_stop(&self, cause: ZoneStopCause) -> Result<SoftZoneExit, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
-        let installed = zone.installed_space(SOFT_ZONE_SLOT);
-        let (exit, space_ok) = match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
+        let settlement = settle_zone_exit(zone, SOFT_ZONE_SLOT);
+        check_exit_space(zone, SOFT_ZONE_SLOT, settlement, self.mm.raw(), cause)
+            .map_err(|foreign| foreign.to_string())?;
+        Ok(match settlement {
             ZoneExitSettlement::Released
             | ZoneExitSettlement::Held {
                 current: None,
                 own: None,
-            } => (
-                SoftZoneExit::Root,
-                installed == self.mm.raw() || (native_root_exit && installed == 0),
-            ),
+            } => SoftZoneExit::Root,
             ZoneExitSettlement::Held {
                 current: None,
                 own: Some(own),
-            } => (SoftZoneExit::Parked { own }, installed == 0),
-            ZoneExitSettlement::Requeued { own } => (
-                SoftZoneExit::Requeued { own },
-                installed == 0 || installed == self.mm.raw(),
-            ),
+            } => SoftZoneExit::Parked { own },
+            ZoneExitSettlement::Requeued { own } => SoftZoneExit::Requeued { own },
             ZoneExitSettlement::Held {
                 current: Some(current),
                 own,
-            } => (
-                SoftZoneExit::Switched { current, own },
-                installed == self.mm.raw() || (native_root_exit && installed == 0),
-            ),
-        };
-        if !space_ok {
-            return Err(format!(
-                "soft zone slot 0 exited ({exit:?}) with unexpected space {installed:#x} (mm {:#x})",
-                self.mm.raw()
-            ));
-        }
-        Ok(exit)
+            } => SoftZoneExit::Switched { current, own },
+        })
     }
 
     /// Serve an idle exit EL1 took with the root parked in the zone: settle

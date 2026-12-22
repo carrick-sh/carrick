@@ -1080,6 +1080,86 @@ pub fn settle_zone_exit(zone: &ZoneTables, slot: SlotId) -> ZoneExitSettlement {
     ZoneExitSettlement::Held { current, own }
 }
 
+/// Why a carrier's stopped vCPU left the guest, as far as the address space
+/// installed on its slot depends on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZoneStopCause {
+    /// The exiting thread goes on: the vCPU still runs its address space.
+    Running,
+    /// The loaded thread's process is terminal, or its exit was requested:
+    /// the terminal may already have vacated the slot.
+    Terminal,
+    /// EL1 crossed the run root's exit and abandoned its stack. The space is
+    /// the loaded root's, unless EL1 already left it.
+    RootExit,
+}
+
+/// [`check_exit_space`] found an address space on the slot that is not the
+/// exiting thread's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "EL1 zone slot {slot:?} exited ({settlement:?}, {cause:?}) with address space {installed:#x} \
+     installed, not {expected:#x}"
+)]
+pub struct ForeignExitSpace {
+    pub slot: SlotId,
+    pub settlement: ZoneExitSettlement,
+    pub cause: ZoneStopCause,
+    pub installed: u64,
+    pub expected: u64,
+}
+
+/// Whether `slot` holds the address space of the thread whose exit
+/// `settlement` found, for every ARM carrier: anything else would let the
+/// host resolve a fault, serve a call or requeue a context in the wrong one.
+/// `loaded` is the address space of the thread the executor loaded.
+///
+/// A thread EL1 switched in runs in its own address space, the one its record
+/// names. That is `loaded` for a thread of the loaded process, and another for
+/// a forked child (#4324). With no thread on the vCPU, the slot either holds
+/// none or still the one the requeued thread left.
+pub fn check_exit_space(
+    zone: &ZoneTables,
+    slot: SlotId,
+    settlement: ZoneExitSettlement,
+    loaded: u64,
+    cause: ZoneStopCause,
+) -> Result<(), ForeignExitSpace> {
+    let installed = zone.installed_space(slot);
+    let (expected, may_be_vacant) = match settlement {
+        ZoneExitSettlement::Held {
+            current: Some(current),
+            ..
+        } if cause != ZoneStopCause::RootExit => (
+            zone.record(current).identity().mm,
+            cause == ZoneStopCause::Terminal,
+        ),
+        ZoneExitSettlement::Released
+        | ZoneExitSettlement::Held {
+            current: Some(_), ..
+        }
+        | ZoneExitSettlement::Held {
+            current: None,
+            own: None,
+        } => (loaded, cause != ZoneStopCause::Running),
+        ZoneExitSettlement::Held {
+            current: None,
+            own: Some(_),
+        } => (0, true),
+        ZoneExitSettlement::Requeued { .. } => (loaded, true),
+    };
+    if installed == expected || (may_be_vacant && installed == 0) {
+        return Ok(());
+    }
+    Err(ForeignExitSpace {
+        slot,
+        settlement,
+        cause,
+        installed,
+        expected,
+    })
+}
+
 /// The zone's driver identity of an executor. Never 0, which means none.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ZoneSlotDriver(std::num::NonZeroU64);
@@ -1698,6 +1778,74 @@ mod tests {
             affinity: carrick_sched_core::AffinitySource::UNBOUND,
             retain_home: None,
             lifecycle_page: None,
+        }
+    }
+
+    /// The address space an exit may find on its slot, by whose exit it is
+    /// (#4324). The forked child's rows are red under a rule that expects the
+    /// loaded thread's space whoever is switched in.
+    #[test]
+    fn an_exit_finds_the_exiting_threads_own_address_space() {
+        use ZoneStopCause::{RootExit, Running, Terminal};
+
+        const LOADED: u64 = 1;
+        const CHILD: u64 = 4;
+        const OTHER: u64 = 9;
+        let zone = heap_zone();
+        let slot = SlotId::new(0);
+        let record = |tid: u64, mm: u64| {
+            zone.alloc_record(carrick_el1_abi::ThreadIdentity {
+                tid,
+                serial: tid,
+                mm,
+                file_table: 0,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .expect("record")
+        };
+        let own = record(1, LOADED);
+        let sibling = record(2, LOADED);
+        let child = record(3, CHILD);
+        for mm in [LOADED, CHILD, OTHER] {
+            let space = zone.spaces.publish_closed(mm, mm << 16, mm << 16).unwrap();
+            zone.spaces.open(space);
+        }
+        let held = |current: Option<_>, own| ZoneExitSettlement::Held { current, own };
+        let requeued = ZoneExitSettlement::Requeued { own };
+        // (settlement, cause, the spaces the slot may hold)
+        let rows: [(ZoneExitSettlement, ZoneStopCause, &[u64]); 13] = [
+            (ZoneExitSettlement::Released, Running, &[LOADED]),
+            (ZoneExitSettlement::Released, Terminal, &[LOADED, 0]),
+            (held(None, None), Running, &[LOADED]),
+            (held(None, None), RootExit, &[LOADED, 0]),
+            (held(None, Some(own)), Running, &[0]),
+            (held(None, Some(own)), Terminal, &[0]),
+            (requeued, Running, &[LOADED, 0]),
+            (held(Some(sibling), Some(own)), Running, &[LOADED]),
+            (held(Some(sibling), Some(own)), Terminal, &[LOADED, 0]),
+            (held(Some(sibling), Some(own)), RootExit, &[LOADED, 0]),
+            (held(Some(child), Some(own)), Running, &[CHILD]),
+            (held(Some(child), Some(own)), Terminal, &[CHILD, 0]),
+            // A forked child's exit is never the run root's.
+            (held(Some(child), Some(own)), RootExit, &[LOADED, 0]),
+        ];
+        for installed in [0, LOADED, CHILD, OTHER] {
+            let _ = zone.release_space(slot);
+            if installed != 0 {
+                assert!(zone.install_space(slot, installed).is_some());
+            }
+            for (settlement, cause, allowed) in rows {
+                let checked = check_exit_space(zone, slot, settlement, LOADED, cause);
+                assert_eq!(
+                    checked.is_ok(),
+                    allowed.contains(&installed),
+                    "{settlement:?} {cause:?} with {installed} installed: {checked:?}"
+                );
+            }
         }
     }
 
