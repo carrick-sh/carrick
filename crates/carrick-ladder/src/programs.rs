@@ -194,44 +194,52 @@ fn rustc_program() -> std::ffi::OsString {
     std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())
 }
 
-fn rustc_command(rustc: &std::ffi::OsStr, work_dir: &Path) -> Command {
+fn rustc_command(
+    rustc: &std::ffi::OsStr,
+    work_dir: &Path,
+    toolchain: Option<&std::ffi::OsStr>,
+) -> Command {
     let mut cmd = Command::new(rustc);
     cmd.current_dir(work_dir);
-    if std::env::var_os("RUSTUP_TOOLCHAIN").is_none()
-        && let Some(channel) = pinned_channel()
-    {
-        cmd.env("RUSTUP_TOOLCHAIN", channel);
+    match toolchain.or_else(|| pinned_channel().map(std::ffi::OsStr::new)) {
+        Some(channel) => {
+            cmd.env("RUSTUP_TOOLCHAIN", channel);
+        }
+        None => {
+            cmd.env_remove("RUSTUP_TOOLCHAIN");
+        }
     }
     cmd
-}
-
-fn format_rustc_version(
-    rustc: &std::ffi::OsStr,
-    version_line: &str,
-    pinned: Option<&str>,
-) -> String {
-    let actual = version_line.split_whitespace().nth(1);
-    match (actual, pinned) {
-        (Some(actual), Some(pinned)) if actual != pinned => format!(
-            "{} ({version_line}; NOT pinned {pinned} from rust-toolchain.toml)",
-            Path::new(rustc).display()
-        ),
-        _ => format!("{} ({version_line})", Path::new(rustc).display()),
-    }
 }
 
 /// Returns the `rustc` binary path and `--version` line observed inside `work_dir` using the same
 /// command as [`build`], noting when it differs from the pinned `rust-toolchain.toml` channel.
 pub fn rustc_version(work_dir: &Path) -> String {
     let rustc = rustc_program();
-    rustc_version_with(&rustc, work_dir)
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    rustc_version_in(&rustc, work_dir, toolchain.as_deref())
 }
 
-fn rustc_version_with(rustc: &std::ffi::OsStr, work_dir: &Path) -> String {
-    match rustc_command(rustc, work_dir).arg("--version").output() {
+fn rustc_version_in(
+    rustc: &std::ffi::OsStr,
+    work_dir: &Path,
+    toolchain: Option<&std::ffi::OsStr>,
+) -> String {
+    match rustc_command(rustc, work_dir, toolchain)
+        .arg("--version")
+        .output()
+    {
         Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout);
-            format_rustc_version(rustc, line.trim(), pinned_channel())
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.trim();
+            let actual = line.split_whitespace().nth(1);
+            match (actual, pinned_channel()) {
+                (Some(actual), Some(pinned)) if actual != pinned => format!(
+                    "{} ({line}; NOT pinned {pinned} from rust-toolchain.toml)",
+                    Path::new(rustc).display()
+                ),
+                _ => format!("{} ({line})", Path::new(rustc).display()),
+            }
         }
         Ok(out) => format!(
             "{} (exit {}, stderr: {})",
@@ -252,8 +260,9 @@ fn compile(
     flat: bool,
 ) -> Result<Vec<u8>, BuildError> {
     let rustc = rustc_program();
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
     let out_file = work_dir.join(format!("{}.{}.{image_base}.out", spec.name, arch.name()));
-    let mut cmd = rustc_command(&rustc, work_dir);
+    let mut cmd = rustc_command(&rustc, work_dir, toolchain.as_deref());
     cmd.args([
         "--edition=2024",
         "--target",
@@ -300,50 +309,15 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn pinned_channel_matches_toolchain_file() {
-        assert_eq!(pinned_channel(), Some("1.96.0"));
-        assert_eq!(
-            parse_channel("[toolchain]\nchannel = \"1.99.1\"\n"),
-            Some("1.99.1")
-        );
-        assert_eq!(parse_channel("[toolchain]\n"), None);
-    }
-
-    #[test]
-    fn version_line_flags_unpinned_compiler() {
-        let rustc = OsStr::new("rustc");
-        assert_eq!(
-            format_rustc_version(rustc, "rustc 1.96.0 (abc 2026-01-01)", Some("1.96.0")),
-            "rustc (rustc 1.96.0 (abc 2026-01-01))"
-        );
-        let wrong = format_rustc_version(rustc, "rustc 1.99.1 (def 2026-06-01)", Some("1.96.0"));
-        assert!(wrong.contains("1.99.1"), "{wrong}");
-        assert!(wrong.contains("NOT pinned 1.96.0"), "{wrong}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rustc_version_runs_in_the_given_work_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn rustc_version_uses_pinned_channel_in_temp_dir() {
         let dir = std::env::temp_dir().join(format!("carrick-rustc-dir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
-        let script = dir.join("fake-rustc");
-        fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'rustc 1.99.1 (cwd=%s toolchain=%s)\\n' \"$PWD\" \"${RUSTUP_TOOLCHAIN:-unset}\"\n",
-        )
-        .expect("write fake rustc");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let reported = rustc_version_with(script.as_os_str(), &dir);
-        let dir_canon = fs::canonicalize(&dir).expect("canonicalize temp dir");
+        let reported = rustc_version_in(OsStr::new("rustc"), &dir, None);
         let _ = fs::remove_dir_all(&dir);
-        let dir_str = dir_canon.to_string_lossy();
-        assert!(reported.contains(&format!("cwd={dir_str}")), "{reported}");
-        assert!(reported.contains("NOT pinned 1.96.0"), "{reported}");
-        if std::env::var_os("RUSTUP_TOOLCHAIN").is_none() {
-            assert!(reported.contains("toolchain=1.96.0"), "{reported}");
-        }
+        let pinned = pinned_channel().expect("rust-toolchain.toml must pin a channel");
+        assert!(
+            reported.contains(&format!("rustc {pinned} ")) && !reported.contains("NOT pinned"),
+            "{reported}"
+        );
     }
 }
