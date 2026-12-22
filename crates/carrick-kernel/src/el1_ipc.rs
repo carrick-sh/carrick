@@ -638,7 +638,8 @@ impl carrick_sched_core::object_wait::ipc_release::IpcLockRelease for HostIpc {
 
     fn released(&self, index: carrick_sched_core::object_wait::ipc_release::IpcLockIndex) {
         if self.region().guest_stopped() {
-            // No waiter is left, and a cut-off section may hold the queue.
+            // No waiter runs again, and the run queue it would be put on may
+            // belong to a section that was cut off.
             return;
         }
         let identity = self.carrier();
@@ -1879,6 +1880,23 @@ mod tests {
             };
             zone.bind_object_wait(key, &ShortLockSpin, &discard)
                 .expect("ring binds the lane");
+            let record = native_task(carrier);
+            let queue = zone
+                .object_wait(key, &ShortLockSpin, &discard)
+                .expect("lane");
+            queue
+                .park(
+                    queue.snapshot(),
+                    record,
+                    OperationToken::new(77, 1).expect("token"),
+                )
+                .expect("park");
+            record
+        }
+
+        /// A native task allowed on guest CPU 1 only.
+        fn native_task(carrier: &TestCarrier) -> RecordId {
+            let zone = carrier.zone;
             let record = zone
                 .alloc_record(ThreadIdentity {
                     tid: 77,
@@ -1893,16 +1911,6 @@ mod tests {
                 })
                 .expect("record");
             assert!(zone.mark_native_owned(record));
-            let queue = zone
-                .object_wait(key, &ShortLockSpin, &discard)
-                .expect("lane");
-            queue
-                .park(
-                    queue.snapshot(),
-                    record,
-                    OperationToken::new(77, 1).expect("token"),
-                )
-                .expect("park");
             record
         }
 
@@ -2064,6 +2072,60 @@ mod tests {
             returned
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("the release waits for a lane a stopped vCPU holds");
+        }
+
+        /// #2955: an object lock's release queues whoever waited for the lock
+        /// on its CPU. After the stop no waiter runs again, and that CPU may
+        /// have been cut off holding its run queue, so nobody is queued.
+        #[test]
+        fn unlock_after_the_stop_leaves_a_run_queue_a_stopped_vcpu_holds() {
+            use carrick_sched_core::object_wait::ipc_release::IpcLockIndex;
+            let carrier = carrier();
+            let peer = idle_guest_peer(&carrier);
+            let owner = std::sync::Arc::new(HostIpc::new(1 << 20).expect("region"));
+            owner
+                .bind_carrier_zone(carrier.clone())
+                .unwrap_or_else(|_| panic!("first binding"));
+            let object = owner.create_pipe(65536).expect("pipe");
+            owner.bind_socket_epoll_lock(object).expect("release queue");
+            let key = IpcLockIndex::object(object.index() as usize)
+                .expect("object index")
+                .key(owner.region().operation_slot_generation());
+            let discard = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                ParkedContextWords,
+            >| {
+                let _ = owned.into_parts();
+            };
+            let waiter = native_task(&carrier);
+            let queue = carrier
+                .zone
+                .object_wait_with_completion(key, &ShortLockSpin, &discard)
+                .expect("release queue");
+            queue
+                .park(
+                    queue.snapshot(),
+                    waiter,
+                    OperationToken::new(77, 1).expect("token"),
+                )
+                .expect("wait for the lock");
+            std::mem::forget(carrier.zone.slot_lock(
+                peer,
+                &ShortLockSpin,
+                &carrick_sched_core::OwedPasses::new(),
+            ));
+            owner.region().stop_guest();
+            let (done, returned) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let region = owner.socket_epoll_region().expect("release venue");
+                drop(region.lock(object, &HostLockWait).expect("a free lock"));
+                let _ = done.send(());
+            });
+            // The bound only reports a release that spins.
+            returned
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the unlock waits for a run queue a stopped vCPU holds");
+            assert_eq!(queued_on(&carrier, waiter), None);
         }
 
         /// Contention is "not now": a drain that finds the lane's queue

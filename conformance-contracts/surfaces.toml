@@ -1011,6 +1011,7 @@ surfaces = [
   { path = "crates/carrick-kernel/src/el1_delegation/owned_recall/zone_file_service_tests.rs", contract = "kernel.el1.open-lifetime" },
   { path = "crates/carrick-kernel/src/el1_ipc.rs", contract = "kernel.el1.ipc-fd-authority" },
   { path = "crates/carrick-kernel/src/el1_ipc.rs", contract = "kernel.native.host-file-venue" },
+  { path = "crates/carrick-kernel/src/el1_ipc/stopped_guest_tests.rs", contract = "kernel.el1.ipc-fd-authority" },
   { path = "crates/carrick-kernel/src/el1_zone.rs", contract = "kernel.el1.deferred-handback-identity" },
   { path = "crates/carrick-kernel/src/el1_zone.rs", contract = "kernel.el1.futex-handoff" },
   { path = "crates/carrick-kernel/src/el1_zone.rs", contract = "kernel.el1.guest-run-queue" },

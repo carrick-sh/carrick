@@ -159,27 +159,29 @@ fn a_file_table_drop_leaves_a_table_map_a_stopped_vcpu_writes() {
 }
 
 /// The stop does not make a live host holder's lock look abandoned: its
-/// contender still waits for it.
+/// contender still waits for it, and gets it.
 #[test]
 fn a_host_holder_is_still_waited_for_after_the_stop() {
+    struct Waits(std::sync::mpsc::Sender<()>);
+    impl carrick_el1_abi::LockWait for Waits {
+        fn wait(&self, _attempt: u32) -> bool {
+            let _ = self.0.send(());
+            std::thread::yield_now();
+            true
+        }
+    }
     let owner = Arc::new(HostIpc::new(1 << 20).unwrap());
     let object = owner.create_eventfd(7, pipe::EventMode::Counter).unwrap();
     let region = owner.region();
     let guard = region.lock(object, &HostLockWait).unwrap();
     region.stop_guest();
-    let refused = region.lock(object, &fd::BoundedSpin(0)).err();
-    assert_eq!(
-        refused,
-        Some(IpcError::Contended),
-        "the caller's own policy"
-    );
     let contender = Arc::clone(&owner);
-    let (started, starts) = std::sync::mpsc::channel();
-    let waiting = std::thread::spawn(move || {
-        started.send(()).unwrap();
-        contender.region().lock(object, &HostLockWait).map(drop)
-    });
-    starts.recv().unwrap();
+    let (waits, waiting) = std::sync::mpsc::channel();
+    let contends =
+        std::thread::spawn(move || contender.region().lock(object, &Waits(waits)).map(drop));
+    waiting
+        .recv()
+        .expect("the contender waits for a live holder");
     drop(guard);
-    assert_eq!(waiting.join().unwrap(), Ok(()));
+    assert_eq!(contends.join().unwrap(), Ok(()));
 }
