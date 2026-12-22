@@ -3106,6 +3106,36 @@ mod lifecycle_transaction_tests {
         assert_eq!(super::remove_image(&store, id).0, 404);
     }
 
+    /// The API's delete must leave a link to an unmounted disk in the store,
+    /// or the next cleanup deletes the layers of the images on that disk.
+    #[test]
+    fn deleting_a_link_to_an_unmounted_disk_is_a_conflict() {
+        for place in [
+            "images",
+            "images/docker.io",
+            "images/docker.io/library/disk",
+        ] {
+            let home = tempfile::tempdir().expect("store");
+            let store = carrick_image::ImageStore::new(home.path());
+            let blobs = home.path().join("blobs/sha256");
+            std::fs::create_dir_all(&blobs).expect("blob pool");
+            std::fs::write(blobs.join("0a"), b"layer").expect("layer");
+            let link = home.path().join(place);
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("store directory");
+            std::os::unix::fs::symlink("/nonexistent/carrick", &link).expect("link");
+
+            let listed: serde_json::Value =
+                serde_json::from_str(&super::list_images(&store).1).expect("image list");
+            let id = listed[0]["Id"].as_str().expect("id");
+            let (status, body) = super::remove_image(&store, id);
+            assert!(link.is_symlink(), "{place}: {status} {body}");
+            assert_eq!(status, 409, "{place}: {body}");
+            assert!(body.contains(link.to_str().expect("path")), "{body}");
+            store.gc_blobs().expect_err("the disk is still missing");
+            assert!(blobs.join("0a").exists(), "{place}");
+        }
+    }
+
     #[test]
     fn rename_rechecks_name_claim_and_release_atomically() {
         let suffix = std::process::id();

@@ -1104,3 +1104,54 @@ fn rmi_names_the_damaged_images_that_go_with_a_link() {
     assert!(disk.path().join("2/config.json").exists());
     carrick(&["images"]).stderr(contains("cannot be listed").not());
 }
+
+/// A stored image on a disk that is not mounted. `prune` names the entry, and
+/// `rmi` on that id must not take the link out of the store: cleanup would then
+/// delete the layers of every image on the disk.
+#[test]
+fn rmi_refuses_a_link_to_an_unmounted_disk() {
+    // The link that dangles, from `images` down to the image itself.
+    for place in [
+        "images",
+        "images/docker.io",
+        "images/docker.io/library/disk",
+        "images/docker.io/library/disk/1",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let carrick = |args: &[&str]| {
+            let mut command = command();
+            command.env("CARRICK_HOME", home.path()).args(args);
+            command.assert()
+        };
+        store_image(home.path(), "disk", "0a");
+        let link = home.path().join(place);
+        std::fs::rename(&link, disk.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(disk.path().join("unmounted"), &link).unwrap();
+        let link_path = link.to_str().unwrap();
+        let kept = || link.is_symlink() && home.path().join("blobs/sha256/0a").exists();
+
+        let pruned = carrick(&["prune"]).code(1);
+        let stderr = String::from_utf8(pruned.get_output().stderr.clone()).unwrap();
+        let id = stderr
+            .lines()
+            .find(|line| line.contains(link_path))
+            .and_then(|line| line.trim().split(':').next())
+            .unwrap()
+            .to_owned();
+        let removed = carrick(&["rmi", &id]);
+        assert!(kept(), "{place}: {:?}", removed.get_output());
+        removed
+            .code(1)
+            .stdout("")
+            .stderr(contains(link_path).and(contains("no layers were deleted").not()));
+        carrick(&["prune"]).code(1);
+        assert!(kept(), "{place}");
+
+        // With the disk back, the image is whole.
+        std::fs::rename(disk.path().join("moved"), disk.path().join("unmounted")).unwrap();
+        carrick(&["prune"]).success();
+        carrick(&["images"]).success().stdout(contains("disk"));
+        assert!(kept(), "{place}");
+    }
+}
