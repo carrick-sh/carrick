@@ -13,6 +13,8 @@ mod switch;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use carrick_cpu_arm64 as leaf;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+use carrick_cpu_x86 as leaf;
 
 /// In the order of `carrick_bare::TESTS`.
 #[cfg(target_os = "none")]

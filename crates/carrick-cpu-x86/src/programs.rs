@@ -133,7 +133,9 @@ pub fn called(regs: &mut Regs) -> Trap {
 /// Gives every register but the program counter a value that a program could have left there.
 pub fn fill(regs: &mut Regs, mut value: impl FnMut() -> u64) {
     let rip = regs.rip;
-    all(regs).map(|register| *register = value());
+    for register in all(regs) {
+        *register = value();
+    }
     regs.rip = rip;
     regs.rflags &= CARRY | PARITY | CARRY_4 | ZERO | SIGN | DIRECTION | OVERFLOW | ID;
 }

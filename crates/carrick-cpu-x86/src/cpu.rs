@@ -211,8 +211,7 @@ struct Interrupted {
     stack: u64,
 }
 extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
-    const FIRST_INTERRUPT: u64 = 32;
-    if frame.cause >= FIRST_INTERRUPT {
+    if trap::is_interrupt(frame.cause) {
         return interrupts::on_interrupt(frame.cause);
     }
     let address = fault_address();
@@ -285,8 +284,7 @@ unsafe impl Arch for X86 {
         regs.rflags &= USER_FLAGS;
         // Another fault, in a copy, would change it.
         let address = fault_address();
-        const INTERRUPTS: core::ops::Range<u64> = 32..256;
-        if INTERRUPTS.contains(&cause) {
+        if trap::is_interrupt(cause) {
             interrupts::on_interrupt(cause);
             unmask();
             return Trap::Pending;

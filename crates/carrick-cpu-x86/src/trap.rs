@@ -5,6 +5,9 @@ use carrick_arch::{Access, Trap, UserFault, UserVa};
 pub(crate) const SYSCALL: u64 = 256;
 pub(crate) const DOUBLE_FAULT: u64 = 8;
 pub(crate) const PAGE_FAULT: u64 = 14;
+pub(crate) fn is_interrupt(cause: u64) -> bool {
+    (32..SYSCALL).contains(&cause)
+}
 
 /// What a program did. `None` is something that no program can cause, so the machine is broken.
 ///
