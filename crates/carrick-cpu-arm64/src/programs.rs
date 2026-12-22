@@ -159,3 +159,62 @@ pub fn kernel_is_kept_out() -> bool {
     unsafe { asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan) };
     pan != 0
 }
+
+program!(
+    /// Tries to read the current privilege level, then calls the kernel. At EL0 the read faults as
+    /// undefined; if a forged frame entered EL1, the read succeeds and the call crashes the kernel.
+    probe_privilege,
+    "mrs x0, CurrentEL",
+    "svc #0",
+);
+program!(
+    /// Tries to read the debug communications channel status register (`MDCCSR_EL0`).
+    probe_debug_read,
+    "mrs x0, mdccsr_el0",
+    "svc #0",
+);
+program!(
+    /// Tries to write the debug communications channel transmit register (`DBGDTRTX_EL0`).
+    probe_debug_write,
+    "msr dbgdtrtx_el0, x0",
+    "svc #0",
+);
+program!(
+    /// Tries to read the performance monitor cycle counter (`PMCCNTR_EL0`).
+    probe_pmu_read,
+    "mrs x0, pmccntr_el0",
+    "svc #0",
+);
+program!(
+    /// Reads from the address in the first argument register.
+    read_from_arg0,
+    "ldr x1, [x0]",
+    "svc #0",
+);
+program!(
+    /// Writes to the address in the first argument register.
+    write_to_arg0,
+    "str x1, [x0]",
+    "svc #0",
+);
+
+/// An address that belongs to the kernel, unreachable from any program.
+pub const KERNEL_ADDR: u64 = 0xffff_0001_0000_0000;
+
+/// Sets the flags register to an arbitrary forged value.
+pub fn set_flags(regs: &mut Regs, flags: u64) {
+    regs.flags = flags;
+}
+/// Any bit in `regs.flags` outside those a program may set for itself.
+pub fn raised_flags(regs: &Regs) -> u64 {
+    const USER_FLAGS: u64 = 0xf << 28 | 1 << 25 | 1 << 24 | 1 << 12 | 3 << 10;
+    regs.flags & !USER_FLAGS
+}
+/// Sets the program counter to an arbitrary value (including a kernel address).
+pub fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.pc = pc;
+}
+/// Sets the first argument register.
+pub fn set_arg0(regs: &mut Regs, value: u64) {
+    regs.general[0] = value;
+}

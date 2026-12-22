@@ -50,8 +50,10 @@ impl Device {
         unsafe { asm!("ldr {:w}, [{}]", out(reg) value, in(reg) self.0) };
         value
     }
-    fn put(self, value: u64) {
-        // SAFETY: as above.
+    /// # Safety
+    /// Writing this register and value must be valid for the interrupt controller.
+    unsafe fn put(self, value: u64) {
+        // SAFETY: the caller's promise.
         unsafe { asm!("str {:w}, [{}]", in(reg) value, in(reg) self.0) }
     }
     fn get_64(self) -> u64 {
@@ -60,12 +62,17 @@ impl Device {
         unsafe { asm!("ldr {}, [{}]", out(reg) value, in(reg) self.0) };
         value
     }
-    fn put_64(self, value: u64) {
-        // SAFETY: as above.
+    /// # Safety
+    /// Writing this register and value must be valid for the interrupt controller.
+    unsafe fn put_64(self, value: u64) {
+        // SAFETY: the caller's promise.
         unsafe { asm!("str {}, [{}]", in(reg) value, in(reg) self.0) }
     }
-    fn change(self, clear: u64, set: u64) {
-        self.put(self.get() & !clear | set)
+    /// # Safety
+    /// Modifying these bits must be valid for the interrupt controller.
+    unsafe fn change(self, clear: u64, set: u64) {
+        // SAFETY: the caller's promise.
+        unsafe { self.put(self.get() & !clear | set) }
     }
     /// One interrupt's place in a table that starts here and gives each `bits` bits.
     fn field(self, id: u64, bits: u64) -> (Device, u64) {
@@ -108,19 +115,23 @@ impl Controller {
 }
 fn priority(table: Device, id: u64) {
     let (at, shift) = table.field(id, 8);
-    at.change(0xff << shift, 0x80 << shift);
+    // SAFETY: `table` is a GIC priority array and `id` is a valid interrupt number.
+    unsafe { at.change(0xff << shift, 0x80 << shift) };
 }
 
 /// What only one CPU may do, before any of them takes an interrupt.
 pub(super) fn init_controller(record: &BootRecord) {
     let c = Controller::of(record);
-    c.distributor.put(0x12); // affinity routing, group 1
+    // SAFETY: CPU 0 owns distributor initialization before `READY`.
+    unsafe { c.distributor.put(0x12) }; // affinity routing, group 1
     while c.distributor.get() >> 31 != 0 {}
     for id in (c.first..).take(record.cpus as usize) {
         let (at, shift) = c.distributor.at(0x80).field(id, 1);
-        at.change(0, 1 << shift); // group 1
+        // SAFETY: CPU 0 configures each host SPI in group 1, edge-triggered, default priority.
+        unsafe { at.change(0, 1 << shift) }; // group 1
         let (at, shift) = c.distributor.at(0xc00).field(id, 2);
-        at.change(0, 2 << shift); // one interrupt for each time it is raised
+        // SAFETY: as above.
+        unsafe { at.change(0, 2 << shift) }; // one interrupt for each time it is raised
         priority(c.distributor.at(0x400), id);
     }
     barrier();
@@ -141,24 +152,30 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
         assert!(kind & 0x10 == 0, "this CPU has no redistributor");
         mine = mine.at(if kind & 2 == 0 { 0x2_0000 } else { 0x4_0000 });
     }
-    mine.at(0x14).change(2, 0);
+    // SAFETY: `mine` is this CPU's own redistributor (`GICR_WAKER.ProcessorSleep`).
+    unsafe { mine.at(0x14).change(2, 0) };
     while mine.at(0x14).get() & 4 != 0 {}
     let private = mine.at(0x1_0000);
-    private.at(0x80).put(0xffff_ffff); // group 1
+    // SAFETY: this CPU owns its redistributor's SGI/PPI registers.
+    unsafe { private.at(0x80).put(0xffff_ffff) }; // group 1
     priority(private.at(0x400), WAKE);
     priority(private.at(0x400), ALARM);
-    private.at(0x100).put(1 << WAKE | 1 << ALARM);
+    // SAFETY: as above.
+    unsafe { private.at(0x100).put(1 << WAKE | 1 << ALARM) };
     write!("s3_0_c12_c12_5", 7); // ICC_SRE_EL1: system registers
     barrier();
     write!("s3_0_c4_c6_0", 0xff); // ICC_PMR_EL1: every priority
     write!("s3_0_c12_c12_7", 1); // ICC_IGRPEN1_EL1
     // The host's interrupt for this CPU comes here.
     let host = c.first + id.0 as u64;
-    c.distributor
-        .at(0x6000 + host * 8)
-        .put_64(mpidr & 0xff_00ff_ffff);
-    let (at, shift) = c.distributor.at(0x100).field(host, 1);
-    at.put(1 << shift);
+    // SAFETY: each CPU owns its own `GICD_IROUTER[host]` and write-1-to-enable bit.
+    unsafe {
+        c.distributor
+            .at(0x6000 + host * 8)
+            .put_64(mpidr & 0xff_00ff_ffff);
+        let (at, shift) = c.distributor.at(0x100).field(host, 1);
+        at.put(1 << shift);
+    }
     barrier();
     affinity
 }
@@ -230,16 +247,21 @@ pub(super) fn finish_flush() {
     unsafe { asm!("dsb ish; isb") }
 }
 /// Makes `table` the program's half of the address space, on this CPU.
-pub(super) fn switch_space(table: Gpa, id: u64) {
+///
+/// # Safety
+/// `table` must be a valid, zeroed-or-user-only L0 page table that remains live until this CPU
+/// activates another table.
+pub(super) unsafe fn switch_space(table: Gpa, id: u64) {
     barrier();
     write!("ttbr0_el1", table.0 | id << 48);
     // SAFETY: only drops cached translations, which may be another space's: they share one id.
     unsafe { asm!("isb; tlbi aside1, {}; dsb nsh; isb", in(reg) id << 48) }
 }
 
-/// True unless the instruction cache goes by physical address alone. Then a line can be there under
-/// another address than ours, and only clearing everything is sure to find it.
-static CLEAR_WHOLE_CACHE: AtomicBool = AtomicBool::new(true);
+/// False unless any CPU reports an instruction cache that isn't indexed by physical address alone.
+/// Then a line can be there under another address than ours, and only clearing everything is sure
+/// to find it.
+static CLEAR_WHOLE_CACHE: AtomicBool = AtomicBool::new(false);
 /// Reads what this CPU can do, and lets it use the whole of its address-space ids and its physical
 /// addresses. The registers that a kernel file asks for work on every CPU, so they ask for little.
 pub(super) fn init_memory() {
@@ -254,8 +276,9 @@ pub(super) fn init_memory() {
     // SAFETY: only drops cached translations, which may depend on what was there.
     unsafe { asm!("isb; tlbi vmalle1; dsb nsh; isb") }
     const PHYSICAL: u64 = 3;
-    if read!("ctr_el0") >> 14 & 3 == PHYSICAL {
-        CLEAR_WHOLE_CACHE.store(false, Relaxed);
+    // `CTR_EL0.L1Ip` (bits 15:14): `0b11` is PIPT.
+    if read!("ctr_el0") >> 14 & 3 != PHYSICAL {
+        CLEAR_WHOLE_CACHE.store(true, Relaxed);
     }
 }
 /// The architecture's sequence for new code.

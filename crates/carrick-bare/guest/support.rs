@@ -3,14 +3,14 @@ pub use crate::leaf::{Extra, Regs, programs};
 use carrick_arch::*;
 use carrick_bare::Shared;
 use carrick_wire::BootRecord;
-pub use core::sync::atomic::{AtomicU64, Ordering::*};
+pub use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use core::{
     fmt::{self, Write},
     panic::PanicInfo,
 };
 
 pub type A = programs::Cpu;
-type Pte = <A as Arch>::Pte;
+pub type Pte = <A as Arch>::Pte;
 
 /// What a test gets. Each runs on every CPU at once, and is over when it returns on the first.
 pub struct Cx {
@@ -53,10 +53,24 @@ impl Chance {
 /// The host's page comes first, then the free frames.
 static HOST_PAGE: AtomicU64 = AtomicU64::new(0);
 static NEXT_FREE: AtomicU64 = AtomicU64::new(0);
+static CRASH_RECORDS: AtomicU64 = AtomicU64::new(0);
+static ARRIVED: AtomicU32 = AtomicU32::new(0);
 fn shared() -> &'static Shared {
     let page = Frame(HOST_PAGE.load(Acquire));
     // SAFETY: the host put it there before any CPU ran, and all its uses are atomic.
     unsafe { A::window(page).cast().as_ref() }
+}
+/// Writes the current thread id into this CPU's crash record (offset 8 in `CrashRecord`).
+pub fn set_crash_thread(cpu: CpuId, thread: u64) {
+    let base = CRASH_RECORDS.load(Acquire);
+    if base == 0 {
+        return;
+    }
+    let at = Frame((base + cpu.0 as u64 * 512) / PAGE as u64);
+    let off = (cpu.0 as usize * 512) % PAGE + 8;
+    // SAFETY: the host placed one 512-byte `CrashRecord` per CPU at `record.crash`.
+    let slot = unsafe { &*A::window(at).add(off).cast::<AtomicU64>().as_ptr() };
+    slot.store(thread, Release);
 }
 
 #[unsafe(no_mangle)]
@@ -64,8 +78,16 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     // Every CPU stores the same number, and the test starts with the frame after it.
     let host_page = record.free_base / PAGE as u64;
     HOST_PAGE.store(host_page, Release);
+    CRASH_RECORDS.store(record.crash, Release);
     NEXT_FREE.fetch_max(host_page + 1, SeqCst);
     let shared = shared();
+    assert!(record.cpus > 0, "record.cpus is 0");
+    assert!(shared.rounds.load(Relaxed) > 0, "test asked for 0 rounds");
+    // Wait until every CPU that the host promised has arrived, so a missing CPU cannot pass.
+    ARRIVED.fetch_add(1, AcqRel);
+    while ARRIVED.load(Acquire) < record.cpus {
+        core::hint::spin_loop();
+    }
     let test = crate::TESTS[shared.test.load(Relaxed) as usize].1;
     test(&mut Cx {
         cpu,
@@ -120,7 +142,7 @@ impl Space {
         Space { root, table }
     }
     /// The entry for the page at `va`, with every table above it made.
-    fn entry(&self, va: UserVa) -> &'static AtomicU64 {
+    pub fn entry(&self, va: UserVa) -> &'static AtomicU64 {
         let part = |level: u32| (va.get() >> (12 + 9 * level)) as usize % 512;
         let mut table = self.table;
         for level in [3, 2, 1] {
@@ -160,6 +182,12 @@ impl Space {
             self.map(start - skip as u64, page, CODE);
         }
         to
+    }
+    pub fn root(&self) -> &<A as Arch>::Root {
+        &self.root
+    }
+    pub fn table(&self) -> Frame {
+        self.table
     }
     pub fn activate(&self) {
         // SAFETY: nothing goes back, so its tables live for ever.

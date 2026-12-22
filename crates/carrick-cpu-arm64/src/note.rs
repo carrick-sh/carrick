@@ -30,6 +30,8 @@ const REGISTERS: [(u32, u64); 5] = [
             | 1 << 14
             | 1 << 12
             | 1 << 11
+            | 1 << 8 // SED: reserved as 1 without AArch32 EL0 (Arm `SCTLR_EL1`)
+            | 1 << 7 // ITD: reserved as 1 without AArch32 EL0 (Arm `SCTLR_EL1`)
             | 1 << 4
             | 1 << 3
             | 1 << 2
