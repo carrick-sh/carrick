@@ -1736,7 +1736,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         .iter()
                         .all(|page| memory.write(page.address(), &zero).is_ok())
                 },
-                |lifecycle| window.clear(lifecycle),
+                |lifecycle| window.clear(lifecycle).is_cleared(),
                 |absence| {
                     release_retired_child(
                         &mut memory.borrow_mut(),

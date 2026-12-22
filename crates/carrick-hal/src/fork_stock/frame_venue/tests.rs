@@ -172,7 +172,7 @@ fn lifecycle_window_answers_only_a_well_formed_loan_inside_retained_metadata() {
     // A byte of the loan's page, then a byte of its first control slot.
     venue.set(0, 0x18, 0x6d);
     assert!(!window.is_zero(life));
-    assert!(window.clear(life));
+    assert!(window.clear(life).is_cleared());
     let controls = usize::try_from(life.controls.raw() - META).unwrap();
     venue.set(
         controls / TABLE_FRAME_BYTES,
@@ -180,7 +180,7 @@ fn lifecycle_window_answers_only_a_well_formed_loan_inside_retained_metadata() {
         0xd6,
     );
     assert!(!window.is_zero(life));
-    assert!(window.clear(life));
+    assert!(window.clear(life).is_cleared());
     assert!(window.is_zero(life));
 
     // A loan whose page is not 16 KiB aligned, though the mapping covers it.

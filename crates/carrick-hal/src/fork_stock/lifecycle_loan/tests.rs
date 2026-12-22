@@ -74,7 +74,7 @@ fn the_borrowing_child_returns_its_cleared_record_once() {
     stock
         .return_lent_lifecycle(grant.id, borrower(), child(), |record| {
             cleared = Some(record);
-            true
+            LifecycleClear::Cleared
         })
         .unwrap();
     assert_eq!(cleared, Some(grant.lifecycle));
@@ -83,7 +83,7 @@ fn the_borrowing_child_returns_its_cleared_record_once() {
     assert_eq!(stock.counters().lifecycle_loan_returns, 1);
     // A second return of the same loan is refused and changes nothing.
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| true),
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared),
         Err(ForkStockServiceError::LoanMismatch)
     );
     assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
@@ -103,7 +103,7 @@ fn only_an_execution_on_the_lenders_mm_returns_the_loan() {
     assert_eq!(
         stock.return_lent_lifecycle(grant.id, foreign(), child(), |_| {
             cleared = true;
-            true
+            LifecycleClear::Cleared
         }),
         Err(ForkStockServiceError::LoanMismatch)
     );
@@ -113,7 +113,7 @@ fn only_an_execution_on_the_lenders_mm_returns_the_loan() {
     assert_eq!(stock.counters().lifecycle_loan_returns, 0);
     // The lender itself (aborting an unpublished child) may return it.
     stock
-        .return_lent_lifecycle(grant.id, parent(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, parent(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.lent_lifecycles(), 0);
 }
@@ -124,7 +124,7 @@ fn an_unknown_loan_id_is_refused_without_change() {
     let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let unknown = LifecycleLoanId(grant.id.raw().checked_add(17).unwrap());
     assert_eq!(
-        stock.return_lent_lifecycle(unknown, borrower(), child(), |_| true),
+        stock.return_lent_lifecycle(unknown, borrower(), child(), |_| LifecycleClear::Cleared),
         Err(ForkStockServiceError::LoanMismatch)
     );
     assert_eq!(stock.lent_lifecycles(), 1);
@@ -136,7 +136,7 @@ fn a_record_that_cannot_be_cleared_stays_lent() {
     let mut stock = stock(UntaggedRoots, 8, 1);
     let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| false),
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Foreign),
         Err(ForkStockServiceError::ExposedDirtyTable)
     );
     assert_eq!(stock.lent_lifecycles(), 1);
@@ -145,7 +145,7 @@ fn a_record_that_cannot_be_cleared_stays_lent() {
         "a dirty record is never reissued"
     );
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
 }
@@ -190,7 +190,7 @@ fn a_returned_record_another_cpu_still_references_waits_for_the_drain() {
                 parent_mm(),
                 |_| None,
                 |_| true,
-                |life| window.clear(life),
+                |life| window.clear(life).is_cleared(),
                 |_| unreachable!("no child MM is quarantined"),
                 &mut crate::fork_stock::DropReleases::new(CARRIER),
             )
@@ -224,6 +224,11 @@ fn a_returned_record_another_cpu_still_references_waits_for_the_drain() {
         "a referenced slot is not scrubbed"
     );
     assert!(stock.has_quarantine(), "the record still waits for a drain");
+    assert_eq!(
+        stock.set_carrier(NonZeroU64::new(CARRIER.get() + 1).unwrap()),
+        Err(ForkStockServiceError::CustodyHeld),
+        "a departed record is still this carrier's"
+    );
     assert_eq!(
         stock.lend_lifecycle(parent(), other_child(), |_| {
             unreachable!("a referenced record is never offered")
@@ -322,7 +327,7 @@ fn a_wire_id_names_only_a_live_loan() {
     let unknown = grant.id.raw().checked_add(1).unwrap();
     assert_eq!(stock.lent_lifecycle_id(unknown), None);
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), None, "returned");
 }
@@ -342,7 +347,7 @@ fn an_asid_tagged_vfork_loan_takes_no_address_tag() {
         "the fork took the only ASID"
     );
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.counters().lifecycle_loan_returns, 1);
 }
@@ -398,7 +403,7 @@ fn only_the_lenders_exact_context_and_borrower_return_the_loan() {
         assert_eq!(
             stock.return_lent_lifecycle(grant.id, on, named, |_| {
                 cleared = true;
-                true
+                LifecycleClear::Cleared
             }),
             Err(ForkStockServiceError::LoanMismatch),
             "{why}"
@@ -409,7 +414,7 @@ fn only_the_lenders_exact_context_and_borrower_return_the_loan() {
         assert_eq!(stock.counters(), before, "{why}");
     }
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.lent_lifecycles(), 0);
 }
@@ -543,7 +548,7 @@ fn a_lenders_reclaim_waits_for_its_borrowers_return() {
     assert!(stock.child_owner(mm(LENDER_MM)).is_some());
     assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
     stock
-        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert!(!stock.is_lent_lender(mm(LENDER_MM)));
     assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
@@ -614,7 +619,7 @@ fn a_lent_child_lender_execs_without_reclaiming_its_old_mm() {
     // The borrower leaves last: its record goes back, and its retirement
     // of the MM it ran on is the ordinary child retirement.
     stock
-        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared)
         .unwrap();
     retire(&mut stock, borrower).unwrap();
     assert!(stock.is_quarantined(mm(LENDER_MM)));
@@ -650,7 +655,7 @@ fn a_retained_predecessor_whose_borrower_already_left_returns_at_its_exec_settle
     let (mut stock, lender, borrower) = lender_stock();
     let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
     stock
-        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert!(!stock.is_lent_lender(mm(LENDER_MM)));
     let successor = 0x8000_0005_0000_0511;
@@ -746,7 +751,7 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     assert_eq!(stock.lent_lifecycles(), 1);
     stock
-        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared)
         .unwrap();
 
     // A retained boot root holds no stock child.
@@ -767,7 +772,9 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
         panic!("a retained form owes no predecessor receipt");
     };
     stock
-        .return_lent_lifecycle(grant.id, self::borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, self::borrower(), child(), |_| {
+            LifecycleClear::Cleared
+        })
         .unwrap();
     assert_eq!(
         stock.settle_borrowed_exec(commit, retired).unwrap_err(),
@@ -829,7 +836,9 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     assert_eq!(stock.lent_lifecycles(), 1);
     stock
-        .return_lent_lifecycle(grant_b.id, borrower, other_child(), |_| true)
+        .return_lent_lifecycle(grant_b.id, borrower, other_child(), |_| {
+            LifecycleClear::Cleared
+        })
         .unwrap();
 }
 
@@ -1052,7 +1061,7 @@ fn a_lent_root_lender_execs_without_reclaiming_its_old_mm() {
     ));
     assert!(stock.child_owner(mm(successor)).is_some());
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
 }
 
@@ -1070,7 +1079,7 @@ fn a_lent_control_window_is_never_admitted_again() {
     );
     assert_eq!(stock.controls.len(), controls, "no duplicate window");
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     // Returned, it is stock again: still never admitted twice.
     assert_eq!(
@@ -1132,7 +1141,7 @@ fn no_stock_is_installed_under_a_live_lifecycle_loan() {
     assert_eq!(stock.lent_lifecycles(), 1);
     // Even once returned, a stock that has lent takes no late reserve.
     stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(
         stock.install_lifecycle_reserve(reserve()),
@@ -1200,7 +1209,7 @@ fn a_borrowed_exec_commit_moves_only_the_lent_record_and_leaves_the_lender() {
     assert_eq!(stock.table_stock().len(), tables, "no table moved");
     // The loan is spent: it can't be returned or committed again.
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, borrower, child(), |_| true),
+        stock.return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared),
         Err(ForkStockServiceError::LoanMismatch)
     );
     // The lender owes no predecessor settlement, so it can exec itself.
@@ -1501,7 +1510,7 @@ fn only_the_borrowing_task_on_the_lenders_context_has_a_lifecycle_loan() {
     assert_eq!(stock.counters(), before);
     // A returned loan is no longer anyone's.
     stock
-        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(stock.lifecycle_loan_of(on), None);
 }

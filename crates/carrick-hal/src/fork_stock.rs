@@ -641,6 +641,26 @@ impl LifecycleReserve {
     }
 }
 
+/// What a carrier's clear of one lifecycle record came to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum LifecycleClear {
+    /// The record is zero: it may be issued again.
+    Cleared,
+    /// A CPU still references one of its thread control slots. Nothing was
+    /// written; the same clear succeeds once that reference drops.
+    Referenced,
+    /// No record this carrier keeps. Nothing was written, and no later
+    /// clear succeeds.
+    Foreign,
+}
+
+impl LifecycleClear {
+    pub const fn is_cleared(self) -> bool {
+        matches!(self, Self::Cleared)
+    }
+}
+
 /// The metadata windows a carrier keeps lifecycle records in: its boot
 /// stock's and its [`LifecycleReserve`]'s. Each record lies wholly in one.
 #[derive(Clone, Copy, Debug)]
@@ -670,9 +690,9 @@ impl<const N: usize> LifecycleWindows<N> {
     }
 
     /// [`LifecycleWindow::clear`] in the window holding the record.
-    pub fn clear(self, lifecycle: ForkLifecycleLoan) -> bool {
+    pub fn clear(self, lifecycle: ForkLifecycleLoan) -> LifecycleClear {
         self.holding(lifecycle)
-            .is_some_and(|window| window.clear(lifecycle))
+            .map_or(LifecycleClear::Foreign, |window| window.clear(lifecycle))
     }
 }
 
@@ -681,7 +701,7 @@ impl<const N: usize> LifecycleHygiene for LifecycleWindows<N> {
         LifecycleWindows::is_zero(*self, lifecycle)
     }
     fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
-        LifecycleWindows::clear(*self, lifecycle)
+        LifecycleWindows::clear(*self, lifecycle).is_cleared()
     }
 }
 
@@ -718,7 +738,7 @@ impl LifecycleHygiene for LifecycleWindow {
         LifecycleWindow::is_zero(*self, lifecycle)
     }
     fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
-        LifecycleWindow::clear(*self, lifecycle)
+        LifecycleWindow::clear(*self, lifecycle).is_cleared()
     }
 }
 
@@ -727,7 +747,7 @@ impl LifecycleHygiene for Option<LifecycleWindow> {
         self.is_some_and(|window| window.is_zero(lifecycle))
     }
     fn clear(&self, lifecycle: ForkLifecycleLoan) -> bool {
-        self.is_some_and(|window| window.clear(lifecycle))
+        self.is_some_and(|window| window.clear(lifecycle).is_cleared())
     }
 }
 
@@ -856,45 +876,45 @@ impl LifecycleWindow {
     }
 
     /// Zero the record when none of its thread control slots is still
-    /// referenced by the process graph. False when it lies outside the window
-    /// or any control slot is still graph-referenced.
-    pub fn clear(self, lifecycle: ForkLifecycleLoan) -> bool {
-        self.ranges(lifecycle).is_some_and(|ranges| {
-            let (controls_ptr, controls_len) = ranges[1];
-            let slot_size = core::mem::size_of::<carrick_el1_abi::ThreadControlSlot>();
-            if !controls_ptr
-                .addr()
-                .is_multiple_of(core::mem::align_of::<carrick_el1_abi::ThreadControlSlot>())
-                || !controls_len.is_multiple_of(slot_size)
-            {
-                return false;
-            }
-            // SAFETY: `ranges` verified the control array lies within the
-            // retained metadata window and the pointer is aligned for
-            // `ThreadControlSlot`, whose fields are all atomic.
-            let controls = unsafe {
-                core::slice::from_raw_parts(
-                    controls_ptr.cast::<carrick_el1_abi::ThreadControlSlot>(),
-                    controls_len / slot_size,
-                )
-            };
-            // Hold every exclusive reservation until the entire record has
-            // been scrubbed. Any concurrent retain fails while these guards
-            // exist; a failed reservation drops those already acquired.
-            let Some(_resets) = controls
-                .iter()
-                .map(|control| control.reserve_reset_for_reclaim().ok())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            for (ptr, len) in ranges {
-                // SAFETY: in-window bytes of a record no live task or graph
-                // entry references.
-                unsafe { core::ptr::write_bytes(ptr, 0, len) };
-            }
-            true
-        })
+    /// referenced by the process graph.
+    pub fn clear(self, lifecycle: ForkLifecycleLoan) -> LifecycleClear {
+        let Some(ranges) = self.ranges(lifecycle) else {
+            return LifecycleClear::Foreign;
+        };
+        let (controls_ptr, controls_len) = ranges[1];
+        let slot_size = core::mem::size_of::<carrick_el1_abi::ThreadControlSlot>();
+        if !controls_ptr
+            .addr()
+            .is_multiple_of(core::mem::align_of::<carrick_el1_abi::ThreadControlSlot>())
+            || !controls_len.is_multiple_of(slot_size)
+        {
+            return LifecycleClear::Foreign;
+        }
+        // SAFETY: `ranges` verified the control array lies within the
+        // retained metadata window and the pointer is aligned for
+        // `ThreadControlSlot`, whose fields are all atomic.
+        let controls = unsafe {
+            core::slice::from_raw_parts(
+                controls_ptr.cast::<carrick_el1_abi::ThreadControlSlot>(),
+                controls_len / slot_size,
+            )
+        };
+        // Hold every exclusive reservation until the entire record has
+        // been scrubbed. Any concurrent retain fails while these guards
+        // exist; a failed reservation drops those already acquired.
+        let Some(_resets) = controls
+            .iter()
+            .map(|control| control.reserve_reset_for_reclaim().ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return LifecycleClear::Referenced;
+        };
+        for (ptr, len) in ranges {
+            // SAFETY: in-window bytes of a record no live task or graph
+            // entry references.
+            unsafe { core::ptr::write_bytes(ptr, 0, len) };
+        }
+        LifecycleClear::Cleared
     }
 }
 
@@ -1918,8 +1938,11 @@ pub struct ForkStockCounters {
     /// Lifecycle-only loans granted to borrowing vfork children (#3799).
     /// A vfork costs one of these and no [`Self::loans`].
     pub lifecycle_loans: u64,
-    /// Lifecycle-only loans returned cleared to the stock.
+    /// Lifecycle-only loans returned to the stock.
     pub lifecycle_loan_returns: u64,
+    /// The part of [`Self::lifecycle_loan_returns`] whose record a CPU still
+    /// referenced: it waited for a later drain (#4378).
+    pub departed_lifecycles: u64,
     /// Lifecycle-only loans an exec commit moved to the borrowing child's
     /// successor MM (#3799). A vfork that execs costs one of these.
     pub lifecycle_loan_exec_commits: u64,
@@ -1995,6 +2018,7 @@ impl ForkStockCounters {
             ("reserve_lifecycle_drawn", self.reserve_lifecycles_drawn),
             ("lifecycle_loan", self.lifecycle_loans),
             ("lifecycle_loan_return", self.lifecycle_loan_returns),
+            ("departed_lifecycle", self.departed_lifecycles),
         ]
         .into_iter()
         .chain(ForkCapacityResource::ALL.into_iter().map(|resource| {
@@ -2768,6 +2792,10 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     pending: Vec<PendingForkLoan<T::Tag, C>>,
     /// Lifecycle-only loans to borrowing vfork children (#3799), by id.
     lent_lifecycles: BTreeMap<lifecycle_loan::LifecycleLoanId, lifecycle_loan::LentLifecycle>,
+    /// Records whose vfork loan ended while a CPU still referenced one of
+    /// their control slots (#4378). Never lent; the next drain or lend after
+    /// that reference drops clears each into `lifecycles`.
+    departed_lifecycles: Vec<lifecycle_loan::DepartedLifecycle>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -2818,6 +2846,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycle_reserve: LifecycleReserve::EMPTY,
             pending: Vec::new(),
             lent_lifecycles: BTreeMap::new(),
+            departed_lifecycles: Vec::new(),
             next_loan: NonZeroU64::MIN,
             next_exec_predecessor: NonZeroU64::MIN,
             children: BTreeMap::new(),
@@ -2875,6 +2904,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycle_reserve: _,
             pending,
             lent_lifecycles,
+            departed_lifecycles,
             next_loan: _,
             next_exec_predecessor: _,
             children,
@@ -2891,6 +2921,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         } = self;
         !pending.is_empty()
             || !lent_lifecycles.is_empty()
+            || !departed_lifecycles.is_empty()
             || !children.is_empty()
             || !roots.is_empty()
             || !exec_predecessors.is_empty()
@@ -3100,6 +3131,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || self.reserved_successor_tables != 0
             || !self.pending.is_empty()
             || !self.lent_lifecycles.is_empty()
+            || !self.departed_lifecycles.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -5553,9 +5585,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(())
     }
 
-    /// True when some retired child is waiting for reclaim.
+    /// True when a retired child, or a departed vfork child's record, is
+    /// waiting for reclaim.
     pub fn has_quarantine(&self) -> bool {
-        !self.quarantine.is_empty()
+        !self.quarantine.is_empty() || !self.departed_lifecycles.is_empty()
     }
 
     pub fn is_quarantined(&self, mm: ReservationMm) -> bool {
@@ -5706,6 +5739,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || self.reserved_successor_tables != 0
             || !self.pending.is_empty()
             || !self.lent_lifecycles.is_empty()
+            || !self.departed_lifecycles.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -6498,7 +6532,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// Only a broken invariant is an error: a release that answers `Broken`
     /// (`BrokenRelease`), or a quarantined MM with neither a committed child
     /// nor borrowed parent tables. Each reclaimed child's custody goes to
-    /// `sink` ([`CustodyRetirement::Reclaimed`]).
+    /// `sink` ([`CustodyRetirement::Reclaimed`]). Departed vfork children's
+    /// records are cleared by the same drain, under the same rule. Returns
+    /// how many children and records came back.
     #[allow(clippy::too_many_arguments)]
     pub fn reclaim(
         &mut self,
@@ -6543,7 +6579,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .counters
             .lender_reclaim_deferrals
             .saturating_add(deferred_lenders);
-        let mut reclaimed = 0;
+        let mut reclaimed = self.settle_departed_lifecycles(&mut clear_lifecycle);
         for (key, absence) in candidates {
             let mm = key.mm().ok_or(ForkStockServiceError::InvalidRecord)?;
             let child = self
@@ -6772,6 +6808,10 @@ impl<C> ForkStock<AsidAllocator, C> {
                 .lent_lifecycles
                 .values()
                 .any(|lent| lent.control == control)
+            || self
+                .departed_lifecycles
+                .iter()
+                .any(|departed| departed.control == control)
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }

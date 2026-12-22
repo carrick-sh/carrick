@@ -1059,7 +1059,7 @@ fn each_held_custody_alone_refuses_a_new_carrier_on<T: ChildAddressTags>(tags: i
             lent_grant.id,
             parent(),
             carrick_el1_abi::VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap(),
-            |_| true,
+            |_| LifecycleClear::Cleared,
         )
         .unwrap();
     assert_eq!(lent.stock.set_carrier(OTHER_CARRIER), Ok(()));
@@ -1208,6 +1208,7 @@ fn refuses_with_only<T: ChildAddressTags, C>(stock: &mut ForkStock<T, C>, keep: 
     let carrier = stock.carrier;
     let pending = (keep != "pending").then(|| core::mem::take(&mut stock.pending));
     let lent = (keep != "lent").then(|| core::mem::take(&mut stock.lent_lifecycles));
+    let departed = (keep != "departed").then(|| core::mem::take(&mut stock.departed_lifecycles));
     let children = (keep != "children").then(|| core::mem::take(&mut stock.children));
     let roots = (keep != "roots").then(|| core::mem::take(&mut stock.roots));
     let execs = (keep != "exec").then(|| core::mem::take(&mut stock.exec_predecessors));
@@ -1226,6 +1227,9 @@ fn refuses_with_only<T: ChildAddressTags, C>(stock: &mut ForkStock<T, C>, keep: 
     }
     if let Some(v) = lent {
         stock.lent_lifecycles = v;
+    }
+    if let Some(v) = departed {
+        stock.departed_lifecycles = v;
     }
     if let Some(v) = children {
         stock.children = v;
@@ -1583,7 +1587,7 @@ fn lend_lifecycle_refuses_stale_foreign_unissued_and_quarantined_child_on<T: Chi
     let grant = f.stock.lend_lifecycle(live, borrower, |_| true).unwrap();
     assert_eq!(f.stock.lent_lifecycles(), 1);
     f.stock
-        .return_lent_lifecycle(grant.id, live, borrower, |_| true)
+        .return_lent_lifecycle(grant.id, live, borrower, |_| LifecycleClear::Cleared)
         .unwrap();
     assert_eq!(f.stock.lent_lifecycles(), 0);
 

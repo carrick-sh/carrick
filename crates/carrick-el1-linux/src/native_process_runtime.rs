@@ -14272,6 +14272,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let published = match result {
             Ok(p) => {
                 member_registration.commit_registration();
+                // The child owns its slot from here. It can run, and exit,
+                // on another CPU as soon as it is queued below, so the
+                // parent's reference ends before that (#4378).
+                drop(member_registration);
                 p
             }
             Err(failure) => {

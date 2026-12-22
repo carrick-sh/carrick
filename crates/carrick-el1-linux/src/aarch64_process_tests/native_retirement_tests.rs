@@ -421,7 +421,7 @@ impl PhysicalStock {
                     }
                     true
                 },
-                |life| window.clear(life),
+                |life| window.clear(life).is_cleared(),
                 |absence| {
                     self.releases += 1;
                     carrick_hal::fork_stock::release_unpublished_child_mm(

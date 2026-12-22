@@ -366,7 +366,7 @@ pub unsafe fn reclaim_fork_stock<
             // SAFETY: `stock`'s read-write lifecycle extent is retained by
             // `venue` under the caller's stock exclusion.
             unsafe { carrick_hal::fork_stock::frame_venue::lifecycle_window(venue, life) }
-                .is_some_and(|window| window.clear(life))
+                .is_some_and(|window| window.clear(life).is_cleared())
         },
         |absence| {
             release_unpublished_arm_child_mm(
