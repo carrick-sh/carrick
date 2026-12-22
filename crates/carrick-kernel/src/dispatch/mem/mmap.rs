@@ -1814,10 +1814,10 @@ impl<'a> MemView<'a> {
                 // is fatal only inside the eager arena (where eager backends
                 // must succeed); an out-of-arena protect_range failure is
                 // benign (KVM/NVMM host-map lazily, HVF maps the arena eagerly).
-                let publication = if owner_proposal {
+                let publication = if let Some(untouched) = untouched {
+                    memory.hide_untouched_private_range(untouched, owner_proposal)
+                } else if owner_proposal {
                     memory.protect_owner_reserved_range(address, length_usize, 0)
-                } else if let Some(untouched) = untouched {
-                    memory.hide_untouched_private_range(untouched)
                 } else {
                     memory.protect_range(address, length_usize, 0)
                 };
@@ -1974,7 +1974,7 @@ impl<'a> MemView<'a> {
                         .resident_pages(GuestVa::new(address), 1, this.linux_page_size())
                         .is_none()
                     && untouched.is_some_and(|untouched| {
-                        memory.hide_untouched_private_range(untouched).is_ok()
+                        memory.hide_untouched_private_range(untouched, false).is_ok()
                     }))
                 {
                     this.track_resident_fault_range(address, length, prot_flags);
@@ -4447,12 +4447,9 @@ impl<'a> MemView<'a> {
             // A committed high-VA alias has a live stage-1 translation, so its
             // protection must be edited just like the mmap arena below.
             if owner_proposal || range_within(address.0, length, layout.mmap_base, layout.mmap_size) {
-                let publication = if owner_proposal {
-                    cx.memory.protect_owner_reserved_range(address.0, len, prot)
-                } else {
-                    cx.memory.reprotect_range(address.0, len, prot)
-                };
-                if let Err(error) = publication {
+                if let Err(error) =
+                    cx.memory.reprotect_range(address.0, len, prot, owner_proposal)
+                {
                     tracing::error!(
                         address = address.0,
                         length,

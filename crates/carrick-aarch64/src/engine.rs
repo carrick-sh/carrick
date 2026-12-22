@@ -5134,6 +5134,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     fn hide_untouched_private_range(
         &mut self,
         claim: carrick_guest_mem::UntouchedClaim,
+        owner_reserved: bool,
     ) -> Result<(), MemoryError> {
         let (address, len) = (claim.address(), claim.len());
         self.page_tables.host_stores().settle(claim, |untouched| {
@@ -5142,12 +5143,18 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             } else {
                 UntouchedTag::Drop
             };
-            self.publish_protection(address, len, 0, false, tag)
+            self.publish_protection(address, len, 0, owner_reserved, tag)
         })
     }
 
-    fn reprotect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
-        self.publish_protection(address, len, prot, false, UntouchedTag::Keep)
+    fn reprotect_range(
+        &mut self,
+        address: u64,
+        len: usize,
+        prot: u64,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        self.publish_protection(address, len, prot, owner_reserved, UntouchedTag::Keep)
     }
 
     fn protect_owner_reserved_range(
@@ -11523,9 +11530,9 @@ mod transfer_service_tests {
             |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_is_untouched(page(index));
 
         let claim = engine.claim_untouched(page(0), 8 * 4096);
-        engine.hide_untouched_private_range(claim).unwrap();
+        engine.hide_untouched_private_range(claim, false).unwrap();
         assert!((0..8).all(|index| untouched(&engine, index)));
-        engine.reprotect_range(page(0), 8 * 4096, 0).unwrap();
+        engine.reprotect_range(page(0), 8 * 4096, 0, false).unwrap();
         assert!(
             (0..8).all(|index| untouched(&engine, index)),
             "mprotect(PROT_NONE) stores nothing"
@@ -11563,18 +11570,43 @@ mod transfer_service_tests {
         );
 
         // The stored page made PROT_NONE is still not untouched.
-        engine.reprotect_range(page(0), 4096, 0).unwrap();
+        engine.reprotect_range(page(0), 4096, 0, false).unwrap();
         assert!(!untouched(&engine, 0));
         // Any other hiding edit says nothing about stores.
         engine.protect_range(page(5), 4096, 0).unwrap();
         assert!(!untouched(&engine, 5));
     }
 
-    /// #3415: a sibling's copyout runs while `mmap` or `madvise` drops the
-    /// range's old bytes and hides it. In no order of the two is a page that
+    /// #3415: a root whose reservations EL1 owns publishes a new `PROT_NONE`
+    /// mapping and every `mprotect` through its reservation, and the evidence
+    /// is the same there: a new private mapping sets it, `mprotect` keeps it
+    /// and never adds it, and a shared mapping made over a page no mapping
+    /// owned loses it.
+    #[test]
+    fn owner_reserved_publication_carries_the_untouched_evidence() {
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let untouched =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_is_untouched(page(index));
+
+        let claim = engine.claim_untouched(page(0), 2 * 4096);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(untouched(&engine, 0) && untouched(&engine, 1), "mmap");
+        engine.write_bytes_raw(page(1), b"stored").unwrap();
+        engine.reprotect_range(page(0), 2 * 4096, 0, true).unwrap();
+        assert!(untouched(&engine, 0), "mprotect(PROT_NONE) keeps it");
+        assert!(!untouched(&engine, 1), "and never adds it");
+        engine
+            .protect_owner_reserved_range(page(0), 4096, 0)
+            .unwrap();
+        assert!(!untouched(&engine, 0), "a shared mapping made there");
+    }
+
+    /// #3415: a sibling's copyout runs while `mmap` drops the range's old
+    /// bytes and hides it. In no order of the two is a page that
     /// holds the copyout's bytes tagged untouched.
     #[test]
-    fn a_copyout_racing_a_discard_never_lands_under_the_untouched_tag() {
+    fn a_copyout_racing_a_new_mapping_never_lands_under_the_untouched_tag() {
         use carrick_guest_mem::{HostVa, HostWriteRange};
         let page = arena_page;
         let mut engine = host_store_fixture();
@@ -11591,20 +11623,20 @@ mod transfer_service_tests {
         // The whole copyout between the discard and the hide.
         let claim = engine.claim_untouched(page(0), 2 * 4096);
         engine.write_bytes_raw(page(0), b"stored").unwrap();
-        engine.hide_untouched_private_range(claim).unwrap();
+        engine.hide_untouched_private_range(claim, false).unwrap();
         assert!(!untouched(&engine, 0), "store inside the claim");
 
         // Still copying when the discard starts and when it hides the page.
         engine.begin_host_write(&range(2)).unwrap();
         let claim = engine.claim_untouched(page(2), 4096);
-        engine.hide_untouched_private_range(claim).unwrap();
+        engine.hide_untouched_private_range(claim, false).unwrap();
         assert!(!untouched(&engine, 2), "store around the claim");
         engine.finish_host_write(&range(2));
         assert!(!untouched(&engine, 2));
 
         // Finished before the discard: its bytes are gone.
         let claim = engine.claim_untouched(page(2), 4096);
-        engine.hide_untouched_private_range(claim).unwrap();
+        engine.hide_untouched_private_range(claim, false).unwrap();
         assert!(untouched(&engine, 2), "store before the claim");
         // Started after the hide: it finds the tag.
         engine.begin_host_write(&range(2)).unwrap();

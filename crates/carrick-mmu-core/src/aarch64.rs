@@ -1708,7 +1708,7 @@ pub enum UntouchedTag {
     /// stays untagged.
     Keep,
     /// The caller proves the page holds no store: it was just mapped
-    /// private and anonymous, or its bytes were just discarded.
+    /// private and anonymous.
     Set,
 }
 

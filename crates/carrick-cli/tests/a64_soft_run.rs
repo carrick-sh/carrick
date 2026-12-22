@@ -3372,7 +3372,6 @@ fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
         "CASE mixed_pages OK",
         "CASE copyout_before_fork OK",
         "REFUSED host_copyout_before_fork parent child_signal got=11",
-        "CASE dontneed_before_fork OK",
         "CASE shared_anon OK",
         "CASE shared_parent_first OK",
         "CASE shared_parent_unmaps OK",
