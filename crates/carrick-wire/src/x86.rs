@@ -71,6 +71,16 @@ pub struct StealTime {
 }
 const _: () = assert!(size_of::<StealTime>() == 64 && offset_of!(StealTime, parked) == 16);
 impl StealTime {
+    /// Before KVM has written to it.
+    pub const fn zeroed() -> StealTime {
+        StealTime {
+            steal: AtomicU64::new(0),
+            version: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            parked: AtomicU8::new(0),
+            _pad: [0; 47],
+        }
+    }
     pub const REGISTER: u32 = 0x4b56_4d03;
     /// The host has taken the CPU's thread off its core.
     pub const PARKED: u8 = 1;
