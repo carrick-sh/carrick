@@ -2,9 +2,20 @@
  * A signal another thread sends in ring ends the root's blocked host read
  * (#4350). One source for both ISAs, compared with a native run.
  *
- * The root blocks in read(0) on a pipe nobody writes and is the only thread
- * that takes signals; the worker blocks them all. Every step waits on a futex
- * the handler wakes, so a signal that never reaches the root hangs its step:
+ * First the root and a sibling thread both wait on stdin for ever, in ppoll
+ * and then in epoll_pwait, and both can take SIGALRM. Each
+ * kill(getpid(), SIGALRM) runs one handler and ends that one thread's wait:
+ *
+ *   poll, epoll                  the root takes every one of ROUNDS signals;
+ *   poll-blocked, epoll-blocked  the root blocks SIGALRM: the sibling does.
+ *
+ * The other thread's wait never returns: a wait that ends without a handler
+ * would show as EINTR.
+ *
+ * Then the root blocks in read(0) on a pipe nobody writes and is the only
+ * thread that takes signals: the sibling and the worker block them all. Every
+ * step waits on a futex the handler wakes, so a signal that never reaches the
+ * root hangs its step:
  *
  *   thread     tgkill(root, SIGUSR1), SA_RESTART: the handler runs, the read
  *              restarts.
@@ -30,7 +41,8 @@ typedef unsigned int u32;
 enum {
     NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_GETPID = 39, NR_CLONE = 56, NR_EXIT_GROUP = 231, NR_WAIT4 = 61, NR_KILL = 62,
-    NR_FUTEX = 202, NR_TGKILL = 234
+    NR_FUTEX = 202, NR_TGKILL = 234, NR_PPOLL = 271, NR_EPOLL_CREATE1 = 291,
+    NR_EPOLL_CTL = 233, NR_EPOLL_PWAIT = 281, NR_EXIT = 60
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -47,7 +59,8 @@ __asm__(".global restorer\nrestorer:\n mov $15, %eax\n syscall\n ud2\n");
 enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_GETPID = 172, NR_CLONE = 220, NR_EXIT_GROUP = 94, NR_WAIT4 = 260, NR_KILL = 129,
-    NR_FUTEX = 98, NR_TGKILL = 131
+    NR_FUTEX = 98, NR_TGKILL = 131, NR_PPOLL = 73, NR_EPOLL_CREATE1 = 20,
+    NR_EPOLL_CTL = 21, NR_EPOLL_PWAIT = 22, NR_EXIT = 93
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x8 __asm__("x8") = nr;
@@ -67,6 +80,7 @@ __asm__(".global restorer\nrestorer:\n mov x8, #139\n svc #0\n brk #0\n");
 extern void restorer(void);
 
 #define ROUNDS 32
+#define SHARED_STEPS 4
 #define THREAD_FLAGS 0x50f00UL /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
@@ -75,23 +89,42 @@ extern void restorer(void);
 #define SIGKILL 9
 #define SIGUSR1 10
 #define SIGUSR2 12
+#define SIGALRM 14
 #define SIGTERM 15
 #define SIGCHLD 17
 #define SIGCONT 18
 #define SIGSTOP 19
+#define SIGVTALRM 26
 #define SIGWINCH 28
 #define BIT(signal) (1UL << ((signal) - 1))
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SA_RESTORER 0x04000000UL
 #define SA_RESTART 0x10000000UL
+#define SA_NODEFER 0x40000000UL
 
 static volatile u32 handled[32]; /* by signal number; a futex word each */
 static volatile u32 interrupting;
 static volatile u32 returned;
 static i64 root;
 static i64 child;
-__attribute__((aligned(16))) static unsigned char worker_stack[32768];
+static i64 sibling;
+static int epoll;
+/* Room for ROUNDS nested SIGALRM frames. */
+__attribute__((aligned(16))) static unsigned char worker_stack[ROUNDS * 16384];
+__attribute__((aligned(16))) static unsigned char sibling_stack[ROUNDS * 16384];
+
+/* The shared-wait steps, for the root (0) and the sibling (1). Linux lets a
+ * thread that is returning from a handler, or was just born, take a signal
+ * meant for another. So a step's first signal leaves only when both threads
+ * are `ready`: past every earlier handler, with only waits ahead. */
+enum { ROOT, SIBLING };
+static volatile u32 step;         /* the last step to begin; a futex word */
+static volatile u32 ready[2];     /* the last step each has begun; futex words */
+static volatile u32 ending;       /* the last step to end */
+static volatile u32 left[2];      /* the last step each thread has left */
+static volatile u32 taken[2];     /* SIGALRM handlers each has run */
+static volatile u32 ran[2];       /* handlers each has run */
 
 static __attribute__((noreturn)) void die(u64 code) {
     for (;;) {
@@ -108,7 +141,13 @@ static void say(const char *text) {
 }
 
 static void on_signal(int signal) {
-    /* Only the root runs handlers. */
+    u64 frame = (u64)__builtin_frame_address(0);
+    int who = frame - (u64)sibling_stack < sizeof(sibling_stack) ? SIBLING : ROOT;
+    ran[who]++;
+    if (signal == SIGALRM) {
+        taken[who]++;
+    }
+    /* One signal at a time, so one handler at a time. */
     __atomic_store_n(&handled[signal], handled[signal] + 1, __ATOMIC_RELEASE);
     sys(NR_FUTEX, (u64)&handled[signal], FUTEX_WAKE_PRIVATE, 1, 0);
 }
@@ -150,9 +189,100 @@ static void send(u64 nr, u64 a0, u64 a1, u64 a2) {
     }
 }
 
-static __attribute__((noreturn, used)) void worker_entry(void) {
+static void publish(volatile u32 *word, u32 now) {
+    __atomic_store_n(word, now, __ATOMIC_SEQ_CST);
+    sys(NR_FUTEX, (u64)word, FUTEX_WAKE_PRIVATE, 2, 0);
+}
+
+static void await(volatile u32 *word, u32 now) {
+    u32 seen;
+    while ((seen = __atomic_load_n(word, __ATOMIC_SEQ_CST)) < now) {
+        sys(NR_FUTEX, (u64)word, FUTEX_WAIT_PRIVATE, seen, 0);
+    }
+}
+
+/* Wait on stdin until the step ends. Only a handler this thread ran may end a
+ * wait. */
+static void shared_step(int who, u32 now) {
+    await(&step, now);
+    publish(&ready[who], now);
+    while (__atomic_load_n(&ending, __ATOMIC_SEQ_CST) < now) {
+        u32 before = ran[who];
+        i64 got;
+        if (now > 2) {
+            u32 event[4];
+            got = sys(NR_EPOLL_PWAIT, (u64)epoll, (u64)event, 1, (u64)-1);
+        } else {
+            struct {
+                int fd;
+                short events, revents;
+            } input = {0, 1, 0};
+            got = sys(NR_PPOLL, (u64)&input, 1, 0, 0);
+        }
+        if (got != -EINTR) {
+            die(33);
+        }
+        if (ran[who] == before) {
+            die(34);
+        }
+    }
+}
+
+/* Send ROUNDS signals to the process while both threads wait: `taker` takes
+ * them all. Then end the step. */
+static void run_shared_step(u32 now, int taker, const char *name) {
+    static u32 alarms, leaves;
+    publish(&step, now);
+    await(&ready[ROOT], now);
+    await(&ready[SIBLING], now);
+    u32 took = taken[taker];
+    for (int round = 0; round < ROUNDS; round++) {
+        send(NR_KILL, (u64)root, SIGALRM, 0);
+        handled_reaches(SIGALRM, ++alarms);
+    }
+    if (taken[taker] != took + ROUNDS) {
+        die(35);
+    }
+    __atomic_store_n(&ending, now, __ATOMIC_SEQ_CST);
+    /* A signal taken on the way into a wait ends none, so send until each
+     * thread has left the step. */
+    for (int who = ROOT; who <= SIBLING; who++) {
+        i64 tid = who == ROOT ? root : sibling;
+        while (__atomic_load_n(&left[who], __ATOMIC_SEQ_CST) != now) {
+            send(NR_TGKILL, (u64)root, (u64)tid, SIGVTALRM);
+            handled_reaches(SIGVTALRM, ++leaves);
+        }
+    }
+    say(name);
+}
+
+static __attribute__((noreturn)) void sibling_entry(void) {
+    for (u32 now = 1; now <= SHARED_STEPS; now++) {
+        shared_step(SIBLING, now);
+        __atomic_store_n(&left[SIBLING], now, __ATOMIC_SEQ_CST);
+    }
+    /* The worker may still have a SIGVTALRM on its way. */
+    await(&step, SHARED_STEPS + 1);
+    mask(SIG_BLOCK, ~0UL);
+    publish(&ready[SIBLING], SHARED_STEPS + 1);
+    for (;;) {
+        sys(NR_EXIT, 0, 0, 0, 0);
+    }
+}
+
+static __attribute__((noreturn)) void worker_entry(void) {
+    /* Every signal here is sent by this thread, and none is for it. */
+    mask(SIG_BLOCK, ~0UL);
+    run_shared_step(1, ROOT, "poll\n");
+    run_shared_step(2, SIBLING, "poll-blocked\n");
+    run_shared_step(3, ROOT, "epoll\n");
+    run_shared_step(4, SIBLING, "epoll-blocked\n");
+    publish(&step, SHARED_STEPS + 1);
+    await(&ready[SIBLING], SHARED_STEPS + 1);
+
     u32 usr1 = 0;
     u32 chld = 0;
+    u32 term = 0;
     for (int round = 0; round < ROUNDS; round++) {
         send(NR_TGKILL, (u64)root, (u64)root, SIGUSR1);
         handled_reaches(SIGUSR1, ++usr1);
@@ -186,9 +316,9 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     /* A signal the root takes on its way into the read interrupts nothing, so
      * send until the read has returned. */
     __atomic_store_n(&interrupting, 1, __ATOMIC_RELEASE);
-    for (u32 term = 1; !__atomic_load_n(&returned, __ATOMIC_ACQUIRE); term++) {
+    while (!__atomic_load_n(&returned, __ATOMIC_ACQUIRE)) {
         send(NR_TGKILL, (u64)root, (u64)root, SIGTERM);
-        handled_reaches(SIGTERM, term);
+        handled_reaches(SIGTERM, ++term);
     }
     /* The root ends the group. */
     static volatile u32 never;
@@ -197,15 +327,23 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     }
 }
 
-static i64 spawn_worker(void) {
-    u64 top = (u64)(worker_stack + sizeof(worker_stack));
+/* Both threads start here; each knows itself by its stack. */
+static __attribute__((noreturn, used)) void thread_entry(void) {
+    if ((u64)__builtin_frame_address(0) - (u64)sibling_stack < sizeof(sibling_stack)) {
+        sibling_entry();
+    }
+    worker_entry();
+}
+
+static i64 spawn(unsigned char *stack) {
+    u64 top = (u64)(stack + sizeof(worker_stack));
     i64 tid;
 #if defined(__x86_64__)
     __asm__ volatile("syscall\n"
                      "test %%eax, %%eax\n"
                      "jnz 1f\n"
                      "xor %%ebp, %%ebp\n"
-                     "call worker_entry\n"
+                     "call thread_entry\n"
                      "1:\n"
                      : "=a"(tid)
                      : "a"((u64)NR_CLONE), "D"(THREAD_FLAGS), "S"(top), "d"(0UL)
@@ -220,7 +358,7 @@ static i64 spawn_worker(void) {
     __asm__ volatile("svc #0\n"
                      "cbnz x0, 1f\n"
                      "mov x29, #0\n"
-                     "bl worker_entry\n"
+                     "bl thread_entry\n"
                      "1:\n"
                      : "+r"(x0)
                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
@@ -244,14 +382,31 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     }
     handle(SIGUSR1, SA_RESTART);
     handle(SIGCHLD, SA_RESTART);
+    /* The next SIGALRM may leave while this one's handler still runs: the
+     * same thread must be able to take it, nested. */
+    handle(SIGALRM, SA_RESTART | SA_NODEFER);
+    handle(SIGVTALRM, SA_RESTART);
     handle(SIGTERM, 0);
-    /* The worker is born blocking what only the root may take. */
-    u64 roots = BIT(SIGUSR1) | BIT(SIGCHLD) | BIT(SIGTERM);
-    mask(SIG_BLOCK, roots | BIT(SIGUSR2));
-    if (spawn_worker() <= 0) {
+    epoll = (int)sys(NR_EPOLL_CREATE1, 0, 0, 0, 0);
+    u32 input[4] = {1, 0, 0, 0};
+    if (epoll < 0 || sys(NR_EPOLL_CTL, (u64)epoll, 1, 0, (u64)input) != 0) {
+        die(36);
+    }
+    sibling = spawn(sibling_stack);
+    if (sibling <= 0) {
         die(28);
     }
-    mask(SIG_UNBLOCK, roots);
+    mask(SIG_BLOCK, BIT(SIGUSR2));
+    if (spawn(worker_stack) <= 0) {
+        die(28);
+    }
+
+    for (u32 now = 1; now <= SHARED_STEPS; now++) {
+        shared_step(ROOT, now);
+        /* The sibling is the only one who can take SIGALRM in steps 2 and 4. */
+        mask(now % 2 ? SIG_BLOCK : SIG_UNBLOCK, BIT(SIGALRM));
+        __atomic_store_n(&left[ROOT], now, __ATOMIC_SEQ_CST);
+    }
 
     char byte;
     i64 got = sys(NR_READ, 0, (u64)&byte, 1, 0);

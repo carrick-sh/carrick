@@ -3760,7 +3760,9 @@ fn soft_run_ring_signals_end_the_roots_host_read() {
         (native.0, native.1.as_slice()),
         (
             Some(0),
-            b"thread\nprocess\njob\nheld\nchild\ninterrupt\n".as_slice()
+            b"poll\npoll-blocked\nepoll\nepoll-blocked\n\
+              thread\nprocess\njob\nheld\nchild\ninterrupt\n"
+                .as_slice()
         ),
         "native oracle"
     );
@@ -3825,7 +3827,8 @@ fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
         (
             Some(0),
             "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
-             default\nignored\nblocked\none\nfutex-timed-sibling\n"
+             default\nignored\nblocked\none\nhanded-on\nfutex-timed-sibling\n\
+             timed-stop-futex\ntimed-stop-nanosleep\ntimed-stop-ppoll\n"
         ),
         "native oracle"
     );

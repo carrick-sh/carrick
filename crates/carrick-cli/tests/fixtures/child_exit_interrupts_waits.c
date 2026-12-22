@@ -5,7 +5,7 @@
  * Each case runs in its own forked process and prints its name when it
  * passes; `root` then repeats the first one in the run's root, unless built
  * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
- * statuses 18..40 name the failed check.
+ * statuses 18..46 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the
@@ -20,6 +20,10 @@
  *                  the parent's waits itself.
  *   one            two threads read and both can take SIGCHLD: the handler
  *                  runs once and at most one read is interrupted.
+ *   handed-on      the main thread blocks SIGCHLD a little later in each
+ *                  round, before, while or after the child exits, and waits
+ *                  for the handler. A signal it was to take but blocked first
+ *                  goes to the second thread. None is lost.
  *   futex-timed-sibling
  *                  a thread waits 300 ms on a word nobody changes while
  *                  TIMED_EXITS children exit at least 100 ms apart and the
@@ -29,6 +33,10 @@
  *                  first deadline: before the last exit. stderr gets the
  *                  result, the time, the handler runs so far, and how many of
  *                  them (`own`) were in the waiting thread.
+ *   timed-stop-*   a child waits 300 ms (futex, nanosleep, ppoll) while its
+ *                  parent stops and continues it at least 100 ms apart. No
+ *                  handler runs, so the wait goes on to its first deadline:
+ *                  it ends before STOP_ROUNDS rounds, not after the last one.
  *
  * A handler that finds the parent short of its wait forks the next child, so
  * no case depends on when a child exits. The children's sleeps only let the
@@ -44,7 +52,7 @@ enum {
     NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
     NR_FUTEX = 202, NR_CLOCK_GETTIME = 228, NR_EXIT_GROUP = 231,
-    NR_PIPE2 = 293
+    NR_PIPE2 = 293, NR_KILL = 62, NR_PPOLL = 271
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -62,7 +70,7 @@ enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
     NR_FUTEX = 98, NR_CLOCK_GETTIME = 113, NR_EXIT_GROUP = 94,
-    NR_PIPE2 = 59
+    NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x8 __asm__("x8") = nr;
@@ -83,6 +91,7 @@ extern void restorer(void);
 
 #define ROUNDS 32
 #define TIMED_EXITS 10
+#define STOP_ROUNDS 10
 #define THREAD_FLAGS 0x50f00UL /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
@@ -92,6 +101,9 @@ extern void restorer(void);
 #define ETIMEDOUT 110
 #define CLOCK_MONOTONIC 1
 #define SIGCHLD 17
+#define SIGCONT 18
+#define SIGSTOP 19
+#define WUNTRACED 2
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SIG_DFL 0UL
@@ -248,7 +260,8 @@ static void timed_wait(void) {
     put(in[1]);
 }
 
-/* The second thread of the quiet cases, `one` and `futex-timed-sibling`. */
+/* The second thread of the quiet cases, `one`, `handed-on` and
+ * `futex-timed-sibling`. */
 static volatile u32 reader;
 static volatile u32 timed;
 static __attribute__((noreturn, used)) void thread_entry(void) {
@@ -360,6 +373,30 @@ static void one(void) {
     join_thread();
     check(handled == 1 && interrupted + other_result <= 1, 39);
 }
+static void on_child_wake(int signal) {
+    (void)signal;
+    __atomic_fetch_add(&handled, 1, __ATOMIC_SEQ_CST);
+    sys(NR_FUTEX, (u64)&handled, FUTEX_WAKE_PRIVATE, 1, 0);
+}
+static void handed_on(void) {
+    reader = 1;
+    handle((u64)&on_child_wake, SA_RESTART);
+    spawn_thread();
+    for (u32 round = 1; round <= 2 * ROUNDS; round++) {
+        spawn_child(0);
+        for (volatile u32 spin = 0; spin < round * 1000; spin++) {
+        }
+        mask(SIG_BLOCK);
+        u32 seen;
+        while ((seen = __atomic_load_n(&handled, __ATOMIC_SEQ_CST)) < round) {
+            sys(NR_FUTEX, (u64)&handled, FUTEX_WAIT_PRIVATE, seen, 0);
+        }
+        mask(SIG_UNBLOCK);
+        reap();
+    }
+    put(other[1]);
+    join_thread();
+}
 static void on_child_timed(int signal) {
     (void)signal;
     u64 frame = (u64)__builtin_frame_address(0);
@@ -378,6 +415,59 @@ static void futex_timed_sibling(void) {
     check(get(in[0]) == 1, 38);
     join_thread();
 }
+
+/* A stop and a continue wake the wait, and no handler runs. */
+static i64 futex_300ms(void) {
+    u64 limit[2] = {0, 300000000};
+    return sys(NR_FUTEX, (u64)&word, FUTEX_WAIT_PRIVATE, 0, (u64)limit) + ETIMEDOUT;
+}
+static i64 nanosleep_300ms(void) {
+    u64 time[2] = {0, 300000000};
+    return sys(NR_NANOSLEEP, (u64)time, 0, 0, 0);
+}
+static i64 ppoll_300ms(void) {
+    u64 limit[2] = {0, 300000000};
+    struct {
+        int fd;
+        short events, revents;
+    } quiet_pipe = {in[0], 1, 0};
+    return sys(NR_PPOLL, (u64)&quiet_pipe, 1, (u64)limit, 0);
+}
+static void timed_stop(const char *label, i64 (*wait)(void)) {
+    i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
+    if (pid == 0) {
+        put(other[1]);
+        u64 start = now_ms();
+        i64 got = wait();
+        check(got == 0, 41);
+        check(now_ms() - start >= 299, 42);
+        die(0);
+    }
+    check(pid > 0, 21);
+    check(get(other[0]) == 1, 43);
+    u32 rounds = 0;
+    for (;;) {
+        u64 time[2] = {0, 100000000};
+        int status = 0;
+        sys(NR_NANOSLEEP, (u64)time, 0, 0, 0);
+        check(sys(NR_KILL, (u64)pid, SIGSTOP, 0, 0) == 0, 44);
+        check(sys(NR_WAIT4, (u64)pid, (u64)&status, WUNTRACED, 0) == pid, 45);
+        if ((status & 0xff) != 0x7f) {
+            check(status == 0, (u64)(status >> 8) & 0xff);
+            break;
+        }
+        rounds++;
+        check(sys(NR_KILL, (u64)pid, SIGCONT, 0, 0) == 0, 44);
+        check(rounds < STOP_ROUNDS, 46);
+    }
+    note(label, rounds);
+    sys(NR_WRITE, 2, (u64) "\n", 1, 0);
+}
+static void timed_stop_futex(void) { timed_stop("timed-stop-futex rounds=", futex_300ms); }
+static void timed_stop_nanosleep(void) {
+    timed_stop("timed-stop-nanosleep rounds=", nanosleep_300ms);
+}
+static void timed_stop_ppoll(void) { timed_stop("timed-stop-ppoll rounds=", ppoll_300ms); }
 
 static void open_pipes(void) {
     check(sys(NR_PIPE2, (u64)in, 0, 0, 0) == 0, 18);
@@ -410,7 +500,11 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("ignored\n", quiet_ignored);
     run("blocked\n", quiet_blocked);
     run("one\n", one);
+    run("handed-on\n", handed_on);
     run("futex-timed-sibling\n", futex_timed_sibling);
+    run("timed-stop-futex\n", timed_stop_futex);
+    run("timed-stop-nanosleep\n", timed_stop_nanosleep);
+    run("timed-stop-ppoll\n", timed_stop_ppoll);
 #ifndef HOST_LOADED_ROOT
     open_pipes();
     read_eintr();
