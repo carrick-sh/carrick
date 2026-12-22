@@ -1,0 +1,43 @@
+name: checks
+
+on:
+  pull_request:
+    branches: [next]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  GUEST_CRATES: -p carrick-wire -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `rust-toolchain.toml` names the version and the bare targets.
+      - run: rustup toolchain install --no-self-update && rustup target add aarch64-apple-darwin
+      - run: cargo fmt --all --check
+      # A crate denies `todo` itself once its piece has landed.
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::todo
+      - run: cargo test --locked --workspace --all-targets
+      # Only with this variable does a stable compiler check that a `compile_fail` test fails with
+      # the error it names.
+      - run: cargo test --locked --workspace --doc
+        env:
+          RUSTC_BOOTSTRAP: 1
+      - run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES
+      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES
+      # Checking needs no linker, so this is enough to see that the host crates build on a Mac.
+      - run: cargo check --locked --target aarch64-apple-darwin --workspace --all-targets
