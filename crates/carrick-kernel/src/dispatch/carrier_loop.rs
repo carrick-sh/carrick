@@ -2157,8 +2157,9 @@ mod tests {
         let root = zone.current_or_new(slot, resident_identity()).unwrap();
         assert!(zone.mark_native_owned(root));
         let home = zone.record_ref(root);
+        assert_eq!(zone.seat_first_registration(slot, home), Ok(true));
         park_record(zone, root, 0x2000);
-        assert!(zone.keeps_entry_home(slot, home));
+        zone.clear_current(slot);
         assert_eq!(
             settle_zone_exit(zone, slot),
             ZoneExitSettlement::Held {
@@ -2174,7 +2175,7 @@ mod tests {
     }
 
     /// A host-scheduled load leaves no marker, and an entry's native-owned
-    /// home is not kept: every lane that doesn't opt in is unchanged.
+    /// home is not switched in: every lane that doesn't opt in is unchanged.
     #[test]
     fn a_host_scheduled_load_retains_nothing() {
         let zone = heap_zone();
@@ -2190,14 +2191,14 @@ mod tests {
         let root = zone.current_or_new(slot, resident_identity()).unwrap();
         assert!(zone.mark_native_owned(root));
         let home = zone.record_ref(root);
-        assert!(!zone.keeps_entry_home(slot, home));
+        assert_eq!(zone.seat_first_registration(slot, home), Ok(false));
         assert!(!zone.is_resident_home(slot, root));
         assert_eq!(zone.unswitched_home(slot), None);
         assert_eq!(home_refusals(zone), 0);
     }
 
-    /// The first registration ignores a host-owned home, and switches the
-    /// first native-owned one in.
+    /// The first registration refuses a host-owned home, and switches the
+    /// registered one in.
     #[test]
     fn first_registration_switches_in_only_the_registered_home() {
         let zone = heap_zone();
@@ -2216,13 +2217,17 @@ mod tests {
             RetainedHome::AwaitingRegistration
         );
         let lane = zone.current_or_new(slot, resident_identity()).unwrap();
-        assert!(!zone.keeps_entry_home(slot, zone.record_ref(lane)));
+        assert_eq!(
+            zone.seat_first_registration(slot, zone.record_ref(lane)),
+            Err(carrick_sched_core::RetainedHomeRefusal::NotNativeOwned)
+        );
+        assert_eq!(home_refusals(zone), 1);
         zone.discard_unpublished(slot, lane);
 
         let root = zone.current_or_new(slot, resident_identity()).unwrap();
         assert!(zone.mark_native_owned(root));
         let home = zone.record_ref(root);
-        assert!(zone.keeps_entry_home(slot, home));
+        assert_eq!(zone.seat_first_registration(slot, home), Ok(true));
         assert_eq!(zone.slot(slot).retained_home(), RetainedHome::Record(home));
         assert_eq!(zone.slot(slot).current(), Some(root));
         assert_eq!(settle_zone_exit(zone, slot), ZoneExitSettlement::Resident);
@@ -2248,7 +2253,10 @@ mod tests {
         assert_eq!(home_refusals(zone), 1);
         let root = zone.current_or_new(slot, resident_identity()).unwrap();
         assert!(zone.mark_native_owned(root));
-        assert!(!zone.keeps_entry_home(slot, zone.record_ref(root)));
+        assert_eq!(
+            zone.seat_first_registration(slot, zone.record_ref(root)),
+            Ok(false)
+        );
         assert_eq!(zone.slot(slot).current(), None);
         // Only the wait for a registration is withdrawn.
         zone.withdraw_first_registration(slot);

@@ -6722,7 +6722,10 @@ mod switched_native_el0_tests {
             )
             .expect("the root's record");
         assert!(zone.mark_native_owned(own));
-        assert!(zone.keeps_entry_home(slot, zone.record_ref(own)));
+        assert_eq!(
+            zone.seat_first_registration(slot, zone.record_ref(own)),
+            Ok(true)
+        );
         own
     }
 
