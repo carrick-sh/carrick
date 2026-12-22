@@ -239,3 +239,278 @@ fn a_panic_does_not_leave_the_others_waiting() {
         while_running.seen
     );
 }
+
+#[test]
+fn panic_is_visible_in_failure_before_peers_leave() {
+    struct ProbeVm {
+        roster: Mutex<Option<Arc<Roster>>>,
+        saw_failure: Mutex<Option<CpuId>>,
+    }
+    struct ProbeCpu {
+        seat: Seated,
+    }
+    impl Backend for ProbeVm {
+        type Cpu = ProbeCpu;
+        type Options = ();
+        const ELF_MACHINE: u32 = 62;
+        fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError> {
+            unreachable!()
+        }
+        fn ram(&self) -> &Arc<GuestRam> {
+            unreachable!()
+        }
+        fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
+            unreachable!()
+        }
+        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<Self::Cpu, CpuError> {
+            Ok(ProbeCpu { seat: seat.sit() })
+        }
+        fn interrupt(&self, _: CpuId) {
+            unreachable!()
+        }
+        fn kick(&self, _: CpuId) {
+            let failure = self
+                .roster
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .failure()
+                .map(|(id, _)| id);
+            *self.saw_failure.lock().unwrap() = failure;
+        }
+    }
+    impl Cpu for ProbeCpu {
+        fn seat(&self) -> &Seated {
+            &self.seat
+        }
+        fn run(&mut self, _: &Sealed) -> Stop {
+            Stop::Kicked
+        }
+        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
+            unreachable!()
+        }
+    }
+    let vm = Arc::new(ProbeVm {
+        roster: Mutex::new(None),
+        saw_failure: Mutex::new(None),
+    });
+    let (roster, seats) = Roster::new(CpuCount::new(2).unwrap());
+    *vm.roster.lock().unwrap() = Some(roster.clone());
+    let entry = EntryState {
+        pc: 0x1000,
+        record: 0,
+        registers: Vec::new(),
+    };
+    let threads: Vec<_> = seats
+        .into_iter()
+        .map(|seat| {
+            let (vm, roster, entry) = (vm.clone(), roster.clone(), entry.clone());
+            thread::spawn(move || {
+                run_cpu(vm, roster, seat, &entry, &|id, _| {
+                    assert_ne!(id, CpuId(1), "boom");
+                    Next::Leave
+                });
+            })
+        })
+        .collect();
+    for t in threads {
+        let _ = t.join();
+    }
+    assert_eq!(
+        *vm.saw_failure.lock().unwrap(),
+        Some(CpuId(1)),
+        "failure() must report the panicking CPU before peers leave"
+    );
+}
+
+#[test]
+fn real_stop_after_panic_still_reaches_on_stop() {
+    let (roster, seats) = Roster::new(CpuCount::new(2).unwrap());
+    let saw_broken = Arc::new(Mutex::new(None));
+    let (done_tx, done_rx) = channel::<()>();
+
+    struct FaultVm {
+        release: (Mutex<bool>, std::sync::Condvar),
+    }
+    struct FaultCpu {
+        vm: Arc<FaultVm>,
+        seat: Seated,
+    }
+    impl Backend for FaultVm {
+        type Cpu = FaultCpu;
+        type Options = ();
+        const ELF_MACHINE: u32 = 62;
+        fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError> {
+            unreachable!()
+        }
+        fn ram(&self) -> &Arc<GuestRam> {
+            unreachable!()
+        }
+        fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
+            unreachable!()
+        }
+        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<Self::Cpu, CpuError> {
+            Ok(FaultCpu {
+                vm: self.clone(),
+                seat: seat.sit(),
+            })
+        }
+        fn interrupt(&self, _: CpuId) {
+            unreachable!()
+        }
+        fn kick(&self, _: CpuId) {
+            let mut ready = self.release.0.lock().unwrap();
+            *ready = true;
+            self.release.1.notify_all();
+        }
+    }
+    impl Cpu for FaultCpu {
+        fn seat(&self) -> &Seated {
+            &self.seat
+        }
+        fn run(&mut self, _: &Sealed) -> Stop {
+            if self.seat.id() == CpuId(1) {
+                return Stop::Kicked;
+            }
+            let ready = self.vm.release.0.lock().unwrap();
+            drop(self.vm.release.1.wait_while(ready, |r| !*r).unwrap());
+            Stop::Broken(BackendFault("triple fault".into()))
+        }
+        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
+            unreachable!()
+        }
+    }
+
+    let vm = Arc::new(FaultVm {
+        release: (Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let entry = EntryState {
+        pc: 0x1000,
+        record: 0,
+        registers: Vec::new(),
+    };
+    let mut threads = Vec::new();
+    for seat in seats {
+        let (vm, roster, entry) = (vm.clone(), roster.clone(), entry.clone());
+        let (saw_broken, done_tx) = (saw_broken.clone(), done_tx.clone());
+        threads.push(thread::spawn(move || {
+            let _done = done_tx;
+            run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                if id == CpuId(1) {
+                    panic!("peer boom");
+                }
+                if let Stop::Broken(BackendFault(why)) = stop {
+                    *saw_broken.lock().unwrap() = Some(why);
+                }
+                Next::Again
+            });
+        }));
+    }
+    drop(done_tx);
+    assert_eq!(
+        done_rx.recv_timeout(NEVER),
+        Err(RecvTimeoutError::Disconnected),
+        "peer did not leave after non-kicked stop during panic"
+    );
+    for t in threads {
+        let _ = t.join();
+    }
+    assert_eq!(
+        saw_broken.lock().unwrap().as_deref(),
+        Some("triple fault"),
+        "non-kicked stop after panic must still reach on_stop"
+    );
+}
+
+#[test]
+fn kick_after_panic_wakes_cpus_that_wait_for_a_kick() {
+    struct BlockingVm {
+        kicked: Vec<(Mutex<bool>, std::sync::Condvar)>,
+    }
+    struct BlockingCpu {
+        vm: Arc<BlockingVm>,
+        seat: Seated,
+    }
+    impl Backend for BlockingVm {
+        type Cpu = BlockingCpu;
+        type Options = ();
+        const ELF_MACHINE: u32 = 62;
+        fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError> {
+            unreachable!()
+        }
+        fn ram(&self) -> &Arc<GuestRam> {
+            unreachable!()
+        }
+        fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
+            unreachable!()
+        }
+        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<Self::Cpu, CpuError> {
+            Ok(BlockingCpu {
+                vm: self.clone(),
+                seat: seat.sit(),
+            })
+        }
+        fn interrupt(&self, _: CpuId) {
+            unreachable!()
+        }
+        fn kick(&self, cpu: CpuId) {
+            let (lock, cv) = &self.kicked[cpu.0 as usize];
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    impl Cpu for BlockingCpu {
+        fn seat(&self) -> &Seated {
+            &self.seat
+        }
+        fn run(&mut self, _: &Sealed) -> Stop {
+            if self.seat.id() == LAST {
+                panic!("boom");
+            }
+            let (lock, cv) = &self.vm.kicked[self.seat.id().0 as usize];
+            let mut flag = lock.lock().unwrap();
+            flag = cv.wait_while(flag, |f| !*f).unwrap();
+            *flag = false;
+            Stop::Kicked
+        }
+        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
+            unreachable!()
+        }
+    }
+
+    for round in 0..200 {
+        let vm = Arc::new(BlockingVm {
+            kicked: (0..CPUS)
+                .map(|_| (Mutex::new(false), std::sync::Condvar::new()))
+                .collect(),
+        });
+        let (roster, seats) = Roster::new(CpuCount::new(CPUS).unwrap());
+        let (done_tx, done_rx) = channel::<()>();
+        let entry = EntryState {
+            pc: 0x1000,
+            record: 0,
+            registers: Vec::new(),
+        };
+        let threads: Vec<_> = seats
+            .into_iter()
+            .map(|seat| {
+                let (vm, roster, entry, done_tx) =
+                    (vm.clone(), roster.clone(), entry.clone(), done_tx.clone());
+                thread::spawn(move || {
+                    let _done = done_tx;
+                    run_cpu(vm, roster, seat, &entry, &|_, _| Next::Again);
+                })
+            })
+            .collect();
+        drop(done_tx);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected),
+            "round {round}: a CPU re-entered run after kick because panicked was not set first"
+        );
+        for t in threads {
+            let _ = t.join();
+        }
+    }
+}

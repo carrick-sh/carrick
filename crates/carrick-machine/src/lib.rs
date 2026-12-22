@@ -37,8 +37,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;
     /// Makes a CPU on the thread that will run it.
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<Self::Cpu, CpuError>;
-    /// Wakes the CPU if it is idle. Several may merge. An interrupt sent before a CPU's first run
-    /// is dropped (both KVM and HVF drop it before the controller is enabled / CPU runs).
+    /// Wakes the CPU if it is idle. Several may merge. An interrupt sent before the guest turns its
+    /// interrupt controller on (not only before a CPU's first run) is dropped.
     ///
     /// # Panics
     /// Panics before touching anything if `cpu` is not a CPU of this machine.
