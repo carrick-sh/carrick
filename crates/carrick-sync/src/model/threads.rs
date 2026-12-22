@@ -245,7 +245,7 @@ pub const FOREVER: Until = Until {
     accept: Alerts::NONE,
 };
 pub const SOON: Until = Until {
-    deadline: Some(Instant(5)),
+    deadline: Some(Ticks(5)),
     accept: Alerts::NONE,
 };
 const SIG: Alert = Alert::new(1);
@@ -749,10 +749,10 @@ fn idle_check<const ONE: bool>() {
         let waits = unsafe { w.word[0].check(&mut top().lend(), &mut out) };
         (waits, out)
     };
-    let text = "the clock (Instant(5)), or tokens (2), or a peek (\"at it\")";
+    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\")";
     assert_eq!(check(), (Waits::Rightly, text.into()));
     flag.store(1, SeqCst);
-    let text = "the clock (Instant(5)), or tokens (2), or a peek (\"at it\"), which is there";
+    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\"), which is there";
     assert_eq!(check(), (Waits::Overlooked, text.into()));
     flag.store(0, SeqCst);
     // SAFETY: as above.
@@ -1061,7 +1061,7 @@ fn thread_timer_moves_cpu<const ONE: bool>() {
     });
     let c = go!([w] {
         w.tick();
-        w.clock(1).tick(&mut top(), Instant(5));
+        w.clock(1).tick(&mut top(), Ticks(5));
     });
     add(&g);
     let got = join(t);

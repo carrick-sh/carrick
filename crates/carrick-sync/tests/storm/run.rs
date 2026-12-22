@@ -281,7 +281,7 @@ impl<const ONE: bool> Alarm<ONE> {
         if let Some(when) = to {
             let clock = Os::<ONE>::clock();
             *set = Some((clock, when));
-            clock.enrol(at, this, |a: &Self| &a.node, Instant(when))
+            clock.enrol(at, this, |a: &Self| &a.node, Ticks(when))
         }
     }
     fn set<H: Level>(this: &Shared<Self>, at: &mut At<'_, H>, to: Option<u64>) {
@@ -425,7 +425,7 @@ impl<const ONE: bool> World<ONE> {
             n: Counts::default(),
             words: [(); SLEEPERS].map(|_| Word::new(Seat::new())),
             time: AtomicU64::new(0),
-            clocks: [(); 2].map(|_| Gate::new(Clock::new(Instant(0)))),
+            clocks: [(); 2].map(|_| Gate::new(Clock::new(Ticks(0)))),
             tokens: Gate::new(Tokens(0)),
             in_line: Gate::new(Tokens(0)),
             futex: [(); 2].map(|_| Gate::new(Bucket::default())),
@@ -450,9 +450,9 @@ impl<const ONE: bool> World<ONE> {
     /// The hardware's time goes on, and then one CPU's clock hears of it.
     fn tick(&self, cpu: usize, at: &mut At<'_, Top>) {
         let now = self.time.fetch_add(1, SeqCst) + 1;
-        let next = self.clocks[cpu].tick(at, Instant(now));
+        let next = self.clocks[cpu].tick(at, Ticks(now));
         assert!(
-            next.is_none_or(|n| n > Instant(now)),
+            next.is_none_or(|n| n > Ticks(now)),
             "a deadline was passed over"
         )
     }
@@ -464,7 +464,7 @@ impl<const ONE: bool> World<ONE> {
         let cx = unsafe { Current::new(me) };
         loop {
             let now = self.time.load(SeqCst);
-            let deadline = (rng.below(4) != 0).then(|| Instant(now + rng.below(4)));
+            let deadline = (rng.below(4) != 0).then(|| Ticks(now + rng.below(4)));
             let accept = match rng.either() {
                 true => Alerts::NONE.with(SIGNAL),
                 false => Alerts::NONE,
@@ -524,7 +524,7 @@ impl<const ONE: bool> World<ONE> {
                     break;
                 }
                 Err(Ended::TimedOut) => {
-                    let now = Instant(self.time.load(SeqCst));
+                    let now = Ticks(self.time.load(SeqCst));
                     assert!(deadline.is_some_and(|d| now >= d), "I3: timed out early");
                     add(&n.timed_out, 1)
                 }
@@ -558,7 +558,7 @@ impl<const ONE: bool> World<ONE> {
         // SAFETY: as in `sleeper`.
         let cx = unsafe { Current::new(&word) };
         let until = Until {
-            deadline: Some(Instant(self.time.load(SeqCst) + rng.below(3))),
+            deadline: Some(Ticks(self.time.load(SeqCst) + rng.below(3))),
             accept: Alerts::NONE,
         };
         if let Ok((n, _)) = self.tokens.wait(at, &cx, (1, 0), until) {

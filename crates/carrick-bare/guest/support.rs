@@ -211,7 +211,7 @@ impl Space {
             &self.root,
             VaRange {
                 start: user(at),
-                pages: 1,
+                pages: Pages(1),
             },
         )
         .wait();

@@ -112,7 +112,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
         }
         let range = VaRange {
             start: user(FLUSH_VA),
-            pages: 1,
+            pages: Pages(1),
         };
         for round in 1..=rounds {
             let (old, new) = if round & 1 == 1 { (a, b) } else { (b, a) };

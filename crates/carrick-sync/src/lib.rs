@@ -34,11 +34,5 @@ pub use node::*;
 pub use platform::*;
 pub use word::*;
 
-/// The kernel contradicts itself, so it stops.
-#[inline]
-#[track_caller]
-fn check(ok: bool, what: &'static str) {
-    if !ok {
-        panic!("{what}")
-    }
-}
+pub use carrick_wire::Ticks;
+use carrick_wire::check;

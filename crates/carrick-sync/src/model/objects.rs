@@ -354,7 +354,7 @@ fn timer<const ONE: bool>() {
     });
     let set = |t| {
         w.clock(0)
-            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(t))
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Ticks(t))
     };
     set(5);
     let t = go!([w] w.tick());
@@ -366,7 +366,7 @@ fn timer<const ONE: bool>() {
         early <= 1 && !(cancelled && early == 1),
         "O1: it fired, and was cancelled"
     );
-    w.clock(0).tick(&mut top(), Instant(9));
+    w.clock(0).tick(&mut top(), Ticks(9));
     drain();
     assert_eq!(log.calls(), early + 1, "O1: the second timer");
 }
@@ -410,13 +410,13 @@ fn timer_set_again<const ONE: bool>() {
         timer.set.with(&mut top(), |s, at| {
             let _ = w.clock(0).withdraw(at, &timer.node);
             s.when = Some(when);
-            let when = Instant(when as u64);
+            let when = Ticks(when as u64);
             w.clock(0).enrol(at, &timer, |t: &Timer<ONE>| &t.node, when)
         })
     };
     let time = |timer: &Timer<ONE>, w: &World<ONE>, now| {
         timer.now.store(now, SeqCst);
-        w.clock(0).tick(&mut top(), Instant(now as u64));
+        w.clock(0).tick(&mut top(), Ticks(now as u64));
         drain()
     };
     set(5);
@@ -439,11 +439,11 @@ fn clock_says_what_is_next<const ONE: bool>() {
             log: Arc::default(),
         });
         w.clock(0)
-            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(t));
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Ticks(t));
         alarm
     });
-    let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Instant(now)));
-    assert_eq!(next, [Some(Instant(5)), Some(Instant(9)), None]);
+    let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Ticks(now)));
+    assert_eq!(next, [Some(Ticks(5)), Some(Ticks(9)), None]);
 }
 /// A clock never goes back: a timer set for a time already passed fires immediately.
 fn clock_never_goes_back<const ONE: bool>() {
@@ -453,10 +453,10 @@ fn clock_never_goes_back<const ONE: bool>() {
         node: Node::new(),
         log: log.clone(),
     });
-    w.clock(0).tick(&mut top(), Instant(5));
-    w.clock(0).tick(&mut top(), Instant(3));
+    w.clock(0).tick(&mut top(), Ticks(5));
+    w.clock(0).tick(&mut top(), Ticks(3));
     w.clock(0)
-        .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Instant(4));
+        .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Ticks(4));
     drain();
     assert_eq!(log.calls(), 1, "the clock went backwards");
 }
@@ -942,7 +942,7 @@ fn timers_moved_by_hand<const ONE: bool>() {
         loom::thread::yield_now()
     }
     w.clock(1)
-        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Instant(100));
+        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Ticks(100));
     // SAFETY: the world outlives the call. In the kernel `Platform::clock` gives these safely.
     let (from, to): (&'static Timers<_>, &'static Timers<_>) = unsafe {
         (
@@ -951,12 +951,12 @@ fn timers_moved_by_hand<const ONE: bool>() {
         )
     };
     let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |d| Some(*d), |_| ());
-    let next = to.tick(&mut top(), Instant(5));
+    let next = to.tick(&mut top(), Ticks(5));
     let late = mistake::story()
         .iter()
         .all(|(_, d)| *d != "the clock claims a thread");
     if late {
-        to.tick(&mut top(), Instant(100));
+        to.tick(&mut top(), Ticks(100));
     }
     join(t);
     let _ = to.withdraw(&mut top(), &a.node);
@@ -981,22 +981,18 @@ fn timers_in_any_order<const ONE: bool>() {
         let all = order.map(|t| {
             let a = alarm::<ONE>();
             w.clock(0)
-                .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Instant(t));
+                .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Ticks(t));
             (t, a)
         });
         for now in 1..10 {
-            let next = w.clock(0).tick(&mut top(), Instant(now));
+            let next = w.clock(0).tick(&mut top(), Ticks(now));
             drain();
             for (t, (_, log)) in &all {
                 assert_eq!(log.calls(), (*t <= now) as u32, "{order:?} at {now}")
             }
             assert_eq!(
                 next,
-                order
-                    .iter()
-                    .filter(|t| **t > now)
-                    .min()
-                    .map(|t| Instant(*t)),
+                order.iter().filter(|t| **t > now).min().map(|t| Ticks(*t)),
                 "{order:?} at {now}"
             );
         }
@@ -1011,7 +1007,7 @@ fn timers_set_and_cancelled<const ONE: bool>() {
             let all = at.map(|t| {
                 let a = alarm::<ONE>();
                 w.clock(0)
-                    .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Instant(t));
+                    .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Ticks(t));
                 a
             });
             assert!(w.clock(0).withdraw(&mut top(), &all[gone].0.node).is_none());
@@ -1019,12 +1015,12 @@ fn timers_set_and_cancelled<const ONE: bool>() {
                 &mut top(),
                 &all[gone].0,
                 |a: &Alarm<ONE>| &a.node,
-                Instant(back),
+                Ticks(back),
             );
             let mut at = at;
             at[gone] = back;
             for now in 1..22 {
-                w.clock(0).tick(&mut top(), Instant(now));
+                w.clock(0).tick(&mut top(), Ticks(now));
                 drain();
                 for (t, (_, log)) in at.iter().zip(&all) {
                     assert_eq!(log.calls(), (*t <= now) as u32)
@@ -1038,12 +1034,12 @@ fn earlier_timer_while_ticking<const ONE: bool>() {
     let (w, never) = (World::<ONE>::new(), gate(Event(None)));
     let (a, log) = alarm::<ONE>();
     w.clock(0)
-        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Instant(9));
+        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Ticks(9));
     let t = go!([w, never] never.wait(&mut top(), &w.me(0), (), SOON).is_err());
     w.tick();
     assert!(join(t));
     assert_eq!(log.calls(), 0);
-    w.clock(0).tick(&mut top(), Instant(9));
+    w.clock(0).tick(&mut top(), Ticks(9));
     drain();
     assert_eq!(log.calls(), 1);
 }

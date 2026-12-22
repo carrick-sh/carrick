@@ -2,6 +2,7 @@
 use carrick_arch::*;
 use carrick_mem::{Memory, Sys};
 use carrick_sync::{At, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers};
+use carrick_wire::Count;
 use std::{
     cell::UnsafeCell,
     ptr::NonNull,
@@ -13,6 +14,9 @@ pub struct Fake;
 impl Sys for Fake {
     type A = FakeCpu;
     fn memory() -> &'static Memory<Fake> {
+        todo!()
+    }
+    fn count(what: Count) {
         todo!()
     }
 }
@@ -89,6 +93,9 @@ unsafe impl Arch for FakeCpu {
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        todo!()
+    }
+    fn stack_at(place: usize) -> NonNull<u8> {
         todo!()
     }
     unsafe fn new_root(table: Frame) -> FakeRoot {

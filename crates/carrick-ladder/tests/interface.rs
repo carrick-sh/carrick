@@ -166,7 +166,7 @@ fn sys_read<S: Sys>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
     signal: Alert,
-    deadline: Instant,
+    deadline: Ticks,
 ) -> Result<usize, StreamEnd> {
     let mut to = Transfer::new(&cx.space, range);
     let until = Until {
@@ -195,8 +195,8 @@ impl<S: Sys> Pooled for WriteEnd<S> {
 /// What a CPU does before it sleeps, or goes back to a program: its alarm is never later than the
 /// first deadline.
 fn set_alarm<S: Sys>(at: &mut At<'_, Drain>) {
-    let next = S::clock().tick(at, Instant(S::A::now().0));
-    S::A::alarm(next.map(|at| Ticks(at.0)));
+    let next = S::clock().tick(at, S::A::now());
+    S::A::alarm(next);
 }
 
 /// The host finds the slots, and one CPU's crash record, in guest memory.
@@ -243,7 +243,7 @@ fn trace_1_builds_in_full() {
     let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
     let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new());
     let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>, &mut StallReport) -> _ = Console::audit;
-    let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Instant) -> _ = sys_read::<Fake>;
+    let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
     let _: fn(&mut WriteEnd<Fake>, &mut At<'_, Drain>) = WriteEnd::last;
     let _: fn(&mut At<'_, Drain>) = set_alarm::<Fake>;
     let _ = (link, on_bell, launch);
