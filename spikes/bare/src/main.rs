@@ -225,7 +225,7 @@ fn main() {
     }
     bench.shared().ticks_per_us.store(bench.vm.ticks_per_us, SeqCst);
     bench.limit("start", 10);
-    let end = Instant::now() + Duration::from_secs(number("--seconds", 100));
+    let end = Instant::now() + Duration::from_secs(number("--seconds", 300));
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(100));
