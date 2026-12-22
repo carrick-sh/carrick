@@ -145,6 +145,7 @@ impl<B: CarrierBackend> CarrierTopology<B> {
                 job_control: p.policies.job_control,
                 cow_supply: p.policies.cow_supply,
                 private_file_venue: p.policies.private_file_venue,
+                host_thread_birth: p.policies.host_thread_birth,
             })
         }
     }
@@ -232,6 +233,7 @@ pub fn restamp_carrier_capabilities<B: CarrierBackend>(
             || record.job_control() != expected.job_control
             || record.cow_supply() != expected.cow_supply
             || record.private_file_venue() != expected.private_file_venue
+            || record.host_thread_birth() != expected.host_thread_birth
         {
             return Err(CapabilityConflict::InvalidInheritedRecord);
         }
@@ -540,6 +542,7 @@ mod tests {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         },
     };
     struct Cpl0;

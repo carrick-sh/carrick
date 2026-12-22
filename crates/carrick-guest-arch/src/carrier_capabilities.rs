@@ -71,6 +71,18 @@ pub enum JobControl {
     Refused = 2,
 }
 
+/// Whether the carrier serves host-born threads for native signal owners
+/// (`clone` declined in ring and committed on the host without `graph`).
+/// Fail-closed reading: [`HostThreadBirth::Served`] (defers ring job control).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum HostThreadBirth {
+    /// Carrier may mint host-born threads; ring job control stays `Deferred`.
+    Served = 1,
+    /// Carrier never mints host-born threads; ring-owned groups may run `Ring`.
+    Refused = 2,
+}
+
 /// Whether guest COW supply uses the carrier's owner grant pool or stays host-only
 /// (plan §3 row 7). Fail-closed reading: [`CowSupply::HostOnly`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +156,7 @@ pub struct CarrierCapabilitiesInit {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
+    pub host_thread_birth: HostThreadBirth,
 }
 
 /// Immutable facts constructed by the carrier before any guest boot code.
@@ -178,6 +191,7 @@ pub struct CarrierCapabilities {
     job_control: JobControl,
     cow_supply: CowSupply,
     private_file_venue: PrivateFileVenue,
+    host_thread_birth: HostThreadBirth,
 }
 
 impl CarrierCapabilities {
@@ -198,6 +212,7 @@ impl CarrierCapabilities {
             job_control: init.job_control,
             cow_supply: init.cow_supply,
             private_file_venue: init.private_file_venue,
+            host_thread_birth: init.host_thread_birth,
         }
     }
 
@@ -245,6 +260,10 @@ impl CarrierCapabilities {
         self.private_file_venue
     }
 
+    pub const fn host_thread_birth(self) -> HostThreadBirth {
+        self.host_thread_birth
+    }
+
     /// Encode the policy rows into the 64-bit wire word (4 bits per row).
     /// Nibbles 7..=12 are retired (rows 9, 17, 18, 19, 20, 21) and stay zero.
     pub const fn encode_policies(self) -> u64 {
@@ -255,6 +274,7 @@ impl CarrierCapabilities {
             | ((self.job_control as u64) << 16)
             | ((self.cow_supply as u64) << 20)
             | ((self.private_file_venue as u64) << 24)
+            | ((self.host_thread_birth as u64) << 28)
     }
 
     /// Decode the wire words with fail-closed semantics:
@@ -312,6 +332,10 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
+        let host_thread_birth = match (policies >> 28) & 0xf {
+            2 => HostThreadBirth::Refused,
+            _ => HostThreadBirth::Served,
+        };
         Some(Self {
             executors,
             cpu_count: CpuCount::new(cpus),
@@ -324,6 +348,7 @@ impl CarrierCapabilities {
             job_control,
             cow_supply,
             private_file_venue,
+            host_thread_birth,
         })
     }
 
@@ -376,12 +401,19 @@ impl CarrierCapabilities {
         {
             return Err(PolicyConflict::PrivateFileVenue);
         }
+        // Fail-closed: a carrier that serves host-born threads must not admit
+        // a stamp claiming they are refused (which would enable `JobReach::Ring`).
+        if matches!(self.host_thread_birth, HostThreadBirth::Refused)
+            && matches!(implemented.host_thread_birth, HostThreadBirth::Served)
+        {
+            return Err(PolicyConflict::HostThreadBirth);
+        }
         Ok(())
     }
 }
 
-/// Every bit of the policy word a live row owns: nibbles 0..=6.
-pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_0000_0fff_ffff;
+/// Every bit of the policy word a live row owns: nibbles 0..=7.
+pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_0000_ffff_ffff;
 
 /// What one carrier's backend and execution venue really implement, declared
 /// beside the code that implements it (never derived from its stamp), and
@@ -395,6 +427,7 @@ pub struct ImplementedPolicies {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
+    pub host_thread_birth: HostThreadBirth,
 }
 
 /// The row of a stamp that advertises more than its carrier implements.
@@ -407,6 +440,7 @@ pub enum PolicyConflict {
     JobControl,
     CowSupply,
     PrivateFileVenue,
+    HostThreadBirth,
 }
 
 /// Identity issued for one process, never inherited by its fork child.
@@ -446,7 +480,7 @@ impl RootIdentity {
 }
 
 /// Separate ABI layout rows for the carrier and process lifetime records.
-pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
+pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 34] = [
     2,
     24,
     8,
@@ -461,6 +495,7 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     20,
     21,
     22,
+    23,
     ThreadExecutors::Siblings as u64,
     ThreadExecutors::RingScheduled as u64,
     ThreadExecutors::RootOnly as u64,
@@ -478,6 +513,8 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     CowSupply::HostOnly as u64,
     PrivateFileVenue::OwnerGrant as u64,
     PrivateFileVenue::HostEager as u64,
+    HostThreadBirth::Served as u64,
+    HostThreadBirth::Refused as u64,
 ];
 
 pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
@@ -503,6 +540,7 @@ const _: () = {
     assert!(core::mem::offset_of!(CarrierCapabilities, job_control) == 20);
     assert!(core::mem::offset_of!(CarrierCapabilities, cow_supply) == 21);
     assert!(core::mem::offset_of!(CarrierCapabilities, private_file_venue) == 22);
+    assert!(core::mem::offset_of!(CarrierCapabilities, host_thread_birth) == 23);
     assert!(ThreadExecutors::Siblings as u64 == 1);
     assert!(ThreadExecutors::RingScheduled as u64 == 2);
     assert!(ThreadExecutors::RootOnly as u64 == 3);
@@ -520,6 +558,8 @@ const _: () = {
     assert!(CowSupply::HostOnly as u64 == 2);
     assert!(PrivateFileVenue::OwnerGrant as u64 == 1);
     assert!(PrivateFileVenue::HostEager as u64 == 2);
+    assert!(HostThreadBirth::Served as u64 == 1);
+    assert!(HostThreadBirth::Refused as u64 == 2);
 
     assert!(core::mem::size_of::<RootIdentity>() == 8);
     assert!(core::mem::align_of::<RootIdentity>() == 4);
@@ -572,6 +612,7 @@ mod layout_manifest {
                      job_control: _,
                      cow_supply: _,
                      private_file_venue: _,
+                     host_thread_birth: _,
                  }: CarrierCapabilities| {};
         field!(CarrierCapabilities, executors, ThreadExecutors, 0, 1, 1);
         field!(CarrierCapabilities, cpu_count, CpuCount, 1, 1, 1);
@@ -605,11 +646,19 @@ mod layout_manifest {
             1,
             1
         );
+        field!(
+            CarrierCapabilities,
+            host_thread_birth,
+            HostThreadBirth,
+            23,
+            1,
+            1
+        );
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
-                1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
     }
@@ -646,7 +695,7 @@ mod layout_manifest {
         assert!(CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 0).is_some());
         // A stamp in any retired nibble (rows 9, 17, 18, 19, 20, 21) or above
         // the live word is uninterpretable: it never boots.
-        for shift in [28u32, 32, 33, 36, 39, 40, 44, 48, 52, 60, 63] {
+        for shift in [32u32, 33, 36, 39, 40, 44, 48, 52, 60, 63] {
             assert_eq!(
                 CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 1 << shift),
                 None,
@@ -657,7 +706,7 @@ mod layout_manifest {
         // every non-required field MUST decode to its refusing/fail-closed variant.
         for noise in [0u64, 0xfu64] {
             let mut word = 0u64;
-            for shift in [0, 4, 8, 12, 16, 20, 24] {
+            for shift in [0, 4, 8, 12, 16, 20, 24, 28] {
                 word |= noise << shift;
             }
             let decoded = CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, word)
@@ -669,6 +718,7 @@ mod layout_manifest {
             assert_eq!(decoded.job_control(), JobControl::Refused);
             assert_eq!(decoded.cow_supply(), CowSupply::HostOnly);
             assert_eq!(decoded.private_file_venue(), PrivateFileVenue::HostEager);
+            assert_eq!(decoded.host_thread_birth(), HostThreadBirth::Served);
         }
     }
 
@@ -686,6 +736,7 @@ mod layout_manifest {
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
+                host_thread_birth: HostThreadBirth::Refused,
             })
         }
     }
@@ -698,6 +749,7 @@ mod layout_manifest {
         job_control: JobControl::Refused,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
+        host_thread_birth: HostThreadBirth::Served,
     };
 
     #[test]
@@ -710,10 +762,11 @@ mod layout_manifest {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
+            host_thread_birth: HostThreadBirth::Refused,
         };
         assert_eq!(serving().admit(all), Ok(()));
         // Each row alone, refused by the implementation, is named.
-        let cases: [(ImplementedPolicies, PolicyConflict); 7] = [
+        let cases: [(ImplementedPolicies, PolicyConflict); 8] = [
             (
                 ImplementedPolicies {
                     process_fork: REFUSING.process_fork,
@@ -762,6 +815,13 @@ mod layout_manifest {
                     ..all
                 },
                 PolicyConflict::PrivateFileVenue,
+            ),
+            (
+                ImplementedPolicies {
+                    host_thread_birth: REFUSING.host_thread_birth,
+                    ..all
+                },
+                PolicyConflict::HostThreadBirth,
             ),
         ];
         for (implemented, row) in cases {

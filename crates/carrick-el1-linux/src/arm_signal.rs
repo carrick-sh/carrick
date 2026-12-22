@@ -131,6 +131,29 @@ impl super::signal_delivery::SignalMachine<carrick_sched_core::Aarch64ParkedCont
         restart_forwarded_frame(frame)
     }
 
+    fn restart_block(&mut self, frame: &mut TrapFrame) -> bool {
+        use carrick_guest_arch::SyscallReturnFrame;
+        if frame.rewind_to_syscall().is_none() {
+            return false;
+        }
+        frame.x[8] = carrick_syscall_abi::nr::RESTART_SYSCALL.raw();
+        true
+    }
+
+    fn take_forwarded_restart(&mut self, frame: &mut TrapFrame) -> Option<u64> {
+        if frame.esr != 0xfffe
+            || frame.x[0] != carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
+            || !carrick_signal_core::is_native_restartable_syscall(
+                carrick_syscall_abi::CanonicalNr::new(frame.x[8]),
+            )
+        {
+            return None;
+        }
+        let arg0 = frame.far;
+        frame.esr = 0;
+        Some(arg0)
+    }
+
     fn published_stack(&mut self, sp: carrick_guest_arch::UserVa) {
         self.backend.user_sp = sp;
         if let Some(live) = self.live.as_mut() {

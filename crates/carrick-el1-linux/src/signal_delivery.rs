@@ -1,9 +1,10 @@
 //! One native process signal selection and handler-publication owner for both ISAs.
 
 use super::native_process_runtime::{
-    NativeFailure, NativeProcessEntry, NativeProcessError, NativeProcessService,
-    PendingSignalDelivery, SignalCopyDeferral,
+    InterruptedRerun, JobStopPark, JobStopRequest, NativeFailure, NativeProcessEntry,
+    NativeProcessError, NativeProcessService, PendingSignalDelivery, SignalCopyDeferral,
 };
+use super::native_process_signals::CheckpointDelivery;
 use carrick_el1_abi::{BlockedMask, CurrentTask};
 use carrick_guest_arch::{ProcessContext, UserVa};
 use carrick_personality_linux::dispatch::CompletionRoute;
@@ -58,6 +59,8 @@ pub enum SignalReturnRefusal {
     RetainedOperation,
     /// Forcing SIGSEGV after a failed delivery failed.
     ForceSigsegv,
+    /// Parking a member for a group job-control stop failed.
+    JobStopPark,
 }
 
 impl SignalReturnRefusal {
@@ -105,6 +108,7 @@ impl SignalReturnRefusal {
             Self::RetainDelivery(_) => "signal return refused: retain_delivery",
             Self::RetainedOperation => "signal return refused: retained_operation",
             Self::ForceSigsegv => "signal return refused: force_sigsegv",
+            Self::JobStopPark => "signal return refused: job_stop_park",
         }
     }
 }
@@ -166,6 +170,22 @@ pub trait SignalMachine<C> {
         &mut self,
         _frame: &mut <Self::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
     ) -> Option<bool> {
+        None
+    }
+    /// Rewrite `frame` to call `restart_syscall(2)` at its interrupted syscall
+    /// instruction, preserving arg0..arg5 for restarted `poll`.
+    fn restart_block(
+        &mut self,
+        _frame: &mut <Self::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+    ) -> bool {
+        false
+    }
+    /// Consume a forwarded restartable syscall's original entry word without
+    /// modifying `frame`, so it survives across a `JobStopPark`.
+    fn take_forwarded_restart(
+        &mut self,
+        _frame: &mut <Self::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+    ) -> Option<u64> {
         None
     }
     /// A handler that declines SA_RESTART consumes the interrupted crossing
@@ -336,31 +356,60 @@ where
         let mut thread_blocked = SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(slot.blocked().0),
         );
-        let saved_mask = process.take_suspend_mask().unwrap_or(thread_blocked);
-        slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+        let (selected, saved_mask, new_blocked, restored_before_select) =
+            select_checkpoint_delivery(slot, process, thread_blocked);
+        thread_blocked = new_blocked;
+        let selected_signal = match selected {
+            Some(CheckpointDelivery::Stop(ticket)) => {
+                match park_checkpoint_stop(process, frame, machine, JobStopRequest::Ticket(ticket))
+                {
+                    Some(route) => return Some(route),
+                    None => None,
+                }
+            }
+            Some(CheckpointDelivery::OwedStop(epoch)) => {
+                match park_checkpoint_stop(process, frame, machine, JobStopRequest::Owed(epoch)) {
+                    Some(route) => return Some(route),
+                    None => None,
+                }
+            }
+            Some(CheckpointDelivery::Signal(sig, info, action, _forced)) => {
+                Some((sig, info, action))
+            }
+            None => None,
+        };
+        // Not parking in JobStop: restore saved_mask now (P0-1).
+        if !restored_before_select {
+            let _ = process.take_suspend_mask();
+            slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+        }
         // Every completed checkpoint consumes this exact member's interrupted wait,
         // including a handler without SA_RESTART. It cannot leak into a later SVC.
         let mut interrupted_child_wait = process.take_interrupted_child_wait();
+        let wait_class = interrupted_child_wait
+            .as_ref()
+            .map_or(carrick_signal_core::wait::RestartClass::IfSaRestart, |w| {
+                w.class
+            });
         let mut rewind_interrupted_wait =
-            |_process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+            |process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
              frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
              machine: &mut A| {
-                if let Some(original) = interrupted_child_wait.take() {
-                    Some(machine.restart(frame, original.as_ref()))
+                if let Some(wait) = interrupted_child_wait.take() {
+                    Some(rewind_retained_wait(process, frame, machine, wait))
                 } else {
                     machine.restart_forwarded(frame)
                 }
             };
-        let Some((sig, info, action)) =
-            process.take_deliverable_after_suspend(&mut thread_blocked, saved_mask)
-        else {
+        let Some((sig, info, action)) = selected_signal else {
             let _ = rewind_interrupted_wait(process, frame, machine);
             return None;
         };
+        let info = info.map(|info| *info);
         match action.disposition {
             policy::Disposition::Ignore => {
                 if carrick_signal_core::wait::interrupted_wait(
-                    carrick_signal_core::wait::RestartClass::IfSaRestart,
+                    wait_class,
                     carrick_signal_core::wait::WaitProgress::Blocked,
                     None,
                 ) == carrick_signal_core::wait::WaitDecision::Continue
@@ -385,7 +434,7 @@ where
                     && policy::is_init_protected_default_signal(sig.number())
                 {
                     if carrick_signal_core::wait::interrupted_wait(
-                        carrick_signal_core::wait::RestartClass::IfSaRestart,
+                        wait_class,
                         carrick_signal_core::wait::WaitProgress::Blocked,
                         None,
                     ) == carrick_signal_core::wait::WaitDecision::Continue
@@ -403,7 +452,7 @@ where
                     })
                 } else {
                     if carrick_signal_core::wait::interrupted_wait(
-                        carrick_signal_core::wait::RestartClass::IfSaRestart,
+                        wait_class,
                         carrick_signal_core::wait::WaitProgress::Blocked,
                         None,
                     ) == carrick_signal_core::wait::WaitDecision::Continue
@@ -418,7 +467,7 @@ where
                     machine.discard_forwarded_restart();
                 }
                 let restarted = if carrick_signal_core::wait::interrupted_wait(
-                    carrick_signal_core::wait::RestartClass::IfSaRestart,
+                    wait_class,
                     carrick_signal_core::wait::WaitProgress::Blocked,
                     Some(action.flags.restart),
                 ) == carrick_signal_core::wait::WaitDecision::Restart
@@ -545,6 +594,9 @@ where
         }
         match setup {
             Ok(SignalFrameSetup::Installed(published_sp)) => {
+                // Drop any retained restart block only once the handler frame
+                // is actually installed (#4261).
+                process.clear_restart_block();
                 machine.published_stack(published_sp);
             }
             Ok(SignalFrameSetup::NotYet(request)) => {
@@ -643,6 +695,138 @@ fn commit_handler_stack(
 struct SignalDeliveryFailure {
     original: Signal,
     blocked: SigBlockMask,
+}
+
+#[inline(never)]
+fn select_checkpoint_delivery<'a, M, C, S>(
+    slot: &carrick_el1_abi::ThreadControlSlot,
+    process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+    mut thread_blocked: SigBlockMask,
+) -> (
+    Option<
+        super::native_process_signals::CheckpointDelivery<
+            carrick_personality_linux::abi::signal::LinuxSiginfo,
+        >,
+    >,
+    SigBlockMask,
+    SigBlockMask,
+    bool,
+)
+where
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+{
+    // Peek (do not consume) suspend_mask so a JobStopPark keeps the
+    // temporary mask installed on `slot` and `saved_mask` armed (#4261 P0-1).
+    let peeked_suspend = process.peek_suspend_mask();
+    let Some(saved_mask) = peeked_suspend else {
+        let selected = process
+            .take_checkpoint_delivery_with_restore(thread_blocked, None)
+            .map(|(delivery, _)| delivery);
+        return (selected, thread_blocked, thread_blocked, true);
+    };
+    let temp_mask_restart = process.is_temp_mask_restart();
+    // Selection order: temp mask (SIGKILL -> forced -> OwedStop -> unblocked),
+    // then restored mask only when NOT restarting an interrupted
+    // rt_sigsuspend/ppoll/pselect6 across stop+continue.
+    let mut restored_before_select = false;
+    let saved_for_restore =
+        (!temp_mask_restart && saved_mask != thread_blocked).then_some(saved_mask);
+    let selected =
+        match process.take_checkpoint_delivery_with_restore(thread_blocked, saved_for_restore) {
+            Some((delivery, used_saved)) => {
+                if used_saved {
+                    let _ = process.take_suspend_mask();
+                    slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+                    thread_blocked = saved_mask;
+                    restored_before_select = true;
+                }
+                Some(delivery)
+            }
+            None if saved_for_restore.is_some() => {
+                let _ = process.take_suspend_mask();
+                slot.init_blocked(BlockedMask(saved_mask.signals().bits()));
+                thread_blocked = saved_mask;
+                restored_before_select = true;
+                process.take_checkpoint_delivery(saved_mask)
+            }
+            None => None,
+        };
+    (selected, saved_mask, thread_blocked, restored_before_select)
+}
+
+#[inline(never)]
+fn park_checkpoint_stop<'a, M, C, S, A>(
+    process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+    frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+    machine: &mut A,
+    stop: JobStopRequest,
+) -> Option<SignalReturnRoute>
+where
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+    A: SignalMachine<C>,
+{
+    if !process.has_interrupted_child_wait()
+        && let Some(arg0) = machine.take_forwarded_restart(frame)
+    {
+        let mut original = *process.resume_context();
+        machine.sync_parked_context(frame, &mut original);
+        original.set_syscall_return(arg0);
+        let _ = process.retain_forwarded_restart(original);
+    }
+    machine.sync_parked_context(frame, process.resume_context_mut());
+    match process.park_for_job_stop(stop) {
+        Ok(JobStopPark::Parked) => Some(SignalReturnRoute::Suspended),
+        Ok(JobStopPark::GroupExiting) => {
+            let outcome = process.resume_terminal_user_return()?;
+            Some(match outcome {
+                LifecycleOutcome::Transferred {
+                    progress: carrick_core::Served::Idle,
+                    ..
+                } => SignalReturnRoute::Suspended,
+                LifecycleOutcome::Transferred { .. } => {
+                    SignalReturnRoute::Refused(SignalReturnRefusal::TerminalTransferProgressed)
+                }
+                LifecycleOutcome::HostCustody => process.user_return_host_custody(),
+                LifecycleOutcome::Returned { .. } | LifecycleOutcome::Redispatch => {
+                    SignalReturnRoute::Refused(SignalReturnRefusal::TerminalReturnOutcome)
+                }
+            })
+        }
+        Ok(JobStopPark::Aborted) => None,
+        Err(_) => Some(SignalReturnRoute::Refused(SignalReturnRefusal::JobStopPark)),
+    }
+}
+
+#[inline(never)]
+fn rewind_retained_wait<'a, M, C, S, A>(
+    process: &mut NativeProcessEntry<'_, 'a, M, C, S>,
+    frame: &mut <A::Backend as carrick_guest_arch::ArchTypes>::NativeFrame,
+    machine: &mut A,
+    wait: super::native_process_runtime::RetainedInterruptedWait<C>,
+) -> bool
+where
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+    A: SignalMachine<C>,
+{
+    match wait.rerun {
+        InterruptedRerun::Entry => match wait.words {
+            Some(original) => machine.restart(frame, original.as_ref()),
+            None => machine.restart_forwarded(frame).unwrap_or(true),
+        },
+        InterruptedRerun::RestartSyscall(block) => {
+            if !machine.restart_block(frame) {
+                return false;
+            }
+            process.store_restart_block(block);
+            true
+        }
+    }
 }
 
 fn force_delivery_fault<'a, M, C, S, A>(

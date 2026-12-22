@@ -391,6 +391,78 @@ impl<'a> From<&'a PendingSummary> for PendingRead<'a> {
 ///     let second = writer.clone();
 /// }
 /// ```
+/// State encoded in the low 2 bits of [`JobStopWord`] on [`ThreadControlSlot::job_stop`].
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+#[repr(u8)]
+pub enum JobStopState {
+    Clear = 0,
+    Wanted = 1,
+    Owed = 2,
+}
+
+/// Published per-thread ring job-control participation word on [`ThreadControlSlot`].
+/// Packs `{ epoch: u62 (bits 2..64), state: u2 (bits 0..2) }`. Written only under
+/// the owning process's signal leaf through [`NativePendingCustody`]; read lock-free.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+#[repr(transparent)]
+pub struct JobStopWord(u64);
+
+impl JobStopWord {
+    pub const CLEAR: Self = Self(0);
+
+    pub const fn wanted() -> Self {
+        Self(JobStopState::Wanted as u64)
+    }
+
+    pub const fn owed(epoch: u64) -> Self {
+        Self((epoch << 2) | (JobStopState::Owed as u64))
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn state(self) -> JobStopState {
+        match self.0 & 0b11 {
+            1 => JobStopState::Wanted,
+            2 => JobStopState::Owed,
+            _ => JobStopState::Clear,
+        }
+    }
+
+    pub const fn epoch(self) -> u64 {
+        self.0 >> 2
+    }
+
+    pub const fn wants_checkpoint(self) -> bool {
+        matches!(self.state(), JobStopState::Wanted | JobStopState::Owed)
+    }
+
+    pub const fn is_owed(self) -> bool {
+        matches!(self.state(), JobStopState::Owed)
+    }
+
+    pub const fn is_owed_epoch(self, epoch: u64) -> bool {
+        self.is_owed() && self.epoch() == epoch
+    }
+}
+
 pub struct NativePendingCustody<'a> {
     control: ::alloc::sync::Arc<MemberControlCustody<'a, ThreadControlSlot>>,
 }
@@ -414,10 +486,28 @@ impl<'a> NativePendingCustody<'a> {
             .native_pending
             .replace_from_locked_queue(pending);
     }
+    /// Publish this member's ring job-control participation word (`SeqCst`,
+    /// ordered after `native_pending` when setting `Wanted`). Skip the store
+    /// when clearing an already-zero word so no-stop paths pay no fence.
+    pub fn replace_job_stop(&self, word: JobStopWord) {
+        let slot = &self.control.control().job_stop;
+        if word.raw() == 0 && slot.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        slot.store(word.raw(), Ordering::SeqCst);
+    }
+    pub fn blocked(&self) -> BlockedMask {
+        self.control.control().blocked()
+    }
 }
 impl Drop for NativePendingCustody<'_> {
     fn drop(&mut self) {
         let control = self.control.control();
+        if control.job_stop.load(Ordering::Acquire) != 0 {
+            control
+                .job_stop
+                .store(JobStopWord::CLEAR.raw(), Ordering::SeqCst);
+        }
         control
             .native_pending
             .replace_from_locked_queue(PendingSignals(0));
@@ -601,6 +691,10 @@ pub struct ThreadControlSlot {
     credentials: PublishedCredentials,
     /// Exact native service custody survives execution-slot reuse.
     pub service: carrick_core_abi::service::ServiceCell,
+    /// Published ring job-control participation word (`JobStopWord`). Placed
+    /// after `service` (offset 448) so `272..320` remains free for #4274's
+    /// `PublishedCredentials` while `LifecycleSlot` stays within `0x4000`.
+    job_stop: AtomicU64,
 }
 
 /// Seqlock snapshot of a thread's credentials, dumpable attribute, and
@@ -898,6 +992,7 @@ impl ThreadControlSlot {
             native_pending_writer: AtomicU32::new(0),
             in_zone_standard_pending: InZoneStandardPending::new(),
             service: carrick_core_abi::service::ServiceCell::new(),
+            job_stop: AtomicU64::new(JobStopWord::CLEAR.raw()),
         }
     }
 
@@ -1066,6 +1161,8 @@ impl ThreadControlSlot {
         self.birth_task.store(0, Ordering::Relaxed);
         self.birth_serial.clear(Ordering::Relaxed);
         self.non_interrupting.store(0, Ordering::Relaxed);
+        self.job_stop
+            .store(JobStopWord::CLEAR.raw(), Ordering::Relaxed);
         self.in_zone_standard_pending.reset();
         self.forwarded_saved_mask.store(0, Ordering::Relaxed);
         self.forwarded_mask_armed.store(0, Ordering::Relaxed);
@@ -1242,6 +1339,13 @@ impl ThreadControlSlot {
         self.forwarded_mask_armed.load(Ordering::Acquire) != 0
     }
 
+    /// Read the saved mask without consuming it, so a `JobStopPark` keeps the
+    /// temporary wait mask installed across stop and continue (#4261 P0-1).
+    pub fn peek_forwarded_wait_mask(&self) -> Option<BlockedMask> {
+        (self.forwarded_mask_armed.load(Ordering::Acquire) != 0)
+            .then(|| BlockedMask(self.forwarded_saved_mask.load(Ordering::Acquire)))
+    }
+
     /// The native signal owner consumes the saved mask once, in the same
     /// selection path as an in-ring sigsuspend mask.
     pub fn take_forwarded_wait_mask(&self) -> Option<BlockedMask> {
@@ -1368,6 +1472,11 @@ impl ThreadControlSlot {
 
     pub fn host_exit_requested(&self) -> bool {
         self.host_exit_requested.custody().host_exit_requested()
+    }
+
+    /// Lock-free read of this member's ring job-control participation word.
+    pub fn job_stop(&self) -> JobStopWord {
+        JobStopWord::from_raw(self.job_stop.load(Ordering::SeqCst))
     }
 }
 impl carrick_core::lifecycle::MemberControl for ThreadControlSlot {
@@ -1783,7 +1892,7 @@ pub struct LifecycleSlot {
 const _: () = {
     assert!(core::mem::offset_of!(LifecycleSlot, page) == 0);
     assert!(core::mem::offset_of!(LifecycleSlot, controls) as u64 == LIFECYCLE_CONTROLS_OFFSET);
-    assert!(core::mem::size_of::<LifecycleSlot>() == 0x2000);
+    assert!(core::mem::size_of::<LifecycleSlot>() == 0x3000);
     assert!(core::mem::align_of::<LifecycleSlot>() == 0x1000);
     assert!(core::mem::size_of::<LifecycleSlot>() as u64 <= LIFECYCLE_SLOT_STRIDE);
     assert!(LIFECYCLE_CONTROLS_OFFSET == 0x1000 && LIFECYCLE_SLOT_STRIDE == 0x4000);
@@ -2213,6 +2322,7 @@ carrick_core_abi::shared_layout!(ThreadControlSlot {
     release_waiter,
     credentials,
     service,
+    job_stop,
 });
 impl carrick_core_abi::SharedLayout for ThreadLifecyclePage {
     /// The page's existing layout facts, every field offset among them.
@@ -2223,7 +2333,7 @@ impl carrick_core_abi::SharedLayout for ThreadLifecyclePage {
 }
 
 // Loan sizes and `EL1_ABI_LAYOUT_HASH` derive from this layout.
-const _: () = assert!(core::mem::size_of::<ThreadControlSlot>() == 448);
+const _: () = assert!(core::mem::size_of::<ThreadControlSlot>() == 512);
 const _: () = assert!(core::mem::align_of::<carrick_core_abi::service::ServiceCell>() == 64);
 const _: () = assert!(core::mem::offset_of!(ThreadControlSlot, service) == 320);
 const _: () = assert!(core::mem::size_of::<PoolEntry>() == 80);
@@ -3464,7 +3574,7 @@ const _: () = {
     assert!(core::mem::offset_of!(PoolEntry, blocked) == 64);
     assert!(core::mem::offset_of!(PoolEntry, birth) == 72);
 
-    assert!(core::mem::size_of::<ThreadControlSlot>() == 448);
+    assert!(core::mem::size_of::<ThreadControlSlot>() == 512);
     assert!(core::mem::align_of::<ThreadControlSlot>() == 64);
     assert!(core::mem::offset_of!(ThreadControlSlot, visible_tid) == 0);
     assert!(core::mem::offset_of!(ThreadControlSlot, fault_address) == 8);
@@ -3501,6 +3611,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ThreadControlSlot, affinity_guest_alias) == 248);
     assert!(core::mem::offset_of!(ThreadControlSlot, release_waiter) == 256);
     assert!(core::mem::offset_of!(ThreadControlSlot, service) == 320);
+    assert!(core::mem::offset_of!(ThreadControlSlot, job_stop) == 448);
 
     assert!(core::mem::size_of::<ClosingVerdictRecord>() == 88);
     assert!(core::mem::align_of::<ClosingVerdictRecord>() == 8);
@@ -3542,7 +3653,7 @@ const _: () = {
     assert!(core::mem::align_of::<PublishedCredentials>() == 8);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, visible_namespace) == 1184);
 
-    assert!(core::mem::size_of::<ThreadLifecycleSegment>() == 8640);
+    assert!(core::mem::size_of::<ThreadLifecycleSegment>() == 9664);
     assert!(core::mem::align_of::<ThreadLifecycleSegment>() == 64);
     assert!(core::mem::offset_of!(ThreadLifecycleSegment, next_host) == 0);
     assert!(core::mem::offset_of!(ThreadLifecycleSegment, next_guest) == 8);
@@ -3771,6 +3882,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
                 release_waiter: _,
                 credentials: _,
                 service: _,
+                job_stop: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -3951,6 +4063,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlS
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.service,
             base_offset + ::core::mem::offset_of!(Self, service) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.job_stop,
+            base_offset + ::core::mem::offset_of!(Self, job_stop) as u64,
             sink,
         );
     }
@@ -5425,7 +5542,7 @@ mod layout_manifest {
                 size_of::<ThreadControlSlot>(),
                 align_of::<ThreadControlSlot>()
             ),
-            (448, 64)
+            (512, 64)
         );
         // Exhaustive pattern makes newly added fields require a manifest entry.
         let _ = |ThreadControlSlot {
@@ -5465,6 +5582,7 @@ mod layout_manifest {
                      release_waiter: _,
                      credentials: _,
                      service: _,
+                     job_stop: _,
                  }: ThreadControlSlot| {};
         field!(ThreadControlSlot, visible_tid, AtomicU32, 0, 4, 4);
         field!(ThreadControlSlot, fault_address, AtomicU64, 8, 8, 8);
@@ -5572,6 +5690,7 @@ mod layout_manifest {
             128,
             64
         );
+        field!(ThreadControlSlot, job_stop, AtomicU64, 448, 8, 8);
     }
 
     #[test]
@@ -5788,7 +5907,7 @@ mod layout_manifest {
                 size_of::<ThreadLifecycleSegment>(),
                 align_of::<ThreadLifecycleSegment>()
             ),
-            (8640, 64)
+            (9664, 64)
         );
         let _ = |ThreadLifecycleSegment {
                      next_host: _,
@@ -5820,7 +5939,7 @@ mod layout_manifest {
             controls,
             [ThreadControlSlot; THREAD_POOL_SEGMENT_ENTRIES],
             1472,
-            7168,
+            8192,
             64
         );
     }

@@ -5015,6 +5015,7 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         })
     };
     assert!(unsafe {
@@ -5053,6 +5054,7 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         })
     };
     let staging = CarrierCapabilitiesSlot::new();
@@ -5111,6 +5113,7 @@ fn stamped_carrier_topology_publishes_the_stamped_cpu_count() {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         })
     };
     assert!(unsafe {

@@ -3016,13 +3016,14 @@ mod tests {
         else {
             return false;
         };
-        shared.contains("process.take_deliverable_after_suspend(")
+        shared.contains("process.take_checkpoint_delivery_with_restore(")
             && shared.contains("policy::handler_block_mask(")
             && shared.contains("process.force_sigsegv(")
             && wrapper
                 .contains("carrick_el1_linux::signal_delivery::deliver_signal_on_syscall_return(")
             && [
                 "take_deliverable_after_suspend(",
+                "take_checkpoint_delivery_with_restore(",
                 "policy::handler_block_mask(",
                 "delivery_stack(",
             ]

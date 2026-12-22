@@ -28,7 +28,7 @@ use core::sync::atomic::Ordering;
 
 /// ARM frame access is retained for scheduler/IPC park leaves that have not
 /// yet acquired an ISA-neutral saved-context contract.
-#[derive(::core::clone::Clone, ::core::marker::Copy)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, PartialEq, Eq)]
 pub enum PollTimeoutKind {
     Milliseconds,
     Timespec,
@@ -1105,7 +1105,9 @@ pub(super) fn final_user_return(
     checkpoint: impl FnOnce(&mut TrapFrame) -> Action,
 ) -> Action {
     if matches!(action, Action::Served | Action::ServedWithWork)
-        && (frame.esr == 0 || matches!((frame.esr >> 26) & 0x3f, 0x15 | 0x20 | 0x24))
+        && (frame.esr == 0
+            || frame.esr == 0xfffe
+            || matches!((frame.esr >> 26) & 0x3f, 0x15 | 0x20 | 0x24))
     {
         return match checkpoint(frame) {
             // Signal publication must not erase an already committed entry's
@@ -7649,6 +7651,8 @@ impl<
         let mut sigpipe_owed = false;
         let disposition = if ordinal.raw() == 73
             || carrick_personality_linux::dispatch::select_ordinal(ordinal)
+            || (ordinal.raw() == carrick_syscall_abi::nr::RESTART_SYSCALL.raw()
+                && super::file::UserCopy::has_poll_restart_deadline(&user))
         {
             ipc::serve_readiness(
                 &mut exec,

@@ -794,6 +794,7 @@ fn guest_grant_record(
             job_control: JobControl::Served,
             cow_supply,
             private_file_venue: PrivateFileVenue::HostEager,
+            host_thread_birth: carrick_guest_arch::carrier_capabilities::HostThreadBirth::Refused,
         })
     }
 }

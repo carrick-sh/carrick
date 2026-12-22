@@ -63,6 +63,7 @@ impl WaitJobControl {
 pub struct WaitQuery {
     pub target: WaitTarget,
     pub class: WaitChildClass,
+    pub exited: bool,
     pub job_control: WaitJobControl,
 }
 
@@ -255,17 +256,19 @@ impl<
             .filter(|key| !children.contains(key))
             .collect();
         let mut retiring_child = false;
-        for child in &children {
-            if let Some(record) = self.zombies.get(&child.id) {
-                let zombie = record.wait_zombie();
-                if zombie.key == *child
-                    && zombie.parent == Some(parent)
-                    && query.class.admits(zombie.exit_signal)
-                    && query.target.admits(*child, zombie.process_group)
-                {
-                    match record.exit_wait_phase() {
-                        ExitWaitPhase::Waitable => return Ok(WaitSelection::Exited(*child)),
-                        ExitWaitPhase::Retiring => retiring_child = true,
+        if query.exited {
+            for child in &children {
+                if let Some(record) = self.zombies.get(&child.id) {
+                    let zombie = record.wait_zombie();
+                    if zombie.key == *child
+                        && zombie.parent == Some(parent)
+                        && query.class.admits(zombie.exit_signal)
+                        && query.target.admits(*child, zombie.process_group)
+                    {
+                        match record.exit_wait_phase() {
+                            ExitWaitPhase::Waitable => return Ok(WaitSelection::Exited(*child)),
+                            ExitWaitPhase::Retiring => retiring_child = true,
+                        }
                     }
                 }
             }

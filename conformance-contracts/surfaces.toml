@@ -1486,6 +1486,8 @@ surfaces = [
   { path = "crates/carrick-sched-core/src/process/exit_tests.rs", contract = "kernel.wait.child-rusage" },
   { path = "crates/carrick-sched-core/src/process/exit_tests.rs", contract = "kernel.wait.process-group" },
   { path = "crates/carrick-sched-core/src/process/identity_allocator.rs", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-sched-core/src/process/job_control.rs", contract = "kernel.el1.signal-delivery-owner" },
+  { path = "crates/carrick-sched-core/src/process/job_control.rs", contract = "kernel.wait.process-group" },
   { path = "crates/carrick-sched-core/src/process/registry.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-sched-core/src/process/registry.rs", contract = "kernel.wait.child-rusage" },
   { path = "crates/carrick-sched-core/src/process/registry.rs", contract = "kernel.wait.process-group" },

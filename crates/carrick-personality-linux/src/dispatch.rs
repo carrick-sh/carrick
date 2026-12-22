@@ -621,6 +621,30 @@ fn serve_family<'a, C: EntryContext + 'a>(
         };
     }
     if let Family::Signal(call) = family {
+        if call == crate::signal::SignalCall::RestartSyscall
+            && pending
+                .signal_native()
+                .and_then(|native| native.process_signals())
+                .is_some_and(|signals| signals.has_poll_restart())
+        {
+            let original = pending.original_argument0();
+            let completion = pending.poll();
+            let returned = match completion {
+                FamilyCompletion::Complete(value)
+                | FamilyCompletion::CompleteWithWork(value)
+                | FamilyCompletion::AccountedComplete(value)
+                | FamilyCompletion::CommitOwed(value) => {
+                    Some((SyscallResult::new(value), original))
+                }
+                _ => None,
+            };
+            return FamilyRun {
+                return_venue: ReturnVenue::Native,
+                completion,
+                returned,
+                forward_reason: ForwardReason::FamilyFallback,
+            };
+        }
         let original = pending.original_argument0();
         return pending
             .signal_native()
@@ -886,6 +910,7 @@ const fn route_shared(ordinal: u64, allocator_control: u64) -> Family {
         }
         124 => Family::Sched(SchedCall::Yield),
         93 => Family::Lifecycle(LifecycleCall::Exit),
+        128 => Family::Signal(crate::signal::SignalCall::RestartSyscall),
         129 => Family::Signal(crate::signal::SignalCall::Kill),
         130 => Family::Signal(crate::signal::SignalCall::Tkill),
         131 => Family::Signal(crate::signal::SignalCall::Tgkill),

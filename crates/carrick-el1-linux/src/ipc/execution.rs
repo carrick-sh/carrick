@@ -65,6 +65,12 @@ pub trait IpcExecution {
     /// ARM's existing SA_RESTART marker for a zero-progress interrupted
     /// call: the shared signal checkpoint restores `original_argument`.
     fn mark_restart(&mut self, frame: &mut Self::Frame, original_argument: u64);
+    /// Entry register word saved into `InterruptedChildWait` for
+    /// `rerun_interrupted_syscall`: ARM restores `x[0]` (`orig_arg0`), while
+    /// x86 restores `rax` (the native syscall number).
+    fn restart_entry_word(&self, _frame: &Self::Frame, orig_arg0: u64) -> u64 {
+        orig_arg0
+    }
     /// Hand an owned operation to a host-owned task ([`super::IPC_HANDBACK_NR`]).
     fn hand_back(&mut self, frame: &mut Self::Frame, packed_token: u64);
 }
@@ -235,6 +241,9 @@ impl<G: GuestDispatchFrame, Z: EntryContext> IpcExecution for NativeIpcExecution
         )
     }
     fn mark_restart(&mut self, _frame: &mut Self::Frame, _original_argument: u64) {}
+    fn restart_entry_word(&self, frame: &Self::Frame, _orig_arg0: u64) -> u64 {
+        frame.native_number().raw()
+    }
     fn hand_back(&mut self, _frame: &mut Self::Frame, _packed_token: u64) {}
 }
 

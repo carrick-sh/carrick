@@ -557,7 +557,7 @@ impl SignalReadinessProbe {
                 WaitSigMask::Replace(mask) => mask,
             }
             .union(non_interrupting);
-            if !projected.difference(blocked).is_empty() {
+            if !projected.difference(blocked).is_empty() || slot.job_stop().is_owed() {
                 return Some(ContinuationEvent::Signal);
             }
             return self
@@ -1280,7 +1280,12 @@ impl Kernel {
             let context = &interest.context;
             if context.exact_thread_is_live()
                 && context.thread().control_slot().native_signal_owner()
-                && owner_wait_cancellation(context).is_some()
+                && (owner_wait_cancellation(context).is_some()
+                    || context
+                        .thread()
+                        .control_slot()
+                        .job_stop()
+                        .wants_checkpoint())
                 && notified.insert(context.task().key())
             {
                 context.task().wake();
