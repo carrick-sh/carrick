@@ -633,6 +633,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                 let timed_out = reason == Some(carrick_sched_core::Handback::Timeout)
                     && op.kind == IpcOpKind::EpollWait;
                 if interrupted || timed_out {
+                    user.end_copy_turn();
                     finish(sched, token, &venue.region);
                     if timed_out {
                         set_result(frame, 0);
@@ -2685,7 +2686,16 @@ fn run<E: IpcExecution, M: UserCopy>(
     // refused. The page can be taken again whenever nobody holds it (a
     // sibling's fork write-protects it), so the owner runs the pass inside
     // the hold that made it writable instead of answering "ready" (#4374).
-    let mut held: Option<CopyoutRequest> = None;
+    //
+    // An operation that parked on its owner with the next turn kept goes on
+    // in that delivery: the turn ends with the hold it is for.
+    let mut held = None;
+    if resumed && user.retains_copy_turn() {
+        held = held_window(region, &token, &op);
+        if held.is_none() {
+            user.end_copy_turn();
+        }
+    }
     loop {
         let nonblock = {
             let pin = OfdPin::from_raw(op.pin);
@@ -2697,6 +2707,9 @@ fn run<E: IpcExecution, M: UserCopy>(
             match flags {
                 Ok(nonblock) => nonblock,
                 Err(_) => {
+                    if held.is_some() {
+                        user.end_copy_turn();
+                    }
                     return (
                         match bail(
                             sched,
@@ -4774,6 +4787,10 @@ mod tests {
         signal: bool,
         /// The thread's retained rerun answer.
         accepted: Option<carrick_core_abi::wait::AcceptedWait>,
+        /// A delivery refused the editor keeps its turn at it across the park.
+        keeps_turn: bool,
+        /// The turn a refused delivery kept.
+        turn: bool,
     }
     impl<'a> NativeOwner<'a> {
         fn new(w: &'a World, page: u64, mask: &'a MaskState) -> Self {
@@ -4795,6 +4812,8 @@ mod tests {
                 probes: Vec::new(),
                 signal: false,
                 accepted: None,
+                keeps_turn: false,
+                turn: false,
             }
         }
     }
@@ -4803,6 +4822,7 @@ mod tests {
             self.inner.copy_in(dst, src)
         }
         fn copy_out(&mut self, at: u64, bytes: &[u8]) -> bool {
+            assert!(!self.turn, "a direct copy ran while the editor waits");
             if !self.mapped && at & !(PAGE - 1) == self.page {
                 self.request = Some(carrick_core::mm::transaction::CopyoutRequest {
                     address: carrick_guest_arch::UserVa::new(at),
@@ -4825,8 +4845,12 @@ mod tests {
         ) -> carrick_core::mm::transaction::CopyoutDelivery {
             use carrick_core::mm::transaction::CopyoutDelivery;
             self.preparations += 1;
+            self.turn = false;
             match (!self.answers.is_empty()).then(|| self.answers.remove(0)) {
-                Some("busy") => return CopyoutDelivery::Busy(operation),
+                Some("busy") => {
+                    self.turn = self.keeps_turn;
+                    return CopyoutDelivery::Busy(operation);
+                }
                 Some("fault") => return CopyoutDelivery::Fault(operation),
                 _ => {}
             }
@@ -4857,6 +4881,12 @@ mod tests {
             )
             .unwrap();
             carrick_core::mm::transaction::OwnedOperationYield::Suspended
+        }
+        fn retains_copy_turn(&self) -> bool {
+            self.turn
+        }
+        fn end_copy_turn(&mut self) {
+            self.turn = false;
         }
         fn arm_wait_sigmask(&mut self, temporary: u64) -> bool {
             self.mask.arms.set(self.mask.arms.get() + 1);
@@ -4957,6 +4987,104 @@ mod tests {
             }
             assert_eq!(leaves(&w, IpcLeave::EpollCopyOut), 0);
             assert_eq!(w.host().refcount(t, Fd(ep)), Ok(1), "the pin was dropped");
+        }
+    }
+
+    /// #4374: a delivery the editor refused is next at it, and keeps that
+    /// turn while its call is suspended. The woken call goes on in the same
+    /// delivery, which spends the turn: a direct copy knows of none and would
+    /// leave the MM reserved. A call that a signal or its timeout ends gives
+    /// the turn up, and what it did not deliver stays at its source.
+    #[test]
+    fn el1_resumed_output_spends_or_ends_the_turn_it_kept() {
+        use carrick_sched_core::Handback;
+        const OUT: u64 = 0x40000;
+        for (epoll, end) in [
+            (false, None),
+            (true, None),
+            (false, Some(Handback::Signal)),
+            (true, Some(Handback::Signal)),
+            (true, Some(Handback::Timeout)),
+        ] {
+            let mut w = world();
+            let t = w.table(w.a_tid);
+            w.mem.map(MM, 0x10000, PAGE);
+            w.mem.write(MM, 0x10000, &[9; 8]);
+            let (read, write, _) = w.pipe(t, BLOCK);
+            let mut frame = syscall(SYS_WRITE, write, 0x10000, 8, A_SVC);
+            assert_eq!((w.call(&mut frame), frame.x[0]), (RETURNED, 8));
+            let ready = w.eventfd(t, 1, EventMode::Counter, NONBLOCK);
+            let (ep, _) = zone_epoll(&w, t, ready, 0xfeed);
+            let mut frame = if epoll {
+                epoll_pwait(ep, OUT, 8, -1, A_SVC)
+            } else {
+                syscall(SYS_READ, read, OUT, 8, A_SVC)
+            };
+            w.queue(w.a_tid, MM, &frame, A_SVC);
+            let record = w
+                .zone
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+                .unwrap();
+            w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+            w.map.publish(w.a_tid, t.to_raw()).unwrap();
+            let mask = accepting_mask();
+            let mut cpu = w.cpu.clone();
+            let mut owner = NativeOwner::new(&w, OUT, &mask);
+            owner.answers = vec!["busy"];
+            owner.keeps_turn = true;
+            assert_eq!(
+                native_call(&w, &mut cpu, &mut frame, &mut owner),
+                IpcServed::Idle,
+                "suspended"
+            );
+            assert!(owner.turn);
+            assert_eq!((owner.preparations, owner.yields), (1, 1));
+
+            if let Some(end) = end {
+                w.zone.record(record).end_park_for_test(end);
+                owner.signal = end == Handback::Signal;
+            }
+            assert_eq!(
+                native_call(&w, &mut cpu, &mut frame, &mut owner),
+                RETURNED,
+                "epoll {epoll}, {end:?}"
+            );
+            assert!(!owner.turn, "epoll {epoll}, {end:?}: the turn is over");
+            assert!(!w.zone.record(record).has_object_operation());
+            let delivered = end.is_none();
+            assert_eq!(owner.preparations, 1 + usize::from(delivered));
+            assert_eq!(
+                frame.x[0] as i64,
+                match end {
+                    None if epoll => 1,
+                    None => 8,
+                    Some(Handback::Timeout) => 0,
+                    Some(_) => carrick_syscall_abi::LINUX_EINTR.guest_retval(),
+                }
+            );
+            if delivered {
+                let (at, expected) = if epoll {
+                    (OUT + 8, 0xfeedu64.to_ne_bytes())
+                } else {
+                    (OUT, [9; 8])
+                };
+                assert_eq!(w.mem.read(MM, at, 8), expected);
+                continue;
+            }
+            // Nothing was consumed: the next call reports it once.
+            owner.signal = false;
+            let mut again = if epoll {
+                epoll_pwait(ep, OUT, 8, 0, A_SVC)
+            } else {
+                syscall(SYS_READ, read, OUT, 8, A_SVC)
+            };
+            assert_eq!(
+                (
+                    native_call(&w, &mut cpu, &mut again, &mut owner),
+                    again.x[0]
+                ),
+                (RETURNED, if epoll { 1 } else { 8 })
+            );
         }
     }
 

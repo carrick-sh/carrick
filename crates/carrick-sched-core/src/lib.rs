@@ -275,7 +275,7 @@ pub use spaces::{
     EDITOR_WORD_LAYOUT_HASH, EDITOR_WORD_LAYOUT_VERSION, EditorHolder, EditorRefusalKind,
     ExcludedEditor, FORK_INTENT_RECORD_BITS, FORK_INTENT_RECORD_SHIFT, FORK_INTENT_SERIAL_BITS,
     FORK_INTENT_SERIAL_SHIFT, ForkIntent, ForkIntentClaim, ForkIntentSlot, GATE_CLOSED,
-    InitialRootBinding, IntendingEditRefusal, IntentSerial, JournalFull,
+    InitialRootBinding, IntendingEditRefusal, IntentClass, IntentSerial, JournalFull,
     SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, SpaceEditor, SpaceGrant, SpaceIndex, VMA_JOURNAL_ENTRIES,
     VmaEdit,
 };
@@ -1607,6 +1607,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
             }
             _ => (Some(self.result()), ConsumedWake::NONE),
         }
+    }
+
+    /// Give a retained operation the reason its park ended.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn end_park_for_test(&self, kind: Handback) {
+        assert_eq!(self.store_owner_wake(kind, None), OwnerWake::Written);
     }
 
     pub fn handback(&self) -> Option<Handback> {

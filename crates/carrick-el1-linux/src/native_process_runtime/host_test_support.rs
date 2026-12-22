@@ -1039,6 +1039,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
         access: carrick_core::mm::transaction::UserAccess<'_>,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
         let write = match access {
             carrick_core::mm::transaction::UserAccess::PrepareRead => {
@@ -1047,6 +1048,16 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             }
             carrick_core::mm::transaction::UserAccess::Write(write, _) => write,
         };
+        #[cfg(test)]
+        let _editor = copy_turn::editor_for_write(
+            self.zone,
+            self.waker_slot,
+            self.service_mm_handle(mm)
+                .map_err(|_| NativeProcessError::Stale)?,
+            turn,
+        )?;
+        #[cfg(not(test))]
+        let _ = turn;
         #[cfg(test)]
         ENTROPY_PREPARES.with(|count| count.set(count.get() + 1));
         #[cfg(test)]
@@ -17951,6 +17962,10 @@ fn native_futex_unplaceable_wake_keeps_mask_count_and_placement_custody() {
 #[cfg(test)]
 #[path = "tests/futex_contention.rs"]
 mod futex_contention;
+
+#[cfg(test)]
+#[path = "tests/copy_turn.rs"]
+mod copy_turn;
 
 // The signal-copy refusal script, like the native suite, is off macOS.
 #[cfg(all(test, not(target_os = "macos")))]

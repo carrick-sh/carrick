@@ -9173,7 +9173,7 @@ mod el1_stack_layout_tests {
     #[test]
     fn el1_abi_layout_hash_includes_editor_word_layout() {
         assert_eq!(carrick_sched_core::SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, 48);
-        assert_eq!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION, 1);
+        assert_eq!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION, 2);
         assert_ne!(carrick_sched_core::EDITOR_WORD_LAYOUT_HASH, 0);
         // The image layout hash must change if the editor-word layout hash or
         // version were altered.

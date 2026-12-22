@@ -704,10 +704,16 @@ impl Frames {
                     + self.sum(&[
                         "::ipc_transfer::",
                         "::ipc::serve_ipc_with_sigpipe::",
-                        "::epoll::serve::",
-                        "::epoll::serve_with::",
                         "::epoll::deliver::",
                     ])
+                    // A woken call goes on in the delivery it parked in, or
+                    // is served again; a fresh one is served.
+                    + self
+                        .maximum("::epoll::serve::")
+                        .max(self.maximum("::epoll::resume::"))
+                    + self
+                        .required("::epoll::serve_with::")?
+                        .max(self.maximum("::epoll::resume_delivery::"))
                     + deliver
                     + select.max(
                         source

@@ -631,6 +631,36 @@ impl<
         slot: u32,
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<SpaceEditor<'_, Context>, ForkEditorRefusal> {
+        self.editor_reserving(
+            handle,
+            slot,
+            fork_intent,
+            carrick_sched_core::IntentClass::Fork,
+        )
+    }
+    /// Take the exact admitted MM's editor for one hold of a write into the
+    /// caller's own memory. With a `turn` a refused write is next, and the
+    /// hold ends that turn (#4374); without one this is [`Self::editor_for`].
+    pub fn editor_for_write(
+        &self,
+        handle: El1MmHandle,
+        slot: u32,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
+    ) -> Result<SpaceEditor<'_, Context>, MmError> {
+        match turn {
+            Some(turn) => self
+                .editor_reserving(handle, slot, turn, carrick_sched_core::IntentClass::Copy)
+                .map_err(|refusal| refusal.error),
+            None => self.editor_for(handle, slot),
+        }
+    }
+    fn editor_reserving(
+        &self,
+        handle: El1MmHandle,
+        slot: u32,
+        intent: &mut carrick_sched_core::ForkIntentSlot,
+        class: carrick_sched_core::IntentClass,
+    ) -> Result<SpaceEditor<'_, Context>, ForkEditorRefusal> {
         use carrick_core_abi::PortalWaitCause;
         use carrick_sched_core::spaces::{EditorHolder, IntendingEditRefusal};
         let fail = |error| ForkEditorRefusal {
@@ -651,12 +681,13 @@ impl<
         let access = self.space_access(slot).map_err(fail)?;
         let holder = EditorHolder::from_worker(slot).ok_or_else(|| fail(MmError::Invalid))?;
         self.spaces
-            .try_begin_edit_intending(
+            .try_begin_edit_reserving(
                 index,
                 handle.mm().raw(),
                 holder,
                 access.venue(),
-                fork_intent,
+                intent,
+                class,
             )
             .map_err(|cause| match cause {
                 IntendingEditRefusal::Editor { kind, newly_marked } => ForkEditorRefusal {

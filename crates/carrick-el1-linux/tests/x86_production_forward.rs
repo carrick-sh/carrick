@@ -1415,6 +1415,7 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
             address: UserVa,
             len: carrick_guest_arch::GuestLen,
             access: carrick_core::mm::transaction::UserAccess<'_>,
+            _: Option<&mut carrick_sched_core::ForkIntentSlot>,
         ) -> Result<(), NativeProcessError> {
             // Deliberately unreadable timeout and atomic-word inputs must
             // reach their exact-MM owner.

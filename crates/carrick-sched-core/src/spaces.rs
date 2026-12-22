@@ -109,10 +109,11 @@ struct JournalSlot {
 
 /// Encoding version for `SpaceEntry::active_editor`, folded into the image
 /// ABI layout hash so a guest image and host that disagree refuse to boot.
-pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 1;
+pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 2;
 /// Bit offset of the running editor holder inside `SpaceEntry::active_editor`.
 pub const EDITOR_HOLDER_SHIFT: u32 = 0;
-/// Bit width of the running editor holder (`slot + 1`, plus passing tag bit 15).
+/// Bit width of the running editor holder (`slot + 1`, plus passing tag bit
+/// 15). Bit 14 is not the holder's: see [`FORK_TURNED_AWAY`].
 pub const EDITOR_HOLDER_BITS: u32 = 16;
 /// Bit offset of the forking record id inside `SpaceEntry::active_editor`.
 pub const FORK_INTENT_RECORD_SHIFT: u32 = 16;
@@ -128,7 +129,14 @@ pub const FORK_INTENT_SERIAL_BITS: u32 = 36;
 pub const SPACE_ENTRY_ACTIVE_EDITOR_OFFSET: usize =
     core::mem::offset_of!(SpaceEntry, active_editor);
 
-const HOLDER_MASK: u64 = (1u64 << EDITOR_HOLDER_BITS) - 1;
+/// A fork met another thread's intent and is waiting behind it. Until a fork
+/// next holds the editor, no copy may reserve it (#4374): otherwise readers
+/// that never stop could hand the reservation to each other for ever.
+///
+/// A hint with no owner. It holds off nobody by itself, so a fork that dies
+/// after setting it strands nobody, and an entry may retire with it set.
+const FORK_TURNED_AWAY: u64 = 1 << 14;
+const HOLDER_MASK: u64 = ((1u64 << EDITOR_HOLDER_BITS) - 1) & !FORK_TURNED_AWAY;
 const INTENT_RECORD_MASK: u64 = (1u64 << FORK_INTENT_RECORD_BITS) - 1;
 const INTENT_SERIAL_MASK: u64 = (1u64 << FORK_INTENT_SERIAL_BITS) - 1;
 
@@ -146,17 +154,17 @@ pub const EDITOR_WORD_LAYOUT_HASH: u64 = 0x4544_4954_574f_5244
     ^ (FORK_INTENT_SERIAL_SHIFT as u64);
 
 /// The holder part of `SpaceEntry::active_editor`: the running page-table
-/// editor (`slot + 1` in bits 0..15; bit 15 tags a passing editor so fork
+/// editor (`slot + 1` in bits 0..14; bit 15 tags a passing editor so fork
 /// refusals classify ordinary vs passing holders without growing the entry).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EditorHolder(NonZeroU16);
 
 impl EditorHolder {
     const PASSING_BIT: u16 = 1 << 15;
-    const OWNER_MASK: u16 = !Self::PASSING_BIT;
+    const OWNER_MASK: u16 = !(Self::PASSING_BIT | FORK_TURNED_AWAY as u16);
 
     /// Non-slot holder used by test-support editor holds. Stays inside the
-    /// 15-bit non-passing owner range and never overlaps intent bits.
+    /// 14-bit non-passing owner range and never overlaps intent bits.
     #[cfg(any(test, feature = "test-support", feature = "host-test"))]
     pub const FIXTURE: Self = Self(NonZeroU16::new(Self::OWNER_MASK).unwrap());
 
@@ -180,8 +188,8 @@ impl EditorHolder {
     }
 
     /// Convert a `slot + 1` owner integer into an ordinary [`EditorHolder`].
-    /// Values outside the 15-bit ordinary owner range (`1..=0x7FFF`) are
-    /// rejected so callers cannot truncate high words or forge the passing bit.
+    /// Values outside the 14-bit ordinary owner range (`1..=0x3FFF`) are
+    /// rejected so callers cannot truncate high words or forge a tag bit.
     pub const fn from_owner_u64(owner: NonZeroU64) -> Option<Self> {
         let raw = owner.get();
         if raw > Self::OWNER_MASK as u64 {
@@ -198,7 +206,7 @@ impl EditorHolder {
         self.0.get()
     }
 
-    /// The 15-bit owner identity (`slot + 1`), stripped of the passing tag.
+    /// The 14-bit owner identity (`slot + 1`), stripped of the passing tag.
     pub const fn owner_raw(self) -> u16 {
         self.0.get() & Self::OWNER_MASK
     }
@@ -246,7 +254,8 @@ impl IntentSerial {
 }
 
 /// The intent part of `SpaceEntry::active_editor`, naming the live zone
-/// record of a forking thread.
+/// record of a thread whose fork, or whose copy into its own memory
+/// ([`IntentClass`]), was refused the editor and has it next.
 ///
 /// Sealed: cannot be constructed, cloned, or mutated outside `carrick-sched-core`.
 /// Minted only from a live `RecordRef` by [`crate::ZoneTables::live_fork_intent`].
@@ -374,7 +383,19 @@ enum ForkIntentSlotState {
     Marked(ForkIntentClaim),
 }
 
-/// Per-fork intent carrier passed through census, prepare, and publish.
+/// What a thread reserves the editor for. The two take turns (#4374): each
+/// refused one is next, but a copy leaves the reservation to a fork that was
+/// turned away since a fork last held the editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntentClass {
+    /// A fork, from its census to its publication.
+    Fork,
+    /// One held window of a copy into the thread's own memory.
+    Copy,
+}
+
+/// Per-fork intent carrier passed through census, prepare, and publish. A copy
+/// carries one through the holds of one window.
 /// Holds at most one live [`ForkIntent`] (unmarked) or [`ForkIntentClaim`]
 /// (currently marked on a space entry). Not `Clone` and not `Copy`.
 #[must_use = "any marked ForkIntentClaim in a ForkIntentSlot must be consumed or stored"]
@@ -446,6 +467,29 @@ impl EditorWord {
         self.0
     }
 
+    /// Nobody holds the editor or has reserved it.
+    const fn is_free(self) -> bool {
+        self.0 & !FORK_TURNED_AWAY == 0
+    }
+
+    const fn fork_turned_away(self) -> bool {
+        self.0 & FORK_TURNED_AWAY != 0
+    }
+
+    const fn with_fork_turned_away(self) -> Self {
+        Self(self.0 | FORK_TURNED_AWAY)
+    }
+
+    /// `holder` takes the editor for `class`. A fork that holds it was not
+    /// turned away for good.
+    const fn taken_by(self, holder: EditorHolder, class: IntentClass) -> Self {
+        let taken = self.with_holder(holder);
+        match class {
+            IntentClass::Fork => Self(taken.0 & !FORK_TURNED_AWAY),
+            IntentClass::Copy => taken,
+        }
+    }
+
     const fn holder(self) -> Option<EditorHolder> {
         EditorHolder::from_word_raw((self.0 & HOLDER_MASK) as u16)
     }
@@ -470,11 +514,11 @@ impl EditorWord {
     const fn with_intent(self, intent: &ForkIntent) -> Self {
         let intent_bits = ((intent.record.raw() as u64) << FORK_INTENT_RECORD_SHIFT)
             | ((intent.serial.raw() & INTENT_SERIAL_MASK) << FORK_INTENT_SERIAL_SHIFT);
-        Self((self.0 & HOLDER_MASK) | intent_bits)
+        Self(self.without_intent().0 | intent_bits)
     }
 
     const fn without_intent(self) -> Self {
-        Self(self.0 & HOLDER_MASK)
+        Self(self.0 & (HOLDER_MASK | FORK_TURNED_AWAY))
     }
 
     #[cfg(any(test, feature = "test-support", feature = "host-test"))]
@@ -1129,8 +1173,8 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'a, C> {
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
     /// Mark this fork's intent on the space entry while holding the editor
     /// (for example when the parent changed across a crossing gap). Does not
-    /// overwrite another fork's intent. Returns `true` iff a new mark was
-    /// placed.
+    /// overwrite another thread's intent: the fork is then turned away until
+    /// that turn ends. Returns `true` iff a new mark was placed.
     pub fn mark_fork_intent(&self, slot: &mut ForkIntentSlot) -> bool {
         if !matches!(slot.0, ForkIntentSlotState::Unmarked(_)) {
             return false;
@@ -1151,16 +1195,19 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
                 Some(self.owner),
                 "held editor word lost its holder"
             );
-            if current.intent().is_some() {
-                return false;
-            }
-            let next = current.with_intent(intent_ref);
+            let reserved = current.intent().is_some();
+            let next = if reserved {
+                current.with_fork_turned_away()
+            } else {
+                current.with_intent(intent_ref)
+            };
             match self.entry.active_editor.compare_exchange(
                 current.raw(),
                 next.raw(),
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
+                Ok(_) if reserved => return false,
                 Ok(_) => break,
                 Err(actual) => current = EditorWord(actual),
             }
@@ -1193,6 +1240,19 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
         self.clear_intent = Some(claim.intent);
     }
 
+    /// A copy's hold found something it needs first: its turn goes on. The
+    /// claim goes back to `slot`, so this guard's release leaves the word
+    /// reserved for the next hold.
+    pub fn keep_copy_turn(&mut self, slot: &mut ForkIntentSlot) {
+        if let Some(intent) = self.clear_intent.take() {
+            *slot = ForkIntentSlot::from_claim(ForkIntentClaim {
+                index: self.index,
+                key: self.key,
+                intent,
+            });
+        }
+    }
+
     fn release_editor(&mut self) {
         #[cfg(test)]
         editor_test_hook::before_release();
@@ -1212,7 +1272,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
                         Some(intent),
                         "fork publish clear met mismatched intent"
                     );
-                    EditorWord::EMPTY
+                    current.without_holder().without_intent()
                 }
                 None => current.without_holder(),
             };
@@ -1301,6 +1361,26 @@ impl AddressSpaces {
 
     fn entry(&self, index: SpaceIndex) -> &SpaceEntry {
         &self.entries[index.index()]
+    }
+
+    /// Make `holder` the editor of a word nobody holds or has reserved.
+    /// `Err`: the word that refused.
+    fn take_free_editor(entry: &SpaceEntry, holder: EditorHolder) -> Result<(), EditorWord> {
+        let mut current = EditorWord::EMPTY;
+        loop {
+            match entry.active_editor.compare_exchange(
+                current.raw(),
+                current.with_holder(holder).raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = EditorWord(actual),
+            }
+            if !current.is_free() {
+                return Err(current);
+            }
+        }
     }
 
     /// The maintenance root a vCPU runs with no address space (0: unknown).
@@ -1541,7 +1621,7 @@ impl AddressSpaces {
     /// Host: free a closed entry whose space runs nowhere.
     pub fn free(&self, index: SpaceIndex) {
         let entry = self.entry(index);
-        debug_assert_eq!(entry.active_editor.load(Ordering::SeqCst), 0);
+        debug_assert!(self.is_editor_word_clear(index));
         assert!(
             entry.notifications.empty(),
             "retire MM notification source before entry"
@@ -1797,6 +1877,36 @@ impl AddressSpaces {
         venue: Option<SpaceReleaseVenue<'a, C>>,
         slot: &mut ForkIntentSlot,
     ) -> Result<SpaceEditor<'a, C>, IntendingEditRefusal> {
+        self.try_begin_edit_reserving(index, key, owner, venue, slot, IntentClass::Fork)
+    }
+
+    /// Intending class, for a copy into the calling thread's own memory
+    /// (#4374). As [`Self::try_begin_edit_intending`], with two differences:
+    /// - it places no mark while a fork that was turned away has not held the
+    ///   editor since, so readers cannot keep a fork out between them;
+    /// - the hold ends the turn. The guard clears the intent when it drops,
+    ///   unless [`SpaceEditor::keep_copy_turn`] takes it back.
+    pub fn try_begin_edit_for_copy<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &'a self,
+        index: SpaceIndex,
+        key: u64,
+        owner: EditorHolder,
+        venue: Option<SpaceReleaseVenue<'a, C>>,
+        slot: &mut ForkIntentSlot,
+    ) -> Result<SpaceEditor<'a, C>, IntendingEditRefusal> {
+        self.try_begin_edit_reserving(index, key, owner, venue, slot, IntentClass::Copy)
+    }
+
+    /// The one intending probe, for either [`IntentClass`].
+    pub fn try_begin_edit_reserving<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &'a self,
+        index: SpaceIndex,
+        key: u64,
+        owner: EditorHolder,
+        venue: Option<SpaceReleaseVenue<'a, C>>,
+        slot: &mut ForkIntentSlot,
+        class: IntentClass,
+    ) -> Result<SpaceEditor<'a, C>, IntendingEditRefusal> {
         #[cfg(feature = "test-support")]
         if injected_editor_busy() {
             return Err(IntendingEditRefusal::Editor {
@@ -1844,7 +1954,7 @@ impl AddressSpaces {
                             newly_marked: false,
                         });
                     }
-                    let next = current.with_holder(owner);
+                    let next = current.taken_by(owner, class);
                     match entry.active_editor.compare_exchange(
                         current.raw(),
                         next.raw(),
@@ -1868,6 +1978,18 @@ impl AddressSpaces {
                         if let Some(venue) = venue {
                             check_intent_live(entry, index, key, &existing, venue.zone);
                         }
+                        if class == IntentClass::Fork
+                            && !current.fork_turned_away()
+                            && let Err(actual) = entry.active_editor.compare_exchange(
+                                current.raw(),
+                                current.with_fork_turned_away().raw(),
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                        {
+                            current = EditorWord(actual);
+                            continue;
+                        }
                         refused_kind = Some(match current.holder() {
                             Some(holder) if holder.is_passing() => EditorRefusalKind::PassingHolder,
                             Some(_) => EditorRefusalKind::OrdinaryHolder,
@@ -1876,9 +1998,9 @@ impl AddressSpaces {
                         break;
                     }
                     let Some(holder) = current.holder() else {
-                        let next = EditorWord::EMPTY.with_holder(owner);
+                        let next = current.taken_by(owner, class);
                         match entry.active_editor.compare_exchange(
-                            0,
+                            current.raw(),
                             next.raw(),
                             Ordering::SeqCst,
                             Ordering::SeqCst,
@@ -1895,6 +2017,15 @@ impl AddressSpaces {
                     }
                     if entry.gate.load(Ordering::SeqCst) & GATE_CLOSED != 0 {
                         return Err(IntendingEditRefusal::Closed);
+                    }
+                    let kind = if holder.is_passing() {
+                        EditorRefusalKind::PassingHolder
+                    } else {
+                        EditorRefusalKind::OrdinaryHolder
+                    };
+                    if class == IntentClass::Copy && current.fork_turned_away() {
+                        refused_kind = Some(kind);
+                        break;
                     }
                     let next = current.with_intent(intent_ref);
                     match entry.active_editor.compare_exchange(
@@ -1915,11 +2046,7 @@ impl AddressSpaces {
                                 });
                             }
                             newly_marked = true;
-                            refused_kind = Some(if holder.is_passing() {
-                                EditorRefusalKind::PassingHolder
-                            } else {
-                                EditorRefusalKind::OrdinaryHolder
-                            });
+                            refused_kind = Some(kind);
                             break;
                         }
                         Err(actual) => current = EditorWord(actual),
@@ -1940,13 +2067,7 @@ impl AddressSpaces {
             }
             ForkIntentSlotState::None | ForkIntentSlotState::Marked(_) => {
                 // No live intent for this space: behave like Ordinary.
-                if let Err(actual) = entry.active_editor.compare_exchange(
-                    0,
-                    u64::from(owner.raw()),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    let word = EditorWord(actual);
+                if let Err(word) = Self::take_free_editor(entry, owner) {
                     if let Some(existing) = word.intent()
                         && let Some(venue) = venue
                     {
@@ -1964,7 +2085,7 @@ impl AddressSpaces {
                 }
             }
         }
-        let editor = SpaceEditor {
+        let mut editor = SpaceEditor {
             entry,
             owner,
             clear_intent: None,
@@ -1984,6 +2105,11 @@ impl AddressSpaces {
         }
         if gate != 0 {
             return Err(IntendingEditRefusal::Gate);
+        }
+        if class == IntentClass::Copy
+            && let Some(claim) = slot.take_claim()
+        {
+            editor.clear_fork_intent(claim);
         }
         Ok(editor)
     }
@@ -2152,13 +2278,7 @@ impl AddressSpaces {
                     Err(actual) => current = EditorWord(actual),
                 }
             }
-        } else if let Err(actual) = entry.active_editor.compare_exchange(
-            0,
-            u64::from(stored_owner.raw()),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            let word = EditorWord(actual);
+        } else if let Err(word) = Self::take_free_editor(entry, stored_owner) {
             if let Some(intent) = word.intent()
                 && let Some(venue) = venue
             {
@@ -2259,15 +2379,7 @@ impl AddressSpaces {
         } else {
             None
         };
-        entry
-            .active_editor
-            .compare_exchange(
-                0,
-                u64::from(owner.raw()),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .map_err(|_| EditAdmissionRefusal::Editor)?;
+        Self::take_free_editor(entry, owner).map_err(|_| EditAdmissionRefusal::Editor)?;
         let editor = SpaceEditor {
             entry,
             owner,
@@ -2395,7 +2507,14 @@ impl AddressSpaces {
     /// True iff both the holder part and the fork intent part are zero
     /// (required before MM retirement).
     pub fn is_editor_word_clear(&self, index: SpaceIndex) -> bool {
-        self.entry(index).active_editor.load(Ordering::SeqCst) == 0
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst)).is_free()
+    }
+
+    /// Whether a fork was turned away by another thread's turn and none has
+    /// held the editor since (tests).
+    #[cfg(any(test, feature = "host-test"))]
+    pub fn is_fork_turned_away(&self, index: SpaceIndex) -> bool {
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst)).fork_turned_away()
     }
 
     /// Test-only seam: plant a fork intent for `(record, incarnation)` on an
@@ -2482,16 +2601,7 @@ impl AddressSpaces {
     #[cfg(any(test, feature = "host-test"))]
     pub fn fixture_claim_editor(&self, index: SpaceIndex, key: u64, owner: EditorHolder) -> bool {
         let entry = self.entry(index);
-        entry.key.load(Ordering::SeqCst) == key
-            && entry
-                .active_editor
-                .compare_exchange(
-                    0,
-                    u64::from(owner.raw()),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                )
-                .is_ok()
+        entry.key.load(Ordering::SeqCst) == key && Self::take_free_editor(entry, owner).is_ok()
     }
 
     /// Give back an editor word [`Self::fixture_claim_editor`] took,
@@ -3136,7 +3246,9 @@ mod tests {
     /// layout-hash sensitivity to version and field bit constants.
     #[test]
     fn editor_word_layout_literal_pins_and_asymmetric_high_bit_round_trips() {
-        assert_eq!(EDITOR_WORD_LAYOUT_VERSION, 1);
+        assert_eq!(EDITOR_WORD_LAYOUT_VERSION, 2);
+        assert_eq!(FORK_TURNED_AWAY, 1 << 14);
+        assert_eq!(HOLDER_MASK, 0xBFFF);
         assert_eq!(EDITOR_HOLDER_SHIFT, 0);
         assert_eq!(EDITOR_HOLDER_BITS, 16);
         assert_eq!(FORK_INTENT_RECORD_SHIFT, 16);
@@ -3199,6 +3311,17 @@ mod tests {
                     );
                     assert_eq!(packed.without_intent().holder(), holder);
                     assert_eq!(packed.without_intent().intent(), None);
+                    // The hint is neither field's, and either may change
+                    // under it.
+                    let hinted = packed.with_fork_turned_away();
+                    assert!(hinted.fork_turned_away() && !packed.fork_turned_away());
+                    assert_eq!(hinted.holder(), holder);
+                    assert_eq!(
+                        hinted.intent().map(|i| (i.record, i.serial)),
+                        Some((record, serial))
+                    );
+                    let bare = hinted.without_holder().without_intent();
+                    assert!(bare.is_free() && bare.fork_turned_away());
                     // Verify literal bit positions directly on the raw u64.
                     let raw = packed.raw();
                     assert_eq!(raw & 0xFFFF, u64::from(holder.map_or(0, EditorHolder::raw)));
@@ -3222,11 +3345,11 @@ mod tests {
                     ^ ((rb as u64) << 8)
                     ^ (ss as u64)
             };
-        assert_eq!(baseline, recompute(1, 48, 0, 16, 16, 12, 28, 36));
-        assert_ne!(baseline, recompute(2, 48, 0, 16, 16, 12, 28, 36));
-        assert_ne!(baseline, recompute(1, 56, 0, 16, 16, 12, 28, 36));
-        assert_ne!(baseline, recompute(1, 48, 0, 15, 15, 13, 28, 36));
-        assert_ne!(baseline, recompute(1, 48, 0, 16, 16, 11, 27, 37));
+        assert_eq!(baseline, recompute(2, 48, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(1, 48, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(2, 56, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(2, 48, 0, 15, 15, 13, 28, 36));
+        assert_ne!(baseline, recompute(2, 48, 0, 16, 16, 11, 27, 37));
     }
 
     /// Witness 4 (#3633): host pause, host exclusion, and host close never wait
@@ -3374,6 +3497,312 @@ mod tests {
         zone.close_space_notifications(index, identity, venue)
             .unwrap();
         zone.free_record(forker_id);
+    }
+
+    /// Threads of one MM that ask for its editor in turn (#4374).
+    struct Contenders {
+        zone: std::boxed::Box<crate::ZoneTables>,
+        index: SpaceIndex,
+    }
+    /// One of them, with the turn it may hold.
+    struct Contender {
+        worker: u32,
+        record: crate::RecordRef,
+        slot: ForkIntentSlot,
+    }
+    impl Contenders {
+        const MM: u64 = 37;
+        fn new() -> Self {
+            let zone = zeroed_zone();
+            let index = zone
+                .spaces
+                .publish_closed(Self::MM, 0x7_0000, 0x7_0000)
+                .unwrap();
+            zone.spaces.open(index);
+            Self { zone, index }
+        }
+        fn thread(&self, worker: u32) -> Contender {
+            let record = alloc_running_record(
+                &self.zone,
+                400 + u64::from(worker),
+                Self::MM,
+                crate::SlotId::new(worker as u8),
+            );
+            let record = self.zone.record_ref(record);
+            Contender {
+                worker,
+                record,
+                slot: ForkIntentSlot::from_intent(self.zone.live_fork_intent(record)),
+            }
+        }
+        fn venue(&self) -> Option<SpaceReleaseVenue<'_>> {
+            fn deliver(
+                _: &crate::ZoneTables,
+                _: crate::Waker,
+                owned: crate::object_wait::OwnedObjectWakeEffects<'_>,
+            ) {
+                let _ = owned.deliver_handbacks(&mut |_| {});
+            }
+            Some(SpaceReleaseVenue {
+                zone: &self.zone,
+                waker: crate::Waker::Host,
+                deliver: notification::SpaceWakeDelivery::Function(deliver),
+            })
+        }
+        fn copy(&self, by: &mut Contender) -> Result<SpaceEditor<'_>, IntendingEditRefusal> {
+            let holder = EditorHolder::from_worker(by.worker).unwrap();
+            self.zone.spaces.try_begin_edit_for_copy(
+                self.index,
+                Self::MM,
+                holder,
+                self.venue(),
+                &mut by.slot,
+            )
+        }
+        fn fork(&self, by: &mut Contender) -> Result<SpaceEditor<'_>, IntendingEditRefusal> {
+            let holder = EditorHolder::from_worker(by.worker).unwrap();
+            self.zone.spaces.try_begin_edit_intending(
+                self.index,
+                Self::MM,
+                holder,
+                self.venue(),
+                &mut by.slot,
+            )
+        }
+        /// The fork publishes, and spends the intent it may have placed.
+        fn publish(&self, mut held: SpaceEditor<'_>, by: &mut Contender) {
+            if let Some(claim) = by.slot.take_claim() {
+                held.clear_fork_intent(claim);
+            }
+        }
+        /// The next call of a thread whose last one spent its turn.
+        fn next_call(&self, by: &mut Contender) {
+            if by.slot == ForkIntentSlot::none() {
+                by.slot = ForkIntentSlot::from_intent(self.zone.live_fork_intent(by.record));
+            }
+        }
+    }
+    const NEWLY_MARKED: IntendingEditRefusal = IntendingEditRefusal::Editor {
+        kind: EditorRefusalKind::OrdinaryHolder,
+        newly_marked: true,
+    };
+
+    /// A copy the editor refused has it next, even if the thread that held it
+    /// forks again at once; and it has it for one hold (#4374).
+    #[test]
+    fn a_refused_copy_is_next_ahead_of_a_fork_that_asks_again() {
+        let mm = Contenders::new();
+        let (mut reader, mut forker) = (mm.thread(0), mm.thread(1));
+        for _ in 0..3 {
+            let fork = mm.fork(&mut forker).expect("the fork holds the editor");
+            assert_eq!(mm.copy(&mut reader).err(), Some(NEWLY_MARKED));
+            mm.publish(fork, &mut forker);
+            assert_eq!(
+                mm.fork(&mut forker).err(),
+                Some(IntendingEditRefusal::Editor {
+                    kind: EditorRefusalKind::ForeignIntent,
+                    newly_marked: false,
+                }),
+                "the next fork waits for the copy it held off"
+            );
+            let hold = mm.copy(&mut reader).expect("the refused copy is next");
+            drop(hold);
+            assert!(!mm.zone.spaces.has_fork_intent(mm.index), "one hold");
+            mm.next_call(&mut reader);
+        }
+        drop(mm.fork(&mut forker).expect("then the fork's turn"));
+        assert!(!mm.zone.spaces.is_fork_turned_away(mm.index));
+    }
+
+    /// Three readers that never stop, each asking ahead of the fork after
+    /// every release: the fork still waits for no more than one reserved copy
+    /// and one further hold. Were readers free to reserve the editor again,
+    /// they would hand it to each other for ever (#4374).
+    #[test]
+    fn a_fork_beside_readers_that_never_stop_waits_for_one_turn_and_one_hold() {
+        let mm = Contenders::new();
+        let mut forker = mm.thread(3);
+        let mut readers = [mm.thread(0), mm.thread(1), mm.thread(2)];
+        let mut held = Some(mm.copy(&mut readers[0]).unwrap());
+        assert_eq!(mm.copy(&mut readers[1]).err(), Some(NEWLY_MARKED));
+        let mut passed = 0;
+        for turn in 0.. {
+            if let Ok(fork) = mm.fork(&mut forker) {
+                assert!(held.is_none());
+                mm.publish(fork, &mut forker);
+                break;
+            }
+            assert!(turn < 16, "{passed} copies went ahead of a waiting fork");
+            // The hold ends, and every reader asks before the fork does.
+            drop(held.take());
+            for step in 0..readers.len() {
+                let reader = &mut readers[(turn + 1 + step) % 3];
+                mm.next_call(reader);
+                if let Ok(hold) = mm.copy(reader) {
+                    assert!(held.is_none(), "one editor at a time");
+                    held = Some(hold);
+                    passed += 1;
+                }
+            }
+        }
+        assert_eq!(passed, 2, "one reserved copy, and one more hold");
+        assert!(!mm.zone.spaces.is_fork_turned_away(mm.index));
+        // The fork had its hold, so a refused copy is next again.
+        mm.next_call(&mut forker);
+        let fork = mm.fork(&mut forker).unwrap();
+        mm.next_call(&mut readers[2]);
+        assert_eq!(mm.copy(&mut readers[2]).err(), Some(NEWLY_MARKED));
+        drop(fork);
+        drop(mm.copy(&mut readers[2]).unwrap());
+    }
+
+    /// The hold that finds its page needs a supply first keeps the turn for
+    /// the hold after it, and a fork that comes in between waits.
+    #[test]
+    fn a_copy_keeps_its_turn_for_the_supply_its_hold_needs() {
+        let mm = Contenders::new();
+        let (mut reader, mut forker) = (mm.thread(0), mm.thread(1));
+        let fork = mm.fork(&mut forker).unwrap();
+        assert_eq!(mm.copy(&mut reader).err(), Some(NEWLY_MARKED));
+        drop(fork);
+        let mut hold = mm.copy(&mut reader).unwrap();
+        hold.keep_copy_turn(&mut reader.slot);
+        drop(hold);
+        assert!(reader.slot.is_marked());
+        assert!(mm.fork(&mut forker).is_err(), "the supply is the copy's");
+        assert!(mm.zone.spaces.is_fork_turned_away(mm.index));
+        drop(mm.copy(&mut reader).expect("the hold after the supply"));
+        drop(mm.fork(&mut forker).expect("then the fork's turn"));
+    }
+
+    /// The hint that a fork was turned away holds off nobody: if that fork
+    /// dies, editors, copies and the MM's retirement go on as without it.
+    #[test]
+    fn a_turned_away_fork_that_dies_leaves_nobody_waiting() {
+        let mm = Contenders::new();
+        let (mut reader, mut forker) = (mm.thread(0), mm.thread(1));
+        let fork = mm.fork(&mut forker).unwrap();
+        assert_eq!(mm.copy(&mut reader).err(), Some(NEWLY_MARKED));
+        drop(fork);
+        assert!(mm.fork(&mut forker).is_err());
+        assert!(mm.zone.spaces.is_fork_turned_away(mm.index));
+        mm.zone.free_record(forker.record.id);
+        drop(mm.copy(&mut reader).unwrap());
+        assert!(mm.zone.spaces.is_fork_turned_away(mm.index));
+        assert!(mm.zone.spaces.is_editor_word_clear(mm.index));
+        for _ in 0..2 {
+            let editor = mm
+                .zone
+                .spaces
+                .try_begin_edit_cause(mm.index, Contenders::MM, holder(9), mm.venue())
+                .expect("an ordinary editor is admitted");
+            mm.next_call(&mut reader);
+            let refused = mm.copy(&mut reader).err();
+            assert_eq!(
+                refused,
+                Some(IntendingEditRefusal::Editor {
+                    kind: EditorRefusalKind::OrdinaryHolder,
+                    newly_marked: false,
+                }),
+                "a copy leaves the reservation to the fork it turned away"
+            );
+            drop(editor);
+            drop(mm.copy(&mut reader).unwrap());
+        }
+    }
+
+    impl Contenders {
+        /// Run every order in which `threads` can take their next `steps`,
+        /// on the real editor word. A thread that holds the editor lets it
+        /// go, and one that does not asks for it; a refused one asks again
+        /// only once the editor was released, as its park does. With
+        /// `supplied`, every copy's first hold finds it needs a frame.
+        ///
+        /// Returns the most refusals one fork, and one copy, met in a row.
+        fn worst_waits(&self, threads: &[IntentClass], steps: u32, supplied: bool) -> [u32; 2] {
+            let mut worst = [0; 2];
+            let mut threads: std::vec::Vec<_> = threads
+                .iter()
+                .enumerate()
+                .map(|(worker, class)| (*class, self.thread(worker as u32)))
+                .collect();
+            for schedule in 0..threads.len().pow(steps) {
+                let mut rest = schedule;
+                let mut held: Option<(usize, SpaceEditor<'_>)> = None;
+                // For each thread: its refusals so far, and the release it
+                // still waits for.
+                let mut waits = std::vec![(0, None); threads.len()];
+                let mut asked = std::vec![false; threads.len()];
+                let mut releases = 0;
+                for _ in 0..steps {
+                    let next = rest % threads.len();
+                    rest /= threads.len();
+                    let (class, by) = &mut threads[next];
+                    if let Some((_, mut guard)) = held.take_if(|(holder, _)| *holder == next) {
+                        match class {
+                            IntentClass::Fork => self.publish(guard, by),
+                            IntentClass::Copy => {
+                                if supplied && !core::mem::replace(&mut asked[next], true) {
+                                    guard.keep_copy_turn(&mut by.slot);
+                                }
+                                drop(guard);
+                            }
+                        }
+                        releases += 1;
+                        continue;
+                    }
+                    if waits[next].1 == Some(releases) {
+                        // Parked: another schedule covers what follows.
+                        break;
+                    }
+                    self.next_call(by);
+                    let answer = match class {
+                        IntentClass::Fork => self.fork(by),
+                        IntentClass::Copy => self.copy(by),
+                    };
+                    if let Ok(guard) = answer {
+                        assert!(held.is_none(), "one editor at a time");
+                        held = Some((next, guard));
+                        waits[next] = (0, None);
+                    } else {
+                        waits[next] = (waits[next].0 + 1, Some(releases));
+                        let worst = &mut worst[*class as usize];
+                        *worst = waits[next].0.max(*worst);
+                    }
+                    assert!(
+                        held.is_some() || waits.iter().any(|wait| wait.1 != Some(releases)),
+                        "schedule {schedule}: everyone waits and nobody holds the editor"
+                    );
+                }
+                drop(held);
+                for (_, by) in &mut threads {
+                    if let Some(claim) = by.slot.take_claim() {
+                        self.zone.spaces.abandon_fork_intent(claim, self.venue());
+                    }
+                    self.next_call(by);
+                }
+                // A fork's hold clears the hint for the next schedule.
+                drop(self.fork(&mut threads[0].1).expect("nobody is left"));
+            }
+            worst
+        }
+    }
+
+    /// The bounds #4374 needs, over every schedule. A copy beside a thread
+    /// that never stops forking finds the editor taken twice at most: by a
+    /// fork named before it, then by the next, which it follows. A fork finds
+    /// it taken three times at most however many copies never stop, and once
+    /// more for a frame the copy named before it needs.
+    #[test]
+    fn no_schedule_starves_a_copy_or_a_fork() {
+        use IntentClass::{Copy, Fork};
+        let mm = Contenders::new();
+        // Refusals in a row: [a fork's, a copy's].
+        assert_eq!(mm.worst_waits(&[Fork, Copy], 14, false), [2, 2]);
+        assert_eq!(mm.worst_waits(&[Fork, Copy], 14, true), [3, 2]);
+        assert_eq!(mm.worst_waits(&[Fork, Copy, Copy], 11, false)[0], 3);
+        assert_eq!(mm.worst_waits(&[Fork, Copy, Copy], 12, true)[0], 4);
+        assert_eq!(mm.worst_waits(&[Fork, Copy, Copy, Copy], 9, false)[0], 3);
     }
 
     fn run_fatal_child(case: &str, expected_site: &str) {

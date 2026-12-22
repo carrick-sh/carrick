@@ -1722,10 +1722,38 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
     pub(crate) armed_signal_timers: alloc::vec::Vec<u64>,
 }
 
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+fn access_kind(access: &UserAccess<'_>) -> &'static str {
+    match access {
+        UserAccess::PrepareRead => "prepare-read",
+        UserAccess::Write(HeldWrite::Prepare, _) => "prepare-write",
+        UserAccess::Write(HeldWrite::Bytes(_), _) => "write",
+        UserAccess::Write(HeldWrite::Source(_), _) => "write-from-source",
+    }
+}
+
+/// Out of line: an operation's own pass runs beneath the access that reports.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[cold]
+#[inline(never)]
+fn report_user_target_fault(
+    address: UserVa,
+    len: carrick_guest_arch::GuestLen,
+    kind: &str,
+    raw: &carrick_core::mm::transaction::UserWriteError<NativeProcessError>,
+) {
+    crate::native_diagnostic::emit(format_args!(
+        "user-target-fault address={:#x}+{:#x} access={kind} raw={raw:?}",
+        address.raw(),
+        len.raw(),
+    ));
+}
+
 /// ARM mechanics for the shared exact-MM native user-write continuation.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 struct NativeWriteVenue<'a, X> {
     supply: Supply,
+    turn: Option<&'a mut carrick_sched_core::ForkIntentSlot>,
     service: &'a Aarch64NativeProcessService<'a, X>,
     prepared: carrick_el1::fault::HardwarePreparedResolver,
     cow: crate::cow_resolver::HardwareCowResolver,
@@ -1735,7 +1763,7 @@ struct NativeWriteVenue<'a, X> {
 impl<X: ForkStockCrossing> NativeWriteVenue<'_, X> {
     #[inline(never)]
     fn publish_deferred_selection(
-        &self,
+        &mut self,
         lane: &carrick_el1_abi::PortalGrantSlot,
         window: carrick_el1_abi::PortalGrantWindow,
         demand: carrick_el1_abi::NativeDemand,
@@ -1746,7 +1774,7 @@ impl<X: ForkStockCrossing> NativeWriteVenue<'_, X> {
         let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
         let owner = carrick_sched_core::EditorHolder::from_slot(self.service.slot);
         let editor = access
-            .try_begin_edit(index, mm, owner)
+            .try_begin_edit_in_turn(index, mm, owner, self.turn.as_deref_mut())
             .ok_or(VenueRefusal::EditorHeld)?;
         let sequence = window.operation.sequence.get();
         Err(if editor.publish_selection(|| match demand {
@@ -1771,6 +1799,9 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
     type Cow = crate::cow_resolver::HardwareCowResolver;
     type Error = NativeProcessError;
 
+    fn turn(&mut self) -> Option<&mut carrick_sched_core::ForkIntentSlot> {
+        self.turn.as_deref_mut()
+    }
     fn selection_venues(&mut self) -> SelectionVenues<'_, Self::Prepared, Self::Cow> {
         SelectionVenues {
             prepared: &mut self.prepared,
@@ -1901,6 +1932,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
         access: UserAccess<'_>,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
         if self.task.mm.key.load(Ordering::Acquire) != mm.mm.raw().get() {
             return Err(NativeProcessError::Stale);
@@ -1934,6 +1966,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
             };
             let mut venue = NativeWriteVenue {
                 supply: access.supply(),
+                turn,
                 service: self,
                 prepared: carrick_el1::fault::HardwarePreparedResolver,
                 cow: crate::cow_resolver::HardwareCowResolver {
@@ -1942,12 +1975,7 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                     publication: None,
                 },
             };
-            let kind = match &access {
-                UserAccess::PrepareRead => "prepare-read",
-                UserAccess::Write(HeldWrite::Prepare, _) => "prepare-write",
-                UserAccess::Write(HeldWrite::Bytes(_), _) => "write",
-                UserAccess::Write(HeldWrite::Source(_), _) => "write-from-source",
-            };
+            let kind = access_kind(&access);
             let target = carrick_core::mm::transaction::UserWriteTarget {
                 handle,
                 address,
@@ -1960,17 +1988,15 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                 // #2976: several owner refusals collapse to `Fault`; name the
                 // raw one, on the failure path only.
                 if matches!(error, NativeProcessError::Fault) {
-                    crate::native_diagnostic::emit(format_args!(
-                        "user-target-fault address={:#x}+{:#x} access={kind} raw={raw:?}",
-                        address.raw(),
-                        len.raw(),
-                    ));
+                    report_user_target_fault(address, len, kind, &raw);
                 }
                 error
             })
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {
+            // The host arm copies directly, under no editor.
+            let _ = turn;
             let (bytes, direction) = match &access {
                 UserAccess::PrepareRead => (None, carrick_guest_arch::Access::Read),
                 UserAccess::Write(HeldWrite::Bytes(bytes), _) => {
@@ -3355,6 +3381,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             address,
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
             UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
+            None,
         )
     }
     fn access_owned(
@@ -3363,8 +3390,9 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
         access: UserAccess<'_>,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
-        self.access_user_target(mm, address, len, access)
+        self.access_user_target(mm, address, len, access, turn)
     }
     fn copyout_fault(
         &self,
