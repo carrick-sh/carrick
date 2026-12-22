@@ -1221,6 +1221,119 @@ const fn cbnz(rt: u32, rel_words: i32) -> u32 {
     0xb500_0000 | (((rel_words as u32) & 0x7_ffff) << 5) | rt
 }
 
+/// The calls each round of [`ring_syscall_loop`] makes.
+const RING_CALLS_PER_ROUND: u64 = 2;
+
+/// `rounds` of getppid() and rt_sigprocmask(SIG_SETMASK, NULL, old, 8), then
+/// `exit_group`: 0 iff every call succeeded, 1 if getppid failed, 2 if
+/// rt_sigprocmask did. It branches only within itself. `ppid` is what
+/// getppid() must return.
+fn ring_syscall_loop(rounds: u16, ppid: u32) -> Vec<u32> {
+    const NR_RT_SIGPROCMASK: u16 = 135;
+    let mut code = Vec::new();
+    code.push(movz(19, rounds, 0)); // x19 = loop counter
+    code.extend(mov32(20, DATA_VA + 0x10)); // x20 = old_mask buffer
+    let loop_head = code.len();
+    code.push(movz(8, NR_GETPPID, 0));
+    code.push(A64_SVC_0);
+    code.push(sub_imm(0, 0, ppid));
+    let br_fail_getppid = code.len();
+    code.push(A64_NOP); // patched to cbnz x0, fail_getppid
+    code.push(movz(0, 2, 0)); // SIG_SETMASK
+    code.push(movz(1, 0, 0)); // set = NULL
+    code.push(mov(2, 20)); // oldset = DATA_VA + 0x10
+    code.push(movz(3, 8, 0)); // sigsetsize = 8
+    code.push(movz(8, NR_RT_SIGPROCMASK, 0));
+    code.push(A64_SVC_0);
+    let br_fail_sigprocmask = code.len();
+    code.push(A64_NOP); // patched to cbnz x0, fail_sigprocmask
+    code.push(sub_imm(19, 19, 1));
+    let rel = (loop_head as i32) - (code.len() as i32);
+    code.push(cbnz(19, rel));
+    code.push(movz(0, 0, 0));
+    exit_with_x0(&mut code);
+
+    let fail_getppid = code.len();
+    code.push(movz(0, 1, 0));
+    exit_with_x0(&mut code);
+
+    let fail_sigprocmask = code.len();
+    code.push(movz(0, 2, 0));
+    exit_with_x0(&mut code);
+
+    code[br_fail_getppid] = cbnz(0, (fail_getppid as i32) - (br_fail_getppid as i32));
+    code[br_fail_sigprocmask] = cbnz(0, (fail_sigprocmask as i32) - (br_fail_sigprocmask as i32));
+    code
+}
+
+/// One run of a [`ring_syscall_loop`] program.
+struct RingCallPoint {
+    rounds: u16,
+    dispatch: u64,
+    syscall_return: u64,
+    kernel_dispatched: u64,
+}
+
+/// Run `program` at three loop lengths. Each further ring call may enter the
+/// shared process runtime once, whichever thread makes it.
+fn ring_calls_enter_the_process_once(
+    path: &str,
+    program: impl Fn(u16) -> Vec<u32>,
+) -> Vec<RingCallPoint> {
+    use carrick_el1_abi::ProcessEntrySite;
+    use carrick_softcpu_aarch64_host::sample_el1_process_entries;
+
+    let points: Vec<_> = [64_u16, 256, 1024]
+        .into_iter()
+        .map(|rounds| {
+            let (run, _) = run(&build_elf(&program(rounds), &[]), path, None);
+            let entries = sample_el1_process_entries(&run.engine);
+            let point = RingCallPoint {
+                rounds,
+                dispatch: entries[ProcessEntrySite::Dispatch as usize],
+                syscall_return: entries[ProcessEntrySite::SyscallReturn as usize],
+                kernel_dispatched: run.reply_census.kernel_dispatched,
+            };
+            println!(
+                "{path} rounds={rounds} syscalls={} dispatch_entries={} syscall_return_entries={} irq_return_entries={} census={:?}",
+                u64::from(rounds) * RING_CALLS_PER_ROUND,
+                point.dispatch,
+                point.syscall_return,
+                entries[ProcessEntrySite::IrqReturn as usize],
+                run.reply_census
+            );
+            assert_eq!(run.exit_code, 0, "loop must exit cleanly");
+            assert_eq!(run.terminating_fault, None, "no fault during ring loop");
+            point
+        })
+        .collect();
+
+    let base = &points[0];
+    for point in &points[1..] {
+        let syscalls = u64::from(point.rounds - base.rounds) * RING_CALLS_PER_ROUND;
+        let dispatch_delta = point
+            .dispatch
+            .checked_sub(base.dispatch)
+            .expect("dispatch entries must not decrease");
+        let return_delta = point
+            .syscall_return
+            .checked_sub(base.syscall_return)
+            .expect("syscall-return entries must not decrease");
+        assert!(
+            dispatch_delta >= syscalls,
+            "IncompleteMeasurement: {dispatch_delta} more dispatch entries for {syscalls} more ring \
+             syscalls; the ARM census did not observe the served calls"
+        );
+        assert!(
+            dispatch_delta + return_delta <= syscalls,
+            "WorkBudgetExceeded: {} more process entries ({dispatch_delta} dispatch, {return_delta} \
+             syscall return) for {syscalls} more ring syscalls (budget {syscalls})",
+            dispatch_delta + return_delta
+        );
+    }
+    points
+}
+
 /// Hosted ARM64 soft-a64 twin of x86's
 /// `serial_host_native_root_ring_syscall_enters_the_process_once` (#3270):
 /// a syscall the production ARM EL1 ring serves, with no signal or terminal
@@ -1229,96 +1342,63 @@ const fn cbnz(rt: u32, rel_words: i32) -> u32 {
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_root_ring_syscall_enters_the_process_once() {
-    use carrick_el1_abi::ProcessEntrySite;
-    use carrick_softcpu_aarch64_host::sample_el1_process_entries;
-
-    const NR_RT_SIGPROCMASK: u16 = 135;
-    const SCALE_POINTS: [u16; 3] = [64, 256, 1024];
-    const SYSCALLS_PER_ROUND: u64 = 2;
-
     let _carrier_lock = lock_soft_carrier_test();
-    let mut points = Vec::with_capacity(SCALE_POINTS.len());
-
-    for rounds in SCALE_POINTS {
-        // Loop `rounds` times:
-        //   getppid() -> must return 0 (root init ppid; negative errno fails)
-        //   rt_sigprocmask(SIG_SETMASK=2, NULL, DATA_VA + 0x10, 8) -> must return 0
-        // Exit 0 iff every round succeeded, 1 if getppid failed, 2 if rt_sigprocmask failed.
-        let mut code = Vec::new();
-        code.push(movz(19, rounds, 0)); // x19 = loop counter
-        code.extend(mov32(20, DATA_VA + 0x10)); // x20 = old_mask buffer
-        let loop_head = code.len();
-        code.push(movz(8, NR_GETPPID, 0));
-        code.push(A64_SVC_0);
-        let br_fail_getppid = code.len();
-        code.push(A64_NOP); // patched to cbnz x0, fail_getppid
-        code.push(movz(0, 2, 0)); // SIG_SETMASK
-        code.push(movz(1, 0, 0)); // set = NULL
-        code.push(mov(2, 20)); // oldset = DATA_VA + 0x10
-        code.push(movz(3, 8, 0)); // sigsetsize = 8
-        code.push(movz(8, NR_RT_SIGPROCMASK, 0));
-        code.push(A64_SVC_0);
-        let br_fail_sigprocmask = code.len();
-        code.push(A64_NOP); // patched to cbnz x0, fail_sigprocmask
-        code.push(sub_imm(19, 19, 1));
-        let rel = (loop_head as i32) - (code.len() as i32);
-        code.push(cbnz(19, rel));
-        code.push(movz(0, 0, 0));
-        exit_with_x0(&mut code);
-
-        let fail_getppid = code.len();
-        code.push(movz(0, 1, 0));
-        exit_with_x0(&mut code);
-
-        let fail_sigprocmask = code.len();
-        code.push(movz(0, 2, 0));
-        exit_with_x0(&mut code);
-
-        code[br_fail_getppid] = cbnz(0, (fail_getppid as i32) - (br_fail_getppid as i32));
-        code[br_fail_sigprocmask] =
-            cbnz(0, (fail_sigprocmask as i32) - (br_fail_sigprocmask as i32));
-
-        let (run, _) = run(&build_elf(&code, &[]), "/ring-syscall-cost", None);
-        let entries = sample_el1_process_entries(&run.engine);
-        let dispatch = entries[ProcessEntrySite::Dispatch as usize];
-        let syscall_return = entries[ProcessEntrySite::SyscallReturn as usize];
-        let irq_return = entries[ProcessEntrySite::IrqReturn as usize];
-        println!(
-            "rounds={rounds} syscalls={} dispatch_entries={dispatch} syscall_return_entries={syscall_return} irq_return_entries={irq_return}",
-            u64::from(rounds) * SYSCALLS_PER_ROUND
-        );
-        assert_eq!(run.exit_code, 0, "loop must exit cleanly");
-        assert_eq!(run.terminating_fault, None, "no fault during ring loop");
-        assert_eq!(
-            run.reply_census.kernel_dispatched, 0,
-            "every call must stay in the EL1 ring"
-        );
+    for point in ring_calls_enter_the_process_once("/ring-syscall-cost", |rounds| {
+        ring_syscall_loop(rounds, 0)
+    }) {
+        let RingCallPoint {
+            rounds,
+            syscall_return,
+            kernel_dispatched,
+            ..
+        } = point;
+        assert_eq!(kernel_dispatched, 0, "every call must stay in the EL1 ring");
         assert_eq!(
             syscall_return, 0,
-            "WorkBudgetExceeded: {syscall_return} syscall-return process entries at {rounds} rounds;              a return that owes no signal or terminal work must not enter the process"
+            "WorkBudgetExceeded: {syscall_return} syscall-return process entries at {rounds} rounds; \
+             a return that owes no signal or terminal work must not enter the process"
         );
-        points.push((rounds, dispatch, syscall_return, irq_return));
     }
+}
 
-    let (base_rounds, base_dispatch, base_returns, _) = points[0];
-    for &(rounds, dispatch, returns, _) in &points[1..] {
-        let syscalls = u64::from(rounds - base_rounds) * SYSCALLS_PER_ROUND;
-        let dispatch_delta = dispatch
-            .checked_sub(base_dispatch)
-            .expect("dispatch entries must not decrease");
-        let return_delta = returns
-            .checked_sub(base_returns)
-            .expect("syscall-return entries must not decrease");
-        assert!(
-            dispatch_delta >= syscalls,
-            "IncompleteMeasurement: {dispatch_delta} more dispatch entries for {syscalls} more ring              syscalls; the ARM census did not observe the served calls"
-        );
-        assert!(
-            dispatch_delta + return_delta <= syscalls,
-            "WorkBudgetExceeded: {} more process entries ({dispatch_delta} dispatch, {return_delta}              syscall return) for {syscalls} more ring syscalls (budget {syscalls})",
-            dispatch_delta + return_delta
-        );
-    }
+/// #4340: a fork child has the root's budget. The ring owns the child, so the
+/// ring's answer completes each call. A return that crossed to the host would
+/// carry nothing for the host to publish and enter the process again.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_fork_child_ring_syscall_enters_the_process_once() {
+    const NR_CLONE: u16 = 220;
+    const NR_WAIT4: u16 = 260;
+    const SIGCHLD: u16 = 17;
+    const STATUS_OFFSET: u64 = 0x40;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    ring_calls_enter_the_process_once("/fork-child-ring-syscall-cost", |rounds| {
+        // clone(SIGCHLD, 0, 0, 0, 0): the child runs the loop, whose parent
+        // is the namespace's PID 1.
+        let mut code = vec![movz(0, SIGCHLD, 0)];
+        code.extend((1..5).map(|argument| movz(argument, 0, 0)));
+        code.push(movz(8, NR_CLONE, 0));
+        code.push(A64_SVC_0);
+        let child = ring_syscall_loop(rounds, 1);
+        code.push(cbnz(0, child.len() as i32 + 1));
+        code.extend(child);
+        // Parent: wait4(child, &status, 0, NULL), then exit with the child's
+        // status. A failed wait leaves the word 0xffff, which exits 255.
+        code.extend(mov32(9, DATA_VA + STATUS_OFFSET));
+        code.push(movz(10, 0xffff, 0));
+        code.push(str_imm(10, 9, 0));
+        code.push(mov(1, 9));
+        code.push(movz(2, 0, 0));
+        code.push(movz(3, 0, 0));
+        code.push(movz(8, NR_WAIT4, 0));
+        code.push(A64_SVC_0);
+        code.extend(mov32(9, DATA_VA + STATUS_OFFSET));
+        code.push(ldr(0, 9, 0));
+        code.push(lsr(0, 0, 8));
+        exit_with_x0(&mut code);
+        code
+    });
 }
 
 /// Host `SIGTERM` delivered through `kill(getpid(), SIGTERM)` interrupts a
