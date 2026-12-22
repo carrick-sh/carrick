@@ -992,7 +992,11 @@ fn timers_in_any_order<const ONE: bool>() {
             }
             assert_eq!(
                 next,
-                order.iter().filter(|t| **t > now).min().map(|t| Instant(*t)),
+                order
+                    .iter()
+                    .filter(|t| **t > now)
+                    .min()
+                    .map(|t| Instant(*t)),
                 "{order:?} at {now}"
             );
         }

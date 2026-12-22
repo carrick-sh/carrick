@@ -1079,7 +1079,10 @@ fn thread_joins_behind_a_dead_head<const ONE: bool>() {
     }
     let k = go!([w] w.kill(0));
     let me = w.me(1);
-    let (x, y) = (pin!(Watch::new(&**g, &me, 1)), pin!(Watch::new(&**never, &me, ())));
+    let (x, y) = (
+        pin!(Watch::new(&**g, &me, 1)),
+        pin!(Watch::new(&**never, &me, ())),
+    );
     assert_eq!(
         wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], FOREVER).unwrap(),
         0
