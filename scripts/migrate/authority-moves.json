@@ -686,8 +686,8 @@
     {
       "family": "personality_ref",
       "crate_name": "carrick-kernel",
-      "ceiling": 2792,
-      "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734. #3833 adds one test-only reference: the per-process POSIX timer exit witness names LinuxWaitStatus to drive the production exit_task commit; it retires with the lifecycle types' move under #3734.",
+      "ceiling": 2563,
+      "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734. #3833 adds one test-only reference: the per-process POSIX timer exit witness names LinuxWaitStatus to drive the production exit_task commit; it retires with the lifecycle types' move under #3734. #4307 adds two false matches (2561 to 2563): the loop variable nr in a dispatch/fs/tests.rs test shares its name with the personality's syscall-number module, and refers to nothing in it. They retire when the source census tells local bindings from paths, under #3734.",
       "issue": 1790
     },
     {
@@ -758,6 +758,13 @@
       "crate_name": "carrick-vmm-kvm",
       "ceiling": 15,
       "reason": "#4010: one production CPL0 pool witness body (tests/common/idle_peer_host_kick.rs), generic over ProductionCpl0Carrier, runs its KVM row in cpl0_initial_mm and its soft x86 row in cpl0_soft_pool through the shared try_run_prepared_cpl0_pool entry. The soft row needs a Linux dev-dependency on carrick-vmm-soft (14 to 15 personality_reach edges; carrick-vmm-kvm already dev-depends on carrick-runtime). Putting the row in carrick-vmm-soft instead would add a carrick-runtime edge there (5 to 6). No production dependency changes. It retires when the CPL0 carriers' shared pool witnesses move behind a neutral carrier test-support crate under the #3734 ratchets.",
+      "issue": 3734
+    },
+    {
+      "family": "personality_ref",
+      "crate_name": "carrick-softcpu-aarch64-host",
+      "ceiling": 24,
+      "reason": "#4307: one more test-only reference (23 to 24) in tests/soft_zone.rs. The #4127 odd-window edge rows now run a root that stays on its ring record, so the row must raise a host SIGTERM that no kick announces; carrick_signal_linux::publish_process_signal queues one without kicking the carrier, as this crate's runner tests do. It retires with the crate's other carrick_signal_linux references when signal delivery moves behind the neutral seam under #3734.",
       "issue": 3734
     }
   ]
