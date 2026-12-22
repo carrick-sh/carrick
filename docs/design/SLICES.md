@@ -6,15 +6,36 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 
 ## Rules for every piece
 
-- Branch from `next`. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
+- **A pull request starts from `next`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
 - **Clean room:** never read Linux, glibc, QEMU or other copyleft source.
 - **Each test is seen to fail first.** Break the code once on purpose and say so in the pull request.
 - **Traits have no default answers,** and a test double fails on a call it didn't expect.
 - **Guest crates are `no_std` with no writable statics,** except the CPU leaves and the kernel binary. Neutral crates have no `cfg` for a CPU or a host.
 - **Releasing takes the token.** Nothing that holds a place in a gate or a lock is released by `Drop` (D3, RANK).
 - **To bring code from `main` or a spike:** first commit copies the files as they are, second commit changes them. Name the source commit.
-- **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the ten rules (D3).
+- **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the rules of D3.
 - **The interface has one keeper, builder C.** If a signature is wrong, open a pull request that changes both sides. Don't work round it.
+- **Run `scripts/lint.sh` before you push.** It's what CI runs. If a lint is wrong about a line, write `#[expect(.., reason = "..")]`. If it's often wrong, say so, and it goes.
+
+**What slice 0 taught us**
+
+1. **A test counts its own rounds, on each CPU,** and the runner compares them with what it asked for. A guest that halted at once with 0 used to pass every test.
+2. **Any later failure is the result.** The first CPU said "done", the second had crashed, and the test was green.
+3. **There is one runner.** A second copy misses the fixes to the first.
+4. **A green check names the tests that ran.** "13 tests passed" were 13 others.
+5. **A result from an emulator says how many CPUs really started.** Ours said 4 and meant 1.
+6. **A race needs real parallelism.** One mistake was never caught on a single host thread, and another needed four CPUs. Say how many you had.
+7. **A control breaks the thing on purpose and must fail.** Say where that works: a nested hypervisor flushes by itself, and hides the mistake.
+8. **Take each fix out again and watch its test fail.** A reviewer did, and three fixes had no test.
+9. **A claim about a manual names the page.** A claim about a measurement names the run. Several comments about Apple's hypervisor were guesses.
+10. **What safe code can do counts,** `mem::forget` included. A leaked CPU could end the embedder's process.
+11. **A duty of the caller is written where the caller looks:** in the trait, or better in a type. A merge dropped the sentence "never two at a time", and two CPUs lost a kernel stack.
+12. **Look at what every call returns.** A signal can be refused when a queue is full, and then the kick is gone.
+13. **Every wait in a runner ends,** and names who didn't come back.
+14. **Measure what you do to others.** Our real-time threads were punctual, and made another program's sleep 3.7 ms late.
+15. **Read the workflow file after a merge.** One merge dropped the arm64 checks.
+16. **Tests that pin CPUs or share the process take one lock.**
+17. **Compile an interface before you hand it out,** with stubs, for every target. Seven signatures of slice 1 read well and couldn't be built.
 
 **Prototype code**
 
@@ -39,7 +60,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 
 ## 0.1 The first pull request: the interface (C)
 
-The smallest thing that everything depends on, almost all of it signatures. **Written, and in review** on `slice0/0.1-interface`. Where it differs from this text, the code wins.
+The smallest thing that everything depends on, almost all of it signatures. **It has landed,** and so has everything else in this slice but 0.8 (#4418). Where the code differs from this text, the code wins.
 
 **Files**
 
@@ -121,15 +142,15 @@ impl Roster {
     pub fn all_left(&self, s: Sealed);
 }
 impl KernelFile {
-    pub fn parse(elf: &[u8]) -> Result<KernelFile, BadKernel>;  // reads the note: protocol, machine, personalities, first registers
+    pub fn parse(elf: &[u8], machine: u32) -> Result<KernelFile, BadKernel>;  // reads the note: protocol, machine, personalities, first registers
     pub fn load(&self, ram: &GuestRam, record: BootRecord) -> Result<EntryState, BadKernel>;
 }
 pub fn run_cpu<B: Backend>(vm: Arc<B>, roster: Arc<Roster>, seat: Seat, entry: &EntryState, on_stop: &dyn Fn(CpuId, Stop) -> Next);
 ```
 
-RAM is one mapping, aligned to 2 MiB, that a forked child doesn't inherit. It starts at 4 GiB. The image area follows it. The loader places the kernel, the slot table, the trace rings and the crash records, in that order, and `free_base` comes after them.
+RAM is one mapping, aligned to 2 MiB, that a forked child doesn't inherit. It starts at 4 GiB. The image area follows it. The loader places the kernel and the boot record. The slot table, the trace rings and the crash records come with 1.3a.
 
-*Tests:* `run_needs_every_cpu_bound`, `one_failed_bind_stops_all`, `ram_refuses_a_range_past_its_end`, `a_forked_child_has_no_guest_ram`, `another_protocol_is_refused_with_both_numbers`, `a_crash_record_is_read_after_the_halt`.
+*Tests:* `run_needs_every_cpu_bound`, `one_failed_bind_stops_all`, `ram_refuses_a_range_past_its_end`, `a_forked_child_has_no_guest_ram`, `another_protocol_is_refused_with_both_numbers`.
 
 ## 0.3 `carrick-kvm` (A)
 
@@ -229,86 +250,874 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 
 # Slice 1: hello
 
-`hello` prints and exits, beside a toy program, on KVM and on the m4. Seven people. **1.1 to 1.6 share no files.**
+`hello` prints and exits, beside a toy program of another kind, on KVM and on the m4. **At most four builders work at a time.**
 
-**Faked in this slice:** the program arrives as bytes in the launch. Every page is mapped up front, and a page fault ends the program. There are no time slices. Standard input is empty.
+**Faked in this slice:** the program arrives as bytes in the launch. Every page is mapped up front, and a page fault ends the program. There are no time slices. Nobody reads standard input: no program has one.
 
-## 1.1 `carrick-mem`
+## The order
 
-*Files:* `ref_`, `frames`, `stacks`, `tables`, `space`, `transfer`. *Depends on:* sync, arch, wire. *Detail:* `core.md` 2.3, 2.4 and 6.
+**A pull request starts from `next`, and never from another pull request.** So a piece starts only when everything in its "needs" column has landed.
+
+| Piece | What | Needs landed first |
+|---|---|---|
+| **1.0a** | Typed bytes, and one ELF reader (#4430) | nothing |
+| **1.0b** | The signatures that several pieces share, in both CPU layers too | #4418 |
+| **1.0c** | No findings, and each CPU's own stacks measured | 1.0a, 1.0b |
+| **1.1a** | The fake CPU: the machine, and `Fake` | 1.0b |
+| **1.1b** | `carrick-mem`: heap, frames, stacks, `Ref`, collections, an empty space | 1.0a, 1.1a |
+| **1.1c** | The fake CPU: page tables and user programs | 1.1a |
+| **1.1d** | The fake CPU: kernel threads | 1.1a |
+| **1.1e** | `carrick-mem`: page tables, mappings, user copies | 1.1b, 1.1c |
+| **1.2a** | The kernel's threads: boot, scheduler, processes, idle check, panics | 1.0c, 1.1b, 1.1d, 1.3d |
+| **1.2b** | Its programs: user mode, the toy, and both real machines | 1.1e, 1.2a, 1.3e, 1.6a |
+| **1.3a** | The wire's slots and ring, and their model | 1.0a; its second half 1.0b |
+| **1.3b** | Requests and streams | 1.1e, 1.3a, 1.3d |
+| **1.3c** | The control thread and jobs | 1.2a, 1.3b |
+| **1.3d** | The kernel's ground: what 1.2a and 1.3b both stand on | 1.0b |
+| **1.3e** | The loader's places, wrecks, and what a machine can refuse | 1.0c |
+| **1.4** | `carrick`, the host library | 1.3a, 1.3e |
+| **1.5a** | Linux's numbers, typed (#4427) | nothing |
+| **1.5b** | The Linux personality and the kernel files | 1.2b, 1.3b, 1.5d |
+| **1.5c** | The launch's payload, and which programs Linux runs | 1.0a, 1.5a |
+| **1.5d** | Linux's door, its registers, and loading a program | 1.1e, 1.5c |
+| **1.6a** | Test programs, and what real Linux says (#4428) | nothing |
+| **1.6b** | The ladder on carrick, and the speed runs | 1.3c, 1.4, 1.5b, 1.6a |
+| **1.7a** | The x86-64 soft engine: the import, with its seven fixes | 1.0c |
+| **1.7b** | The same, as a machine like the others | 1.3e, 1.7a |
+| **1.7c** | The same, clean | 1.7b |
+
+| Step | **A**, the host side | **B**, memory and streams | **C**, keeper of the interface | **D** |
+|---|---|---|---|---|
+| **1** | 1.6a | reviews | 1.0b | 1.0a, 1.5a |
+| **2** | 1.3a | 1.1a | 1.3d, 1.0c | 1.5c |
+| **3** | 1.1d | 1.1b | 1.0c goes on | 1.1c |
+| **4** | 1.3e | 1.1e | 1.2a | 1.7a |
+| **5** | 1.4 | 1.3b | 1.2b | 1.5d |
+| **6** | 1.4 goes on | 1.3c | 1.5b | 1.7a goes on |
+| **7** | 1.6b | – | – | 1.7b, then 1.7c |
+
+A step is only an order. Whoever is done takes the next piece whose needs have landed.
+
+**The longest chain** is 1.0b → 1.1a, and then several branches of the same length, such as 1.1b → 1.2a → 1.2b → 1.5b for programs, and 1.1b → 1.1e → 1.3b → 1.3c for output. All end in 1.6b, seven pieces in. 1.0c is no longer in front of memory: it has nothing to fix in `carrick-mem` or `carrick-kernel`. On these branches only 1.2a waits for it, two steps later. And four things now go beside the chain instead of inside it: half of the fake CPU (1.1c, 1.1d), half of memory (1.1e, beside 1.2a), the kernel's ground (1.3d), and the loading half of Linux (1.5d, beside 1.2b). Review 1.0b and 1.1a first, because everything hangs on them. If somebody drops out, 1.7 pauses, because a soft CPU never holds up a slice.
+
+**Files nobody shares.** Two pieces that can be in progress together never edit the same file. The exceptions are a line each in the root `Cargo.toml`, `Cargo.lock`, `carrick-wire/src/lib.rs`, `layers.rs` and `scripts/lint.sh`. Where 1.0c and 1.1a need each other's line, whoever lands second adds it. **A mistake in a crate that another builder owns** gets a pull request of its own, from that builder.
+
+## What several pieces rely on
+
+- **Kernel tests live in `carrick-ladder/tests/`,** one file for each piece. The fake CPU is there. A unit test inside `carrick-kernel` can't use it, because the compiler would see two copies of the crate.
+- **Two machines for hosted tests.** `Fake` has a real lock for each gate, so a missing lock shows. `Real<FakeCpu>` runs the kernel's own scheduler. Memory and streams use the first, threads and everything above use the second. Each test runs through `alone`, in a process of its own.
+- **The signatures below have been compiled** against stubs: hosted, and for both bare targets, where a kernel file links with each real CPU layer. If one still won't fit, it goes to builder C, and not round it.
+- **A checked build** has debug assertions: hosted tests, and the ladder's `kernel-test`, built with `--profile checked`. Timed runs use `--release`.
+- **A body that a later slice writes** stays `todo!("slice 3")`, under `#[expect(clippy::todo, reason = "slice 3: exec")]`. Then the crate denies `todo` when its piece lands, and the exceptions have names.
+- **A piece lands** with its tests named here, each seen to fail first, `scripts/lint.sh` clean, and `checks` and `mac-m4` green.
+
+## 1.0 What the others stand on
+
+### 1.0a Typed bytes, and one ELF reader (D)
+
+*Files:* `carrick-wire/src/{bytes,num,racy,boot,command}.rs`; the new crate `carrick-elf`; `carrick-machine/src/loader.rs`; the tests that build an ELF file by hand, in `carrick-machine/tests/loader.rs`, `carrick-bare/src/host.rs` and `carrick-bare/tests/host.rs`. *Rule:* BYTES (D3), which also says why it isn't the `zerocopy` crate.
 
 ```rust
-impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // already zeroed
-impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
-impl<S: Sys> Space<S>  { pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>; }   // plus map, unmap and Transfer (D4.5)
+// carrick-wire/src/bytes.rs
+pub unsafe trait Record: Copy + 'static {}                   // u8 to u64, arrays of records, and what `record!` makes
+macro_rules! record { .. }                                   // `record! { pub struct Offset(pub u64); }` or `record! { pub struct Header { pub kind: u16, .. } }`
+pub fn bytes_of<T: Record>(record: &T) -> &[u8];
+pub struct Cursor<'a> { all: &'a [u8], at: usize }           // `Copy`: a copy is a second look from the same place
+impl<'a> Cursor<'a> {
+    pub const fn new(all: &'a [u8]) -> Cursor<'a>;               pub fn starting(all: &'a [u8], at: usize) -> Option<Cursor<'a>>;
+    pub fn take<T: Record>(&mut self) -> Option<T>;              pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]>;
+    pub fn text(&mut self) -> Option<&'a CStr>;                  pub fn align(&mut self, n: usize) -> Option<()>;
+    pub fn is_empty(&self) -> bool;                              pub fn rest(self) -> &'a [u8];
+}
+pub struct Writer<'a> { into: &'a mut [u8], at: usize }
+impl<'a> Writer<'a> {
+    pub fn new(into: &'a mut [u8]) -> Writer<'a>;                pub fn put<T: Record>(&mut self, record: &T) -> Option<()>;
+    pub fn bytes(&mut self, piece: &[u8]) -> Option<()>;         pub fn text(&mut self, text: &CStr) -> Option<()>;
+    pub fn len(&self) -> usize;                                  pub fn is_empty(&self) -> bool;
+}
+// racy.rs, beside what is there. A record is copied out before anybody looks at it
+impl<'a> Racy<'a> {
+    pub fn read<T: Record>(&self, at: usize) -> Option<T>;       pub fn write<T: Record>(&self, at: usize, record: &T) -> Option<()>;
+    pub fn part(&self, at: usize, len: usize) -> Option<Racy<'a>>;
+}
+// num.rs. An assertion says that `usize` has 64 bits
+pub const fn index(n: u64) -> usize;   pub const fn low_half(n: u64) -> u32;   pub const fn low_byte(n: u64) -> u8;
+
+// carrick-elf. It depends on carrick-wire alone, and belongs to no personality
+record! { pub struct FileOffset(pub u64);  pub struct Address(pub u64);  pub struct Machine(pub u16);  /* FileKind, SegmentKind, SegmentFlags */ }
+record! { pub struct FileHeader { .. }  pub struct Segment { .. } }       // 64 and 56 bytes, every field with its type
+pub enum BadElf { TooShort, NotElf64, AnotherMachine(Machine), BadSegments }
+impl<'a> Elf<'a> {
+    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Elf<'a>, BadElf>;   pub fn header(&self) -> &FileHeader;
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + use<'a>;        pub fn contents(&self, of: &Segment) -> Option<&'a [u8]>;
+    pub fn notes(&self, of: &Segment) -> Option<Notes<'a>>;                   // yields Note { owner, kind, contents }
+}
 ```
 
-`Stacks::take` and `give` are here too, over `Arch::map_stack`. A dead thread's stack comes back at a drain point and is used again.
+- **`carrick-elf` says what is in a file, and not whether that's any good.** The loader wants a note and physical addresses. Linux wants a fixed, static program whose parts don't overlap. Each keeps its own rules.
+- **`Backend::ELF_MACHINE: u32` becomes `const MACHINE: carrick_elf::Machine`.**
+- `BootRecord`, `KernelNote`, `RegisterValue`, `Command` and `NoteHeader` are made with `record!`. `PersonalityName`, `JobId` and `Offer` are records too.
+- A test that needs a damaged file writes typed headers with `Writer`, and damages one field.
 
-Hand frames out densely, and zero each one first: it may hold somebody else's data. Table pages are freed only with the space. `resolve` returns a fault. A page map keeps 8 bytes for each page, checked by an assertion, because every fork copies them (D4.5). A `Shootdown` dropped in a product build is finished at a drain point, by a private path.
+*Tests:* `a_record_with_a_gap_doesnt_build` and `a_bool_is_no_record` (doc tests), `a_cursor_never_passes_the_end`, `what_doesnt_fit_doesnt_move_it`, `a_record_goes_out_and_comes_back`, `a_header_that_changes_while_we_read_it` (two threads on one `Racy`: what was checked is what is used), `a_file_damaged_anywhere_never_panics` (every byte of the headers, on both of our programs and a real one), `notes_are_padded_to_four`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `unmap_beside_a_copy`, `a_dropped_shootdown_is_caught`, `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `stacks_are_reused`.
+### 1.0b The shared signatures (C)
 
-## 1.2 The kernel's threads
-
-*Files in `carrick-kernel`:* `thread`, `sched`, `process`, `idle`, `audit`, `trace`. *Detail:* `core.md` 3.8, 7.1, 7.2 and 9.
+*Files:* `carrick-wire/src/{stop,ticks,record}.rs`, `carrick-sync`, `carrick-arch/src/lib.rs`, both CPU leaves, `carrick-mem/src/{lib,frames,space}.rs`, `carrick-kernel/src/sched.rs` for `count`, `carrick-ladder` and `carrick-bare/guest` where they name what changes, and `layers.rs`. Bodies only where a line will do.
 
 ```rust
-pub fn run<S: Sys>(record: &'static BootRecord, cpu: CpuId, kinds: fn(&mut Kinds<S>, &mut At<Top>) -> Result<(), NoMemory>) -> !;
-impl<S: Sys> Kernel<S> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch<S>) -> Result<Ref<Process<S>>, StartError>; }
-impl<S: Sys> Thread<S> { pub fn post<H: Level>(&self, at: &mut At<H>, bit: Alert); }
+// carrick-wire/src/stop.rs. The one place where guest code stops on purpose. The only `panic!` is in `stop`
+#[track_caller] pub fn stop(law: &'static str) -> !;
+#[track_caller] pub fn check(holds: bool, law: &'static str);
+#[track_caller] pub fn must<T>(there: Option<T>, law: &'static str) -> T;
+// ticks.rs
+pub struct Ticks(pub u64);                    // from carrick-arch, which re-exports it. `carrick-sync`'s `Instant` goes
+// record.rs. The padding of a `TraceRing` becomes `counts: [AtomicU64; Count::ALL]`. The order is part of the layout
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush,
+                 FrameOut, FrameBack, ObjectMade, ObjectEnded, StackOut, StackBack }
+// carrick-mem
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); }
+impl<S: Sys> Memory<S> { pub unsafe fn new(free: Range<Gpa>) -> Memory<S>; }   // it was the whole boot record
+// carrick-arch, now that both CPU layers have landed
+pub struct Pages(pub usize);                  // in `VaRange` and `NewMapping`
+impl KernelStack { pub const UNUSED: u64; }   // what a stack is filled with before its first use
+fn stack_at(place: usize) -> NonNull<u8>;     // in `Arch`: where `map_stack` puts that place. Only a sum, so it's good for a stack in use
 ```
 
-Build `Members` with its whole phase table, though each process has one thread for now.
+`carrick-sync` may depend on `carrick-wire` from now on. Its own `check` goes. `layers_catches_each_mistake` uses that very pair as its example, so it needs another one: `carrick-wire` using `carrick-sync`.
 
-- **The idle check** runs `Word::check` on every thread, `Gate::check` on the nodes of every stream and report, and each process's `audit`. It adds up `enrolled` over all CPUs. If that isn't the number of nodes it checked, it says so.
-- **`trace`** writes to this CPU's `TraceRing`. Interrupt handlers don't trace. The panic handler fills the crash record's text and halts.
+`FrameOut` counts what a `Counted` or an `Array` holds. The heap's own pages, and what is kept for ever, aren't counted.
 
-*Tests:* `a_token_aimed_at_the_idle_gap` (a million times, two CPUs), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`.
+*Tests:* `a_broken_law_stops_with_its_name`.
 
-## 1.3 The kernel's requests and streams
+### 1.0c No findings, and each CPU's own stacks (C)
 
-*Files in `carrick-kernel`:* `host`, `stream`, `control`, `drain`. *Interface:* D4.8. *Detail:* `host.md` 2.3 to 2.5.
+**The lints.** This is the whole of the new part of `Cargo.toml`:
+
+```toml
+# DESIGN.md 3.1 says what each is for. CI turns every warning into an error.
+[workspace.lints.clippy]
+# A crate denies this once its piece has landed.
+todo = "warn"
+# `clippy.toml` lists the types. `scripts/lint.sh` turns it on for the crates that may not use them.
+disallowed_types = "allow"
+# Bytes. `clippy.toml` has the functions that go with these.
+little_endian_bytes = "warn"
+host_endian_bytes = "warn"
+big_endian_bytes = "warn"
+indexing_slicing = "warn"
+# Numbers.
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+# Stops, cases and results.
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+# Unsafe code, and values that must be spent.
+undocumented_unsafe_blocks = "warn"
+mem_forget = "warn"
+# Bools that change places.
+fn_params_excessive_bools = "warn"
+# Hiding a finding.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+ignore_without_reason = "warn"
+
+# A number that wraps stops the program, in the product too.
+[profile.release]
+overflow-checks = true
+
+# The ladder's own kernel: as fast as the product, and it stops when something that must be spent is dropped.
+[profile.checked]
+inherits = "release"
+debug-assertions = true
+```
+
+`clippy.toml` keeps its nine types, and gets this:
+
+```toml
+# Guest code only. The lint counts before the optimizer runs, so it says more than the program uses.
+stack-size-threshold = 2048
+# Two bools side by side can change places unnoticed. An enum can't.
+max-fn-params-bools = 0
+# Nobody outside this workspace uses these crates yet.
+avoid-breaking-exported-api = false
+
+disallowed-methods = [
+    { path = "core::slice::from_raw_parts", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "core::slice::from_raw_parts_mut", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "core::mem::transmute", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "core::mem::transmute_copy", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "core::ptr::read_unaligned", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "core::ptr::write_unaligned", reason = "bytes become numbers, or numbers bytes, only in carrick_wire::bytes" },
+    { path = "std::thread::sleep", reason = "a pause isn't an order of events: wait for the event itself" },
+    { path = "std::env::set_current_dir", reason = "it belongs to the embedder's whole process" },
+    { path = "std::env::set_var", reason = "it belongs to the embedder's whole process" },
+    { path = "std::env::remove_var", reason = "it belongs to the embedder's whole process" },
+]
+
+# At the end of `disallowed-types`: shared state goes behind a lock or a gate.
+    { path = "core::sync::atomic::AtomicBool", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU8", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU16", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU32", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU64", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicUsize", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI32", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI64", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicIsize", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicPtr", reason = "use a lock or a gate, or name the partner" },
+```
+
+And `scripts/lint.sh`, which CI runs in place of its clippy lines:
+
+```sh
+#!/bin/sh
+# Every lint that a pull request must pass. CI runs this file too. DESIGN.md 3.1 has the reasons.
+set -eu
+cd "$(dirname "$0")/.."
+all="-D warnings -A clippy::todo"
+# Tests may stop, cast, index and throw away as they like. The other rules hold for them too, BYTES above all.
+tests="$all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy::mem_forget
+    -A clippy::indexing_slicing -A clippy::cast_possible_truncation -A clippy::cast_possible_wrap
+    -A clippy::cast_sign_loss -A clippy::fn_params_excessive_bools"
+# In guest code, `carrick_wire::stop` is the only way to stop.
+guest="$all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W clippy::unimplemented
+    -W clippy::large_stack_frames"
+# Here every number may have come from a program or from the guest.
+door="-W clippy::arithmetic_side_effects"
+
+cargo clippy --locked --workspace --all-targets -- $tests
+cargo clippy --locked --workspace --lib --bins --exclude carrick-ladder --exclude carrick-bare --exclude carrick-model \
+    --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
+# The Mac's adapter is empty anywhere else.
+cargo clippy --locked --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all
+for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat carrick-cpu-arm64"; do
+    set -- $cpu
+    cargo clippy --locked --target "$1" -p carrick-bare -- $tests
+    cargo clippy --locked --no-deps --target "$1" -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -- $guest
+    # A CPU's own tables are indexed by what the CPU says.
+    cargo clippy --locked --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
+    # 1.1b adds:  -p carrick-mem -- $guest -W clippy::disallowed_types     and 1.3d adds carrick-kernel to it.
+    cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
+    # 1.5b adds carrick-guest-linux to that line.
+done
+# 1.4 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
+#            -W clippy::print_stdout -W clippy::print_stderr
+```
+
+**Exempt, and why:**
+
+| Who | From what | Why |
+|---|---|---|
+| Tests, `carrick-ladder`, `carrick-bare`, `carrick-model` | what `tests` lists | A test that stops has said what it had to say |
+| `carrick-machine`, `-kvm`, `-hvf` | the guest's list | `expect` on a lock that a panic has poisoned is right there |
+| `carrick-wire`, `-sync`, `-arch`, the CPU leaves | `disallowed_types` | Their job is atomics |
+| `ref_` and `frames` in `carrick-mem`, `sched` and `host` in `carrick-kernel` | the same, with one `#![expect]` at the top of each file | A count, the word that says the kernel is there, and who owns a slot. The reason names the partner |
+| `bytes` and `racy` in `carrick-wire` | the four lints for bytes, the same way | They are the mechanism |
+| The CPU leaves | `indexing_slicing` | Page tables and vectors are the CPU's own. Their machine code as bytes is an `#[expect]` at each place |
+| `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `main` |
+
+- **Clippy sees only what it compiles.** The CPU leaves, the Mac's adapter and the guests are empty on the host, so each is linted for its real target.
+- **CI's file:** only the director can push a change to `.github/workflows/`. Send the text with the pull request. From then on the lists change in `scripts/lint.sh`, which anybody can.
+- **What is left to fix,** besides today's findings: `name` in `carrick-cpu-model` and `carrick-kvm` (a `[u32; 3]` from a `Cursor`), the halt code in `carrick-kvm/src/cpu.rs`, and `affinity` in the arm64 leaf, which is a number and wants shifts.
+
+**It leaves `carrick-mem` and `carrick-kernel` alone.** They have no findings today, and 1.1b and 1.3d are at work there. Each of those adds its crate's line to `lint.sh`.
+
+**And each CPU's own stacks:**
 
 ```rust
-impl<S: Sys> Stream<S> { pub fn write<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, from: &mut Transfer<'_, S>, until: Until) -> Result<usize, StreamEnd>; }
-pub(crate) fn drain<S: Sys>(cpu: &ThisCpu<S>, at: &mut At<Drain>);   // replies, granted objects, dead objects, doorbell; until all are empty
+// carrick-arch
+pub struct StackUse { pub deepest: usize, pub len: usize }
+fn own_stack_use() -> StackUse;               // in `Arch`: the fullest of this CPU's own stacks
 ```
 
-A stream takes `at` and `me`, never the whole `Cx`, because the transfer already borrows `cx.space`.
+The leaves fill their start and trap stacks with `UNUSED` at boot. x86-64's trap stack has 8 KiB and must keep 2 of them. Its leaf also checks at boot that RAM and images end below 512 GiB, as arm64's does.
 
-The control thread takes commands and never waits for a file. A program loads itself on its own first thread. The outbox is a ring in RAM, and only `ring` decides whether to exit.
+**`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it.
 
-*Tests:* `one_exit_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `the_exit_report_follows_closed`, `a_stuck_load_can_be_killed`, `an_object_runs_before_its_cpu_idles`.
+*Tests:* `every_habit_is_caught`: one file with an example of each habit, linted with the same flags, gives exactly the findings it should. A lint whose name is misspelled finds nothing and looks the same as a clean tree. `a_leafs_own_stacks_are_measured` (a new row of `carrick-bare`, on both CPUs).
 
-## 1.4 `carrick`, the host library
+## 1.1 Memory (B, with A and D)
 
-*Files:* `api`, `link`, `reactor`, `stdio`. *Depends on:* `carrick-machine`, `carrick-wire`, the backends. *Interface:* D4.9, and `Bell`. *Detail:* `host.md` 1.4 and 2.4. The CPU's thread copies a slot once, parses the copy, and queues it. It never does I/O.
+### 1.1a, 1.1c and 1.1d The fake CPU
 
-*Tests:* `each_slot_is_answered_once`, `a_dropped_reply_is_an_error`, `a_malformed_slot_stops_the_machine`, `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `the_library_changes_nothing` (handlers, masks, limits, descriptors, threads, and 1,000 child processes started meanwhile).
+It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are all `todo!()`. **Three pieces, so that memory can start after the first.** 1.1a writes the whole `impl Arch for FakeCpu`. Where a body isn't its own, that is one line which calls a function in another file, and the function is `todo!()`. So 1.1c and 1.1d each have files of their own.
+
+| Piece | Files | Brings | Tests |
+|---|---|---|---|
+| **1.1a** (B) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake` whole, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
+| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
+| **1.1d** (A) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt` | `two_cpus_switch_threads`, `a_stack_lives_twice` |
+
+```rust
+// alone.rs. A process for each test. 1.6b uses it too
+pub fn alone(name: &str, test: impl FnOnce());                        // runs `test` in a child of this process, and passes if the child does
+pub fn stops(name: &str, why: &str, test: impl FnOnce());             // passes only if the child stops, with `why` in its last words
+// fake_cpu
+pub struct Setup { pub cpus: u32, pub ram: u64, pub drain: fn(&mut At<'_, Drain>) }
+pub fn own_errands(at: &mut At<'_, Drain>);                           // what `drain` is without a kernel. With one: `carrick_kernel::drain_here::<Fake>`
+impl Fake { pub fn run(setup: Setup, cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync) -> &'static Machine; }
+impl Machine { pub fn counts(&self) -> [u64; Count::ALL];  pub fn ram(&self) -> &GuestRam; }
+impl FakeCpu { pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> (HaltCode, &'static BootRecord); }   // as a CPU leaf does
+pub struct FakeSeat { cpu: AtomicU32, queued: AtomicBool }            // all atomic, because a thread may be gone while `queue` still has the reference
+pub enum Step { Call([u64; 3]), Load(u64), Store(u64, u64), Repeat { back: u64, times: u64 }, Until { back: u64, n: u64 } }
+impl Step { pub const fn words(self) -> [u64; 3];  pub const fn read(words: [u64; 3]) -> Option<Step>; }
+pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u64 }
+```
+
+**One machine for each process.** The kernel hands out `&'static` references into its memory. So the machine is never freed, its host threads never end, and a kernel that stops ends the process. In a process of its own, none of that can hurt another test, and two tests can't see each other's counts. This is what the models do already, and the ladder will. *Miri can't start processes:* there `alone` runs the test itself, and we ask for one test at a time.
+
+**What belongs to a CPU is in the machine's record of that CPU:** its `CpuHead`, drain list, clock, counts and translations. A host thread knows only which CPU it has now. So everything follows the CPU, whoever runs on it.
+
+| | `Fake`, for memory and streams | `Real<FakeCpu>`, for the kernel |
+|---|---|---|
+| Started by | `Fake::run` | `FakeCpu::boot` |
+| Threads | One for each CPU, for ever. When it sleeps, its CPU is idle | The kernel's own, on kernel stacks |
+| Locks | A real one for each gate, so a missing one shows | The kernel's one lock |
+| `switch_away` | Calls `drain`, parks, and until `queued` is set it idles, clears `pending` and calls `drain` again | The kernel's |
+| `queue` | Reads the seat's CPU *first*, then sets `queued`, then wakes that CPU. After that it doesn't touch the seat | The kernel's |
+
+- **RAM is a `GuestRam`,** 2 MiB blocks from 4 GiB on. So a test's host side uses the same code as the real one. `window` is a sum. Page tables are real four-level ones in there: bit 0 says that there is something, bit 1 a table, bit 2 may write, bit 3 may run, and the frame's number starts at bit 12.
+- **A CPU has a cache of translations,** which only a flush that was waited for empties. Without that, a missing flush would never show.
+- **A kernel stack is a host thread that never ends.** `switch` gives the CPU to the other one and parks this one. When `prepare_stack` gets a stack for the second time, its host thread is still parked in its last `switch`, and starts the new life from there. So its host stack grows a little with each life. Give it 64 MiB of address space, and stop with a clear word before it runs out.
+- **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to.
+- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. `enter_user` looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
+- **`copy_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
+
+### 1.1b and 1.1e `carrick-mem`
+
+**1.1b:** `ref_`, `heap` (new), `frames`, `stacks`, `collections`, `Memory` whole, and of `space` only `new`, `activate`, `deactivate` and `last`. An empty space is all that a kernel thread needs, so 1.2a can start from there. **1.1e:** `tables`, `transfer`, and the rest of `space`. The tests about spaces, transfers, shootdowns and unmapping are 1.1e's, and the others 1.1b's. *Detail:* D4.5, which has every signature, and `core.md` 2.3, 2.4 and 6. Where they differ, D4.5 wins.
+
+- **The heap** is seven lists of pieces, 64 to 4,096 bytes, each under `HeapL`. `Pool` keeps two function pointers to it and a counter. No list is lock-free, so there's no ABA problem. An object larger than a page doesn't build.
+- **The frame table** is one `AtomicU32` for each frame of `free`, at its start. Only `Counted` uses it.
+- **Dead things** put `{ errand, first frame, size }` into their own first bytes and go on the drain list. An object has its errand in front of it.
+- **Runs of frames.** `Array`, `Bytes` and `keep_zeroed` use `take_run` once they pass a page: 2ⁿ neighbours, aligned to their own size, at most 512, else `NoMemory`. Single frames come out densely. All are zeroed first, outside the lock.
+- **A page map** is made of `PageSlot`s, 8 bytes each. An assertion says so, because every fork copies them. `Tables::fill` takes one while its map is locked.
+- **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level without a spinlock. `restrict` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
+- **`Memory::check`:** each of the heap's lists adds up, every frame is free or out, and no stack was used past 12 KiB. It asks `Arch::stack_at` for every place below the next unused one, in use or not. A spare stack is linked through its *last* bytes, which every use writes anyway, so the link never hides the mark.
+- **`resolve` returns `Fault`.** Every page is mapped up front.
+- **It counts** frames, objects, stacks and flushes through `Sys::count`.
+
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+
+*Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
+
+## 1.2a and 1.2b Threads and processes (C)
+
+**1.2a, with no program in user mode:** everything below but the toy, `kernel-test` and what a thread does between `load` and its end. Its programs are a test personality's that never leaves `load`: there it has a `Cx`, waits, and hands on a token. So all of the scheduler, `launch`, `closed`, the phases, the idle check and panics are tested on the fake CPU, and no user memory is needed. I built such a test against the stubs.
+
+**1.2b, programs:** the loop around `enter_user`, faults and attentions (all in `thread.rs`), then the toy, `kernel-test`, and the rows on both real machines.
+
+*Files in `carrick-kernel`:* `thread`, `sched`, `process`, `idle`, `audit`, `trace`, and a new `panic`. Also `carrick-ladder/src/toy.rs`, and the test kernel, `carrick-ladder/kernel/{main,rows}.rs`. *Detail:* `core.md` 3.8, 7.1, 7.2 and 9.
+
+```rust
+pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>) -> !;            // it was generic over `S`, but only `Real` can find its kernel
+type Add<A> = fn(&mut Kinds<Real<A>>, &mut At<'_, Top>) -> Result<(), NoMemory>;
+/// `first` takes the control thread's place. For tests, and for 1.5b before 1.3c has landed. `run` is this with `control`
+#[doc(hidden)] pub fn run_with<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>, first: First<A>) -> !;
+type First<A> = fn(&mut At<'_, Top>, &Current<'_, Real<A>>, &'static Kernel<Real<A>>) -> !;
+pub fn panicked<A: Arch>(record: &'static BootRecord, info: &PanicInfo<'_>) -> !;            // panic.rs. For the kernel file's panic handler
+pub struct Thread<S: Sys> { id: ThreadId, word: Word<S>, stack: Option<KernelStack>, program: Option<Program<S>> }   // the control thread has no program
+struct Program<S: Sys> { process: Ref<Process<S>>, role: Ref<dyn ThreadRole<S>> }            // a `Cx` borrows one, so only programs have a `Cx`
+enum MembersWant { Loaded, Sole(ThreadId), Closed }                                          // `Loaded` is new: how the load went
+impl<S: Sys> Process<S> { pub fn loaded(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, until: Until) -> Result<Result<(), StartError>, Ended>; }
+pub struct Kernel<S: Sys> { ground: Ground<S>, kinds: Kinds<S>, threads: Pool<Thread<S>>, processes: Pool<Process<S>> }
+struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, lock, requests, ground, kernel, one `ThisCpu` for each CPU, and `Owners` */ }
+```
+
+- **Where the kernel lives.** `Home` is at `free_base`, and every CPU computes that address. `Memory` starts behind it. No writable static, and nothing to pass from CPU to CPU.
+- **The order at boot matters,** because an allocation finds memory and the lock through this CPU's record. CPU 0 makes, without allocating: the memory, the lock, `Requests`, and from those the `Ground`. Then `ThisCpu::install`. *Now* it can allocate: the personalities, the `Kernel`, the first thread. Then it sets `ready` and wakes the others, who install their own records.
+- **`S::memory()`, the lock and `count`** find the `Ground` through `CpuHead::kernel`, with no token. It's the same on every CPU, so it doesn't matter if the thread moves meanwhile.
+- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record. The leaf's own `crash.rs` stays private: it is for faults.
+- **The scheduler writes the thread's number into the crash record at every switch.**
+- **The phase table** of `core.md` 7.1, without its `Narrowing` rows.
+- **The idle check** runs `Word::check` on every thread, `Gate::check` on the nodes of every channel and job, each process's `audit`, and `Memory::check`. It compares `stack_use` on every CPU. It adds up `enrolled` over all CPUs. If that isn't the number of nodes it checked, it says so.
+- **Nobody leaves idle while the check runs.** A CPU that leaves takes itself off the count, then looks whether a check has begun. The checker says that it has begun, then looks at the count. Each step is followed by the full fence, as in the ring. It is written over the ring's small trait and gets a loom model with `carrick-model`, because two such steps in the wrong order are the oldest mistake there is.
+- **The toy gets a fourth call, `PASS = 4`,** with no arguments. It waits for the token, hands it on, and answers with how often it has been handed on in all, this time included. Whoever handed it on last has to let somebody else go first. 1.6a's `toy_token` calls it until the answer is at least 1,000,000, and then exits with 0. An answer from `u64::MAX - 4` up is a `Refusal`, and it exits with 1.
+- **`ToyRegs` for real CPUs:** x86-64 has the call in `rax`, its arguments in `rdi` and `rsi`, and the answer in `rax`. arm64 has `x8`, `x0` and `x1`, and answers in `x0`.
+- **The kernel runs on real CPUs here already.** `kernel-test` is a kernel file with the toy. Its `first` launches the programs of one row, waits for them and halts. It needs no requests, so `carrick-bare`'s runner starts it, on KVM and on the m4.
+- **A thread must be whole on the next CPU.** Parking releases what `switch` saved, and claiming acquires it. The storm of 0.8 can't see that release go missing, because the host's own park and unpark hide it, and x86-64 hides it too. So one row runs on the m4: a thread keeps numbers of this round on its kernel stack and in its saved registers, sleeps, and checks them on the other CPU. **Its control is a second kernel file,** built with `--cfg carrick_planted="ParkRelaxed"`, which `mistake.rs` learns to read. The control must fail on the m4. If it never does, the row proves nothing: say so, and call the architect.
+
+*Tests, on both real machines:* `a_token_aimed_at_the_idle_gap` (a million times, two CPUs), `a_thread_is_whole_on_the_next_cpu` and `control_park_without_release` (the control on the m4). *Hosted:* the same token, `nobody_leaves_idle_during_the_check` (loom; planted: `ChecksThenSays`, `LeavesThenLooks` without the fence), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`, `the_first_to_end_a_process_wins`, `a_load_that_fails_ends_the_process`, `a_panic_before_the_kernel_exists_is_recorded`, `a_deep_kernel_stack_is_a_finding`, `a_pool_whose_counts_dont_add_up_is_a_finding`.
+
+*Later:* `narrow`, `commit_space`, `reopen` and `OldSpace`: slice 3, with exec. Alarms that end a slice, `Loan` and `Exiting::put`: slice 4. `breathe`: slice 2.
+
+## 1.3 The wire, streams and jobs
+
+### 1.3a, 1.3d and 1.3e The protocol, the ground, and the loader's places
+
+| Piece | Files | Needs |
+|---|---|---|
+| **1.3a** (A), in two pull requests | first `carrick-wire/src/{slot,ring,command}.rs`; then `carrick-model`, `carrick-wire/src/model.rs`, and in `carrick-sync` only what moves out of it | the first 1.0a, the second 1.0b as well |
+| **1.3d** (C) | `carrick-kernel/src/{host,drain,sched}.rs`: `Ground`, `ThisCpu::{install, here}`, `Owners`, `Requests::new`, `HostPort::new`, `drain_here` | 1.0b |
+| **1.3e** (A) | `carrick-machine`, `carrick-kvm`, `carrick-hvf`, `carrick-bare/src/host.rs`, `REACH` in `carrick-wire/src/boot.rs`, `build/kernel-file.rs` | 1.0c |
+
+`build/kernel-file.rs` is `carrick-bare/build.rs` moved. **1.3a owns every wire body.**
+
+| Body | Side | Owner | First used by |
+|---|---|---|---|
+| `Slot::ask`, `answered`; `Ring::push` on an outbox, `pop` on a reply ring | guest | 1.3a | 1.3b |
+| `Slot::asked`, `answer`; `Ring::pop` on an outbox, `push` on a reply ring | host | 1.3a | 1.4 |
+
+`Request` becomes the one enum of D4.8, with `Accept` and `Option` gone until slice 8. `asked` copies the slot once and refuses everything that D4.8's table calls malformed and that one slot can show. What needs memory of earlier requests, such as a stream id in use, is 1.4's.
+
+```rust
+// carrick-wire
+pub const REACH: u64 = 512 << 30;                                    // boot.rs. The first guest address that no kernel sees
+pub trait Shared { fn load(&self, o: Ordering) -> u32;  fn store(&self, v: u32, o: Ordering);  fn fence(); }   // ring.rs. `AtomicU32`, or loom's
+pub struct Ends<'a, A> { pub tail: &'a A, pub head: &'a A, pub places: &'a [A] }                              // `push` and `pop`, written once
+// carrick-machine/src/loader.rs
+pub struct Start<'a> { pub cpus: CpuCount, pub facts: &'a HostFacts, pub seed: [u8; 32], pub own: u64 }        // what the kernel file can't know
+pub struct Loaded { pub entry: EntryState, pub record: BootRecord, pub own: Gpa }                              // the record as the kernel will read it
+impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel>; }        // `TooBig` if it all doesn't fit
+// wreck.rs. `Crash` comes from carrick-bare/src/host.rs, which then uses it
+pub struct Crash { pub cpu: CpuId, pub thread: u64, pub why: String, pub site: [u64; 5] }
+pub struct RegisterFile(pub Vec<(&'static str, u64)>);               // the adapter knows the names
+pub struct Wreck { pub why: String, pub crashes: Vec<Crash>, pub registers: Vec<(CpuId, RegisterFile)> }       // it is `Display`
+pub fn crashes(ram: &GuestRam, record: &BootRecord) -> Vec<Crash>;
+pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL];                                       // in `Count`'s order, over all CPUs
+// roster.rs. It was `CpuId`, so nobody could ask a dead CPU for its registers
+pub fn run_cpu<B: Backend>(.., on_stop: &dyn Fn(&mut B::Cpu, Stop) -> Next);
+// lib.rs. `Busy` now means only that the host has no more
+pub enum CreateError { Absent, Denied, Busy, OnePerProcess, SignalInUse(i32), TooMuch { most: u64 }, Lacks(&'static str), Host(io::Error) }
+// carrick-kernel, so that 1.2a and 1.3b need nothing from each other
+pub struct Ground<S: Sys> { pub memory: &'static Memory<S>, pub lock: &'static SpinLock<S>, pub requests: &'static Requests<S> }   // `Copy`
+impl<S: Sys> ThisCpu<S> { pub unsafe fn install(place: NonNull<ThisCpu<S>>, now: Ticks, ground: Ground<S>); }  // and the body of `here`
+pub struct Owners([AtomicU64; SLOTS]);                               // who owns each slot that is out. Zero is nobody, so fresh RAM will do
+impl<S: Sys> Requests<S> {
+    pub fn new(table: &'static SlotTable, owners: &'static Owners) -> Requests<S>;                            // it can't allocate: there's no memory yet
+    pub(crate) fn audit(&self, at: &mut At<'_, Drain>, out: &mut StallReport) -> Result<isize, Finding>;      // how many nodes it checked: 0 until 1.3b
+}
+impl<S: Sys> HostPort<S> { pub fn new(requests: &'static Requests<S>, cpu: CpuId) -> HostPort<S>; }
+pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whole of drain.rs. Whoever implements `Platform` calls it
+```
+
+- **One build script for every kernel file.** Each package says `build = "../../build/kernel-file.rs"`, which Cargo allows. If a kernel outgrows its 4 MiB of code, the link stops and names the two constants to raise.
+- **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
+- **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
+- **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
+- **`most_ram` and `Images::after` stop at `REACH`.** Today KVM promises up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`.
+- **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once. Nothing can be out before 1.3b has landed. So until then `HostPort::drain` answers that there was no reply, `ring` does nothing, and neither needs the ring.
+
+**The model.** Nothing uses the ring before this has landed. The push and pop are written once, over `Shared`: one number, and one fence. The shipped ring and the model both call them, the model with two or four places instead of 16,384. `carrick-model` is the harness that 0.8 built for `carrick-sync`, moved out so that both use the same one: scenarios, planted mistakes, and a child process for each run.
+
+| Scenario | What must hold |
+|---|---|
+| `a_push_beside_the_last_look` | The receiver finds the slot, or `push` said true |
+| `two_pushes_beside_the_last_look` | At least one `push` that the receiver missed said true |
+| `a_request_is_whole` | Whoever pops a slot reads all of the request |
+| `a_reply_is_whole` | The same the other way, and it is this round's reply |
+| `a_slot_goes_round_twice` | Asked, answered, asked again: nobody reads the old one |
+| `two_host_threads_answer_one_cpu` | Under the sender's lock, each reply arrives once |
+| `the_counters_wrap` | Three pushes across 2³², with two places |
+| `a_cpu_goes_to_sleep_as_a_reply_comes` | The whole path: push, interrupt, `pending`, sleep. A lost wake is a deadlock |
+| `a_cpu_clears_its_interrupt_as_a_reply_comes` | The same, with a program running |
+| `a_tail_too_far_ahead_is_refused` | `BadSlot`, and no more than a table's worth of work first |
+
+| Planted mistake | Caught by |
+|---|---|
+| `PushDecidesFirst`: reads the head before it publishes the tail | `a_push_beside_the_last_look` |
+| `PushWithoutFence`, `PopWithoutFence` | the same |
+| `PopNeverLooksAgain`: says `None` without the second look | the same |
+| `TailBeforePlace`: publishes the number before the slot is in its place | `two_pushes_beside_the_last_look` |
+| `TailRelaxed`, `LookRelaxed` | `a_request_is_whole` |
+| `AnswerAfterPush` | `a_reply_is_whole` |
+| `TwoSendersNoLock` | `two_host_threads_answer_one_cpu` |
+| `CountersStopAtTheTable` | `the_counters_wrap` |
+| `TrueIsIgnored`: nobody interrupts | `a_cpu_goes_to_sleep_as_a_reply_comes` |
+| `LooksThenClears`: drains, then clears `HOST` | `a_cpu_clears_its_interrupt_as_a_reply_comes` |
+
+Loom handles the full fence exactly, and treats `SeqCst` loads and stores as acquire and release. It doesn't try load buffering. Say so in the result.
+
+*More tests:* `every_malformed_slot_is_refused` (each operation, each spare word). *1.3e's:* `the_loader_keeps_its_places_apart`, `ram_too_small_for_the_tables_is_refused`, `a_crash_is_read_after_the_halt`, `more_than_the_window_is_refused`.
+
+### 1.3b Requests and streams (B)
+
+*Files in `carrick-kernel`:* `host`, `stream`. *Detail:* `host.md` 2.3 to 2.5. D4.8 has the rules.
+
+```rust
+pub struct Stream<S: Sys> { channel: Ref<Channel<S>> }        // `write` and `read` keep their signatures. `Pooled::last` hangs up
+pub(crate) struct Channel<S: Sys> { /* today's fields of `Stream`, and its control slot */ }
+impl<S: Sys> Stream<S> {
+    pub(crate) fn open(at: &mut At<'_, Top>, requests: &'static Requests<S>, offer: Offer) -> Result<Ref<Stream<S>>, NoMemory>;
+    pub(crate) fn channel(&self) -> &Ref<Channel<S>>;         // for a job, which mustn't keep the stream open
+}
+enum OutWant { Room, ToSend, Taken(u64) }                     // `Taken`: the host has the first n bytes, or never will
+pub enum InFlight<S: Sys> { Channel { channel: Ref<Channel<S>>, half: Half }, Command, Report }   // `Held` goes
+impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'_, Drain>, half: Half, slot: OwnedSlot, reply: Reply); }   // from `HostPort::drain`
+// `Requests` also gets the free stream ids, and the pools of `Stream` and `Channel`
+```
+
+- **Why two types.** An object that waits at its own gate keeps itself alive. So a `Stream` that did would never end, and stdout would never close. Programs hold the `Stream`. When its last `Ref` goes, it tells the `Channel`, which sends what is queued, takes back its nodes and closes.
+- **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
+- **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
+- **A stream asks for input only after somebody's first `read`.** So standard output never asks.
+
+*Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
+
+*Tests:* `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `a_full_stream_makes_the_writer_wait`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `a_closed_host_end_is_an_error_and_no_hang`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`.
+
+*Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
+
+### 1.3c The control thread and jobs (B)
+
+*Files in `carrick-kernel`:* `control`, and a new `job`.
+
+```rust
+pub(crate) fn control<A: Arch>(at: &mut At<'_, Top>, me: &Current<'_, Real<A>>, kernel: &'static Kernel<Real<A>>) -> !;   // a `First<A>`. No `Cx`: it has no program
+struct Job<S: Sys> { id: JobId, process: Ref<Process<S>>, streams: [Option<Ref<Channel<S>>>; 3], /* its nodes */ }
+```
+
+The control thread takes commands, and never waits for a file or a program. Its buffer has 64 KiB, from `keep_zeroed`. It copies the payload out and asks for the next command before it acts on this one. A program loads itself on its own first thread.
+
+A job is an object, not a thread. Every step is a grant:
+
+| State | What it waits for | What it sends |
+|---|---|---|
+| Loading | `Loaded` at the process's gate | `Report Loaded`, or `NotStarted` and the reason |
+| Running | `Closed` at the same gate | |
+| Emptying | `Taken` on each of its streams: every byte written before the end | |
+| Reporting | the one report slot, first come, first served | `Report Ended` |
+
+- **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
+- **`Stop`** ends every program, waits for every report, and halts with `DONE`.
+- **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
+
+*Tests:* `the_exit_report_follows_the_output`, `a_stuck_load_can_be_killed`, `the_same_offer_twice_is_one_stream`, `two_programs_that_end_at_once_are_both_reported`, `a_kill_for_a_finished_job_is_no_mistake`, `no_memory_for_a_launch_is_reported`, `stop_ends_everything_and_halts`, `a_child_that_keeps_stdout_doesnt_hold_the_report`.
+
+## 1.4 `carrick`, the host library (A)
+
+*Files:* `crates/carrick/src/{lib,api,backend,link,jobs,reactor,stdio}.rs`; `carrick-bare/guest/peer.rs`, with its `[[bin]]` in `Cargo.toml` and its script in `src/lib.rs`; `carrick-kvm/src/{kick,vm}.rs` and its tests, for the signal; `carrick`'s row in `layers.rs` (`libc`); its line in `scripts/lint.sh`. *Depends on:* `carrick-machine`, `carrick-wire`, the backends, and from outside only `libc`. *Detail:* `host.md` 1.4 and 2.4.
+
+```rust
+pub struct System;                          impl System { pub fn from_kernel_file(bytes: Vec<u8>) -> System; }
+pub struct Machine;                         // `Clone`. The last one to go stops the machine
+impl Machine {
+    pub fn new(system: System) -> Result<Machine, Error>;          pub fn builder(system: System) -> Builder;
+    pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
+    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;
+    #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
+}
+impl Builder {                              // two CPUs and 1 GiB, unless told otherwise
+    pub fn cpus(self, n: u32) -> Builder;   pub fn memory(self, bytes: u64) -> Builder;
+    pub fn kick_signal(self, signal: i32) -> Builder;              pub fn seed(self, seed: [u8; 32]) -> Builder;
+    pub fn start(self) -> Result<Machine, Error>;
+}
+pub struct LaunchSpec { pub personality: PersonalityName, pub payload: Vec<u8>, pub stdout: Stdio, pub stderr: Stdio }
+pub enum Stdio { Null, Captured, Piped, Inherit }                   // `Inherit` lends this process's own
+impl Running {
+    pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self) -> Result<(), Error>;
+    pub fn wait(&self) -> Result<End, Error>;                      pub fn wait_with_output(self) -> Result<Output, Error>;
+    pub fn take_stdout(&mut self) -> Option<PipeReader>;           pub fn take_stderr(&mut self) -> Option<PipeReader>;
+}
+pub struct Output { pub end: End, pub stdout: Vec<u8>, pub stderr: Vec<u8> }     // empty unless captured
+pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
+pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 },
+                 HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
+impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
+pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
+pub use carrick_wire::{End, How, PersonalityName, StartError};      pub use carrick_machine::{Crash, RegisterFile, Wreck};   // the same types, not new ones
+
+// inside: link.rs
+pub(crate) struct Link;                     impl Bell for Link { fn ring(&self, cpu: CpuId); }
+pub(crate) struct ReplyTo;                  impl ReplyTo { pub(crate) fn send(self, reply: Reply); }   // dropped, it answers `Unanswered`
+pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, moves them, and calls `wrote`
+```
+
+- **On the CPU's thread:** pop the outbox until it is empty, copy each slot, check it, queue it. Never I/O. A bad slot is noted, and every CPU is kicked (D4.8). `Link` holds the machine weakly, or neither ever goes away.
+- **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
+- **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
+- **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
+- **Every carrick thread blocks all signals.** The kick signal is D4.2's. `Kick::new` in `carrick-kvm` gets the new refusals, and `create` turns them into `SignalInUse`. **Start with an experiment:** is a kick lost when its signal is ignored? Post the answer. If it never is, that refusal goes, and with it `an_ignored_kick_signal_is_refused`.
+- **The seed** is 32 bytes from `getentropy`, which both hosts have.
+- **`backend.rs` picks the hypervisor,** and is the only file here that names one. `Hvf` takes `()`, `Kvm` takes the signal. `Builder::kick_signal` is there on both, so an embedder's code builds on both, and on a Mac it changes nothing.
+- **`TooBig { most }`** is the length of the buffer in `NextCommand`, less the 40 bytes of the `Command`.
+- **`Wreck`** comes from whoever noticed first. A halt with `FATAL` brings the crash records, `Stop::Broken` the backend's words, and a bad request the link's. Each CPU's `on_stop` adds that CPU's registers.
+- **`shutdown`:** programs may go on for `grace`, then they are killed. Threads of lent streams get the same time again. If one still blocks, the machine has stopped, but `Stuck` says which stream, and guest memory stays until it lets go. Another clone of the `Machine` answers `Stopped` from then on.
+- **`shutdown_counted`** reads the counts after the kernel has halted. Its last act before that is the idle check, so the numbers are final.
+- **`Machine::new` returns** when the first `NextCommand` arrives. If the kernel dies first, the error carries its last words.
+
+*Faked:* the kernel. `peer` is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
+
+*Tests:* `each_slot_is_answered_once`, `a_dropped_reply_is_an_error`, `a_malformed_slot_stops_the_machine` (one case for each row of D4.8's table), `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `a_kernel_that_panics_says_why`, `shutdown_joins_every_thread`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+
+**How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
+
+*Later:* child processes while an image is mapped: slice 3, which brings images to this API. Lending any other descriptor: when somebody needs it.
 
 ## 1.5 Linux
 
-*Crates:* `carrick-linux-abi`, `carrick-guest-linux`, `carrick-linux` (host side), and the binary `carrick-kernel-linux`. *Interface:* the role traits (D4.7). Two calls, `write` and `exit_group`. Anything else answers ENOSYS and is counted. A loader for static ELF files. Each constant is checked against the `libc` crate on a Linux host.
+### 1.5a Its numbers (D)
 
-*Tests:* ladder row 1. On `main`: `crates/carrick-cli/tests/fixtures/x86_hello.S` and `a64_hello.S`.
+*In review as #4427. Files:* `crates/carrick-linux-abi/src/{lib,errno,fd,call,status}.rs`. *Depends on:* wire, arch and the CPU leaves. It adds `carrick-wire` to its row in `layers.rs`. **NUMBER starts here.** On real Linux 6.12, x86-64 reads a call's number from the low 32 bits, so `Unknown(u32)` is right: `1 | 1 << 32` writes, and `1 | 1 << 31` is ENOSYS.
 
-## 1.6 `carrick-ladder`, the runner
+```rust
+pub struct Errno;       // constants only: `EBADF`, `EFAULT`, `ENOSYS`, .. There is no way to make one from a number
+pub struct Fd;          impl Fd { pub const fn new(raw: u64) -> Option<Fd>; }     // the call looks at the low 32 bits
+pub struct ExitCode;    pub struct Signal;                                        // 0 to 255, and 1 to 64
+pub struct Answer;      // From<usize> and From<Errno>. The only minus sign is in `Answer::register`
+pub enum Call { Write, ExitGroup, Unknown(u32) }
+pub mod x86_64 { pub const fn call(number: u64) -> Call; }   pub mod aarch64 { pub const fn call(number: u64) -> Call; }
+pub enum Status { Exited(ExitCode), Signalled(Signal) }      // from an `End`
+```
 
-*Files:* `run`, `native`, `toy`, `tests/ladder.rs`. It runs a program on real Linux where the host allows, then on carrick, and compares both output streams and the status. Standard input is always chosen by the test. It prints the counts of exits, switches and wakes. One machine per process.
+- **Each constant is checked against the `libc` crate,** in a test that runs on real Linux for each CPU: x86-64 in `checks`, arm64 in the new job below. A Mac's `libc` has other numbers, so nothing is checked there.
 
-*Tests:* `hello`, `the_toy_beside_hello`, `hello_makes_exactly_this_many_exits`, `two_machines_at_once` (KVM), `a_program_that_must_fail_fails`, `every_listed_program_ran`.
+*Tests:* `every_number_is_linuxs` (in `tests/every_number.rs`), `an_end_becomes_the_right_status`.
 
-## 1.7 The x86-64 soft engine
+### 1.5c The payload, and which programs Linux runs (D)
 
-*Crates:* `carrick-soft` and `carrick-soft-x86`. It needs only `carrick-machine`, so it can start when 0.2 lands. No kernel runs on it in this slice.
+*Files:* `crates/carrick-linux-abi/src/{payload,program}.rs`. *Depends on:* 1.0a. It adds `carrick-elf` to its row.
 
-- *Copy from `main`:* `crates/carrick-softcpu-x86`, `carrick-softmmu`, `carrick-host-jit`, `crates/carrick-core/src/mm/retirement/invalidation.rs` and `crates/carrick-core-abi/src/mm/served.rs`.
-- *Then change it:* `spike/4397-x86` holds the seven fixes behind switches in `carrick-softcpu-x86/src/{block,context,cpu,emit,machine,mmu}.rs` and `carrick-softmmu/src/{retirement,walker}.rs`. Bring in all seven with no switches, three of them as types (D7, the soft engines). Use `GuestRam` for memory. Delete `arbiter.rs`, the environment switches, and the public items nobody uses.
-- *Harness:* `spikes/next-x86-two-cpu/src/{main,soft}.rs` and `guest.s` become its tests, one for each row: `smc_ipi`, `smc_nobar`, `first_run`, `code_remap`, `split_vs_lock`, `split_vs_store`, `xchg_split`, `turns_stos`, `turns_pop`, and the rest.
+```rust
+record! { struct Head { args: u32, env: u32, program_len: u64, } }          // then the strings, each with its zero, then the program
+pub struct Payload<'a> { strings: Cursor<'a>, args: u32, env: u32, pub program: &'a [u8] }
+impl<'a> Payload<'a> {                                                      // one definition for both sides
+    pub fn read(from: &'a [u8]) -> Option<Payload<'a>>;                     // `None` if anything is missing or left over
+    pub fn args(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;         pub fn env(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;
+    pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize>;
+}
+pub struct Program<'a> { pub entry: UserVa, elf: Elf<'a> }
+pub struct Part<'a> { pub at: UserVa, pub bytes: &'a [u8], pub len: u64, pub rights: Rights }
+impl<'a> Program<'a> {
+    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram>;   // fixed and static, no part outside the user half, none that overlap
+    pub fn parts(&self) -> impl Iterator<Item = Part<'a>>;
+}
+```
 
-*Done when* every row passes in parallel, idle and loaded, and every sabotage still fails its row.
+#4427's own checks and tests move here as they are. Only the reading changes. A part may begin in the middle of a page, as in both of our `hello`s.
+
+*Tests:* `a_damaged_program_is_refused_and_never_panics`, `a_payload_comes_out_as_it_went_in`, `a_payload_with_something_left_over_is_refused`.
+
+### 1.5b and 1.5d The personality and the kernel files
+
+**1.5d (D), before there are programs:** `door`, `regs` and `load` in `carrick-guest-linux`. Loading takes a space and a `Program` and needs no kernel, so it's tested on `Fake`:
+
+```rust
+fn place<S: Sys>(space: &Space<S>, at: &mut At<'_, Top>, me: &Current<'_, S>, what: &Payload<'_>) -> Result<Start, StartError>;   // maps the parts, builds the first stack
+struct Start { pc: UserVa, sp: UserVa }
+```
+
+*Its tests:* `a_segment_that_starts_inside_a_page`, `a_program_too_big_for_memory_is_not_started`, `an_argument_has_no_number`. **1.5b (C)** is the rest.
+
+*Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside the toy; `crates/carrick-linux/src/lib.rs`.
+
+```rust
+pub struct Linux<S: Sys>;                   // a `Personality<S>`, where the CPU's registers are `LinuxRegs`
+pub trait LinuxRegs: UserRegs { fn call(&self) -> (Call, [Arg; 6]);  fn answer(&mut self, a: Answer); }
+pub struct Arg(u64);                        // no method returns the number. Only door.rs can turn it into something
+impl Arg { fn fd(self) -> Result<Fd, Errno>;  fn buffer(self, len: Arg) -> Result<UserRange, Errno>;  fn exit_code(self) -> ExitCode; }
+// carrick-linux
+pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CString> }   // Into<LaunchSpec>
+```
+
+- **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted.
+- **What a call does with a mistake is Linux's order:** first the descriptor, then the address, then the bytes. `edges` in 1.6a shows it.
+- **A kernel file** is a dozen lines: `kernel_main`, which keeps the boot record in a static and calls `run`; the panic handler, which calls `panicked`; and the leaf's note. `carrick-kernel-linux` has Linux alone. The ladder's `kernel-test` now has both.
+- **Tests find the kernel file** under `target/`, as the bare guest's do. Building it into `carrick-linux` waits for slice 3, when somebody other than a test runs it.
+
+*Tests, on `Real<FakeCpu>` through `run_with`:* `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_fault_ends_the_program`.
+
+*Later:* EPIPE's signal: slice 5.
+
+## 1.6 `carrick-ladder`, the runner (A)
+
+### 1.6a The programs, and what real Linux says
+
+*In review as #4428.*
+
+*Files:* `crates/carrick-ladder/programs/*.rs` and what they build to, `native/aarch64/*`, `src/{native,programs}.rs`, `tests/native.rs`.
+
+**A test program is one Rust file with no library,** compiled by the pinned `rustc` alone. No C, no assembler, no linker script, and it runs on real Linux as it is. I tried it for both CPUs: two builds in two folders gave the same bytes. The built files are committed, 1 to 2 KB each, so every machine runs exactly the same program. A test on Linux builds them again and compares.
+
+| Program | What it does |
+|---|---|
+| `hello` | writes to stdout and stderr, and ends with 7 |
+| `edges` | `write` with every odd descriptor, address and length, and a call that doesn't exist. Prints each answer |
+| `fault` | reads address 0 |
+| `calls`, `lines` | the timed ones (D7) |
+| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on |
+
+Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
+
+**Where arm64's results come from:** GitHub's `ubuntu-24.04-arm` runner, which is real Linux on real arm64. A new job in `checks` runs every program there three times and compares it with the committed record: both outputs, the status, the kernel's version, and the program's SHA-256. Another kernel version is only printed, because GitHub has changed it three times since July. A changed *answer* fails. The Mac reads the record and refuses one for another program. x86-64 needs none, because the KVM host runs the program itself.
+
+```yaml
+  native-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:   # check out and install Rust as `checks` does
+      - run: cargo test --locked -p carrick-linux-abi -p carrick-ladder --test every_number --test native
+```
+
+*Tests:* `the_programs_are_built_from_their_source`, `native_linux_agrees_with_the_record`, `a_record_for_another_program_is_refused`.
+
+### 1.6b The rows on carrick
+
+*Files:* `src/{run,compare}.rs`, `tests/ladder.rs`, `src/bin/against-docker.rs`. It runs a program on real Linux where the host allows, else reads the record, then runs it on carrick, and compares both outputs and the status. It prints the counts.
+
+**Every machine gets a process of its own, on both hosts.** The runner starts itself again for each run, as the models do. A Mac allows no other way, a crash takes nobody else with it, and a signed program stays signed.
+
+| Test | What it shows |
+|---|---|
+| `hello`, `edges`, `fault` | the same as real Linux |
+| `the_toy_beside_hello` | two kinds in one kernel |
+| `a_token_between_two_cpus` | `toy_token` again, now with the host library and Linux beside it |
+| `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells. And `stops` is one for each CPU, the halt. All of it is in `Counts`, less what a machine that runs nothing counts |
+| `a_call_that_does_nothing_costs_nothing` | no request, switch or flush in a million |
+| `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have as much out when they halt: `FrameOut` less `FrameBack`, and the same for objects and stacks |
+| `nothing_a_program_passes_stops_the_kernel` | `edges`, with random numbers from a printed seed |
+| `two_machines_at_once` (KVM) | two in one process |
+| `a_program_that_must_fail_fails` | one record is wrong on purpose |
+| `every_listed_program_ran` | the list, the count and the CPUs |
+
+**`against-docker`** runs `calls` and `lines` as D7 says. The director runs it on a bare-metal KVM host and on the m4 when the slice closes.
+
+## 1.7 The x86-64 soft engine (D)
+
+*Crates:* `carrick-soft`, for what both engines share, and `carrick-soft-x86`. No kernel runs on them in this slice. Three pull requests, one after the other. Both crates are empty but on x86-64 Linux, like `carrick-kvm`, so the Mac has nothing to build or test here.
+
+### 1.7a The import (needs 1.0c)
+
+**Commit 1 copies, commit 2 makes it build here with the seven fixes.** From `main` at `0dca8939e`, and the fixes from `spike/4397-x86`:
+
+| From `main` | Goes to | What stays behind |
+|---|---|---|
+| `carrick-softcpu-x86/src` | `carrick-soft-x86` | the example, which needs `goblin` |
+| `carrick-softmmu/src` | `carrick-soft` | `arbiter.rs`, and the four switches: `CARRICK_SOFT_CHAIN`, `_JIT_CHAIN`, `_CODE_RESIDENCY` and `_CENSUS`, the census with it. What is the default today stays |
+| `carrick-host-jit/src` | `carrick-soft/src/arena.rs` | the `test-hooks` feature and its two statics |
+| `carrick-core`'s `invalidation.rs` with its loom models, `carrick-core-abi`'s `served.rs`, and the six lines of `InvalidationProof` | `carrick-soft` | the rest of `retirement.rs`. Each engine counts its own nonces, so nothing is global |
+| `carrick-mmu-core`: `stage1.rs`, the trait `LiveDescriptorWords`, and `DescriptorRefusal` | `carrick-soft` | everything else in that crate |
+| `carrick-mmu-core/src/x86/descriptor_txn.rs`, only the walk that the hardware does: `HardwareWalker` and what it uses | `carrick-soft-x86/src/tables.rs` | the transactions, and every bit that was the old kernel's own: `COW`, `PRIVATE`, `PREPARED`, `RETIRED`, `MAY_WRITE`, `MAY_EXEC`. A CPU knows nothing of them |
+| `carrick-guest-arch` | nothing | `Gpa` and `CpuId` are `carrick-wire`'s. `GuestVa`, `FrameGpa`, `RootGpa` and `HostVa` get their one definition in `carrick-soft/src/domains.rs` |
+| `carrick-x86/src/cpuid.rs` | nothing | `carrick-cpu-model` came from it. The engine answers from `CpuModel::leaves`, and `XSave` is the one in `carrick-wire/src/x86.rs` (1.0c moves it there) |
+
+*Rows in `layers.rs`:* `carrick-soft` uses `carrick-machine`, `carrick-wire`, and `libc` from outside. `carrick-soft-x86` uses `carrick-soft`, `carrick-machine`, `carrick-cpu-model`, `carrick-wire`, and from outside `iced-x86` (MIT) and `libc`. No `zerocopy` and no `hashbrown`.
+
+**The three design flaws become types:**
+
+```rust
+// One way to store to guest memory. Nothing else in the engine writes there
+impl Memory {
+    fn store<T: Record>(&self, to: Checked<'_>, value: &T);     fn load<T: Record>(&self, from: Checked<'_>) -> T;
+}
+// "This code is changing." While one exists, nobody starts to translate these pages, and the old translation is gone already
+struct Changing<'c> { code: &'c Code, pages: [Option<Page>; 2] }
+// Every other CPU has left its translated code, and stays out while this exists. For a locked access that crosses a page or a line
+struct Alone<'m> { everyone: &'m Everyone }                     impl Everyone { fn stop(&self) -> Alone<'_>; }
+```
+
+- **`store` writes each byte once.** 1, 2, 4 or 8 bytes go in one piece. Anything longer goes in pieces of 8, from the front. So it covers what the spike left on `memcpy`: vector stores, x87 stores, `XSAVE`, and interrupt frames. `REP MOVS` stores one element at a time.
+- **A store touches two pages at most,** because none is longer than a page. That is why `Changing` has two places, and why the spike's "a third code page" can't happen.
+- **Waiting for other CPUs** is `Everyone::stop`, and nothing else spins. It looks for a few microseconds, then sleeps on a `Condvar`, and the last CPU to come out wakes it. The spike's four loops only spin, and under load the first run of a new page took up to 3 ms.
+- **A kick that is pending at entry runs no guest instruction,** as the director ruled on #4397. Both ways in check it, `run_chain` and `step_with_kick`.
+
+**The tests that come along:** all five `softcpu_*` files, `softmmu_contract.rs` and `retirement_unit.rs`, with these changes.
+
+- Ten tests in `softcpu_apic_timer` count on one block for each launch. They change to the new rule.
+- `repeated_code_mark_flushes_only_on_state_change` asserts bug 2. It now asserts that the second CPU to mark a page waits for the first one's flush.
+- Budgets that came from `carrick-conformance-contract` become numbers in the test. The one test that uses `carrick-hal` goes. `goblin` becomes `carrick-elf`.
+
+**The harness** is `spikes/next-x86-two-cpu/src/{main,soft}.rs` and `guest.s`, without `kvm.rs`. All 29 rows come: `smc_flag`, `smc_self`, `smc_ipi`, `smc_nobar`, `smc_rep`, `smc_mutual`, `first_run` (three CPUs), `code_remap`, `pte_flip`, `data_remap`, `unmap`, `lock_line`, `lock_neighbour`, `lock_two_words`, `lock_cross_line`, `split_vs_split`, `split_vs_lock`, `split_vs_store`, `xchg_line`, `xchg_split`, `lock_code_page`, `turns_stos`, `turns_pop`, `mp`, `sb_fence`, `sb_plain`, `retire`, `inc_plain` and `kick_before_entry`. **Three are new,** for what bug 6 probably also broke: `turns_avx`, `turns_x87` and `turns_frame`.
+
+**Planted mistakes** replace the sabotages, because two of those were hooks in a trait that goes. They are a field of the engine's options, `mistake: Option<Mistake>`, which exists only under `--cfg carrick_planted`, as in 1.2b. There is one for each of the seven bugs, and `NoFlush`, `BlindCode`, `NoWait` and `LockPrefixDropped`. Each must fail in the row that #4397 names for it. **A row has a time limit,** and its watchdog kicks every CPU and names the row. The guest needn't poll.
+
+**Lints:** both crates start with one `#![expect(.., reason = "imported from main at 0dca8939e: 1.7c")]` for `indexing_slicing`, the three casts, the three lints for bytes, `disallowed_methods`, `unwrap_used`, `mem_forget`, `let_underscore_must_use`, `wildcard_enum_match_arm`, `fn_params_excessive_bools` and `allow_attributes`. `undocumented_unsafe_blocks` stays on, because nearly every block has its reason. An `expect` complains as soon as nothing needs it, so the list can only get shorter.
+
+*Done when* every row passes in parallel, idle and loaded, and every planted mistake still fails its row.
+
+### 1.7b A machine like the others (needs 1.3e)
+
+*Also touches:* `carrick-machine/src/ram.rs`, for one hook:
+
+```rust
+pub trait CodeWatch: Send + Sync { fn wrote(&self, at: Gpa, len: u64); }   // the bytes are in place already
+impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // once, from `Backend::create`. Weak, because the engine has the memory
+```
+
+- **`Soft` implements `Backend`,** with `Options` for nothing but the planted mistake, and its CPU implements `Cpu`. `SoftMachine` becomes private.
+- **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
+- **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
+
+*Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs.
+
+### 1.7c Clean (needs 1.7b, and comes before a kernel runs on it in slice 2)
+
+The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction's arithmetic wraps and truncates by definition. By reading a sample, **four types take nearly all the byte handling:** `XSave`, by field; records for descriptors, gates and interrupt frames; `store` and `load`; and one writer for machine code, `Code::put<T: Record>`, for what `emit.rs` appends today. What's public shrinks to `Soft` and its options, and to what the arm64 engine needs of `carrick-soft`.
+
+**Overflow checks stay on** in all three. The spike ran without them, so expect a few stops where the engine means to wrap. Say so there with `wrapping_add`. Measure what they cost in 1.7c, and only then ask to turn them off for these crates.
+
+## The builders' gap list, item by item
+
+| Gap | Where it went |
+|---|---|
+| Slot and ring bodies, and no model | 1.3a |
+| `slots`, `trace`, `crash` are 0; the crash place carved by hand | 1.3e. The order is in D4.1 |
+| No entropy | 1.4: `getentropy` into `seed` |
+| No wall clock page | **Slice 4,** with clocks. Nothing here asks the time, and a new field costs only a higher `PROTOCOL` |
+| Unknown or repeated `Offer` | The machine stops (D4.8). 1.4 checks it |
+| No log, entropy or fatal request | **None will come.** The crash record and the seed cover the last two. A log is slice 5's to ask for |
+| `Racy` with two sizes (#4421) | **Slice 8.** D4.8 says why it can wait |
+| No `GuestBuf`, and `wrote` after every write | 1.4 |
+| No outside crates for `carrick` | `libc` alone. 1.4 changes its row |
+| Which kick signal | `SIGSTKFLT`, or the caller's (D4.2). **One correction, which 1.4's test has to prove:** a kick shouldn't run an embedder's handler, because the CPU's thread blocks the signal outside `KVM_RUN`. The danger is the other way round: our thread can take a signal that was sent to the whole process (sigtimedwait(2): pending means the thread's *and* the process's) |
+| `Bell::ring` can't return an error | It needn't: note it, and kick (D4.8). 1.4 |
+| No harness for "the library changes nothing" | 1.4 |
+| 512 GiB seen, 256 TiB promised | 1.3e: `REACH`, on the host. The x86-64 leaf checks the record at boot, as arm64's does: 1.0c |
+| 4 MiB of code | Enough for now, and the link stops if it isn't. 1.3e |
+| No check of frame sizes; 16 KiB start and 8 KiB trap stacks | STACK. 1.0c for the lint and the leaves, 1.1b for the threads |
+| The Linux crates, the build script, the panic handler, the thread in the crash record | 1.5a and 1.5b; the script is 1.3e's; `panicked` and the thread are 1.2a's |
+| No names for registers | 1.3e: the adapter supplies them |
+| CPUID leaves for topology and frequency | **Slice 4,** when a program can ask how many CPUs there are |
+| UMIP missing from the CPU table | **Slice 2,** with the first C programs. No secret is behind it, only an address |
+| Rows of 0.7 still missing on x86-64 | **Slice 0.** They don't hold up 1.0a or 1.0b. `the_fault_path_answers_a_flush` must pass before 1.2a lands, and `copies` before 1.1e does, because it decides whether a copy tries the CPU first |
+| No Mac in CI | **Done:** the status `mac-m4` on every head |
+| The Mac's host interrupt has never met the arm64 CPU layer | 1.4, with `peer` |
+| No arm64 Linux for the ladder; constants; no assembler on a Mac | 1.6a, 1.5a: GitHub's arm64 runner, committed programs, plain Rust. Both have run there |
+| One machine for each process on a Mac; no `two_machines_at_once` on KVM | A process for each run, everywhere, and that test on KVM alone. 1.6b |
+| `carrick` picks a backend and its options | 1.4, `backend.rs` |
+| The fork check with a mapped image | **Slice 3,** when this API gets images. 1.4 checks it without one |
+| Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
+| Nothing shows that a thread's saved registers reach the next CPU | 1.2b: `a_thread_is_whole_on_the_next_cpu`, with a control that must fail on the m4 |
+| No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
+| `stacks_2` read relaxed, `affinity` without a barrier | #4414, which has landed. 1.0c looks at both again when it fills the leaves' stacks |
+
+**Found while writing this, and on neither list:** the fake CPU had no owner and no bodies (1.1a). Nor had `collections` (1.1b). A `Stream` could never end (1.3b). Nothing turned a program's end into a report (1.3c). The control thread needed a `Cx` that it can't have, and there was no place for the kernel itself (1.2). `carrick-sync` and `carrick-arch` each had a type for the same clock (1.0b).
+
+### What the builders found in this plan
+
+| Point | How it's settled |
+|---|---|
+| 1.1a needs `Sys::count`, `Ticks` and the new `Memory::new` | 1.0b has them, and comes first |
+| `Fake::machine` hands out `&'static` references | They are: a machine is never freed, and each test has a process of its own |
+| No hook for `switch_away` | `Setup::drain` |
+| The drain list belonged to a host thread | It's in the machine's record of the CPU |
+| Host threads that never end | They needn't: the process ends. A stack's second life runs on the same thread |
+| `FakeSeat` can't keep the seat's contract | Two atomics. `queue` reads the CPU before it sets `queued` |
+| `carrick-mem` can't pass its own lint | `ref_` and `frames` expect it once each, with the partner in the reason. Compiled and linted: nothing else is left |
+| `Memory::check` can't see every pool | All pools take from one heap, which it checks |
+| Nor every stack | `Arch::stack_at` |
+| A dropped `Shootdown` has nowhere for its errand | It needs none: it finishes on the spot |
+| `release` wants a level that may sleep | Any level without a spinlock. A flush gives up no CPU |
+| Frame counts, runs, 8-byte entries, the pool's free list | The frame table, `take_run`, `PageSlot`, and the heap under `HeapL` |
+| `Wreck`, `ShutdownError`, `Output`, and which `End` | 1.3e and 1.4 spell them out. `End` is `carrick-wire`'s, re-exported |
+| `Busy` meant two things, and no error for a signal | `CreateError` has `OnePerProcess` and `SignalInUse` |
+| No way to lend a descriptor, or to map an image | The first test uses `Stdio::Inherit`. The second moves to slice 3 |
+| Files that 1.4 needed and didn't list | Listed |
+| Nothing exposed the counts for 1.6b | `shutdown_counted` |
+| 1.7: outside crates and four missing sources | 1.7a's table and rows. Only what an engine needs comes along |
+| 1.7: `wrote` tells nobody, and no `Backend` | 1.7b: `GuestRam::tell`. 1.7a runs on the harness alone |
+| 1.7: the kick, bug 2's test, bug 6 half fixed | Settled in 1.7a. `store` covers vectors, x87 and frames, with three new rows |
+| 1.7: sabotages that vanish, the watchdog, the rows | Planted mistakes, a watchdog that kicks, all 29 rows by name |
+| 1.7: hundreds of lint findings | One list of `expect`s for each crate, and 1.7c |
+
+**And what compiling it found,** which nobody had seen: `Requests` had to allocate before there was any memory to find, so there is `Ground` now. `on_stop` couldn't ask a dead CPU for its registers. No lint sees a constant index into a fixed array of bytes, so the x86-64 vector state needs a type. And half of all lint findings were `unreachable_pub`, without one mistake among them.
+
+**The stubs are kept** on the branch `spike/slice-1-stubs`. `carrick-wire/src/bytes.rs`, `ring.rs`, `slot.rs` and `carrick-elf` there have real bodies, which ran on real files. Start from them if you like. They have had no review.
 
 ## The end of slice 1
 
-Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. The idle check runs with every program and finds nothing. **Stop and call the architect** if a system call's exit count can't be made constant, or something needs to wait that is neither a thread nor an object.
+Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.
