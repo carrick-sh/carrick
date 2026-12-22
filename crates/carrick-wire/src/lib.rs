@@ -2,7 +2,7 @@
 //!
 //! It has no word for a thread, a wait, a signal or an address space (OWNER).
 #![no_std]
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#![expect(unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod boot;
 mod end;
