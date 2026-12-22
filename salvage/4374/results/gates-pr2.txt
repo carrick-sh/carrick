@@ -1,0 +1,7 @@
+check-contract-change exit=0 0s
+lint-domains exit=0 1459s
+authority-debt exit=0 89s
+build-cpl0 exit=0 74s
+vmm-kvm exit=0 154s
+check-linux exit=0 90s
+fmt-check exit=0 140s 55e5c051dc

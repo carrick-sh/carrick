@@ -1,0 +1,109 @@
+diff --git a/crates/carrick-core/src/mm/transaction.rs b/crates/carrick-core/src/mm/transaction.rs
+index f2a718cfed..d3e36e5a3b 100644
+--- a/crates/carrick-core/src/mm/transaction.rs
++++ b/crates/carrick-core/src/mm/transaction.rs
+@@ -31,7 +31,7 @@ pub mod owner;
+ pub use owner::*;
+ 
+ mod user_write;
+-pub use user_write::{
++pub use user_write::{MUTANT, mutant,
+     CopyoutDelivery, CopyoutRequest, HELD_OUTPUT_MAX, HeldOutput, HeldWrite, OwedSettlement,
+     OwnedOperationYield, Supply, UserAccess, UserWriteError, UserWriteRequest, UserWriteTarget,
+     UserWriteVenue, VenueRefusal,
+diff --git a/crates/carrick-core/src/mm/transaction/user_write.rs b/crates/carrick-core/src/mm/transaction/user_write.rs
+index c7308580ae..a06931b93d 100644
+--- a/crates/carrick-core/src/mm/transaction/user_write.rs
++++ b/crates/carrick-core/src/mm/transaction/user_write.rs
+@@ -11,6 +11,10 @@ use carrick_guest_arch::{SlotId, UserVa};
+ use carrick_mmu_core::aarch64::descriptor_txn::LiveDescriptorWords;
+ use carrick_mmu_core::owner_mmu::OwnerMmu;
+ 
++/// MUTANT SWITCH (never committed).
++pub static MUTANT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++pub fn mutant(n: u32) -> bool { MUTANT.load(core::sync::atomic::Ordering::Relaxed) == n }
++
+ /// One exact-owner write; the existing transfer owns its byte position.
+ pub struct UserWriteRequest<'a> {
+     pub handle: El1MmHandle,
+@@ -385,7 +389,7 @@ impl<
+             result => result?,
+         };
+         let from = continuation.offset();
+-        let whole = matches!(write, HeldWrite::Source(_));
++        let whole = matches!(write, HeldWrite::Source(_)) && !mutant(5);
+         self.select_window(
+             &editor,
+             continuation,
+@@ -418,7 +422,10 @@ impl<
+                     return Err(UserWriteError::Fault);
+                 }
+             }
+-            HeldWrite::Source(source) => source(&held),
++            HeldWrite::Source(source) => {
++                if mutant(1) { drop(editor); }
++                source(&held)
++            }
+         }
+         Ok(())
+     }
+diff --git a/crates/carrick-el1-linux/src/ipc/epoll.rs b/crates/carrick-el1-linux/src/ipc/epoll.rs
+index 3c41554f99..2abeaebd7a 100644
+--- a/crates/carrick-el1-linux/src/ipc/epoll.rs
++++ b/crates/carrick-el1-linux/src/ipc/epoll.rs
+@@ -686,7 +686,9 @@ fn report<E: IpcExecution, U: UserCopy>(
+     if copy_events(user, buf, &reports[..harvest.reported], layout) {
+         return Report::Events(harvest.reported);
+     }
+-    let _ = region.epoll_restore(object, taken, &Finish);
++    if !carrick_core::mm::transaction::mutant(4) {
++        let _ = region.epoll_restore(object, taken, &Finish);
++    }
+     Report::CopyRefused(harvest.reported)
+ }
+ 
+diff --git a/crates/carrick-el1-linux/src/lib.rs b/crates/carrick-el1-linux/src/lib.rs
+index 170943cc29..e60decc7f9 100644
+--- a/crates/carrick-el1-linux/src/lib.rs
++++ b/crates/carrick-el1-linux/src/lib.rs
+@@ -49,3 +49,14 @@ pub mod x86_signal;
+ mod decoder_tests;
+ #[cfg(test)]
+ mod native_ownership_tests;
++
++#[cfg(test)]
++#[used]
++#[unsafe(link_section = ".init_array")]
++static MUTANT_INIT: extern "C" fn() = {
++    extern "C" fn init() {
++        let n = std::env::var("MUTANT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
++        carrick_core::mm::transaction::MUTANT.store(n, core::sync::atomic::Ordering::Relaxed);
++    }
++    init
++};
+diff --git a/crates/carrick-el1/src/file.rs b/crates/carrick-el1/src/file.rs
+index ecfd5b60bd..58104e3a62 100644
+--- a/crates/carrick-el1/src/file.rs
++++ b/crates/carrick-el1/src/file.rs
+@@ -591,7 +591,7 @@ impl UserCopy for HeldCopy<'_> {
+             address: carrick_guest_arch::UserVa::new(address),
+             len: carrick_guest_arch::GuestLen::new(bytes.len() as u64),
+         };
+-        if self.held.holds(output) && (self.copy)(address, bytes) {
++        if (self.held.holds(output) || carrick_core::mm::transaction::mutant(3)) && (self.copy)(address, bytes) {
+             return true;
+         }
+         self.refused = Some(output);
+diff --git a/crates/carrick-el1/src/substrate/ipc.rs b/crates/carrick-el1/src/substrate/ipc.rs
+index 7e5893c3ef..c04ee16977 100644
+--- a/crates/carrick-el1/src/substrate/ipc.rs
++++ b/crates/carrick-el1/src/substrate/ipc.rs
+@@ -256,7 +256,7 @@ pub fn transfer_with_io<U: UserCopy>(
+                 usize::try_from(base)
+                     .map_err(|_| pipe::Error::Invalid)
+                     .and_then(|copied| {
+-                        p.peek_with(copied, op.progress.remaining(), &mut deliver)
++                        p.peek_with(if carrick_core::mm::transaction::mutant(2) { 0 } else { copied }, op.progress.remaining(), &mut deliver)
+                     })
+             } else {
+                 let step = p.read_with(op.progress.remaining(), &mut deliver);

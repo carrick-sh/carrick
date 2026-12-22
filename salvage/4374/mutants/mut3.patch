@@ -1,0 +1,135 @@
+diff --git a/crates/carrick-core/src/mm/transaction/user_write.rs b/crates/carrick-core/src/mm/transaction/user_write.rs
+index e94009bbaa..0f5d891b10 100644
+--- a/crates/carrick-core/src/mm/transaction/user_write.rs
++++ b/crates/carrick-core/src/mm/transaction/user_write.rs
+@@ -397,7 +397,7 @@ impl<
+             result => result?,
+         };
+         let from = continuation.offset();
+-        let whole = matches!(write, HeldWrite::Source(_));
++        let whole = matches!(write, HeldWrite::Source(_)) || carrick_sched_core::spaces::mutant() == 9;
+         self.select_window(
+             &editor,
+             continuation,
+diff --git a/crates/carrick-el1-linux/src/ipc.rs b/crates/carrick-el1-linux/src/ipc.rs
+index 7d16c742b7..03ee10c6ae 100644
+--- a/crates/carrick-el1-linux/src/ipc.rs
++++ b/crates/carrick-el1-linux/src/ipc.rs
+@@ -633,7 +633,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
+                 let timed_out = reason == Some(carrick_sched_core::Handback::Timeout)
+                     && op.kind == IpcOpKind::EpollWait;
+                 if interrupted || timed_out {
+-                    user.end_copy_turn();
++                    if carrick_sched_core::spaces::mutant() != 4 { user.end_copy_turn(); }
+                     finish(sched, token, &venue.region);
+                     if timed_out {
+                         set_result(frame, 0);
+@@ -2690,7 +2690,7 @@ fn run<E: IpcExecution, M: UserCopy>(
+     // An operation that parked on its owner with the next turn kept goes on
+     // in that delivery: the turn ends with the hold it is for.
+     let mut held = None;
+-    if resumed && user.retains_copy_turn() {
++    if resumed && user.retains_copy_turn() && carrick_sched_core::spaces::mutant() != 5 {
+         held = held_window(region, &token, &op);
+         if held.is_none() {
+             user.end_copy_turn();
+diff --git a/crates/carrick-el1-linux/src/ipc/epoll.rs b/crates/carrick-el1-linux/src/ipc/epoll.rs
+index 8ff23bb141..ebe44e6d6e 100644
+--- a/crates/carrick-el1-linux/src/ipc/epoll.rs
++++ b/crates/carrick-el1-linux/src/ipc/epoll.rs
+@@ -123,7 +123,7 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
+         op.deadline.get().map_or(Wait::Forever, Wait::Until)
+     };
+     let record = sched.zone().slot(sched.slot()).current();
+-    let delivered = if user.retains_copy_turn() {
++    let delivered = if user.retains_copy_turn() && carrick_sched_core::spaces::mutant() != 5 {
+         resume_delivery(sched, frame, venue, user, token, op)
+     } else {
+         finish(sched, token, &venue.region);
+diff --git a/crates/carrick-el1-linux/src/native_process_runtime.rs b/crates/carrick-el1-linux/src/native_process_runtime.rs
+index 631b7a814c..c595d075c3 100644
+--- a/crates/carrick-el1-linux/src/native_process_runtime.rs
++++ b/crates/carrick-el1-linux/src/native_process_runtime.rs
+@@ -9426,7 +9426,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
+             return;
+         };
+         match written {
+-            Err(error) if fork_intent_policy(error) == ForkIntentPolicy::Keep => self
++            Err(error) if carrick_sched_core::spaces::mutant() == 7 || (carrick_sched_core::spaces::mutant() != 8 && fork_intent_policy(error) == ForkIntentPolicy::Keep) => self
+                 .runtime
+                 .graph
+                 .lock()
+diff --git a/crates/carrick-sched-core/src/spaces.rs b/crates/carrick-sched-core/src/spaces.rs
+index fa0e100135..5b4be12416 100644
+--- a/crates/carrick-sched-core/src/spaces.rs
++++ b/crates/carrick-sched-core/src/spaces.rs
+@@ -107,6 +107,21 @@ struct JournalSlot {
+     end_prot: AtomicU64,
+ }
+ 
++/// Mutant switch.
++#[cfg(target_os = "none")]
++pub fn mutant() -> u32 { 0 }
++/// Mutant switch.
++#[cfg(not(target_os = "none"))]
++pub fn mutant() -> u32 {
++    unsafe extern "C" { fn getenv(name: *const u8) -> *const u8; }
++    unsafe {
++        let p = getenv(b"MUTANT\0".as_ptr());
++        if p.is_null() { return 0; }
++        let (mut n, mut i) = (0u32, 0);
++        while *p.add(i) != 0 { n = n * 10 + u32::from(*p.add(i) - b'0'); i += 1; }
++        n
++    }
++}
+ /// Encoding version for `SpaceEntry::active_editor`, folded into the image
+ /// ABI layout hash so a guest image and host that disagree refuse to boot.
+ pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 2;
+@@ -482,10 +497,11 @@ impl EditorWord {
+ 
+     /// `holder` takes the editor for `class`. A fork that holds it was not
+     /// turned away for good.
+-    const fn taken_by(self, holder: EditorHolder, class: IntentClass) -> Self {
++    fn taken_by(self, holder: EditorHolder, class: IntentClass) -> Self {
+         let taken = self.with_holder(holder);
+         match class {
+-            IntentClass::Fork => Self(taken.0 & !FORK_TURNED_AWAY),
++            IntentClass::Fork if mutant() != 10 => Self(taken.0 & !FORK_TURNED_AWAY),
++            IntentClass::Fork => taken,
+             IntentClass::Copy => taken,
+         }
+     }
+@@ -1244,7 +1260,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
+     /// claim goes back to `slot`, so this guard's release leaves the word
+     /// reserved for the next hold.
+     pub fn keep_copy_turn(&mut self, slot: &mut ForkIntentSlot) {
+-        if let Some(intent) = self.clear_intent.take() {
++        if mutant() != 6 && let Some(intent) = self.clear_intent.take() {
+             *slot = ForkIntentSlot::from_claim(ForkIntentClaim {
+                 index: self.index,
+                 key: self.key,
+@@ -1979,6 +1995,7 @@ impl AddressSpaces {
+                             check_intent_live(entry, index, key, &existing, venue.zone);
+                         }
+                         if class == IntentClass::Fork
++                            && mutant() != 2
+                             && !current.fork_turned_away()
+                             && let Err(actual) = entry.active_editor.compare_exchange(
+                                 current.raw(),
+@@ -2023,7 +2040,7 @@ impl AddressSpaces {
+                     } else {
+                         EditorRefusalKind::OrdinaryHolder
+                     };
+-                    if class == IntentClass::Copy && current.fork_turned_away() {
++                    if class == IntentClass::Copy && (current.fork_turned_away() || mutant() == 1) {
+                         refused_kind = Some(kind);
+                         break;
+                     }
+@@ -2107,6 +2124,7 @@ impl AddressSpaces {
+             return Err(IntendingEditRefusal::Gate);
+         }
+         if class == IntentClass::Copy
++            && mutant() != 3
+             && let Some(claim) = slot.take_claim()
+         {
+             editor.clear_fork_intent(claim);

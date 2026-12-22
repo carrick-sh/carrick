@@ -1,0 +1,107 @@
+diff --git a/crates/carrick-el1-linux/src/native_process_runtime.rs b/crates/carrick-el1-linux/src/native_process_runtime.rs
+index 3b42699cd9..a4ef9e131d 100644
+--- a/crates/carrick-el1-linux/src/native_process_runtime.rs
++++ b/crates/carrick-el1-linux/src/native_process_runtime.rs
+@@ -14269,14 +14269,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
+                 prepared.commit(self.service, child_task, child_execution, child_entry_task)
+             })
+         };
+-        let published = match result {
++        let (published, _kept) = match result {
+             Ok(p) => {
+                 member_registration.commit_registration();
+                 // The child owns its slot from here. It can run, and exit,
+                 // on another CPU as soon as it is queued below, so the
+                 // parent's reference ends before that (#4378).
+-                drop(member_registration);
+-                p
++                let kept = MUTANT_KEEP.load(Ordering::Relaxed).then_some(member_registration);
++                (p, kept)
+             }
+             Err(failure) => {
+                 drop(member_registration);
+@@ -25395,3 +25395,16 @@ mod tests {
+         );
+     }
+ }
++
++/// Mutation switch for the lane's own proof; never committed.
++pub(crate) static MUTANT_KEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++#[cfg(test)]
++#[used]
++#[unsafe(link_section = ".init_array")]
++static MUTANT_INIT: extern "C" fn() = {
++    extern "C" fn init() {
++        let on = std::env::var("MUTANT").is_ok_and(|v| v == "1");
++        MUTANT_KEEP.store(on, core::sync::atomic::Ordering::Relaxed);
++    }
++    init
++};
+diff --git a/crates/carrick-hal/src/fork_stock.rs b/crates/carrick-hal/src/fork_stock.rs
+index 5b1806ae7c..43bf38e958 100644
+--- a/crates/carrick-hal/src/fork_stock.rs
++++ b/crates/carrick-hal/src/fork_stock.rs
+@@ -2921,7 +2921,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
+         } = self;
+         !pending.is_empty()
+             || !lent_lifecycles.is_empty()
+-            || !departed_lifecycles.is_empty()
++            || (!mutant(7) && !departed_lifecycles.is_empty())
+             || !children.is_empty()
+             || !roots.is_empty()
+             || !exec_predecessors.is_empty()
+@@ -5588,7 +5588,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
+     /// True when a retired child, or a departed vfork child's record, is
+     /// waiting for reclaim.
+     pub fn has_quarantine(&self) -> bool {
+-        !self.quarantine.is_empty() || !self.departed_lifecycles.is_empty()
++        !self.quarantine.is_empty() || (!mutant(4) && !self.departed_lifecycles.is_empty())
+     }
+ 
+     pub fn is_quarantined(&self, mm: ReservationMm) -> bool {
+@@ -6579,7 +6579,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
+             .counters
+             .lender_reclaim_deferrals
+             .saturating_add(deferred_lenders);
+-        let mut reclaimed = self.settle_departed_lifecycles(&mut clear_lifecycle);
++        let mut reclaimed = if mutant(8) { 0 } else { self.settle_departed_lifecycles(&mut clear_lifecycle) };
+         for (key, absence) in candidates {
+             let mm = key.mm().ok_or(ForkStockServiceError::InvalidRecord)?;
+             let child = self
+@@ -6905,3 +6905,8 @@ pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleL
+ 
+ #[cfg(test)]
+ mod tests;
++
++/// Mutation switch for the lane's own proof; never committed.
++pub fn mutant(n: u32) -> bool {
++    std::env::var("MUTANT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(n)
++}
+diff --git a/crates/carrick-hal/src/fork_stock/crossing.rs b/crates/carrick-hal/src/fork_stock/crossing.rs
+index efd7a48e5e..8a99da263c 100644
+--- a/crates/carrick-hal/src/fork_stock/crossing.rs
++++ b/crates/carrick-hal/src/fork_stock/crossing.rs
+@@ -455,7 +455,8 @@ pub unsafe fn serve_vfork_lend<T: super::ChildAddressTags, C>(
+     execution: GrantExecution,
+     borrower: VforkBorrower,
+ ) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+-    owner.settle_departed_lifecycles(|life| {
++    let settle = !super::mutant(5);
++    owner.settle_departed_lifecycles(|life| settle && {
+         // SAFETY: the caller's contract; the stock owns a departed record.
+         unsafe { lifecycle_window(venue, life) }
+             .is_some_and(|window| window.clear(life).is_cleared())
+diff --git a/crates/carrick-hal/src/fork_stock/lifecycle_loan.rs b/crates/carrick-hal/src/fork_stock/lifecycle_loan.rs
+index 1b090edee1..c21f2efedc 100644
+--- a/crates/carrick-hal/src/fork_stock/lifecycle_loan.rs
++++ b/crates/carrick-hal/src/fork_stock/lifecycle_loan.rs
+@@ -209,6 +209,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
+         }
+         let cleared = match clear_lifecycle(lent.lifecycle) {
+             LifecycleClear::Cleared => true,
++            LifecycleClear::Referenced if super::mutant(2) => return Err(ForkStockServiceError::ExposedDirtyTable),
++            LifecycleClear::Referenced if super::mutant(3) => true,
++            LifecycleClear::Foreign if super::mutant(6) => false,
+             LifecycleClear::Referenced => false,
+             LifecycleClear::Foreign => return Err(ForkStockServiceError::ExposedDirtyTable),
+         };
