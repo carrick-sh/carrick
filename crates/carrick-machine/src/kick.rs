@@ -41,6 +41,10 @@ thread_local! {
     static REGISTERED: RefCell<ClearOnExit> = const { RefCell::new(ClearOnExit(Vec::new())) };
 }
 
+/// A thread tried to listen for a second CPU while already listening for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlreadyListening;
+
 /// Shared kick state for one CPU. An adapter supplies only the call that interrupts `T`
 /// (e.g. `pthread_kill` for KVM, `hv_vcpus_exit` for HVF).
 pub struct Kick<T: Copy + Send + 'static> {
@@ -77,11 +81,23 @@ impl<T: Copy + Send + 'static> Kick<T> {
         self.wanted.swap(false, SeqCst)
     }
     /// Registers the calling thread's target `T`. A thread-local guard clears it at thread exit
-    /// even if the caller never runs [`Kick::stop_listening`].
-    pub fn listen(&self, target: T) {
+    /// even if the caller never runs [`Kick::stop_listening`]. Refuses if this thread already
+    /// listens for a CPU (dropping one would restore an earlier signal mask while the other runs).
+    pub fn listen(&self, target: T) -> Result<(), AlreadyListening> {
         let slot: Box<dyn Clear> = Box::new(self.entry.clone());
-        REGISTERED.with(|reg| reg.borrow_mut().0.push(slot));
+        let added = REGISTERED.with(|reg| {
+            let mut list = reg.borrow_mut();
+            if !list.0.is_empty() {
+                return false;
+            }
+            list.0.push(slot);
+            true
+        });
+        if !added {
+            return Err(AlreadyListening);
+        }
         *self.entry() = Some(target);
+        Ok(())
     }
     /// Clears the target and unregisters the thread-exit guard.
     pub fn stop_listening(&self) {
