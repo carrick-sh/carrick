@@ -2179,7 +2179,7 @@ pub enum HeadDemand {
     Ring,
     /// Every thread queued is the ring's, held back by its address space's
     /// gate. No executor can run one either: the slot sleeps until the gate's
-    /// release reschedules it ([`ZoneTables::take_gate_sleepers`]).
+    /// release reschedules it (`ZoneTables::take_gate_sleepers`).
     Gate,
     /// `record` waits for the slot's stopped executor to sweep it or hand it
     /// back to its host owner.
