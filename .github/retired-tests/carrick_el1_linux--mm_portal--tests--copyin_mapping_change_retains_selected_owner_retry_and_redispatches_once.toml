@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::mm_portal::tests::copyin_mapping_change_retains_selected_owner_retry_and_redispatches_once"
+reason = "#4374: selection and use share one editor hold, so a mapping change can no longer land between them. The replacement shows the change refused during the hold, and one wake for a waiter on a held root."
+replaced_by = "carrick_el1_linux::mm_portal::tests::copyin_mapping_change_cannot_split_a_held_preparation_and_a_held_root_wakes_it_once"
+pr = 4383

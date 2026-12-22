@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::ipc::tests::serial_host::native_copyout_host_yield_clears_the_ready_progress_guard"
+reason = "#4374: the per-offset ready guard is gone. The same run (a prefix, a Busy owner, a host yield) now delivers the rest under a new hold."
+replaced_by = "carrick_el1_linux::ipc::tests::serial_host::native_copyout_host_yield_delivers_through_a_fresh_hold"
+pr = 4383
