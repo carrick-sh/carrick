@@ -51,25 +51,33 @@ mutant() {
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/before-cli.log" 2>&1
 
 # M1: main's own parser back, and with it the Unicode regex every start compiled.
-mutant M1 "$spec" 's/inner: parse_reference(input)?,/inner: input.parse::<Reference>()?,/' \
-    'left == right` failed: "ubuntu:é"' a_reference_is_ascii -- "${spec_tests[@]}"
+parser='s/inner: parse_reference(input)?,/inner: input.parse::<Reference>()?,/'
+mutant M1 "$spec" "$parser" 'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
 # M2: 4 s of waiting before the guest boots. Load excuses part of a fixed wait,
 # so it is far longer than the budget.
 mutant M2 "$main" 's/^    run_cli(Cli::parse())/    std::thread::sleep(std::time::Duration::from_secs(4));\n&/' \
-    'OVER total' "$live" -- "${cli_tests[@]}" "$live"
+    'OVER total wait' "$live" -- "${cli_tests[@]}" "$live"
 # M3: a Unicode class back in the tag.
 mutant M3 "$spec" 's/\[a-zA-Z0-9_\.-\]{{0,127}}/[\\\\w.-]{{0,127}}/; s/\.unicode(false)/.unicode(true)/' \
     'compiles within its size budget' a_reference_is_ascii -- "${spec_tests[@]}"
 # M4: no default `library/` namespace.
 mutant M4 "$spec" 's/format!("library\/{path}")/path.to_owned()/' \
     'left == right` failed' an_ascii_reference_parses_as_oci_client_parses_it -- "${spec_tests[@]}"
-# M5: the budget ignores the load on the host.
-mutant M5 "$gate" 's/dilation: self.pace.dilation(start_ms, end_ms),/dilation: 1.0,/' \
-    'first: 300.0 ms beyond its sleeps, d=1.00' load_excuses_the_phase_it_was_in -- "${cli_tests[@]}" overhead_budget
+# M5: the wait budget ignores the load on the host.
+mutant M5 "$gate" 's/dilation: self.pace.dilation(start.at_ms, end.at_ms),/dilation: 1.0,/' \
+    '300.0 ms beyond its sleeps, d=1.00' load_excuses_the_phase_it_was_in -- "${cli_tests[@]}" overhead_budget
 # M6: one load figure for the whole run, most of which is asleep.
-mutant M6 "$gate" 's/dilation: self.pace.dilation(start_ms, end_ms),/dilation: self.pace.dilation(0.0, self.end_ms),/' \
-    'first: 300.0 ms beyond its sleeps' a_quiet_sleep_does_not_hide_load_in_a_short_phase -- "${cli_tests[@]}" overhead_budget
+mutant M6 "$gate" 's/dilation: self.pace.dilation(start.at_ms, end.at_ms),/dilation: self.pace.dilation(0.0, self.end.at_ms),/' \
+    '300.0 ms beyond its sleeps' a_quiet_sleep_does_not_hide_load_in_a_short_phase -- "${cli_tests[@]}" overhead_budget
+# M7: M1 again, caught on a host with no KVM and no counter.
+mutant M7 "$spec" "$parser" 'left == right` failed: "ubuntu:é"' a_reference_is_ascii -- "${spec_tests[@]}"
+# M8: the counter covers the process's first thread only.
+mutant M8 "$gate" 's/\.inherit(true)/.inherit(false)/' \
+    'worked.user_m > 5.0' a_live_run_is_timed_and_counted_by_line -- "${cli_tests[@]}" overhead_budget
+# M9: load excuses instructions as well as waiting.
+mutant M9 "$gate" 's/self.executed.user_m > self.phase.user_budget_m/self.executed.user_m \/ self.dilation > self.phase.user_budget_m/' \
+    'left == right` failed' each_phase_is_held_to_its_own_instructions_at_any_load -- "${cli_tests[@]}" overhead_budget
 
 "${spec_tests[@]}" > "$logs/after-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/after-cli.log" 2>&1
-echo "Green on the restored tree, 6 mutants killed. Logs in $logs"
+echo "Green on the restored tree, 9 mutants killed. Logs in $logs"

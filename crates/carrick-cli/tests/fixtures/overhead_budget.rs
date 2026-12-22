@@ -1,13 +1,20 @@
 //! Non-sleep overhead budget for a guest fixture that sleeps by design (#3642).
 //!
-//! `x86_child_socket_wake.c` sleeps 3.5 s across its timeout and wake rows. A
-//! cap on its total wall time gives Carrick what the sleep leaves over, and on
-//! a loaded host that is too little for a run with nothing wrong. This budget
-//! bounds the wall time beyond the designed sleep instead, and allows for the
-//! load on the host.
+//! `x86_child_socket_wake.c` sleeps 3.5 s across its timeout and wake rows, so
+//! its total wall time says little about Carrick. This budget splits the run
+//! into phases and bounds two things instead.
 //!
-//! [`PaceProbe`] measures that load. One thread repeats a fixed unit of
-//! pure-CPU work for as long as the guest runs, so over any window
+//! **Work: the instructions each phase executes.** [`InstructionCounter`]
+//! counts them in every thread and child of the timed process. Load does not
+//! change the count, so these budgets are tight. No clock can do this in a VM,
+//! where wall and CPU time both take in whatever else runs on the physical
+//! host: one binary's boot took 112 to 357 ms of CPU time in 14 runs that
+//! executed the same number of user instructions within 1%.
+//!
+//! **Waiting: the wall time beyond the designed sleep, over the whole run.**
+//! Load does change that, so it is loose, and it is divided by the load that
+//! [`PaceProbe`] measures. One thread repeats a fixed unit of pure-CPU work for
+//! as long as the guest runs, so over any window
 //!
 //! ```text
 //! d = window wall time / (units finished in it * REFERENCE_UNIT_MS)
@@ -15,19 +22,11 @@
 //!
 //! is how much slower than the quiet calibration host that same window was. A
 //! probe before and after the run would miss load that came and went during
-//! it, which is the normal case in a parallel test lane. The run is split into
-//! phases, and each phase's cost is divided by its own `d`: over the whole run,
-//! `d` would mostly describe the sleeps.
-//!
-//! This is a backstop for gross cost and added waiting, not a way to find a
-//! small regression, and it must stay loose. In a VM, neither wall nor CPU time
-//! measures work: both take in whatever else runs on the physical host, which a
-//! probe inside the VM sees only in part. One binary's boot took 112 to 357 ms
-//! of CPU time in 14 runs that executed the same number of instructions within
-//! 1%. Tighter budgets than this one, on either clock, failed runs with nothing
-//! wrong.
+//! it, which is the normal case in a parallel test lane. Each phase is divided
+//! by its own `d`: over the whole run, `d` would mostly describe the sleeps.
 
 use carrick_portable::{HostProcessId, process_exit_fd};
+use perf_event::{Builder, Counter};
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::process::Child;
@@ -56,6 +55,9 @@ pub struct Phase {
     pub ends_at: Option<&'static str>,
     /// Sleeps and timeouts the fixture itself asks for in this phase.
     pub designed_sleep_ms: f64,
+    /// Most instructions the phase may execute, in millions, on any host.
+    pub user_budget_m: f64,
+    pub kernel_budget_m: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,12 +69,52 @@ pub struct OverheadBudget {
     pub quiet_total_ms: f64,
 }
 
-/// What one phase cost: its wall time beyond the designed sleep, and `d`.
+/// Millions of instructions executed so far, or in one phase.
+#[derive(Clone, Copy, Debug)]
+pub struct Instructions {
+    pub user_m: f64,
+    /// `None` where the host lets a process count its user mode only.
+    pub kernel_m: Option<f64>,
+}
+
+impl Instructions {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            user_m: self.user_m - earlier.user_m,
+            kernel_m: self
+                .kernel_m
+                .zip(earlier.kernel_m)
+                .map(|(now, then)| now - then),
+        }
+    }
+}
+
+/// When something happened, in milliseconds since the probe started, and what
+/// the timed process had executed by then.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    pub at_ms: f64,
+    pub executed: Instructions,
+}
+
+/// What one phase cost: the instructions it executed, its wall time beyond the
+/// designed sleep, and `d`.
 #[derive(Clone, Copy, Debug)]
 pub struct PhaseCost {
-    pub name: &'static str,
+    pub phase: Phase,
+    pub executed: Instructions,
     pub wall_ms: f64,
     pub dilation: f64,
+}
+
+impl PhaseCost {
+    fn exceeded(&self) -> bool {
+        self.executed.user_m > self.phase.user_budget_m
+            || self
+                .executed
+                .kernel_m
+                .is_some_and(|kernel_m| kernel_m > self.phase.kernel_budget_m)
+    }
 }
 
 /// A finished run's costs against its budget.
@@ -91,63 +133,87 @@ impl OverheadReport {
     }
 
     pub fn exceeded(&self) -> bool {
+        self.waited_too_long() || self.phases.iter().any(PhaseCost::exceeded)
+    }
+
+    fn waited_too_long(&self) -> bool {
         self.total_ms() > self.budget_ms
     }
 }
 
 impl std::fmt::Display for OverheadReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for phase in &self.phases {
+        let verdict = |exceeded| if exceeded { "OVER" } else { "ok" };
+        for cost in &self.phases {
+            let kernel = cost.executed.kernel_m.map_or_else(
+                || "not countable here".to_owned(),
+                |kernel_m| format!("{kernel_m:.1} of {:.0} M", cost.phase.kernel_budget_m),
+            );
             writeln!(
                 f,
-                "  {}: {:.1} ms beyond its sleeps, d={:.2}",
-                phase.name, phase.wall_ms, phase.dilation
+                "  {} {} instructions: user {:.1} of {:.0} M, kernel {kernel}; \
+                 {:.1} ms beyond its sleeps, d={:.2}",
+                verdict(cost.exceeded()),
+                cost.phase.name,
+                cost.executed.user_m,
+                cost.phase.user_budget_m,
+                cost.wall_ms,
+                cost.dilation
             )?;
         }
         writeln!(
             f,
-            "  {} total: {:.1} ms at d=1, budget {:.0} ms",
-            if self.exceeded() { "OVER" } else { "ok" },
+            "  {} total wait: {:.1} of {:.0} ms at d=1",
+            verdict(self.waited_too_long()),
             self.total_ms(),
             self.budget_ms
         )
     }
 }
 
-/// What the harness measured about one finished run, in milliseconds since the
-/// probe started.
+/// What the harness measured about one finished run.
 pub struct RunTiming {
     /// Process exit.
-    pub end_ms: f64,
+    pub end: Moment,
     /// When each stdout line's first word first arrived.
-    pub markers: Vec<(String, f64)>,
+    pub markers: Vec<(String, Moment)>,
     pub pace: HostPace,
 }
 
 impl RunTiming {
     pub fn report(&self, budget: &OverheadBudget) -> OverheadReport {
-        let mut start_ms = 0.0;
+        let mut start = Moment {
+            at_ms: 0.0,
+            executed: Instructions {
+                user_m: 0.0,
+                kernel_m: Some(0.0),
+            },
+        };
         let phases = budget
             .phases
             .iter()
-            .map(|phase| {
-                let end_ms = phase.ends_at.map_or(self.end_ms, |word| {
+            .map(|&phase| {
+                let end = phase.ends_at.map_or(self.end, |word| {
                     self.markers
                         .iter()
                         .find(|(name, _)| name == word)
-                        .map(|&(_, at_ms)| at_ms)
+                        .map(|&(_, moment)| moment)
                         .unwrap_or_else(|| panic!("no {word:?} line in {:?}", self.markers))
                 });
                 let cost = PhaseCost {
-                    name: phase.name,
-                    wall_ms: end_ms - start_ms - phase.designed_sleep_ms,
-                    dilation: self.pace.dilation(start_ms, end_ms),
+                    phase,
+                    executed: end.executed.since(start.executed),
+                    wall_ms: end.at_ms - start.at_ms - phase.designed_sleep_ms,
+                    dilation: self.pace.dilation(start.at_ms, end.at_ms),
                 };
-                start_ms = end_ms;
+                start = end;
                 cost
             })
             .collect();
-        assert_eq!(start_ms, self.end_ms, "the last phase ends at process exit");
+        assert_eq!(
+            start.at_ms, self.end.at_ms,
+            "the last phase ends at process exit"
+        );
         OverheadReport {
             phases,
             budget_ms: budget.quiet_total_ms,
@@ -223,11 +289,16 @@ impl PaceProbe {
         self.worker.join().expect("pace probe thread")
     }
 
-    /// Drain `stdout` on its own thread, timing the first line that starts with
-    /// each word.
-    pub fn time_lines(&self, stdout: impl Read + Send + 'static) -> TimedLines {
+    /// Drain `stdout` on its own thread, taking the [`Moment`] of the first line
+    /// that starts with each word.
+    pub fn time_lines(
+        &self,
+        counter: &Arc<Mutex<InstructionCounter>>,
+        stdout: impl Read + Send + 'static,
+    ) -> TimedLines {
         let start = self.start;
-        let markers = Arc::new(Mutex::new(Vec::<(String, f64)>::new()));
+        let counter = Arc::clone(counter);
+        let markers = Arc::new(Mutex::new(Vec::<(String, Moment)>::new()));
         let seen = Arc::clone(&markers);
         let bytes = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -237,12 +308,15 @@ impl PaceProbe {
                 if reader.read_until(b'\n', &mut bytes)? == 0 {
                     return Ok(bytes);
                 }
-                let at_ms = ms(start.elapsed());
+                let moment = Moment {
+                    executed: counter.lock().unwrap().read(),
+                    at_ms: ms(start.elapsed()),
+                };
                 let line = String::from_utf8_lossy(&bytes[line_start..]);
                 if let Some(word) = line.split_whitespace().next() {
                     let mut seen = seen.lock().unwrap();
                     if seen.iter().all(|(name, _)| name != word) {
-                        seen.push((word.to_owned(), at_ms));
+                        seen.push((word.to_owned(), moment));
                     }
                 }
             }
@@ -254,7 +328,63 @@ impl PaceProbe {
 /// A child's stdout being drained, and when each line's first word arrived.
 pub struct TimedLines {
     pub bytes: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
-    pub markers: Arc<Mutex<Vec<(String, f64)>>>,
+    pub markers: Arc<Mutex<Vec<(String, Moment)>>>,
+}
+
+/// Counts the instructions the next process this thread spawns executes, from
+/// its `execve` on, in all its threads and children.
+///
+/// A host that cannot count them fails the gate. Nothing here falls back to a
+/// clock or skips: a lane without a counter must say so, not pass.
+pub struct InstructionCounter {
+    user: Counter,
+    kernel: Option<Counter>,
+}
+
+impl InstructionCounter {
+    /// Call on the thread that will spawn the process: a counter is inherited
+    /// from the thread it was opened on, and stays off until `execve`.
+    pub fn for_next_exec() -> Self {
+        let open = |count_user: bool| {
+            let mut builder = Builder::new();
+            builder
+                .inherit(true)
+                .enable_on_exec(true)
+                .exclude_user(!count_user)
+                .exclude_kernel(count_user);
+            builder.build()
+        };
+        let user = open(true).unwrap_or_else(|error| {
+            panic!(
+                "the overhead gate (#3642) cannot count instructions on this host: {error}. \
+                 It needs a hardware instruction counter and permission to count the \
+                 process's own user mode (kernel.perf_event_paranoid <= 2)"
+            )
+        });
+        let kernel = match open(false) {
+            Ok(counter) => Some(counter),
+            // Counting the kernel needs more permission than counting oneself.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(error) => panic!("count kernel instructions: {error}"),
+        };
+        Self { user, kernel }
+    }
+
+    pub fn read(&mut self) -> Instructions {
+        let millions = |counter: &mut Counter| {
+            let read = counter.read_count_and_time().expect("read the counter");
+            // A counter that shared its hardware saw only part of the run.
+            assert_eq!(
+                read.time_running, read.time_enabled,
+                "the instruction counter was not on the CPU for the whole run"
+            );
+            read.count as f64 / 1e6
+        };
+        Instructions {
+            user_m: millions(&mut self.user),
+            kernel_m: self.kernel.as_mut().map(millions),
+        }
+    }
 }
 
 fn pace_unit() {
@@ -309,11 +439,15 @@ mod tests {
                 name: "first",
                 ends_at: Some("a"),
                 designed_sleep_ms: 200.0,
+                user_budget_m: 100.0,
+                kernel_budget_m: 40.0,
             },
             Phase {
                 name: "second",
                 ends_at: None,
                 designed_sleep_ms: 1000.0,
+                user_budget_m: 10.0,
+                kernel_budget_m: 4.0,
             },
         ],
         quiet_total_ms: 150.0,
@@ -333,12 +467,61 @@ mod tests {
     /// The report of a run whose `a` line arrives at `a_ms` and which ends at
     /// `end_ms`.
     fn report(a_ms: f64, end_ms: f64, pace: HostPace) -> OverheadReport {
+        report_executing([(90.0, Some(30.0)), (99.0, Some(33.0))], a_ms, end_ms, pace)
+    }
+
+    /// As [`report`], having executed `(user, kernel)` million instructions by
+    /// the `a` line and by exit.
+    fn report_executing(
+        [by_a, by_end]: [(f64, Option<f64>); 2],
+        a_ms: f64,
+        end_ms: f64,
+        pace: HostPace,
+    ) -> OverheadReport {
+        let moment = |at_ms, (user_m, kernel_m)| Moment {
+            at_ms,
+            executed: Instructions { user_m, kernel_m },
+        };
         RunTiming {
-            end_ms,
-            markers: vec![("a".to_owned(), a_ms)],
+            end: moment(end_ms, by_end),
+            markers: vec![("a".to_owned(), moment(a_ms, by_a))],
             pace,
         }
         .report(&BUDGET)
+    }
+
+    #[test]
+    fn each_phase_is_held_to_its_own_instructions_at_any_load() {
+        let over = |executed, d: f64| {
+            let run = report_executing(executed, 280.0, 1340.0, pace(2000.0, |_| d));
+            assert!(run.total_ms() <= run.budget_ms, "{run}");
+            run.phases
+                .iter()
+                .map(PhaseCost::exceeded)
+                .collect::<Vec<_>>()
+        };
+        for d in [1.0, 5.0] {
+            assert_eq!(
+                over([(99.0, Some(39.0)), (108.0, Some(42.0))], d),
+                [false, false]
+            );
+            // Too many user instructions, then too many kernel ones.
+            assert_eq!(
+                over([(101.0, Some(39.0)), (110.0, Some(42.0))], d),
+                [true, false]
+            );
+            assert_eq!(
+                over([(99.0, Some(41.0)), (108.0, Some(44.0))], d),
+                [true, false]
+            );
+            // The first phase's room is not the second's.
+            assert_eq!(
+                over([(50.0, Some(9.0)), (61.0, Some(12.0))], d),
+                [false, true]
+            );
+            // User mode is still checked where the kernel cannot be counted.
+            assert_eq!(over([(101.0, None), (110.0, None)], d), [true, false]);
+        }
     }
 
     #[test]
@@ -389,26 +572,42 @@ mod tests {
         assert!((d - 1000.0 / REFERENCE_UNIT_MS).abs() < 1e-6, "{d}");
     }
 
-    /// The live clocks, on a child that sleeps between its lines.
+    /// The live clocks and counter, on a child whose own child does the work.
     #[test]
-    fn a_live_run_times_each_first_word_once() {
+    fn a_live_run_is_timed_and_counted_by_line() {
         let probe = PaceProbe::start();
+        let counter = Arc::new(Mutex::new(InstructionCounter::for_next_exec()));
+        // The harness's own work is not the process's.
+        for _ in 0..100 {
+            pace_unit();
+        }
+        let before = counter.lock().unwrap().read();
+        assert_eq!(before.user_m, 0.0, "{before:?}");
+        let work = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done";
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "echo a 1; echo a 2; sleep 0.2; echo b"])
+            .args([
+                "-c",
+                &format!("echo a 1; echo a 2; sleep 0.2; echo b; ({work}); echo c"),
+            ])
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let lines = probe.time_lines(child.stdout.take().unwrap());
+        let lines = probe.time_lines(&counter, child.stdout.take().unwrap());
         assert!(exits_within(&child, Duration::from_secs(60)));
         let end_ms = probe.elapsed_ms();
-        assert_eq!(lines.bytes.join().unwrap().unwrap(), b"a 1\na 2\nb\n");
+        assert_eq!(lines.bytes.join().unwrap().unwrap(), b"a 1\na 2\nb\nc\n");
         assert!(child.wait().unwrap().success());
         let markers = std::mem::take(&mut *lines.markers.lock().unwrap());
-        let [(a_name, a_ms), (b_name, b_ms)] = &markers[..] else {
+        let [(a_name, a), (b_name, b), (c_name, c)] = &markers[..] else {
             panic!("{markers:?}")
         };
-        assert_eq!((a_name.as_str(), b_name.as_str()), ("a", "b"));
-        assert!(b_ms - a_ms >= 199.0, "{markers:?}");
+        assert_eq!([a_name, b_name, c_name], ["a", "b", "c"]);
+        assert!(b.at_ms - a.at_ms >= 199.0, "{markers:?}");
+        // The loop runs in a subshell: 20,000 turns of an interpreter.
+        let slept = b.executed.since(a.executed);
+        let worked = c.executed.since(b.executed);
+        assert!(worked.user_m > 5.0, "{worked:?}");
+        assert!(slept.user_m < worked.user_m / 2.0, "{slept:?} {worked:?}");
         let d = probe.finish().dilation(0.0, end_ms);
         assert!(d.is_finite() && d >= 1.0, "{d}");
     }
