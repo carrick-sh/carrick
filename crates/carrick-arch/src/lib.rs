@@ -105,6 +105,8 @@ pub enum UserFault {
     Step,
     Divide,
     Float,
+    /// The CPU refused, and doesn't say which address. Only x86-64 has it.
+    GeneralProtection,
     Unaligned {
         va: u64,
     },
