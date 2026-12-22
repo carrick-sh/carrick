@@ -11645,84 +11645,56 @@
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
+      "owner": "carrick_image::ImageInfo::new",
       "lane": "freebsd_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
+      "owner": "carrick_image::ImageInfo::new",
       "lane": "linux_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
+      "owner": "carrick_image::ImageInfo::new",
       "lane": "macos_cli_default",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
+      "owner": "carrick_image::ImageInfo::new",
       "lane": "netbsd_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::gc_blobs",
+      "owner": "carrick_image::entries::read_image_dir",
       "lane": "freebsd_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::gc_blobs",
+      "owner": "carrick_image::entries::read_image_dir",
       "lane": "linux_cli",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::gc_blobs",
+      "owner": "carrick_image::entries::read_image_dir",
       "lane": "macos_cli_default",
       "ceiling": 1
     },
     {
       "family": "host_backing",
       "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::metadata",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
+      "owner": "carrick_image::entries::read_image_dir",
       "lane": "netbsd_cli",
       "ceiling": 1
     },
@@ -12408,62 +12380,6 @@
     {
       "family": "host_backing",
       "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::image_info_from_summary",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::referenced_blobs",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::referenced_blobs",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::referenced_blobs",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
-      "owner": "carrick_image::ImageStore::referenced_blobs",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read",
       "owner": "carrick_image::ImageStore::tag_image",
       "lane": "freebsd_cli",
       "ceiling": 1
@@ -13501,90 +13417,6 @@
       "family": "host_backing",
       "operation": "std::fs::read_dir",
       "owner": "carrick_conformance_contract::registry::read_contract_paths",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::blob_disk_usage",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::list_images",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::list_images",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::list_images",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::read_dir",
-      "owner": "carrick_image::ImageStore::list_images",
       "lane": "netbsd_cli",
       "ceiling": 1
     },
@@ -16070,34 +15902,6 @@
       "family": "host_backing",
       "operation": "std::fs::remove_file",
       "owner": "carrick_cli::serve::serve_loop",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::ImageStore::gc_blobs",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::ImageStore::gc_blobs",
       "lane": "netbsd_cli",
       "ceiling": 1
     },
@@ -22512,6 +22316,174 @@
       "owner": "carrick_cli::debug_soft_run::run_to_status",
       "lane": "linux_cli",
       "ceiling": 2
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read",
+      "owner": "carrick_image::entries::read_json",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read",
+      "owner": "carrick_image::entries::read_json",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read",
+      "owner": "carrick_image::entries::read_json",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read",
+      "owner": "carrick_image::entries::read_json",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::ImageStore::pool_blobs",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::ImageStore::pool_blobs",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::ImageStore::pool_blobs",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::ImageStore::pool_blobs",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::read_image_dir",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::read_image_dir",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::read_image_dir",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::read_dir",
+      "owner": "carrick_image::entries::read_image_dir",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_dir",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_dir",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_dir",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_dir",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::gc_blobs",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::gc_blobs",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::gc_blobs",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::gc_blobs",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "std::fs::remove_file",
+      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
+      "lane": "netbsd_cli",
+      "ceiling": 1
     },
     {
       "family": "host_forbidden_semantic",

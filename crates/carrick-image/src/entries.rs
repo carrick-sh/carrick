@@ -234,14 +234,18 @@ fn io_fault(path: &Path, source: std::io::Error) -> EntryFault {
     }
 }
 
-fn parse_json<T: ::serde::de::DeserializeOwned>(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<T, EntryFault> {
-    serde_json::from_slice(bytes).map_err(|source| EntryFault::Json {
-        path: path.to_path_buf(),
-        source,
-    })
+/// One of an entry's files, or `None` if it has no such file.
+fn read_json<T: ::serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, EntryFault> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|source| EntryFault::Json {
+                path: path.to_path_buf(),
+                source,
+            }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(io_fault(path, source)),
+    }
 }
 
 /// The pool file a digest names. `None` for another algorithm, whose blobs the
@@ -269,12 +273,8 @@ fn pool_blob_name(path: &Path, digest: &str) -> Result<Option<BlobName>, EntryFa
 /// layers, the config and the manifest itself.
 fn read_entry_blobs(dir: &Path) -> Result<(PullSummary, Vec<BlobName>), EntryFault> {
     let summary_path = dir.join(SUMMARY);
-    let summary: PullSummary = match std::fs::read(&summary_path) {
-        Ok(bytes) => parse_json(&summary_path, &bytes)?,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(EntryFault::MissingSummary { path: summary_path });
-        }
-        Err(err) => return Err(io_fault(&summary_path, err)),
+    let Some(summary) = read_json::<PullSummary>(&summary_path)? else {
+        return Err(EntryFault::MissingSummary { path: summary_path });
     };
     let mut blobs = Vec::new();
     for digest in summary
@@ -287,15 +287,10 @@ fn read_entry_blobs(dir: &Path) -> Result<(PullSummary, Vec<BlobName>), EntryFau
 
     // Optional, as it is when an image is resolved.
     let manifest_path = dir.join(MANIFEST);
-    match std::fs::read(&manifest_path) {
-        Ok(bytes) => {
-            let manifest: OciImageManifest = parse_json(&manifest_path, &bytes)?;
-            for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
-                blobs.extend(pool_blob_name(&manifest_path, &descriptor.digest)?);
-            }
+    if let Some(manifest) = read_json::<OciImageManifest>(&manifest_path)? {
+        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+            blobs.extend(pool_blob_name(&manifest_path, &descriptor.digest)?);
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(io_fault(&manifest_path, err)),
     }
     Ok((summary, blobs))
 }
@@ -393,18 +388,16 @@ impl ImageStore {
 
     fn scan(&self) -> Vec<ScannedEntry> {
         let root = self.root().join("images");
-        // Only a store with no `images` at all holds no images. A link whose
-        // target is missing is a store that cannot be read.
-        if let Err(err) = std::fs::symlink_metadata(&root)
-            && err.kind() == ErrorKind::NotFound
-        {
-            return Vec::new();
-        }
         let mut scan = Vec::new();
-        let mut stack = vec![root];
+        let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             let contents = read_image_dir(&dir);
             for (path, source) in contents.faults {
+                // Only a store with no `images` at all holds no images. A link
+                // whose target is missing is a store that cannot be read.
+                if path == root && source.kind() == ErrorKind::NotFound && !root.is_symlink() {
+                    continue;
+                }
                 let fault = io_fault(&path, source);
                 scan.push(ScannedEntry::Unreadable(self.broken_entry(path, fault)));
             }
