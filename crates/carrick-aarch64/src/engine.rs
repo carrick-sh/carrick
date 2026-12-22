@@ -10708,10 +10708,81 @@ mod transfer_service_tests {
         /// Accept host stores, and record for each whether its page was
         /// tagged untouched when the bytes landed.
         stores: Option<Vec<(u64, bool)>>,
+        /// The untouched pages of a live writable mapping.
+        writable: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
         added_aliases: std::sync::Mutex<Vec<(u64, u64)>>,
         unmapped_aliases: std::sync::Mutex<Vec<(u64, usize)>>,
     }
     const CORE_BACKING_BYTE: u8 = 0x5a;
+
+    /// The first-touch authority of a root whose live writable mappings are
+    /// `Vm::writable`: it admits a copyout there and nowhere else.
+    struct WritableMappings(Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>);
+    type AuthorityError = Box<dyn std::error::Error + Send + Sync>;
+    impl carrick_hal::FrameCowAuthority for WritableMappings {
+        fn quiesce(&self) -> Result<Box<dyn carrick_hal::FrameCowQuiesce>, AuthorityError> {
+            Err("unused".into())
+        }
+        fn reserve(
+            &self,
+            _: usize,
+            _: usize,
+            _: usize,
+        ) -> Result<carrick_hal::FrameInventoryReservation, AuthorityError> {
+            Err("unused".into())
+        }
+        fn apply(&self, _: carrick_hal::FrameInventoryCommit<()>) -> Result<(), AuthorityError> {
+            Err("unused".into())
+        }
+        fn mapping_is_live(
+            &self,
+            _: carrick_core_abi::MappingId,
+            _: carrick_hal::FrameId,
+            _: Gpa,
+            _: carrick_hal::FrameLength,
+        ) -> Result<bool, AuthorityError> {
+            Err("unused".into())
+        }
+        fn frame_mapping_count(
+            &self,
+            _: carrick_hal::FrameId,
+        ) -> Result<Option<usize>, AuthorityError> {
+            Err("unused".into())
+        }
+        fn host_untouched_page_permits(
+            &self,
+            page: u64,
+            _: carrick_mmu_core::aarch64::LeafAccess,
+        ) -> Result<Result<bool, carrick_el1_abi::PortalOwnerWait>, AuthorityError> {
+            Ok(Ok(self.0.lock().unwrap().contains(&page)))
+        }
+        fn host_armed_first_touch_access(
+            &self,
+            page: u64,
+            _: carrick_mmu_core::aarch64::LeafAccess,
+        ) -> Result<
+            Result<carrick_hal::ArmedFirstTouchAccess, carrick_el1_abi::PortalOwnerWait>,
+            AuthorityError,
+        > {
+            Ok(Ok(if self.0.lock().unwrap().contains(&page) {
+                carrick_hal::ArmedFirstTouchAccess::LiveBacking
+            } else {
+                carrick_hal::ArmedFirstTouchAccess::Denied
+            }))
+        }
+        fn commit_host_first_touch(
+            &self,
+            address: u64,
+            protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+        ) -> Result<bool, AuthorityError> {
+            let page = address & !4095;
+            if !self.0.lock().unwrap().contains(&page) {
+                return Ok(false);
+            }
+            protect(page, 3)?;
+            Ok(self.0.lock().unwrap().remove(&page))
+        }
+    }
 
     impl Vm {
         /// Whether the live tables (`bootstrap`) tag `va`'s page untouched.
@@ -10842,6 +10913,10 @@ mod transfer_service_tests {
                 return None;
             }
             panic!("unused backend method")
+        }
+        fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+            self.stores.as_ref()?;
+            Some(Arc::new(WritableMappings(Arc::clone(&self.writable))))
         }
         fn translated_read(&self, va: u64, ipa: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
             self.translated_reads.lock().unwrap().push((va, ipa));
@@ -12075,6 +12150,11 @@ mod transfer_service_tests {
         carrick_mem::memory::LINUX_MMAP_BASE + index * 4096
     }
 
+    /// `index`'s page is an untouched one of a live writable mapping.
+    fn arm(engine: &Aarch64EngineCore<Vm>, index: u64) {
+        engine.vm.writable.lock().unwrap().insert(arena_page(index));
+    }
+
     /// #3415: a page the parent's only store reached through the host is not
     /// untouched, on every path the host stores by, and stops being it before
     /// the bytes land.
@@ -12095,6 +12175,10 @@ mod transfer_service_tests {
             "mprotect(PROT_NONE) stores nothing"
         );
 
+        // A copyout first publishes the page, as a first touch would.
+        for index in 0..4 {
+            arm(&engine, index);
+        }
         engine.write_bytes_raw(page(0) + 8, b"copyout").unwrap();
         assert!(!untouched(&engine, 0), "copyout");
         // One store across a page boundary.
@@ -12114,7 +12198,17 @@ mod transfer_service_tests {
         let direct = HostWriteGuard::new(&mut engine, &ranges).unwrap();
         drop(direct);
         assert!(!untouched(&engine, 4), "host syscall into guest memory");
-        assert!((5..8).all(|index| untouched(&engine, index)), "neighbours");
+        // A parked vCPU names no tables to publish or edit, and the store would
+        // go to the page's identity frame: it is refused, not left under the tag.
+        let ttbr0 = std::mem::take(&mut engine.vcpu.borrow_mut().ttbr0);
+        assert!(engine.write_bytes_unchecked(page(5), b"parked").is_err());
+        assert!(
+            engine
+                .atomic_compare_exchange_user_u32(page(6), 0, 1)
+                .is_err()
+        );
+        engine.vcpu.borrow_mut().ttbr0 = ttbr0;
+        assert!((5..8).all(|index| untouched(&engine, index)), "not stored");
         assert_eq!(
             engine.vm.stores.take().unwrap(),
             [
@@ -12130,8 +12224,8 @@ mod transfer_service_tests {
         engine.reprotect_range(page(0), 4096, 0, false).unwrap();
         assert!(!untouched(&engine, 0));
         // Any other hiding edit says nothing about stores.
-        engine.protect_range(page(5), 4096, 0).unwrap();
-        assert!(!untouched(&engine, 5));
+        engine.protect_range(page(7), 4096, 0).unwrap();
+        assert!(!untouched(&engine, 7));
     }
 
     /// #3415: a retired page (its last mapping ended, or its bytes were
@@ -12167,6 +12261,7 @@ mod transfer_service_tests {
         retire(&mut engine, 0);
         map(&mut engine, 0);
         assert!(nothing(&engine, 0));
+        arm(&engine, 0);
         engine.write_bytes_raw(page(0), b"stored").unwrap();
         assert!(!nothing(&engine, 0), "discarded");
 
@@ -12178,6 +12273,7 @@ mod transfer_service_tests {
         engine.hide_untouched_private_range(claim, true).unwrap();
         engine.reprotect_range(page(1), 4096, RW, true).unwrap();
         assert!(nothing(&engine, 1));
+        arm(&engine, 1);
         engine.write_bytes_raw(page(1), b"stored").unwrap();
         assert!(!nothing(&engine, 1), "reused reservation");
 
@@ -12209,6 +12305,44 @@ mod transfer_service_tests {
         assert!(nothing(&engine, 4) && !nothing(&engine, 5));
     }
 
+    /// #3415: a store the host refuses put nothing in the page, so the leaf
+    /// it was refused at stays as it was. An unmapped page recorded as
+    /// holding something would reach a fork child as an absent word no
+    /// mapping owns, and whatever the child maps there would not be served.
+    #[test]
+    fn a_refused_host_store_leaves_the_leaf_alone() {
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        engine.protect_range(page(0), 2 * 4096, 3).unwrap();
+        engine.retire_mapping(GuestVa::new(page(0)), 4096).unwrap();
+        let claim = engine.claim_untouched(page(1), 4096);
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        for index in [0, 1] {
+            let before = engine.vm.terminal(page(index));
+            assert!(engine.vm.page_holds_nothing(page(index)));
+            assert!(matches!(
+                engine.write_bytes_raw(page(index), b"refused"),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(engine.vm.terminal(page(index)), before, "copyout {index}");
+            assert!(matches!(
+                engine.write_bytes_unchecked(page(index), b"refused"),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(engine.vm.terminal(page(index)), before, "internal {index}");
+            assert!(matches!(
+                engine.atomic_compare_exchange_user_u32(page(index), 0, 1),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(
+                engine.vm.terminal(page(index)),
+                before,
+                "futex word {index}"
+            );
+        }
+        assert_eq!(engine.vm.stores.take().unwrap(), []);
+    }
+
     /// #3415: a root whose reservations EL1 owns publishes a new `PROT_NONE`
     /// mapping and every `mprotect` through its reservation, and the evidence
     /// is the same there: a new private mapping sets it, `mprotect` keeps it
@@ -12224,6 +12358,7 @@ mod transfer_service_tests {
         let claim = engine.claim_untouched(page(0), 2 * 4096);
         engine.hide_untouched_private_range(claim, true).unwrap();
         assert!(untouched(&engine, 0) && untouched(&engine, 1), "mmap");
+        arm(&engine, 1);
         engine.write_bytes_raw(page(1), b"stored").unwrap();
         engine.reprotect_range(page(0), 2 * 4096, 0, true).unwrap();
         assert!(untouched(&engine, 0), "mprotect(PROT_NONE) keeps it");
