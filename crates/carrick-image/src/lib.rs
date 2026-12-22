@@ -1540,6 +1540,58 @@ mod tests {
         assert!(!store.blob_path("sha256:0a").unwrap().exists());
     }
 
+    /// Rewrite the stored name of `ref_str`'s summary, leaving its directory
+    /// alone: what a store holds after the name grammar gets stricter.
+    fn rename_stored_image(store: &ImageStore, ref_str: &str, stored_name: &str) {
+        let path = store.image_summary_path(&ImageReference::parse(ref_str).unwrap());
+        let mut summary: PullSummary =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        summary.image = stored_name.to_string();
+        std::fs::write(&path, serde_json::to_vec(&summary).unwrap()).unwrap();
+    }
+
+    /// The names in the blob pool, sorted.
+    fn blob_names(store: &ImageStore) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(store.root().join("blobs/sha256"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn gc_deletes_nothing_when_a_stored_summary_is_unreadable_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        fake_image(&store, "good:1", "sha256:a", &[("sha256:0a", 10)]);
+        fake_image(&store, "torn:1", "sha256:b", &[("sha256:0b", 20)]);
+        let torn = store.image_summary_path(&ImageReference::parse("torn:1").unwrap());
+        let bytes = std::fs::read(&torn).unwrap();
+        std::fs::write(&torn, &bytes[..bytes.len() / 2]).unwrap();
+
+        let _ = store.gc_blobs();
+        assert_eq!(blob_names(&store), ["0a", "0b"]);
+    }
+
+    #[test]
+    fn gc_keeps_the_layers_of_an_image_whose_name_does_not_parse() {
+        // Today's grammar refuses the first name; #4322's refuses both.
+        assert!(ImageReference::parse("Not A Name").is_err());
+        for name in ["Not A Name", "docker.io/library/ubuntu:\u{e9}"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = ImageStore::new(tmp.path());
+            fake_image(&store, "ubuntu:e", "sha256:a", &[("sha256:0a", 10)]);
+            fake_image(&store, "gone:1", "sha256:b", &[("sha256:0b", 20)]);
+            rename_stored_image(&store, "ubuntu:e", name);
+            let gone = ImageReference::parse("gone:1").unwrap();
+            assert!(store.remove_image(&gone).unwrap());
+
+            let _ = store.gc_blobs();
+            assert_eq!(blob_names(&store), ["0a"], "stored name {name:?}");
+        }
+    }
+
     #[test]
     fn tag_image_creates_a_new_ref_sharing_blobs() {
         let tmp = tempfile::TempDir::new().unwrap();
