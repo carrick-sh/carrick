@@ -66,7 +66,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 
 Other imports: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
-**Dependency rules, checked from `cargo metadata`.** Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
+**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
 
 **Words.** *Space*: an address space. *Flush*: a TLB flush; for requests we *ring*. *Image*: a container image; the file we boot is the *kernel file*. *Scratch*: a container's writable layer, in RAM. *Stream*: the guest end of a host byte stream.
 
@@ -78,12 +78,12 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 |---|---|---|
 | **OWNER** | Every fact has one home, in the guest. The host knows a program it started only by a job number | Type: `carrick-wire` has no thread, wait, signal or address space |
 | **DOOR** | Every call from every thread enters through `ThreadRole::syscall`. An unwritten call answers ENOSYS and is counted | Type. Test: each program runs as first process, forked child, child of a second thread, and exec'd child |
-| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: no wake function exists. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
+| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
 | **NOT-YET** | "Not ready" is never a value. An operation starts again only after a wait that finished, and each restart is counted | Type: `Ended` doesn't convert to an error code. Test: say "not yet" at the *n*th place, for every *n*, including `try_now` and every allocation |
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
 | **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed | Type: `Tables` is private. Check: a dropped `Shootdown`. Test: freed frames are poisoned |
-| **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build. Check: a forgotten release |
-| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>` |
+| **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
+| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality | Test: `cargo metadata`, and the kernel file's symbols |
 
@@ -103,22 +103,27 @@ The signatures leave out one thing. Above `carrick-arch`, types carry one parame
 pub struct Racy<'a> { at: NonNull<u8>, len: usize, life: PhantomData<&'a Cell<u8>> }
 impl Racy<'_> {
     pub fn copy_to(&self, out: &mut [u8]);  pub fn copy_from(&self, src: &[u8]);
-    pub fn move_to(&self, to: &Racy<'_>);  pub fn word(&self, at: usize) -> Option<&AtomicU32>;
+    pub fn move_to(&self, to: &Racy<'_>);  pub fn view<T: Atomics>(&self, at: usize) -> Option<&T>;
 }
+pub unsafe trait Atomics: Sync {}  // every byte belongs to an atomic: `AtomicU32`, the slot table, the records
 pub struct End { pub how: How, pub code: u32 }  // `code` is in the dying process's own terms
 pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, _pad: [u64; 15], entries: [Entry; 2048] }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, _pad: [AtomicU64; 15], entries: [Entry; 2048] }
 #[repr(C, align(512))] pub struct CrashRecord {
-    text_len: AtomicU32, _pad: u32, thread: AtomicU64,
+    text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
     text: [AtomicU8; 456],
 }
+
+// command.rs: what the embedder asks for, and what became of it (4.8)
+#[repr(C)] pub struct Command { verb: u32, job: JobId, personality: PersonalityName, stdio: [Offer; 3], payload: u32 }
+pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted, Ended }
 ```
 
-`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The leaf writes the crash record for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
+`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
 
 ### 4.2 The backend (`carrick-machine`)
 
@@ -126,7 +131,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 pub trait Backend: Sized + Send + Sync + 'static {
     type Cpu: Cpu;  type Options;
     fn create(cfg: &VmConfig, own: Self::Options, bell: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError>;
-    fn ram(&self) -> &Arc<GuestRam>;  // one mapping, never moved, and not inherited if the embedder forks
+    fn ram(&self) -> &Arc<GuestRam>;  // one mapping, never moved, and not inherited if the embedder forks. `mapping()` is for the hypervisor
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;  // read-only, until the machine ends
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<Self::Cpu, CpuError>;
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
@@ -149,7 +154,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 ### 4.3 The guest CPU (`carrick-arch`)
 
 ```rust
-pub trait Arch: Sized + 'static {
+pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its answers
     type Regs: UserRegs;  type Extra: Default + Send;  type Pte: PteFormat;
     type Root: Send + Sync;  // the root table, and whatever tag the leaf wants
     type Flush: Flush;  // must be waited for
@@ -159,13 +164,13 @@ pub trait Arch: Sized + 'static {
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     const STACKS: usize;  // how many kernel stacks there is room to map
     unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
-    unsafe fn new_root(table: Frame) -> Self::Root;  // fills in the kernel's part
-    unsafe fn activate(root: &Self::Root);  fn activate_kernel();
+    unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
+    unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
     unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
-    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and the kernel's own pointer
+    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
     fn wake(cpu: CpuId);  fn doorbell();  fn halt(code: HaltCode) -> !;
 }
@@ -179,7 +184,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 - **Interrupts must be on before the page-fault path takes any lock.** The prototype deadlocked without that, so it's a day-one test.
 - **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
 - **Instruction caches.** The M4's is physically indexed, so `publish_code` clears by the address it wrote: nothing stale in 16,000 runs. If the CPU reports any other kind, as M1 boot logs do, it clears the whole cache.
-- **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. A place is mapped once and never unmapped, so no CPU ever flushes a kernel address. `table` is a zeroed frame that comes back if it wasn't needed. `carrick-mem`'s `Stacks` owns the stacks and reuses them.
+- **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. A place is mapped once and never unmapped, so no CPU ever flushes a kernel address. `table` is a zeroed frame that comes back if it wasn't needed. `carrick-mem`'s `Stacks` owns the stacks and reuses them. A `KernelStack` is private inside, because `prepare_stack` writes to whatever it's given.
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -189,18 +194,22 @@ pub trait State: Send + 'static {
     fn ready(&self, want: &Self::Want) -> bool;  // may look only at `self` and `want`
     fn take(&mut self, want: &Self::Want) -> Self::Got;
 }
-impl<T: State, L: Level> Gate<T, L> {
+impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `Drain`
     pub fn with<H: Level, R>(&self, at: &mut At<H>, f: impl FnOnce(&mut T, &mut At<L>) -> R) -> R;  // then grants
     pub fn try_now<H: Level>(&self, at: &mut At<H>, want: &T::Want) -> Option<T::Got>;  // for non-blocking calls only
     pub fn wait<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want, until: Until) -> Result<T::Got, Ended>;
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got where T: Prompt;
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
+    pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
 }  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
-pub enum Waits { No, Rightly, Overlooked }  // from Node::check, and from Word::check, which is unsafe: every CPU must be idle
+pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
+impl Timers { pub fn tick<H: Level>(&self, at: &mut At<H>, now: Instant) -> Option<Instant>; }  // the next deadline, for the alarm
 ```
+
+What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe fn` of `Platform`. Only `carrick-sync` and whoever implements `Platform` call those.
 
 **One mechanism, two kinds of waiter.** A sending stream, an exit report, an `epoll` item and an interval timer wait too, but have no thread. They use the same queue, `ready`, `take` and grant:
 
@@ -214,7 +223,9 @@ pub enum Waits { No, Rightly, Overlooked }  // from Node::check, and from Word::
 
 **`withdraw` can meet a node that is already on another CPU's drain list,** which it can't touch. It takes the result and leaves the entry linked. The entry keeps its own count on the owner until it runs and finds nothing. A new grant before then must not link it twice.
 
-**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. An object's owner calls `Node::check`. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
+**An object's gate may go away once the grant is made.** The node has a small lock of its own, last in the order, which decides whether `granted` or `withdraw` gets the result. Nothing follows a node back to its gate. The owner names the gate each time, as it does to withdraw, and a gate that was moved with a node in it is noticed there.
+
+**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. An object's owner calls `Gate::check` with its node. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
@@ -239,8 +250,13 @@ pub struct MemObject<A: Arch> { pages: Gate<PageMap<A>, PagesL>, back: Back }  /
 pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef { Ram(Counted), Image(Frame) }  // an image page is never written, counted or freed
 
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; }  // where all that allocates gets its memory
+pub trait Pooled: Send + Sync + 'static { fn last(&mut self, at: &mut At<Drain>); }  // its last `Ref` has gone
+impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
+
 impl<A: Arch> Space<A> {
-    pub fn new(at: &mut At<Top>, memory: &'static Memory<A>) -> Result<Ref<Space<A>>, NoMemory>;
+    pub fn new(at: &mut At<Top>) -> Result<Ref<Space<A>>, NoMemory>;
+    pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
     pub fn map(&self, at: &mut At<Top>, me: &Current, m: NewMapping<A>) -> Result<UserVa, MapError>;  // also unmap, protect
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current) -> Result<Ref<Space<A>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, va: UserVa, k: Access) -> Result<(), AccessError>;
@@ -256,7 +272,10 @@ impl<A: Arch> Shootdown<A> { pub fn release<H: MaySleep>(self, at: &mut At<H>); 
 impl<A: Arch> Stacks<A> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<KernelStack, NoMemory>; }  // and give, for reuse
 ```
 
-- **A copy tries the CPU's own copy instruction once.** If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
+- **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
+
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
 - **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
@@ -274,9 +293,10 @@ impl<A: Arch> Process<A> {
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
 }
 impl<A: Arch> Cx<'_, A> { pub fn end_process(&mut self, end: End); }  // only a process sets its own code
+impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
-- **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at` and `me` and never the whole `Cx`. File reads need that anyway, because they run while a file's position is locked.
+- **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at`, `me` and an `Until`, and never the whole `Cx`. File reads need that anyway, because they run while a file's position is locked.
 - **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
@@ -299,7 +319,7 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
 }
 pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
-    fn admit(&self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;
+    fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
@@ -322,6 +342,7 @@ pub enum StreamOp  { Open, Recv, Send, Accept, Option, Close }
 pub enum ControlOp { NextCommand, Report }
 pub struct Reply   { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
 pub enum InFlight<A: Arch> { Stream { stream: Ref<Stream>, half: Half }, Command { held: Held }, Report }
+impl Ring { pub fn push(&self, slot: SlotId) -> bool;  pub fn pop(&self) -> Result<Option<SlotId>, BadSlot>; }  // a bad number stops the machine
 impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
     pub fn start(&self, slot: OwnedSlot, request: Request, owner: InFlight<A>);
     pub fn ring(&self);  // one doorbell for everything started since the last
@@ -331,6 +352,8 @@ pub(crate) struct ReplyTo { /* host side */ }  // dropped unanswered, it answers
 ```
 
 Eight operations, down from 24. Each stream owns three slots for life (receive, send, control) and the control thread owns two, so nothing ever waits for a slot. The outbox is a ring in RAM, and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines. Slice 9 adds file requests, with 64 slots per folder so that one dead folder can't stop another.
+
+**Commands.** The host answers `NextCommand` with a `Command` and its payload, in the buffer that came with the request: launch a job, kill it, or stop the machine. `Report` carries what became of a job in its four `args`. A launch offers the host's streams by number, and the kernel names each one when it opens it. The same number twice is one stream, so stdout and stderr keep their order. `slot.rs` says what each operation's `args` mean.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
