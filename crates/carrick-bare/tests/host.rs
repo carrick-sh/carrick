@@ -48,6 +48,11 @@ enum Action {
     PassAfterKickAndRing,
     FailWithWordsAndCrash,
     DoneWhilePeerBreaks,
+    DoneBeforePeerFatal,
+    DoneWithWords,
+    DoneWithCrash,
+    DoneShortRounds,
+    PeerPanics,
 }
 
 struct FakeCpu {
@@ -60,6 +65,7 @@ struct FakeCpu {
 impl Backend for FakeVm {
     type Cpu = FakeCpu;
     type Options = (Arc<Script>, Option<CpuId>);
+    const ELF_MACHINE: u32 = MACHINE as u32;
 
     fn create(
         cfg: &VmConfig,
@@ -125,7 +131,9 @@ impl Cpu for FakeCpu {
 
     fn run(&mut self, _: &Sealed) -> Stop {
         let id = self.seat.id();
-        if self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+        if !matches!(self.vm.script.action, Action::DoneBeforePeerFatal)
+            && self.vm.kicked[id.0 as usize].swap(false, SeqCst)
+        {
             return Stop::Kicked;
         }
         self.runs += 1;
@@ -178,6 +186,7 @@ impl Cpu for FakeCpu {
                     assert_eq!(shared.rounds.load(Relaxed), 42);
                     self.vm.bell.ring(id);
                     shared.out[0].store(0xbeef, Relaxed);
+                    shared.done.store(42, Release);
                     Stop::Halted(HaltCode::DONE)
                 } else {
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
@@ -219,6 +228,70 @@ impl Cpu for FakeCpu {
                 } else {
                     Stop::Broken(carrick_machine::BackendFault("bad exit".into()))
                 }
+            }
+            Action::DoneBeforePeerFatal => {
+                if id == CpuId(0) {
+                    shared.done.store(1, Release);
+                    Stop::Halted(HaltCode::DONE)
+                } else {
+                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    write_text(
+                        &shared.words_len,
+                        &shared.words,
+                        "register x7 lost in round 4999",
+                    );
+                    let at = crash_base + id.0 as u64 * size_of::<CrashRecord>() as u64;
+                    let crash: &CrashRecord = view(&self.vm.ram, Gpa(at));
+                    write_text(&crash.text_len, &crash.text, "a fault in the kernel");
+                    Stop::Halted(HaltCode::FATAL)
+                }
+            }
+            Action::DoneWithWords => {
+                if id == CpuId(0) {
+                    shared.done.store(1, Release);
+                    write_text(&shared.words_len, &shared.words, "stray guest warning");
+                    Stop::Halted(HaltCode::DONE)
+                } else {
+                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    Stop::Kicked
+                }
+            }
+            Action::DoneWithCrash => {
+                if id == CpuId(0) {
+                    shared.done.store(1, Release);
+                    let at = crash_base + id.0 as u64 * size_of::<CrashRecord>() as u64;
+                    let crash: &CrashRecord = view(&self.vm.ram, Gpa(at));
+                    write_text(&crash.text_len, &crash.text, "silent crash");
+                    Stop::Halted(HaltCode::DONE)
+                } else {
+                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    Stop::Kicked
+                }
+            }
+            Action::DoneShortRounds => {
+                if id == CpuId(0) {
+                    Stop::Halted(HaltCode::DONE)
+                } else {
+                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    Stop::Kicked
+                }
+            }
+            Action::PeerPanics => {
+                if id == CpuId(1) {
+                    panic!("boom on cpu 1");
+                }
+                while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
+                    std::thread::yield_now();
+                }
+                Stop::Kicked
             }
         }
     }
@@ -397,4 +470,75 @@ fn failed_bind_is_reported() {
         );
     })));
     assert!(msg.contains("refused by test"), "{msg}");
+}
+
+#[test]
+fn later_fatal_halt_is_not_hidden_by_done() {
+    let elf = fake_kernel_elf();
+    let end = run::<FakeVm>(
+        &elf,
+        (script(Action::DoneBeforePeerFatal, None), None),
+        TESTS[0],
+        2,
+        1,
+    );
+    assert_eq!(end.halt, HaltCode::FATAL);
+    assert_eq!(end.words, "register x7 lost in round 4999");
+    assert_eq!(end.crashes.len(), 1);
+    assert_eq!(end.crashes[0].cpu, CpuId(1));
+
+    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        passes::<FakeVm>(
+            &elf,
+            (script(Action::DoneBeforePeerFatal, None), None),
+            TESTS[0],
+            2,
+            1,
+        );
+    })));
+    assert!(msg.contains("register x7 lost in round 4999"), "{msg}");
+    assert!(msg.contains("a fault in the kernel"), "{msg}");
+}
+
+#[test]
+fn passes_refuses_words_crashes_or_short_rounds() {
+    let elf = fake_kernel_elf();
+    for (action, needle) in [
+        (Action::DoneWithWords, "stray guest warning"),
+        (Action::DoneWithCrash, "silent crash"),
+        (Action::DoneShortRounds, "finished only 0 of 1 rounds"),
+    ] {
+        let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+            passes::<FakeVm>(&elf, (script(action, None), None), TESTS[0], 2, 1);
+        })));
+        assert!(msg.contains(needle), "{msg}");
+    }
+    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        passes::<FakeVm>(
+            &elf,
+            (script(Action::PassAfterKickAndRing, None), None),
+            TESTS[0],
+            2,
+            0,
+        );
+    })));
+    assert!(msg.contains("rounds must be at least 1"), "{msg}");
+}
+
+#[test]
+fn a_panicking_cpu_thread_is_reported_at_once() {
+    let elf = fake_kernel_elf();
+    let start = std::time::Instant::now();
+    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        let _ = run::<FakeVm>(
+            &elf,
+            (script(Action::PeerPanics, None), None),
+            TESTS[0],
+            2,
+            1,
+        );
+    })));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(msg.contains("cpu 1"), "{msg}");
+    assert!(msg.contains("boom on cpu 1"), "{msg}");
 }
