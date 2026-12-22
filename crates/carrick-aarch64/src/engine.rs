@@ -40,7 +40,7 @@ use carrick_mem::memory::AddressSpace;
 use carrick_mmu_core::LeafRead;
 use carrick_mmu_core::aarch64::{
     LiveDescriptorOwner, PageTableApplyOutcome, PageTableError, PageTableManager, PtOp,
-    TerminalRule, UserLeafAccess,
+    TerminalRule, UntouchedTag, UserLeafAccess,
 };
 
 pub use crate::stage1_authority::{ShareState, Stage1Authority, Stage1Editor};
@@ -3074,6 +3074,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         len: usize,
         prot: u64,
         owner_reserved: bool,
+        untouched: UntouchedTag,
     ) -> Result<(), MemoryError> {
         use carrick_abi::{LINUX_PROT_EXEC, LINUX_PROT_READ, LINUX_PROT_WRITE};
         // An admitted anonymous root keeps untouched pages hidden. Publishing
@@ -3094,6 +3095,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             prot,
             &armed_cow,
             new_mapping,
+            untouched,
         );
         let plan = if owner_reserved {
             self.load_live_stage1_manager()?;
@@ -3842,6 +3844,133 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 .ok_or(MemoryError::OutOfBounds { address, length })?;
         }
         Ok(())
+    }
+
+    /// Copy `bytes` to the prepared range at `address` through the host's own
+    /// mapping of its frames, as one open host store.
+    fn host_store(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        intent: FrameCowWriteIntent,
+    ) -> Result<(), MemoryError> {
+        self.as_open_host_store(address, bytes.len(), |engine| {
+            engine.copy_to_host_frames(address, bytes, intent)
+        })
+    }
+
+    /// Run `store`, which stores into `[address, address+len)` through the
+    /// host's own mapping of the frames ([`carrick_guest_mem::HostStores`]).
+    /// It resolves each frame in here and, once that is admitted and before a
+    /// byte lands, records the store ([`Self::record_host_store`]): a refused
+    /// store leaves its page's leaf as it was.
+    fn as_open_host_store<T>(
+        &mut self,
+        address: u64,
+        len: usize,
+        store: impl FnOnce(&mut Self) -> Result<T, MemoryError>,
+    ) -> Result<T, MemoryError> {
+        let stores = self.page_tables.host_stores();
+        stores.open(address, len);
+        let stored = store(self);
+        stores.close(address, len);
+        stored
+    }
+
+    fn copy_to_host_frames(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        intent: FrameCowWriteIntent,
+    ) -> Result<(), MemoryError> {
+        let length = bytes.len();
+        // The probe's phase numbers: 10..=12 for a guest-visible copyout,
+        // 0..=2 for a carrick-internal one.
+        let first_phase = match intent {
+            FrameCowWriteIntent::GuestVisible => 10,
+            FrameCowWriteIntent::PrivilegedInternal | FrameCowWriteIntent::BackingMaintenance => 0,
+        };
+        let report_fault = |step: u32, error: MemoryError| {
+            carrick_observability::probes::guest_internal_write_fault(
+                address,
+                length as u64,
+                first_phase + step,
+                &error.to_string(),
+            );
+            error
+        };
+        let mut copied = 0usize;
+        while copied < length {
+            let (va, ipa, chunk_len) = self
+                .syscall_buffer_chunk(address, copied, length)
+                .map_err(|error| report_fault(0, error))?;
+            self.record_host_store(va, chunk_len)
+                .map_err(|error| report_fault(0, error))?;
+            self.ensure_frame_cow_write(va, chunk_len, intent)
+                .map_err(|error| report_fault(1, error))?;
+            let chunk = &bytes[copied..copied + chunk_len];
+            match intent {
+                FrameCowWriteIntent::GuestVisible => self.vm.translated_write(va, ipa.raw(), chunk),
+                FrameCowWriteIntent::PrivilegedInternal
+                | FrameCowWriteIntent::BackingMaintenance => {
+                    self.vm.translated_write_unchecked(va, ipa.raw(), chunk)
+                }
+            }
+            .map_err(|error| report_fault(2, error))?;
+            copied += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Record a host store into `[address, address+len)`: no page of it may
+    /// still say that it holds nothing. The store takes no fault that would
+    /// publish the page, and a fork child would take its own zero page for
+    /// one that holds the parent's bytes (#3415).
+    fn record_host_store(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
+        use carrick_mmu_core::aarch64::{
+            terminal_descriptor, terminal_descriptor_holds_nothing,
+            terminal_descriptor_is_reservation_placeholder,
+        };
+        if len == 0 || self.protections.owner().is_some() {
+            // An owner's stores are EL1's, through leaves it publishes.
+            return Ok(());
+        }
+        let start = address & !4095;
+        let end = address
+            .checked_add(len as u64)
+            .and_then(|end| end.checked_next_multiple_of(4096))
+            .ok_or(MemoryError::OutOfBounds {
+                address,
+                length: len,
+            })?;
+        // Elsewhere the backing is a VA-keyed alias, which its first store
+        // publishes: nothing lands under a word that names no output.
+        let identity = !carrick_mem::memory::is_high_va(start)
+            && !carrick_mem::memory::needs_stage1_translation(start, end - start);
+        let (stale, rule): (fn(u64) -> bool, _) = if identity {
+            (terminal_descriptor_holds_nothing, TerminalRule::HOST_STORE)
+        } else {
+            (
+                terminal_descriptor_is_reservation_placeholder,
+                TerminalRule::DROP_UNTOUCHED,
+            )
+        };
+        let stale = (start..end).step_by(4096).any(|page| {
+            // A parked vCPU has no TTBR0 to walk from. Every tag was set
+            // through the stage-1 manager, so that answers for it.
+            self.diagnostic_fault_page_tables(page)
+                .map(|(_, walk)| walk)
+                .or_else(|| {
+                    self.page_tables
+                        .with_manager(|manager| manager.debug_walk(page))
+                })
+                .is_some_and(|walk| stale(terminal_descriptor(walk)))
+        });
+        if !stale {
+            return Ok(());
+        }
+        let pages = (end - start) as usize;
+        self.apply_stage1_rules((start, pages), &[(start, pages, rule)])
     }
 
     /// One page-bounded VA→IPA segment of a syscall buffer. Page bounding is
@@ -4720,36 +4849,39 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 })?;
             return prepared.atomic_compare_exchange_u32(expected, desired);
         }
-        match self
-            .vm
-            .atomic_compare_exchange_user_u32(address, expected, desired)
-        {
-            Err(MemoryError::Unsupported) => {
-                if address & 3 != 0
-                    || self.vm.protections().is_some_and(|p| {
-                        p.range_no_access(address, size_of::<u32>())
-                            || p.range_write_denied(address, size_of::<u32>())
-                    })
-                {
-                    return Err(MemoryError::OutOfBounds {
-                        address,
-                        length: size_of::<u32>(),
-                    });
-                }
-                self.commit_prepared_host_write(address, size_of::<u32>(), true)?;
-                let (va, ipa, len) = self.syscall_buffer_chunk(address, 0, size_of::<u32>())?;
-                if len != size_of::<u32>() {
-                    return Err(MemoryError::OutOfBounds {
-                        address,
-                        length: size_of::<u32>(),
-                    });
-                }
-                self.ensure_frame_cow_write(va, len, FrameCowWriteIntent::GuestVisible)?;
-                self.vm
-                    .translated_atomic_compare_exchange_u32(va, ipa.raw(), expected, desired)
-            }
-            other => other,
+        const LEN: usize = size_of::<u32>();
+        if V::EXCHANGES_USER_WORDS {
+            return self.as_open_host_store(address, LEN, |engine| {
+                // The backend admits the word and stores in one step.
+                engine.record_host_store(address, LEN)?;
+                engine
+                    .vm
+                    .atomic_compare_exchange_user_u32(address, expected, desired)
+            });
         }
+        let refused = MemoryError::OutOfBounds {
+            address,
+            length: LEN,
+        };
+        if address & 3 != 0
+            || self.vm.protections().is_some_and(|p| {
+                p.range_no_access(address, LEN) || p.range_write_denied(address, LEN)
+            })
+        {
+            return Err(refused);
+        }
+        self.commit_prepared_host_write(address, LEN, true)?;
+        self.as_open_host_store(address, LEN, |engine| {
+            let (va, ipa, len) = engine.syscall_buffer_chunk(address, 0, LEN)?;
+            if len != LEN {
+                return Err(refused);
+            }
+            engine.record_host_store(va, len)?;
+            engine.ensure_frame_cow_write(va, len, FrameCowWriteIntent::GuestVisible)?;
+            engine
+                .vm
+                .translated_atomic_compare_exchange_u32(va, ipa.raw(), expected, desired)
+        })
     }
 
     fn supply_memory(
@@ -5017,20 +5149,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         };
         self.commit_prepared_host_write(address, bytes.len(), true)
             .map_err(|error| report_fault(9, error))?;
-        let length = bytes.len();
-        let mut copied = 0usize;
-        while copied < length {
-            let (va, ipa, chunk_len) = self
-                .syscall_buffer_chunk(address, copied, length)
-                .map_err(|error| report_fault(10, error))?;
-            self.ensure_frame_cow_write(va, chunk_len, FrameCowWriteIntent::GuestVisible)
-                .map_err(|error| report_fault(11, error))?;
-            self.vm
-                .translated_write(va, ipa.raw(), &bytes[copied..copied + chunk_len])
-                .map_err(|error| report_fault(12, error))?;
-            copied += chunk_len;
-        }
-        Ok(())
+        self.host_store(address, bytes, FrameCowWriteIntent::GuestVisible)
     }
 
     fn write_bytes_unchecked(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
@@ -5043,29 +5162,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         // default `write_bytes_unchecked` doesn't gate either). The translated IPA
         // resolves a `repoint_private` overlay to the private backing.
         self.commit_prepared_host_write(address, bytes.len(), false)?;
-        let length = bytes.len();
-        let mut copied = 0usize;
-        while copied < length {
-            let report_fault = |phase, error: MemoryError| {
-                carrick_observability::probes::guest_internal_write_fault(
-                    address,
-                    length as u64,
-                    phase,
-                    &error.to_string(),
-                );
-                error
-            };
-            let (va, ipa, chunk_len) = self
-                .syscall_buffer_chunk(address, copied, length)
-                .map_err(|error| report_fault(0, error))?;
-            self.ensure_frame_cow_write(va, chunk_len, FrameCowWriteIntent::PrivilegedInternal)
-                .map_err(|error| report_fault(1, error))?;
-            self.vm
-                .translated_write_unchecked(va, ipa.raw(), &bytes[copied..copied + chunk_len])
-                .map_err(|error| report_fault(2, error))?;
-            copied += chunk_len;
-        }
-        Ok(())
+        self.host_store(address, bytes, FrameCowWriteIntent::PrivilegedInternal)
     }
 
     fn guest_range_is_writable(
@@ -5164,10 +5261,22 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         &mut self,
         ranges: &[carrick_guest_mem::HostWriteRange],
     ) -> Result<(), MemoryError> {
+        // `finish_host_write` closes every range, admitted or not.
+        let stores = self.page_tables.host_stores();
+        for range in ranges {
+            stores.open(range.guest.raw(), range.len);
+        }
+        for range in ranges {
+            self.record_host_store(range.guest.raw(), range.len)?;
+        }
         self.vm.begin_host_write(ranges)
     }
     fn finish_host_write(&mut self, ranges: &[carrick_guest_mem::HostWriteRange]) {
         self.vm.finish_host_write(ranges);
+        let stores = self.page_tables.host_stores();
+        for range in ranges {
+            stores.close(range.guest.raw(), range.len);
+        }
     }
 
     /// Record/clear a PROT_NONE range so syscall buffers there fault (EFAULT). This
@@ -5535,7 +5644,42 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     /// on the NX-by-default arena. (Boot regions — image text, trampolines, vDSO —
     /// are mapped executable at boot and never edited here.)
     fn protect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
-        self.publish_protection(address, len, prot, false)
+        self.publish_protection(address, len, prot, false, UntouchedTag::Drop)
+    }
+
+    fn claim_untouched(&mut self, address: u64, len: usize) -> carrick_guest_mem::UntouchedClaim {
+        self.page_tables.host_stores().claim(address, len)
+    }
+
+    fn hide_untouched_private_range(
+        &mut self,
+        claim: carrick_guest_mem::UntouchedClaim,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        let (address, len) = (claim.address(), claim.len());
+        self.page_tables.host_stores().settle(claim, |untouched| {
+            let tag = if untouched {
+                UntouchedTag::Set
+            } else {
+                UntouchedTag::Drop
+            };
+            self.publish_protection(address, len, 0, owner_reserved, tag)?;
+            if untouched {
+                Ok(())
+            } else {
+                self.record_host_store(address, len)
+            }
+        })
+    }
+
+    fn reprotect_range(
+        &mut self,
+        address: u64,
+        len: usize,
+        prot: u64,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        self.publish_protection(address, len, prot, owner_reserved, UntouchedTag::Keep)
     }
 
     fn protect_owner_reserved_range(
@@ -5544,7 +5688,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         len: usize,
         prot: u64,
     ) -> Result<(), MemoryError> {
-        self.publish_protection(address, len, prot, true)
+        self.publish_protection(address, len, prot, true, UntouchedTag::Drop)
     }
 
     /// `munmap`: invalidate the stage-1 descriptors for `[address, address+len)` so
@@ -5597,6 +5741,10 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     ) -> Result<(), MappingRetirementError> {
         let address = address.raw();
         let span = carrick_mmu_core::aarch64::descriptor_txn::PageSpan::new(address, len as u64);
+        // A copyout already in flight can land after the retirement, in the
+        // pages it leaves saying they hold nothing.
+        let stores = self.page_tables.host_stores();
+        let claim = stores.claim(address, len);
         trace_el1_mapping_leafs(
             self,
             El1MappingLeafPhase::BeforeUnmap,
@@ -5626,6 +5774,15 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 "retire backend mapping after munmap: {error}"
             )))
         })?;
+        stores
+            .settle(claim, |untouched| {
+                if untouched {
+                    Ok(())
+                } else {
+                    self.record_host_store(address, len)
+                }
+            })
+            .map_err(MappingRetirementError::Indeterminate)?;
         self.set_unmapped(address, len, true);
         trace_el1_mapping_leafs(
             self,
@@ -8772,7 +8929,12 @@ mod tests {
             .and_then(|tail| tail.split("\n    fn ").next())
             .expect("reclaiming retirement");
         assert!(retire.contains("unmap_aliased_op") && retire.contains("ReclaimCapacity"));
-        for path in ["fn protect_range", "fn protect_owner_reserved_range"] {
+        for path in [
+            "fn protect_range",
+            "fn protect_owner_reserved_range",
+            "fn hide_untouched_private_range",
+            "fn reprotect_range",
+        ] {
             let body = production
                 .split(path)
                 .nth(1)
@@ -10538,10 +10700,113 @@ mod transfer_service_tests {
         fork_settled: Arc<std::sync::Mutex<Vec<bool>>>,
         external_first_touch: bool,
         next_alias_gpa: u64,
+        /// Accept host stores, and record for each whether its page was
+        /// tagged untouched when the bytes landed.
+        stores: Option<Vec<(u64, bool)>>,
+        /// The untouched pages of a live writable mapping.
+        writable: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
         added_aliases: std::sync::Mutex<Vec<(u64, u64)>>,
         unmapped_aliases: std::sync::Mutex<Vec<(u64, usize)>>,
     }
     const CORE_BACKING_BYTE: u8 = 0x5a;
+
+    /// The first-touch authority of a root whose live writable mappings are
+    /// `Vm::writable`: it admits a copyout there and nowhere else.
+    struct WritableMappings(Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>);
+    type AuthorityError = Box<dyn std::error::Error + Send + Sync>;
+    impl carrick_hal::FrameCowAuthority for WritableMappings {
+        fn quiesce(&self) -> Result<Box<dyn carrick_hal::FrameCowQuiesce>, AuthorityError> {
+            Err("unused".into())
+        }
+        fn reserve(
+            &self,
+            _: usize,
+            _: usize,
+            _: usize,
+        ) -> Result<carrick_hal::FrameInventoryReservation, AuthorityError> {
+            Err("unused".into())
+        }
+        fn apply(&self, _: carrick_hal::FrameInventoryCommit<()>) -> Result<(), AuthorityError> {
+            Err("unused".into())
+        }
+        fn mapping_is_live(
+            &self,
+            _: carrick_core_abi::MappingId,
+            _: carrick_hal::FrameId,
+            _: Gpa,
+            _: carrick_hal::FrameLength,
+        ) -> Result<bool, AuthorityError> {
+            Err("unused".into())
+        }
+        fn frame_mapping_count(
+            &self,
+            _: carrick_hal::FrameId,
+        ) -> Result<Option<usize>, AuthorityError> {
+            Err("unused".into())
+        }
+        fn host_untouched_page_permits(
+            &self,
+            page: u64,
+            _: carrick_mmu_core::aarch64::LeafAccess,
+        ) -> Result<Result<bool, carrick_el1_abi::PortalOwnerWait>, AuthorityError> {
+            Ok(Ok(self.0.lock().unwrap().contains(&page)))
+        }
+        fn host_armed_first_touch_access(
+            &self,
+            page: u64,
+            _: carrick_mmu_core::aarch64::LeafAccess,
+        ) -> Result<
+            Result<carrick_hal::ArmedFirstTouchAccess, carrick_el1_abi::PortalOwnerWait>,
+            AuthorityError,
+        > {
+            Ok(Ok(if self.0.lock().unwrap().contains(&page) {
+                carrick_hal::ArmedFirstTouchAccess::LiveBacking
+            } else {
+                carrick_hal::ArmedFirstTouchAccess::Denied
+            }))
+        }
+        fn commit_host_first_touch(
+            &self,
+            address: u64,
+            protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+        ) -> Result<bool, AuthorityError> {
+            let page = address & !4095;
+            if !self.0.lock().unwrap().contains(&page) {
+                return Ok(false);
+            }
+            protect(page, 3)?;
+            Ok(self.0.lock().unwrap().remove(&page))
+        }
+    }
+
+    impl Vm {
+        /// Whether the live tables (`bootstrap`) tag `va`'s page untouched.
+        fn page_is_untouched(&self, va: u64) -> bool {
+            carrick_mmu_core::aarch64::terminal_descriptor_is_reservation_placeholder(
+                self.terminal(va),
+            )
+        }
+        /// The page's terminal says it holds nothing, so a fork child
+        /// inherits nothing for it.
+        fn page_holds_nothing(&self, va: u64) -> bool {
+            carrick_mmu_core::aarch64::terminal_descriptor_holds_nothing(self.terminal(va))
+        }
+        fn terminal(&self, va: u64) -> u64 {
+            let tables = self.bootstrap.as_ref().expect("live tables");
+            // SAFETY: `tables` is the whole primary table region, borrowed
+            // for the walk; the fixture has no other table arena.
+            let walk = unsafe {
+                carrick_mmu_core::aarch64::walk_descriptors_host_with(
+                    tables.as_ptr(),
+                    tables.len(),
+                    carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+                    va,
+                    |_| None,
+                )
+            };
+            carrick_mmu_core::aarch64::terminal_descriptor(walk)
+        }
+    }
 
     struct FileFaultGrant {
         txn: carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn,
@@ -10639,14 +10904,36 @@ mod transfer_service_tests {
             panic!("unused backend method")
         }
         fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+            if self.stores.is_some() {
+                return None;
+            }
             panic!("unused backend method")
+        }
+        fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+            self.stores.as_ref()?;
+            Some(Arc::new(WritableMappings(Arc::clone(&self.writable))))
         }
         fn translated_read(&self, va: u64, ipa: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
             self.translated_reads.lock().unwrap().push((va, ipa));
             Ok(vec![CORE_BACKING_BYTE; len])
         }
         fn translated_write(&mut self, va: u64, ipa: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-            panic!("unused backend method")
+            let untouched = self.page_is_untouched(va);
+            let Some(stores) = &mut self.stores else {
+                panic!("unused backend method")
+            };
+            stores.push((va, untouched));
+            Ok(())
+        }
+        fn translated_atomic_compare_exchange_u32(
+            &mut self,
+            va: u64,
+            ipa: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, MemoryError> {
+            self.translated_write(va, ipa, &desired.to_le_bytes())?;
+            Ok(expected)
         }
         fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
             if self.external_first_touch {
@@ -11842,6 +12129,281 @@ mod transfer_service_tests {
             Some(Gpa::new(va)),
             "non-GuestGrant carrier must preserve identity syscall_buffer_ipa"
         );
+    }
+
+    /// An engine over live tables whose arena pages take host stores.
+    fn host_store_fixture() -> Aarch64EngineCore<Vm> {
+        let mut engine = engine_fixture();
+        engine.vm.external_first_touch = true;
+        engine.vm.stores = Some(Vec::new());
+        engine.vm.bootstrap = Some(carrick_mem::memory::stage1_identity_page_tables());
+        engine.vcpu.borrow_mut().ttbr0 = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        engine
+    }
+
+    fn arena_page(index: u64) -> u64 {
+        carrick_mem::memory::LINUX_MMAP_BASE + index * 4096
+    }
+
+    /// `index`'s page is an untouched one of a live writable mapping.
+    fn arm(engine: &Aarch64EngineCore<Vm>, index: u64) {
+        engine.vm.writable.lock().unwrap().insert(arena_page(index));
+    }
+
+    /// #3415: a page the parent's only store reached through the host is not
+    /// untouched, on every path the host stores by, and stops being it before
+    /// the bytes land.
+    #[test]
+    fn every_host_store_drops_the_untouched_tag_first() {
+        use carrick_guest_mem::{HostVa, HostWriteGuard, HostWriteRange};
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let untouched =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_is_untouched(page(index));
+
+        let claim = engine.claim_untouched(page(0), 8 * 4096);
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        assert!((0..8).all(|index| untouched(&engine, index)));
+        engine.reprotect_range(page(0), 8 * 4096, 0, false).unwrap();
+        assert!(
+            (0..8).all(|index| untouched(&engine, index)),
+            "mprotect(PROT_NONE) stores nothing"
+        );
+
+        // A copyout first publishes the page, as a first touch would.
+        for index in 0..4 {
+            arm(&engine, index);
+        }
+        engine.write_bytes_raw(page(0) + 8, b"copyout").unwrap();
+        assert!(!untouched(&engine, 0), "copyout");
+        // One store across a page boundary.
+        engine
+            .write_bytes_unchecked(page(2) - 4, b"internal")
+            .unwrap();
+        assert!(!untouched(&engine, 1) && !untouched(&engine, 2), "internal");
+        engine
+            .atomic_compare_exchange_user_u32(page(3), 0, 1)
+            .unwrap();
+        assert!(!untouched(&engine, 3), "futex word");
+        let ranges = [HostWriteRange {
+            guest: GuestVa::new(page(4)),
+            len: 4096,
+            host: HostVa::new(0x1000),
+        }];
+        let direct = HostWriteGuard::new(&mut engine, &ranges).unwrap();
+        drop(direct);
+        assert!(!untouched(&engine, 4), "host syscall into guest memory");
+        // A parked vCPU names no tables to publish or edit, and the store would
+        // go to the page's identity frame: it is refused, not left under the tag.
+        let ttbr0 = std::mem::take(&mut engine.vcpu.borrow_mut().ttbr0);
+        assert!(engine.write_bytes_unchecked(page(5), b"parked").is_err());
+        assert!(
+            engine
+                .atomic_compare_exchange_user_u32(page(6), 0, 1)
+                .is_err()
+        );
+        engine.vcpu.borrow_mut().ttbr0 = ttbr0;
+        assert!((5..8).all(|index| untouched(&engine, index)), "not stored");
+        assert_eq!(
+            engine.vm.stores.take().unwrap(),
+            [
+                (page(0) + 8, false),
+                (page(2) - 4, false),
+                (page(2), false),
+                (page(3), false)
+            ],
+            "no byte lands under the tag"
+        );
+
+        // The stored page made PROT_NONE is still not untouched.
+        engine.reprotect_range(page(0), 4096, 0, false).unwrap();
+        assert!(!untouched(&engine, 0));
+        // Any other hiding edit says nothing about stores.
+        engine.protect_range(page(7), 4096, 0).unwrap();
+        assert!(!untouched(&engine, 7));
+    }
+
+    /// #3415: a retired page (its last mapping ended, or its bytes were
+    /// discarded) also tells a fork child that nothing is there, so a host
+    /// store into the page ends that too. The three ways a guest gets such a
+    /// page under a live mapping, and a copyout already in flight when the
+    /// page is retired.
+    #[test]
+    fn a_host_store_into_a_retired_page_leaves_it_holding_something() {
+        use carrick_guest_mem::{HostVa, HostWriteRange, MappingSharing};
+        const RW: u64 = 3;
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let nothing =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_holds_nothing(page(index));
+        let retire = |engine: &mut Aarch64EngineCore<Vm>, index| {
+            engine
+                .retire_mapping(GuestVa::new(page(index)), 4096)
+                .unwrap();
+        };
+        let map = |engine: &mut Aarch64EngineCore<Vm>, index| {
+            engine.set_mapping_protection_and_sharing(
+                page(index),
+                4096,
+                false,
+                false,
+                MappingSharing::Private,
+            );
+        };
+        engine.protect_range(page(0), 8 * 4096, RW).unwrap();
+
+        // Discarded inside its mapping.
+        retire(&mut engine, 0);
+        map(&mut engine, 0);
+        assert!(nothing(&engine, 0));
+        arm(&engine, 0);
+        engine.write_bytes_raw(page(0), b"stored").unwrap();
+        assert!(!nothing(&engine, 0), "discarded");
+
+        // Unmapped, reserved again, and made writable through the owner's
+        // reservation, which skips a page with no live output.
+        retire(&mut engine, 1);
+        let claim = engine.claim_untouched(page(1), 4096);
+        map(&mut engine, 1);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        engine.reprotect_range(page(1), 4096, RW, true).unwrap();
+        assert!(nothing(&engine, 1));
+        arm(&engine, 1);
+        engine.write_bytes_raw(page(1), b"stored").unwrap();
+        assert!(!nothing(&engine, 1), "reused reservation");
+
+        // The copyout overlaps the retirement, or the claim of the mapping
+        // that follows it.
+        let range = |index| {
+            [HostWriteRange {
+                guest: GuestVa::new(page(index)),
+                len: 4096,
+                host: HostVa::new(0x1000),
+            }]
+        };
+        engine.begin_host_write(&range(2)).unwrap();
+        retire(&mut engine, 2);
+        assert!(!nothing(&engine, 2), "copyout across the retirement");
+        engine.finish_host_write(&range(2));
+        retire(&mut engine, 3);
+        let claim = engine.claim_untouched(page(3), 4096);
+        engine.begin_host_write(&range(3)).unwrap();
+        engine.finish_host_write(&range(3));
+        retire(&mut engine, 3);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(!nothing(&engine, 3), "copyout inside the claim");
+
+        // With no store in between, a retired page stays one.
+        retire(&mut engine, 4);
+        let claim = engine.claim_untouched(page(4), 4096);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(nothing(&engine, 4) && !nothing(&engine, 5));
+    }
+
+    /// #3415: a store the host refuses put nothing in the page, so the leaf
+    /// it was refused at stays as it was. An unmapped page recorded as
+    /// holding something would reach a fork child as an absent word no
+    /// mapping owns, and whatever the child maps there would not be served.
+    #[test]
+    fn a_refused_host_store_leaves_the_leaf_alone() {
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        engine.protect_range(page(0), 2 * 4096, 3).unwrap();
+        engine.retire_mapping(GuestVa::new(page(0)), 4096).unwrap();
+        let claim = engine.claim_untouched(page(1), 4096);
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        for index in [0, 1] {
+            let before = engine.vm.terminal(page(index));
+            assert!(engine.vm.page_holds_nothing(page(index)));
+            assert!(matches!(
+                engine.write_bytes_raw(page(index), b"refused"),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(engine.vm.terminal(page(index)), before, "copyout {index}");
+            assert!(matches!(
+                engine.write_bytes_unchecked(page(index), b"refused"),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(engine.vm.terminal(page(index)), before, "internal {index}");
+            assert!(matches!(
+                engine.atomic_compare_exchange_user_u32(page(index), 0, 1),
+                Err(MemoryError::OutOfBounds { .. })
+            ));
+            assert_eq!(
+                engine.vm.terminal(page(index)),
+                before,
+                "futex word {index}"
+            );
+        }
+        assert_eq!(engine.vm.stores.take().unwrap(), []);
+    }
+
+    /// #3415: a root whose reservations EL1 owns publishes a new `PROT_NONE`
+    /// mapping and every `mprotect` through its reservation, and the evidence
+    /// is the same there: a new private mapping sets it, `mprotect` keeps it
+    /// and never adds it, and a shared mapping made over a page no mapping
+    /// owned loses it.
+    #[test]
+    fn owner_reserved_publication_carries_the_untouched_evidence() {
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let untouched =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_is_untouched(page(index));
+
+        let claim = engine.claim_untouched(page(0), 2 * 4096);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(untouched(&engine, 0) && untouched(&engine, 1), "mmap");
+        arm(&engine, 1);
+        engine.write_bytes_raw(page(1), b"stored").unwrap();
+        engine.reprotect_range(page(0), 2 * 4096, 0, true).unwrap();
+        assert!(untouched(&engine, 0), "mprotect(PROT_NONE) keeps it");
+        assert!(!untouched(&engine, 1), "and never adds it");
+        engine
+            .protect_owner_reserved_range(page(0), 4096, 0)
+            .unwrap();
+        assert!(!untouched(&engine, 0), "a shared mapping made there");
+    }
+
+    /// #3415: a sibling's copyout runs while `mmap` drops the range's old
+    /// bytes and hides it. In no order of the two is a page that
+    /// holds the copyout's bytes tagged untouched.
+    #[test]
+    fn a_copyout_racing_a_new_mapping_never_lands_under_the_untouched_tag() {
+        use carrick_guest_mem::{HostVa, HostWriteRange};
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let untouched =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_is_untouched(page(index));
+        let range = |index| {
+            [HostWriteRange {
+                guest: GuestVa::new(page(index)),
+                len: 4096,
+                host: HostVa::new(0x1000),
+            }]
+        };
+
+        // The whole copyout between the discard and the hide.
+        let claim = engine.claim_untouched(page(0), 2 * 4096);
+        engine.write_bytes_raw(page(0), b"stored").unwrap();
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        assert!(!untouched(&engine, 0), "store inside the claim");
+
+        // Still copying when the discard starts and when it hides the page.
+        engine.begin_host_write(&range(2)).unwrap();
+        let claim = engine.claim_untouched(page(2), 4096);
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        assert!(!untouched(&engine, 2), "store around the claim");
+        engine.finish_host_write(&range(2));
+        assert!(!untouched(&engine, 2));
+
+        // Finished before the discard: its bytes are gone.
+        let claim = engine.claim_untouched(page(2), 4096);
+        engine.hide_untouched_private_range(claim, false).unwrap();
+        assert!(untouched(&engine, 2), "store before the claim");
+        // Started after the hide: it finds the tag.
+        engine.begin_host_write(&range(2)).unwrap();
+        assert!(!untouched(&engine, 2), "store after the claim");
+        engine.finish_host_write(&range(2));
     }
 
     /// #4118 P0 #4: `Aarch64EngineCore::protect_range` and

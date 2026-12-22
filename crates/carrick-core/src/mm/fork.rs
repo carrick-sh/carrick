@@ -1056,11 +1056,15 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     if level == 0 {
         return Err(ForkError::Core);
     }
-    // A Carrick reservation placeholder names no mapping and no frame: only
-    // the parent's host process replaces it, and a native child has none, so
-    // the child gets no terminal there (#3408). Every other absent word may
-    // still carry an output the child's fault path resolves (an untouched
-    // heap or host-mapped page), so it is inherited as it is.
+    // A Carrick reservation placeholder holds none of the guest's bytes: no
+    // mapping owns it (#3408), or a private anonymous one does and nothing
+    // stored there (#3415). Only the parent's host process publishes its
+    // output, and a native child has none, so the child gets no terminal and
+    // its own reservation supplies the page on first touch. Every other
+    // absent word is inherited as it is: it may carry an output the child's
+    // fault path resolves (an untouched heap or host-mapped page), or name a
+    // page the parent stored to before PROT_NONE, which the child is refused
+    // and never served as zeros (#4317).
     if B::is_reservation_placeholder(descriptor) {
         return Ok((descriptor, 0));
     }

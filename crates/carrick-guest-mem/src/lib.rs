@@ -105,6 +105,9 @@ pub use deferred_anonymous::{
     DeferredAnonymousTransition, DeferredPrivateFileSnapshot, DeferredPrivateFileTransition,
 };
 
+mod untouched;
+pub use untouched::{HostStores, UntouchedClaim};
+
 pub const HOST_PAGE_GRANULE: u64 = 0x4000; // 16 KiB: the host page granule every lane shares today.
 
 /// Neutral guest-memory region lookup + the combined PROT_NONE/region access
@@ -1055,6 +1058,44 @@ pub trait GuestMemory {
     /// in-memory backend has no stage-1 tables; it relies on `set_no_access`).
     fn protect_range(&mut self, _address: u64, _len: usize, _prot: u64) -> Result<(), MemoryError> {
         Ok(())
+    }
+
+    /// Claim `[address, address+len)`, private anonymous memory about to be
+    /// mapped, before the bytes under it go.
+    fn claim_untouched(&mut self, address: u64, len: usize) -> UntouchedClaim {
+        UntouchedClaim::unrecorded(address, len)
+    }
+
+    /// Hide the claimed range now that its old bytes are gone. Like
+    /// [`Self::protect_range`] with `PROT_NONE`, and the backend may record
+    /// the pages untouched unless a host store reached them since the claim,
+    /// so that a fork child need not inherit them.
+    /// `owner_reserved`: publish as [`Self::protect_owner_reserved_range`].
+    fn hide_untouched_private_range(
+        &mut self,
+        claim: UntouchedClaim,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        if owner_reserved {
+            return self.protect_owner_reserved_range(claim.address(), claim.len(), 0);
+        }
+        self.protect_range(claim.address(), claim.len(), 0)
+    }
+
+    /// A guest `mprotect`: [`Self::protect_range`] over memory that stays the
+    /// same mapping's. Pages recorded as untouched stay so while inaccessible.
+    /// `owner_reserved`: publish as [`Self::protect_owner_reserved_range`].
+    fn reprotect_range(
+        &mut self,
+        address: u64,
+        len: usize,
+        prot: u64,
+        owner_reserved: bool,
+    ) -> Result<(), MemoryError> {
+        if owner_reserved {
+            return self.protect_owner_reserved_range(address, len, prot);
+        }
+        self.protect_range(address, len, prot)
     }
 
     /// Publish a protection edit already admitted by the exact anonymous

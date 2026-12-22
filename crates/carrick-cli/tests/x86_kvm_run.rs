@@ -6128,6 +6128,68 @@ fn mounted_static_x86_native_child_owed_retouch_matches_native() {
     assert_eq!(guest.status.code(), Some(0));
 }
 
+/// #3415: fork(2) with anonymous pages neither process has touched, two
+/// live processes per case. A private page is each process's own on its
+/// first store and a shared page is one object both see; the native run is
+/// the oracle.
+#[test]
+fn mounted_static_x86_fork_untouched_anonymous_pages_match_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("fork-untouched-anon");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fork_untouched_anon.c");
+    x86_process_entry::compile_static_fixture(
+        &source,
+        &elf,
+        &["-O2", "-nostdlib", "-fno-stack-protector"],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native x86 fork-untouched-anon oracle");
+    assert!(
+        String::from_utf8_lossy(&native.stdout).ends_with("FORK_UNTOUCHED_OK\n"),
+        "native oracle: {:?}; stderr: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.status.code(), Some(0));
+    // The differences allowed: x86 refuses to fork a space holding a page
+    // that was stored to and is now PROT_NONE (#2875, #4317), to make a
+    // touched shared page PROT_NONE at all, and to map shared anonymous
+    // memory at a high hint. Anything else there, the parent's bytes
+    // included, changes this list.
+    let mut expected = String::from_utf8_lossy(&native.stdout).into_owned();
+    for (case, refusal) in [
+        ("shared_hinted", "parent mmap_hinted got=-38"),
+        ("shared_hinted_none", "parent mmap_hinted got=-38"),
+        ("shared_data_none", "parent mprotect_none got=-38"),
+        ("shared_fixed_data_none", "parent mprotect_none got=-38"),
+        ("prot_none_data", "parent fork got=-5"),
+        ("prot_none_image_data", "parent fork got=-5"),
+        ("prot_none_toggled", "parent fork got=-5"),
+        ("prot_none_copyout", "parent fork got=-5"),
+        ("prot_none_arena", "parent fork got=-5"),
+        ("prot_none_child_data", "child fork got=-5"),
+    ] {
+        let served = format!("CASE {case} OK\n");
+        assert!(expected.contains(&served), "native oracle: {expected}");
+        expected = expected.replace(&served, &format!("REFUSED {case} {refusal}\n"));
+    }
+    let guest = run_mounted_binary(&elf, "fork-untouched-anon", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        expected,
+        "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), Some(0));
+}
+
 /// #3312: the single-threaded form. The child's retouch faults on pages its
 /// own discard left owed; the supply settles the owed return before it
 /// publishes (x86 also settles at the served boundary, so this guards the

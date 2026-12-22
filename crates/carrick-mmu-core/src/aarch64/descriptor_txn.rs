@@ -449,10 +449,14 @@ impl TerminalEdit {
     /// The reclaim budget is at most `MAX_TABLE_GRANTS` (8): four bits.
     const RECLAIM_MASK: u64 = 0xf;
     const ADOPT_PRIVATE: u64 = 1 << 12;
+    const UNTOUCHED_KEEP: u64 = 1 << 13;
+    const UNTOUCHED_SET: u64 = 1 << 14;
+    /// Both bits: no page both keeps its evidence and is proven untouched.
+    const UNTOUCHED_STORED: u64 = Self::UNTOUCHED_KEEP | Self::UNTOUCHED_SET;
     const KNOWN: u64 = 0xffff;
 
     fn wire(self) -> u64 {
-        use super::{PtOp, TerminalRule};
+        use super::{PtOp, TerminalRule, UntouchedTag};
         let scoped = if self.asid_scoped {
             Self::ASID_SCOPED
         } else {
@@ -468,6 +472,7 @@ impl TerminalEdit {
                 deny_host_buffers,
                 fork_arm,
                 adopt_private,
+                untouched,
             } => {
                 let (code, exec) = match op {
                     None => (Self::OP_NONE, false),
@@ -483,13 +488,19 @@ impl TerminalEdit {
                     | flag(deny_host_buffers, Self::DENY_HOST_BUFFERS)
                     | flag(fork_arm, Self::FORK_ARM)
                     | flag(adopt_private, Self::ADOPT_PRIVATE)
+                    | match untouched {
+                        UntouchedTag::Drop => 0,
+                        UntouchedTag::Keep => Self::UNTOUCHED_KEEP,
+                        UntouchedTag::Set => Self::UNTOUCHED_SET,
+                        UntouchedTag::Stored => Self::UNTOUCHED_STORED,
+                    }
                     | scoped
             }
         }
     }
 
     fn from_wire(word: u64, excluded_ipa: u64, excluded_len: u64) -> Option<Self> {
-        use super::{PtOp, TerminalRule};
+        use super::{PtOp, TerminalRule, UntouchedTag};
         if word & !Self::KNOWN != 0 {
             return None;
         }
@@ -499,7 +510,15 @@ impl TerminalEdit {
             & (Self::RESET_RETIRED
                 | Self::DENY_HOST_BUFFERS
                 | Self::FORK_ARM
-                | Self::ADOPT_PRIVATE);
+                | Self::ADOPT_PRIVATE
+                | Self::UNTOUCHED_KEEP
+                | Self::UNTOUCHED_SET);
+        let untouched = match flags & Self::UNTOUCHED_STORED {
+            0 => UntouchedTag::Drop,
+            Self::UNTOUCHED_KEEP => UntouchedTag::Keep,
+            Self::UNTOUCHED_SET => UntouchedTag::Set,
+            _ => UntouchedTag::Stored,
+        };
         let op = match word & 0b111 {
             Self::OP_NONE => None,
             Self::OP_INVALIDATE => Some(PtOp::Invalidate),
@@ -538,6 +557,7 @@ impl TerminalEdit {
                 deny_host_buffers: word & Self::DENY_HOST_BUFFERS != 0,
                 fork_arm: word & Self::FORK_ARM != 0,
                 adopt_private: word & Self::ADOPT_PRIVATE != 0,
+                untouched,
             },
             asid_scoped: word & Self::ASID_SCOPED != 0,
             excluded_ipa,
@@ -3583,7 +3603,7 @@ mod tests {
 
     #[test]
     fn every_terminal_rule_round_trips_and_invalid_rule_words_are_refused() {
-        use super::super::{PtOp, TerminalRule};
+        use super::super::{PtOp, TerminalRule, UntouchedTag};
         let mut ops = alloc::vec![None];
         for exec in [false, true] {
             ops.extend([
@@ -3599,21 +3619,22 @@ mod tests {
         ]);
         let mut rules = alloc::vec![TerminalRule::BusFault];
         for op in ops {
-            for bits in 0..8u8 {
-                rules.push(TerminalRule::Pt {
-                    op,
-                    reset_retired: bits & 1 != 0,
-                    deny_host_buffers: bits & 2 != 0,
-                    fork_arm: bits & 4 != 0,
-                    adopt_private: false,
-                });
-                rules.push(TerminalRule::Pt {
-                    op,
-                    reset_retired: bits & 1 != 0,
-                    deny_host_buffers: bits & 2 != 0,
-                    fork_arm: bits & 4 != 0,
-                    adopt_private: true,
-                });
+            for bits in 0..16u8 {
+                for untouched in [
+                    UntouchedTag::Drop,
+                    UntouchedTag::Keep,
+                    UntouchedTag::Set,
+                    UntouchedTag::Stored,
+                ] {
+                    rules.push(TerminalRule::Pt {
+                        op,
+                        reset_retired: bits & 1 != 0,
+                        deny_host_buffers: bits & 2 != 0,
+                        fork_arm: bits & 4 != 0,
+                        adopt_private: bits & 8 != 0,
+                        untouched,
+                    });
+                }
             }
         }
         for rule in rules {
@@ -3678,6 +3699,8 @@ mod tests {
             TerminalEdit::OP_NONE | TerminalEdit::EXEC,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::FORK_ARM,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::EXEC,
+            TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_KEEP,
+            TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_STORED,
         ] {
             assert_eq!(decode(word), None, "{word:#x}");
         }

@@ -2092,6 +2092,7 @@ fn cow_without_publication_capability_refuses_exec_and_instruction_reads_work() 
         deny_host_buffers: false,
         fork_arm: true,
         adopt_private: true,
+        untouched: carrick_mmu_core::aarch64::UntouchedTag::Drop,
     };
     let words = tables.live(&CallerInvalidatesAsid);
     use carrick_mmu_core::aarch64::descriptor_txn::{
