@@ -1675,7 +1675,7 @@ fn stale_lifecycle_record_is_withdrawn_and_refused_on_every_carrier() {
 #[derive(Clone, Copy)]
 struct AlignedMetadataChunk([u64; 8]);
 
-struct MetadataBytes {
+pub(super) struct MetadataBytes {
     chunks: Vec<AlignedMetadataChunk>,
 }
 
@@ -1683,25 +1683,25 @@ const X86_METADATA_LEN: u64 = 0x10_0000;
 const X86_FORK_LIFECYCLE_OFFSET: u64 = 0x8_8000;
 
 impl MetadataBytes {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             chunks: vec![AlignedMetadataChunk([0; 8]); (X86_METADATA_LEN / 64) as usize],
         }
     }
 
-    fn window(&mut self) -> LifecycleWindow {
+    pub(super) fn window(&mut self) -> LifecycleWindow {
         self.window_at(carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE)
     }
 
     /// These bytes as the window backing kernel VAs from `va`.
-    fn window_at(&mut self, va: u64) -> LifecycleWindow {
+    pub(super) fn window_at(&mut self, va: u64) -> LifecycleWindow {
         let host = core::ptr::NonNull::new(self.chunks.as_mut_ptr().cast::<u8>()).unwrap();
         // SAFETY: the vector outlives every use of the window in the test.
         unsafe { LifecycleWindow::new(host, va, X86_METADATA_LEN) }
     }
 }
 
-fn x86_lifecycles(count: u64) -> Vec<ForkLifecycleLoan> {
+pub(super) fn x86_lifecycles(count: u64) -> Vec<ForkLifecycleLoan> {
     let base = carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE;
     lifecycle_slots(base, base + X86_FORK_LIFECYCLE_OFFSET, count).unwrap()
 }
