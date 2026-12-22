@@ -1,5 +1,5 @@
 //! Tests `carrick_bare::run` and `passes` over a test `Backend`.
-use carrick_bare::{Shared, TESTS, passes, run};
+use carrick_bare::{Shared, TESTS, passes, passes_with, run, run_with};
 use carrick_machine::{
     Backend, Bell, Cpu, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
     HostFacts, ImageFile, MapError, RegisterFile, Sealed, Seat, Seated, Stop, VmConfig,
@@ -42,6 +42,7 @@ struct Script {
     action: Action,
     kicked_once: AtomicBool,
     park: Mutex<Option<Arc<Barrier>>>,
+    bound: Mutex<Vec<(CpuId, std::thread::ThreadId)>>,
 }
 
 enum Action {
@@ -107,6 +108,11 @@ impl Backend for FakeVm {
         if self.fail_bind == Some(seat.id()) {
             return Err(CpuError(io::Error::other("refused by test")));
         }
+        self.script
+            .bound
+            .lock()
+            .expect("unpoisoned")
+            .push((seat.id(), std::thread::current().id()));
         Ok(FakeCpu {
             seat: seat.sit(),
             vm: self.clone(),
@@ -379,6 +385,7 @@ fn script(action: Action, park: Option<Arc<Barrier>>) -> Arc<Script> {
         action,
         kicked_once: AtomicBool::new(false),
         park: Mutex::new(park),
+        bound: Mutex::new(Vec::new()),
     })
 }
 
@@ -541,4 +548,68 @@ fn a_panicking_cpu_thread_is_reported_at_once() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     assert!(msg.contains("cpu 1"), "{msg}");
     assert!(msg.contains("boom on cpu 1"), "{msg}");
+}
+
+#[test]
+fn before_bind_runs_on_each_cpu_thread_before_bind() {
+    let elf = fake_kernel_elf();
+    let run_script = script(Action::PassAfterKickAndRing, None);
+    let before = Arc::new(Mutex::new(Vec::new()));
+    let before_cb = before.clone();
+    let script_cb = run_script.clone();
+    let end = passes_with::<FakeVm>(
+        &elf,
+        (run_script.clone(), None),
+        TESTS[1],
+        2,
+        42,
+        move |id| {
+            assert!(
+                !script_cb
+                    .bound
+                    .lock()
+                    .expect("unpoisoned")
+                    .iter()
+                    .any(|(cpu, _)| *cpu == id),
+                "cpu {id:?} was bound before before_bind ran"
+            );
+            before_cb
+                .lock()
+                .expect("unpoisoned")
+                .push((id, std::thread::current().id()));
+        },
+    );
+    assert_eq!(end.platform, PLATFORM);
+    let mut before = before.lock().expect("unpoisoned").clone();
+    let mut bound = run_script.bound.lock().expect("unpoisoned").clone();
+    before.sort_by_key(|(id, _)| id.0);
+    bound.sort_by_key(|(id, _)| id.0);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before, bound);
+}
+
+#[test]
+fn panic_in_before_bind_aborts_peers_at_once() {
+    let elf = fake_kernel_elf();
+    let start = std::time::Instant::now();
+    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        let _ = run_with::<FakeVm>(
+            &elf,
+            (script(Action::PassAfterKickAndRing, None), None),
+            TESTS[0],
+            2,
+            1,
+            |id| {
+                if id == CpuId(1) {
+                    panic!("boom before bind");
+                }
+            },
+        );
+    })));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "waited too long: {msg}"
+    );
+    assert!(msg.contains("cpu 1"), "{msg}");
+    assert!(msg.contains("boom before bind"), "{msg}");
 }

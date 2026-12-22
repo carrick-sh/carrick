@@ -29,6 +29,8 @@ const JOIN_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct End {
     pub halt: HaltCode,
+    /// The backend's `HostFacts::platform` words.
+    pub platform: [u64; 4],
     /// How many rounds the test reported completing.
     pub done: u32,
     /// What a failed test says about itself.
@@ -89,7 +91,26 @@ pub fn passes<B: Backend>(
     cpus: u32,
     rounds: u32,
 ) -> End {
-    let end = run::<B>(kernel, own, test, cpus, rounds);
+    passes_with::<B>(kernel, own, test, cpus, rounds, |_| {})
+}
+
+/// Like [`passes`], but runs `before_bind` on each CPU's thread before it binds to the VM.
+pub fn passes_with<B: Backend>(
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    before_bind: impl Fn(CpuId) + Send + Sync + 'static,
+) -> End {
+    let end = run_with::<B>(kernel, own, test, cpus, rounds, before_bind);
+    assert_passed(test, cpus, rounds, &end);
+    end
+}
+
+/// Asserts that `end` finished cleanly with no message, no crash record, and at least `rounds`
+/// rounds completed.
+pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
     assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end}");
     assert!(
         end.words.is_empty(),
@@ -104,7 +125,6 @@ pub fn passes<B: Backend>(
         "{test} on {cpus} CPUs finished only {} of {rounds} rounds: {end}",
         end.done
     );
-    end
 }
 
 /// Runs one of [`TESTS`] on a machine of its own, until the guest halts.
@@ -113,7 +133,28 @@ pub fn passes<B: Backend>(
 /// If `rounds` is 0, the machine can't be made or breaks, a CPU thread panics, or the guest never
 /// halts or leaves within the timeout.
 pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
-    run_inner::<B>(kernel, own, test, cpus, rounds, STUCK, JOIN_WAIT)
+    run_with::<B>(kernel, own, test, cpus, rounds, |_| {})
+}
+
+/// Like [`run`], but runs `before_bind` on each CPU's thread before it binds to the VM.
+pub fn run_with<B: Backend>(
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    before_bind: impl Fn(CpuId) + Send + Sync + 'static,
+) -> End {
+    run_inner::<B>(
+        kernel,
+        own,
+        test,
+        cpus,
+        rounds,
+        Arc::new(before_bind),
+        STUCK,
+        JOIN_WAIT,
+    )
 }
 
 #[derive(Debug)]
@@ -137,12 +178,29 @@ impl Drop for FinishGuard {
     }
 }
 
+struct AbortOnPanic {
+    roster: Option<Arc<Roster>>,
+    id: CpuId,
+}
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(roster) = self.roster.take()
+        {
+            let why = std::io::Error::other("thread panicked before binding");
+            roster.abort(self.id, carrick_machine::CpuError(why));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_inner<B: Backend>(
     kernel: &[u8],
     own: B::Options,
     test: &str,
     cpus: u32,
     rounds: u32,
+    before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     run_wait: Duration,
     join_wait: Duration,
 ) -> End {
@@ -205,8 +263,13 @@ fn run_inner<B: Backend>(
         .into_iter()
         .map(|seat| {
             let (vm, roster, entry) = (vm.clone(), roster.clone(), entry.clone());
-            let (over, tell, last, done_tx) =
-                (over.clone(), tell.clone(), last.clone(), done_tx.clone());
+            let (over, tell, last, done_tx, before_bind) = (
+                over.clone(),
+                tell.clone(),
+                last.clone(),
+                done_tx.clone(),
+                before_bind.clone(),
+            );
             Some(thread::spawn(move || {
                 let id = seat.id();
                 let _guard = FinishGuard {
@@ -219,6 +282,13 @@ fn run_inner<B: Backend>(
                         .lock()
                         .expect("nothing panics while it holds this") = state;
                 };
+                let mut abort = AbortOnPanic {
+                    roster: Some(roster.clone()),
+                    id,
+                };
+                set_state("preparing".to_owned());
+                before_bind(id);
+                abort.roster = None;
                 set_state("running".to_owned());
                 run_cpu(vm, roster, seat, &entry, &|id, stop| match stop {
                     Stop::Kicked if !over.load(SeqCst) => {
@@ -292,7 +362,14 @@ fn run_inner<B: Backend>(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let end = read_end(ram, crashes, shared, cpus.get(), rings.0.load(Relaxed));
+    let end = read_end(
+        ram,
+        crashes,
+        shared,
+        cpus.get(),
+        facts.platform,
+        rings.0.load(Relaxed),
+    );
     let stuck: Vec<String> = exited
         .iter()
         .enumerate()
@@ -369,7 +446,14 @@ fn run_inner<B: Backend>(
     }
 }
 
-fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64) -> End {
+fn read_end(
+    ram: &GuestRam,
+    crashes: Gpa,
+    shared: &Shared,
+    cpus: u32,
+    platform: [u64; 4],
+    rings: u64,
+) -> End {
     let crashes = (0..cpus).filter_map(|cpu| {
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
         let left: &CrashRecord = view(ram, Gpa(at));
@@ -386,6 +470,7 @@ fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64
     });
     End {
         halt: HaltCode::FATAL,
+        platform,
         done: shared.done.load(Acquire),
         words: text(&shared.words_len, &shared.words),
         crashes: crashes.collect(),
@@ -558,6 +643,7 @@ mod tests {
                 TESTS[0],
                 2,
                 1,
+                Arc::new(|_| {}),
                 Duration::from_secs(5),
                 Duration::from_millis(150),
             )
