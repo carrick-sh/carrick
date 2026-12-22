@@ -41,6 +41,27 @@ number of forced switches (`all` for no limit):
 MODEL=next_wait:11:false:4 cargo test --test model -- --ignored --exact child --nocapture
 ```
 
+## What has been explored
+
+An order is one complete run: who goes when, and which value each relaxed load returns. The quick
+suite limits the large scenarios. These are the largest runs done so far, on 2026-12-22, all
+without a failure:
+
+| Scenario | Orders | Limit on forced switches |
+|---|---:|---|
+| `requeue_timed_out` | 16,380,126 | none |
+| `requeue_deadline` | 7,813,046 | none |
+| `requeue_same_gate` | 3,236,628 | none |
+| `signal` | 2,283,969 | none |
+| `fifo_quits` | 2,017,295 | none |
+| 15 others | up to 828,034 each | none |
+| `stop_continue`, `stop_kill` | 5,533,688 and 5,554,660 | 5 |
+| `stop_race` | 4,776,826 | 4 |
+| `wake_all` | 3,476,153 | 6 |
+| `exec_exit_group` | 2,626,194 | 6 |
+
+No planted bug needed more than 4. Queueing after the lock opens was run at the quick limits only.
+
 ## Why loom
 
 It runs the real code, and explores weak memory as well as thread order. `carrick-model` steps
