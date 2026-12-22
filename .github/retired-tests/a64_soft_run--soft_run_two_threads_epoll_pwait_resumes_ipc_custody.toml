@@ -1,0 +1,4 @@
+test = "a64_soft_run::soft_run_two_threads_epoll_pwait_resumes_ipc_custody"
+reason = "#3948 L7b.4: the run root keeps its registered ring record, so its wait beside a live thread no longer leaves the ring and no host IPC custody is resumed. The renamed row runs the same guest and asserts that the wait resumed in the ring with no rehome and no host park."
+replaced_by = "a64_soft_run::soft_run_two_threads_epoll_pwait_resumes_in_ring"
+pr = 4332
