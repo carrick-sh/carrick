@@ -1216,8 +1216,10 @@ pub(crate) fn ps(
 
 /// `carrick system df` — disk-usage summary for images and containers.
 pub(crate) fn system_df(store: &carrick_image::ImageStore) -> anyhow::Result<()> {
-    let images = store.list_images();
-    let (blob_total, blob_reclaimable) = store.blob_disk_usage();
+    let carrick_image::ImageListing { images, broken } = store.list_images();
+    let blobs = store
+        .blob_disk_usage()
+        .context("cannot read the layer store")?;
     let containers = container::list();
     let running = containers
         .iter()
@@ -1245,8 +1247,10 @@ pub(crate) fn system_df(store: &carrick_image::ImageStore) -> anyhow::Result<()>
         "Images",
         images.len(),
         images.len(),
-        human_size(blob_total),
-        human_size(blob_reclaimable)
+        human_size(blobs.total),
+        blobs
+            .reclaimable
+            .map_or_else(|_| "unknown".to_string(), human_size)
     );
     println!(
         "{:<16}{:<8}{:<8}{:<12}{}",
@@ -1256,6 +1260,7 @@ pub(crate) fn system_df(store: &carrick_image::ImageStore) -> anyhow::Result<()>
         human_size(cont_total),
         human_size(cont_reclaimable)
     );
+    warn_broken_images(&broken);
     Ok(())
 }
 
@@ -1279,13 +1284,44 @@ pub(crate) fn system_prune(store: &carrick_image::ImageStore) -> anyhow::Result<
             }
         }
     }
-    let (blob_count, blob_bytes) = store.gc_blobs();
+    // The containers are gone whether or not the layer cleanup runs.
+    let cleanup = clean_up_layers(store);
+    let reclaimed = cleanup.as_ref().copied().unwrap_or_default();
     println!("Deleted {removed} stopped container(s)");
     println!(
-        "Total reclaimed space: {} ({blob_count} unreferenced layer(s))",
-        human_size(cont_bytes + blob_bytes)
+        "Total reclaimed space: {} ({} unreferenced layer(s))",
+        human_size(cont_bytes + reclaimed.bytes),
+        reclaimed.blobs
     );
-    Ok(())
+    cleanup.map(|_| ())
+}
+
+/// Delete the image layers nothing uses, or say what to do about the entry
+/// that prevented it.
+pub(crate) fn clean_up_layers(
+    store: &carrick_image::ImageStore,
+) -> anyhow::Result<carrick_image::Reclaimed> {
+    store.gc_blobs().map_err(|err| match err {
+        carrick_image::CleanupError::Unreadable(_) => {
+            anyhow::anyhow!("{err}\n{BROKEN_IMAGE_ADVICE}")
+        }
+        carrick_image::CleanupError::Blob { .. } => err.into(),
+    })
+}
+
+const BROKEN_IMAGE_ADVICE: &str =
+    "Pull or load such an image again, or remove it with `carrick rmi <id>`.";
+
+/// Report on stderr the stored entries a listing has to leave out.
+pub(crate) fn warn_broken_images(broken: &[carrick_image::BrokenEntry]) {
+    if broken.is_empty() {
+        return;
+    }
+    eprintln!("Warning: these stored images cannot be listed:");
+    for entry in broken {
+        eprintln!("  {entry}");
+    }
+    eprintln!("{BROKEN_IMAGE_ADVICE}");
 }
 
 /// Recursively sum the byte sizes of regular files under `path`.
