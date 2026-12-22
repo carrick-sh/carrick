@@ -37,12 +37,13 @@ global_asm!(
     // enter_user(rdi = slot, rsi = user stack, rdx = &tss.rsp0, rcx = entry)
     "enter_user_asm:",
     "push rbx; push rbp; push r12; push r13; push r14; push r15",
+    "sub rsp, 8", // the CPU aligns to 16 before it pushes a frame
     "mov [rdx], rsp",
     "push 0x1b; push rsi; push 0x202; push 0x23; push rcx",
     "iretq",
     // `int LEAVE` from user mode: the CPU is back on the saved kernel stack.
     "leave:",
-    "add rsp, 40",
+    "add rsp, 48",
     "sti",
     "pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx",
     "ret",

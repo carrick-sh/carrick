@@ -329,16 +329,12 @@ fn memory(b: &Bench, how: usize, control: bool) {
     let share = len / 4;
     let gib = |bytes: u64| bytes as f64 / GIB;
     let bad = |cpus: std::ops::Range<usize>| cpus.map(|c| b.slot(c).out[0].load(SeqCst)).sum::<u64>();
-    // Start from nothing resident, whatever ran before.
-    host::give_back(&b.vm, 0, b.vm.flat_len, host::GIVE_BACKS.len() - 1);
-    if cfg!(target_os = "linux") {
-        host::give_back(&b.vm, 0, b.vm.flat_len, how); // also picks the page size
-    }
+    host::fresh(&b.vm, how);
     let faults = b.vm.count("pf_taken");
     let (empty, exits) = (host::resident(), b.exits());
 
     b.reset();
-    (0..4).for_each(|c| b.start(c as usize, CMD_TOUCH, &[FLAT + c * share, share, 4096, FIRST, 2, 1]));
+    (0..4).for_each(|c| b.start(c as usize, CMD_TOUCH, &[FLAT + c * share, share, 4096, FIRST, 2, 0]));
     b.join(0..4);
     let dense = (0..4).flat_map(|c| b.samples(c)).collect();
     let (nonzero, full) = (bad(0..4), host::resident());
@@ -404,7 +400,7 @@ fn memory(b: &Bench, how: usize, control: bool) {
     );
 
     churn(0);
-    b.start(0, CMD_TOUCH, &[FLAT, len, 4096, SECOND, 1, 1]);
+    b.start(0, CMD_TOUCH, &[FLAT, len, 4096, SECOND, 1, 0]);
     b.join(0..1);
     let again = b.samples(0);
     b.stop(1..4);
@@ -424,7 +420,16 @@ fn memory(b: &Bench, how: usize, control: bool) {
         return;
     }
 
-    host::give_back(&b.vm, 0, len, how);
+    for cpus in [1, 4] {
+        host::fresh(&b.vm, how);
+        b.reset();
+        let share = BLOCK;
+        (0..cpus).for_each(|c| b.start(c as usize, CMD_TOUCH, &[FLAT + c * share, share, 4096, FIRST, 2, 1]));
+        b.join(0..cpus as usize);
+        let each = (0..cpus as usize).flat_map(|c| b.samples(c)).collect();
+        println!("ROW {name} step=read-each-page-then-write cpus={cpus} per-2MiB[{}] {}", spread(b, each), load());
+    }
+    host::fresh(&b.vm, how);
     let empty = host::resident();
     b.reset();
     b.start(0, CMD_TOUCH, &[FLAT, len, BLOCK, FIRST, 2, 0]);
@@ -436,7 +441,7 @@ fn memory(b: &Bench, how: usize, control: bool) {
         (len / BLOCK) as f64 * 4096.0 / (1 << 20) as f64,
         load()
     );
-    host::give_back(&b.vm, 0, len, how);
+    host::fresh(&b.vm, how);
 }
 
 pub fn all(b: &'static Bench, only: &str, percent: u64) {
@@ -500,7 +505,7 @@ pub fn all(b: &'static Bench, only: &str, percent: u64) {
         }
     }
     if want("memory") {
-        memory(b, host::GIVE_BACKS.len() - 1, true);
+        memory(b, host::SURE, true);
         (0..host::GIVE_BACKS.len()).for_each(|how| memory(b, how, false));
     }
     println!("ROW end {}", load());

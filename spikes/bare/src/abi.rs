@@ -41,7 +41,7 @@ pub const CMD_RING: u64 = 4; // n, next CPU, mode, starts
 pub const CMD_FLUSH: u64 = 5; // n, how, CPUs, gap ticks
 pub const CMD_TARGET: u64 = 6; // mode, kernel section ticks
 pub const CMD_ALARM: u64 = 7; // n, longest delay in ticks
-pub const CMD_TOUCH: u64 = 8; // base, len, step, tag, block parity, must be zero
+pub const CMD_TOUCH: u64 = 8; // base, len, step, tag, block parity, read first
 pub const CMD_CHURN: u64 = 9; // base, len, step, tag, block parity
 pub const CMD_CLOCK: u64 = 10;
 

@@ -56,7 +56,13 @@ pub fn on_irq(kind: Irq) {
 pub fn on_fault(vector: u64, code: u64, pc: u64, address: u64) {
     let c = arch::me();
     if address & !0xfff == WINDOW {
-        return add(&c.window_faults);
+        add(&c.window_faults);
+        // Interrupts may be off here, and the CPU that unmapped the page waits
+        // for this one before it maps another: answer, or both wait forever.
+        if shared().flush_want.load(Acquire) != c.flushed.load(Relaxed) {
+            flush_here(c);
+        }
+        return;
     }
     for (slot, value) in c.out.iter().zip([vector, code, pc, address]) {
         slot.store(value, Relaxed);
@@ -326,17 +332,21 @@ impl Test {
     }
 
     /// Row 5. Write one word every `step` bytes of each selected 2 MiB block,
-    /// timing the block; then, untimed, check the rest of the block is zero.
-    fn touch(&mut self, base: u64, len: u64, step: u64, tag: u64, parity: u64, fresh: bool) {
+    /// timing the block. Fresh memory must hold zeros: the write itself fetches
+    /// the old word, and the rest is checked untimed. `read_first` loads each
+    /// word before writing it, which hypervisors may treat very differently.
+    fn touch(&mut self, base: u64, len: u64, step: u64, tag: u64, parity: u64, read_first: bool) {
         let mut bad = 0;
         for block in blocks(base, len, parity) {
             let from = now();
             for page in (block..block + BLOCK).step_by(step as usize) {
-                bad += (fresh && word(page).load(Relaxed) != 0) as u64;
-                word(page).store(page ^ tag, Relaxed);
+                if read_first {
+                    bad += (word(page).load(Relaxed) != 0) as u64;
+                }
+                bad += (word(page).swap(page ^ tag, Relaxed) != 0) as u64;
             }
             self.sample(now() - from);
-            if fresh && step <= 4096 {
+            if step == 4096 {
                 for at in (block..block + BLOCK).step_by(8) {
                     bad += (at & 0xfff != 0 && word(at).load(Relaxed) != 0) as u64;
                 }

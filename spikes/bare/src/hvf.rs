@@ -1,7 +1,7 @@
 //! Hypervisor.framework, arm64, macOS 15 or later: one VM, its in-kernel
 //! interrupt controller, and one host thread per CPU.
 #![allow(deprecated)] // libc's mach clock calls, to avoid one more crate
-use crate::{Exit, abi::*, map_anonymous, tables};
+use crate::{Exit, abi::*, map_anonymous, remap, tables};
 use applevisor_sys::*;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -17,6 +17,7 @@ pub const FLUSHES: &[u64] = &[HOW_HARDWARE, HOW_IRQ];
 /// Ways to give a block back. The last one surely does.
 pub const GIVE_BACKS: &[&str] =
     &["madvise-free-reusable", "madvise-dontneed", "madvise-zero", "mmap-over-it", "unmap-and-map-again"];
+pub const SURE: usize = GIVE_BACKS.len() - 1;
 
 pub struct Vm {
     pub low: *mut u8,
@@ -204,27 +205,25 @@ pub fn describe() -> String {
 }
 
 pub fn give_back(vm: &Vm, offset: u64, len: u64, how: usize) {
+    let at = vm.flat.wrapping_add(offset as usize);
+    let advice = [libc::MADV_FREE_REUSABLE, libc::MADV_DONTNEED, libc::MADV_ZERO];
     // SAFETY: inside the flat mapping; the guest has given these bytes up, so
     // nothing touches them while they are unmapped.
     unsafe {
-        let (at, ipa, len) = (vm.flat.add(offset as usize).cast::<libc::c_void>(), FLAT + offset, len as usize);
-        let advise = |advice| assert_eq!(libc::madvise(at, len, advice), 0, "madvise {advice}");
-        let replace = || {
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | libc::MAP_NORESERVE;
-            assert_eq!(libc::mmap(at, len, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0), at);
-        };
         match how {
-            0 => advise(libc::MADV_FREE_REUSABLE),
-            1 => advise(libc::MADV_DONTNEED),
-            2 => advise(libc::MADV_ZERO),
-            3 => replace(),
+            0..3 => assert_eq!(libc::madvise(at.cast(), len as usize, advice[how]), 0, "madvise {how}"),
+            3 => remap(at, len),
             _ => {
-                ok(hv_vm_unmap(ipa, len));
-                replace();
-                ok(hv_vm_map(at, ipa, len, RWX));
+                ok(hv_vm_unmap(FLAT + offset, len as usize));
+                remap(at, len);
+                ok(hv_vm_map(at.cast(), FLAT + offset, len as usize, RWX));
             }
         }
     }
+}
+/// Brand-new flat memory.
+pub fn fresh(vm: &Vm, _how: usize) {
+    give_back(vm, 0, vm.flat_len, SURE);
 }
 /// Bytes macOS charges this process for.
 pub fn resident() -> u64 {

@@ -36,6 +36,14 @@ pub fn map_anonymous(len: u64) -> *mut u8 {
     }
 }
 
+/// Replace part of such a mapping with new, empty memory.
+pub fn remap(at: *mut u8, len: u64) {
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    // SAFETY: callers pass a range of a mapping made above that nothing uses.
+    let got = unsafe { libc::mmap(at.cast(), len as usize, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+    assert_eq!(got, at.cast());
+}
+
 /// The guest's page tables: everything identity-mapped in 2 MiB blocks except
 /// the flush test's window, whose one page entry starts empty.
 pub fn tables(low: *mut u8, flat_len: u64, table: fn(u64) -> u64, leaf: fn(u64, bool) -> u64) {
@@ -217,12 +225,13 @@ fn main() {
     }
     bench.shared().ticks_per_us.store(bench.vm.ticks_per_us, SeqCst);
     bench.limit("start", 10);
-    thread::spawn(|| {
+    let end = Instant::now() + Duration::from_secs(number("--seconds", 100));
+    thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(100));
             let late = bench.limit.lock().unwrap().0 < Instant::now();
-            if late {
-                bench.give_up("TIMEOUT");
+            if late || end < Instant::now() {
+                bench.give_up(if late { "TIMEOUT" } else { "OUT OF TIME for this run" });
             }
         }
     });

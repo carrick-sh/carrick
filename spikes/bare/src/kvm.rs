@@ -1,6 +1,6 @@
 //! KVM, x86-64. One flat slot per region, the local APICs in the kernel, and
 //! nothing else: no PIC, no IOAPIC, no PIT.
-use crate::{Exit, abi::*, map_anonymous, tables};
+use crate::{Exit, abi::*, map_anonymous, remap, tables};
 use kvm_bindings::*;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use std::cell::Cell;
@@ -264,17 +264,21 @@ pub fn describe() -> String {
 
 /// Ways to give a block back while it stays mapped in the guest, each with
 /// the size of host page KVM may map.
-pub const GIVE_BACKS: &[&str] = &["dontneed(4KiB-host-pages)", "dontneed(2MiB-host-pages)"];
-pub fn give_back(vm: &Vm, offset: u64, len: u64, how: usize) {
-    let pages = [libc::MADV_NOHUGEPAGE, libc::MADV_HUGEPAGE][how];
+pub const GIVE_BACKS: &[&str] = &["dontneed(2MiB-host-pages)", "dontneed(4KiB-host-pages)"];
+/// The one that surely works.
+pub const SURE: usize = 0;
+pub fn give_back(vm: &Vm, offset: u64, len: u64, _how: usize) {
     // SAFETY: inside the flat mapping; the guest has given these bytes up.
-    unsafe {
-        let at = vm.flat.add(offset as usize).cast();
-        assert_eq!(libc::madvise(at, len as usize, libc::MADV_DONTNEED), 0);
-        if len == vm.flat_len {
-            assert_eq!(libc::madvise(at, len as usize, pages), 0);
-        }
-    }
+    let rc = unsafe { libc::madvise(vm.flat.add(offset as usize).cast(), len as usize, libc::MADV_DONTNEED) };
+    assert_eq!(rc, 0);
+}
+/// Brand-new flat memory. Emptying the old would keep its page tables, and a
+/// block once mapped by small pages would never get a large one again.
+pub fn fresh(vm: &Vm, how: usize) {
+    remap(vm.flat, vm.flat_len);
+    let pages = [libc::MADV_HUGEPAGE, libc::MADV_NOHUGEPAGE][how];
+    // SAFETY: the mapping just made.
+    assert_eq!(unsafe { libc::madvise(vm.flat.cast(), vm.flat_len as usize, pages) }, 0);
 }
 /// Bytes of this process in host memory.
 pub fn resident() -> u64 {
