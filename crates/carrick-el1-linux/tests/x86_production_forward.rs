@@ -499,6 +499,7 @@ fn child_exit_releases_control_custody_before_retire_mm_reclaims_stock() {
         fn wake_effects(&mut self, _: WakeEffects) {}
 
         fn request_ingress_producer_boundary(&mut self) {}
+        fn ring_host_waits(&mut self) {}
 
         fn child_file_table(&self, _parent_table: u64, issued: u64) -> u64 {
             issued
@@ -1516,6 +1517,7 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
         fn retire_mm(&mut self, _: Self::Mm) {}
         fn wake_effects(&mut self, _: WakeEffects) {}
         fn request_ingress_producer_boundary(&mut self) {}
+        fn ring_host_waits(&mut self) {}
 
         fn child_file_table(&self, _parent_table: u64, issued: u64) -> u64 {
             issued
