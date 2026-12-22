@@ -3257,13 +3257,15 @@ struct PendingExit<'a> {
 
 /// One attempt to publish a process exit.
 enum ExitAttempt<'a, M: Clone, C: ProcessContext> {
-    Published(Box<ExitPublication<'a, M, C>>),
+    Published(ExitPublication<'a, M, C>),
     /// A relative's birth reserved a process this exit must reserve. Nothing
     /// has changed; the exit is enrolled on that birth's release.
     Reserved(reservation_wait::ReservationWait),
     /// Nothing blocks the exit, and its SysV IPC state is still in place:
     /// retire that, then try again. Nothing has changed.
-    IpcOwed,
+    IpcOwed {
+        pid: u32,
+    },
     /// A member still owes its retirement receipt.
     MembersOwed,
 }
@@ -3277,6 +3279,8 @@ struct ExitPublication<'a, M: Clone, C: ProcessContext> {
         >,
     >,
     file_table: u64,
+    /// The process's id in its own PID namespace.
+    pid: u32,
     resources: Option<M>,
     published: Box<super::process_owner::GuestPublishedExit<Custody<'a, M, C>>>,
 }
@@ -12956,15 +12960,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .map_err(|_| {
                 NativeFailure::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked)
             })?;
-        let child_pid = self
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(self.key)
-            .map_err(|_| NativeFailure::Stale)?
-            .metadata()
-            .namespace_pid;
         let root_exit = self.is_root_process();
         let (page, channel) = self.begin_closing(PendingCloseOperation::Exit {
             status: wait_status,
@@ -13009,8 +13004,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         return Ok(outcome);
                     }
                 }
-                ExitAttempt::IpcOwed => {
-                    self.retire_exit_ipc(child_pid);
+                ExitAttempt::IpcOwed { pid } => {
+                    self.retire_exit_ipc(pid);
                     ipc_retired = true;
                 }
                 // Re-enrol on the channel and recheck under its lock.
@@ -13022,9 +13017,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let ExitPublication {
             settled,
             file_table,
+            pid,
             resources,
             mut published,
-        } = *exit;
+        } = exit;
         // #3799 step 6: a borrower's exit returns its record; it never
         // retires the MM it ran on.
         let lent = published
@@ -13132,7 +13128,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             published.adopter,
             published.retirement,
             wait_status,
-            child_pid,
+            pid,
         )?;
         // The whole exit is done, its automatic reaping included: the forks
         // it held back start from a parent row it no longer changes.
@@ -13182,6 +13178,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         row.select_exit_thread(self.calling_tid)
             .map_err(|_| NativeFailure::Stale)?;
         let file_table = row.native().resources().file_table;
+        let pid = row.metadata().namespace_pid;
         let admitted = match graph.owner.prepare_exit(self.key, None) {
             Ok(admitted) => admitted,
             Err(GuestProcessError::Exit(ExitError::Busy(id))) => {
@@ -13207,7 +13204,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Err(_) => return Err(NativeFailure::Quarantined),
         };
         if !ipc_retired {
-            return Ok(ExitAttempt::IpcOwed);
+            return Ok(ExitAttempt::IpcOwed { pid });
         }
         let transaction = graph.serials.allocate().ok_or(NativeFailure::Exhausted)?;
         let settled = {
@@ -13240,12 +13237,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         graph.pending.remove_exit(&self.key);
         graph.pending.remove_process_operations(&self.key);
         graph.pending.remove_process_child_waits(&self.key);
-        Ok(ExitAttempt::Published(Box::new(ExitPublication {
+        Ok(ExitAttempt::Published(ExitPublication {
             settled,
             file_table,
+            pid,
             resources,
             published,
-        })))
+        }))
     }
     /// Undo the dying process's semaphores and withdraw its SysV waits.
     #[inline(never)]

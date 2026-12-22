@@ -42,7 +42,8 @@ mutant ReservedIsFatal $R \
 # A blocked exit has done nothing it can't undo.
 mutant IpcTeardownBeforeAdmission $R \
   "            match self.try_publish_exit(page, &channel, wait_status, ipc_retired)? {" \
-  "            let _ = self.runtime.graph.lock().ipc.clone().lock().exit_process(child_pid);
+  "            let pid = self.runtime.graph.lock().owner.task(self.key).unwrap().metadata().namespace_pid;
+            let _ = self.runtime.graph.lock().ipc.clone().lock().exit_process(pid);
             match self.try_publish_exit(page, &channel, wait_status, ipc_retired)? {" \
   $W::exit_waits_for_a_forking_adopter_aarch64 "has not torn its SysV IPC state down"
 # Its semaphores are undone before its children see their new parent.
