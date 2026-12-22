@@ -1,0 +1,18 @@
+[package]
+name = "carrick-kvm"
+description = "The machine on KVM, x86-64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+carrick-cpu-model.workspace = true
+carrick-machine.workspace = true
+carrick-wire.workspace = true
+kvm-bindings = "0.14"
+kvm-ioctls = "0.25"
+libc = "0.2"
