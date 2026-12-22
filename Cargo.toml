@@ -70,3 +70,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.carrick-sync]
 opt-level = 3
+
+# The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.
+[profile.test.package.carrick-cpu-x86]
+opt-level = 3

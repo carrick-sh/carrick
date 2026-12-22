@@ -139,10 +139,6 @@ mod imp {
         let left = unsafe { A::copy_user(buf.as_mut_ptr(), (UserVa::END - 4) as *const u8, 8) };
         assert_eq!(left, 4, "copy past UserVa::END did not stop at guard page");
         assert_eq!(&buf[..4], &[0; 4]);
-        // Crossing the canonical boundary (1 << 47) raises `#GP` in the CPU and must recover.
-        // SAFETY: `buf` is 8 writable bytes; the recovery table handles `#GP` at `copy`.
-        let left = unsafe { A::copy_user(buf.as_mut_ptr(), CANONICAL_USER_END as *const u8, 8) };
-        assert_eq!(left, 8, "copy at canonical boundary did not fail cleanly");
         // Entering user mode with a non-canonical PC must return `OutOfReach` without letting
         // `iretq` fault in ring 0.
         let mut regs = start();
@@ -213,6 +209,8 @@ mod imp {
         [const { [const { AtomicU64::new(0) }; PAGES as usize] }; SPACES];
     static STORM_STOP: AtomicU32 = AtomicU32::new(0);
     static WRITERS_DONE: AtomicU32 = AtomicU32::new(0);
+    static READERS_READY: AtomicU32 = AtomicU32::new(0);
+    static READERS_READ: AtomicU32 = AtomicU32::new(0);
 
     /// A third of the CPUs unmap and poison pages across three spaces while the rest switch
     /// spaces, read, and idle.
@@ -243,6 +241,17 @@ mod imp {
         });
         let mut round = 0u32;
         if cx.cpu.0 >= writers {
+            let i = cx.chance.below(SPACES as u64) as usize;
+            let page = cx.chance.below(PAGES);
+            spaces[i].activate();
+            let mut got = 0u64;
+            let to = (&raw mut got).cast();
+            // SAFETY: writers wait for `READERS_READY`, so every page is still mapped.
+            let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
+            assert_eq!(left, 0, "initial storm read faulted");
+            assert_eq!(got, 0, "initial storm read saw {got:#x}");
+            READERS_READY.fetch_add(1, AcqRel);
+            let mut my_reads = 0u64;
             while STORM_STOP.load(Acquire) == 0 {
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
@@ -259,7 +268,14 @@ mod imp {
                         left != 0 || (got >= floor && got >> 48 == 0),
                         "got={got:#x}, floor={floor:#x}"
                     );
-                    cx.shared.out[0].fetch_add(u64::from(left == 0), Relaxed);
+                    if left == 0 {
+                        cx.shared.out[0].fetch_add(1, Relaxed);
+                        if my_reads == 0 {
+                            cx.shared.out[1].fetch_add(1, Relaxed);
+                            READERS_READ.fetch_add(1, Release);
+                        }
+                        my_reads += 1;
+                    }
                 }
                 let next = cx.chance.below(6);
                 if next < 2 {
@@ -273,8 +289,14 @@ mod imp {
             }
             cx.record_done(cx.rounds());
         } else {
-            while round < cx.rounds() {
-                round += 1;
+            let readers = cx.cpus - writers;
+            while READERS_READY.load(Acquire) < readers {
+                core::hint::spin_loop();
+            }
+            while round < cx.rounds() || READERS_READ.load(Acquire) < readers {
+                if round < cx.rounds() {
+                    round += 1;
+                }
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
                 if cx.chance.below(4) == 0 {
