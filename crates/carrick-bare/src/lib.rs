@@ -22,8 +22,8 @@ pub use host::*;
 /// | `user_access_before_any_space_is_refused` | 1 | `DONE` | every CPU: `rounds` |
 /// | `null_write_before_any_space_faults` | 1 | `FATAL` (intentional) | CPU 0: `rounds`; crash `"a fault in the kernel"` at address `0` |
 /// | `concurrent_map_stack_loses_no_table` | 2 | `DONE` | every CPU: `rounds` |
-/// | `wake_reaches_the_target` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
-/// | `idle_never_misses_a_wake` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
+/// | `wake_reaches_the_target` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (may be `0` if CPU 0 finishes first; all still join barriers) |
+/// | `idle_never_misses_a_wake` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (may be `0` if CPU 0 finishes first; all still join barriers) |
 /// | `flush_never_late` | 2 | `DONE` | every CPU: `rounds` |
 /// | `control_flush_without_flush` | 2 | `FATAL` (intentional) | written until panic (`words` non-empty, no crash record) |
 /// | `space_switch_drops_old_mapping` | 1 | `DONE` | every CPU: `rounds` |

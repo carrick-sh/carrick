@@ -117,23 +117,36 @@ pub fn passes<B: Backend>(
         "{test} on {cpus} CPUs returned {} done counts: {end}",
         end.done.len()
     );
-    for (cpu, &count) in end.done.iter().enumerate() {
-        assert!(
-            count > 0,
-            "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-        );
-    }
     match test {
         "kernel_switch_keeps_registers" => {
+            for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
+            }
             let total: u64 = end.done.iter().copied().map(u64::from).sum();
             assert!(
                 total >= u64::from(rounds),
                 "{test} on {cpus} CPUs finished only {total} of {rounds} rounds: {end}"
             );
         }
-        "user_registers_survive_a_trap"
-        | "wake_reaches_the_target"
-        | "idle_never_misses_a_wake" => {
+        // In the two wake tests, CPU 0 can finish before a helper sends its first wake, though
+        // every CPU still passed the guest's start and finish barriers (#4415 third review).
+        "wake_reaches_the_target" | "idle_never_misses_a_wake" => {
+            assert!(
+                end.done[0] >= rounds,
+                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
+                end.done[0]
+            );
+        }
+        "user_registers_survive_a_trap" => {
+            for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
+            }
             assert!(
                 end.done[0] >= rounds,
                 "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
@@ -142,6 +155,10 @@ pub fn passes<B: Backend>(
         }
         _ => {
             for (cpu, &count) in end.done.iter().enumerate() {
+                assert!(
+                    count > 0,
+                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+                );
                 assert!(
                     count >= rounds,
                     "{test} on {cpus} CPUs: cpu {cpu} finished only {count} of {rounds} rounds: {end}"

@@ -541,6 +541,7 @@ fn passes_refuses_words_crashes_short_rounds_or_silent_peer() {
             2,
             "cpu 0 finished only 1 of 2 rounds",
         ),
+        (Action::DonePeerZero, TESTS[0], 1, "cpu 1 never ran"),
         (Action::DonePeerZero, TESTS[2], 1, "cpu 1 never ran"),
         (Action::DonePeerZero, TESTS[1], 1, "cpu 1 never ran"),
     ] {
@@ -548,6 +549,11 @@ fn passes_refuses_words_crashes_short_rounds_or_silent_peer() {
             passes::<FakeVm>(&elf, (script(action, None), None), test, 2, rounds);
         })));
         assert!(msg.contains(needle), "{msg}");
+    }
+    // The two wake tests allow a helper to finish with 0 wakes sent when CPU 0 completes first.
+    for wake in ["wake_reaches_the_target", "idle_never_misses_a_wake"] {
+        let end = passes::<FakeVm>(&elf, (script(Action::DonePeerZero, None), None), wake, 2, 1);
+        assert_eq!(end.done, [1, 0]);
     }
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         passes::<FakeVm>(
