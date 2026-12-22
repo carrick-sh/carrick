@@ -27,6 +27,31 @@ pub const FLUSHES: &[(u64, u64, u64)] = &[
     (HOW_SKIP, AT_IDLE, 0),
     (HOW_WORD, AT_KERNEL_POLL, 0),
 ];
+/// Read the identification registers `CMD_FACTS` reports.
+pub fn explain(out: &[u64]) -> String {
+    let field = |value: u64, low: u32| value >> low & 15;
+    let (mmfr0, ctr) = (out[0], out[1]);
+    let id_bits = [8, 0, 16].get(field(mmfr0, 4) as usize).copied().unwrap_or(0);
+    let address_bits = [32, 36, 40, 42, 44, 48, 52, 56].get(field(mmfr0, 0) as usize).copied().unwrap_or(0);
+    let icache = ["VPIPT", "AIVIVT", "VIPT", "PIPT"][(ctr >> 14 & 3) as usize];
+    format!(
+        "ID_AA64MMFR0_EL1={mmfr0:#x} (space-id-bits={id_bits} physical-bits={address_bits} TGran4={} TGran16={} TGran64={}) \
+         CTR_EL0={ctr:#x} (icache={icache} DIC={} IDC={} iline={}B dline={}B) MMFR1={:#x} MMFR2={:#x} ISAR0={:#x} PFR0={:#x} CNTFRQ={}",
+        field(mmfr0, 28),
+        field(mmfr0, 20),
+        field(mmfr0, 24),
+        ctr >> 29 & 1,
+        ctr >> 28 & 1,
+        4 << field(ctr, 0),
+        4 << field(ctr, 16),
+        out[2],
+        out[3],
+        out[4],
+        out[5],
+        out[6]
+    )
+}
+
 /// Ways to give a block back. The last one surely does.
 pub const GIVE_BACKS: &[&str] =
     &["madvise-free-reusable", "madvise-dontneed", "madvise-zero", "mmap-over-it", "unmap-and-map-again"];

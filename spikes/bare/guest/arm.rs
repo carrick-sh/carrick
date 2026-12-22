@@ -111,6 +111,9 @@ extern "C" fn on_trap(kind: u64) -> bool {
 pub fn init(c: &'static Slot) {
     write!("vbar_el1", &raw const vectors as u64);
     write!("tpidr_el1", c as *const Slot as u64);
+    if read!("id_aa64mmfr0_el1") >> 4 & 15 == 2 {
+        write!("tcr_el1", read!("tcr_el1") | 1 << 36); // use all 16 bits of id
+    }
     if c.id == 0 {
         put(GICD, 0x12); // affinity routing, group 1
         while get(GICD) >> 31 != 0 {}
@@ -234,6 +237,58 @@ pub fn map_page(entry: &AtomicU64, frame: u64) {
     // Valid page, accessed, shareable, both levels read and write, no execute.
     entry.store(frame | 0x743 | 3 << 53, SeqCst);
     barrier();
+}
+pub fn facts() -> [u64; 7] {
+    [
+        read!("id_aa64mmfr0_el1"),
+        read!("ctr_el0"),
+        read!("id_aa64mmfr1_el1"),
+        read!("id_aa64mmfr2_el1"),
+        read!("id_aa64isar0_el1"),
+        read!("id_aa64pfr0_el1"),
+        read!("cntfrq_el0"),
+    ]
+}
+pub fn table(pa: u64) -> u64 {
+    pa | 3
+}
+pub fn private_page(pa: u64) -> u64 {
+    pa | 0xf03 | 3 << 53 // not global: tagged with the current id
+}
+pub fn switch_space(root: u64, id: u64) {
+    barrier();
+    write!("ttbr0_el1", root | id << 48);
+    barrier();
+}
+pub fn flush_ids(how: u64) {
+    // SAFETY: only drops cached translations.
+    unsafe {
+        match how {
+            0 => {}
+            1 => asm!("dsb nshst; tlbi vmalle1; dsb nsh; isb"),
+            _ => asm!("dsb ishst; tlbi vmalle1is; dsb ish; isb"),
+        }
+    }
+}
+pub fn map_code(entry: &AtomicU64, frame: u64) {
+    entry.store(frame | 0x783 | 1 << 54, SeqCst); // read-only, runs at EL1
+    barrier();
+}
+pub fn function_returning(value: u64) -> u64 {
+    0x5280_0000 | value << 5 | 0xd65f_03c0 << 32 // mov w0, #value; ret
+}
+/// The architecture's sequence for new code, by one address.
+pub fn publish_code(at: u64) {
+    // SAFETY: cache maintenance on mapped memory.
+    unsafe { asm!("dc cvau, {0}; dsb ish; ic ivau, {0}; dsb ish; isb", in(reg) at) }
+}
+pub fn publish_all_code() {
+    // SAFETY: as above, then every CPU's whole instruction cache.
+    unsafe { asm!("dc cvau, {0}; dsb ish; ic ialluis; dsb ish; isb", in(reg) CODE) }
+}
+pub fn forget_fetched_code() {
+    // SAFETY: refetches from here on.
+    unsafe { asm!("isb") }
 }
 pub fn enter_user(c: &Slot) {
     let stack = STACKS + c.id * STACK_SIZE + STACK_SIZE / 2;

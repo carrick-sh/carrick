@@ -275,6 +275,10 @@ pub fn describe() -> String {
     format!("kvm {nested} linux={} cpu={:?}", read("/proc/sys/kernel/osrelease").trim(), field("model name"))
 }
 
+pub fn explain(_: &[u64]) -> String {
+    "x86: no address-space ids offered, caches coherent".into()
+}
+
 /// Ways to give a block back while it stays mapped in the guest, each with
 /// the size of host page KVM may map.
 pub const GIVE_BACKS: &[&str] = &["dontneed(2MiB-host-pages)", "dontneed(4KiB-host-pages)"];

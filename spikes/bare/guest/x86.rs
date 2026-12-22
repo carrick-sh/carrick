@@ -220,6 +220,34 @@ pub fn flush_everywhere(_: u64) {}
 pub fn map_page(entry: &AtomicU64, frame: u64) {
     entry.store(frame | 0x67, SeqCst); // present, write, user, accessed, dirty
 }
+pub fn facts() -> [u64; 0] {
+    []
+}
+pub fn table(pa: u64) -> u64 {
+    pa | 7
+}
+pub fn private_page(pa: u64) -> u64 {
+    pa | 0x63 // not global
+}
+/// Without process-context ids, which this machine doesn't offer, every switch
+/// drops all translations that aren't global.
+pub fn switch_space(root: u64, _id: u64) {
+    let top = if root == TABLES { TABLES + 0x10_0000 } else { root + 0x4000 };
+    // SAFETY: every root maps the kernel alike.
+    unsafe { asm!("mov cr3, {}", in(reg) top) }
+}
+pub fn flush_ids(_: u64) {}
+pub fn map_code(entry: &AtomicU64, frame: u64) {
+    entry.store(frame | 0x61, SeqCst); // read-only, executable
+}
+pub fn function_returning(value: u64) -> u64 {
+    0xb8 | value << 8 | 0xc3 << 40 // mov eax, value; ret
+}
+pub fn publish_code(_: u64) {} // caches are coherent with stores
+pub fn publish_all_code() {}
+pub fn forget_fetched_code() {
+    core::arch::x86_64::__cpuid(0); // serializes
+}
 pub fn enter_user(c: &Slot) {
     let stack = STACKS + c.id * STACK_SIZE + STACK_SIZE / 2 - 8;
     // SAFETY: rsp0 is this CPU's own; returns when user code runs `int LEAVE`.

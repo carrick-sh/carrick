@@ -97,6 +97,10 @@ pub extern "C" fn start(id: u64) -> ! {
             CMD_TOUCH => t.touch(a[0], a[1], a[2], a[3], a[4], a[5] != 0),
             CMD_CHURN => t.churn(a[0], a[1], a[2], a[3], a[4]),
             CMD_CLOCK => c.out[0].store(now(), Release),
+            CMD_FACTS => arch::facts().iter().zip(&c.out).for_each(|(f, o)| o.store(*f, Release)),
+            CMD_SPACES => t.spaces(a[0], a[1], a[2], a[3]),
+            CMD_CODE => t.code(a[0], a[1], a[2]),
+            CMD_RUN_CODE => t.run_code(a[0]),
             _ => on_fault(998, 0, 0, 0),
         }
     }
@@ -253,8 +257,7 @@ impl Test {
         // Idle CPUs look for a missed flush as they wake, and KVM flushes a
         // parked one that is marked before it runs it again.
         let skip = |o: &Slot| {
-            let skip = how >= HOW_SKIP
-                && (o.sleeping.load(SeqCst) != 0 || arch::parked(o, how == HOW_SKIP));
+            let skip = how >= HOW_SKIP && (o.sleeping.load(SeqCst) != 0 || arch::parked(o, how == HOW_SKIP));
             self.c.out[1].store(self.c.out[1].load(Relaxed) + skip as u64, Relaxed);
             skip
         };
@@ -393,6 +396,95 @@ impl Test {
         }
         for (slot, value) in self.c.out.iter().zip([bad, worst, passes]) {
             slot.store(value, Release);
+        }
+    }
+}
+
+impl Test {
+    /// Switch among many address spaces that share few hardware ids, as a
+    /// kernel must: hand ids out in turn, and when they run out flush them all
+    /// and start again. Each space maps one address to its own tagged page, so
+    /// a translation left from an id's last owner reads a wrong tag.
+    fn spaces(&mut self, rounds: u64, spaces: u64, ids: u64, flush: u64) {
+        // Per space: root, two tables, the page, and x86's extra top level.
+        let at = |cpu: u64, k: u64| FLAT + cpu * 64 * BLOCK + k * 0x5000;
+        let (me, tag) = (self.c.id, |k| self.c.id << 32 | (k + 1));
+        for k in 0..spaces {
+            let root = at(me, k);
+            for i in 0..512 {
+                word(root + i * 8).store(word(TABLES + i * 8).load(Relaxed), Relaxed);
+            }
+            word(root + (SPACE >> 30) * 8).store(arch::table(root + 0x1000), Relaxed);
+            word(root + 0x1000).store(arch::table(root + 0x2000), Relaxed);
+            word(root + 0x2000).store(arch::private_page(root + 0x3000), Relaxed);
+            word(root + 0x4000).store(arch::table(root), Relaxed);
+            // The page: its tag, then this space's id and that id's generation.
+            for (i, value) in [tag(k), 0, 0].into_iter().enumerate() {
+                word(root + 0x3000 + i as u64 * 8).store(value, SeqCst);
+            }
+        }
+        let (mut next, mut generation, mut wrong) = (1, 1, 0);
+        for _ in 0..rounds {
+            let k = self.random(spaces);
+            let root = at(me, k);
+            let (id, born) = (word(root + 0x3008), word(root + 0x3010));
+            if born.load(Relaxed) != generation {
+                if next > ids {
+                    (next, generation) = (1, generation + 1);
+                    // Leave the old space first, or it could be cached again.
+                    arch::switch_space(TABLES, 0);
+                    arch::flush_ids(flush);
+                }
+                id.store(next, Relaxed);
+                born.store(generation, Relaxed);
+                next += 1;
+            }
+            arch::switch_space(root, id.load(Relaxed));
+            wrong += (word(SPACE).load(Relaxed) != tag(k)) as u64;
+        }
+        arch::switch_space(TABLES, 0);
+        arch::flush_ids(2);
+        self.c.out[0].store(wrong, Relaxed);
+        self.c.out[1].store(generation, Release);
+    }
+
+    /// Rewrite a function through one address, publish it, and run it through
+    /// 16 others that differ in the bits an instruction cache may index by.
+    fn code(&mut self, n: u64, how: u64, cpus: u64) {
+        let (s, peer) = (shared(), &shared().cpu[1]);
+        (0..16).for_each(|k| arch::map_code(word(WINDOW_PTE + 128 + k * 8), CODE));
+        for g in 1..=n {
+            word(CODE).store(arch::function_returning(g & 0xffff), SeqCst);
+            match how {
+                0 => {}
+                1 => arch::publish_code(CODE),
+                2 => (0..16).for_each(|k| arch::publish_code(ALIAS + k * 4096)),
+                _ => arch::publish_all_code(),
+            }
+            if cpus == 1 {
+                self.run_all(g);
+            } else {
+                s.published.store(g, SeqCst);
+                while peer.flushed.load(Acquire) != g {}
+            }
+        }
+    }
+    fn run_code(&mut self, n: u64) {
+        for g in 1..=n {
+            while shared().published.load(Acquire) != g {}
+            self.run_all(g);
+            self.c.flushed.store(g, Release);
+        }
+    }
+    fn run_all(&mut self, g: u64) {
+        arch::forget_fetched_code();
+        for k in 0..16 {
+            // SAFETY: the code frame holds one whole function that returns.
+            let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(ALIAS + k * 4096) };
+            if f() as u64 != g & 0xffff {
+                add(&self.c.out[0]);
+            }
+            add(&self.c.out[1]);
         }
     }
 }

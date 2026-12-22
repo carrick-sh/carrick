@@ -44,6 +44,18 @@ pub const CMD_ALARM: u64 = 7; // n, longest delay in ticks
 pub const CMD_TOUCH: u64 = 8; // base, len, step, tag, block parity, read first
 pub const CMD_CHURN: u64 = 9; // base, len, step, tag, block parity
 pub const CMD_CLOCK: u64 = 10;
+pub const CMD_FACTS: u64 = 11; // what the CPU says about itself
+pub const CMD_SPACES: u64 = 12; // rounds, spaces, ids, how to flush reused ids
+pub const CMD_CODE: u64 = 13; // rounds, how to publish, CPUs
+pub const CMD_RUN_CODE: u64 = 14; // rounds
+
+/// An address each test address space maps to its own page.
+pub const SPACE: u64 = 0xc000_0000;
+pub const FLUSH_IDS: [&str; 3] = ["CONTROL-none", "this-cpu", "all-cpus"];
+/// One frame of code, written at `CODE` and run through 16 other addresses.
+pub const CODE: u64 = FRAMES + 0x1_0000;
+pub const ALIAS: u64 = WINDOW + 16 * 4096;
+pub const PUBLISH: [&str; 4] = ["CONTROL-nothing", "the-written-address", "the-run-address", "everything"];
 
 /// `CMD_RING` modes: how a CPU waits for its turn.
 pub const RING_SLEEP: u64 = 0;

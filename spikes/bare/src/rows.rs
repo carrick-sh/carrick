@@ -335,6 +335,46 @@ fn alarm(b: &Bench, cpus: usize, longest_us: u64, n: u64) {
     println!("ROW {name} late-by[{}] fired-early={early} {}", spread(b, late), load());
 }
 
+fn facts(b: &Bench) {
+    b.limit("facts", 10);
+    b.reset();
+    b.start(0, CMD_FACTS, &[]);
+    b.join(0..1);
+    let out: Vec<u64> = b.slot(0).out.iter().map(|w| w.load(SeqCst)).collect();
+    println!("ROW facts {}", host::explain(&out));
+}
+
+/// 300 address spaces on each CPU, whose ids are its own.
+fn spaces(b: &Bench, cpus: usize, ids: u64, flush: u64, rounds: u64) {
+    let name = format!("address-spaces cpus={cpus} spaces=300 ids={ids} flush-on-reuse={}", FLUSH_IDS[flush as usize]);
+    b.limit(&name, 60);
+    b.reset();
+    (0..cpus).for_each(|c| b.start(c, CMD_SPACES, &[rounds, 300, ids, flush]));
+    b.join(0..cpus);
+    let sum = |i: usize| (0..cpus).map(|c| b.slot(c).out[i].load(SeqCst)).sum::<u64>();
+    println!(
+        "ROW {name} switches={} STALE reads={} id-generations={} {}",
+        rounds * cpus as u64,
+        sum(0),
+        sum(1),
+        load()
+    );
+}
+
+fn code(b: &Bench, cpus: usize, how: u64, n: u64) {
+    let whose = if cpus == 1 { "the-same-cpu" } else { "another-cpu" };
+    let name = format!("rewrite-code invalidate={} then-run-on={whose}", PUBLISH[how as usize]);
+    b.limit(&name, 60);
+    b.reset();
+    b.start(0, CMD_CODE, &[n, how, cpus as u64]);
+    if cpus == 2 {
+        b.start(1, CMD_RUN_CODE, &[n]);
+    }
+    b.join(0..cpus);
+    let sum = |i: usize| (0..cpus).map(|c| b.slot(c).out[i].load(SeqCst)).sum::<u64>();
+    println!("ROW {name} addresses=16 runs={} STALE runs={} {}", sum(1), sum(0), load());
+}
+
 const GIB: f64 = (1u64 << 30) as f64;
 /// Two CPUs' worth of tags: what the first and second owner of a block write.
 const FIRST: u64 = 0x1111_0000_0000_0000;
@@ -467,6 +507,15 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
     let want = |group: &str| only.is_empty() || only.split(',').any(|o| o == group);
     let some = |n: u64| (n * percent / 100).max(200);
     println!("ROW machine {} cpus={} ticks/us={} {}", host::describe(), b.cpus, b.vm.ticks_per_us, load());
+    if want("facts") {
+        facts(b);
+        for (cpus, ids, flush) in [(1, 300, 0), (1, 255, 0), (1, 255, 1), (b.cpus, 255, 1), (b.cpus, 255, 2)] {
+            spaces(b, cpus, ids, flush, some(2_000_000));
+        }
+        for cpus in [1, 2] {
+            (0..PUBLISH.len() as u64).for_each(|how| code(b, cpus, how, some(20_000)));
+        }
+    }
     clock(b);
     if want("exits") {
         exits(b);
