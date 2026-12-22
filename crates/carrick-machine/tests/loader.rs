@@ -1,20 +1,18 @@
-//! Reading a kernel file and putting it into RAM. The files are made here, byte by byte.
+//! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
+use carrick_elf::*;
 use carrick_machine::{BadKernel, GuestRam, KernelFile};
-use carrick_wire::{BootRecord, Gpa, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
+use carrick_wire::{
+    BootRecord, Cursor, Gpa, KernelNote, PROTOCOL, PersonalityName, RegisterValue, Writer, bytes_of,
+};
 
 const RAM: u64 = 4 << 30;
 const BLOCK: u64 = 2 << 20;
-const MACHINE: u32 = if cfg!(target_arch = "x86_64") {
-    62
+const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
+    Machine::X86_64
 } else {
-    183
+    Machine::AARCH64
 };
 
-/// Any plain struct's bytes.
-fn bytes<T: Copy>(value: &T) -> Vec<u8> {
-    // SAFETY: only used for structs of plain numbers without padding.
-    unsafe { std::slice::from_raw_parts((&raw const *value).cast(), size_of::<T>()) }.to_vec()
-}
 fn note() -> KernelNote {
     let register = |register, value| RegisterValue {
         register,
@@ -26,67 +24,83 @@ fn note() -> KernelNote {
     registers[2] = register(9, 0x90);
     KernelNote {
         protocol: PROTOCOL,
-        machine: MACHINE,
+        machine: MACHINE.0.into(),
         personalities: [PersonalityName::new("toy"); 4],
         registers,
     }
 }
 fn one_note(owner: &[u8], contents: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for n in [owner.len() as u32, contents.len() as u32, 1] {
-        out.extend(n.to_le_bytes());
-    }
+    let header = NoteHeader {
+        owner_len: owner.len() as u32,
+        len: contents.len() as u32,
+        kind: 1,
+    };
+    let mut out = bytes_of(&header).to_vec();
     for part in [owner, contents] {
         out.extend(part);
         out.resize(out.len().next_multiple_of(4), 0);
     }
     out
 }
-/// (kind, physical address, bytes in the file, bytes in memory)
-type Part = (u32, u64, Vec<u8>, u64);
-fn elf(machine: u32, parts: &[Part]) -> Vec<u8> {
-    let mut out = b"\x7fELF\x02\x01\x01".to_vec();
-    out.resize(16, 0);
-    out.extend(2u16.to_le_bytes());
-    out.extend((machine as u16).to_le_bytes());
-    out.extend(1u32.to_le_bytes());
-    for n in [0xffff_8000_0000_1000u64, 64, 0] {
-        out.extend(n.to_le_bytes()); // entry, program headers, no sections
-    }
-    out.extend(0u32.to_le_bytes());
-    for n in [64u16, 56, parts.len() as u16, 0, 0, 0] {
-        out.extend(n.to_le_bytes());
-    }
-    let mut offset = 64 + 56 * parts.len() as u64;
+/// The kind, the physical address, the bytes in the file, and how many in memory.
+type Part = (SegmentKind, u64, Vec<u8>, u64);
+fn elf(machine: Machine, parts: &[Part]) -> Vec<u8> {
+    let first = size_of::<FileHeader>() + parts.len() * size_of::<Segment>();
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine,
+        version: 1,
+        entry: Address(0xffff_8000_0000_1000),
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: parts.len() as u16,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
+    };
+    let mut out = bytes_of(&header).to_vec();
+    let mut offset = first as u64;
     for (kind, at, contents, len) in parts {
         let file_len = contents.len() as u64;
-        out.extend(kind.to_le_bytes());
-        out.extend(5u32.to_le_bytes());
-        for n in [offset, !at, *at, file_len, *len, 4] {
-            out.extend(n.to_le_bytes());
-        }
+        out.extend(bytes_of(&Segment {
+            kind: *kind,
+            flags: SegmentFlags(5),
+            offset: FileOffset(offset),
+            address: Address(!at),
+            physical: Address(*at),
+            file_len,
+            memory_len: *len,
+            align: 4,
+        }));
         offset += file_len;
     }
     parts.iter().for_each(|part| out.extend(&part.2));
     out
 }
+fn note_segment(notes: Vec<u8>) -> Part {
+    let len = notes.len() as u64;
+    (SegmentKind::NOTE, 0, notes, len)
+}
 fn notes(contents: &[u8]) -> Part {
     let mut all = one_note(b"other\0", &[1, 2, 3]);
     all.extend(one_note(b"carrick\0", contents));
-    let len = all.len() as u64;
-    (4, 0, all, len)
+    note_segment(all)
 }
 fn kernel(load: &[(u64, Vec<u8>, u64)]) -> Vec<u8> {
-    let load = load.iter().map(|(at, b, len)| (1, *at, b.clone(), *len));
+    let load = load.iter();
+    let load = load.map(|(at, b, len)| (SegmentKind::LOAD, *at, b.clone(), *len));
     elf(
         MACHINE,
-        &[vec![notes(&bytes(&note()))], load.collect()].concat(),
+        &[vec![notes(bytes_of(&note()))], load.collect()].concat(),
     )
 }
 fn record() -> BootRecord {
-    let zero = [0u8; size_of::<BootRecord>()];
-    // SAFETY: plain numbers.
-    let mut record: BootRecord = unsafe { zero.as_ptr().cast::<BootRecord>().read_unaligned() };
+    let zero = [0; size_of::<BootRecord>()];
+    let mut record: BootRecord = Cursor::new(&zero).take().unwrap();
     (record.cpus, record.counter_hz, record.seed) = (3, 1_000_000, [5; 32]);
     record
 }
@@ -124,19 +138,37 @@ fn a_kernel_lands_where_it_says() {
         free_base: RAM + 0x6000,
         ..record()
     };
-    assert_eq!(read(&ram, entry.record, 152), bytes(&want));
+    assert_eq!(read(&ram, entry.record, 152), bytes_of(&want));
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
 }
 
+/// A linker makes a segment of notes for each alignment, so ours needn't be in the first.
+#[test]
+fn our_note_is_found_in_any_segment_of_notes() {
+    let ours = || note_segment(one_note(b"carrick\0", bytes_of(&note())));
+    let other = || note_segment(one_note(b"other\0", &[1, 2, 3]));
+    for parts in [
+        vec![ours(), other()],
+        vec![other(), ours()],
+        vec![other(), other(), ours()],
+    ] {
+        let file = KernelFile::parse(&elf(MACHINE, &parts), MACHINE).unwrap();
+        assert_eq!(file.note(), &note());
+    }
+    let without = elf(MACHINE, &[other(), other()]);
+    assert_eq!(parse_error(&without), Some(BadKernel::NoNote));
+}
+
 #[test]
 fn another_protocol_is_refused_with_both_numbers() {
     let (ours, theirs) = (PROTOCOL, PROTOCOL + 1);
-    let mut contents = bytes(&KernelNote {
+    let mut contents = bytes_of(&KernelNote {
         protocol: theirs,
         ..note()
-    });
+    })
+    .to_vec();
     let want = Some(BadKernel::Protocol { ours, theirs });
     assert_eq!(parse_error(&elf(MACHINE, &[notes(&contents)])), want);
     // Another protocol's note may well have another size.
@@ -146,14 +178,17 @@ fn another_protocol_is_refused_with_both_numbers() {
 
 #[test]
 fn another_machine_is_refused_with_both_numbers() {
-    let (ours, theirs) = (MACHINE, 243);
-    let want = Some(BadKernel::Machine { ours, theirs });
+    let theirs = Machine(243);
+    let want = Some(BadKernel::Machine {
+        ours: MACHINE.0.into(),
+        theirs: theirs.0.into(),
+    });
     let other = KernelNote {
-        machine: theirs,
+        machine: theirs.0.into(),
         ..note()
     };
-    assert_eq!(parse_error(&elf(MACHINE, &[notes(&bytes(&other))])), want);
-    assert_eq!(parse_error(&elf(theirs, &[notes(&bytes(&note()))])), want);
+    assert_eq!(parse_error(&elf(MACHINE, &[notes(bytes_of(&other))])), want);
+    assert_eq!(parse_error(&elf(theirs, &[notes(bytes_of(&note()))])), want);
 }
 
 #[test]
@@ -191,7 +226,7 @@ fn a_damaged_file_is_refused_and_never_panics() {
     assert_eq!(parse_error(&elf(MACHINE, &[])), Some(BadKernel::NoNote));
     assert_eq!(
         parse_error(&kernel(&[(RAM, vec![1; 40], 39)])),
-        Some(BadKernel::NotElf),
+        Some(BadKernel::BadSegment),
         "more in the file than in memory"
     );
     for at in 0..good.len() {
@@ -210,36 +245,35 @@ fn a_damaged_file_is_refused_and_never_panics() {
 fn overlapping_segments_past_file_length_are_refused() {
     let payload = vec![1u8; 4096];
     let file = kernel(&[(RAM, payload.clone(), payload.len() as u64)]);
-    // Duplicate the LOAD header so all copies point at the same 4096 bytes.
-    let phoff = u64::from_le_bytes(file[32..40].try_into().unwrap()) as usize;
-    let load_ph = &file[phoff + 56..phoff + 112];
+    // Every copy of the LOAD header points at the same 4096 bytes.
     let count = file.len() / 4096 + 2;
-    let mut big = file[..phoff + 56].to_vec();
-    for _ in 0..count {
-        big.extend_from_slice(load_ph);
-    }
-    big.extend_from_slice(&file[phoff + 112..]);
-    let total_ph = 1 + count as u16;
-    big[56..58].copy_from_slice(&total_ph.to_le_bytes());
-    let shift = (count - 1) as u64 * 56;
-    for i in 0..total_ph as usize {
-        let off = phoff + i * 56 + 8;
-        let old = u64::from_le_bytes(big[off..off + 8].try_into().unwrap());
-        big[off..off + 8].copy_from_slice(&(old + shift).to_le_bytes());
-    }
-    assert_eq!(parse_error(&big), Some(BadKernel::NotElf));
+    let mut old = Cursor::new(&file);
+    let mut header: FileHeader = old.take().unwrap();
+    let [mut note, mut load]: [Segment; 2] = old.take().unwrap();
+    header.segment_count = 1 + count as u16;
+    let shift = ((count - 1) * size_of::<Segment>()) as u64;
+    note.offset.0 += shift;
+    load.offset.0 += shift;
+    let big = [
+        bytes_of(&header),
+        bytes_of(&note),
+        &bytes_of(&load).repeat(count),
+        old.rest(),
+    ]
+    .concat();
+    assert_eq!(parse_error(&big), Some(BadKernel::BadSegment));
     assert!(KernelFile::parse(&file, MACHINE).is_ok());
 }
 
 #[test]
 fn wrong_note_size_and_elf32_are_refused() {
-    let mut short = bytes(&note());
+    let mut short = bytes_of(&note()).to_vec();
     short.pop();
     assert_eq!(
         parse_error(&elf(MACHINE, &[notes(&short)])),
         Some(BadKernel::NoNote)
     );
-    let mut long = bytes(&note());
+    let mut long = bytes_of(&note()).to_vec();
     long.push(0);
     assert_eq!(
         parse_error(&elf(MACHINE, &[notes(&long)])),
@@ -247,14 +281,21 @@ fn wrong_note_size_and_elf32_are_refused() {
     );
 
     let mut elf32 = kernel(&[(RAM, vec![1; 16], 16)]);
-    elf32[4] = 1; // ELFCLASS32
-    assert_eq!(parse_error(&elf32), Some(BadKernel::NotElf));
+    let mut header: FileHeader = Cursor::new(&elf32).take().unwrap();
+    header.ident.class = 1;
+    Writer::new(&mut elf32).put(&header).unwrap();
+    let want = Some(BadKernel::Elf(BadElf::NotElf64));
+    assert_eq!(parse_error(&elf32), want);
 
-    let other_arch = if MACHINE == 62 { 183 } else { 62 };
+    let other_arch = if MACHINE == Machine::X86_64 {
+        Machine::AARCH64
+    } else {
+        Machine::X86_64
+    };
     let cross = elf(
         other_arch,
-        &[notes(&bytes(&KernelNote {
-            machine: other_arch,
+        &[notes(bytes_of(&KernelNote {
+            machine: other_arch.0.into(),
             ..note()
         }))],
     );

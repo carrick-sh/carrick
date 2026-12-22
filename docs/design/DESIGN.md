@@ -101,7 +101,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 **How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Pages that the kernel's heap keeps for its next object aren't out, because how many it keeps depends on how many threads once ran at the same moment. For those the idle check has a law of its own: used plus spare equals made. All pools take from that one heap, so one place can check them all.
 
-**How BYTES works.** `Record` is a trait of ours beside `Atomics`: numbers in a fixed order, with no gaps, where any bytes are a value. The macro `record!` defines one, and the compiler adds up the fields to prove that there is no gap.
+**How BYTES works.** `Record` is a trait of ours beside `Atomics`: numbers in a fixed order, with no gaps, where any bytes are a value. The macro `record!` defines one, and the compiler makes one out of its fields. That proves that it has no others, and that each begins where the one before it ends.
 
 - **Reading always copies.** `Cursor::take` gives back a value, and so does `Racy::read` for memory that somebody else may be writing. So whatever is checked can't change any more. What both sides use in place, such as a ring, is `Atomics`, and nothing else is.
 - **A cursor can't go back or past the end.** What doesn't fit is `None`, and then it hasn't moved. `Writer` is the other way round.

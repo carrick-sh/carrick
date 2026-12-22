@@ -1,29 +1,28 @@
 //! Tests `carrick_bare::run` and `passes` over a test `Backend`.
 use carrick_bare::{Shared, TESTS, passes, passes_with, run, run_with};
+use carrick_elf::*;
 use carrick_machine::{
     Backend, Bell, Cpu, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
     HostFacts, ImageFile, MapError, RegisterFile, Sealed, Seat, Seated, Stop, VmConfig,
 };
 use carrick_wire::{
-    Atomics, BootRecord, CrashRecord, KernelNote, PROTOCOL, PersonalityName, RegisterValue,
+    Atomics, BootRecord, CrashRecord, ElfNote, KernelNote, PROTOCOL, PersonalityName,
+    RegisterValue, bytes_of,
 };
 use std::{
     io,
-    mem::offset_of,
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Barrier, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, Ordering::*},
     },
 };
 
-const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
-    62
-} else if cfg!(target_arch = "aarch64") {
-    183
+const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
+    Machine::X86_64
 } else {
-    panic!("unsupported arch")
+    Machine::AARCH64
 };
 const PLATFORM: [u64; 4] = [0x1111, 0x2222, 0x3333, 0x4444];
 const COUNTER_HZ: u64 = 12_345_678;
@@ -66,7 +65,7 @@ struct FakeCpu {
 impl Backend for FakeVm {
     type Cpu = FakeCpu;
     type Options = (Arc<Script>, Option<CpuId>);
-    const ELF_MACHINE: u32 = MACHINE as u32;
+    const MACHINE: Machine = MACHINE;
 
     fn create(
         cfg: &VmConfig,
@@ -143,40 +142,18 @@ impl Cpu for FakeCpu {
             return Stop::Kicked;
         }
         self.runs += 1;
-        let record = self.entry.record;
-        let free = read_u64(
-            &self.vm.ram,
-            record + offset_of!(BootRecord, free_base) as u64,
-        );
-        let crash_base = read_u64(&self.vm.ram, record + offset_of!(BootRecord, crash) as u64);
-        assert_eq!(
-            read_u64(
-                &self.vm.ram,
-                record + offset_of!(BootRecord, counter_hz) as u64
-            ),
-            COUNTER_HZ
-        );
-        assert_eq!(
-            read_u64(
-                &self.vm.ram,
-                record + offset_of!(BootRecord, images_base) as u64
-            ),
-            IMAGES_BASE
-        );
-        assert_eq!(
-            read_u64(
-                &self.vm.ram,
-                record + offset_of!(BootRecord, images_len) as u64
-            ),
-            IMAGES_LEN
-        );
-        assert_eq!(
-            read_u64(
-                &self.vm.ram,
-                record + offset_of!(BootRecord, platform) as u64
-            ),
-            PLATFORM[0]
-        );
+        let record: BootRecord = self
+            .vm
+            .ram
+            .bytes(Gpa(self.entry.record), size_of::<BootRecord>() as u64)
+            .expect("inside RAM")
+            .read(0)
+            .expect("a whole record");
+        let (free, crash_base) = (record.free_base, record.crash);
+        assert_eq!(record.counter_hz, COUNTER_HZ);
+        assert_eq!(record.images_base, IMAGES_BASE);
+        assert_eq!(record.images_len, IMAGES_LEN);
+        assert_eq!(record.platform, PLATFORM);
         let shared: &Shared = view(&self.vm.ram, Gpa(free));
 
         match self.vm.script.action {
@@ -329,10 +306,6 @@ fn view<T: Atomics>(ram: &GuestRam, at: Gpa) -> &T {
         .expect("aligned")
 }
 
-fn read_u64(ram: &GuestRam, at: u64) -> u64 {
-    view::<AtomicU64>(ram, Gpa(at)).load(Relaxed)
-}
-
 fn write_text(
     len: &std::sync::atomic::AtomicU32,
     bytes: &[std::sync::atomic::AtomicU8],
@@ -344,55 +317,56 @@ fn write_text(
     len.store(msg.len() as u32, Release);
 }
 
+/// Code that nobody runs, and our note.
 fn fake_kernel_elf() -> Vec<u8> {
     let entry = carrick_machine::RAM_BASE.0;
     let code = [0xc3u8; 16];
-    let note = KernelNote {
+    let note = ElfNote::new(KernelNote {
         protocol: PROTOCOL,
-        machine: u32::from(MACHINE),
+        machine: MACHINE.0.into(),
         personalities: [PersonalityName::new("bare"); 4],
         registers: [RegisterValue {
             register: 0,
             _pad: 0,
             value: 0,
         }; 12],
+    });
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: MACHINE,
+        version: 1,
+        entry: Address(entry),
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: 2,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
     };
-    let owner = b"carrick\0";
-    let note_bytes: &[u8] = unsafe {
-        // SAFETY: `KernelNote` is plain integers with no padding.
-        std::slice::from_raw_parts((&raw const note).cast(), size_of::<KernelNote>())
+    let segment = |kind, offset: usize, at, len: usize| Segment {
+        kind,
+        flags: SegmentFlags::READ,
+        offset: FileOffset(offset as u64),
+        address: Address(at),
+        physical: Address(at),
+        file_len: len as u64,
+        memory_len: len as u64,
+        align: 4,
     };
-    let mut nhdr = Vec::new();
-    nhdr.extend_from_slice(&(owner.len() as u32).to_le_bytes());
-    nhdr.extend_from_slice(&(note_bytes.len() as u32).to_le_bytes());
-    nhdr.extend_from_slice(&1u32.to_le_bytes());
-    nhdr.extend_from_slice(owner);
-    nhdr.extend_from_slice(note_bytes);
-
-    let ph_off = 64u64;
-    let code_off = 64u64 + 2 * 56;
-    let note_off = code_off + code.len() as u64;
-    let mut elf = vec![0u8; note_off as usize + nhdr.len()];
-    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-    elf[18..20].copy_from_slice(&MACHINE.to_le_bytes());
-    elf[24..32].copy_from_slice(&entry.to_le_bytes());
-    elf[32..40].copy_from_slice(&ph_off.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&2u16.to_le_bytes());
-
-    let put_ph = |elf: &mut [u8], i: usize, kind: u32, off: u64, pa: u64, len: u64| {
-        let ph = &mut elf[64 + i * 56..64 + (i + 1) * 56];
-        ph[0..4].copy_from_slice(&kind.to_le_bytes());
-        ph[8..16].copy_from_slice(&off.to_le_bytes());
-        ph[24..32].copy_from_slice(&pa.to_le_bytes());
-        ph[32..40].copy_from_slice(&len.to_le_bytes());
-        ph[40..48].copy_from_slice(&len.to_le_bytes());
-    };
-    put_ph(&mut elf, 0, 1, code_off, entry, code.len() as u64);
-    put_ph(&mut elf, 1, 4, note_off, 0, nhdr.len() as u64);
-    elf[code_off as usize..note_off as usize].copy_from_slice(&code);
-    elf[note_off as usize..].copy_from_slice(&nhdr);
-    elf
+    let first = size_of::<FileHeader>() + 2 * size_of::<Segment>();
+    let after = first + code.len();
+    [
+        bytes_of(&header),
+        bytes_of(&segment(SegmentKind::LOAD, first, entry, code.len())),
+        bytes_of(&segment(SegmentKind::NOTE, after, 0, size_of::<ElfNote>())),
+        &code,
+        bytes_of(&note),
+    ]
+    .concat()
 }
 
 fn script(action: Action, park: Option<Arc<Barrier>>) -> Arc<Script> {

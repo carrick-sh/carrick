@@ -10,11 +10,10 @@ pub enum Call {
     Unknown(u32),
 }
 
-/// System call numbers, ELF machine and user-space bound for x86-64 Linux.
+/// System call numbers and user-space bound for x86-64 Linux.
 pub mod x86_64 {
     use super::Call;
 
-    pub const ELF_MACHINE: u32 = 62;
     pub const SYS_WRITE: u32 = 1;
     pub const SYS_EXIT_GROUP: u32 = 231;
     /// Highest address accepted by zero-length `write` on Linux x86-64 (one page below `2^47`):
@@ -36,11 +35,10 @@ pub mod x86_64 {
     }
 }
 
-/// System call numbers, ELF machine and user-space bound for AArch64 Linux.
+/// System call numbers and user-space bound for AArch64 Linux.
 pub mod aarch64 {
     use super::Call;
 
-    pub const ELF_MACHINE: u32 = 183;
     pub const SYS_WRITE: u32 = 64;
     pub const SYS_EXIT_GROUP: u32 = 94;
     /// End of user space (`2^48`) on Linux arm64: `edges` observed `write(1, 1 << 48, 0) == 0`
