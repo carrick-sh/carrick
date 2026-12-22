@@ -54,8 +54,8 @@ mutant M5 "$entries" 'blobs.extend(optional_blob_name(&manifest_path, &manifest.
     "$platforms" "${image[@]}"
 mutant M6 "$entries" 'blobs.extend(optional_blob_name(&summary_path, digest)?);' 'let _ = digest;' \
     "$platforms" "${image[@]}"
-mutant M7 "$entries" 'Resolved::Dir { parent, name, dir } => remove_entry_files(&parent, name, &dir)?,' \
-    'Resolved::Dir { .. } => std::fs::remove_dir_all(&entry.dir)?,' "$broken" "${image[@]}"
+mutant M7 "$entries" 'remove_entry_files(&parent, name, &dir)?;' \
+    'let _ = (parent, name, dir); std::fs::remove_dir_all(&entry_dir)?;' "$broken" "${image[@]}"
 mutant M8 "$entries" 'listing.broken.push(entry);' 'drop(entry);' "$broken" "${image[@]}"
 mutant M9 "$commands" 'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) => {' \
     'Err(skipped @ carrick_image::CleanupError::Unreadable(_)) if false => {' "$stops" "${cli[@]}"
@@ -63,8 +63,8 @@ mutant M10 "$commands" 'eprintln!("Warning: {:#}", crate::lifecycle::explain_cle
     'drop(skipped);' "$stops" "${cli[@]}"
 links=removing_a_broken_entry_never_deletes_through_a_link
 mutant M11 "$held" 'name.0, OFlags::NOFOLLOW)' 'name.0, OFlags::empty())' "$links" "${image[@]}"
-mutant M12 "$entries" 'if let Some(image) = listing.image_only_behind(&path, entry) {' \
-    'if let Some(image) = listing.image_only_behind(&path, entry).filter(|_| false) {' \
+mutant M12 "$entries" 'if let Some(image) = behind.images.first() {' \
+    'if let Some(image) = behind.images.first().filter(|_| false) {' \
     a_link_that_also_leads_to_an_image_is_not_removed "${image[@]}"
 mutant M13 "$entries" 'layer_blob_name(&summary_path, &layer.digest)?);' \
     'optional_blob_name(&summary_path, &layer.digest)?.unwrap_or(BlobName::new("")));' \
@@ -74,4 +74,6 @@ mutant M14 "$entries" 'let pool = self.pool_blobs()?;
     'let used = UsedBlobs::from_scan(self.scan());
         let pool = self.pool_blobs()?;' \
     gc_keeps_a_blob_stored_while_it_reads_the_entries "${image[@]}"
+mutant M15 "$entries" 'dir != removed && !kept.contains(&real_place(dir))' 'dir != removed' \
+    removing_a_link_names_the_damaged_entries_that_go_with_it "${image[@]}"
 exit "$status"

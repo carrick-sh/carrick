@@ -449,7 +449,16 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let mut had_err = false;
             for spec in &images {
                 match store.remove_image_by_spec(spec) {
-                    Ok(Some(name)) => println!("Untagged: {name}"),
+                    Ok(Some(removed)) => {
+                        println!("Untagged: {}", removed.name);
+                        for entry in removed.also {
+                            println!(
+                                "Untagged: {} ({}, behind the same link)",
+                                entry.id,
+                                entry.dir.display()
+                            );
+                        }
+                    }
                     Ok(None) => {
                         eprintln!("Error: no such image: {spec}");
                         had_err = true;

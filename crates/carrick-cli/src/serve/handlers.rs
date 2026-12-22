@@ -2033,10 +2033,12 @@ pub(crate) fn list_images(store: &carrick_image::ImageStore) -> (u16, String) {
 /// `DELETE /images/{name}`: remove an image by name, tag, or id.
 pub(crate) fn remove_image(store: &carrick_image::ImageStore, spec: &str) -> (u16, String) {
     match store.remove_image_by_spec(spec) {
-        Ok(Some(name)) => {
-            let resp = serde_json::json!([
-                { "Untagged": name }
-            ]);
+        Ok(Some(removed)) => {
+            let also = removed.also.into_iter().map(|entry| entry.id);
+            let resp: serde_json::Value = std::iter::once(removed.name)
+                .chain(also)
+                .map(|name| serde_json::json!({ "Untagged": name }))
+                .collect();
             (
                 200,
                 serde_json::to_string(&resp).unwrap_or_else(|_| "[]".to_string()),
