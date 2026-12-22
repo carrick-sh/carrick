@@ -1,220 +1,219 @@
-//! Tests for typed byte records, `Cursor`, `Writer`, and `Racy::read`/`write`.
+//! Records, and the two that take bytes apart and put them together.
 use carrick_wire::{
-    BootRecord, Cursor, JobId, KernelNote, Offer, PROTOCOL, PersonalityName, Racy, RegisterValue,
-    Writer, bytes_of, index, low_byte, low_half, record,
+    BootRecord, Command, Cursor, ElfNote, JobId, KernelNote, Offer, PersonalityName, Record,
+    RegisterValue, Writer, bytes_of, index, low_byte, low_half, record,
 };
-use std::{
-    cell::UnsafeCell,
-    ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-    thread,
-};
+use std::fmt::Debug;
 
 record! {
-    #[derive(Default)]
-    struct Header {
-        tag: u16,
-        flags: u16,
-        len: u32,
-        addr: u64,
+    /// Every number, an array, a record, and an array of records.
+    struct Mixed {
+        a: u8,
+        b: [u8; 3],
+        c: u32,
+        d: u64,
+        e: [u16; 2],
+        f: JobId,
+        g: [Offer; 2],
     }
 }
 record! {
-    struct Pair {
-        a: u32,
-        b: u32,
-    }
-}
-record! {
-    struct Offset(pub u64);
+    /// Its number begins in the middle of a word, wherever the record is.
+    #[repr(packed)]
+    struct Packed { a: u8, b: u64 }
 }
 
+const LONGEST: usize = size_of::<ElfNote>();
+/// Aligned like the strictest record, so that an offset is also a misalignment.
 #[repr(align(8))]
-struct Aligned([u8; 64]);
-
-#[test]
-fn a_cursor_never_passes_the_end() {
-    let data = [1u8, 2, 3, 4, b'h', b'i', 0, 9, 10, 11];
-    for len in 0..=data.len() {
-        let mut cur = Cursor::new(&data[..len]);
-        assert_eq!(cur.bytes(len + 1), None);
-        assert_eq!(cur.bytes(usize::MAX), None);
-        assert_eq!(cur.align(0), None);
-        if len > 0 {
-            let mut moved = Cursor::starting(&data[..len], 1).unwrap();
-            assert_eq!(moved.align(usize::MAX), None);
-        }
-        assert_eq!(cur.rest(), &data[..len]);
+struct Aligned([u8; LONGEST + 24]);
+impl Aligned {
+    /// No two neighbours are the same, and nor are two bytes that are 256 apart.
+    fn numbered() -> Aligned {
+        Aligned(std::array::from_fn(|i| (i + i / 256 + 1) as u8))
     }
-
-    assert!(Cursor::starting(&data, data.len()).unwrap().is_empty());
-    assert!(Cursor::starting(&data, data.len() + 1).is_none());
-    assert!(Cursor::starting(&data, usize::MAX).is_none());
-
-    // String without NUL fails without advancing.
-    let no_nul = b"abc";
-    let mut cur = Cursor::new(no_nul);
-    assert_eq!(cur.text(), None);
-    assert_eq!(cur.rest(), no_nul);
-
-    // Reading text, aligning, and finishing.
-    let mut cur = Cursor::starting(&data, 4).unwrap();
-    assert_eq!(cur.text(), Some(c"hi"));
-    assert_eq!(cur.align(4), Some(()));
-    assert_eq!(cur.rest(), &[10, 11]);
-    assert_eq!(cur.bytes(1), Some(&[10][..]));
-    assert_eq!(cur.align(4), None);
-    assert_eq!(cur.rest(), &[11]);
-    assert_eq!(cur.bytes(1), Some(&[11][..]));
-    assert!(cur.is_empty());
 }
 
-#[test]
-fn what_doesnt_fit_doesnt_move_it() {
-    let mut buf = [0xaau8; 6];
-    let mut w = Writer::new(&mut buf);
-    assert!(w.is_empty());
-    assert_eq!(w.put(&0x1122_3344_5566_7788u64), None);
-    assert_eq!(w.len(), 0);
-    assert!(w.is_empty());
-    assert_eq!(w.bytes(&[1, 2, 3, 4, 5, 6, 7]), None);
-    assert_eq!(w.len(), 0);
-    assert_eq!(w.text(c"abcdef"), None);
-    assert_eq!(w.len(), 0);
-    assert!(buf.iter().all(|&b| b == 0xaa));
+const UNTOUCHED: [u8; LONGEST + 24] = [0xee; _];
 
-    let mut w = Writer::new(&mut buf);
-    assert_eq!(w.put(&0x1234u16), Some(()));
-    assert_eq!(w.len(), 2);
-    assert_eq!(w.put(&0x1234_5678u64), None);
-    assert_eq!(w.len(), 2);
-    assert_eq!(&buf[2..], &[0xaa; 4]);
-
-    let mut cur = Cursor::new(&buf);
-    assert_eq!(cur.take::<u16>(), Some(0x1234));
-    assert_eq!(cur.take::<u64>(), None);
-    assert_eq!(cur.bytes(5), None);
-    assert_eq!(cur.text(), None);
-    assert_eq!(cur.align(8), None);
-    assert_eq!(cur.rest(), &[0xaa; 4]);
+/// Calls a generic function for each record there is.
+macro_rules! for_each_record {
+    ($f:ident) => {
+        for_each_record!($f: u8 u16 u32 u64 [u8; 0] [u8; 7] [u64; 3] [[u16; 2]; 3] Mixed Packed
+            BootRecord Command ElfNote JobId KernelNote Offer PersonalityName RegisterValue)
+    };
+    ($f:ident: $($record:ty)*) => { $( $f::<$record>(); )* };
 }
 
 #[test]
 fn a_record_goes_out_and_comes_back() {
-    let header = Header {
-        tag: 0x1234,
-        flags: 0xabcd,
-        len: 0xdead_beef,
-        addr: 0x0102_0304_0506_0708,
-    };
-    let mut buf = [0u8; 64];
-    let mut w = Writer::new(&mut buf);
-    w.put(&header).unwrap();
-    w.put(&Offset(42)).unwrap();
-    w.text(c"carrick").unwrap();
-    w.put(&JobId(9)).unwrap();
-    w.put(&Offer(3)).unwrap();
-    let written = w.len();
-
-    let mut cur = Cursor::new(&buf[..written]);
-    assert_eq!(cur.take::<Header>(), Some(header));
-    assert_eq!(cur.take::<Offset>(), Some(Offset(42)));
-    assert_eq!(cur.text(), Some(c"carrick"));
-    assert_eq!(cur.take::<JobId>(), Some(JobId(9)));
-    assert_eq!(cur.take::<Offer>(), Some(Offer(3)));
-    assert!(cur.is_empty());
-
-    // Larger wire records round-trip too.
-    let boot = BootRecord {
-        protocol: PROTOCOL,
-        bytes: size_of::<BootRecord>() as u32,
-        cpus: 2,
-        _pad: 0,
-        ram_base: 0x1_0000_0000,
-        ram_len: 0x4000_0000,
-        free_base: 0x1_0001_0000,
-        images_base: 0x2_0000_0000,
-        images_len: 0x1000_0000,
-        counter_hz: 1_000_000,
-        slots: 0x1_0002_0000,
-        trace: 0x1_0003_0000,
-        crash: 0x1_0004_0000,
-        platform: [1, 2, 3, 4],
-        seed: [7; 32],
-    };
-    let mut bbuf = [0u8; size_of::<BootRecord>()];
-    let mut bw = Writer::new(&mut bbuf);
-    bw.put(&boot).unwrap();
-    assert_eq!(Cursor::new(&bbuf).take::<BootRecord>(), Some(boot));
-
-    let note = KernelNote {
-        protocol: PROTOCOL,
-        machine: 62,
-        personalities: [PersonalityName::new("linux"); 4],
-        registers: [RegisterValue {
-            register: 1,
-            _pad: 0,
-            value: 0x99,
-        }; 12],
-    };
-    assert_eq!(
-        Cursor::new(bytes_of(&note)).take::<KernelNote>(),
-        Some(note)
-    );
-
-    // Misaligned reads and writes through Racy across every offset and length.
-    for at in 0..9 {
-        let mut raw = Aligned([0; 64]);
-        let racy = Racy::of(&mut raw.0[..at + size_of::<Header>()]);
-        assert_eq!(racy.write(at, &header), Some(()));
-        assert_eq!(racy.read::<Header>(at), Some(header));
-        assert_eq!(racy.write(at + 1, &header), None);
-        assert_eq!(racy.read::<Header>(at + 1), None);
-        assert!(racy.part(at, usize::MAX).is_none());
-        assert!(racy.part(usize::MAX, 1).is_none());
+    fn there_and_back<T: Record + Debug + PartialEq>() {
+        let source = Aligned::numbered();
+        let want = &source.0[..size_of::<T>()];
+        for at in 0..8 {
+            let record: T = Cursor::starting(&source.0, at).unwrap().take().unwrap();
+            assert_eq!(bytes_of(&record), &source.0[at..][..size_of::<T>()]);
+        }
+        let record: T = Cursor::new(want).take().unwrap();
+        for at in 0..8 {
+            let mut there = Aligned([0; _]);
+            let mut writer = Writer::new(&mut there.0[at..]);
+            writer.put(&record).unwrap();
+            assert_eq!(writer.len(), want.len());
+            assert_eq!(&there.0[at..][..want.len()], want);
+            let back = Cursor::starting(&there.0, at).unwrap().take::<T>();
+            assert_eq!(back, Some(record));
+        }
     }
-    for len in 0..size_of::<Header>() {
-        let mut raw = Aligned([0; 64]);
-        let racy = Racy::of(&mut raw.0[..len]);
-        assert_eq!(racy.read::<Header>(0), None);
-        assert_eq!(racy.write(0, &header), None);
-    }
-
-    assert_eq!(low_half(0x1_0000_0040), 0x40);
-    assert_eq!(low_byte(0x1_0000_0107), 0x07);
-    assert_eq!(index(0x1234_5678), 0x1234_5678);
+    for_each_record!(there_and_back);
 }
 
 #[test]
-fn a_header_that_changes_while_we_read_it() {
-    const ROUNDS: u32 = if cfg!(miri) { 200 } else { 200_000 };
-    struct Shared(UnsafeCell<Aligned>);
-    // SAFETY: only accessed through `Racy`.
-    unsafe impl Sync for Shared {}
-    impl Shared {
-        fn racy(&self) -> Racy<'_> {
-            // SAFETY: lives for the whole scope, no plain reference exists.
-            unsafe { Racy::new(NonNull::new(self.0.get().cast()).unwrap(), 64) }
+fn fields_are_little_endian_and_in_order() {
+    let bytes: Vec<u8> = (1..=36).collect();
+    let mixed: Mixed = Cursor::new(&bytes).take().unwrap();
+    assert_eq!(size_of::<Mixed>(), 32);
+    let want = Mixed {
+        a: 1,
+        b: [2, 3, 4],
+        c: 0x0807_0605,
+        d: 0x100f_0e0d_0c0b_0a09,
+        e: [0x1211, 0x1413],
+        f: JobId(0x1817_1615),
+        g: [Offer(0x1c1b_1a19), Offer(0x201f_1e1d)],
+    };
+    assert_eq!(mixed, want);
+    let packed: Packed = Cursor::new(&bytes).take().unwrap();
+    assert_eq!((packed.a, { packed.b }), (1, 0x0908_0706_0504_0302));
+}
+
+#[test]
+fn what_doesnt_fit_doesnt_move_it() {
+    fn each_length<T: Record + Debug + PartialEq>() {
+        let (size, source) = (size_of::<T>(), Aligned::numbered());
+        let record: T = Cursor::new(&source.0).take().unwrap();
+        for at in 0..8 {
+            for len in 0..size + 9 {
+                let all = &source.0[at..at + len];
+                let mut cursor = Cursor::new(all);
+                let taken = cursor.take::<T>();
+                let moved = if len < size { 0 } else { size };
+                assert_eq!(taken.is_some(), len >= size, "{size} from {len}");
+                assert_eq!(cursor.rest(), &all[moved..], "{size} from {len}");
+
+                let mut there = Aligned(UNTOUCHED);
+                let mut writer = Writer::new(&mut there.0[at..at + len]);
+                let put = writer.put(&record);
+                assert_eq!(put.is_some(), len >= size, "{size} into {len}");
+                assert_eq!(writer.len(), moved, "{size} into {len}");
+                assert_eq!(writer.is_empty(), moved == 0);
+                let (before, rest) = there.0.split_at(at);
+                let (record, after) = rest.split_at(moved);
+                assert_eq!(record, &source.0[..moved]);
+                assert_eq!(before, &UNTOUCHED[..before.len()], "{size} into {len}");
+                assert_eq!(after, &UNTOUCHED[..after.len()], "{size} into {len}");
+            }
         }
     }
+    for_each_record!(each_length);
 
-    let shared = Shared(UnsafeCell::new(Aligned([0; 64])));
-    shared.racy().write(0, &Pair { a: 1, b: 1 }).unwrap();
-    let done = AtomicBool::new(false);
+    // The same for the second of two pieces.
+    for (room, first, second) in
+        (0..=8).flat_map(|r| (0..=r).flat_map(move |f| (0..=8).map(move |s| (r, f, s))))
+    {
+        let mut there = [0; 8];
+        let mut writer = Writer::new(&mut there[..room]);
+        writer.bytes(&[1; 8][..first]).unwrap();
+        let fits = first + second <= room;
+        assert_eq!(writer.bytes(&[2; 8][..second]).is_some(), fits);
+        let moved = if fits { second } else { 0 };
+        assert_eq!(writer.len(), first + moved);
+        let want = [&[1; 8][..first], &[2; 8][..moved], &[0; 8][first + moved..]].concat();
+        assert_eq!(there[..], want, "{first} and {second} into {room}");
+    }
+}
 
-    thread::scope(|s| {
-        s.spawn(|| {
-            for i in 0..ROUNDS {
-                let v = if i % 2 == 0 { 1 } else { 2 };
-                // Single aligned 8-byte atomic store: readers always observe a whole Pair.
-                shared.racy().write(0, &Pair { a: v, b: v }).unwrap();
+/// Every place in some bytes, and every way to go on from there, beside the simplest way to say what
+/// should happen.
+#[test]
+fn a_cursor_never_passes_the_end() {
+    const BYTES: [u8; 13] = [1, 2, 0, 4, 5, 0, 0, 8, 9, 10, 0, 12, 13];
+    for len in 0..=BYTES.len() {
+        let all = &BYTES[..len];
+        for at in 0..=len {
+            let start = Cursor::starting(all, at).unwrap();
+            assert_eq!((start.rest(), start.is_empty()), (&all[at..], at == len));
+            // Where it should be afterwards, or `None` if it shouldn't have moved.
+            let check = |what: &str, cursor: Cursor<'_>, went: bool, to: Option<usize>| {
+                assert_eq!(went, to.is_some(), "{what} at {at} of {len}");
+                assert_eq!(
+                    cursor.rest(),
+                    &all[to.unwrap_or(at)..],
+                    "{what} at {at} of {len}"
+                );
+            };
+            let far = [
+                usize::MAX,
+                usize::MAX - at,
+                (usize::MAX - at).wrapping_add(1),
+                1 << 63,
+            ];
+            for n in (0..len + 3).chain(far) {
+                let inside = |to: u128| (to <= len as u128).then_some(to as usize);
+
+                let mut cursor = start;
+                let piece = cursor.bytes(n);
+                let to = inside(at as u128 + n as u128);
+                check(&format!("{n} bytes"), cursor, piece.is_some(), to);
+                assert_eq!(piece, to.map(|to| &all[at..to]));
+
+                let mut cursor = start;
+                let went = cursor.align(n).is_some();
+                let next = |n: u128| inside((at as u128).div_ceil(n) * n);
+                let to = (n != 0).then(|| next(n as u128)).flatten();
+                check(&format!("a multiple of {n}"), cursor, went, to);
             }
-            done.store(true, Relaxed);
-        });
-        while !done.load(Relaxed) {
-            let copy = shared.racy().read::<Pair>(0).unwrap();
-            assert_eq!(copy.a, copy.b, "torn Pair observed: {copy:?}");
-            assert!(matches!(copy.a, 1 | 2), "unexpected Pair value: {copy:?}");
+            let mut cursor = start;
+            let text = cursor.text();
+            let zero = (at..len).find(|i| all[*i] == 0);
+            check("text", cursor, text.is_some(), zero.map(|i| i + 1));
+            assert_eq!(text.map(|t| t.to_bytes()), zero.map(|i| &all[at..i]));
         }
-    });
+        for past in [len + 1, len + 2, usize::MAX] {
+            assert!(Cursor::starting(all, past).is_none(), "{past} of {len}");
+        }
+    }
+}
+
+#[test]
+fn texts_go_out_with_their_zero_and_come_back() {
+    let texts = [c"hello", c"", c"\xff\x01"];
+    let long: usize = texts.iter().map(|t| t.to_bytes_with_nul().len()).sum();
+    let mut there = vec![0xee; long];
+    let mut writer = Writer::new(&mut there);
+    for text in texts {
+        writer.text(text).unwrap();
+    }
+    assert_eq!((writer.len(), writer.text(c"")), (long, None));
+    assert_eq!(there, b"hello\0\0\xff\x01\0");
+    let mut cursor = Cursor::new(&there);
+    for text in texts {
+        assert_eq!(cursor.text(), Some(text));
+    }
+    assert!(cursor.is_empty() && cursor.text().is_none());
+}
+
+#[test]
+fn only_what_was_asked_for_is_left() {
+    for bit in 0..64 {
+        let n = 1 << bit;
+        assert_eq!(index(n) as u64, n);
+        assert_eq!(u64::from(low_half(n)), if bit < 32 { n } else { 0 });
+        assert_eq!(u64::from(low_byte(n)), if bit < 8 { n } else { 0 });
+    }
+    assert_eq!(
+        (low_half(u64::MAX), low_byte(u64::MAX)),
+        (u32::MAX, u8::MAX)
+    );
+    assert_eq!(index(u64::MAX), usize::MAX);
 }
