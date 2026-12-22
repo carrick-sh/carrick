@@ -48,9 +48,12 @@
  *   shared_fixed        shared_anon with MAP_FIXED over a private
  *                       reservation, as a program placing shared memory at
  *                       a chosen address maps it.
+ *   shared_hinted       shared_anon at a high address the program only
+ *                       hints at.
  *   shared_prot_none    a shared PROT_NONE mapping each process makes
  *                       writable after the fork is still one object.
- *   shared_fixed_none   the same with MAP_FIXED.
+ *   shared_fixed_none, shared_hinted_none
+ *                       the same with MAP_FIXED, and at a hinted address.
  *   prot_none_untouched a PROT_NONE private mapping (a reservation, as
  *                       allocators make one) neither process touched: each
  *                       makes it writable after the fork, reads zero and
@@ -809,6 +812,22 @@ static unsigned char *map_shared_fixed(int prot) {
     return at;
 }
 
+/* Shared memory at a high address, as a hint the kernel may ignore. */
+static unsigned char *map_shared_hinted(int prot) {
+    i64 r = sc6(NR_MMAP, 0x500000000000UL, PAGE, (u64)prot, MAP_SHARED | MAP_ANONYMOUS,
+                (u64)(i64)-1, 0);
+    if (r < 0 && r > -4096) {
+        (void)refused("mmap_hinted", r);
+        return 0;
+    }
+    return (unsigned char *)r;
+}
+
+static int shared_hinted(void) {
+    unsigned char *page = map_shared_hinted(PROT_READ | PROT_WRITE);
+    return page ? shared_child_first(page) : REFUSED;
+}
+
 static int shared_fixed(void) {
     return shared_child_first(map_shared_fixed(PROT_READ | PROT_WRITE));
 }
@@ -950,6 +969,11 @@ static int shared_made_writable(unsigned char *page) {
 
 static int shared_prot_none(void) {
     return shared_made_writable(map(PAGE, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS));
+}
+
+static int shared_hinted_none(void) {
+    unsigned char *page = map_shared_hinted(PROT_NONE);
+    return page ? shared_made_writable(page) : REFUSED;
 }
 
 static int shared_fixed_none(void) {
@@ -1154,8 +1178,10 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("shared_parent_first", shared_parent_first);
     failed += run("shared_parent_unmaps", shared_parent_unmaps);
     failed += run("shared_fixed", shared_fixed);
+    failed += run("shared_hinted", shared_hinted);
     failed += run("shared_prot_none", shared_prot_none);
     failed += run("shared_fixed_none", shared_fixed_none);
+    failed += run("shared_hinted_none", shared_hinted_none);
     failed += run("prot_none_untouched", prot_none_untouched);
     failed += run("prot_none_rw_untouched", prot_none_rw_untouched);
     failed += run("prot_none_data", prot_none_data);
