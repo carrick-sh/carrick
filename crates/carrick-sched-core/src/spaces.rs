@@ -113,7 +113,7 @@ pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 2;
 /// Bit offset of the running editor holder inside `SpaceEntry::active_editor`.
 pub const EDITOR_HOLDER_SHIFT: u32 = 0;
 /// Bit width of the running editor holder (`slot + 1`, plus passing tag bit
-/// 15). Bit 14 is not the holder's: see [`FORK_TURNED_AWAY`].
+/// 15). Bit 14 is not the holder's: see `FORK_TURNED_AWAY`.
 pub const EDITOR_HOLDER_BITS: u32 = 16;
 /// Bit offset of the forking record id inside `SpaceEntry::active_editor`.
 pub const FORK_INTENT_RECORD_SHIFT: u32 = 16;
