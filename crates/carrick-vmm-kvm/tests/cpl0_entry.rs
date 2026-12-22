@@ -3072,6 +3072,25 @@ fn shared_kernel_interrupt_leaves() {
     assert_eq!(obs_unknown.result, -1, "unknown CPU slot must be refused");
 }
 
+/// Emit one guest call of `X86Backend::arm_timer`; a zero `deadline` disarms.
+fn emit_arm_timer(out: &mut Vec<u8>, deadline: u64) {
+    const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
+    out.extend_from_slice(&[0x48, 0xbe]); // mov rsi, deadline
+    out.extend_from_slice(&deadline.to_le_bytes());
+    out.extend_from_slice(&[0x48, 0xbf]); // mov rdi, 1 (arm_timer)
+    out.extend_from_slice(&1_u64.to_le_bytes());
+    out.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
+    out.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
+    out.extend_from_slice(&[0x0f, 0x05]); // syscall
+}
+
+/// Emit an observation of the last call's result, which stops the vCPU.
+fn emit_observe_result(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0xb8]); // mov rdi, rax; mov rax, OBSERVE_NATIVE
+    out.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
+    out.extend_from_slice(&[0x0f, 0x05]); // syscall
+}
+
 /// #3911: once `X86Backend::arm_timer` enables TSC-deadline mode on a vCPU,
 /// subsequent arm/disarm calls must only write `IA32_TSC_DEADLINE` (MSR 0x6e0)
 /// and never touch xAPIC MMIO `0x320` (`LVT_TIMER`). Writing `0x320` on every
@@ -3083,23 +3102,9 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
     const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
     const ROUNDS: usize = 128;
     let mut bytes = Vec::new();
-    let emit_arm = |out: &mut Vec<u8>, deadline: u64| {
-        out.extend_from_slice(&[0x48, 0xbe]); // mov rsi, deadline
-        out.extend_from_slice(&deadline.to_le_bytes());
-        out.extend_from_slice(&[0x48, 0xbf]); // mov rdi, 1 (arm_timer)
-        out.extend_from_slice(&1_u64.to_le_bytes());
-        out.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
-        out.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
-        out.extend_from_slice(&[0x0f, 0x05]); // syscall
-    };
-    let emit_observe = |out: &mut Vec<u8>| {
-        out.extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0xb8]); // mov rdi, rax; mov rax, OBSERVE_NATIVE
-        out.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
-        out.extend_from_slice(&[0x0f, 0x05]); // syscall
-    };
     // First arm initializes APIC + programs LVT_TIMER once.
-    emit_arm(&mut bytes, 0);
-    emit_observe(&mut bytes);
+    emit_arm_timer(&mut bytes, 0);
+    emit_observe_result(&mut bytes);
     // 128 arm/disarm pairs must emit zero xAPIC MMIO writes in TSC-deadline mode.
     // `rbx` is callee-saved across `syscall`; count down from ROUNDS to 0.
     bytes.extend_from_slice(&[0x48, 0xc7, 0xc3]); // mov rbx, ROUNDS (imm32)
@@ -3113,11 +3118,11 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
     bytes.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
     bytes.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
     bytes.extend_from_slice(&[0x0f, 0x05]); // syscall
-    emit_arm(&mut bytes, 0);
+    emit_arm_timer(&mut bytes, 0);
     bytes.extend_from_slice(&[0x48, 0xff, 0xcb]); // dec rbx
     let rel = (loop_start as isize) - ((bytes.len() + 2) as isize);
     bytes.extend_from_slice(&[0x75, i8::try_from(rel).expect("short loop") as u8]); // jnz loop_start
-    emit_observe(&mut bytes);
+    emit_observe_result(&mut bytes);
     bytes.extend_from_slice(&[0x0f, 0x0b]); // ud2
 
     let idle = [0x0f, 0x0b];
@@ -3165,6 +3170,64 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
             & (3 << 17),
         1 << 18,
         "LVT_TIMER stays in TSC-deadline mode"
+    );
+}
+
+/// #4326: the scheduler disarms the timer on every pass, and KVM intercepts
+/// each `IA32_TSC_DEADLINE` write, so a disarm of a timer that is already
+/// disarmed must not write. A disarm that has a deadline to clear, and the next
+/// arm after skipped disarms, must: KVM's own copy of the MSR shows both.
+#[test]
+fn a_disarm_writes_the_tsc_deadline_only_when_one_is_armed() {
+    const ROUNDS: u32 = 128;
+    const DEADLINES: [u64; 2] = [0x0000_7fff_0000_0001, 0x0000_7fff_0000_0002];
+    let mut bytes = Vec::new();
+    for deadline in [DEADLINES[0], 0] {
+        emit_arm_timer(&mut bytes, deadline);
+        emit_observe_result(&mut bytes);
+    }
+    bytes.extend_from_slice(&[0x48, 0xc7, 0xc3]); // mov rbx, ROUNDS (imm32)
+    bytes.extend_from_slice(&ROUNDS.to_le_bytes());
+    let loop_start = bytes.len();
+    emit_arm_timer(&mut bytes, 0);
+    bytes.extend_from_slice(&[0x48, 0xff, 0xcb]); // dec rbx
+    let rel = (loop_start as isize) - ((bytes.len() + 2) as isize);
+    bytes.extend_from_slice(&[0x75, i8::try_from(rel).expect("short loop") as u8]); // jnz loop_start
+    emit_observe_result(&mut bytes);
+    emit_arm_timer(&mut bytes, DEADLINES[1]);
+    emit_observe_result(&mut bytes);
+    bytes.extend_from_slice(&[0x0f, 0x0b]); // ud2
+
+    let idle = [0x0f, 0x0b];
+    let mut carrier =
+        Cpl0Carrier::boot_with_interrupts(physical_inventory(), &image(), [&bytes[..], &idle[..]])
+            .expect("real KVM + CPL0 image with interrupts");
+    if !carrier.has_tsc_deadline(0).expect("installed CPUID") {
+        return;
+    }
+    let stats = carrier.kernel_stats().expect("KVM kernel stats");
+    let exits = || {
+        let totals = stats.totals().expect("KVM kernel stats");
+        totals.get("exits").expect("KVM exits counter")
+    };
+    // Run to the next observation: the MSR then, and the exits it took.
+    let mut observe = |what: &str| {
+        let before = exits();
+        assert_eq!(carrier.observe(0).expect(what).result, 0, "{what}");
+        (
+            carrier.tsc_deadline(0).expect("stopped vCPU MSR"),
+            exits() - before,
+        )
+    };
+    assert_eq!(observe("arm").0, DEADLINES[0]);
+    assert_eq!(observe("disarm").0, 0, "a disarm clears the deadline");
+    let (deadline, exits) = observe("repeated disarms");
+    assert_eq!(deadline, 0);
+    assert_eq!(observe("arm again").0, DEADLINES[1]);
+    // The observation itself exits, and the host's own interrupts add a few.
+    assert!(
+        exits < u64::from(ROUNDS) / 4,
+        "{ROUNDS} disarms of a disarmed timer took {exits} VM exits"
     );
 }
 

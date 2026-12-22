@@ -54,7 +54,7 @@ use carrick_x86::cpl0_entry::*;
 use carrick_x86::{BringupLayout, X86Reg, X86SysReg};
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
 
 pub mod boot_cpu {
@@ -8036,6 +8036,160 @@ mod production_work_port_tests {
     }
 }
 
+#[cfg(test)]
+mod production_member_shootdown_tests {
+    use super::{
+        FileExecution, ProductionMemberCpu, ShootdownTable, StoppedCpu, TrapError, VcpuExit,
+        run_production_member,
+    };
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+    /// The CPU under test runs in this slot; the sender owns the other.
+    const SLOT: usize = 0;
+    const SENDER: usize = 1;
+
+    /// A CPU that stops at `stop` before its run and in interruptible user code
+    /// after it, and counts what the admission does to it.
+    struct CountingCpu<'a> {
+        stop: StoppedCpu,
+        run: &'a dyn Fn(),
+        ran: bool,
+        stop_reads: Cell<u32>,
+        shadows_ended: u32,
+        kicks: u32,
+    }
+
+    impl<'a> CountingCpu<'a> {
+        fn new(stop: StoppedCpu, run: &'a dyn Fn()) -> Self {
+            Self {
+                stop,
+                run,
+                ran: false,
+                stop_reads: Cell::new(0),
+                shadows_ended: 0,
+                kicks: 0,
+            }
+        }
+    }
+
+    impl ProductionMemberCpu for CountingCpu<'_> {
+        fn stopped(&self) -> Result<StoppedCpu, TrapError> {
+            self.stop_reads.set(self.stop_reads.get() + 1);
+            Ok(if self.ran {
+                StoppedCpu::UserInterruptible
+            } else {
+                self.stop
+            })
+        }
+        fn end_user_interrupt_shadow(&mut self) -> Result<(), TrapError> {
+            self.shadows_ended += 1;
+            Ok(())
+        }
+        fn queue_reentry_kick(&mut self) -> Result<(), TrapError> {
+            self.kicks += 1;
+            Ok(())
+        }
+        fn run_guest(&mut self) -> Result<VcpuExit, TrapError> {
+            (self.run)();
+            self.ran = true;
+            Ok(VcpuExit::Kicked)
+        }
+    }
+
+    /// #4326: reading where a vCPU stopped costs KVM three ioctls, and only
+    /// shootdown work uses the answer.
+    #[test]
+    fn a_stop_is_read_only_for_shootdown_work() {
+        let execution = FileExecution::new();
+        let table = ShootdownTable::new();
+        let request = &table.requests[SENDER];
+        let settle = |served, acked| {
+            request.served[SLOT].store(served, Ordering::Release);
+            request.ack[SLOT].store(acked, Ordering::Release);
+        };
+        // (stop reads, shadows ended, kicks) of one run, and the ack it leaves.
+        let run = |during: &dyn Fn()| {
+            let mut cpu = CountingCpu::new(StoppedCpu::UserShadowed { rip: 0x1000 }, during);
+            run_production_member(&mut cpu, &table, SLOT, None, &execution).expect("run");
+            (
+                (cpu.stop_reads.get(), cpu.shadows_ended, cpu.kicks),
+                request.ack[SLOT].load(Ordering::Acquire),
+            )
+        };
+
+        assert_eq!(run(&|| ()), ((0, 0, 0), 0), "no shootdown yet");
+        request.generation.store(5, Ordering::Release);
+        settle(5, 5);
+        assert_eq!(run(&|| ()), ((0, 0, 0), 5), "one served and acknowledged");
+        // The guest settles this debt during the run, as its KICK makes it.
+        request.generation.store(6, Ordering::Release);
+        assert_eq!(run(&|| settle(6, 6)), ((1, 1, 1), 6), "owed on entry");
+        // This one arrives during the run and is still owed at the stop.
+        let arrive = || request.generation.store(7, Ordering::Release);
+        assert_eq!(run(&arrive), ((1, 0, 0), 7), "owed at the stop");
+        assert_eq!(request.served[SLOT].load(Ordering::Acquire), 6);
+        // Acknowledged for the sender, but this CPU's own debt until it kicks.
+        assert_eq!(run(&|| settle(7, 7)), ((1, 1, 1), 7), "owed on reentry");
+    }
+
+    /// A CPU entering the guest publishes `running`, then reads the shootdown
+    /// generations. A sender publishes its generation, then reads `running`.
+    /// Each must see the other's store or be seen by it: a sender that skips a
+    /// CPU as stopped may reuse the frames that CPU still has translations for.
+    ///
+    /// The race is real, so a build without the barrier fails within a few
+    /// hundred rounds and a correct one never does.
+    #[test]
+    fn an_entering_cpu_and_a_sender_cannot_miss_each_other() {
+        const ROUNDS: u64 = 20_000;
+        let execution = FileExecution::new();
+        let table = ShootdownTable::new();
+        let request = &table.requests[SENDER];
+        let running = &table.members[SLOT].running;
+        // Round numbers: the one started, and the last the sender finished in
+        // which it did or did not see the CPU running.
+        let (started, looked, seen) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let wait_for = |round: &AtomicU64, value| {
+            while round.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
+        };
+        let missed = std::thread::scope(|scope| {
+            // `rendezvous_context`'s order.
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    wait_for(&started, round);
+                    request.generation.store(round, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    if running.load(Ordering::Acquire) != 0 {
+                        seen.store(round, Ordering::Relaxed);
+                    }
+                    looked.store(round, Ordering::Release);
+                }
+            });
+            (1..=ROUNDS)
+                .filter(|&round| {
+                    // The guest settled the last round's debt.
+                    request.served[SLOT].store(round - 1, Ordering::Release);
+                    request.ack[SLOT].store(round - 1, Ordering::Release);
+                    started.store(round, Ordering::SeqCst);
+                    // Move the CPU's store across the sender's.
+                    for _ in 0..round % 64 {
+                        core::hint::spin_loop();
+                    }
+                    // `running` stays set until the sender has looked.
+                    let hold = || wait_for(&looked, round);
+                    let mut cpu = CountingCpu::new(StoppedCpu::UserInterruptible, &hold);
+                    run_production_member(&mut cpu, &table, SLOT, None, &execution).expect("run");
+                    cpu.kicks == 0 && seen.load(Ordering::Relaxed) != round
+                })
+                .count()
+        });
+        assert_eq!(missed, 0, "of {ROUNDS} rounds, neither side saw the other");
+    }
+}
+
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
     /// Attach per-exit mirrors only after the run's debug endpoint is live.
     pub fn attach_debug(&self) {
@@ -13390,15 +13544,19 @@ pub fn run_production_member<C: ProductionMemberCpu>(
             self.0.store(0, Ordering::Release);
         }
     }
-    // A sender that observes this release either targets the live vCPU or
-    // races this pre-run scan, which queues its durable MSI before KVM_RUN.
+    // A sender publishes its generation, fences, then reads `running`. With
+    // the same fence here, one of the two sees the other: the sender targets
+    // this vCPU as live, or this scan finds the debt and queues a durable MSI
+    // before the guest runs. Without it the scan can read ahead of the store,
+    // and a sender that saw a stopped vCPU reuses frames it still translates.
     member.running.store(1, Ordering::Release);
     let running_admission = RunningAdmission(&member.running);
-    let stop = cpu.stopped()?;
+    fence(Ordering::SeqCst);
     let has_debt = table.requests.iter().any(|request| {
         request.generation.load(Ordering::Acquire) > request.served[slot].load(Ordering::Acquire)
     });
     if has_debt {
+        let stop = cpu.stopped()?;
         match stop {
             // The ring takes the KICK at its next interruptible point, and
             // settles debt itself before it touches user memory.
@@ -13427,7 +13585,13 @@ pub fn run_production_member<C: ProductionMemberCpu>(
     let result = cpu.run_guest()?;
     drop(actual_guard);
     drop(running_admission);
-    if cpu.stopped()? == StoppedCpu::UserInterruptible {
+    // This scan needs no fence: a sender whose generation it misses also stops
+    // waiting once it reads `running` as clear, and the next entry's scan finds
+    // the debt.
+    let unacknowledged = table.requests.iter().any(|request| {
+        request.generation.load(Ordering::Acquire) > request.ack[slot].load(Ordering::Acquire)
+    });
+    if unacknowledged && cpu.stopped()? == StoppedCpu::UserInterruptible {
         // The host may release a sender after this vCPU has stopped, but
         // leaves `served` behind until native KICK settles debt on reentry.
         for request in &table.requests {

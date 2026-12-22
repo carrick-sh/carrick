@@ -2102,6 +2102,24 @@ impl Cpl0Carrier {
             .iter()
             .any(|entry| entry.function == 1 && entry.ecx & (1 << 24) != 0))
     }
+    /// The stopped fixture vCPU's `IA32_TSC_DEADLINE` as KVM holds it: zero
+    /// once the timer is disarmed or has expired.
+    pub fn tsc_deadline(&self, index: usize) -> Result<u64, TrapError> {
+        let cpu = self
+            .cpus
+            .get(index)
+            .ok_or_else(|| fail("unknown CPL0 CPU slot"))?;
+        let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+            index: 0x6e0,
+            ..Default::default()
+        }])
+        .map_err(|e| fail(format!("IA32_TSC_DEADLINE entry: {e:?}")))?;
+        match cpu.fd().get_msrs(&mut msrs) {
+            Ok(1) => Ok(msrs.as_slice()[0].data),
+            Ok(count) => Err(fail(format!("KVM_GET_MSRS read {count} of 1"))),
+            Err(e) => Err(fail(format!("KVM_GET_MSRS: {e}"))),
+        }
+    }
     /// Request a stopped fixture's next KVM_RUN to exit immediately. This
     /// exercises the same cancellation result as a cross-thread KVM kick.
     pub fn fixture_cancel_next_run(&mut self, index: usize) -> Result<(), TrapError> {
