@@ -2,7 +2,7 @@
 //! shared page of per-CPU slots, and the test commands.
 #![allow(dead_code)]
 use core::ops::Deref;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const MAX_CPUS: usize = 16;
 pub const LOW: u64 = 0x4000_0000; // image, tables, stacks, samples
@@ -57,6 +57,10 @@ pub const HOW_NMI: u64 = 2; // x86: one send, non-maskable
 pub const HOW_WORD: u64 = 3; // no interrupt; CPUs poll a word
 pub const HOW_HARDWARE: u64 = 4; // arm64: the CPU broadcasts it
 pub const HOW_NOBODY: u64 = 5; // control: no flush at all
+/// Interrupt only CPUs that run. An idle one flushes as it wakes; one whose
+/// thread KVM has parked is marked, and KVM flushes it before it runs again.
+pub const HOW_SKIP: u64 = 6;
+pub const HOW_SKIP_UNMARKED: u64 = 7; // control: skip it and don't mark it
 
 /// `CMD_TARGET` modes: what the flushed CPUs are doing.
 pub const AT_USER: u64 = 0;
@@ -74,6 +78,10 @@ impl Deref for Line {
     }
 }
 
+/// KVM's steal-time record: word 4 is 1 while the host has this CPU parked.
+#[repr(C, align(128))]
+pub struct Steal(pub [AtomicU32; 16]);
+
 #[repr(C, align(4096))]
 pub struct Slot {
     pub id: u64,
@@ -85,6 +93,7 @@ pub struct Slot {
     pub want: Line,
     pub taken: Line,
     pub seen: Line,
+    pub idle_at: Line,
     pub raised_at: Line,
     /// What the CPU was doing when the host raised each interrupt it took.
     pub landed: [AtomicU64; 3],
@@ -101,6 +110,7 @@ pub struct Slot {
     /// When this CPU last committed to idling; 0 while it is awake.
     pub idle_since: Line,
     pub window_faults: Line,
+    pub steal: Steal,
 }
 
 #[repr(C, align(4096))]

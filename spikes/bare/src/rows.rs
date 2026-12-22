@@ -21,9 +21,18 @@ fn load() -> String {
     unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
     format!("load={:.1}", load[0])
 }
-/// How far one of the hypervisor's own counters moved, where it has any.
-fn delta(b: &Bench, name: &str, before: Option<u64>) -> Option<u64> {
-    Some(b.vm.count(name)? - before?)
+/// Counts what an operation costs besides time: returns to this process, and
+/// exits the hypervisor counted itself, where it counts them.
+struct Meter(u64, Option<u64>);
+impl Meter {
+    fn new(b: &Bench) -> Meter {
+        Meter(b.exits(), b.vm.count("exits"))
+    }
+    fn per(&self, b: &Bench, n: u64) -> String {
+        let each = |now: u64, then: u64| format!("{:.2}", (now - then) as f64 / n as f64);
+        let inside = b.vm.count("exits").zip(self.1).map_or("?".into(), |(now, then)| each(now, then));
+        format!("each: exits-to-host={} hypervisor-exits={inside}", each(b.exits(), self.0))
+    }
 }
 fn random(state: &mut u64, below: u64) -> u64 {
     *state ^= *state << 13;
@@ -60,10 +69,10 @@ struct Pokes {
     irq: Vec<u64>,
     kick: Vec<u64>,
 }
-/// The guest works for up to this long before it idles, and the host waits
-/// about as long before it raises, so the two keep crossing.
-const BUSY_US: u64 = 40;
-const PATIENCE: Duration = Duration::from_millis(250);
+/// The guest works for up to this long before it idles: long enough for a host
+/// thread that shares its core to notice the last wake and aim for the next.
+const BUSY_US: u64 = 100;
+const PATIENCE_US: u64 = 250_000;
 
 /// Interrupt and kick one CPU at random moments, one of each at a time, and
 /// require every single one to be answered.
@@ -72,25 +81,29 @@ fn poke(b: &Bench, cpu: usize, n: u64, w: Wake) -> Pokes {
     let mut p = Pokes::default();
     let mut rng = 0x9e37_79b9_7f4a_7c15 ^ (cpu as u64 + 1) << 32 | 1;
     let wait = |from: u64, done: &dyn Fn() -> bool| {
-        let start = Instant::now();
-        let mut spins = 0u32;
+        let start = now();
         while !done() {
-            spins += 1;
-            if spins > 2000 {
+            // Keep the core at first: a yield under load costs whole
+            // milliseconds, and the next raise would miss its moment.
+            let waited = now() - start;
+            if waited > 1000 * us {
                 thread::yield_now();
-                if start.elapsed() > PATIENCE {
+                if waited > PATIENCE_US * us {
                     return None;
                 }
             }
-            std::hint::spin_loop();
         }
         Some(now() - from)
     };
     let mut taken = slot.taken.load(SeqCst);
     while p.raised < n && p.lost_irqs + p.lost_wakes + p.lost_kicks < 10 {
-        // Mostly near the moment the guest goes idle, sometimes long after.
-        let longest = if random(&mut rng, 20) == 0 { 400 } else { BUSY_US };
-        pause(random(&mut rng, longest * us));
+        // Mostly around the moment the guest means to idle, sometimes long after.
+        if random(&mut rng, 20) == 0 {
+            pause(random(&mut rng, 400 * us));
+        } else {
+            let aim = slot.idle_at.load(SeqCst) + random(&mut rng, 40 * us) - 15 * us;
+            pause(aim.saturating_sub(now()).min(BUSY_US * us));
+        }
         // 0: an interrupt and kicks together, 1: only kicks, else an interrupt.
         let kind = random(&mut rng, 8);
         let (irq, kicks) = (kind != 1, if kind < 2 { 1 + random(&mut rng, 3) } else { 0 });
@@ -159,7 +172,7 @@ fn wake(b: &Bench, name: &str, cpus: usize, total: u64, w: Wake) {
     b.ctl.iter().for_each(|c| c.linger.store(3 * b.vm.ticks_per_us, SeqCst));
     (0..cpus).for_each(|c| b.start(c, CMD_WAKE, &[BUSY_US * b.vm.ticks_per_us, w.broken_idle as u64]));
     let mut all = Pokes::default();
-    let (start, sleeps) = (Instant::now(), b.vm.count("halt_exits"));
+    let (start, meter) = (Instant::now(), Meter::new(b));
     thread::scope(|s| {
         let pokers: Vec<_> = (0..cpus).map(|c| s.spawn(move || poke(b, c, total / cpus as u64, w))).collect();
         for p in pokers.into_iter().map(|p| p.join().unwrap()) {
@@ -178,7 +191,7 @@ fn wake(b: &Bench, name: &str, cpus: usize, total: u64, w: Wake) {
     b.ctl.iter().for_each(|c| c.linger.store(0, SeqCst));
     println!(
         "ROW {name} cpus={cpus} raise={} raised={} kicked={} dropped_on_purpose={} LOST irqs={} wakes={} kicks={} \
-         found-cpu[busy,going-idle,idle]={landed:?} wake[{}] kick[{}] halts={:?} in={:.1}s {}",
+         found-cpu[busy,going-idle,idle]={landed:?} wake[{}] kick[{}] {} in={:.1}s {}",
         host::RAISES[w.how],
         all.raised,
         all.kicked,
@@ -188,7 +201,7 @@ fn wake(b: &Bench, name: &str, cpus: usize, total: u64, w: Wake) {
         all.lost_kicks,
         spread(b, all.irq),
         spread(b, all.kick),
-        delta(b, "halt_exits", sleeps),
+        meter.per(b, all.raised),
         start.elapsed().as_secs_f64(),
         load()
     );
@@ -248,15 +261,16 @@ fn request(b: &'static Bench, setting: usize, bell: u64, park: bool, idle: bool,
         }
     });
     *b.server.lock().unwrap() = Some(server.thread().clone());
-    let exits = b.exits();
+    let meter = Meter::new(b);
     b.start(0, CMD_REQUEST, &[n, bell, idle as u64, think_us * b.vm.ticks_per_us]);
     server.join().unwrap();
     b.join(0..1);
     println!(
-        "ROW {name} round-trip[{}] way-there[{}] host-exits/request={:.2} {}",
+        "ROW {name} round-trip[{}] way-there[{}] guest-slept={:.0}% {} {}",
         spread(b, b.samples(0)),
         spread(b, b.column(1, n)),
-        (b.exits() - exits) as f64 / n as f64,
+        slot.out[0].load(SeqCst) as f64 * 100.0 / n as f64,
+        meter.per(b, n),
         load()
     );
 }
@@ -266,13 +280,14 @@ fn ring(b: &Bench, cpus: usize, mode: u64, n: u64) {
     let name = format!("cpu-wakes-cpu target={how} cpus={cpus}");
     b.limit(&name, 60);
     b.reset();
+    let meter = Meter::new(b);
     let next = |c| ((c + 1) % cpus) as u64;
     (0..cpus).for_each(|c| b.start(c, CMD_RING, &[n, next(c), mode, (c == 0) as u64]));
     while b.shared().ready.load(SeqCst) != cpus as u64 {}
     b.shared().stop.store(1, SeqCst);
     b.join(0..cpus);
     let hops: Vec<u64> = b.samples(0).iter().map(|lap| lap / cpus as u64).collect();
-    println!("ROW {name} per-hop[{}] {}", spread(b, hops), load());
+    println!("ROW {name} per-hop[{}] {} {}", spread(b, hops), meter.per(b, n * cpus as u64), load());
 }
 
 fn flush(b: &Bench, cpus: usize, how: u64, mode: u64, section_us: u64, n: u64) {
@@ -283,24 +298,28 @@ fn flush(b: &Bench, cpus: usize, how: u64, mode: u64, section_us: u64, n: u64) {
         "cpus-poll-a-word",
         "hardware-broadcast",
         "CONTROL-tell-nobody",
+        "one-interrupt-skip-parked-and-idle",
+        "CONTROL-skip-parked-tell-nobody",
     ];
     let modes = ["user", "kernel-irqs-on", "kernel-irqs-off", "kernel-polls", "idle"];
     let section = if mode == AT_KERNEL_OFF { format!("({section_us}us)") } else { String::new() };
     let name = format!("flush {} others-in={}{section} cpus={cpus}", hows[how as usize], modes[mode as usize]);
     b.limit(&name, 60);
     b.reset();
-    let us = b.vm.ticks_per_us;
+    let (us, meter) = (b.vm.ticks_per_us, Meter::new(b));
     (1..cpus).for_each(|c| b.start(c, CMD_TARGET, &[mode, section_us * us]));
     b.start(0, CMD_FLUSH, &[n, how, cpus as u64, 10 * us]);
     b.join(0..1);
     b.stop(1..cpus);
     let sum = |f: &dyn Fn(&Slot) -> u64| (1..cpus).map(|c| f(b.slot(c))).sum::<u64>();
     println!(
-        "ROW {name} [{}] LATE unmaps seen={} looks={} faults={} {}",
+        "ROW {name} [{}] LATE unmaps seen={} looks={} faults={} skipped={} {} {}",
         spread(b, b.samples(0)),
         sum(&|s| s.out[1].load(SeqCst)),
         sum(&|s| s.out[0].load(SeqCst)),
         sum(&|s| s.window_faults.load(SeqCst)),
+        b.slot(0).out[1].load(SeqCst),
+        meter.per(b, n),
         load()
     );
 }
@@ -323,15 +342,15 @@ const SECOND: u64 = 0x2222_0000_0000_0000;
 
 fn memory(b: &Bench, how: usize, control: bool) {
     let way = host::GIVE_BACKS[how];
-    let len = if control { 1 << 30 } else { b.vm.flat_len };
+    let len = if control || way.contains("4KiB") { 1 << 30 } else { b.vm.flat_len };
     let name = if control { "memory CONTROL".into() } else { format!("memory give-back={way}") };
     b.limit(&name, 100);
     let share = len / 4;
     let gib = |bytes: u64| bytes as f64 / GIB;
     let bad = |cpus: std::ops::Range<usize>| cpus.map(|c| b.slot(c).out[0].load(SeqCst)).sum::<u64>();
     host::fresh(&b.vm, how);
-    let faults = b.vm.count("pf_taken");
-    let (empty, exits) = (host::resident(), b.exits());
+    let (faults, meter) = (b.vm.count("pf_taken"), Meter::new(b));
+    let empty = host::resident();
 
     b.reset();
     (0..4).for_each(|c| b.start(c as usize, CMD_TOUCH, &[FLAT + c * share, share, 4096, FIRST, 2, 0]));
@@ -339,11 +358,11 @@ fn memory(b: &Bench, how: usize, control: bool) {
     let dense = (0..4).flat_map(|c| b.samples(c)).collect();
     let (nonzero, full) = (bad(0..4), host::resident());
     println!(
-        "ROW {name} step=dense-touch bytes={:.0}GiB per-2MiB[{}] host-exits={} hypervisor-faults={:?} resident={:.2}GiB nonzero-words={nonzero} {}",
+        "ROW {name} step=dense-touch bytes={:.0}GiB per-2MiB[{}] {} hypervisor-faults={:?} resident={:.2}GiB nonzero-words={nonzero} {}",
         gib(len),
         spread(b, dense),
-        b.exits() - exits - 4,
-        delta(b, "pf_taken", faults),
+        meter.per(b, len / BLOCK),
+        b.vm.count("pf_taken").zip(faults).map(|(now, then)| now - then),
         gib(full - empty.min(full)),
         load()
     );
@@ -444,7 +463,7 @@ fn memory(b: &Bench, how: usize, control: bool) {
     host::fresh(&b.vm, how);
 }
 
-pub fn all(b: &'static Bench, only: &str, percent: u64) {
+pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usize>) {
     let want = |group: &str| only.is_empty() || only.split(',').any(|o| o == group);
     let some = |n: u64| (n * percent / 100).max(200);
     println!("ROW machine {} cpus={} ticks/us={} {}", host::describe(), b.cpus, b.vm.ticks_per_us, load());
@@ -461,7 +480,7 @@ pub fn all(b: &'static Bench, only: &str, percent: u64) {
             naive(false);
         }
     }
-    for (setting, name) in host::SETTINGS.iter().enumerate() {
+    for (setting, name) in host::SETTINGS.iter().enumerate().filter(|(i, _)| one_setting.is_none_or(|s| s == *i)) {
         b.vm.set(setting);
         if ["wake", "request", "ring", "alarm"].iter().any(|g| want(g)) {
             println!("ROW setting {name}");
@@ -494,14 +513,11 @@ pub fn all(b: &'static Bench, only: &str, percent: u64) {
         let n = some(3000);
         flush(b, 2, HOW_NOBODY, AT_USER, 0, n);
         flush(b, 2, HOW_NOBODY, AT_KERNEL_ON, 0, n);
+        if cfg!(target_os = "linux") && b.cpus > 8 {
+            flush(b, b.cpus, HOW_SKIP_UNMARKED, AT_USER, 0, n);
+        }
         for cpus in [2, 4, 8, 16].into_iter().filter(|&c| c <= b.cpus) {
-            for &how in host::FLUSHES {
-                flush(b, cpus, how, AT_USER, 0, n);
-                flush(b, cpus, how, AT_KERNEL_ON, 0, n);
-                [2, 20].iter().for_each(|&us| flush(b, cpus, how, AT_KERNEL_OFF, us, n));
-                flush(b, cpus, how, AT_IDLE, 0, n);
-            }
-            flush(b, cpus, HOW_WORD, AT_KERNEL_POLL, 0, n);
+            host::FLUSHES.iter().for_each(|&(how, mode, us)| flush(b, cpus, how, mode, us, n));
         }
     }
     if want("memory") {

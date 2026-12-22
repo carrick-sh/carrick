@@ -25,7 +25,7 @@ global_asm!(
     "stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]; stp x12, x13, [sp, #96]",
     "stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]; stp x18, x30, [sp, #144]",
     "bl {on_trap}",
-    "cbnz x0, leave",
+    "tbnz w0, #0, leave", // only the low bit of a returned bool is defined
     "ldp x2, x3, [sp, #16]; ldp x4, x5, [sp, #32]; ldp x6, x7, [sp, #48]",
     "ldp x8, x9, [sp, #64]; ldp x10, x11, [sp, #80]; ldp x12, x13, [sp, #96]",
     "ldp x14, x15, [sp, #112]; ldp x16, x17, [sp, #128]; ldp x18, x30, [sp, #144]",
@@ -222,6 +222,9 @@ pub fn set_alarm(due: u64) {
 pub fn flush_local(address: u64) {
     // SAFETY: only drops cached translations.
     unsafe { asm!("dsb ishst; tlbi vaae1, {}; dsb nsh; isb", in(reg) address >> 12) }
+}
+pub fn parked(_: &Slot, _: bool) -> bool {
+    false // HVF doesn't say, and the hardware broadcast needn't know
 }
 pub fn flush_everywhere(address: u64) {
     // SAFETY: only drops cached translations, on every CPU.

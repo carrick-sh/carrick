@@ -111,7 +111,7 @@ impl Bench {
         }
         for c in &s.cpu {
             let lines = [&c.want, &c.taken, &c.seen, &c.post, &c.done, &c.picked_up, &c.token];
-            let more = [&c.sleeping, &c.flushed, &c.alarm, &c.idle_since, &c.window_faults];
+            let more = [&c.idle_at, &c.sleeping, &c.flushed, &c.alarm, &c.idle_since, &c.window_faults];
             lines.iter().chain(&more).for_each(|l| l.store(0, SeqCst));
             c.out.iter().chain(&c.landed).for_each(|w| w.store(0, SeqCst));
         }
@@ -247,5 +247,6 @@ fn main() {
         bench.ctl[id].thread.set(handle.thread().clone()).unwrap();
     }
     bench.join(0..cpus);
-    rows::all(bench, &value("--only").unwrap_or_default(), number("--percent", 100));
+    let setting = value("--setting").map(|s| s.parse().unwrap());
+    rows::all(bench, &value("--only").unwrap_or_default(), number("--percent", 100), setting);
 }

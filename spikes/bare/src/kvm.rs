@@ -17,7 +17,20 @@ pub const SETTINGS: &[&str] = &["hypervisor-spins=0us", "hypervisor-spins<=200us
 /// (bell, the service thread sleeps, the guest CPU idles)
 pub const REQUESTS: &[(u64, bool, bool)] =
     &[(2, true, true), (1, true, true), (2, true, false), (0, false, true), (0, false, false)];
-pub const FLUSHES: &[u64] = &[HOW_IRQ, HOW_EACH, HOW_NMI];
+/// (how the others hear of it, what they are doing, interrupts-off time in us)
+pub const FLUSHES: &[(u64, u64, u64)] = &[
+    (HOW_IRQ, AT_USER, 0),
+    (HOW_IRQ, AT_KERNEL_ON, 0),
+    (HOW_IRQ, AT_KERNEL_OFF, 5),
+    (HOW_IRQ, AT_KERNEL_OFF, 50),
+    (HOW_IRQ, AT_IDLE, 0),
+    (HOW_SKIP, AT_USER, 0),
+    (HOW_SKIP, AT_IDLE, 0),
+    (HOW_EACH, AT_USER, 0),
+    (HOW_NMI, AT_USER, 0),
+    (HOW_NMI, AT_KERNEL_OFF, 50),
+    (HOW_WORD, AT_KERNEL_POLL, 0),
+];
 
 pub struct Vm {
     vm: VmFd,

@@ -152,17 +152,17 @@ impl Test {
         let c = self.c;
         let mut seen = 0;
         while !stopped() {
-            let ticks = self.random(busy);
-            spin(ticks);
             let want = c.want.load(Acquire);
             if want != seen {
                 seen = want;
                 c.seen.store(seen, Release);
-                continue;
             }
+            let ticks = self.random(busy);
+            c.idle_at.store(now() + ticks, Release); // the host aims for this
+            spin(ticks);
             // Often linger between the check and the idle instruction, so that
             // many interrupts arrive in the only gap where one can be lost.
-            let gap = self.random(busy).saturating_sub(busy / 2);
+            let gap = self.random(busy / 2).saturating_sub(busy / 4);
             let nothing = || {
                 let idle = c.want.load(SeqCst) == seen && !stopped();
                 if idle {
@@ -189,7 +189,9 @@ impl Test {
             }
             while c.done.load(Acquire) != i {
                 if idle {
-                    arch::idle_while(c, || c.done.load(SeqCst) != i, false);
+                    let waiting = || c.done.load(SeqCst) != i;
+                    let slept = || waiting() && (add(&c.out[0]), true).1;
+                    arch::idle_while(c, slept, false);
                 } else {
                     core::hint::spin_loop();
                 }
@@ -247,7 +249,15 @@ impl Test {
     fn flush(&mut self, n: u64, how: u64, cpus: u64, gap: u64) {
         let s = shared();
         let others = || s.cpu[..cpus as usize].iter().filter(|o| o.id != self.c.id);
-        let mask = (1 << cpus) - 1 - (1 << self.c.id);
+        let everyone = (1 << cpus) - 1 - (1 << self.c.id);
+        // Idle CPUs look for a missed flush as they wake, and KVM flushes a
+        // parked one that is marked before it runs it again.
+        let skip = |o: &Slot| {
+            let skip = how >= HOW_SKIP
+                && (o.sleeping.load(SeqCst) != 0 || arch::parked(o, how == HOW_SKIP));
+            self.c.out[1].store(self.c.out[1].load(Relaxed) + skip as u64, Relaxed);
+            skip
+        };
         while s.ready.load(Acquire) != cpus - 1 {}
         for g in 1..=n {
             let frame = FRAMES + (g & 1) * 4096;
@@ -255,18 +265,22 @@ impl Test {
             word(WINDOW_PTE).store(0, SeqCst);
             let from = now();
             s.flush_want.store(g, SeqCst);
+            let mask = others().filter(|&o| !skip(o)).fold(0, |mask, o| mask | 1 << o.id);
             match how {
-                HOW_IRQ => arch::interrupt(mask, Irq::Flush),
                 HOW_EACH => others().for_each(|o| arch::interrupt(1 << o.id, Irq::Flush)),
                 HOW_NMI => arch::nmi(mask),
                 HOW_HARDWARE => arch::flush_everywhere(WINDOW),
+                HOW_WORD | HOW_NOBODY => {}
+                _ if mask != 0 => arch::interrupt(mask, Irq::Flush),
                 _ => {}
             }
             if how != HOW_NOBODY {
                 arch::flush_local(WINDOW);
             }
-            for o in others().filter(|_| how <= HOW_WORD) {
-                while o.flushed.load(Acquire) != g {
+            let answers = !matches!(how, HOW_HARDWARE | HOW_NOBODY);
+            for o in others().filter(|o| answers && mask >> o.id & 1 != 0) {
+                // Look again each time round: the host may park it meanwhile.
+                while o.flushed.load(Acquire) != g && !skip(o) {
                     core::hint::spin_loop();
                 }
             }
@@ -276,9 +290,12 @@ impl Test {
             self.sample(took);
             let ticks = gap + self.random(gap);
             spin(ticks);
+            if how >= HOW_SKIP && g % 4 == 0 {
+                arch::interrupt(everyone, Irq::Peer); // or idle CPUs never look
+            }
         }
         s.stop.store(1, SeqCst);
-        arch::interrupt(mask, Irq::Peer);
+        arch::interrupt(everyone, Irq::Peer);
     }
 
     fn flush_target(&mut self, mode: u64, section: u64) {
@@ -289,12 +306,11 @@ impl Test {
                 AT_USER => arch::enter_user(c),
                 AT_KERNEL_ON => look(c),
                 AT_KERNEL_OFF => {
+                    // Kernel work with interrupts off that touches no user page.
                     arch::irqs_off();
-                    let from = now();
-                    while now().wrapping_sub(from) < section {
-                        look(c);
-                    }
+                    spin(section);
                     arch::irqs_on();
+                    look(c);
                 }
                 AT_KERNEL_POLL => {
                     arch::irqs_off();
@@ -305,7 +321,12 @@ impl Test {
                 }
                 _ => {
                     look(c);
+                    c.sleeping.store(1, SeqCst);
                     arch::idle_while(c, || !stopped(), false);
+                    c.sleeping.store(0, SeqCst);
+                    if shared().flush_want.load(SeqCst) != c.flushed.load(Relaxed) {
+                        flush_here(c);
+                    }
                 }
             }
         }

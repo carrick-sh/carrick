@@ -135,6 +135,7 @@ pub fn init(c: &'static Slot) {
     wrmsr(0x80f, 0x1ff);
     wrmsr(0x808, 0);
     wrmsr(0x832, 1 << 18 | ALARM as u64); // timer: TSC deadline mode
+    wrmsr(0x4b56_4d03, &raw const c.steal as u64 | 1); // KVM's steal-time record
     irqs_on();
 }
 
@@ -205,6 +206,15 @@ pub fn set_alarm(due: u64) {
 pub fn flush_local(address: u64) {
     // SAFETY: only drops a cached translation.
     unsafe { asm!("invlpg [{}]", in(reg) address) }
+}
+/// Has the host parked this CPU's thread? If so, ask KVM to flush it before it
+/// runs again. Either answer is final: KVM swaps the word as it resumes the CPU.
+pub fn parked(c: &Slot, mark: bool) -> bool {
+    let word = &c.steal.0[4];
+    match word.load(SeqCst) {
+        1 if mark => word.compare_exchange(1, 3, SeqCst, SeqCst).is_ok(),
+        state => state & 1 != 0,
+    }
 }
 pub fn flush_everywhere(_: u64) {}
 pub fn map_page(entry: &AtomicU64, frame: u64) {
