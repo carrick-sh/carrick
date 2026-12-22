@@ -9,6 +9,7 @@ use carrick_el1_abi::KernelFaultVenues;
 /// Physical crossings and ISA byte access for the shared native-write protocol.
 struct NativeWriteVenue<'a> {
     supply: Supply,
+    turn: Option<&'a mut carrick_sched_core::ForkIntentSlot>,
     task: &'a CurrentTask,
     address: UserVa,
     slot: SlotId,
@@ -56,6 +57,9 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
     type Cow = carrick_el1_linux::cow_resolver::X86CowResolver<'a, InitialWords>;
     type Error = NativeProcessError;
 
+    fn turn(&mut self) -> Option<&mut carrick_sched_core::ForkIntentSlot> {
+        self.turn.as_deref_mut()
+    }
     fn selection_venues(&mut self) -> SelectionVenues<'_, Self::Prepared, Self::Cow> {
         let residency = self.cow.residency;
         SelectionVenues {
@@ -109,7 +113,7 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
             let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
             let owner = carrick_sched_core::EditorHolder::from_slot(self.slot);
             let editor = access
-                .try_begin_edit(index, mm, owner)
+                .try_begin_edit_in_turn(index, mm, owner, self.turn.as_deref_mut())
                 .ok_or(VenueRefusal::EditorHeld)?;
             if !editor.publish_selection(|| {
                 slot.publish_fault_selection(window.operation.sequence.get(), window)
@@ -167,6 +171,7 @@ impl Service {
             address,
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
             UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
+            None,
         )
     }
 
@@ -176,6 +181,7 @@ impl Service {
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
         access: UserAccess<'_>,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
         // Reading the live root is a CPU fact, not owner contention.
         let live = carrick_el1::isa::x86::hardware_live_root()
@@ -207,6 +213,7 @@ impl Service {
             unsafe { carrick_el1::fault::X86PreparedResolver::under_editor(mm.mm.raw(), &words) };
         let mut venue = NativeWriteVenue {
             supply: access.supply(),
+            turn,
             task: self.task,
             address,
             slot: self.slot,

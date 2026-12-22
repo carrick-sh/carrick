@@ -1276,6 +1276,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         address: UserVa,
         len: carrick_guest_arch::GuestLen,
         access: UserAccess<'_>,
+        turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
         #[cfg(feature = "test-support")]
         let answer = if let UserAccess::Write(HeldWrite::Bytes(bytes), _) = access {
@@ -1286,7 +1287,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         } else {
             None
         };
-        let done = self.access_user_target(mm, address, len, access);
+        let done = self.access_user_target(mm, address, len, access, turn);
         #[cfg(feature = "test-support")]
         if let Some((bytes, rerun)) = answer {
             if done.is_ok() {
@@ -1650,6 +1651,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             address,
             carrick_guest_arch::GuestLen::new(bytes.len() as u64),
             UserAccess::Write(HeldWrite::Bytes(bytes), Supply::Refuses),
+            None,
         )
     }
     fn copy_signal_frame_bytes(

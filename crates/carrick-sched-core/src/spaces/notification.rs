@@ -916,6 +916,23 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceAccess<'a, C> {
         self.spaces
             .try_begin_edit_intending(index, key, owner, self.venue, slot)
     }
+    /// An ordinary probe, or with a `turn` a copy's
+    /// ([`super::AddressSpaces::try_begin_edit_for_copy`]).
+    pub fn try_begin_edit_in_turn(
+        self,
+        index: SpaceIndex,
+        key: u64,
+        owner: super::EditorHolder,
+        turn: Option<&mut super::ForkIntentSlot>,
+    ) -> Option<super::SpaceEditor<'a, C>> {
+        match turn {
+            Some(turn) => self
+                .spaces
+                .try_begin_edit_for_copy(index, key, owner, self.venue, turn)
+                .ok(),
+            None => self.try_begin_edit(index, key, owner),
+        }
+    }
     pub fn give_up_fork_intent(self, claim: super::ForkIntentClaim) {
         self.spaces.give_up_fork_intent(claim, self.venue);
     }

@@ -67,7 +67,7 @@ use carrick_el1_abi::ipc::fd::{Error as FdError, Fd, TableId};
 use carrick_el1_abi::ipc::pipe::WaitFor;
 use carrick_el1_abi::ipc::{
     BackingToken, IpcBacking, IpcCounterDeadline, IpcHandback, IpcObjectHandle, IpcOpKind,
-    IpcOpToken, IpcOperation, IpcUserVa, OfdPin, RawIpcObject, RawOfdPin,
+    IpcOpToken, IpcOperation, IpcUserVa, OfdPin, RawIpcObject, RawOfdPin, WriteProgress,
 };
 use carrick_guest_arch::{CounterTick, GuestLen, UserVa};
 use carrick_sched_core::object_wait::{ObjectStateSnapshot, ObjectWaitKey};
@@ -105,7 +105,9 @@ enum Wait {
 
 /// A woken, expired or re-entered wait: retire the operation (dropping its
 /// pin), then serve the call from its original registers with what is left
-/// of its wait.
+/// of its wait. A call that kept its turn at the editor goes on in its
+/// delivery first. Inlined in its one caller, whose frame both run beneath.
+#[inline(always)]
 pub(super) fn resume<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
@@ -121,15 +123,52 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
         op.deadline.get().map_or(Wait::Forever, Wait::Until)
     };
     let record = sched.zone().slot(sched.slot()).current();
-    finish(sched, token, &venue.region);
+    let delivered = if user.retains_copy_turn() {
+        resume_delivery(sched, frame, venue, user, token, op)
+    } else {
+        finish(sched, token, &venue.region);
+        None
+    };
     // A continuation keeps the accepted mask in the control slot, whether it
     // parked on readiness or on the owner's events-buffer supply. In
     // particular, lost readiness must re-park under that same snapshot.
-    let served = serve_with(sched, frame, venue, user, Some(wait), &mut false, interrupt);
+    let served = match delivered {
+        Some(served) => served,
+        None => serve_with(sched, frame, venue, user, Some(wait), &mut false, interrupt),
+    };
     let parked = record.is_some_and(|id| sched.zone().record(id).has_object_operation());
     if !parked || matches!(served, IpcServed::Forward | IpcServed::Handback) {
         user.disarm_wait_sigmask();
     }
+    served
+}
+
+/// Go on with the delivery whose turn at the editor the call kept across its
+/// park: the turn ends with the hold it is for. `None`: the delivery is over
+/// and reported nothing, so the call harvests again as any woken wait does.
+#[inline(never)]
+fn resume_delivery<E: IpcExecution, M: UserCopy>(
+    sched: &mut E,
+    frame: &mut E::Frame,
+    venue: &IpcVenue<'_>,
+    user: &mut M,
+    token: IpcOpToken,
+    mut op: IpcOperation,
+) -> Option<IpcServed> {
+    let layout = EventLayout::of(frame);
+    let object = IpcObjectHandle::from_raw(op.object);
+    let buf = op.buf.0;
+    let events = op.progress.remaining() as usize / layout.bytes();
+    let region = &venue.region;
+    let output = deliver(
+        sched, frame, region, object, &mut op, user, token, buf, events, layout,
+    );
+    let served = match output {
+        Output::Reported(Report::Events(events)) => Some(returned(frame, events as i64)),
+        Output::Reported(_) | Output::Rerun => None,
+        Output::Done(served) | Output::Retained(served) => return Some(served),
+    };
+    release_pin(sched, OfdPin::from_raw(op.pin), region);
     served
 }
 
@@ -198,11 +237,7 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
         }
         Some(u64::from_le_bytes(bytes))
     };
-    let layout = if frame.arm_scheduler() {
-        EventLayout::Aarch64
-    } else {
-        EventLayout::X8664
-    };
+    let layout = EventLayout::of(frame);
     let maxevents = i64::from(argument_word(frame, 2) as i32);
     if maxevents <= 0 || maxevents > i32::MAX as i64 / layout.bytes() as i64 {
         return returned(frame, linux::EINVAL);
@@ -300,6 +335,8 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
                 }
                 *armed = true;
             }
+            // What the delivery owes, for one that resumes in it.
+            op.progress = WriteProgress::new((events * layout.bytes()) as u64);
             let token = match admit_wait(sched, frame, venue, user, &op, armed, interrupt) {
                 Admitted::Operation(token) => token,
                 Admitted::Parked(served) => return served,
@@ -612,6 +649,13 @@ enum EventLayout {
 }
 
 impl EventLayout {
+    fn of(frame: &impl GuestDispatchFrame) -> Self {
+        if frame.arm_scheduler() {
+            Self::Aarch64
+        } else {
+            Self::X8664
+        }
+    }
     const fn bytes(self) -> usize {
         match self {
             Self::Aarch64 => EVENT_BYTES,
@@ -733,7 +777,9 @@ enum Output {
 /// buffer the owner faults is EFAULT. The items the direct copy could not
 /// deliver are queued again by then, and the call is retained as its
 /// `EpollWait` operation, so a suspended call resumes through [`resume`].
+/// Inlined in both its callers: the harvest runs beneath it.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn deliver<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
@@ -741,7 +787,7 @@ fn deliver<E: IpcExecution, M: UserCopy>(
     object: IpcObjectHandle,
     op: &mut IpcOperation,
     user: &mut M,
-    token: IpcOpToken,
+    mut token: IpcOpToken,
     buf: u64,
     events: usize,
     layout: EventLayout,
@@ -750,70 +796,74 @@ fn deliver<E: IpcExecution, M: UserCopy>(
         address: UserVa::new(buf),
         len: GuestLen::new((events * layout.bytes()) as u64),
     };
-    let mut reported = None;
-    let delivery = user.deliver_copyout(window, owned_token(token), &mut |_, held| {
-        reported = Some(report(
-            &*sched, region, object, op, held, buf, events, layout,
-        ));
-    });
-    let mut rerun = |sched: &mut E, token| {
-        if !retire(sched, region, token, op) {
-            invalid::<()>();
-        }
-    };
-    match delivery {
-        CopyoutDelivery::Delivered(operation) => {
-            let token = returned_token(operation);
-            match reported.unwrap_or_else(invalid) {
-                // The owner lent these pages writable and the copy still
-                // refused them: no contention explains that.
-                Report::CopyRefused(_) => {
-                    retain_native_operation(sched, token);
-                    invalid()
-                }
-                report => {
-                    rerun(sched, token);
-                    Output::Reported(report)
-                }
-            }
-        }
-        CopyoutDelivery::Fault(operation) => {
-            finish(sched, returned_token(operation), region);
-            Output::Done(returned(
-                frame,
-                carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
-            ))
-        }
-        CopyoutDelivery::Wait { operation, wait } => {
-            if wait.handle().mm().raw() != mm_key(sched.task()).0 {
+    loop {
+        let mut reported = None;
+        let delivery = user.deliver_copyout(window, owned_token(token), &mut |_, held| {
+            reported = Some(report(
+                &*sched, region, object, op, held, buf, events, layout,
+            ));
+        });
+        let mut rerun = |sched: &mut E, token| {
+            if !retire(sched, region, token, op) {
                 invalid::<()>();
             }
-            match park_result(sched.park_owner(frame, wait, operation)) {
-                Parked::Done(served) => Output::Retained(served),
-                Parked::Retry(token) => {
-                    rerun(sched, token);
+        };
+        return match delivery {
+            CopyoutDelivery::Delivered(operation) => {
+                let token = returned_token(operation);
+                match reported.unwrap_or_else(invalid) {
+                    // The owner lent these pages writable and the copy still
+                    // refused them: no contention explains that.
+                    Report::CopyRefused(_) => {
+                        retain_native_operation(sched, token);
+                        invalid()
+                    }
+                    report => {
+                        rerun(sched, token);
+                        Output::Reported(report)
+                    }
+                }
+            }
+            CopyoutDelivery::Fault(operation) => {
+                finish(sched, returned_token(operation), region);
+                Output::Done(returned(
+                    frame,
+                    carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
+                ))
+            }
+            CopyoutDelivery::Wait { operation, wait } => {
+                if wait.handle().mm().raw() != mm_key(sched.task()).0 {
+                    invalid::<()>();
+                }
+                match park_result(sched.park_owner(frame, wait, operation)) {
+                    Parked::Done(served) => Output::Retained(served),
+                    // Released before the park. The turn this write kept is this
+                    // delivery's, so nothing else runs first.
+                    Parked::Retry(again) => {
+                        token = again;
+                        continue;
+                    }
+                    Parked::Refused(_) => invalid(),
+                }
+            }
+            // Contention is not now: yield the same operation through its
+            // carrier-work owner; it resumes and harvests again.
+            CopyoutDelivery::Busy(operation) => match user.yield_owned_operation(operation) {
+                OwnedOperationYield::Ready(operation) => {
+                    rerun(sched, returned_token(operation));
                     Output::Rerun
                 }
-                Parked::Refused(_) => invalid(),
+                OwnedOperationYield::Suspended => Output::Retained(IpcServed::Idle),
+                OwnedOperationYield::Complete(result) => Output::Done(returned(frame, result)),
+                OwnedOperationYield::Unrouted(_) => invalid(),
+            },
+            CopyoutDelivery::Unrouted(operation) => {
+                // Stale or quarantined execution keeps terminal custody.
+                retain_native_operation(sched, returned_token(operation));
+                invalid()
             }
-        }
-        // Contention is not now: yield the same operation through its
-        // carrier-work owner; it resumes and harvests again.
-        CopyoutDelivery::Busy(operation) => match user.yield_owned_operation(operation) {
-            OwnedOperationYield::Ready(operation) => {
-                rerun(sched, returned_token(operation));
-                Output::Rerun
-            }
-            OwnedOperationYield::Suspended => Output::Retained(IpcServed::Idle),
-            OwnedOperationYield::Complete(result) => Output::Done(returned(frame, result)),
-            OwnedOperationYield::Unrouted(_) => invalid(),
-        },
-        CopyoutDelivery::Unrouted(operation) => {
-            // Stale or quarantined execution keeps terminal custody.
-            retain_native_operation(sched, returned_token(operation));
-            invalid()
-        }
-        CopyoutDelivery::Suspended => Output::Retained(IpcServed::Idle),
+            CopyoutDelivery::Suspended => Output::Retained(IpcServed::Idle),
+        };
     }
 }
 

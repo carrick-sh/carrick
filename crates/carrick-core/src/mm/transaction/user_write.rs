@@ -217,6 +217,12 @@ pub trait UserWriteVenue<Context: Copy + Send + Sync + zerocopy::FromZeros> {
     type Error;
 
     fn selection_venues(&mut self) -> SelectionVenues<'_, Self::Prepared, Self::Cow>;
+    /// The caller's turn at the editor, for a caller that keeps it across the
+    /// park a refusal leads to (#4374). The venue takes the editor for a
+    /// selection of its own in the same turn.
+    fn turn(&mut self) -> Option<&mut carrick_sched_core::ForkIntentSlot> {
+        None
+    }
     /// Settle the MM's copy-on-write completions with the carrier. The
     /// protocol calls it after every hold, whatever the hold did (#2716).
     fn settle_completions(&mut self, handle: El1MmHandle) -> Result<(), VenueRefusal<Self::Error>>;
@@ -363,8 +369,10 @@ impl<
         self.cross(handle, || venue.settle_completions(handle))
     }
 
-    /// One editor hold: make the continuation's next window writable, and
-    /// write it before the editor is released. A `step` left behind is what
+    /// One editor hold, which is one turn of a caller that has them: make the
+    /// continuation's next window writable, and write it before the editor is
+    /// released. A longer copy asks again for its next window, so a fork that
+    /// waits gets in between. A `step` left behind is what
     /// must happen first; nothing was written and the continuation did not
     /// move. It is the caller's, so no frame beneath a source holds a copy.
     #[inline(never)]
@@ -377,7 +385,11 @@ impl<
         venue: &mut V,
         step: &mut Option<TransferStep>,
     ) -> Result<(), UserWriteError<V::Error>> {
-        let editor = match self.editor_for(target.handle, u32::from(target.slot.raw())) {
+        let mut editor = match self.editor_for_write(
+            target.handle,
+            u32::from(target.slot.raw()),
+            venue.turn(),
+        ) {
             Err(MmError::Busy) => {
                 *step = Some(TransferStep::Suspended);
                 return Ok(());
@@ -394,7 +406,15 @@ impl<
             venue,
             step,
         )?;
-        if step.is_some() {
+        if let Some(step) = step {
+            // The supply is this turn's: a fork let in before it is used
+            // could make every hold need another. Nothing else is waited for
+            // with the editor reserved.
+            if let (TransferStep::CowSupply(_) | TransferStep::Supply(_), Some(turn)) =
+                (step, venue.turn())
+            {
+                editor.keep_copy_turn(turn);
+            }
             return Ok(());
         }
         let len = continuation.offset() - from;

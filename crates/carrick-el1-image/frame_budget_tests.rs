@@ -206,6 +206,7 @@ fn small_frames() -> Frames {
         "x::step_user_target::h0",
         "x::write_held::h0",
         "x::ipc::pass::h0",
+        "x::ipc::epoll::serve_with::h0",
         "x::ipc::epoll::report::h0",
         "x::ipc::epoll::copy_events::h0",
         "x::arm_signal::deliver_on_user_return::h0",

@@ -489,6 +489,14 @@ pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_
     ) -> carrick_core::mm::transaction::CopyoutDelivery {
         carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation)
     }
+    /// Whether this thread kept its turn at the editor across the park its
+    /// last delivery led to. Its call then goes on in that delivery
+    /// ([`Self::deliver_owned_copyout`]), or ends the turn first.
+    fn retains_copy_turn(&self) -> bool {
+        false
+    }
+    /// End a turn whose delivery will not run.
+    fn end_copy_turn(&mut self) {}
     /// Retain constructor custody with output; drop rolls it back on cancellation.
     fn complete_constructor_output(
         &mut self,

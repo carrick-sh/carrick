@@ -24,7 +24,7 @@ use carrick_el1_abi::Action;
 const _: () = assert!(core::mem::size_of::<carrick_sched_core::spaces::SpaceEntry>() == 384);
 const _: () = assert!(core::mem::align_of::<carrick_sched_core::spaces::SpaceEntry>() == 64);
 const _: () = assert!(carrick_sched_core::SPACE_ENTRY_ACTIVE_EDITOR_OFFSET == 48);
-const _: () = assert!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION == 1);
+const _: () = assert!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION == 2);
 const _: () = assert!(
     carrick_sched_core::EDITOR_HOLDER_SHIFT == 0 && carrick_sched_core::EDITOR_HOLDER_BITS == 16
 );

@@ -1458,7 +1458,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 Err(error) => return Err(error),
             };
-            return self.begin_service_inner(
+            let parked = self.begin_service_inner(
                 ServiceOperation::CarrierWork {
                     entry: OwnerEntry::Syscall,
                     demand: carrick_core_abi::service::CarrierDemand::Work,
@@ -1468,6 +1468,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ServicePayload::Copyout(output),
                 ServiceCompletion::Inline,
             );
+            // Nothing is retained to take the turn this write kept.
+            if parked.is_err() {
+                self.abandon_own_fork_intent();
+            }
+            return parked;
         }
         if let Some(effect) = output.effect.as_mut() {
             effect.commit().unwrap_or_else(|_| {
@@ -1917,7 +1922,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         let prepared = self
             .service
-            .access_owned(&mm, request.address, request.len, access);
+            .access_owned(&mm, request.address, request.len, access, None);
         let (operation, sequence, wait) = match prepared {
             Ok(()) => return Ok(LifecycleOutcome::Redispatch),
             Err(NativeProcessError::Fault) => {

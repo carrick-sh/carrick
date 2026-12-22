@@ -2031,12 +2031,15 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     /// service, a page with no frame yet answers
     /// [`NativeProcessError::SupplySelected`], whose fault the caller then
     /// runs ([`Self::copyout_fault`]). Nothing of a refused hold was copied.
+    /// A caller with a `turn` has the editor next once it is refused, and
+    /// owns what is left of that turn when this returns.
     fn access_owned(
         &mut self,
         _mm: &Self::Mm,
         _address: UserVa,
         _len: carrick_guest_arch::GuestLen,
         _access: carrick_core::mm::transaction::UserAccess<'_>,
+        _turn: Option<&mut carrick_sched_core::ForkIntentSlot>,
     ) -> Result<(), NativeProcessError> {
         Err(NativeProcessError::Unsupported)
     }
@@ -3570,8 +3573,9 @@ struct MemberWaitState<'a> {
     /// any user-return gate, as an exiting Linux thread never does, so its
     /// resumed retry reruns `exit` rather than a handler (#2974).
     raw_exit: bool,
-    /// Linear ownership of a fork intent currently published on this member's
-    /// parent space entry while the retained clone is parked (#3633).
+    /// Linear ownership of the intent this member has published on its MM's
+    /// space entry, while the clone (#3633) or the copy into its own memory
+    /// (#4374) that was refused the editor is parked.
     fork_intent: Option<carrick_sched_core::ForkIntentClaim>,
 }
 impl MemberWaitState<'_> {
@@ -4010,6 +4014,12 @@ impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
             self.pending.remove_member(record);
         }
         claim
+    }
+
+    fn retains_fork_intent(&self, record: &RecordRef) -> bool {
+        self.pending
+            .member(record)
+            .is_some_and(|state| state.fork_intent.is_some())
     }
 
     fn service_wait(&self, record: &RecordRef) -> Option<&service::PendingService<'a>> {
@@ -9338,18 +9348,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if !carrick_guest_arch::lower_half_range(request.address.raw(), request.len.raw()) {
             return Err(NativeProcessError::Fault);
         }
-        let mm = self
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(self.key)
-            .map_err(|_| NativeProcessError::Stale)?
-            .native()
-            .resources()
-            .mm
-            .clone();
-        self.service.access_owned(
+        // A preparation delivers nothing, so it has no turn to take.
+        let delivers = !matches!(write, carrick_core::mm::transaction::HeldWrite::Prepare);
+        let mut turn = carrick_sched_core::ForkIntentSlot::none();
+        let mm = self.owner_output_turn(&mut turn)?;
+        let written = self.service.access_owned(
             &mm,
             request.address,
             request.len,
@@ -9357,7 +9360,79 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 write,
                 carrick_core::mm::transaction::Supply::Selects,
             ),
-        )
+            delivers.then_some(&mut turn),
+        );
+        if turn.is_marked() {
+            self.settle_copy_turn(&mut turn, &written);
+        }
+        written
+    }
+    /// The calling process's MM, and this thread's turn at its editor: the
+    /// one a refused write kept across its park, or one not asked for yet.
+    /// In place: this frame is the caller's while an operation's own pass
+    /// runs beneath the write.
+    #[inline(never)]
+    fn owner_output_turn(
+        &mut self,
+        turn: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<M, NativeProcessError> {
+        let mut graph = self.runtime.graph.lock();
+        let mm = graph
+            .owner
+            .task(self.key)
+            .map_err(|_| NativeProcessError::Stale)?
+            .native()
+            .resources()
+            .mm
+            .clone();
+        let retained = graph.take_fork_intent(&self.record);
+        *turn =
+            carrick_sched_core::ForkIntentSlot::from_zone(self.source.zone, self.record, retained);
+        Ok(mm)
+    }
+    /// Hand a delivery that selected a missing page to the fault service. Out
+    /// of line: the delivery's own frame lies beneath an operation's pass.
+    #[inline(never)]
+    fn suspend_selected_copyout(
+        &mut self,
+        address: UserVa,
+        operation: carrick_sched_core::object_wait::OperationToken,
+        reply: FallibleBox<carrick_el1_abi::PortalGrantSlot>,
+    ) -> carrick_core::mm::transaction::CopyoutDelivery {
+        use carrick_core::mm::transaction::CopyoutDelivery;
+        let Some((fault, sequence)) = self.service.copyout_fault(address) else {
+            return CopyoutDelivery::Unrouted(operation);
+        };
+        self.suspend_adapter_operation(
+            operation,
+            carrick_core_abi::service::ServiceOperation::Fault(fault),
+            Some(sequence),
+            Some(reply.zeroed()),
+        );
+        CopyoutDelivery::Suspended
+    }
+    /// What a write left of its turn. A write that waits for the editor or
+    /// the gate keeps it, and it is stored before the thread parks so that a
+    /// concurrent cancel or group exit finds it. Any other end gives it up:
+    /// what it then waits for may need an ordinary editor of this MM.
+    #[inline(never)]
+    fn settle_copy_turn(
+        &mut self,
+        turn: &mut carrick_sched_core::ForkIntentSlot,
+        written: &Result<(), NativeProcessError>,
+    ) {
+        use super::native_fork_refusal::{ForkIntentPolicy, fork_intent_policy};
+        let Some(claim) = turn.take_claim() else {
+            return;
+        };
+        match written {
+            Err(error) if fork_intent_policy(error) == ForkIntentPolicy::Keep => self
+                .runtime
+                .graph
+                .lock()
+                .store_fork_intent(self.record, claim),
+            _ => self.abandon_fork_intent(claim),
+        }
     }
     fn copy_owner_frame(
         &mut self,
@@ -14774,6 +14849,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         // event a contended rerun could wait on. Exhaustion here is the
         // copy's own, answered as its preparation's is below.
         let Ok(reply) = FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve() else {
+            self.abandon_own_fork_intent();
             return CopyoutDelivery::Unrouted(operation);
         };
         let delivered = self.write_owner_output(
@@ -14794,16 +14870,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
                 return CopyoutDelivery::Unrouted(operation);
             }
         }
-        let Some((fault, sequence)) = self.service.copyout_fault(request.address) else {
-            return CopyoutDelivery::Unrouted(operation);
-        };
-        self.suspend_adapter_operation(
-            operation,
-            carrick_core_abi::service::ServiceOperation::Fault(fault),
-            Some(sequence),
-            Some(reply.zeroed()),
-        );
-        CopyoutDelivery::Suspended
+        self.suspend_selected_copyout(request.address, operation, reply)
+    }
+    fn retains_copy_turn(&self) -> bool {
+        self.runtime.graph.lock().retains_fork_intent(&self.record)
+    }
+    fn end_copy_turn(&mut self) {
+        self.abandon_own_fork_intent();
     }
     fn yield_owned_operation(
         &mut self,

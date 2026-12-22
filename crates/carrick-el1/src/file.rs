@@ -634,6 +634,15 @@ pub trait UserCopy {
     ) -> carrick_core::mm::transaction::CopyoutDelivery {
         carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation)
     }
+    /// Whether the caller's last delivery parked with its turn at the memory
+    /// editor kept. The woken operation goes on in that delivery, which
+    /// spends the turn, or ends the turn first: the direct copy it would try
+    /// otherwise knows nothing of one.
+    fn retains_copy_turn(&self) -> bool {
+        false
+    }
+    /// End a turn whose delivery will not run.
+    fn end_copy_turn(&mut self) {}
 
     /// Consume a typed owner refusal from the last output attempt. No byte
     /// from the refused piece was committed; the operation must retain custody.

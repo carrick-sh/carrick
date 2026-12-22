@@ -351,6 +351,16 @@ impl<U: UserCopy, C: carrick_core_abi::EntryContext> UserCopy for OwnerCopy<'_, 
             None => carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation),
         }
     }
+    fn retains_copy_turn(&self) -> bool {
+        self.owner
+            .as_deref()
+            .is_some_and(|owner| owner.retains_copy_turn())
+    }
+    fn end_copy_turn(&mut self) {
+        if let Some(owner) = self.owner.as_deref_mut() {
+            owner.end_copy_turn();
+        }
+    }
     fn interrupt_pending_wait(&mut self) -> bool {
         self.owner
             .as_deref_mut()
