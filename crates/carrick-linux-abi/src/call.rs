@@ -1,4 +1,4 @@
-//! Linux system call numbers and return encoding.
+//! Linux system call numbers, user-space bounds, write count limit and return encoding.
 
 use crate::Errno;
 
@@ -10,21 +10,24 @@ pub enum Call {
     Unknown(u32),
 }
 
-/// System call numbers and machine identifier for x86-64 Linux.
+/// System call numbers, ELF machine and user-space bound for x86-64 Linux.
 pub mod x86_64 {
     use super::Call;
 
     pub const ELF_MACHINE: u32 = 62;
     pub const SYS_WRITE: u32 = 1;
     pub const SYS_EXIT_GROUP: u32 = 231;
+    /// Highest address accepted by zero-length `write` on Linux x86-64 (one page below `2^47`):
+    /// `edges` observed `write(1, 0x7fff_ffff_f000, 0) == 0` and
+    /// `write(1, 0x7fff_ffff_ffff, 0) == -EFAULT` on Linux 6.12.115.
+    pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 
     /// Converts `rax` into a [`Call`] using its low 32 bits.
     ///
     /// Verified on Linux 6.12.115 (x86-64): `rax = 1 | (1 << 32)` and `1 | (1 << 63)` both execute
-    /// `write` and return `1`, while `1 | (1 << 31)` returns `-ENOSYS`.
+    /// `write`, while `1 | (1 << 31)` returns `-ENOSYS`.
     pub const fn call(number: u64) -> Call {
-        let [b0, b1, b2, b3, ..] = number.to_le_bytes();
-        let low = u32::from_le_bytes([b0, b1, b2, b3]);
+        let low = (number & 0xffff_ffff) as u32;
         match low {
             SYS_WRITE => Call::Write,
             SYS_EXIT_GROUP => Call::ExitGroup,
@@ -33,20 +36,23 @@ pub mod x86_64 {
     }
 }
 
-/// System call numbers and machine identifier for AArch64 Linux.
+/// System call numbers, ELF machine and user-space bound for AArch64 Linux.
 pub mod aarch64 {
     use super::Call;
 
     pub const ELF_MACHINE: u32 = 183;
     pub const SYS_WRITE: u32 = 64;
     pub const SYS_EXIT_GROUP: u32 = 94;
+    /// End of user space (`2^48`) on Linux arm64: `edges` observed `write(1, 1 << 48, 0) == 0`
+    /// and `write(1, 1 << 49, 0) == -EFAULT` on Linux 7.0.0-1020-azure (`ubuntu-24.04-arm`).
+    pub const USER_END: u64 = 0x0001_0000_0000_0000;
 
     /// Converts `x8` into a [`Call`] using its low 32 bits.
     ///
-    /// To be verified against real Linux on `ubuntu-24.04-arm` in 1.6a (`edges`).
+    /// Verified on real Linux (`ubuntu-24.04-arm`, `native-arm64`): `x8 = 64 | (1 << 32)` executes
+    /// `write`, while `64 | (1 << 31)` returns `-ENOSYS`.
     pub const fn call(number: u64) -> Call {
-        let [b0, b1, b2, b3, ..] = number.to_le_bytes();
-        let low = u32::from_le_bytes([b0, b1, b2, b3]);
+        let low = (number & 0xffff_ffff) as u32;
         match low {
             SYS_WRITE => Call::Write,
             SYS_EXIT_GROUP => Call::ExitGroup,
@@ -55,12 +61,69 @@ pub mod aarch64 {
     }
 }
 
+/// A byte count for one `write` call, bounded at Linux's `0x7fff_f000` limit so a success can
+/// never collide with a negated [`Errno`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WriteCount(u32);
+
+impl WriteCount {
+    pub const MAX: usize = 0x7fff_f000;
+
+    /// Returns `None` if `count` exceeds [`Self::MAX`].
+    pub const fn new(count: usize) -> Option<WriteCount> {
+        if count <= Self::MAX {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded to 0..=0x7fff_f000 above"
+            )]
+            Some(WriteCount(count as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Caps `count` at [`Self::MAX`], matching Linux `write`.
+    pub const fn capped(count: usize) -> WriteCount {
+        if count > Self::MAX {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Self::MAX is 0x7fff_f000, which fits in u32"
+            )]
+            WriteCount(Self::MAX as u32)
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded to <= 0x7fff_f000 above"
+            )]
+            WriteCount(count as u32)
+        }
+    }
+
+    pub const fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// The return value of a Linux system call.
+///
+/// Cannot be constructed directly:
+/// ```compile_fail,E0423
+/// let _ = carrick_linux_abi::Answer(0);
+/// ```
+///
+/// Cannot be constructed from an unbounded `usize`:
+/// ```compile_fail,E0277
+/// let _ = carrick_linux_abi::Answer::from(usize::MAX);
+/// ```
 ///
 /// The only minus sign in this crate is inside [`Answer::register`] (NUMBER).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Ok(usize),
+pub struct Answer(AnswerInner);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerInner {
+    Ok(WriteCount),
     Err(Errno),
 }
 
@@ -68,29 +131,28 @@ impl Answer {
     /// Encodes the answer for the syscall return register (`rax` on x86-64, `x0` on arm64).
     /// Errors are negated (`-errno`).
     pub const fn register(self) -> u64 {
-        const _: () = assert!(size_of::<usize>() == size_of::<u64>());
-        match self {
-            Answer::Ok(n) => n as u64,
-            Answer::Err(errno) => {
+        match self.0 {
+            AnswerInner::Ok(count) => count.get() as u64,
+            AnswerInner::Err(errno) => {
                 #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "Errno codes are small positive u16 values, so negation cannot overflow i64"
+                    clippy::cast_sign_loss,
+                    reason = "two's-complement encoding of -errno for the Linux syscall register"
                 )]
-                let neg = -(errno.code() as i64);
-                u64::from_ne_bytes(neg.to_ne_bytes())
+                let raw = (-(errno.code() as i64)) as u64;
+                raw
             }
         }
     }
 }
 
-impl From<usize> for Answer {
-    fn from(n: usize) -> Self {
-        Answer::Ok(n)
+impl From<WriteCount> for Answer {
+    fn from(count: WriteCount) -> Self {
+        Answer(AnswerInner::Ok(count))
     }
 }
 
 impl From<Errno> for Answer {
     fn from(e: Errno) -> Self {
-        Answer::Err(e)
+        Answer(AnswerInner::Err(e))
     }
 }

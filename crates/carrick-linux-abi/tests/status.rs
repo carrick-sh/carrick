@@ -3,27 +3,15 @@ use carrick_wire::{End, How};
 
 #[test]
 fn an_end_becomes_the_right_status() {
-    assert_eq!(
-        Status::try_from(End {
+    for code in [0u32, 7, 255] {
+        let end = End {
             how: How::Exited,
-            code: 0
-        }),
-        Ok(Status::Exited(ExitCode::new(0).unwrap()))
-    );
-    assert_eq!(
-        Status::try_from(End {
-            how: How::Exited,
-            code: 7
-        }),
-        Ok(Status::Exited(ExitCode::new(7).unwrap()))
-    );
-    assert_eq!(
-        Status::try_from(End {
-            how: How::Exited,
-            code: 255
-        }),
-        Ok(Status::Exited(ExitCode::new(255).unwrap()))
-    );
+            code,
+        };
+        let status = Status::Exited(ExitCode::new(code).unwrap());
+        assert_eq!(Status::try_from(end), Ok(status));
+        assert_eq!(End::from(status), end);
+    }
     assert_eq!(
         Status::try_from(End {
             how: How::Exited,
@@ -39,13 +27,15 @@ fn an_end_becomes_the_right_status() {
         }),
         Ok(Status::Signalled(Signal::SIGSEGV))
     );
+    let bus = End {
+        how: How::Faulted,
+        code: 7,
+    };
     assert_eq!(
-        Status::try_from(End {
-            how: How::Faulted,
-            code: 7
-        }),
+        Status::try_from(bus),
         Ok(Status::Signalled(Signal::new(7).unwrap()))
     );
+    assert_eq!(End::from(Status::Signalled(Signal::new(7).unwrap())), bus);
     assert_eq!(
         Status::try_from(End {
             how: How::Faulted,
@@ -54,19 +44,24 @@ fn an_end_becomes_the_right_status() {
         Err(BadEnd::SignalOutOfRange(65))
     );
 
+    let killed = End {
+        how: How::Killed,
+        code: 0,
+    };
     assert_eq!(
-        Status::try_from(End {
-            how: How::Killed,
-            code: 0
-        }),
+        Status::try_from(killed),
         Ok(Status::Signalled(Signal::SIGKILL))
     );
+    assert_eq!(End::from(Status::Signalled(Signal::SIGKILL)), killed);
     assert_eq!(
         Status::try_from(End {
             how: How::Killed,
             code: 15
         }),
-        Ok(Status::Signalled(Signal::new(15).unwrap()))
+        Err(BadEnd::UnexpectedCode {
+            how: How::Killed,
+            code: 15
+        })
     );
     assert_eq!(
         Status::try_from(End {

@@ -1,17 +1,61 @@
-//! Checks every Linux constant in `carrick-linux-abi` against the `libc` crate on real Linux.
+//! Checks every Linux constant in `carrick-linux-abi` against the `libc` crate and real Linux.
 //!
 //! Run on x86-64 in `checks` and on arm64 in `native-arm64`.
+
+use carrick_linux_abi::{Answer, Call, WriteCount, aarch64, x86_64};
+
+/// Verifies both CPUs' syscall decoders handle bits 31, 32 and 63 regardless of host architecture.
+#[test]
+fn both_cpus_decode_the_low_32_bits() {
+    for (call, write, exit_group) in [
+        (
+            x86_64::call as fn(u64) -> Call,
+            x86_64::SYS_WRITE,
+            x86_64::SYS_EXIT_GROUP,
+        ),
+        (aarch64::call, aarch64::SYS_WRITE, aarch64::SYS_EXIT_GROUP),
+    ] {
+        assert_eq!(call(u64::from(write)), Call::Write);
+        assert_eq!(call(u64::from(exit_group)), Call::ExitGroup);
+        for bit in [32, 63] {
+            assert_eq!(call(u64::from(write) | (1 << bit)), Call::Write);
+            assert_eq!(call(u64::from(exit_group) | (1 << bit)), Call::ExitGroup);
+        }
+        assert_eq!(
+            call(u64::from(write) | (1 << 31)),
+            Call::Unknown(write | (1 << 31))
+        );
+    }
+
+    assert_eq!(WriteCount::MAX, 0x7fff_f000);
+    assert_eq!(
+        WriteCount::new(WriteCount::MAX).map(WriteCount::get),
+        Some(0x7fff_f000)
+    );
+    assert_eq!(WriteCount::new(WriteCount::MAX + 1), None);
+    assert_eq!(WriteCount::capped(usize::MAX).get(), 0x7fff_f000);
+    assert_eq!(
+        Answer::from(WriteCount::capped(usize::MAX)).register(),
+        0x7fff_f000
+    );
+}
 
 #[cfg(target_os = "linux")]
 #[test]
 fn every_number_is_linuxs() {
-    use carrick_linux_abi::{Answer, Call, Errno, Fd, Signal, aarch64, x86_64};
+    use carrick_linux_abi::{Errno, Fd, Signal};
 
-    assert_eq!(i32::from(Errno::EIO.code()), libc::EIO);
-    assert_eq!(i32::from(Errno::EBADF.code()), libc::EBADF);
-    assert_eq!(i32::from(Errno::EFAULT.code()), libc::EFAULT);
-    assert_eq!(i32::from(Errno::EPIPE.code()), libc::EPIPE);
-    assert_eq!(i32::from(Errno::ENOSYS.code()), libc::ENOSYS);
+    for (errno, want) in [
+        (Errno::EIO, libc::EIO),
+        (Errno::EBADF, libc::EBADF),
+        (Errno::EFAULT, libc::EFAULT),
+        (Errno::EPIPE, libc::EPIPE),
+        (Errno::ENOSYS, libc::ENOSYS),
+    ] {
+        assert_eq!(Answer::from(errno).register(), (-i64::from(want)) as u64);
+    }
+    assert_eq!(Answer::from(WriteCount::capped(0)).register(), 0);
+    assert_eq!(Answer::from(WriteCount::capped(7)).register(), 7);
 
     assert_eq!(i32::from(Signal::SIGKILL.get()), libc::SIGKILL);
     assert_eq!(i32::from(Signal::SIGSEGV.get()), libc::SIGSEGV);
@@ -29,26 +73,15 @@ fn every_number_is_linuxs() {
         u32::try_from(libc::STDERR_FILENO).unwrap()
     );
 
-    for errno in [
-        Errno::EIO,
-        Errno::EBADF,
-        Errno::EFAULT,
-        Errno::EPIPE,
-        Errno::ENOSYS,
-    ] {
-        let want = (-i64::from(errno.code())) as u64;
-        assert_eq!(Answer::from(errno).register(), want);
-    }
-    assert_eq!(Answer::from(0usize).register(), 0);
-    assert_eq!(Answer::from(7usize).register(), 7);
-
     // SAFETY: zero-initialized utsname is valid and filled by uname(2).
     let mut uts: libc::utsname = unsafe { core::mem::zeroed() };
     // SAFETY: valid mutable pointer to utsname.
     assert_eq!(unsafe { libc::uname(&mut uts) }, 0);
+    // SAFETY: uname(2) NUL-terminates release and machine.
     let release = unsafe { core::ffi::CStr::from_ptr(uts.release.as_ptr()) }
         .to_string_lossy()
         .into_owned();
+    // SAFETY: uname(2) NUL-terminates release and machine.
     let machine = unsafe { core::ffi::CStr::from_ptr(uts.machine.as_ptr()) }
         .to_string_lossy()
         .into_owned();
@@ -58,14 +91,6 @@ fn every_number_is_linuxs() {
     {
         assert_eq!(i64::from(x86_64::SYS_WRITE), libc::SYS_write);
         assert_eq!(i64::from(x86_64::SYS_EXIT_GROUP), libc::SYS_exit_group);
-        assert_eq!(x86_64::call(u64::from(x86_64::SYS_WRITE)), Call::Write);
-        assert_eq!(
-            x86_64::call(u64::from(x86_64::SYS_EXIT_GROUP)),
-            Call::ExitGroup
-        );
-        // Probe raw syscall instruction width on this real Linux x86-64 kernel.
-        // Observed on 6.12.115+deb13.1-cloud-amd64: bit 32 and bit 63 execute SYS_write;
-        // bit 31 returns -ENOSYS.
         let byte = b"";
         let raw_syscall = |nr: u64, fd: u64| -> i64 {
             let ret: i64;
@@ -85,34 +110,22 @@ fn every_number_is_linuxs() {
             ret
         };
         let high32 = raw_syscall(u64::from(x86_64::SYS_WRITE) | (1u64 << 32), 1);
+        let high63 = raw_syscall(u64::from(x86_64::SYS_WRITE) | (1u64 << 63), 1);
         let bit31 = raw_syscall(u64::from(x86_64::SYS_WRITE) | (1u64 << 31), 1);
         let fd_high32 = raw_syscall(u64::from(x86_64::SYS_WRITE), 1 | (1u64 << 32));
         eprintln!(
-            "x86_64 raw syscall: nr|(1<<32)={high32} nr|(1<<31)={bit31} fd|(1<<32)={fd_high32}"
+            "x86_64 raw syscall: nr|(1<<32)={high32} nr|(1<<63)={high63} nr|(1<<31)={bit31} fd|(1<<32)={fd_high32}"
         );
         assert_eq!(high32, 0);
+        assert_eq!(high63, 0);
         assert_eq!(bit31, -i64::from(libc::ENOSYS));
         assert_eq!(fd_high32, 0);
-        assert_eq!(
-            x86_64::call(u64::from(x86_64::SYS_WRITE) | (1u64 << 32)),
-            Call::Write
-        );
-        assert_eq!(
-            x86_64::call(u64::from(x86_64::SYS_WRITE) | (1u64 << 31)),
-            Call::Unknown(x86_64::SYS_WRITE | (1u32 << 31))
-        );
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         assert_eq!(i64::from(aarch64::SYS_WRITE), libc::SYS_write);
         assert_eq!(i64::from(aarch64::SYS_EXIT_GROUP), libc::SYS_exit_group);
-        assert_eq!(aarch64::call(u64::from(aarch64::SYS_WRITE)), Call::Write);
-        assert_eq!(
-            aarch64::call(u64::from(aarch64::SYS_EXIT_GROUP)),
-            Call::ExitGroup
-        );
-        // Probe raw svc #0 syscall width on this real Linux arm64 kernel.
         let byte = b"";
         let raw_syscall = |nr: u64, fd: u64| -> i64 {
             let ret: i64;
@@ -130,14 +143,16 @@ fn every_number_is_linuxs() {
             ret
         };
         let high32 = raw_syscall(u64::from(aarch64::SYS_WRITE) | (1u64 << 32), 1);
+        let high63 = raw_syscall(u64::from(aarch64::SYS_WRITE) | (1u64 << 63), 1);
         let bit31 = raw_syscall(u64::from(aarch64::SYS_WRITE) | (1u64 << 31), 1);
         let fd_high32 = raw_syscall(u64::from(aarch64::SYS_WRITE), 1 | (1u64 << 32));
         eprintln!(
-            "aarch64 raw syscall: nr|(1<<32)={high32} nr|(1<<31)={bit31} fd|(1<<32)={fd_high32}"
+            "aarch64 raw syscall: nr|(1<<32)={high32} nr|(1<<63)={high63} nr|(1<<31)={bit31} fd|(1<<32)={fd_high32}"
         );
-        assert_eq!(high32, 0, "arm64 kernel did not ignore bit 32 of x8");
+        assert_eq!(high32, 0);
+        assert_eq!(high63, 0);
         assert_eq!(bit31, -i64::from(libc::ENOSYS));
-        assert_eq!(fd_high32, 0, "arm64 kernel did not ignore bit 32 of fd");
+        assert_eq!(fd_high32, 0);
     }
 
     assert_eq!(Fd::new(0), Some(Fd::STDIN));
@@ -146,6 +161,41 @@ fn every_number_is_linuxs() {
     assert_eq!(Fd::new(0x8000_0000), None);
     assert_eq!(Fd::new(u32::MAX as u64), None);
     assert_eq!(Fd::new(u64::MAX), None);
+
+    // Verify Linux exit_group keeps only the low 8 bits on both x86-64 and arm64.
+    for (raw, want) in [(263u64, 7), (7u64 | (1u64 << 32), 7), (u64::MAX, 255)] {
+        // SAFETY: fork in a single-threaded test child that immediately calls exit_group.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: invoking raw exit_group(raw) in the forked child.
+            unsafe {
+                core::arch::asm!(
+                    "syscall",
+                    in("rax") u64::from(x86_64::SYS_EXIT_GROUP),
+                    in("rdi") raw,
+                    options(noreturn, nostack),
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: invoking raw exit_group(raw) in the forked child.
+            unsafe {
+                core::arch::asm!(
+                    "svc #0",
+                    in("x8") u64::from(aarch64::SYS_EXIT_GROUP),
+                    in("x0") raw,
+                    options(noreturn, nostack),
+                );
+            }
+        }
+        let mut wstatus: libc::c_int = 0;
+        // SAFETY: waiting on the forked child pid with a valid mutable status slot.
+        let waited = unsafe { libc::waitpid(pid, &mut wstatus, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(wstatus));
+        assert_eq!(libc::WEXITSTATUS(wstatus), want);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

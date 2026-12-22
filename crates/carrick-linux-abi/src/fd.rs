@@ -14,8 +14,7 @@ impl Fd {
     ///
     /// Linux reads the low 32 bits as a signed C `int`; negative values return `None`.
     pub const fn new(raw: u64) -> Option<Fd> {
-        let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
-        let low = u32::from_le_bytes([b0, b1, b2, b3]);
+        let low = (raw & 0xffff_ffff) as u32;
         if low > i32::MAX as u32 {
             return None;
         }
