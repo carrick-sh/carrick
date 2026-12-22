@@ -22403,34 +22403,6 @@
     },
     {
       "family": "host_backing",
-      "operation": "std::fs::remove_dir",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_dir",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_dir",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_dir",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
       "operation": "std::fs::remove_file",
       "owner": "carrick_image::entries::ImageStore::gc_blobs",
       "lane": "freebsd_cli",
@@ -22454,34 +22426,6 @@
       "family": "host_backing",
       "operation": "std::fs::remove_file",
       "owner": "carrick_image::entries::ImageStore::gc_blobs",
-      "lane": "netbsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "freebsd_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "linux_cli",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
-      "lane": "macos_cli_default",
-      "ceiling": 1
-    },
-    {
-      "family": "host_backing",
-      "operation": "std::fs::remove_file",
-      "owner": "carrick_image::entries::ImageStore::remove_broken_entry",
       "lane": "netbsd_cli",
       "ceiling": 1
     },
@@ -36567,6 +36511,90 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
       "lane": "netbsd_runtime",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::openat",
+      "owner": "carrick_image::held_dir::HeldDir::open",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::openat",
+      "owner": "carrick_image::held_dir::HeldDir::open",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::openat",
+      "owner": "carrick_image::held_dir::HeldDir::open",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::openat",
+      "owner": "carrick_image::held_dir::HeldDir::open",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::statat",
+      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::statat",
+      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::statat",
+      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::statat",
+      "owner": "carrick_image::held_dir::HeldDir::is_link",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::unlinkat",
+      "owner": "carrick_image::held_dir::HeldDir::unlink",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::unlinkat",
+      "owner": "carrick_image::held_dir::HeldDir::unlink",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::unlinkat",
+      "owner": "carrick_image::held_dir::HeldDir::unlink",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_backing",
+      "operation": "rustix::fs::unlinkat",
+      "owner": "carrick_image::held_dir::HeldDir::unlink",
+      "lane": "netbsd_cli",
       "ceiling": 1
     }
   ]
