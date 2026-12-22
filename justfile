@@ -924,8 +924,8 @@ _kvm-host recipe:
 # missing device or fixture fails instead. Run by `just accept --profile
 # kvm` and the KVM job in kernel-runtime.yml (merge queue).
 # CARRICK_KVM_COUNTER_TESTS=0 leaves out `_kvm_counter_tests`, and says so: only
-# for a host with no instruction counter, in a workflow where another job runs
-# `just test-kvm-counter`.
+# for a host with no instruction counter. The Willow KVM lane
+# (kernel-runtime.yml) runs the whole set on every landing.
 [positional-arguments]
 test-kvm *ARGS: (_kvm-host "test-kvm")
     #!/usr/bin/env bash

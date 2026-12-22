@@ -248,6 +248,12 @@ else
   runuser -u runner -- /tmp/rustup-init -y --profile minimal --default-toolchain "$channel"
   runuser -u runner -- bash -c 'cd /home/runner; . "$HOME/.cargo/env"; rustup show; rustup target add x86_64-unknown-none; rustc --version; cargo --version'
 fi
+if [[ $(cat profile) == kvm ]]; then
+  # The KVM lane counts its own user-mode instructions (#3642, #4336). Debian
+  # defaults this to 3, which refuses that; 2 still refuses kernel profiling.
+  printf '%s\n' 'kernel.perf_event_paranoid = 2' > /etc/sysctl.d/60-carrick-perf.conf
+  /usr/sbin/sysctl -p /etc/sysctl.d/60-carrick-perf.conf
+fi
 systemctl enable --now qemu-guest-agent
 # Guest-only firewall: permit replies to the controller's SSH connection and
 # DHCP/DNS, but deny job-initiated connections to management/private networks.

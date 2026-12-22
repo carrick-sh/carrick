@@ -2097,6 +2097,25 @@ fn x86_kvm_closure_gates_pr_surfaces_and_ci_ok_refuses_failures() {
         }),
         "x86-kvm-tests must invoke `just test-kvm`"
     );
+    // The hosted runner has no instruction counter (#4336), so it leaves out
+    // the counting tests by name. The Willow lane must never do the same.
+    let hosted_lane = kvm_steps
+        .iter()
+        .find(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("just test-kvm"))
+        })
+        .unwrap();
+    assert_eq!(
+        hosted_lane["env"]["CARRICK_KVM_COUNTER_TESTS"].as_str(),
+        Some("0")
+    );
+    assert!(
+        !include_str!("../../../.github/workflows/kernel-runtime.yml")
+            .contains("CARRICK_KVM_COUNTER_TESTS"),
+        "the Willow KVM lane is the only one that counts instructions"
+    );
     let ci_ok_needs = jobs["ci-ok"]["needs"].as_vec().unwrap();
     assert!(
         ci_ok_needs
