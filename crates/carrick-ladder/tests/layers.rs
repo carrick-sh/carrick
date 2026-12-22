@@ -32,7 +32,7 @@ const TABLE: &[Row] = &[
     ("carrick-cpu-arm64", &["carrick-arch", "carrick-wire"], NONE),
     ("carrick-files", CORE, NONE),
     ("carrick-net", CORE, NONE),
-    ("carrick-linux-abi", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
+    ("carrick-linux-abi", &["carrick-wire", "carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-guest-linux", &["carrick-linux-abi", "carrick-net", "carrick-files", "carrick-cpu-x86",
         "carrick-cpu-arm64", "carrick-kernel", "carrick-mem", "carrick-sync", "carrick-arch",
         "carrick-wire"], NONE),

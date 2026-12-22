@@ -78,6 +78,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-linux-abi"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-wire",
+ "libc",
+]
+
+[[package]]
 name = "carrick-machine"
 version = "0.0.0"
 dependencies = [
