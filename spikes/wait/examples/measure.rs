@@ -1,5 +1,5 @@
 //! What a hand-over costs, against `std`. Run it on a quiet machine. About a minute.
-//! `measure lock` runs only the lock table, and `measure rest` everything else.
+//! `measure lock` runs only the tables whose name contains "lock".
 //! Every figure is the median of `REPS` runs, and the runs of one group are interleaved.
 #[path = "../tests/support/os.rs"]
 mod os;
@@ -224,6 +224,9 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 /// Interleave the configurations, and print the median and the range of each.
 fn table(what: &str, unit: &str, runs: &[(&str, &dyn Fn() -> f64)]) {
+    if !what.contains(&std::env::args().nth(1).unwrap_or_default()) {
+        return;
+    }
     let mut v = vec![Vec::new(); runs.len()];
     for _ in 0..REPS {
         runs.iter().zip(&mut v).for_each(|((_, f), v)| v.push(f()))
@@ -270,9 +273,8 @@ fn locks() {
 }
 fn main() {
     let start = Instant::now();
-    let what = std::env::args().nth(1).unwrap_or_default();
-    if what != "rest" { locks() }
-    if what != "lock" { rest() }
+    locks();
+    rest();
     println!("took {:.0?}", start.elapsed())
 }
 fn rest() {
