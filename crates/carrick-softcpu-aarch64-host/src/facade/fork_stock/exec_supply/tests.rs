@@ -1580,6 +1580,44 @@ fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
     ));
 }
 
+/// #4258: a descendant's host-file call is served while the address space it
+/// runs in is live. A fork child's keeps its byte sources in the stock. The
+/// run root's, which a `vfork` child borrows, keeps none there and is live
+/// only under the identity it was registered with.
+#[test]
+fn a_descendants_host_sources_are_its_live_address_spaces() {
+    let c = ExecCarrier::new();
+    let root = |incarnation: u64| {
+        // SAFETY: this fixture owns the carrier and names its initial MM.
+        unsafe {
+            El1MmHandle::from_admitted_owner(
+                c.stage2.core.carrier().raw(),
+                ReservationMm::new(PARENT_MM).unwrap(),
+                NonZeroU64::new(incarnation).unwrap(),
+            )
+        }
+    };
+    let sources = |owner| {
+        let mut calls = 0;
+        let live = c.stock.with_live_sources(owner, &mut |_| calls += 1);
+        (live.is_some(), calls)
+    };
+    assert_eq!(sources(root(1)), (false, 0), "no root is registered yet");
+    c.stock
+        .register_root(
+            root(1),
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                TTBR0 & carrick_aarch64::fork_crossing::AARCH64_ROOT_ADDRESS_MASK,
+            ))
+            .unwrap(),
+            carrick_guest_arch::ContextGeneration::new(NonZeroU64::MIN),
+        )
+        .unwrap();
+    assert_eq!(sources(root(1)), (true, 0), "the borrowed root's");
+    assert_eq!(sources(root(2)), (false, 0), "a stale incarnation");
+    assert_eq!(sources(c.child_owner), (true, 1), "the child's own");
+}
+
 #[test]
 fn soft_exec_successor_isolates_identity_page_and_preserves_stage1_alias_after_seal() {
     let mut c = ExecCarrier::new();
