@@ -280,8 +280,7 @@ pub(crate) fn load_native_x86_exec(
     origin: carrick_core_abi::service::ServiceOrigin,
     payload: &[u8],
 ) -> Result<carrick_x86_cpl0_host::cpl0_boot::exec_service::NativeExecLoad, LinuxErrno> {
-    let dispatcher = dispatcher
-        .lock()
+    let dispatcher = crate::lockstat::lock(dispatcher, crate::lockstat::EXEC_LOAD)
         .map_err(|_| crate::linux_abi::LINUX_ENOSYS)?;
     let capability = capture_native_exec_capability(&dispatcher)?;
     let authority = match origin {

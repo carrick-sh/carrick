@@ -1542,9 +1542,7 @@ where
         }
     };
     restart_interrupted(&mut result.completion, restart);
-    let mut dispatcher = host
-        .dispatcher
-        .lock()
+    let mut dispatcher = crate::lockstat::lock(host.dispatcher, crate::lockstat::RESUME)
         .map_err(|_| TrapError::Hypervisor("carrier dispatcher poisoned".into()))?;
     let current_mm = submission
         .execution_lease_mut()?

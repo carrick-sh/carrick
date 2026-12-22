@@ -692,9 +692,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             stats.record_authority_refusal(refusal)?;
             Err(TrapError::Hypervisor(refusal.to_string()))
         };
-        let mut dispatcher = self
-            .dispatcher
-            .lock()
+        let mut dispatcher = crate::lockstat::lock(&self.dispatcher, crate::lockstat::FORWARD)
             .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?;
         // A stdio write's host sink, prepared under both guards and run only
         // after capture released custody (K1) and the dispatcher (K3) drops.
@@ -1457,9 +1455,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaLeaf<ProductionCpuLease<M, Mem>, 
         // half commits now, and the worker retargets the root before
         // this CPU enters the guest again.
         let killed = {
-            let dispatcher = self
-                .dispatcher
-                .lock()
+            let dispatcher = crate::lockstat::lock(&self.dispatcher, crate::lockstat::ROOT_EXEC)
                 .map_err(|_| TrapError::Hypervisor("CPL0 dispatcher poisoned".into()))?;
             root_exec::serve_root_exec(
                 &dispatcher,
@@ -2604,7 +2600,7 @@ fn root_fork_seed(
     if !resources.seed_fork(record) {
         return (false, None);
     }
-    match dispatcher.lock() {
+    match crate::lockstat::lock(dispatcher, crate::lockstat::FORK_SEED) {
         Ok(dispatcher) => (true, dispatcher.root_executable_seed()),
         Err(_) => (false, None),
     }
@@ -2760,8 +2756,7 @@ fn native_host_file_server<'a>(
     carrick_hal::fork_stock::NativeHostFileRefused,
 > + 'a {
     move |caller, record| {
-        let dispatcher = dispatcher
-            .lock()
+        let dispatcher = crate::lockstat::lock(dispatcher, crate::lockstat::op_site(record))
             .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
         // A bare fd 1/2 `Write` record's host sink comes back as owned work
         // and runs only after the dispatcher guard drops (K3, #4034); the

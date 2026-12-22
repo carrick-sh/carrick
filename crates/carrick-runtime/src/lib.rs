@@ -94,6 +94,8 @@
 // rather than widen the public surface just to satisfy rustdoc.
 #![allow(rustdoc::private_intra_doc_links)]
 
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+pub(crate) mod lockstat;
 pub mod binfmt;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub mod dtrace_consumer;

@@ -1394,6 +1394,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
             })
             .collect()
     };
+    crate::lockstat::dump(&physical.syscall_counters()?);
     let (forward_families, refusal_families) = stats.snapshot()?;
     let host_forwards = forward_families.values().sum();
     let mut report = reporter.snapshot();
