@@ -34,6 +34,7 @@ use carrick_kernel::dispatch::SyscallRequest;
 use carrick_kernel::dispatch::carrier_loop::{
     ResidentSlotLoaded, SingleCarrierHandbackWait, ZoneStopCause,
 };
+use carrick_kernel::dispatch::mem::fault::UnresolvedHostPage;
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
 };
@@ -1034,6 +1035,20 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
     }
 }
 
+/// The fault of a service the ring selected nothing for because the host maps
+/// the page.
+fn host_owned_fault(service: &SoftNativeService) -> Option<carrick_guest_arch::FaultInfo> {
+    use carrick_aarch64::persistent::Aarch64NativeService as _;
+    match service.request().operation {
+        carrick_core_abi::service::ServiceOperation::Fault(fault)
+            if fault.cause == carrick_guest_arch::FaultCause::HostOwned =>
+        {
+            Some(fault)
+        }
+        _ => None,
+    }
+}
+
 /// Strip any detached mailbox syscall continuation from a zone-parked image so
 /// loading the thread back to run `resume_zone_wait` never re-imports a retired
 /// syscall continuation into the live executor mailbox.
@@ -1327,6 +1342,28 @@ impl SoftA64ExitService {
             engine
                 .vm()
                 .serve_native_root_cow_fault(service, root_ttbr0)?
+        } else if let Some(fault) = host_owned_fault(&service) {
+            if self.resolve_root_first_touch(lane, fault)? {
+                service.complete_supplied(true)?
+            } else {
+                let unresolved = self
+                    .host
+                    .dispatcher
+                    .lock()
+                    .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?
+                    .unresolved_host_page(fault.address.raw());
+                match unresolved {
+                    UnresolvedHostPage::PastEndOfFile => service.complete_backing_fault()?,
+                    // Another thread replaced the mapping after the ring read
+                    // it: the rerun decides against the live one.
+                    UnresolvedHostPage::Replaced => service.complete_supplied(true)?,
+                    UnresolvedHostPage::StillMapped => {
+                        return Err(TrapError::Hypervisor(format!(
+                            "soft A64 host maps but does not supply {fault:?}"
+                        )));
+                    }
+                }
+            }
         } else {
             service.supply_fault(|fault, selection| {
                 if !matches!(
@@ -1338,87 +1375,92 @@ impl SoftA64ExitService {
                         "soft A64 native fault service does not serve {selection:?}"
                     )));
                 }
-                let access = match fault.access {
-                    carrick_guest_arch::Access::Read => {
-                        carrick_mmu_core::aarch64::LeafAccess::Read
-                    }
-                    carrick_guest_arch::Access::Write => {
-                        carrick_mmu_core::aarch64::LeafAccess::Write
-                    }
-                    carrick_guest_arch::Access::Execute => {
-                        carrick_mmu_core::aarch64::LeafAccess::Execute
-                    }
-                };
-                let kind = match fault.cause {
-                    carrick_guest_arch::FaultCause::Translation => {
-                        carrick_mmu_core::aarch64::Stage1FaultKind::Translation
-                    }
-                    carrick_guest_arch::FaultCause::Permission => {
-                        carrick_mmu_core::aarch64::Stage1FaultKind::Permission
-                    }
-                    carrick_guest_arch::FaultCause::Declined(_) => return Ok(false),
-                };
-                let mut dispatcher = self
-                    .host
-                    .dispatcher
-                    .lock()
-                    .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-                let seat = lane.seat_mut();
-                let wake_slot = Arc::clone(&seat.wake_slot);
-                let SoftSeatView {
-                    engine,
-                    zone,
-                    context,
-                    ..
-                } = seat.view()?;
-                let context = context.ok_or_else(|| {
-                    TrapError::Hypervisor(
-                        "soft A64 native fault service has no root context".into(),
-                    )
-                })?;
-                // When EL1 parked the faulting native-owned thread and returned via
-                // the idle loop, `TTBR0_EL1` holds the maintenance root rather than
-                // the root process's stage-1 tables. Temporarily install the root's
-                // `TTBR0_EL1` (base + process ASID) so `protect_range` and its TLBI
-                // maintenance target the root MM, then restore `TTBR0_EL1`.
-                let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
-                    Some(target) => {
-                        let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
-                        if current != target {
-                            engine
-                                .vcpu_mut()
-                                .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
-                            Some(current)
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-                let resolve_result =
-                    carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
-                        engine,
-                        &mut dispatcher,
-                        zone.and_then(SoftZone::participation_mut),
-                        context,
-                        &wake_slot,
-                        fault.address.raw(),
-                        Some(access),
-                        Some(kind),
-                    );
-                if let Some(saved) = saved_ttbr0 {
-                    engine
-                        .vcpu_mut()
-                        .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
-                }
-                let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
-                Ok(resolved)
+                self.resolve_root_first_touch(lane, fault)
             })?
         };
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
         }
         Ok(())
+    }
+
+    /// Resolve `fault` on the run root's address space through the host's
+    /// first-touch path, whoever selected it. `false` when the host has no
+    /// page for it.
+    fn resolve_root_first_touch<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        fault: carrick_guest_arch::FaultInfo,
+    ) -> Result<bool, TrapError> {
+        let access = match fault.access {
+            carrick_guest_arch::Access::Read => carrick_mmu_core::aarch64::LeafAccess::Read,
+            carrick_guest_arch::Access::Write => carrick_mmu_core::aarch64::LeafAccess::Write,
+            carrick_guest_arch::Access::Execute => carrick_mmu_core::aarch64::LeafAccess::Execute,
+        };
+        let kind = match fault.cause {
+            // A host-owned page has no translation either.
+            carrick_guest_arch::FaultCause::Translation
+            | carrick_guest_arch::FaultCause::HostOwned => {
+                carrick_mmu_core::aarch64::Stage1FaultKind::Translation
+            }
+            carrick_guest_arch::FaultCause::Permission => {
+                carrick_mmu_core::aarch64::Stage1FaultKind::Permission
+            }
+            carrick_guest_arch::FaultCause::Declined(_) => return Ok(false),
+        };
+        let mut dispatcher = self
+            .host
+            .dispatcher
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+        let seat = lane.seat_mut();
+        let wake_slot = Arc::clone(&seat.wake_slot);
+        let SoftSeatView {
+            engine,
+            zone,
+            context,
+            ..
+        } = seat.view()?;
+        let context = context.ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 native fault service has no root context".into())
+        })?;
+        // When EL1 parked the faulting native-owned thread and returned via
+        // the idle loop, `TTBR0_EL1` holds the maintenance root rather than
+        // the root process's stage-1 tables. Temporarily install the root's
+        // `TTBR0_EL1` (base + process ASID) so `protect_range` and its TLBI
+        // maintenance target the root MM, then restore `TTBR0_EL1`.
+        let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
+            Some(target) => {
+                let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                if current != target {
+                    engine
+                        .vcpu_mut()
+                        .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
+                    Some(current)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let resolve_result =
+            carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
+                engine,
+                &mut dispatcher,
+                zone.and_then(SoftZone::participation_mut),
+                context,
+                &wake_slot,
+                fault.address.raw(),
+                Some(access),
+                Some(kind),
+            );
+        if let Some(saved) = saved_ttbr0 {
+            engine
+                .vcpu_mut()
+                .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
+        }
+        let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
+        Ok(resolved)
     }
 
     /// Serve a native forked child's `ServiceOperation::Exec` ticket on soft
