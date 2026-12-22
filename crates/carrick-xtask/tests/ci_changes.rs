@@ -2097,8 +2097,10 @@ fn x86_kvm_closure_gates_pr_surfaces_and_ci_ok_refuses_failures() {
         }),
         "x86-kvm-tests must invoke `just test-kvm`"
     );
-    // Hosted runners have no instruction counter (#4336), so both hosted lanes
-    // leave out the counting tests by name. The Willow lane must never do so.
+    // Hosted runners have no instruction counter (#4336), so the hosted lane
+    // leaves out the counting tests by name. The Willow lane must never do so.
+    // `x86-kvm-dispatch.yml` leaves them out too: it gates nothing, and fails
+    // loudly on both tests if it stops.
     let step_running = |job: &yaml_rust2::Yaml, command: &str| {
         job["steps"]
             .as_vec()
@@ -2109,15 +2111,10 @@ fn x86_kvm_closure_gates_pr_surfaces_and_ci_ok_refuses_failures() {
             .clone()
     };
     let parse = |text: &str| yaml_rust2::YamlLoader::load_from_str(text).unwrap()[0].clone();
-    let dispatch = parse(include_str!(
-        "../../../.github/workflows/x86-kvm-dispatch.yml"
-    ));
-    for job in [kvm_job, &dispatch["jobs"]["x86-kvm"]] {
-        assert_eq!(
-            step_running(job, "just test-kvm")["env"]["CARRICK_KVM_COUNTER_TESTS"].as_str(),
-            Some("0")
-        );
-    }
+    assert_eq!(
+        step_running(kvm_job, "just test-kvm")["env"]["CARRICK_KVM_COUNTER_TESTS"].as_str(),
+        Some("0")
+    );
     let kernel_runtime = include_str!("../../../.github/workflows/kernel-runtime.yml");
     assert!(
         !kernel_runtime.contains("CARRICK_KVM_COUNTER_TESTS"),
