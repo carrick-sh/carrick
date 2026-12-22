@@ -424,6 +424,21 @@ pub struct Mapping {
     pub host_backing: Option<crate::HostBackingIdentity>,
 }
 
+impl Mapping {
+    /// Whether the mapping's own protection refuses `access`, whoever backs
+    /// the page: Linux's `SEGV_ACCERR`. The host mirrors the protection of
+    /// the rows it owns, so one record answers for every mapping. A
+    /// host-backed page is refused a read only without any permission:
+    /// `PROT_WRITE` or `PROT_EXEC` alone may imply `PROT_READ` (mmap(2)).
+    pub const fn refuses(&self, access: ReservationProtection) -> bool {
+        if !self.anonymous && access.bits() == ReservationProtection::READ.bits() {
+            self.protection.bits() == ReservationProtection::NONE.bits()
+        } else {
+            !self.protection.permits(access)
+        }
+    }
+}
+
 /// Byte charges of committed nodes, whole-root or within one range: every
 /// node (`RLIMIT_AS`), `RLIMIT_DATA` nodes, and `LOCKED` anonymous nodes.
 #[derive(
