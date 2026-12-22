@@ -3,11 +3,21 @@
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
+mod boot_guard;
+#[cfg(target_os = "none")]
+mod code;
+#[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
 mod flush_parked;
 #[cfg(target_os = "none")]
+mod forged;
+#[cfg(target_os = "none")]
+mod overflow;
+#[cfg(target_os = "none")]
 mod registers;
+#[cfg(target_os = "none")]
+mod smp;
 #[cfg(target_os = "none")]
 mod support;
 #[cfg(target_os = "none")]
@@ -18,18 +28,53 @@ use carrick_cpu_arm64 as leaf;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 use carrick_cpu_x86 as leaf;
 
+#[cfg(target_os = "none")]
+type Test = (&'static str, fn(&mut support::Cx));
+
 /// In the order of `carrick_bare::TESTS`, checked at build time below.
 #[cfg(target_os = "none")]
-const TESTS: &[(&str, fn(&mut support::Cx))] = &[
+const TESTS: &[Test] = &[
     ("user_registers_survive_a_trap", registers::survive_a_trap),
     ("kernel_switch_keeps_registers", switch::keeps_registers),
     ("copy_stops_at_a_hole", copies::stop_at_a_hole),
+    (
+        "a_forged_frame_cannot_raise_privilege",
+        forged::cannot_raise_privilege,
+    ),
+    ("stack_overflow_is_caught", overflow::is_caught),
+    (
+        "user_access_before_any_space_is_refused",
+        boot_guard::user_access_refused,
+    ),
+    (
+        "null_write_before_any_space_faults",
+        boot_guard::null_write_faults,
+    ),
+    (
+        "concurrent_map_stack_loses_no_table",
+        boot_guard::concurrent_map_stack,
+    ),
+    ("wake_reaches_the_target", smp::wake_reaches_target),
+    ("idle_never_misses_a_wake", smp::idle_never_misses_wake),
+    ("flush_never_late", smp::flush_never_late),
+    (
+        "control_flush_without_flush",
+        smp::control_flush_without_flush,
+    ),
+    (
+        "space_switch_drops_old_mapping",
+        smp::space_switch_drops_old,
+    ),
+    ("rewritten_code_runs_new", code::rewritten_runs_new),
+    (
+        "control_code_without_publish",
+        code::control_without_publish,
+    ),
     ("a_parked_cpu_is_flushed", flush_parked::flushed),
     (
         "control_parked_cpu_not_flushed",
         flush_parked::control_not_flushed,
     ),
-    ("flush_never_late", flush_parked::unparked_flushed),
     (
         "control_flush_tell_nobody",
         flush_parked::control_unparked_not_flushed,

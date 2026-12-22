@@ -1,8 +1,11 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Arm64, Extra, Regs};
-use carrick_arch::{Arch, SavedSp, Trap};
-use core::arch::{asm, global_asm};
+use carrick_arch::{Arch, Frame, SavedSp, Trap, UserFault};
+use core::{
+    arch::{asm, global_asm},
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+};
 
 /// The kernel that the tests stand in for.
 pub type Cpu = Arm64;
@@ -158,4 +161,118 @@ pub fn kernel_is_kept_out() -> bool {
     // SAFETY: reads a flag.
     unsafe { asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan) };
     pan != 0
+}
+
+program!(
+    /// Tries to read the current privilege level, then calls the kernel. At EL0 the read faults as
+    /// undefined; if a forged frame entered EL1, the read succeeds and the call crashes the kernel.
+    probe_privilege,
+    "mrs x0, CurrentEL",
+    "svc #0",
+);
+program!(
+    /// Tries to read the debug communications channel status register (`MDCCSR_EL0`).
+    probe_debug_read,
+    "mrs x0, mdccsr_el0",
+    "svc #0",
+);
+program!(
+    /// Tries to write the debug communications channel transmit register (`DBGDTRTX_EL0`).
+    probe_debug_write,
+    "msr dbgdtrtx_el0, x0",
+    "svc #0",
+);
+program!(
+    /// Tries to read the performance monitor cycle counter (`PMCCNTR_EL0`).
+    probe_pmu_read,
+    "mrs x0, pmccntr_el0",
+    "svc #0",
+);
+program!(
+    /// Reads from the address in the first argument register.
+    read_from_arg0,
+    "ldr x1, [x0]",
+    "svc #0",
+);
+program!(
+    /// Writes to the address in the first argument register.
+    write_to_arg0,
+    "str x1, [x0]",
+    "svc #0",
+);
+
+/// One unprivileged probe that must stop with `trap`.
+pub struct Probe {
+    pub name: &'static str,
+    pub code: fn() -> &'static [u8],
+    pub trap: Trap,
+}
+
+/// Attempts a privileged operation, used to test forged register frames.
+pub fn privilege_probe() -> Probe {
+    Probe {
+        name: "CurrentEL",
+        code: probe_privilege,
+        trap: Trap::Fault(UserFault::Undefined),
+    }
+}
+
+/// Restricted CPU registers that must be closed to programs.
+pub fn restricted_probes() -> &'static [Probe] {
+    &[
+        Probe {
+            name: "MDCCSR_EL0",
+            code: probe_debug_read,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+        Probe {
+            name: "DBGDTRTX_EL0",
+            code: probe_debug_write,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+        Probe {
+            name: "PMCCNTR_EL0",
+            code: probe_pmu_read,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+    ]
+}
+
+/// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap.
+pub const PROBE_FLAGS_MASK: u64 = !0;
+
+/// Writes a one-instruction program into `frame` that calls the kernel carrying `tag`.
+///
+/// # Safety
+/// `frame` must be a live RAM frame that no CPU is executing from.
+pub unsafe fn write_code_tag(frame: Frame, tag: u16) {
+    let code = 0xd400_0001 | (u32::from(tag) << 5);
+    // SAFETY: caller guarantees `frame` is live and idle.
+    unsafe { Arm64::window(frame).cast::<AtomicU32>().as_ref() }.store(code, SeqCst);
+}
+
+/// Checks that `trap` and `regs` came from the program written by [`write_code_tag`].
+pub fn check_code_tag(trap: Trap, _regs: &Regs, tag: u16) {
+    assert_eq!(trap, Trap::Syscall { imm: tag }, "old code");
+}
+
+/// An address that belongs to the kernel, unreachable from any program.
+pub const KERNEL_ADDR: u64 = 0xffff_0001_0000_0000;
+
+/// Sets the flags register to an arbitrary forged value.
+pub fn set_flags(regs: &mut Regs, flags: u64) {
+    regs.flags = flags;
+}
+/// Any bit in `regs.flags` outside those a program may set for itself.
+pub fn raised_flags(regs: &Regs) -> u64 {
+    const USER_FLAGS: u64 = 0xf << 28 | 1 << 25 | 1 << 24 | 1 << 12 | 3 << 10;
+    regs.flags & !USER_FLAGS
+}
+/// Sets the program counter to an arbitrary value (including a kernel address).
+pub fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.pc = pc;
+}
+/// Sets the first argument register.
+pub fn set_arg0(regs: &mut Regs, value: u64) {
+    regs.general[0] = value;
 }
