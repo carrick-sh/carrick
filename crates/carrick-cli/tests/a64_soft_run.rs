@@ -3248,13 +3248,16 @@ fn soft_run_non_last_thread_raw_exit_during_fork() {
 /// sibling reads into, again and again. Every read, and every `epoll_pwait`,
 /// still delivers: the copy runs inside the memory hold a fork needs, so each
 /// fork waits for a copy instead of undoing it. On main at 1e764c15c6 one read
-/// could stay unfinished for as long as the forks went on. The other way
-/// round, every fork returns beside three readers that never stop.
+/// could stay unfinished for as long as the forks went on. A forked child gets
+/// its copy-on-write frames from the fault service, so its reads park for them
+/// (`-DIN_CHILD`). The other way round, every fork returns beside three
+/// readers that never stop.
 #[test]
 fn soft_run_reads_finish_beside_a_sibling_that_keeps_forking() {
     for (name, flags) in [
         ("forking_sibling_read", [].as_slice()),
         ("forking_sibling_epoll", ["-DEPOLL"].as_slice()),
+        ("forking_sibling_read_in_child", ["-DIN_CHILD"].as_slice()),
         ("reading_siblings_fork", ["-DREADERS=3"].as_slice()),
     ] {
         let rootfs = fixture_rootfs_with_flags("a64_forking_sibling_reader.c", name, flags);
