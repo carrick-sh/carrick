@@ -13,6 +13,7 @@ guest="$all -W clippy::large_stack_frames"
 # Here every number may have come from a program or from the guest.
 door="-W clippy::arithmetic_side_effects"
 
+# Not here: `carrick-ladder/programs`, because `rustc` builds them without Cargo.
 cargo clippy --locked --workspace --all-targets -- $tests
 cargo clippy --locked --workspace --lib --bins --exclude carrick-ladder --exclude carrick-bare \
     --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
