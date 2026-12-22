@@ -594,7 +594,7 @@ impl GuestMemory for Stage1MmapMemory {
             if untouched {
                 UntouchedTag::Set
             } else {
-                UntouchedTag::Drop
+                UntouchedTag::Stored
             },
         )
     }
