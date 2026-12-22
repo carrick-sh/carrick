@@ -43,6 +43,14 @@ name = "carrick-cpu-model"
 version = "0.0.0"
 
 [[package]]
+name = "carrick-cpu-x86"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-kernel"
 version = "0.0.0"
 dependencies = [
