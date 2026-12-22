@@ -3244,6 +3244,35 @@ fn soft_run_non_last_thread_raw_exit_during_fork() {
     );
 }
 
+/// #4374: a thread that forks without pause write-protects the page its
+/// sibling reads into, again and again. Every read, and every `epoll_pwait`,
+/// still delivers: the copy runs inside the memory hold a fork needs, so each
+/// fork waits for a copy instead of undoing it. On main at 1e764c15c6 one read
+/// could stay unfinished for as long as the forks went on.
+#[test]
+fn soft_run_reads_finish_beside_a_sibling_that_keeps_forking() {
+    for (name, flags) in [
+        ("forking_sibling_read", [].as_slice()),
+        ("forking_sibling_epoll", ["-DEPOLL"].as_slice()),
+    ] {
+        let rootfs = fixture_rootfs_with_flags("a64_forking_sibling_reader.c", name, flags);
+        let started = std::time::Instant::now();
+        let (status, out, stderr, record, stall) =
+            soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
+        assert_eq!(
+            (status, stall.as_deref()),
+            (Some(42), None),
+            "{name}: a byte was lost, reordered or never delivered: stdout={}\nstderr={stderr}\nrecord={record}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            executor_entries(&record) > 0,
+            "{name}: must execute through the shared executor pool: {record}"
+        );
+        eprintln!("{name}: finished in {:?}", started.elapsed());
+    }
+}
+
 /// A run root's host-routed `MAP_FIXED` anonymous mmap of a free page maps
 /// it (mmap(2)): the root writes the page and goes on. The predecessor of
 /// the #4225 root exec witnesses (`a64_root_exec.c`, mode
