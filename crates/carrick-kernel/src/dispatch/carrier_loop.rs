@@ -1199,7 +1199,7 @@ impl ZoneSlotDriver {
 /// driver identity and guest-CPU binding, the loaded thread's MM and
 /// serial, and its affinity source.
 #[derive(Clone, Copy, Debug)]
-pub struct StoppedSlotLoad<'a> {
+pub struct StoppedSlotLoad {
     pub slot: SlotId,
     pub driver: ZoneSlotDriver,
     pub mm: crate::kernel::MmId,
@@ -1207,14 +1207,12 @@ pub struct StoppedSlotLoad<'a> {
     /// The guest CPU the slot's executor is bound to. `None`: any.
     pub bound_cpu: Option<carrick_hal::GuestCpuId>,
     pub affinity: carrick_sched_core::AffinitySource,
-    /// The ring residency of the loaded thread (#4225, #4258). `None`: the
-    /// host schedules it.
-    pub residency: Option<StoppedSlotResidency<'a>>,
 }
 
-/// A load that makes its thread resident in the ring on its slot (#4258).
+/// The loaded thread, when the load makes it resident in the ring on its
+/// slot ([`publish_resident_zone_slot`], #4258).
 #[derive(Clone, Copy, Debug)]
-pub struct StoppedSlotResidency<'a> {
+pub struct ResidentSlotThread<'a> {
     pub retention: carrick_sched_core::HomeRetention,
     pub tid: carrick_el1_abi::El1TaskId,
     /// The execution generation and file table this load runs under: the
@@ -1226,10 +1224,10 @@ pub struct StoppedSlotResidency<'a> {
     pub lifecycle_page: &'a carrick_el1_abi::ThreadLifecyclePage,
 }
 
-/// What the executor does with the thread a stopped slot was published for.
+/// What the executor does with a thread it loaded as the ring's resident.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
-pub enum StoppedSlotLoaded {
+pub enum ResidentSlotLoaded {
     /// Enter the guest with it.
     Runs,
     /// Its process's terminal was published first, so the ring took no
@@ -1294,10 +1292,58 @@ pub enum StoppedSlotRefusal<E> {
 /// thread may be switched in on the slot (the previous residency's last exit
 /// settled it); queued threads stay (one of another address space waits for
 /// this executor to load it), and a slot this executor drove before is left.
+/// The host schedules the loaded thread.
 pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
-    load: StoppedSlotLoad<'_>,
+    load: StoppedSlotLoad,
     backend: &mut B,
-) -> Result<StoppedSlotLoaded, StoppedSlotRefusal<B::Error>> {
+) -> Result<(), StoppedSlotRefusal<B::Error>> {
+    publish_loaded_slot(load, backend, |_| Ok(()))
+}
+
+/// [`publish_stopped_zone_slot`] for a thread the ring keeps on its
+/// registered record while it is loaded (#4225, #4258).
+pub fn publish_resident_zone_slot<B: StoppedSlotBackend>(
+    load: StoppedSlotLoad,
+    resident: ResidentSlotThread<'_>,
+    backend: &mut B,
+) -> Result<ResidentSlotLoaded, StoppedSlotRefusal<B::Error>> {
+    // With the zone off the ring retains nothing and the host runs it.
+    let mut loaded = ResidentSlotLoaded::Runs;
+    publish_loaded_slot(load, backend, |zone| {
+        let terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
+            carrick_el1_abi::Lifecycle::process_exit_custody(resident.lifecycle_page)
+                .cancellation()
+                .is_some_and(carrick_core::terminal::ProcessCancellation::is_terminal),
+        );
+        let thread = carrick_sched_core::RetainedLoad {
+            tid: resident.tid.raw(),
+            serial: load.serial.raw(),
+            mm: load.mm.raw(),
+            generation: resident.generation.raw(),
+            file_table: resident.file_table,
+        };
+        match zone.retain_home(load.slot, resident.retention, thread, terminal) {
+            Ok(()) => Ok(()),
+            Err(carrick_sched_core::RetainedHomeRefusal::Terminal) => {
+                loaded = ResidentSlotLoaded::Terminal;
+                Ok(())
+            }
+            Err(refusal) => Err(StoppedSlotRefusal::RetainedHome(
+                resident.retention,
+                refusal,
+            )),
+        }
+    })?;
+    Ok(loaded)
+}
+
+/// The one stopped-slot publication. `retain` settles who schedules the
+/// loaded thread, on the reset slot before anything can run on it.
+fn publish_loaded_slot<B: StoppedSlotBackend>(
+    load: StoppedSlotLoad,
+    backend: &mut B,
+    retain: impl FnOnce(&ZoneTables) -> Result<(), StoppedSlotRefusal<B::Error>>,
+) -> Result<(), StoppedSlotRefusal<B::Error>> {
     let StoppedSlotLoad {
         slot,
         driver,
@@ -1305,7 +1351,6 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
         serial,
         bound_cpu,
         affinity,
-        residency,
     } = load;
     let bound_cpu = bound_cpu.map(carrick_hal::GuestCpuId::as_u32);
     let Some(zone) = crate::el1_zone::zone() else {
@@ -1319,7 +1364,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
             }
         }
         carrick_el1_abi::publish_zone_identity(slot.index(), 0, serial.raw());
-        return Ok(StoppedSlotLoaded::Runs);
+        return Ok(());
     };
     // A compute-only residency must be reachable before its first entry;
     // publishing this only in EL1 idle would lose a remote affinity kick.
@@ -1354,33 +1399,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
             queued,
         })));
     }
-    let mut loaded = StoppedSlotLoaded::Runs;
-    if let Some(residency) = residency {
-        let terminal = carrick_sched_core::RetainedHomeTerminal::from_published(
-            carrick_el1_abi::Lifecycle::process_exit_custody(residency.lifecycle_page)
-                .cancellation()
-                .is_some_and(carrick_core::terminal::ProcessCancellation::is_terminal),
-        );
-        let thread = carrick_sched_core::RetainedLoad {
-            tid: residency.tid.raw(),
-            serial: serial.raw(),
-            mm: mm.raw(),
-            generation: residency.generation.raw(),
-            file_table: residency.file_table,
-        };
-        match zone.retain_home(slot, residency.retention, thread, terminal) {
-            Ok(()) => {}
-            Err(carrick_sched_core::RetainedHomeRefusal::Terminal) => {
-                loaded = StoppedSlotLoaded::Terminal;
-            }
-            Err(refusal) => {
-                return Err(StoppedSlotRefusal::RetainedHome(
-                    residency.retention,
-                    refusal,
-                ));
-            }
-        }
-    }
+    retain(zone)?;
     // Threads queued here for another address space stay: EL1 leaves
     // the vCPU for this executor when one reaches the head, and the
     // executor loads it.
@@ -1395,7 +1414,7 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
     if zone.slot(slot).queued() != 0 {
         crate::el1_zone::notify_zone_demand_changed();
     }
-    Ok(loaded)
+    Ok(())
 }
 
 /// Classify a declined synchronous guest fault into Linux's `(signum, si_code)`
@@ -1811,7 +1830,7 @@ mod tests {
 
     const STOPPED_MM: u64 = 0x51;
 
-    fn stopped_load(slot: SlotId) -> StoppedSlotLoad<'static> {
+    fn stopped_load(slot: SlotId) -> StoppedSlotLoad {
         StoppedSlotLoad {
             slot,
             driver: ZoneSlotDriver::new(std::num::NonZeroU64::new(7).unwrap()),
@@ -1819,7 +1838,6 @@ mod tests {
             serial: crate::kernel::ThreadSerial::from_raw_u64(9).unwrap(),
             bound_cpu: Some(carrick_hal::GuestCpuId::new(2)),
             affinity: carrick_sched_core::AffinitySource::UNBOUND,
-            residency: None,
         }
     }
 
@@ -1959,13 +1977,14 @@ mod tests {
         carrick_el1_abi::ThreadLifecyclePage::new()
     }
 
-    /// The residency of a load at execution generation `generation`.
-    fn residency(
+    /// [`stopped_load`]'s thread as a resident, at execution generation
+    /// `generation`.
+    fn resident(
         retention: HomeRetention,
         generation: u64,
         lifecycle_page: &carrick_el1_abi::ThreadLifecyclePage,
-    ) -> StoppedSlotResidency<'_> {
-        StoppedSlotResidency {
+    ) -> ResidentSlotThread<'_> {
+        ResidentSlotThread {
             retention,
             tid: RESIDENT_TID,
             generation: crate::kernel::objects::ExecutionGeneration::from_raw(generation),
@@ -1977,17 +1996,11 @@ mod tests {
     fn publish_with_home(
         zone: &'static ZoneTables,
         slot: SlotId,
-        residency: Option<StoppedSlotResidency<'_>>,
-    ) -> Result<StoppedSlotLoaded, StoppedSlotRefusal<&'static str>> {
+        resident: ResidentSlotThread<'_>,
+    ) -> Result<ResidentSlotLoaded, StoppedSlotRefusal<&'static str>> {
         let mut backend = recording_backend();
         crate::el1_zone::with_test_zone(zone, || {
-            publish_stopped_zone_slot(
-                StoppedSlotLoad {
-                    residency,
-                    ..stopped_load(slot)
-                },
-                &mut backend,
-            )
+            publish_resident_zone_slot(stopped_load(slot), resident, &mut backend)
         })
     }
 
@@ -2008,13 +2021,9 @@ mod tests {
         let loaded = publish_with_home(
             zone,
             slot,
-            Some(residency(
-                HomeRetention::Registered(home),
-                generation,
-                &page,
-            )),
+            resident(HomeRetention::Registered(home), generation, &page),
         );
-        assert!(matches!(loaded, Ok(StoppedSlotLoaded::Runs)));
+        assert!(matches!(loaded, Ok(ResidentSlotLoaded::Runs)));
     }
 
     /// A load of `home` that the ring refuses changes nothing and is counted.
@@ -2030,7 +2039,7 @@ mod tests {
         let identity = zone.record(home.id).identity();
         let claim = zone.record(home.id).claim();
         let retention = HomeRetention::Registered(home);
-        let refused = publish_with_home(zone, slot, Some(residency(retention, generation, &page)));
+        let refused = publish_with_home(zone, slot, resident(retention, generation, &page));
         assert!(
             matches!(
                 refused,
@@ -2133,7 +2142,7 @@ mod tests {
             publish_with_home(
                 zone,
                 slot,
-                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
+                resident(HomeRetention::FirstRegistration, 5, &page),
             )
             .is_ok()
         );
@@ -2156,16 +2165,19 @@ mod tests {
         ));
     }
 
-    /// Without residency a load leaves no marker, and an entry's native-owned
+    /// A host-scheduled load leaves no marker, and an entry's native-owned
     /// home is not kept: every lane that doesn't opt in is unchanged.
     #[test]
-    fn a_load_without_residency_retains_nothing() {
+    fn a_host_scheduled_load_retains_nothing() {
         let zone = heap_zone();
         let slot = SlotId::new(4);
-        assert!(matches!(
-            publish_with_home(zone, slot, None),
-            Ok(StoppedSlotLoaded::Runs)
-        ));
+        let mut backend = recording_backend();
+        assert!(
+            crate::el1_zone::with_test_zone(zone, || {
+                publish_stopped_zone_slot(stopped_load(slot), &mut backend)
+            })
+            .is_ok()
+        );
         assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);
         let root = zone.current_or_new(slot, resident_identity()).unwrap();
         assert!(zone.mark_native_owned(root));
@@ -2187,9 +2199,9 @@ mod tests {
             publish_with_home(
                 zone,
                 slot,
-                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
+                resident(HomeRetention::FirstRegistration, 5, &page),
             ),
-            Ok(StoppedSlotLoaded::Runs)
+            Ok(ResidentSlotLoaded::Runs)
         ));
         assert_eq!(
             zone.slot(slot).retained_home(),
@@ -2219,7 +2231,7 @@ mod tests {
             publish_with_home(
                 zone,
                 slot,
-                Some(residency(HomeRetention::FirstRegistration, 5, &page)),
+                resident(HomeRetention::FirstRegistration, 5, &page),
             )
             .is_ok()
         );
@@ -2351,12 +2363,12 @@ mod tests {
         let slot = SlotId::new(4);
         let home = registered_record(zone);
         let cases = [
-            (ProcessCancellation::Exec, StoppedSlotLoaded::Runs),
+            (ProcessCancellation::Exec, ResidentSlotLoaded::Runs),
             (
                 ProcessCancellation::FatalSignal,
-                StoppedSlotLoaded::Terminal,
+                ResidentSlotLoaded::Terminal,
             ),
-            (ProcessCancellation::GroupExit, StoppedSlotLoaded::Terminal),
+            (ProcessCancellation::GroupExit, ResidentSlotLoaded::Terminal),
         ];
         for retention in [
             HomeRetention::FirstRegistration,
@@ -2366,13 +2378,12 @@ mod tests {
                 let page = live_page();
                 page.process_exit_custody().publish_cancellation(cause);
                 let before = home_refusals(zone);
-                let Ok(loaded) =
-                    publish_with_home(zone, slot, Some(residency(retention, 5, &page)))
+                let Ok(loaded) = publish_with_home(zone, slot, resident(retention, 5, &page))
                 else {
                     panic!("{retention:?} under {cause:?} refused the slot");
                 };
                 assert_eq!(loaded, expected, "{retention:?} under {cause:?}");
-                let terminal = expected == StoppedSlotLoaded::Terminal;
+                let terminal = expected == ResidentSlotLoaded::Terminal;
                 assert_eq!(home_refusals(zone) - before, u64::from(terminal));
                 if terminal {
                     assert_eq!(zone.slot(slot).retained_home(), RetainedHome::None);

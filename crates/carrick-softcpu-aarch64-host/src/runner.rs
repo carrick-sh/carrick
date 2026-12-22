@@ -27,11 +27,12 @@ use carrick_hal::{InGuestFlag, ThreadedEngine, TrapError, VcpuRegistry};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
-    LoadedThread, PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend,
-    StoppedSlotLoad, StoppedSlotLoaded, StoppedSlotRefusal, StoppedSlotResidency,
+    LoadedThread, PendingNativeFault, ResidentSlotLoaded, ResidentSlotThread,
+    SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad, StoppedSlotRefusal,
     SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver, ZoneStopCause, check_exit_space,
     classify_synchronous_fault, deliver_synchronous_fault_to_owner,
-    enter_mm_executor_then_register, publish_leased_first_address_space, publish_stopped_zone_slot,
+    enter_mm_executor_then_register, publish_leased_first_address_space,
+    publish_resident_zone_slot, publish_stopped_zone_slot,
     resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
     settle_zone_exit, take_settled_native_fault_verdict,
 };
@@ -568,7 +569,9 @@ impl SoftZone {
         participation
             .occupy_slot(slot)
             .map_err(|e| format!("occupy the soft root's slot: {e}"))?;
-        let loaded = publish_stopped_zone_slot(
+        // The host schedules this load: the seat's own load of the root opts
+        // in to residency.
+        publish_stopped_zone_slot(
             StoppedSlotLoad {
                 slot: SOFT_ZONE_SLOT,
                 driver: SOFT_ZONE_DRIVER,
@@ -576,15 +579,10 @@ impl SoftZone {
                 serial: root.thread().key().serial,
                 bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
-                // The seat's own load of the root opts in.
-                residency: None,
             },
             &mut SoftStoppedSlot,
         )
         .map_err(|refusal| stopped_slot_refused("the zone's start", refusal))?;
-        if loaded != StoppedSlotLoaded::Runs {
-            return Err("the soft root was over before its zone started".to_owned());
-        }
         zone.publication =
             publish_leased_first_address_space(dispatcher, &mut participation, engine, lease_ttbr0)
                 .map_err(|e| format!("BIND the soft root's address space: {e}"))?;
@@ -879,7 +877,7 @@ impl SoftZone {
         thread: &carrick_kernel::kernel::Thread,
         generation: carrick_kernel::kernel::objects::ExecutionGeneration,
         file_table: u64,
-    ) -> Result<StoppedSlotLoaded, String> {
+    ) -> Result<ResidentSlotLoaded, String> {
         let slot = execution_slot_for_current_thread(Some(SOFT_ZONE_SLOT.index()))
             .map_err(|error| format!("soft root reload slot: {error}"))?;
         let participation = self
@@ -891,29 +889,33 @@ impl SoftZone {
             .map_err(|error| format!("reoccupy the soft root's slot: {error}"))?;
         self.root_loaded = thread.key() == self.root;
         let lifecycle = thread.control_lease().lifecycle();
-        let residency = self
+        let load = StoppedSlotLoad {
+            slot: SOFT_ZONE_SLOT,
+            driver: SOFT_ZONE_DRIVER,
+            mm: self.mm,
+            serial: thread.key().serial,
+            bound_cpu: self.bound_cpu,
+            affinity: thread.control_slot().affinity_source(),
+        };
+        let retention = self
             .root_loaded
             .then(|| self.root_home.retention())
-            .flatten()
-            .map(|retention| StoppedSlotResidency {
-                retention,
-                tid: El1TaskId::from_linux_tid(thread.key().tid.raw()),
-                generation,
-                file_table,
-                lifecycle_page: &lifecycle,
-            });
-        publish_stopped_zone_slot(
-            StoppedSlotLoad {
-                slot: SOFT_ZONE_SLOT,
-                driver: SOFT_ZONE_DRIVER,
-                mm: self.mm,
-                serial: thread.key().serial,
-                bound_cpu: self.bound_cpu,
-                affinity: thread.control_slot().affinity_source(),
-                residency,
-            },
-            &mut SoftStoppedSlot,
-        )
+            .flatten();
+        match retention {
+            Some(retention) => publish_resident_zone_slot(
+                load,
+                ResidentSlotThread {
+                    retention,
+                    tid: El1TaskId::from_linux_tid(thread.key().tid.raw()),
+                    generation,
+                    file_table,
+                    lifecycle_page: &lifecycle,
+                },
+                &mut SoftStoppedSlot,
+            ),
+            None => publish_stopped_zone_slot(load, &mut SoftStoppedSlot)
+                .map(|()| ResidentSlotLoaded::Runs),
+        }
         .map_err(|refusal| stopped_slot_refused("a task load", refusal))
     }
 
@@ -1806,7 +1808,7 @@ where
         file_table_id: u64,
         visible_pid: u32,
         ptrace_traced: bool,
-    ) -> Result<StoppedSlotLoaded, String> {
+    ) -> Result<ResidentSlotLoaded, String> {
         let engine = self
             .engine
             .as_mut()
@@ -1860,7 +1862,7 @@ where
         }
         match self.zone.as_mut() {
             Some(zone) => zone.occupy_task_slot(thread, generation, file_table_id),
-            None => Ok(StoppedSlotLoaded::Runs),
+            None => Ok(ResidentSlotLoaded::Runs),
         }
     }
 
@@ -3396,7 +3398,7 @@ mod tests {
             .as_mut()
             .expect("soft zone")
             .occupy_task_slot(&root, generation, 0)
-            .map(|loaded| assert_eq!(loaded, StoppedSlotLoaded::Runs))
+            .map(|loaded| assert_eq!(loaded, ResidentSlotLoaded::Runs))
             .expect("reoccupy slot 0");
         assert_eq!(
             zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
@@ -3417,7 +3419,7 @@ mod tests {
             .as_mut()
             .expect("soft zone")
             .occupy_task_slot(&root, generation, 0)
-            .map(|loaded| assert_eq!(loaded, StoppedSlotLoaded::Runs))
+            .map(|loaded| assert_eq!(loaded, ResidentSlotLoaded::Runs))
             .expect("reoccupy slot 0 on CPU 2");
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
         assert_eq!(zone.queued_on_cpu(2), 1);

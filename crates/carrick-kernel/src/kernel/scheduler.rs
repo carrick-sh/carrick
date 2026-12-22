@@ -12769,7 +12769,7 @@ mod tests {
                         !scheduler.has_deadline(executor.id()),
                         "before publish_stopped_zone_slot binds CPU 0, slot 0 is unbound"
                     );
-                    let loaded = publish_stopped_zone_slot(
+                    publish_stopped_zone_slot(
                         StoppedSlotLoad {
                             slot,
                             driver: ZoneSlotDriver::new(std::num::NonZeroU64::new(1).unwrap()),
@@ -12777,15 +12777,10 @@ mod tests {
                             serial: root.thread().key().serial,
                             bound_cpu: Some(GuestCpuId::new(0)),
                             affinity: carrick_sched_core::AffinitySource::UNBOUND,
-                            residency: None,
                         },
                         &mut NoopStoppedBackend,
                     )
                     .unwrap();
-                    assert_eq!(
-                        loaded,
-                        crate::dispatch::carrier_loop::StoppedSlotLoaded::Runs
-                    );
                     running
                 })
             });
