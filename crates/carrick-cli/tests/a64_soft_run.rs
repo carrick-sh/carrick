@@ -3528,3 +3528,62 @@ fn soft_run_shared_ro_file_futex_never_blocks() {
         );
     }
 }
+
+/// #3415: fork(2) with anonymous pages neither process has touched. A
+/// private page is each process's own on its first store (the child's store
+/// into a page the parent never touched SIGSEGVed the native child), and a
+/// shared page is one object both see. Both processes stay live across
+/// every store the fixture checks; each case names its failing stage.
+#[test]
+fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
+    let rootfs = fixture_rootfs_with_flags(
+        "fork_untouched_anon.c",
+        "fork_untouched_anon",
+        &["-fno-stack-protector"],
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_untouched_anon", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    // The native output, except that this lane still refuses to hand the
+    // child a page that may hold the parent's bytes and is absent at the
+    // fork (#4317). Wrong bytes print `FAIL` and match nothing here; a
+    // refusal that starts being served changes this list.
+    let expected = [
+        "CASE w12_child_write OK",
+        "CASE both_write_private OK",
+        "CASE parent_first OK",
+        "CASE mixed_pages OK",
+        "CASE copyout_before_fork OK",
+        "CASE host_copyout_before_fork OK",
+        "CASE host_copyout_reused OK",
+        "CASE host_copyout_reused_none OK",
+        "CASE shared_anon OK",
+        "CASE shared_parent_first OK",
+        "CASE shared_parent_unmaps OK",
+        "CASE shared_fixed OK",
+        "REFUSED shared_prot_none child mprotect_rw got=-38",
+        "REFUSED shared_fixed_none child mprotect_rw got=-38",
+        "CASE prot_none_untouched OK",
+        "CASE prot_none_rw_untouched OK",
+        "REFUSED prot_none_data child mprotect_rw got=-38",
+        "REFUSED prot_none_image_data child mprotect_rw got=-38",
+        "REFUSED prot_none_toggled child mprotect_rw got=-38",
+        "REFUSED prot_none_copyout child mprotect_rw got=-38",
+        "REFUSED prot_none_arena child mprotect_rw got=-38",
+        "CASE prot_none_child_data OK",
+        "FORK_UNTOUCHED_OK",
+        "",
+    ]
+    .join("\n");
+    // First, so that a truncated log still says what went wrong.
+    let failed: Vec<_> = stderr.lines().filter(|l| l.starts_with("FAIL")).collect();
+    let unexpected: Vec<_> = stdout.lines().filter(|l| !expected.contains(l)).collect();
+    assert!(
+        status == Some(0) && stdout == expected,
+        "fork_untouched_anon: status={status:?} failed={failed:?} unexpected={unexpected:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
