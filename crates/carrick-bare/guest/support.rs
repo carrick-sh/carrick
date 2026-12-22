@@ -200,7 +200,6 @@ impl Space {
         let page = Entry::Page(frame, rights);
         self.entry(user(at)).store(Pte::encode(page), Release);
     }
-    #[cfg(target_arch = "x86_64")]
     pub fn unmap(&self, at: u64) {
         self.entry(user(at))
             .store(Pte::encode(Entry::Absent), SeqCst);

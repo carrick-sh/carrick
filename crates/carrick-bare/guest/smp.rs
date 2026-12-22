@@ -156,18 +156,87 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             while FLUSH_EPOCH.load(Acquire) < round {
                 let _ = A::user_u32(user(FLUSH_VA), UserOp::Load);
             }
-            // A reader whose table walk has not yet observed the new mapping retries, and still
-            // compares what it reads so a stale translation fails.
-            let got = loop {
-                if let Ok(got) = A::user_u32(user(FLUSH_VA), UserOp::Load) {
-                    break got;
-                }
-                core::hint::spin_loop();
-            };
+            let got = load_once_mapped(FLUSH_VA);
             assert_eq!(got, round as u32, "stale translation on round {round}");
             cx.record_done(round as u32);
             FLUSH_ACK.fetch_add(1, AcqRel);
         }
+    }
+}
+
+/// Waits until this CPU's table walk sees the page that is mapped at `at`, which on arm64 may take a
+/// moment. A stale translation doesn't refuse: it gives what the old page says, for the caller to
+/// compare.
+fn load_once_mapped(at: u64) -> u32 {
+    loop {
+        if let Ok(got) = A::user_u32(user(at), UserOp::Load) {
+            return got;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// A CPU uses pages, takes them away, flushes them as one range, and puts others in their place. It
+/// must see nothing of the old ones. The other rows flush one page, and look on other CPUs.
+pub fn flushes_own_range(cx: &mut Cx) {
+    own_range_test(cx, true);
+}
+pub fn control_own_range_not_flushed(cx: &mut Cx) {
+    own_range_test(cx, false);
+}
+
+fn own_range_test(cx: &mut Cx, do_flush: bool) {
+    const VA: u64 = 0x57_0000_0000;
+    const OLD: u32 = 0xaaaa_0001;
+    const NEW: u32 = 0xbbbb_0002;
+    // On arm64 all spaces share one id, so another CPU's flush would hide that ours is missing.
+    assert_eq!(cx.cpus, 1, "this test runs on one CPU");
+    let space = Space::new();
+    let [old, new] = [OLD, NEW].map(|says| {
+        let frame = new_frame();
+        // SAFETY: a fresh frame, owned by this CPU.
+        unsafe { A::window(frame).cast::<u32>().as_ptr().write(says) };
+        frame
+    });
+    let at = |page: usize| VA + (page * PAGE) as u64;
+    for round in 1..=cx.rounds() {
+        // From some number of pages on, a leaf drops the whole space instead: 32 on x86-64, and 512
+        // on arm64.
+        for pages in [1, 2, 3, 31, 32, 33, 511, 512, 600] {
+            for page in 0..pages {
+                space.map(at(page), old, RO);
+            }
+            space.activate();
+            for page in 0..pages {
+                assert_eq!(load_once_mapped(at(page)), OLD, "page {page} of {pages}");
+            }
+            for page in 0..pages {
+                space.unmap(at(page));
+            }
+            if do_flush {
+                let range = VaRange {
+                    start: user(at(0)),
+                    pages: Pages(pages),
+                };
+                A::flush(space.root(), range).wait();
+            }
+            for page in 0..pages {
+                space.map(at(page), new, RO);
+            }
+            for page in 0..pages {
+                assert_eq!(
+                    load_once_mapped(at(page)),
+                    NEW,
+                    "stale translation on round {round}, page {page} of {pages}"
+                );
+            }
+            // The next turn starts with nothing mapped and nothing remembered.
+            for page in 0..pages {
+                space.unmap(at(page));
+            }
+            A::activate_kernel();
+        }
+        cx.record_done(round);
     }
 }
 
