@@ -142,6 +142,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             let lawless = looked || wrong!(ObjectNobodyChecks);
             #[cfg(not(test))]
             let lawless = false;
+            // Asked before it joins, because a FIFO gate lets nobody go past its queue.
+            let goes = w.may_go(&want);
             let old = self.stage.hold(at, |stage, _| {
                 let (next, old) = match replace(stage, Stage::Free) {
                     Stage::Free => (Stage::Waiting(count), None),
@@ -155,7 +157,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 enrolled::<P>(1);
                 old
             });
-            if !lawless && w.may_go(&want) {
+            if !lawless && goes {
                 w.settle(at);
             }
             old

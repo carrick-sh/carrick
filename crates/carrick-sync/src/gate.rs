@@ -99,6 +99,14 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         place.move_to(home);
         // SAFETY: the caller's.
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
+        // SAFETY: the caller's.
+        unsafe { self.link(place, want) }
+    }
+    /// Links `place` into the queue: sorted by deadline for [`Clock`], and at the back otherwise.
+    ///
+    /// # Safety
+    /// As for `queue_up`. `place` has its waiter and its home already.
+    unsafe fn link(&mut self, place: &Place<T, L, P>, want: T::Want) {
         if let Some(deadline) = as_instant::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
@@ -111,6 +119,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             });
             let prev = if before_first {
                 None
+            } else if wrong!(TimerMiddleToBack) {
+                self.queue.tail()
             } else {
                 let mut prev = self.queue.tail();
                 while let Some(p) = prev {
@@ -285,8 +295,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 place.inner(|i| i.waiter = Some((who, want)));
                 place.move_to(home);
                 match &mut to {
-                    Some(to) => to.queue.push(place),
-                    None => self.queue.push(place),
+                    Some(to) => to.link(place, want),
+                    None => self.link(place, want),
                 }
             }
             moved += 1;
@@ -358,7 +368,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
         self.0.hold(at, |w, at| {
             let got = w.may_go(want).then(|| w.state.take(want));
-            if got.is_some() {
+            if got.is_some() && !wrong!(TryNowWithoutLaw) {
                 w.settle(at);
             }
             got
@@ -601,9 +611,6 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         place: Pin<&Place<T, L, P>>,
         want: T::Want,
     ) -> bool {
-        // Forget any result left from a previous wait that never called `got()`.
-        // SAFETY: it is in no queue, and it is this thread's own.
-        unsafe { place.inner(|i| i.got = None) };
         self.0.hold(at, |w, at| {
             if !w.may_go(&want) {
                 // SAFETY: it is pinned, and the caller's.
@@ -615,7 +622,9 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 let got = w.state.take(&want);
                 // SAFETY: it is in no queue, and it is this thread's own.
                 unsafe { place.inner(|i| i.got = Some(got)) };
-                w.settle(at);
+                if !wrong!(JoinWithoutLaw) {
+                    w.settle(at);
+                }
             }
             true
         })
@@ -808,6 +817,8 @@ mod sealed {
         /// The caller doesn't return before it has called `leave`.
         unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool;
         fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool;
+        /// Drops a result that nobody fetched.
+        fn forget(self: Pin<&Self>);
         /// Leaves the queue. True if this one won.
         fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool;
     }
@@ -816,7 +827,8 @@ impl<T: State, L: Spin, P: Platform> Watch<'_, T, L, P> {
     /// Keeps the result, and says whether there is one.
     fn keep(&self, got: Option<T::Got>) -> bool {
         let some = got.is_some();
-        // SAFETY: it is in no queue.
+        // SAFETY: this watch is in no queue (called before any watch joins, or after `leave`
+        // unlinked it), and belongs to this thread.
         unsafe { self.place.inner(|i| i.got = got) };
         some
     }
@@ -832,19 +844,24 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
     fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
         self.keep(self.gate.try_now(at, &self.want))
     }
+    fn forget(self: Pin<&Self>) {
+        self.keep(None);
+    }
     fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
         self.keep(leave(self.place(), at))
     }
 }
 
 /// Waits for whichever comes first, and says which. It looks at every gate before it looks at the
-/// alerts.
+/// alerts. Each [`Watch`] in `set` must be distinct: listing one twice stops the kernel.
 pub fn wait_any<P: Platform>(
     at: &mut At<'_, Top>,
     me: &Current<'_, P>,
     set: &[Pin<&dyn Watched<P>>],
     until: Until,
 ) -> Result<usize, Ended> {
+    // Forget every old result before any watch is in a queue: one may be listed twice.
+    set.iter().for_each(|w| w.forget());
     if let Err(due) = me.word().arm(until.accept.or(Alerts::KILL)) {
         // Linux's `ppoll` reports a ready descriptor even with a signal pending, and `wait` looks at
         // its gate first too.
