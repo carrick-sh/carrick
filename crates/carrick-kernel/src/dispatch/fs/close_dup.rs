@@ -11,6 +11,22 @@ use crate::linux_abi::{
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+/// The host fd a read of a `HostPipe` description uses.
+///
+/// A duplicate of the run's stdin shares stdin's open file description, and
+/// is not made non-blocking when it is made (see
+/// [`FsView::bare_stdio_description`]). Its read does what `read(0)` does
+/// first: with stdin blocking, a read of an empty stdin holds the executor in
+/// the host instead of parking the guest thread, and on a carrier with one
+/// executor no other guest thread runs until input arrives.
+pub(super) fn prepare_host_pipe_read(host_fd: &HostFdRef, stdio_stream: Option<i32>) -> i32 {
+    let raw = host_fd.raw();
+    if stdio_stream == Some(0) {
+        crate::dispatch::net::set_host_nonblocking(raw);
+    }
+    raw
+}
+
 impl<'a> FsView<'a> {
     fn dup_stdio_pty_role(&self, old_fd: i32) -> Option<crate::vfs::PtyRole> {
         if crate::host_tty::host_isatty(old_fd) {

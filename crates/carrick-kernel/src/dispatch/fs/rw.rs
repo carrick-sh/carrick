@@ -1834,6 +1834,7 @@ impl<'a> FsView<'a> {
                 is_read_end,
                 pty,
                 bidirectional,
+                stdio_stream,
                 ..
             } => {
                 // pty ends and O_RDWR FIFOs are bidirectional; only real
@@ -1841,7 +1842,7 @@ impl<'a> FsView<'a> {
                 if !*is_read_end && pty.is_none() && !*bidirectional {
                     return Ok(DispatchOutcome::errno(LINUX_EBADF));
                 }
-                let host_fd_raw = host_fd.raw();
+                let host_fd_raw = close_dup::prepare_host_pipe_read(host_fd, *stdio_stream);
                 let host_fd_owner = host_fd.clone();
                 let pty_role = *pty;
                 drop(open);
@@ -3407,12 +3408,13 @@ impl<'a> FsView<'a> {
                     is_read_end,
                     pty,
                     bidirectional,
+                    stdio_stream,
                     ..
                 } => {
                     if !*is_read_end && pty.is_none() && !*bidirectional {
                         return Ok(DispatchOutcome::errno(LINUX_EBADF));
                     }
-                    let hfd = host_fd.raw();
+                    let hfd = close_dup::prepare_host_pipe_read(host_fd, *stdio_stream);
                     let owner = Some(host_fd.clone());
                     let pty_role = *pty;
                     drop(open);
