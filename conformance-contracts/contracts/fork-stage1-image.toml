@@ -22,8 +22,9 @@
 # and inherited, as before; answering its child zeros was red in
 # arm_fork_child_inherits_absent_leaves_by_their_evidence. A host store into
 # a page whose last mapping ended, or that was discarded, left the leaf
-# retired, which a child does not inherit either: its zeros were red in the
-# host_copyout_reused* and host_copyout_discarded cases of the live witness.
+# retired, which a child does not inherit either: red in
+# a_host_store_into_a_retired_page_leaves_it_holding_something, and live in
+# the host_copyout_reused* cases.
 # #3408: the root's sparse-arena reservation is a typed placeholder
 # (SW_RESERVATION_PLACEHOLDER); a native child inherits no placeholder and
 # every other absent word as before. The AArch64 owner-fork binding was red
