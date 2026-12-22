@@ -1,0 +1,16 @@
+{
+  "program": "fault",
+  "arch": "aarch64",
+  "program_sha256": "17a02dd28ad50dc6e9903432463961d896b1e12a430145ffb0e23d0acdf6efed",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "signalled",
+    "code": 11
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

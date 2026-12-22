@@ -1,0 +1,15 @@
+{
+  "program": "lines",
+  "arch": "aarch64",
+  "program_sha256": "c86f003a443fa3168830bc3d9c8883a52fa8189d82fdcf6847e1e0e33b6e1729",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 92000000,
+  "stdout_sha256": "133bea28801a9626b3dad0eaf920501cafa253452ea7acdc4b1c588543ffb036",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
