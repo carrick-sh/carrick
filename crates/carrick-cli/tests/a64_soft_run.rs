@@ -3762,7 +3762,7 @@ fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
         (
             Some(0),
             "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
-             default\nignored\nblocked\none\n"
+             default\nignored\nblocked\none\nfutex-timed-sibling\n"
         ),
         "native oracle"
     );
