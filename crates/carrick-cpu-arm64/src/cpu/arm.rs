@@ -234,7 +234,7 @@ pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     unsafe {
         asm!("dsb ishst");
         if pages < MANY {
-            for page in 0..pages.min(1) as u64 {
+            for page in 0..pages as u64 {
                 asm!("tlbi vae1is, {}", in(reg) id << 48 | ((first >> 12) + page));
             }
         } else {

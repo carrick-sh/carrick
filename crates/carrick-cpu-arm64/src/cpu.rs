@@ -311,7 +311,7 @@ unsafe impl Arch for Arm64 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place)
+        lowest(place + MAX_CPUS)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {
