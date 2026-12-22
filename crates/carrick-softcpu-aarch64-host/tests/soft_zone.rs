@@ -1575,17 +1575,23 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                     assert!(Instant::now() < deadline, "the vCPU never parked in WFI");
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                // The first park leaves the root's address space on its slot;
+                // serving a signal's idle exit takes it off. Read it now.
+                let mm = carrick_kernel::kernel::MmId::from_raw_u64(
+                    retained
+                        .zone_tables()
+                        .slot(carrick_el1_abi::SlotId::new(0))
+                        .mm(),
+                );
                 struct WakeOnExit {
-                    retained: carrick_softcpu_aarch64_host::SoftRetainedMetadata,
+                    mm: Option<carrick_kernel::kernel::MmId>,
                     woken: Arc<Mutex<Option<u32>>>,
                 }
                 impl Drop for WakeOnExit {
                     fn drop(&mut self) {
-                        let zone = self.retained.zone_tables();
-                        if let Some(mm) = carrick_kernel::kernel::MmId::from_raw_u64(
-                            zone.slot(carrick_el1_abi::SlotId::new(0)).mm(),
-                        ) && let Some(queue) =
-                            carrick_kernel::el1_zone::FutexQueueAuthority::of_mm(mm).zone()
+                        if let Some(mm) = self.mm
+                            && let Some(queue) =
+                                carrick_kernel::el1_zone::FutexQueueAuthority::of_mm(mm).zone()
                             && let Some(key) = carrick_personality_linux::sched::MmFutexKey::private(
                                 carrick_guest_arch::UserVa::new(DATA_VA + FUTEX_WORD_OFFSET),
                             )
@@ -1597,7 +1603,7 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                     }
                 }
                 let _wake = WakeOnExit {
-                    retained: retained.clone(),
+                    mm,
                     woken: Arc::clone(&woken_in_setup),
                 };
                 let queue = retained.signal_ingress();
@@ -1643,17 +1649,20 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 
 /// #3380 soft AArch64 production-entry witness: a host `SIGTERM` sent via
 /// `kill(getpid(), SIGTERM)` kicks a ring-bound root spinning in ring-served
-/// Snapshot of the two EL1 counters that observe one `pending_host_work`
+/// Snapshot of the EL1 counters that observe one `pending_host_work`
 /// recovery across an odd `zone_record` seqlock window (#4127):
 /// - `futex_fwd`: `FUTEX_WAKE_PRIVATE` declined at `dispatch.rs` for owed return
 ///   work when the guest re-entered EL0 directly (`ret == None`).
 /// - `irq_host_work`: `EL0_SIGNAL_HOOK` served-path late-work check bouncing to
 ///   `EL0_IRQ_HOOK` (`Sched::finish_interrupt`) when the guest re-entered via
 ///   `NativeSignalCheckpoint` (`ret == Some(_)`).
+/// - `idle_entry`: EL1's idle entry leaving for the work before it runs any
+///   thread. Every host entry of a ring-resident root is one (#4258).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OddWindowRecoverySample {
     futex_fwd: u64,
     irq_host_work: u64,
+    idle_entry: u64,
 }
 
 impl OddWindowRecoverySample {
@@ -1662,6 +1671,9 @@ impl OddWindowRecoverySample {
             futex_fwd: counters.forwarded[usize::from(NR_FUTEX)].load(Ordering::Acquire),
             irq_host_work: counters.exit_reasons
                 [carrick_el1_abi::El1ExitReason::InterruptHostWork as usize]
+                .load(Ordering::Acquire),
+            idle_entry: counters.exit_reasons
+                [carrick_el1_abi::El1ExitReason::IdleEntryHostWork as usize]
                 .load(Ordering::Acquire),
         }
     }
@@ -2096,8 +2108,10 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
         .expect("retained EL1 metadata available after run");
     let (recovery_futex_fwd, recovery_irq_host_work) = boundary.post_sample.delta_since(pre);
     let (post_futex_fwd, post_irq_host_work) = final_sample.delta_since(boundary.post_sample);
+    let recovery_idle_entry = boundary.post_sample.idle_entry - pre.idle_entry;
+    let post_idle_entry = final_sample.idle_entry - boundary.post_sample.idle_entry;
     println!(
-        "soft odd-seqlock SIGTERM: exit={} stdout={:?} census={:?} recovery_delta=(futex_fwd={recovery_futex_fwd}, irq_host_work={recovery_irq_host_work}) post_delta=(futex_fwd={post_futex_fwd}, irq_host_work={post_irq_host_work}) counted_enosys={:?}",
+        "soft odd-seqlock SIGTERM: exit={} stdout={:?} census={:?} recovery_delta=(futex_fwd={recovery_futex_fwd}, irq_host_work={recovery_irq_host_work}, idle_entry={recovery_idle_entry}) post_delta=(futex_fwd={post_futex_fwd}, irq_host_work={post_irq_host_work}, idle_entry={post_idle_entry}) counted_enosys={:?}",
         run.exit_code, run.stdout, run.reply_census, run.counted_enosys
     );
     assert_eq!(run.terminating_fault, None);
@@ -2115,10 +2129,14 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
         "pending_host_work must be settled before the recovery PreEntry: {boundary:?}"
     );
     assert_eq!(
-        recovery_futex_fwd + recovery_irq_host_work,
+        recovery_futex_fwd + recovery_irq_host_work + recovery_idle_entry,
         1,
         "pending_host_work must be served exactly once across the odd-window recovery boundary (never dropped, never doubled): pre={pre:?} boundary={boundary:?} census={:?}",
         run.reply_census
+    );
+    assert_eq!(
+        post_idle_entry, 0,
+        "no idle entry may leave for host work after the recovery: boundary={boundary:?} final={final_sample:?}"
     );
     assert_eq!(
         post_futex_fwd, 0,
@@ -2851,11 +2869,25 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
         Vec::new(),
         "rt_sigreturn must never be refused with counted ENOSYS"
     );
-    assert!(
-        run.reply_census.ring_completed >= 5,
-        "rt_sigaction, getpid, kill, handler gettid, and rewound rt_sigreturn must all settle via ring_completed: {:?}",
+    assert_eq!(
+        (
+            run.reply_census.kernel_dispatched,
+            run.reply_census.runner_refused
+        ),
+        (0, 0),
+        "the ring must serve every call but the write: {:?}",
         run.reply_census
     );
+    for nr in [NR_RT_SIGACTION, NR_GETPID, NR_KILL, NR_GETTID] {
+        assert_eq!(
+            served
+                .iter()
+                .find(|&&(served_nr, _, _)| served_nr == u64::from(nr))
+                .map(|&(_, _, count)| count),
+            Some(1),
+            "syscall {nr} must complete once in ring: {served:?}"
+        );
+    }
     assert_eq!(run.stdout, b"H");
     assert_eq!(run.exit_code, 0);
     assert!(

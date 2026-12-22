@@ -1988,13 +1988,15 @@ fn carrick_run_soft_a64_explicit_and_auto_selection_match_oracle_and_clean_up() 
     let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
     let witness = &json["report"]["execution_witness"];
     assert_eq!(witness["backend"], "soft-a64", "report: {json}");
+    // The write leaves the ring as its host-file service and the guest enters
+    // again after it; the resident root's calls never take host dispatch.
     assert!(
-        witness["guest_entries"].as_u64().is_some_and(|n| n >= 1),
-        "soft A64 run must record guest entries: {json}"
+        witness["guest_entries"].as_u64().is_some_and(|n| n >= 2),
+        "the guest's write must leave the ring and return: {json}"
     );
-    assert!(
-        witness["host_forwards"].as_u64().is_some_and(|n| n >= 1),
-        "write syscall must cross host dispatch: {json}"
+    assert_eq!(
+        witness["host_forwards"], 0,
+        "the ring serves the resident root's calls: {json}"
     );
     assert!(
         leftover_scratch_entries(&home).is_empty(),
