@@ -53,5 +53,6 @@ pub fn survive_a_trap(cx: &mut Cx) {
         interrupted += inside as u32;
         rounds += 1;
         cx.shared.out[0].store(rounds, Relaxed);
+        cx.shared.done.store(interrupted, Release);
     }
 }

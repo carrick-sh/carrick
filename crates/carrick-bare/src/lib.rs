@@ -19,11 +19,13 @@ pub struct Shared {
     pub rounds: AtomicU32,
     /// What it wants to report.
     pub out: [AtomicU64; 8],
+    /// How many rounds the test completed. [`passes`] checks that this reached `rounds`.
+    pub done: AtomicU32,
     /// Why it failed, if it halts with anything else.
     pub words_len: AtomicU32,
-    pub words: [AtomicU8; 500],
+    pub words: [AtomicU8; 496],
 }
-const _: () = assert!(size_of::<Shared>() == 8 + 64 + 504);
+const _: () = assert!(size_of::<Shared>() == 8 + 64 + 8 + 496);
 // SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
 

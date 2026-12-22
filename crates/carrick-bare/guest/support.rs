@@ -66,7 +66,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     HOST_PAGE.store(host_page, Release);
     NEXT_FREE.fetch_max(host_page + 1, SeqCst);
     let shared = shared();
-    let test = crate::TESTS[shared.test.load(Relaxed) as usize];
+    let test = crate::TESTS[shared.test.load(Relaxed) as usize].1;
     test(&mut Cx {
         cpu,
         cpus: record.cpus,

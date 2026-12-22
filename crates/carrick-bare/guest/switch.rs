@@ -53,7 +53,10 @@ pub fn keeps_registers(cx: &mut Cx) {
         };
         // Nobody is on its stack any more, so anybody may run it.
         PARKED[id].store(left.0 as u64, Release);
-        DONE.fetch_add(1, Relaxed);
+        let done = DONE.fetch_add(1, Relaxed) + 1;
+        if let Ok(done) = u32::try_from(done) {
+            cx.shared.done.fetch_max(done, Release);
+        }
         // Somebody is always about to be interrupted.
         A::wake(CpuId(cx.chance.below(cx.cpus as u64) as u32));
         A::cpu().pending.swap(0, SeqCst);

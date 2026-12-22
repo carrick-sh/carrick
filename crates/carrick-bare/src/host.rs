@@ -6,26 +6,31 @@ use carrick_machine::{
 };
 use carrick_wire::{Atomics, BootRecord, CrashRecord, MAX_CPUS};
 use std::{
+    any::Any,
     fmt,
     mem::offset_of,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*},
-        mpsc::channel,
+        mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const RAM: u64 = 64 << 20;
 const PAGE: u64 = 4096;
 /// Far longer than any test takes.
 const STUCK: Duration = Duration::from_secs(60);
+/// How long to wait for kicked CPU threads to leave `run_cpu` before giving up and naming them.
+const JOIN_WAIT: Duration = Duration::from_secs(10);
 
 /// How a guest stopped, and what it left behind.
 #[derive(Debug)]
 pub struct End {
     pub halt: HaltCode,
+    /// How many rounds the test reported completing.
+    pub done: u32,
     /// What a failed test says about itself.
     pub words: String,
     /// What each CPU whose kernel gave up says about it.
@@ -36,12 +41,15 @@ pub struct End {
 }
 impl fmt::Display for End {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "halt {}", self.halt.0)?;
+        write!(f, "halt {} ({} rounds done)", self.halt.0, self.done)?;
         if !self.words.is_empty() {
             write!(f, ": {}", self.words)?;
         }
         for crash in &self.crashes {
             write!(f, "; {crash}")?;
+        }
+        if self.out.iter().any(|&v| v != 0) {
+            write!(f, "; out={:x?}", self.out)?;
         }
         Ok(())
     }
@@ -72,7 +80,8 @@ impl fmt::Display for Crash {
     }
 }
 
-/// Runs a test, and fails with the guest's own words if the guest does.
+/// Runs a test, and fails with the guest's own words if the guest fails, leaves a crash record or
+/// message, or finishes fewer rounds than asked for.
 pub fn passes<B: Backend>(
     kernel: &[u8],
     own: B::Options,
@@ -82,14 +91,62 @@ pub fn passes<B: Backend>(
 ) -> End {
     let end = run::<B>(kernel, own, test, cpus, rounds);
     assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end}");
+    assert!(
+        end.words.is_empty(),
+        "{test} on {cpus} CPUs left a message despite DONE: {end}"
+    );
+    assert!(
+        end.crashes.is_empty(),
+        "{test} on {cpus} CPUs left a crash record despite DONE: {end}"
+    );
+    assert!(
+        end.done >= rounds,
+        "{test} on {cpus} CPUs finished only {} of {rounds} rounds: {end}",
+        end.done
+    );
     end
 }
 
 /// Runs one of [`TESTS`] on a machine of its own, until the guest halts.
 ///
 /// # Panics
-/// If the machine can't be made or breaks, or the guest never halts.
+/// If `rounds` is 0, the machine can't be made or breaks, a CPU thread panics, or the guest never
+/// halts or leaves within the timeout.
 pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
+    run_inner::<B>(kernel, own, test, cpus, rounds, STUCK, JOIN_WAIT)
+}
+
+#[derive(Debug)]
+enum Event {
+    Stopped(CpuId, Stop),
+    Panicked,
+}
+
+struct FinishGuard {
+    id: CpuId,
+    finished: Sender<(CpuId, bool)>,
+    news: Sender<Event>,
+}
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        let panicked = thread::panicking();
+        if panicked {
+            let _ = self.news.send(Event::Panicked);
+        }
+        let _ = self.finished.send((self.id, panicked));
+    }
+}
+
+fn run_inner<B: Backend>(
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    run_wait: Duration,
+    join_wait: Duration,
+) -> End {
+    assert!(rounds > 0, "{test}: rounds must be at least 1");
     let number = TESTS.iter().position(|name| *name == test);
     let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
     let kernel = KernelFile::parse(kernel, B::ELF_MACHINE).expect("the guest's own file");
@@ -133,38 +190,187 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
     let shared: &Shared = view(ram, Gpa(free));
     shared.test.store(number, Relaxed);
     shared.rounds.store(rounds, Relaxed);
+    shared.done.store(0, Relaxed);
 
     let (roster, seats) = Roster::new(cpus);
     let over = Arc::new(AtomicBool::new(false));
+    let last: Arc<Vec<Mutex<String>>> = Arc::new(
+        (0..cpus.get())
+            .map(|_| Mutex::new("not bound yet".to_owned()))
+            .collect(),
+    );
     let (tell, news) = channel();
-    let threads: Vec<_> = seats
+    let (done_tx, done_rx) = channel();
+    let mut threads: Vec<Option<thread::JoinHandle<()>>> = seats
         .into_iter()
         .map(|seat| {
             let (vm, roster, entry) = (vm.clone(), roster.clone(), entry.clone());
-            let (over, tell) = (over.clone(), tell.clone());
-            thread::spawn(move || {
+            let (over, tell, last, done_tx) =
+                (over.clone(), tell.clone(), last.clone(), done_tx.clone());
+            Some(thread::spawn(move || {
+                let id = seat.id();
+                let _guard = FinishGuard {
+                    id,
+                    finished: done_tx,
+                    news: tell.clone(),
+                };
+                let set_state = |state: String| {
+                    *last[id.0 as usize]
+                        .lock()
+                        .expect("nothing panics while it holds this") = state;
+                };
+                set_state("running".to_owned());
                 run_cpu(vm, roster, seat, &entry, &|id, stop| match stop {
-                    Stop::Kicked if !over.load(SeqCst) => Next::Again,
-                    Stop::Kicked => Next::Leave,
+                    Stop::Kicked if !over.load(SeqCst) => {
+                        set_state("kicked (re-entering)".to_owned());
+                        Next::Again
+                    }
+                    Stop::Kicked => {
+                        set_state("kicked (leaving)".to_owned());
+                        Next::Leave
+                    }
                     stop => {
-                        let _ = tell.send((id, stop));
+                        set_state(match &stop {
+                            Stop::Halted(code) => format!("halted({})", code.0),
+                            Stop::Broken(why) => format!("broken({})", why.0),
+                            Stop::Kicked => unreachable!(),
+                        });
+                        let _ = tell.send(Event::Stopped(id, stop));
                         Next::Leave
                     }
                 });
-            })
+            }))
         })
         .collect();
     drop(tell);
-    let first = news.recv_timeout(STUCK);
+    drop(done_tx);
+
+    let first = news.recv_timeout(run_wait);
     over.store(true, SeqCst);
     for cpu in 0..cpus.get() {
         vm.kick(CpuId(cpu));
     }
-    for thread in threads {
-        thread.join().expect("a CPU's thread");
+
+    let deadline = Instant::now() + join_wait;
+    let mut exited = vec![false; cpus.get() as usize];
+    let mut panicked = Vec::new();
+    let mut left_count = 0usize;
+    while left_count < exited.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match done_rx.recv_timeout(left) {
+            Ok((id, was_panic)) => {
+                let idx = id.0 as usize;
+                if !exited[idx] {
+                    exited[idx] = true;
+                    left_count += 1;
+                }
+                if was_panic {
+                    *last[idx]
+                        .lock()
+                        .expect("nothing panics while it holds this") = "panicked".to_owned();
+                    let msg = threads[idx]
+                        .take()
+                        .and_then(|t| t.join().err())
+                        .map_or_else(|| "unknown panic".to_owned(), panic_message);
+                    panicked.push(format!("cpu {}: {msg}", id.0));
+                } else if let Some(handle) = threads[idx].take() {
+                    let _ = handle.join();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 
-    let crashes = (0..cpus.get()).filter_map(|cpu| {
+    let states = || {
+        (0..cpus.get())
+            .map(|cpu| {
+                let state = last[cpu as usize]
+                    .lock()
+                    .expect("nothing panics while it holds this");
+                format!("cpu {cpu}: {state}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let end = read_end(ram, crashes, shared, cpus.get(), rings.0.load(Relaxed));
+    let stuck: Vec<String> = exited
+        .iter()
+        .enumerate()
+        .filter(|(_, done)| !**done)
+        .map(|(cpu, _)| format!("cpu {cpu}"))
+        .collect();
+    if !stuck.is_empty() {
+        let failed = roster.failure();
+        panic!(
+            "{test} on {} CPUs: timed out after {join_wait:?} waiting for [{}] to stop after kick; last state per CPU: [{}]; panicked={panicked:?}, bind_failure={failed:?}, {end}",
+            cpus.get(),
+            stuck.join(", "),
+            states(),
+        );
+    }
+    if !panicked.is_empty() {
+        panic!(
+            "{test} on {} CPUs: CPU thread panicked: [{}]; last state per CPU: [{}]; {end}",
+            cpus.get(),
+            panicked.join("; "),
+            states(),
+        );
+    }
+
+    let mut stops = Vec::new();
+    let first_err = match first {
+        Ok(Event::Stopped(id, stop)) => {
+            stops.push((id, stop));
+            None
+        }
+        other => Some(other),
+    };
+    for ev in news.try_iter() {
+        if let Event::Stopped(id, stop) = ev {
+            stops.push((id, stop));
+        }
+    }
+    let failed = roster.failure();
+    // Every non-DONE stop wins over an earlier DONE so a late failure is never dropped.
+    if let Some((id, stop)) = stops
+        .iter()
+        .find(|(_, s)| !matches!(s, Stop::Halted(HaltCode::DONE)))
+    {
+        return match stop {
+            Stop::Halted(halt) => End { halt: *halt, ..end },
+            other => panic!(
+                "{test} on {} CPUs: cpu {} stopped with {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+                cpus.get(),
+                id.0,
+                states(),
+            ),
+        };
+    }
+    match first_err {
+        None => End {
+            halt: HaltCode::DONE,
+            ..end
+        },
+        Some(Err(RecvTimeoutError::Timeout)) => panic!(
+            "{test} on {} CPUs: timed out after {run_wait:?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
+        ),
+        Some(Err(RecvTimeoutError::Disconnected)) => panic!(
+            "{test} on {} CPUs: every CPU stopped without halting; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
+        ),
+        Some(other) => panic!(
+            "{test} on {} CPUs: unexpected stop {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {end}",
+            cpus.get(),
+            states(),
+        ),
+    }
+}
+
+fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64) -> End {
+    let crashes = (0..cpus).filter_map(|cpu| {
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
         let left: &CrashRecord = view(ram, Gpa(at));
         let why = text(&left.text_len, &left.text);
@@ -178,23 +384,23 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
             site,
         })
     });
-    let end = End {
+    End {
         halt: HaltCode::FATAL,
+        done: shared.done.load(Acquire),
         words: text(&shared.words_len, &shared.words),
         crashes: crashes.collect(),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
-        rings: rings.0.load(Relaxed),
-    };
-    let broken = news
-        .try_iter()
-        .find(|(_, stop)| matches!(stop, Stop::Broken(_)));
-    let failed = roster.failure();
-    match (first, broken) {
-        (Ok((_, Stop::Halted(halt))), None) => End { halt, ..end },
-        (first, broken) => panic!(
-            "{test} on {} CPUs: first={first:x?}, broken={broken:x?}, bind_failure={failed:?}, {end}",
-            cpus.get()
-        ),
+        rings,
+    }
+}
+
+fn panic_message(err: Box<dyn Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic".to_owned()
     }
 }
 
@@ -214,4 +420,151 @@ fn text(len: &AtomicU32, bytes: &[AtomicU8]) -> String {
     let len = (len.load(Acquire) as usize).min(bytes.len());
     let raw: Vec<u8> = bytes[..len].iter().map(|b| b.load(Relaxed)).collect();
     String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_machine::{
+        Cpu, CpuError, CreateError, EntryState, HostFacts, ImageFile, MapError, RegisterFile,
+        Sealed, Seat, Seated,
+    };
+    use carrick_wire::{KernelNote, PROTOCOL, PersonalityName, RegisterValue};
+    use std::num::NonZeroU64;
+
+    const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
+        62
+    } else {
+        183
+    };
+
+    struct StuckVm {
+        ram: Arc<GuestRam>,
+        release: Arc<AtomicBool>,
+    }
+    struct StuckCpu {
+        seat: Seated,
+        release: Arc<AtomicBool>,
+    }
+    impl Backend for StuckVm {
+        type Cpu = StuckCpu;
+        type Options = Arc<AtomicBool>;
+        const ELF_MACHINE: u32 = MACHINE as u32;
+        fn create(
+            cfg: &VmConfig,
+            release: Self::Options,
+            _: Arc<dyn Bell>,
+        ) -> Result<(Self, HostFacts), CreateError> {
+            let ram = Arc::new(GuestRam::new(carrick_machine::RAM_BASE, cfg.ram)?);
+            let facts = HostFacts {
+                counter_hz: NonZeroU64::new(1).unwrap(),
+                max_ram: cfg.ram,
+                images_base: Gpa(0),
+                images_len: 0,
+                platform: [0; 4],
+            };
+            Ok((StuckVm { ram, release }, facts))
+        }
+        fn ram(&self) -> &Arc<GuestRam> {
+            &self.ram
+        }
+        fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
+            panic!("unused")
+        }
+        fn bind(self: &Arc<Self>, seat: Seat, _: &EntryState) -> Result<Self::Cpu, CpuError> {
+            Ok(StuckCpu {
+                seat: seat.sit(),
+                release: self.release.clone(),
+            })
+        }
+        fn interrupt(&self, _: CpuId) {}
+        fn kick(&self, _: CpuId) {}
+    }
+    impl Cpu for StuckCpu {
+        fn seat(&self) -> &Seated {
+            &self.seat
+        }
+        fn run(&mut self, _: &Sealed) -> Stop {
+            if self.seat.id() == CpuId(0) {
+                Stop::Halted(HaltCode::DONE)
+            } else {
+                while !self.release.load(SeqCst) {
+                    thread::yield_now();
+                }
+                Stop::Kicked
+            }
+        }
+        fn registers(&mut self) -> Result<RegisterFile, CpuError> {
+            panic!("unused")
+        }
+    }
+
+    fn tiny_elf() -> Vec<u8> {
+        let entry = carrick_machine::RAM_BASE.0;
+        let code = [0xc3u8; 16];
+        let note = KernelNote {
+            protocol: PROTOCOL,
+            machine: u32::from(MACHINE),
+            personalities: [PersonalityName::new("bare"); 4],
+            registers: [RegisterValue {
+                register: 0,
+                _pad: 0,
+                value: 0,
+            }; 12],
+        };
+        let owner = b"carrick\0";
+        // SAFETY: `KernelNote` is plain integers with no padding.
+        let note_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts((&raw const note).cast(), size_of::<KernelNote>())
+        };
+        let mut nhdr = Vec::new();
+        nhdr.extend_from_slice(&(owner.len() as u32).to_le_bytes());
+        nhdr.extend_from_slice(&(note_bytes.len() as u32).to_le_bytes());
+        nhdr.extend_from_slice(&1u32.to_le_bytes());
+        nhdr.extend_from_slice(owner);
+        nhdr.extend_from_slice(note_bytes);
+        let code_off = 64u64 + 2 * 56;
+        let note_off = code_off + code.len() as u64;
+        let mut elf = vec![0u8; note_off as usize + nhdr.len()];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18..20].copy_from_slice(&MACHINE.to_le_bytes());
+        elf[24..32].copy_from_slice(&entry.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let put = |elf: &mut [u8], i: usize, kind: u32, off: u64, pa: u64, len: u64| {
+            let ph = &mut elf[64 + i * 56..64 + (i + 1) * 56];
+            ph[0..4].copy_from_slice(&kind.to_le_bytes());
+            ph[8..16].copy_from_slice(&off.to_le_bytes());
+            ph[24..32].copy_from_slice(&pa.to_le_bytes());
+            ph[32..40].copy_from_slice(&len.to_le_bytes());
+            ph[40..48].copy_from_slice(&len.to_le_bytes());
+        };
+        put(&mut elf, 0, 1, code_off, entry, code.len() as u64);
+        put(&mut elf, 1, 4, note_off, 0, nhdr.len() as u64);
+        elf[code_off as usize..note_off as usize].copy_from_slice(&code);
+        elf[note_off as usize..].copy_from_slice(&nhdr);
+        elf
+    }
+
+    #[test]
+    fn a_cpu_ignoring_kicks_times_out_naming_it() {
+        let release = Arc::new(AtomicBool::new(false));
+        let elf = tiny_elf();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_inner::<StuckVm>(
+                &elf,
+                release.clone(),
+                TESTS[0],
+                2,
+                1,
+                Duration::from_secs(5),
+                Duration::from_millis(150),
+            )
+        }));
+        release.store(true, SeqCst);
+        let msg = panic_message(res.expect_err("expected join timeout"));
+        assert!(msg.contains("cpu 1"), "{msg}");
+        assert!(msg.contains("timed out"), "{msg}");
+    }
 }
