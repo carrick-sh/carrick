@@ -4,8 +4,8 @@
  *
  * Each case runs in its own forked process and prints its name when it
  * passes; `root` then repeats the first one in the run's root, whose waits the
- * host holds on ARM64. A wait nobody interrupts hangs its case. Exit
- * statuses 18..53 name the failed check.
+ * host holds on HVF. A wait nobody interrupts hangs its case. Exit statuses
+ * 18..53 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the

@@ -3814,8 +3814,7 @@ fn soft_run_ring_signals_end_the_roots_host_read() {
 /// read and the wait return `EINTR`, or restart under `SA_RESTART`; a default,
 /// ignored or blocked `SIGCHLD` ends neither; and one of two waiting threads
 /// takes it. On main `SIGCHLD` was queued and the wait went on. Compared with
-/// the same binary run on the host. The last case is the root's own read, which
-/// the host holds for it (#4366).
+/// the same binary run on the host. The last case is the root's own read (#4366).
 #[test]
 fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
     const NAME: &str = "child_exit_interrupts_waits";
