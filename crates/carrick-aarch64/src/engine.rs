@@ -5679,7 +5679,13 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         prot: u64,
         owner_reserved: bool,
     ) -> Result<(), MemoryError> {
-        self.publish_protection(address, len, prot, owner_reserved, UntouchedTag::Keep)
+        // MUTANT M3: mprotect(PROT_NONE) calls every page it hides untouched.
+        let tag = if prot == 0 {
+            UntouchedTag::Set
+        } else {
+            UntouchedTag::Keep
+        };
+        self.publish_protection(address, len, prot, owner_reserved, tag)
     }
 
     fn protect_owner_reserved_range(
