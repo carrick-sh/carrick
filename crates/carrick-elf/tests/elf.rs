@@ -544,6 +544,10 @@ mod linux {
         let (mut file, machine) = real();
         let header = *Elf::parse(&file, machine).ok().unwrap().header();
         let end = header.segments.0 as usize + usize::from(header.segment_count) * SEGMENT;
+        assert!(
+            end < 4096,
+            "every linker puts them at the front: {header:?}"
+        );
         let every: Vec<u8> = (0..=255).collect();
         damage(&mut file, end, machine, &every);
         for len in 0..=end {

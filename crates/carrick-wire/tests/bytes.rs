@@ -140,8 +140,14 @@ fn a_cursor_never_passes_the_end() {
     const BYTES: [u8; 13] = [1, 2, 0, 4, 5, 0, 0, 8, 9, 10, 0, 12, 13];
     for len in 0..=BYTES.len() {
         let all = &BYTES[..len];
-        for at in 0..=len {
-            let start = Cursor::starting(all, at).unwrap();
+        // It either starts there, or gets there.
+        let gets_there = |at| {
+            let mut cursor = Cursor::new(all);
+            cursor.bytes(at).map(|_| cursor)
+        };
+        let starts = (0..=len).map(|at| (at, Cursor::starting(all, at)));
+        for (at, start) in starts.chain((0..=len).map(|at| (at, gets_there(at)))) {
+            let start = start.unwrap();
             assert_eq!((start.rest(), start.is_empty()), (&all[at..], at == len));
             // Where it should be afterwards, or `None` if it shouldn't have moved.
             let check = |what: &str, cursor: Cursor<'_>, went: bool, to: Option<usize>| {
