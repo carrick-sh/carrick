@@ -754,5 +754,6 @@ planted! {
     barge = super::bug::BARGE, [fifo_quits];
     any_refused_blind = super::bug::ANY_REFUSED_BLIND, [any_ready_and_signalled];
     batch_reads_late = super::bug::BATCH_READS_LATE, [wake_all];
+    locks_one_gate_twice = super::bug::LOCKS_ONE_GATE_TWICE, [requeue_same_gate];
     look_then_clear = super::LOOK_THEN_CLEAR, [signal];
 }

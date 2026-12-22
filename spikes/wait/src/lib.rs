@@ -93,6 +93,7 @@ pub mod bug {
     pub const ANY_REFUSED_BLIND: u8 = 20; // `wait_any` as designed: an alert hides a ready gate
     pub const BATCH_READS_LATE: u8 = 21; // the next thread to queue is looked up after queueing this one
     pub const POST_RELAXED: u8 = 22;
+    pub const LOCKS_ONE_GATE_TWICE: u8 = 24; // a requeue whose two words share a bucket, as designed
     pub const REST_RELAXED: u8 = 23; // not a bug: every ordering that no scenario needs
 }
 

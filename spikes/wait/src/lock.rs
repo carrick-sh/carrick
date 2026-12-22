@@ -98,7 +98,7 @@ impl<V: Law<P>, L: Level, P: Platform> Locked<V, L, P> {
                     })
                 })
             };
-            if core::ptr::eq(self, b) {
+            if core::ptr::eq(self, b) && P::bug() != bug::LOCKS_ONE_GATE_TWICE {
                 self.raw.hold(body)
             } else if core::ptr::from_ref(self) < core::ptr::from_ref(b) {
                 self.raw.hold(|| b.raw.hold(body))
