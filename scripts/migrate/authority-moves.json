@@ -2,6 +2,11 @@
   "schema": 1,
   "authority_debt": [
     {
+      "from": "carrick_core::mm::transaction::user_write::CopyoutPreparation",
+      "to": "carrick_core::mm::transaction::user_write::CopyoutDelivery",
+      "issue": 4374
+    },
+    {
       "from": "carrick_runtime::vcpu_loop::executor::preemption::PreemptionDriver::start::CARRICK_FAIR_PREEMPTION",
       "to": "carrick_kernel::kernel::scheduler::driver::PreemptionDriver::start::CARRICK_FAIR_PREEMPTION",
       "issue": 4141

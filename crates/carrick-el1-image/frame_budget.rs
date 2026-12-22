@@ -286,7 +286,7 @@ impl Frames {
             "::deliver_copyout::",
             "::deliver_owned_copyout::",
             "::write_owner_output::",
-            "::write_owned_output::",
+            "::access_owned::",
         ]) + hold;
         let source = self.sum(&[
             "::deliver_owned_copyout::_$u7b$$u7b$closure",

@@ -985,15 +985,6 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             Err(error) => Err(error),
         })
     }
-    fn prepare_owned_read(
-        &mut self,
-        _: &Self::Mm,
-        request: carrick_core::user_copy::GuestCopyRequest,
-    ) -> Result<(), NativeProcessError> {
-        assert_eq!(request.access, carrick_guest_arch::Access::Read);
-        PREPARED_READS.with(|reads| reads.borrow_mut().push((request.address, request.len)));
-        self.prepare_copy_error.map_or(Ok(()), Err)
-    }
     #[cfg(test)]
     fn copyout_fault(
         &self,
@@ -1042,12 +1033,20 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             Err(carrick_core::mm::transaction::MmError::Core)
         }
     }
-    fn write_owned_output(
+    fn access_owned(
         &mut self,
         mm: &Self::Mm,
-        request: carrick_core::mm::transaction::CopyoutRequest,
-        write: carrick_core::mm::transaction::HeldWrite<'_>,
+        address: UserVa,
+        len: carrick_guest_arch::GuestLen,
+        access: carrick_core::mm::transaction::UserAccess<'_>,
     ) -> Result<(), NativeProcessError> {
+        let write = match access {
+            carrick_core::mm::transaction::UserAccess::PrepareRead => {
+                PREPARED_READS.with(|reads| reads.borrow_mut().push((address, len)));
+                return self.prepare_copy_error.map_or(Ok(()), Err);
+            }
+            carrick_core::mm::transaction::UserAccess::Write(write, _) => write,
+        };
         #[cfg(test)]
         ENTROPY_PREPARES.with(|count| count.set(count.get() + 1));
         #[cfg(test)]
@@ -1057,10 +1056,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         #[cfg(test)]
         if ENTROPY_WRITABLE_END.with(|limit| {
             limit.get().is_some_and(|limit| {
-                request
-                    .address
+                address
                     .raw()
-                    .checked_add(request.len.raw())
+                    .checked_add(len.raw())
                     .is_none_or(|end| end > limit.raw())
             })
         }) {
@@ -1069,7 +1067,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         if let Some(error) = self.prepare_copy_error.or(self.child_copy_error)
             && self
                 .child_copy_error_at
-                .is_none_or(|at| request.address.raw() == at)
+                .is_none_or(|at| address.raw() == at)
         {
             // As the production venues do, a preparation selects the page a
             // copy could not supply on this CPU's lane and answers with that
@@ -1077,12 +1075,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             return Err(if error == NativeProcessError::NeedsSupply {
                 #[cfg(test)]
                 {
-                    select_on_test_lane(
-                        self.zone,
-                        self.waker_slot,
-                        mm.mm.raw().get(),
-                        request.address,
-                    )
+                    select_on_test_lane(self.zone, self.waker_slot, mm.mm.raw().get(), address)
                 }
                 #[cfg(not(test))]
                 {
@@ -1095,31 +1088,28 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         }
         match write {
             carrick_core::mm::transaction::HeldWrite::Bytes(bytes) => {
-                return match self.copy_owned_bytes(mm, request.address, bytes) {
+                return match self.copy_owned_bytes(mm, address, bytes) {
                     // The production write supplies the page and copies again
                     // before it answers.
                     Err(NativeProcessError::NeedsSupply) => {
-                        self.copy_owned_bytes(mm, request.address, bytes)
+                        self.copy_owned_bytes(mm, address, bytes)
                     }
                     copied => copied,
                 };
             }
             carrick_core::mm::transaction::HeldWrite::Prepare => {
                 if let Some(hook) = &mut self.on_copy_complete {
-                    hook(request.address);
+                    hook(address);
                 }
             }
             carrick_core::mm::transaction::HeldWrite::Source(source) => {
                 // The page is prepared before the source may write to it.
                 if let Some(hook) = &mut self.on_copy_complete {
-                    hook(request.address);
+                    hook(address);
                 }
                 // SAFETY: nothing else edits the fixture's memory.
                 source(&unsafe {
-                    carrick_core::mm::transaction::HeldOutput::under_editor(
-                        request.address,
-                        request.len,
-                    )
+                    carrick_core::mm::transaction::HeldOutput::under_editor(address, len)
                 });
             }
         }
