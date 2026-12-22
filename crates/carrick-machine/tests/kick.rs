@@ -50,39 +50,50 @@ fn thread_exit_clears_target_even_without_stop_listening() {
 
 #[test]
 fn send_waits_for_stop_and_never_interrupts_an_exited_target() {
-    for _ in 0..200 {
-        let kick = Arc::new(Kick::<u64>::new());
-        let exited = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let saw_exited = Arc::new(AtomicBool::new(false));
+    let kick = Arc::new(Kick::<u64>::new());
+    let entered = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    let saw_exited = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(std::sync::Barrier::new(2));
 
-        let (k, e, s, bad) = (
-            kick.clone(),
-            exited.clone(),
-            stop.clone(),
-            saw_exited.clone(),
-        );
-        let kicker = thread::spawn(move || {
-            while !s.load(SeqCst) {
-                k.send(|_| {
-                    if e.load(SeqCst) {
-                        bad.store(true, SeqCst);
-                    }
-                });
+    let (k, ent, e, bad, r) = (
+        kick.clone(),
+        entered.clone(),
+        exited.clone(),
+        saw_exited.clone(),
+        ready.clone(),
+    );
+    let kicker = thread::spawn(move || {
+        r.wait();
+        let mut ran = false;
+        k.send(|_| {
+            ran = true;
+            ent.store(true, SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+            while std::time::Instant::now() < deadline {
+                if e.load(SeqCst) {
+                    bad.store(true, SeqCst);
+                    break;
+                }
+                std::hint::spin_loop();
             }
         });
-        let (k, e) = (kick.clone(), exited.clone());
-        thread::spawn(move || {
-            k.listen(1).unwrap();
-            k.stop_listening();
-            e.store(true, SeqCst);
-        })
-        .join()
-        .unwrap();
-        stop.store(true, SeqCst);
-        kicker.join().unwrap();
-        assert!(!saw_exited.load(SeqCst), "send ran after stop_listening");
-    }
+        assert!(ran, "send never overlapped with listen");
+    });
+    let (k, ent, e, r) = (kick.clone(), entered.clone(), exited.clone(), ready.clone());
+    thread::spawn(move || {
+        k.listen(1).unwrap();
+        r.wait();
+        while !ent.load(SeqCst) {
+            std::hint::spin_loop();
+        }
+        k.stop_listening();
+        e.store(true, SeqCst);
+    })
+    .join()
+    .unwrap();
+    kicker.join().unwrap();
+    assert!(!saw_exited.load(SeqCst), "send ran after stop_listening");
 }
 
 #[test]
@@ -99,4 +110,43 @@ fn listen_refuses_a_second_target_on_one_thread() {
     first.stop_listening();
     second.listen(2).unwrap();
     second.stop_listening();
+}
+
+#[test]
+fn listen_refuses_a_second_thread_on_the_same_kick() {
+    let kick = Arc::new(Kick::<u64>::new());
+    kick.listen(1).unwrap();
+    let other = kick.clone();
+    let refused = thread::spawn(move || other.listen(2)).join().unwrap();
+    assert_eq!(refused, Err(AlreadyListening));
+    let mut got = None;
+    kick.send(|target| got = Some(target));
+    assert_eq!(got, Some(1), "refused second thread cleared first target");
+    kick.stop_listening();
+}
+
+#[test]
+fn panic_in_send_does_not_poison_kick() {
+    let kick = Arc::new(Kick::<u64>::new());
+    kick.listen(7).unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        kick.send(|_| panic!("adapter boom"));
+    }));
+    assert!(res.is_err());
+    let mut got = None;
+    kick.send(|target| got = Some(target));
+    assert_eq!(got, Some(7));
+    kick.stop_listening();
+    let k = kick.clone();
+    thread::spawn(move || {
+        k.listen(9).unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            k.send(|_| panic!("adapter boom 2"));
+        }));
+    })
+    .join()
+    .unwrap();
+    let mut got = None;
+    kick.send(|target| got = Some(target));
+    assert_eq!(got, None);
 }
