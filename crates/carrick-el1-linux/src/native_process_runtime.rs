@@ -13007,6 +13007,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ExitAttempt::MembersOwed => {}
             }
         };
+        #[cfg(test)]
+        host_test_support::exit_published();
         let ExitPublication {
             settled,
             file_table,

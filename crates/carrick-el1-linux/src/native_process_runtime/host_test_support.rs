@@ -180,6 +180,22 @@ std::thread_local! {
     /// has not parked yet, where the release can still overtake it (#4386).
     static ON_RESERVED_EXIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once right after the next exit's publication, the first moment
+    /// another CPU can see the reparented children (#4386).
+    static ON_PUBLISHED_EXIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn on_next_published_exit(hook: Box<dyn FnOnce()>) {
+    ON_PUBLISHED_EXIT.with(|slot| assert!(slot.borrow_mut().replace(hook).is_none()));
+}
+
+#[cfg(test)]
+pub(super) fn exit_published() {
+    if let Some(hook) = ON_PUBLISHED_EXIT.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 #[cfg(test)]

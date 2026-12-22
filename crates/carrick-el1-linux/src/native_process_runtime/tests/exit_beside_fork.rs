@@ -760,6 +760,107 @@ fn exit_waits_for_a_sibling_then_for_a_birth<C, B>(
     assert!(!family.is_live(root));
 }
 
+/// Linux undoes a dying process's semaphores before its children see their new
+/// parent: a child that watches `getppid` may take the unit at once.
+fn semaphores_are_undone_before_the_children_are_reparented<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let Scene {
+        family,
+        exiting: (exit_cpu, exiting),
+        orphan,
+        ..
+    } = scene::<C, B>(make_words, Reserved::Child);
+    let orphan = orphan.unwrap();
+    let semaphore = family.take_semaphore_with_undo(exiting);
+    let seen = Rc::new(Cell::new(None));
+    super::on_next_published_exit(Box::new({
+        let seen = seen.clone();
+        move || seen.set(Some((family.parent(orphan), family.semaphore(semaphore))))
+    }));
+    family.on(exit_cpu, exiting, |entry| {
+        assert!(matches!(
+            entry.exit_group(5),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert_eq!(entry.take_run_failure(), None);
+    });
+    assert_eq!(
+        seen.get(),
+        Some((Some(family.root), 1)),
+        "the child sees its new parent and the semaphore its old one gave back"
+    );
+}
+
+/// The container's first process adopts orphans, so its relatives can grow
+/// while its exit waits. No process may start a fork behind that exit, a
+/// grandchild included: each could be orphaned mid-fork and make it wait again.
+fn waiting_init_exit_holds_back_every_fork<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let (family, root_cpu) = Family::<C>::new::<B>(make_words);
+    let root = family.root;
+    let root_record = family.fixture.record;
+    let child = family.fork(root_cpu, root);
+    let child_cpu = family.place(1, child);
+    let grandchild = family.fork(child_cpu, child);
+    let grandchild_cpu = family.place(2, grandchild);
+    let grandchild_record = family.record(grandchild);
+    let met = Rc::new(Cell::new(false));
+    super::on_next_prepare_mm(Box::new({
+        let met = met.clone();
+        move || {
+            family.on(root_cpu, root, |entry| {
+                assert!(matches!(
+                    entry.exit_group(5),
+                    LifecycleOutcome::Transferred { .. }
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                assert_eq!(entry.take_root_exit(), None);
+                assert!(entry.take_handoff_receipt().is_some());
+            });
+            assert!(family.is_parked(root_record), "it waits for its child");
+            let children = family.children(grandchild);
+            family.on(grandchild_cpu, grandchild, |entry| {
+                let _ = entry.fork(ProcessForkChildTid::NONE);
+                assert_eq!(entry.take_run_failure(), None);
+                let _ = entry.take_handoff_receipt();
+            });
+            assert_eq!(
+                family.children(grandchild),
+                children,
+                "no process forks while the first process waits to exit"
+            );
+            assert!(family.is_parked(grandchild_record));
+            met.set(true);
+        }
+    }));
+    family.fork(child_cpu, child);
+    assert!(met.get(), "the exit ran inside the child's fork");
+    assert!(!family.is_parked(root_record), "the release wakes the exit");
+    assert!(
+        family.is_parked(grandchild_record),
+        "the child's release is not the end of the exit"
+    );
+    assert!(family.select_record(root_cpu, root, root_record));
+    let exited = family.on(root_cpu, root, |entry| {
+        assert!(entry.resume_pending_lifecycle().is_some());
+        assert_eq!(entry.take_run_failure(), None);
+        entry.take_root_exit()
+    });
+    assert_eq!(exited, Some(LinuxWaitStatus::exited(5)));
+    assert!(
+        !family.is_parked(grandchild_record),
+        "no fork stays held back by an exit that has ended"
+    );
+}
+
 macro_rules! both_isas {
     ($contract:ident, $reserved:expr, $x86:ident, $aarch64:ident) => {
         #[test]
@@ -839,6 +940,32 @@ fn exit_waits_for_a_sibling_then_for_a_birth_x86() {
 #[test]
 fn exit_waits_for_a_sibling_then_for_a_birth_aarch64() {
     exit_waits_for_a_sibling_then_for_a_birth::<Aarch64ParkedContext, Aarch64Mmu>(
+        super::terminal_park_tests::arm_syscall_words,
+    );
+}
+
+#[test]
+fn semaphores_are_undone_before_the_children_are_reparented_x86() {
+    semaphores_are_undone_before_the_children_are_reparented::<super::ParkedContextWords, X86Mmu>(
+        words,
+    );
+}
+
+#[test]
+fn semaphores_are_undone_before_the_children_are_reparented_aarch64() {
+    semaphores_are_undone_before_the_children_are_reparented::<Aarch64ParkedContext, Aarch64Mmu>(
+        super::terminal_park_tests::arm_syscall_words,
+    );
+}
+
+#[test]
+fn waiting_init_exit_holds_back_every_fork_x86() {
+    waiting_init_exit_holds_back_every_fork::<super::ParkedContextWords, X86Mmu>(words);
+}
+
+#[test]
+fn waiting_init_exit_holds_back_every_fork_aarch64() {
+    waiting_init_exit_holds_back_every_fork::<Aarch64ParkedContext, Aarch64Mmu>(
         super::terminal_park_tests::arm_syscall_words,
     );
 }
