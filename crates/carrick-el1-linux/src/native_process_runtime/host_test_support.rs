@@ -3818,18 +3818,71 @@ fn post_arm_exec_adoption_failure_is_sigsegv() {
     refused_exec_case(true);
 }
 
+/// Where a SIGKILL from another process lands while an exec completes.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecKill {
+    /// Before the exec resumes; its successor is then refused.
+    BeforeRefusedAdoption,
+    /// Before the exec resumes; its successor is then committed.
+    BeforeCommit,
+    /// Inside the adoption crossing of a successor that is then committed.
+    DuringAdoption,
+}
+
+#[cfg(test)]
+const EXEC_KILLS: [ExecKill; 3] = [
+    ExecKill::BeforeRefusedAdoption,
+    ExecKill::BeforeCommit,
+    ExecKill::DuringAdoption,
+];
+
+/// #4358: a root killed while its exec completes ends the run with SIGKILL,
+/// and the resume itself says so: the scheduler reads the status nowhere else.
 #[cfg(test)]
 #[test]
-fn lost_exec_race_keeps_winner_signal_instead_of_sigsegv() {
-    for adoption_failure in [false, true] {
-        lost_exec_fatal_signal_case_for::<
-            ParkedContextWords,
-            carrick_mmu_core::x86::owner_mmu::X86Mmu,
-        >(words, adoption_failure);
-        lost_exec_fatal_signal_case_for::<
+fn a_root_killed_as_its_exec_completes_reports_sigkill_x86() {
+    for kill in EXEC_KILLS {
+        killed_exec_case_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words, kill, true,
+        );
+    }
+}
+
+/// The ARM half of [`a_root_killed_as_its_exec_completes_reports_sigkill_x86`].
+#[cfg(test)]
+#[test]
+fn a_root_killed_as_its_exec_completes_reports_sigkill_aarch64() {
+    for kill in EXEC_KILLS {
+        killed_exec_case_for::<
             carrick_el1_abi::Aarch64ParkedContext,
             carrick_mmu_core::owner_mmu::Aarch64Mmu,
-        >(arm_words, adoption_failure);
+        >(arm_words, kill, true);
+    }
+}
+
+/// #4358: a forked child killed while its exec completes retires the space it
+/// is on: the predecessor's if the exec was refused, else the successor's.
+#[cfg(test)]
+#[test]
+fn a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_x86() {
+    for kill in EXEC_KILLS {
+        killed_exec_case_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words, kill, false,
+        );
+    }
+}
+
+/// The ARM half of
+/// [`a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_x86`].
+#[cfg(test)]
+#[test]
+fn a_child_killed_as_its_exec_completes_retires_the_space_it_runs_on_aarch64() {
+    for kill in EXEC_KILLS {
+        killed_exec_case_for::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, kill, false);
     }
 }
 
@@ -3924,14 +3977,15 @@ fn refused_exec_case_for<
             &mut service,
         )
         .unwrap();
-    assert!(matches!(
-        entry.resume_checkpoint(|_| Ok(None)),
-        Ok(NativeResume::Left(None))
-    ));
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
     assert!(entry.take_run_failure().is_none());
+    let Ok(NativeResume::Left(status)) = resumed else {
+        panic!("a root refused past the point of no return never returns to its program");
+    };
     assert_eq!(
-        entry.take_root_exit().map(|status| status.raw()),
+        status.map(|status| status.raw()),
         Some(carrick_signal_core::policy::ExecPastNoReturn::SIGNAL.number()),
+        "the resume reports the root's status"
     );
     assert_eq!(take_exec_cancellations(), vec![113]);
     assert_eq!(fixture.task.mm.key.load(Ordering::Acquire), 1);
@@ -3939,12 +3993,13 @@ fn refused_exec_case_for<
 }
 
 #[cfg(test)]
-fn lost_exec_fatal_signal_case_for<
+fn killed_exec_case_for<
     C: ProcessContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
-    adoption_failure: bool,
+    kill: ExecKill,
+    root: bool,
 ) {
     let _ = take_exec_cancellations();
     let fixture = native_exec_fixture_for::<C, B>(make_words);
@@ -3952,6 +4007,7 @@ fn lost_exec_fatal_signal_case_for<
         zone: fixture.zone,
         slot: fixture.slot,
     };
+    let process = fixture.runtime.graph.lock().root_key;
     let mut service = fixture.service();
     {
         let mut entry = fixture
@@ -3986,21 +4042,50 @@ fn lost_exec_fatal_signal_case_for<
         0xc0_0000,
         false,
     );
-    if adoption_failure {
-        let index = fixture.zone.spaces.find(successor_mm.raw()).unwrap();
-        assert!(fixture.zone.spaces.bind_initial_root(
-            index,
-            successor_mm.raw(),
-            0xd0_0000,
-            0xd0_0000,
-        ));
+    // `kill(process, SIGKILL)` from another process: the production enqueue,
+    // which records the terminal cause before it queues the signal.
+    let send = {
+        let runtime = fixture.runtime.clone();
+        move || {
+            let signals = runtime
+                .graph
+                .lock()
+                .owner
+                .task(process)
+                .unwrap()
+                .native()
+                .resources()
+                .signals
+                .clone();
+            let _ = signals.enqueue(process, carrick_signal_core::policy::Signal::KILL, None);
+        }
+    };
+    match kill {
+        ExecKill::BeforeRefusedAdoption => {
+            let index = fixture.zone.spaces.find(successor_mm.raw()).unwrap();
+            assert!(fixture.zone.spaces.bind_initial_root(
+                index,
+                successor_mm.raw(),
+                0xd0_0000,
+                0xd0_0000,
+            ));
+            send();
+        }
+        ExecKill::BeforeCommit => send(),
+        ExecKill::DuringAdoption => {
+            EXEC_ADOPT_PROBE.with(|probe| *probe.borrow_mut() = Some(Box::new(send)));
+        }
     }
-    // Simulate a concurrent SIGKILL upgrading the process cancellation cause
-    // before the exec caller finishes adoption or retracts exec cancellation.
-    fixture
-        .page
-        .process_exit_custody()
-        .publish_cancellation(carrick_core::terminal::ProcessCancellation::FatalSignal);
+    let _ = take_vfork_venue();
+    if !root {
+        // A forked process: its MM is fork stock.
+        fixture.runtime.graph.lock().root_key = TaskKey {
+            serial: TaskSerial::from_registry_allocation(
+                NonZeroU64::new(0x8000_0000_0000_0081).unwrap(),
+            ),
+            ..process
+        };
+    }
 
     let selected = fixture
         .zone
@@ -4022,14 +4107,31 @@ fn lost_exec_fatal_signal_case_for<
             &mut service,
         )
         .unwrap();
-    assert!(matches!(
-        entry.resume_checkpoint(|_| Ok(None)),
-        Ok(NativeResume::Left(None))
-    ));
-    assert!(entry.take_run_failure().is_none());
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    assert!(entry.take_run_failure().is_none(), "{kill:?}");
+    drop(entry);
+    let Ok(NativeResume::Left(status)) = resumed else {
+        panic!("{kill:?}: a killed exec never returns to its program");
+    };
     assert_eq!(
-        entry.take_root_exit().map(|status| status.raw()),
-        Some(carrick_signal_core::policy::Signal::KILL.number()),
+        status.map(|status| status.raw()),
+        root.then_some(carrick_signal_core::policy::Signal::KILL.number()),
+        "{kill:?}: the resume reports the root's status, and only the root's"
+    );
+    let own = if kill == ExecKill::BeforeRefusedAdoption {
+        fixture.address.mm.raw().get()
+    } else {
+        successor_mm.raw()
+    };
+    assert_eq!(
+        fixture.zone.installed_space(fixture.slot),
+        own,
+        "{kill:?}: the exit ran on the process's own space"
+    );
+    assert_eq!(
+        take_vfork_venue().retires,
+        if root { vec![] } else { vec![own] },
+        "{kill:?}: only a forked child's exit retires its space"
     );
 }
 
