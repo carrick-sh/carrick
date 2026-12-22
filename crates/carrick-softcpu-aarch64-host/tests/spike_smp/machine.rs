@@ -452,6 +452,8 @@ pub struct Today {
     pub late_tag: bool,
     /// Slow stores use `memcpy`.
     pub memcpy: bool,
+    /// A planted bug: store the number 1,000 again once the peer answered it.
+    pub twice: bool,
     /// Never lend this page for writing: every store to it is a slow one.
     pub slow_page: u64,
 }
@@ -557,6 +559,12 @@ impl Mem<'_> {
                 cell!(AtomicWidth::U8, to + i as u64, |c, T| c
                     .store(*b as T as _, SeqCst));
             }
+        }
+        if self.today.twice && bytes == 1_000u64.to_le_bytes() {
+            while Ram::the().get(to) == 1_000 {
+                std::hint::spin_loop();
+            }
+            Ram::the().put(to, 1_000);
         }
         if self.atomics == Atomics::Table {
             self.world.table.bump_write_range(to, bytes.len());

@@ -419,30 +419,69 @@ fn spike_6b_a_page_becoming_code_is_never_stale() {
     assert_eq!(bad, 0);
 }
 
-/// Two CPUs take turns on one word through the slow store path. A store that
-/// writes twice wipes out the other CPU's answer.
+/// Two CPUs take turns storing the next number through the slow store path. A
+/// store that lands twice wipes out the peer's answer. That leaves the word at
+/// `w`, the CPU that stored it waiting for `w + 1`, and the CPU that had
+/// answered it waiting for `w + 2`. Both then leave, and the pair starts again.
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6c_a_slow_store_writes_once() {
     let _alone = alone();
-    let n = rounds(50_000_000);
-    for (memcpy, name) in [(false, "engine"), (true, "today's memcpy")] {
-        let r = Engine::new(Atomics::Native, Flush::Rendezvous).like_today(Today {
+    let engine = |memcpy, twice| {
+        Engine::new(Atomics::Native, Flush::Rendezvous).like_today(Today {
             memcpy,
+            twice,
             slow_page: X,
             ..Today::default()
-        });
+        })
+    };
+    let pair = |r: &Engine, n, misses| {
+        r.ram().put(X, 0);
+        let out = r.pair([0, 1].map(|first| (&p::TURNS, vec![X, first, n, misses])));
+        (r.ram().get(X), out)
+    };
+    let sve = std::arch::is_aarch64_feature_detected!("sve");
+    let n = rounds(100_000_000);
+    for (memcpy, planted, name, n) in [
+        (false, false, "engine", n),
+        (false, true, "BUG stores 1000 twice", 1_500),
+        (true, false, "today's memcpy", n),
+    ] {
+        let r = engine(memcpy, planted);
         r.ram().zero();
-        let out = r.pair([(&p::TURNS, vec![X, 0, n]), (&p::TURNS, vec![X, 1, n])]);
-        let lost = out[0][0] + out[1][0];
+        let (mut done, mut twice, mut other, mut first) = (0, 0, 0, String::new());
+        while done < n {
+            let (word, out) = pair(&r, n - done, 1);
+            done += word.max(1);
+            if out[0][0] + out[1][0] != 0 {
+                let waits = [out[0][1], out[1][1]];
+                let doubled = waits.iter().min() == Some(&(word + 1))
+                    && waits.iter().max() == Some(&(word + 2));
+                *(if doubled { &mut twice } else { &mut other }) += 1;
+                if twice + other == 1 {
+                    first = format!(" first: word={word} waits={waits:?}");
+                }
+            }
+        }
         row(
             "slow-store-turns",
             "idle",
             name,
-            format!("turns={n} lost={lost}"),
+            format!("turns={n} doubled={twice} other={other} sve={sve}{first}"),
         );
-        assert!(memcpy || lost == 0);
+        assert_eq!(other, 0);
+        assert!(memcpy || twice == u64::from(planted));
     }
+    // How long a pair that goes on after one doubled store stays out of step.
+    let r = engine(false, true);
+    r.ram().zero();
+    let (word, out) = pair(&r, 1_000_000, 32);
+    row(
+        "slow-store-turns",
+        "idle",
+        "BUG twice, goes on",
+        format!("word={word} [misses, waits, saw]={out:?}"),
+    );
 }
 
 /// Message passing and store buffering. `weak` counts the outcome barriers

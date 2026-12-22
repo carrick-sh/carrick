@@ -374,8 +374,10 @@ program!(
     "mov x30, x17"
 );
 
-// x0 = word, x1 = the first value to wait for, x2 = last. Two CPUs take turns:
-// wait for my value, store the next one. Returns the turns that never came.
+// x0 = word, x1 = the first value to wait for, x2 = last, x3 = misses allowed.
+// Two CPUs take turns: wait for my value, store the next one. A value that
+// doesn't come within 2^25 looks is a miss: store anyway, or leave at the last
+// one allowed. Returns the misses, the value waited for and the last one seen.
 program!(
     TURNS,
     spk_turns,
@@ -388,12 +390,15 @@ program!(
     "add x6, x6, #1",
     "tbz x6, #25, 2b",
     "add x4, x4, #1",
-    "3: add x5, x1, #1",
-    "str x5, [x0]",
+    "cmp x4, x3",
+    "b.hs 4f",
+    "3: add x7, x1, #1",
+    "str x7, [x0]",
     "add x1, x1, #2",
     "cmp x1, x2",
     "b.lo 1b",
-    "mov x0, x4"
+    "4: mov x0, x4",
+    "mov x2, x5"
 );
 
 /// The branch at `at` and its 64 targets, each returning its own number.
