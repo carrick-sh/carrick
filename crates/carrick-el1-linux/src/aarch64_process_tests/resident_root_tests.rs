@@ -237,7 +237,7 @@ fn an_unswitched_registered_home_is_never_entered_or_supplied() {
     assert!(zone.keeps_entry_home(fixture.slot, zone.record_ref(home)));
 
     assert_eq!(
-        crate::cow_resolver::fault_venue(zone, fixture.slot, &fixture.task),
+        NativeEntryVenue::select_fault(zone, fixture.slot, &fixture.task),
         Err(RetainedHomeRefusal::Unswitched)
     );
     assert_eq!(refusals(fixture), 1);
@@ -264,7 +264,7 @@ fn an_unswitched_registered_home_is_never_entered_or_supplied() {
 fn a_resident_roots_fault_is_its_own_records() {
     let fixture = slot_root();
     let home = resident_root(fixture);
-    let venue = || crate::cow_resolver::fault_venue(fixture.zone, fixture.slot, &fixture.task);
+    let venue = || NativeEntryVenue::select_fault(fixture.zone, fixture.slot, &fixture.task);
     assert_eq!(venue(), Ok(NativeEntryVenue::NativeProcess(home.id)));
     let _ = fixture.zone.rest_home(fixture.slot);
     load_leader(
