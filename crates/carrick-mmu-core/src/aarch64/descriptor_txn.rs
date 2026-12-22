@@ -447,6 +447,8 @@ impl TerminalEdit {
     const ADOPT_PRIVATE: u64 = 1 << 12;
     const UNTOUCHED_KEEP: u64 = 1 << 13;
     const UNTOUCHED_SET: u64 = 1 << 14;
+    /// Both bits: no page both keeps its evidence and is proven untouched.
+    const UNTOUCHED_STORED: u64 = Self::UNTOUCHED_KEEP | Self::UNTOUCHED_SET;
     const KNOWN: u64 = 0xffff;
 
     fn wire(self) -> u64 {
@@ -482,8 +484,12 @@ impl TerminalEdit {
                     | flag(deny_host_buffers, Self::DENY_HOST_BUFFERS)
                     | flag(fork_arm, Self::FORK_ARM)
                     | flag(adopt_private, Self::ADOPT_PRIVATE)
-                    | flag(untouched == UntouchedTag::Keep, Self::UNTOUCHED_KEEP)
-                    | flag(untouched == UntouchedTag::Set, Self::UNTOUCHED_SET)
+                    | match untouched {
+                        UntouchedTag::Drop => 0,
+                        UntouchedTag::Keep => Self::UNTOUCHED_KEEP,
+                        UntouchedTag::Set => Self::UNTOUCHED_SET,
+                        UntouchedTag::Stored => Self::UNTOUCHED_STORED,
+                    }
                     | scoped
             }
         }
@@ -503,11 +509,11 @@ impl TerminalEdit {
                 | Self::ADOPT_PRIVATE
                 | Self::UNTOUCHED_KEEP
                 | Self::UNTOUCHED_SET);
-        let untouched = match flags & (Self::UNTOUCHED_KEEP | Self::UNTOUCHED_SET) {
+        let untouched = match flags & Self::UNTOUCHED_STORED {
             0 => UntouchedTag::Drop,
             Self::UNTOUCHED_KEEP => UntouchedTag::Keep,
             Self::UNTOUCHED_SET => UntouchedTag::Set,
-            _ => return None,
+            _ => UntouchedTag::Stored,
         };
         let op = match word & 0b111 {
             Self::OP_NONE => None,
@@ -3588,7 +3594,12 @@ mod tests {
         let mut rules = alloc::vec![TerminalRule::BusFault];
         for op in ops {
             for bits in 0..16u8 {
-                for untouched in [UntouchedTag::Drop, UntouchedTag::Keep, UntouchedTag::Set] {
+                for untouched in [
+                    UntouchedTag::Drop,
+                    UntouchedTag::Keep,
+                    UntouchedTag::Set,
+                    UntouchedTag::Stored,
+                ] {
                     rules.push(TerminalRule::Pt {
                         op,
                         reset_retired: bits & 1 != 0,
@@ -3663,10 +3674,7 @@ mod tests {
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::FORK_ARM,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::EXEC,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_KEEP,
-            // A page cannot both keep its evidence and be proven untouched.
-            TerminalEdit::OP_INVALIDATE
-                | TerminalEdit::UNTOUCHED_KEEP
-                | TerminalEdit::UNTOUCHED_SET,
+            TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_STORED,
         ] {
             assert_eq!(decode(word), None, "{word:#x}");
         }
