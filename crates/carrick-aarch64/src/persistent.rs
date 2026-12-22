@@ -1194,10 +1194,15 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
     /// `NativeService::serve_host_file`).
     ///
     /// Authenticates `capability` via `resolve_capability` and (for
-    /// `ServiceOrigin::Descendant`) live child custody + `prepare_private_mapping`
+    /// `ServiceOrigin::Descendant`) live address-space custody + `prepare_private_mapping`
     /// BEFORE invoking `serve`: a foreign capability, unparseable record, or
     /// stale/quarantined descendant is refused without invoking `serve` or
     /// mutating source custody (#4145 P0-7).
+    ///
+    /// `with_sources` answers `None` for a descendant whose address space is
+    /// not live, and `Some` without a call for one that runs in the run root's
+    /// (a `vfork` child): its calls are served, and one that needs a retained
+    /// byte source is refused.
     ///
     /// Consumes `self` linearly; external code cannot serve the same ticket twice:
     /// ```compile_fail,E0382
@@ -2318,6 +2323,58 @@ mod retained_native_service_tests {
             assert_eq!(
                 control.service.consume(request.identity),
                 Ok(ServiceResult::Refused)
+            );
+        }
+
+        // 7. #4258: a `vfork` child runs in the run root's address space,
+        //    which is live but keeps no sources here (`with_sources` ->
+        //    `Some` without a call). Its file calls are served; a mapping
+        //    that needs a retained source is refused before the service.
+        for (op, served) in [
+            (carrick_core_abi::host_file::HostFileOp::Read, true),
+            (carrick_core_abi::host_file::HostFileOp::Readlinkat, true),
+            (carrick_core_abi::host_file::HostFileOp::MapPrivate, false),
+        ] {
+            let (mut region, request, control_ptr) = setup_service_fixture_with_origin(
+                make_op(64),
+                carrick_core_abi::service::ServiceOrigin::Descendant,
+            );
+            encode_record(&mut region, op);
+            let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+            let service = unsafe {
+                RetainedNativeService::<(), ()>::take(
+                    region_ptr,
+                    (),
+                    NonZeroU64::MIN,
+                    SlotId::new(0),
+                    noop_deliver,
+                    |_, _, _| panic!("bootstrap payload must not pin dynamic"),
+                )
+            }
+            .unwrap()
+            .expect("pending descendant HostFile notice");
+            let mut serve_calls = 0usize;
+            service
+                .supply_host_file_with_sources(
+                    |cap| (cap == expected_cap).then_some(()),
+                    |_| Some(()),
+                    |(), _, _, executable| {
+                        assert!(executable.is_none(), "{op:?}");
+                        serve_calls += 1;
+                        Ok(NativeHostFileReply::Replied(None))
+                    },
+                )
+                .expect("a borrower's request must complete");
+            assert_eq!(serve_calls, usize::from(served), "{op:?}");
+            let control = unsafe { control_ptr.as_ref() };
+            assert_eq!(
+                control.service.consume(request.identity),
+                Ok(if served {
+                    ServiceResult::Supplied
+                } else {
+                    ServiceResult::Refused
+                }),
+                "{op:?}"
             );
         }
     }

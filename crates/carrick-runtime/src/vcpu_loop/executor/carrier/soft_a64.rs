@@ -1463,13 +1463,14 @@ impl SoftA64ExitService {
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
         service: SoftNativeService,
     ) -> Result<(), TrapError> {
-        let (resources, expected_capability) = {
+        let (root_mm, resources, expected_capability) = {
             let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
                 TrapError::Hypervisor(
                     "soft A64 native host-file service has no root context".into(),
                 )
             })?;
             (
+                context.shared().mm().id().raw(),
                 carrick_kernel::dispatch::resources::HostRootResources::capture(context),
                 carrick_kernel::dispatch::exec_files::native_exec_capability(context),
             )
@@ -1491,10 +1492,16 @@ impl SoftA64ExitService {
                             record,
                             Some(request.identity.birth.record),
                         ),
+                    // A `vfork` child runs in the root's address space, so
+                    // its `/proc/self/exe` is the root's executable.
                     carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
                         .serve_native_host_file_for(
                             record,
-                            executable,
+                            if request.identity.birth.mm.mm().raw() == root_mm {
+                                dispatcher.root_executable_seed()
+                            } else {
+                                executable
+                            },
                             request.identity.birth.record,
                         ),
                 };
