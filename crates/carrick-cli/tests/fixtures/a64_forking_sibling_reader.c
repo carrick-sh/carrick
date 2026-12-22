@@ -11,13 +11,17 @@
  * takes ROUNDS bytes and requires each one, in order. With -DEPOLL it first
  * waits for the pipe with epoll_pwait and requires the one event.
  *
+ * With -DIN_CHILD all of that happens in a forked child, whose copy-on-write
+ * frames come from the kernel's fault service and not from the running copy.
+ * The first process waits for it and exits with its code.
+ *
  * -DREADERS=n is the same contention from the other side: the main thread forks
  * ROUNDS times beside n threads that never stop reading, each its own bytes
  * into its own page, and every fork must return.
  *
  * Exit codes: 42 every byte arrived; 91 pipe2 or epoll setup; 92 clone;
  * 93 epoll_pwait's answer; 94 read's answer; 95 a wrong byte; 96 the sibling's
- * write; 97 its fork; 98 its wait4.
+ * write; 97 a fork; 98 its wait4; 99 a signal ended the -DIN_CHILD child.
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -72,10 +76,12 @@ static void fork_and_reap(void) {
 static int pipes[READERS][2];
 static unsigned char stacks[READERS][16384] __attribute__((aligned(4096)));
 static volatile unsigned char pages[READERS][4096] __attribute__((aligned(4096)));
+/* Readers running. One starts at a time, so each may take its number from here. */
 static int started;
 
 __attribute__((noreturn, used)) void sibling(void) {
-    int me = __atomic_fetch_add(&started, 1, __ATOMIC_SEQ_CST);
+    int me = __atomic_load_n(&started, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&started, me + 1, __ATOMIC_SEQ_CST);
     for (u64 round = 0;; round++) {
         unsigned char byte = (unsigned char)round;
         if (sys(64, (u64)pipes[me][1], (u64)&byte, 1, 0, 0, 0) != 1) {
@@ -133,9 +139,9 @@ __attribute__((noreturn, used)) void _start(void) {
         if (spawn(stacks[reader] + sizeof stacks[reader]) < 0) {
             exit_group(92);
         }
-    }
-    while (__atomic_load_n(&started, __ATOMIC_SEQ_CST) < READERS) {
-        sys(124 /* sched_yield */, 0, 0, 0, 0, 0, 0);
+        while (__atomic_load_n(&started, __ATOMIC_SEQ_CST) == reader) {
+            sys(124 /* sched_yield */, 0, 0, 0, 0, 0, 0);
+        }
     }
     for (u64 round = 0; round < ROUNDS; round++) {
         fork_and_reap();
@@ -144,6 +150,19 @@ __attribute__((noreturn, used)) void _start(void) {
 }
 #else
 __attribute__((noreturn, used)) void _start(void) {
+#ifdef IN_CHILD
+    i64 child = sys(220, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (child < 0) {
+        exit_group(97);
+    }
+    if (child > 0) {
+        int status = 0;
+        if (sys(260, (u64)child, (u64)&status, 0, 0, 0, 0) != child) {
+            exit_group(98);
+        }
+        exit_group((status & 0x7f) ? 99 : (status >> 8) & 0xff);
+    }
+#endif
     if (sys(59, (u64)pipe_ends, 0, 0, 0, 0, 0) != 0) {
         exit_group(91);
     }
