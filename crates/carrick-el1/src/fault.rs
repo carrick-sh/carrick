@@ -5906,6 +5906,62 @@ mod tests {
         bind_carrier: bool,
         with_root: bool,
         hold_editor: bool,
+        resolver: P,
+        cow_resolver: C,
+    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+        use crate::cow::test_support::VA;
+        dispatch_owner_fault_with_root(
+            fault,
+            bind_carrier,
+            |spaces, mm| with_root.then(|| admitted_root(spaces, mm, &[(VA, 4096, 3)])),
+            hold_editor,
+            resolver,
+            cow_resolver,
+        )
+    }
+
+    /// An owner fault on a `MAP_SHARED` page the host backs, as the host
+    /// mirrors its row into the MM's reservation root.
+    fn dispatch_host_backed_owner_fault<C: CowResolver>(
+        fault: FaultClass,
+        protection: carrick_el1_abi::ReservationProtection,
+        cow_resolver: C,
+    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+        use crate::cow::test_support::VA;
+        dispatch_owner_fault_with_root(
+            fault,
+            true,
+            |spaces, mm| {
+                let roots = admitted_root(spaces, mm, &[]);
+                roots
+                    .lock(
+                        spaces.find(mm).unwrap().index(),
+                        carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                    )
+                    .unwrap()
+                    .insert_opaque(
+                        carrick_el1_abi::ReservationRange::new(VA, VA + 4096).unwrap(),
+                        protection,
+                        carrick_el1_abi::ReservationNodeFlags::EMPTY,
+                    )
+                    .unwrap();
+                Some(roots)
+            },
+            false,
+            NoopPreparedResolver,
+            cow_resolver,
+        )
+    }
+
+    fn dispatch_owner_fault_with_root<P: PreparedPageResolver, C: CowResolver>(
+        fault: FaultClass,
+        bind_carrier: bool,
+        root: impl FnOnce(
+            &AddressSpaces,
+            u64,
+        )
+            -> Option<std::boxed::Box<crate::memory::reservations::SharedReservations>>,
+        hold_editor: bool,
         mut resolver: P,
         mut cow_resolver: C,
     ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
@@ -5913,11 +5969,7 @@ mod tests {
         use carrick_el1_abi::FrameGrantResidencyTable;
         let mm = 77;
         let spaces = published_space(mm, ROOT);
-        let roots = if with_root {
-            Some(admitted_root(&spaces, mm, &[(VA, 4096, 3)]))
-        } else {
-            None
-        };
+        let roots = root(&spaces, mm);
         let _held = if hold_editor {
             let idx = spaces.find(mm).unwrap();
             Some(
@@ -5968,6 +6020,61 @@ mod tests {
             &mut cow_resolver,
         );
         (action, supply.outcome(), supply.verdict())
+    }
+
+    /// #4258 L7b.4: a resident root's fault on a page the host backs is
+    /// decided in ring, from the protection its reservation record mirrors.
+    /// A store to a shared page lowered to `PROT_READ`, and any touch of a
+    /// `PROT_NONE` one, is Linux's `SEGV_ACCERR` (mmap(2), mprotect(2)). The
+    /// leaf is not EL1-private and no plan covers a host mapping, so each
+    /// ended the run as a broken fault supply.
+    #[test]
+    fn owner_fault_denied_by_a_host_backed_mapping_declines_with_access() {
+        use carrick_el1_abi::ReservationProtection as Prot;
+        let not_private = || {
+            FixedCow(CowResolution::Refused(Some(
+                carrick_el1_abi::CowDecline::NotEl1Private,
+            )))
+        };
+        let touch = |access| FaultClass::Translation {
+            access,
+            grant_access: match access {
+                LeafAccess::Write => 2,
+                _ => 1,
+            },
+        };
+        for (fault, protection) in [
+            (FaultClass::WritePermission, Prot::READ),
+            (FaultClass::WritePermission, Prot::READ_EXECUTE),
+            (touch(LeafAccess::Write), Prot::READ),
+            (touch(LeafAccess::Write), Prot::NONE),
+            (touch(LeafAccess::Read), Prot::NONE),
+        ] {
+            let (action, outcome, verdict) =
+                dispatch_host_backed_owner_fault(fault, protection, not_private());
+            assert_eq!(
+                (action, outcome),
+                (
+                    Action::Forward,
+                    OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access)
+                ),
+                "{fault:?} on {protection:?}: {verdict:?}"
+            );
+        }
+    }
+
+    /// The converse: a store the host's mapping permits is not a guest fault.
+    /// The ring has no supply for the host's page, and says so.
+    #[test]
+    #[should_panic(expected = "FaultSupplyCowRefused")]
+    fn owner_store_permitted_by_a_host_backed_mapping_is_no_guest_fault() {
+        let _ = dispatch_host_backed_owner_fault(
+            FaultClass::WritePermission,
+            carrick_el1_abi::ReservationProtection::READ_WRITE,
+            FixedCow(CowResolution::Refused(Some(
+                carrick_el1_abi::CowDecline::NotEl1Private,
+            ))),
+        );
     }
 
     struct FixedCow(CowResolution);
