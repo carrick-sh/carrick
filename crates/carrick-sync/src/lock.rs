@@ -1,7 +1,7 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, State, Until,
+    Prompt, RawLock, Slot, Spin, State, Until,
 };
 use core::{
     marker::PhantomData,
@@ -14,19 +14,19 @@ pub trait Law {
 }
 
 /// A spinlock and what it guards.
-pub struct Locked<T, L: Level, P: Platform> {
+pub struct Locked<T, L: Spin, P: Platform> {
     raw: P::Lock,
     value: P::Cell<T>,
     level: PhantomData<fn() -> L>,
 }
 // SAFETY: `value` is reached only while `raw` is held.
-unsafe impl<T: Send, L: Level, P: Platform> Send for Locked<T, L, P> {}
+unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 // SAFETY: as above.
-unsafe impl<T: Send, L: Level, P: Platform> Sync for Locked<T, L, P> {}
+unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
 /// These two have bodies already, from `spikes/wait`: the compiler only checks the lock order in a
 /// closure that something calls.
-impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
+impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     pub fn new(value: T) -> Self {
         Locked {
             raw: P::Lock::new(),
@@ -34,6 +34,8 @@ impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
             level: PhantomData,
         }
     }
+}
+impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -43,7 +45,7 @@ impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
         if P::Lock::ONE {
             todo!("if `H` is a spinlock's level, this lock is held already")
         }
-        self.raw.hold(|| {
+        let hold = || {
             self.value.with(|v| {
                 // SAFETY: we hold `raw`.
                 let v = unsafe { &mut *v };
@@ -51,7 +53,9 @@ impl<T: Law, L: Level, P: Platform> Locked<T, L, P> {
                 v.settle(&mut inner);
                 r
             })
-        })
+        };
+        // SAFETY: `inner` is the only token inside, and it can't sleep or take an earlier lock.
+        unsafe { self.raw.hold(hold) }
     }
 }
 
@@ -149,7 +153,10 @@ impl<P: Platform> SpinLock<P> {
         SpinLock(P::U64::new(0))
     }
     /// `relax` is told how long it has been spinning.
-    pub fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
+    ///
+    /// # Safety
+    /// As for [`RawLock::hold`].
+    pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
         let mut n = 0;
         while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
             while self.0.load(Relaxed) != 0 {

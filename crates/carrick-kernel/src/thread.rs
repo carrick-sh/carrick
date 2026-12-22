@@ -1,9 +1,10 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{Kernel, Process, ThreadRole};
-use carrick_arch::Arch;
-use carrick_mem::{Ref, Space, Sys, UserRange};
+use carrick_arch::{Arch, KernelStack};
+use carrick_mem::{Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{Alert, At, Current, Drain, Killed, Level, Top, Word};
 use carrick_wire::{End, Racy};
+use core::{marker::PhantomData, ops::Deref};
 
 /// The core's own number for a thread. A program never sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +15,15 @@ pub struct Thread<S: Sys> {
     word: Word<S>,
     process: Ref<Process<S>>,
     role: Ref<dyn ThreadRole<S>>,
+    /// Gone once it has been given back.
+    stack: Option<KernelStack>,
+}
+impl<S: Sys> Pooled for Thread<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if let Some(stack) = self.stack.take() {
+            S::memory().stacks.give(at, stack)
+        }
+    }
 }
 impl<S: Sys> Thread<S> {
     pub fn id(&self) -> ThreadId {
@@ -25,25 +35,37 @@ impl<S: Sys> Thread<S> {
     }
 }
 
-/// A thread in the kernel, on behalf of its program. The token and the thread are fields, so that
-/// one call can borrow both: `gate.wait(&mut cx.at, &cx.me, ..)`.
+/// The address space that the running thread is in, and the thread's one count on it. The count lasts
+/// as long as the thread, or until [`Process::commit_space`] changes it. If each call took a count,
+/// all threads of a process would fight over one number.
+pub struct ActiveSpace<S: Sys> {
+    space: Ref<Space<S>>,
+    here: PhantomData<*mut ()>,
+}
+impl<S: Sys> Deref for ActiveSpace<S> {
+    type Target = Space<S>;
+    fn deref(&self) -> &Space<S> {
+        &self.space
+    }
+}
+
+/// A thread in the kernel, on behalf of its program. The token, the thread and its space are fields,
+/// so that one call can borrow all three: `out.write(&mut cx.at, &cx.me, &mut from, ..)`, where
+/// `from` is a copy out of `cx.space`.
 pub struct Cx<'a, S: Sys> {
     pub at: At<'a, Top>,
     pub me: Current<'a, S>,
+    pub space: ActiveSpace<S>,
     thread: &'a Thread<S>,
     kernel: &'static Kernel<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
-impl<S: Sys> Cx<'_, S> {
+impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
     }
-    pub fn process(&self) -> &Ref<Process<S>> {
+    pub fn process(&self) -> &'a Ref<Process<S>> {
         &self.thread.process
-    }
-    /// Counted, not borrowed: `exec` may replace the space while the caller still has this one.
-    pub fn space(&self) -> Ref<Space<S>> {
-        todo!()
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs

@@ -2,7 +2,7 @@
 
 For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided, and this version matches the charter at `3b9609b8e5`. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-The signatures of 4.1 to 4.8 compile, in `crates/`, apart from the host's `ReplyTo`. Nothing else here has been built. Sizes are my estimates, in non-test lines, as low to high. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+The signatures of 4.1 to 4.8 compile, in `crates/`, apart from the host's `ReplyTo`. Nothing else here has been built. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
@@ -44,32 +44,29 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
               carrick-wire: the only code that both sides compile
 ```
 
-| Crate | Holds | May depend on | New lines |
-|---|---|---|---:|
-| `carrick-wire` | boot record, slots, `End`, `Racy`, image format, crash and trace records | nothing | 900–1,200 |
-| `carrick-sync` | lock order, `Gate`, observers, the thread's word | nothing | 800–1,100 |
-| `carrick-arch` | the guest CPU trait | wire | 200–300 |
-| `carrick-mem` | `Ref`, frames, page maps, spaces, copies. Collections that can fail (600–900) | sync, arch, wire | 2,900–3,900 |
-| `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above | 3,700–5,000 |
-| `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire | 2,400–3,400 |
-| `carrick-files` | names, image reader, scratch files, overlay | kernel and below | 3,500–5,500 |
-| `carrick-net` | sockets, ports, loopback | kernel and below | 1,600–2,700 |
-| `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | arch, the CPU leaves | 2,500–3,800 |
-| `carrick-guest-linux` | the Linux personality | everything above | 19,900–31,200 |
-| `carrick-machine` | backend trait, RAM, CPU threads, loader | wire | 900–1,300 |
-| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model | 1,000–1,700 |
-| `carrick` | embedding API, streams, reactor | machine, backends, wire | 1,700–2,600 |
-| `carrick-linux` | host side: Linux container builder | carrick, linux-abi | 400–700 |
-| `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux | 1,200–1,800 |
-| `carrick-ladder` | test runner, toy personality | anything | 1,500–2,500 |
-| `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines (leaves) | machine, cpu-model | 4,500–7,500, plus 29,000 imported |
-| **Total for the first proof** | | | **49,600–76,200** |
+| Crate | Holds | May depend on |
+|---|---|---|
+| `carrick-wire` | boot record, slots, `End`, `Racy`, image format, crash and trace records | nothing |
+| `carrick-sync` | lock order, `Gate`, observers, the thread's word | nothing |
+| `carrick-arch` | the guest CPU trait | wire |
+| `carrick-mem` | `Ref`, frames, page maps, spaces, kernel stacks, copies, collections that can fail | sync, arch, wire |
+| `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above |
+| `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire |
+| `carrick-files` | names, image reader, scratch files, overlay | kernel and below |
+| `carrick-net` | sockets, ports, loopback | kernel and below |
+| `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | arch, the CPU leaves |
+| `carrick-guest-linux` | the Linux personality | everything above |
+| `carrick-machine` | backend trait, RAM, CPU threads, loader | wire |
+| `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model |
+| `carrick` | embedding API, streams, reactor | machine, backends, wire |
+| `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
+| `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
+| `carrick-ladder` | test runner, toy personality | anything |
+| `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | machine, cpu-model |
 
-Other imports, about 4,400 lines before trimming: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
+Other imports: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
-**The core is `sync`, `mem` and `kernel`: 7,400–10,000 lines. At 10,000 we stop and ask what crept in.** The old line was 9,000, but nobody had counted the collections.
-
-**Dependency rules, checked from `cargo metadata`.** Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
+**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
 
 **Words.** *Space*: an address space. *Flush*: a TLB flush; for requests we *ring*. *Image*: a container image; the file we boot is the *kernel file*. *Scratch*: a container's writable layer, in RAM. *Stream*: the guest end of a host byte stream.
 
@@ -81,12 +78,12 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 |---|---|---|
 | **OWNER** | Every fact has one home, in the guest. The host knows a program it started only by a job number | Type: `carrick-wire` has no thread, wait, signal or address space |
 | **DOOR** | Every call from every thread enters through `ThreadRole::syscall`. An unwritten call answers ENOSYS and is counted | Type. Test: each program runs as first process, forked child, child of a second thread, and exec'd child |
-| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: no wake function exists. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
+| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
 | **NOT-YET** | "Not ready" is never a value. An operation starts again only after a wait that finished, and each restart is counted | Type: `Ended` doesn't convert to an error code. Test: say "not yet" at the *n*th place, for every *n*, including `try_now` and every allocation |
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
 | **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed | Type: `Tables` is private. Check: a dropped `Shootdown`. Test: freed frames are poisoned |
-| **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build. Check: a forgotten release |
-| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>` |
+| **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
+| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality | Test: `cargo metadata`, and the kernel file's symbols |
 
@@ -106,11 +103,27 @@ The signatures leave out one thing. Above `carrick-arch`, types carry one parame
 pub struct Racy<'a> { at: NonNull<u8>, len: usize, life: PhantomData<&'a Cell<u8>> }
 impl Racy<'_> {
     pub fn copy_to(&self, out: &mut [u8]);  pub fn copy_from(&self, src: &[u8]);
-    pub fn move_to(&self, to: &Racy<'_>);  pub fn word(&self, at: usize) -> Option<&AtomicU32>;
+    pub fn move_to(&self, to: &Racy<'_>);  pub fn view<T: Atomics>(&self, at: usize) -> Option<&T>;
 }
+pub unsafe trait Atomics: Sync {}  // every byte belongs to an atomic: `AtomicU32`, the slot table, the records
 pub struct End { pub how: How, pub code: u32 }  // `code` is in the dying process's own terms
 pub enum How { Exited, Faulted, Killed, OutOfMemory }
+
+// record.rs: one of each per CPU, at the boot record's `trace` and `crash`
+#[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, _pad: [AtomicU64; 15], entries: [Entry; 2048] }
+#[repr(C, align(512))] pub struct CrashRecord {
+    text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
+    site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
+    text: [AtomicU8; 456],
+}
+
+// command.rs: what the embedder asks for, and what became of it (4.8)
+#[repr(C)] pub struct Command { verb: u32, job: JobId, personality: PersonalityName, stdio: [Offer; 3], payload: u32 }
+pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted, Ended }
 ```
+
+`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
 
 ### 4.2 The backend (`carrick-machine`)
 
@@ -118,7 +131,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 pub trait Backend: Sized + Send + Sync + 'static {
     type Cpu: Cpu;  type Options;
     fn create(cfg: &VmConfig, own: Self::Options, bell: Arc<dyn Bell>) -> Result<(Self, HostFacts), CreateError>;
-    fn ram(&self) -> &Arc<GuestRam>;  // one mapping, never moved, and not inherited if the embedder forks
+    fn ram(&self) -> &Arc<GuestRam>;  // one mapping, never moved, and not inherited if the embedder forks. `mapping()` is for the hypervisor
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;  // read-only, until the machine ends
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<Self::Cpu, CpuError>;
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
@@ -136,10 +149,12 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 `bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac `bind` also asks for a time-constraint thread, because alarms came 0.3 ms late without it and 0.03 ms with it. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
+**A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
+
 ### 4.3 The guest CPU (`carrick-arch`)
 
 ```rust
-pub trait Arch: Sized + 'static {
+pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its answers
     type Regs: UserRegs;  type Extra: Default + Send;  type Pte: PteFormat;
     type Root: Send + Sync;  // the root table, and whatever tag the leaf wants
     type Flush: Flush;  // must be waited for
@@ -147,13 +162,15 @@ pub trait Arch: Sized + 'static {
     fn save_extra(out: &mut Self::Extra);  fn load_extra(from: &Self::Extra);
     unsafe fn switch(from: *mut SavedSp, to: SavedSp);  // another CPU reads `from` before this returns
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
-    unsafe fn new_root(table: Frame) -> Self::Root;  // fills in the kernel's part
-    unsafe fn activate(root: &Self::Root);  fn activate_kernel();
+    const STACKS: usize;  // how many kernel stacks there is room to map
+    unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
+    unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
+    unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
     unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
-    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and the kernel's own pointer
+    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
     fn wake(cpu: CpuId);  fn doorbell();  fn halt(code: HaltCode) -> !;
 }
@@ -162,10 +179,12 @@ pub enum Trap { Syscall { imm: u16 }, PageFault { va: UserVa, access: Access }, 
 
 Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **What #4400 taught us belongs to the leaves:**
 
-- **Flushes.** arm64 broadcasts. x86 sends one interrupt to the whole set. Both take 1.7 µs for 7 busy CPUs, on an M4 and on bare-metal x86. x86 never waits for an idle CPU, which drops its user mappings first, nor for one the host has parked, which KVM offers to flush itself. With 16 CPUs on 8 cores, on nested KVM, that took the median from 4 ms to 28 µs. *Still to show on bare metal:* that KVM really does it.
+- **Flushes.** arm64 broadcasts. x86 sends one interrupt to the whole set. Both take 1.7 µs for 7 busy CPUs. Interrupts stay on in the kernel because a flush waits out any stretch without them: 35 µs on x86 with 50 µs stretches.
+- **x86 never waits for a CPU that isn't running.** An idle one drops its user mappings first. One that the host has parked is flushed by KVM before it runs again, if asked through KVM's steal-time record: one register write at boot and one word for each CPU. #4400 proved it on bare metal: 0 late in 13,000 unmaps when asked, and plenty when not. With 16 CPUs on 4 real ones, a flush that waits for all takes 9 to 17 ms at the median, and one that skips parked CPUs takes 0.78 µs. Where the CPU doesn't offer the record, as on the soft CPU, the leaf waits.
 - **Interrupts must be on before the page-fault path takes any lock.** The prototype deadlocked without that, so it's a day-one test.
-- **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over, in about 150 lines. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
+- **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
 - **Instruction caches.** The M4's is physically indexed, so `publish_code` clears by the address it wrote: nothing stale in 16,000 runs. If the CPU reports any other kind, as M1 boot logs do, it clears the whole cache.
+- **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. A place is mapped once and never unmapped, so no CPU ever flushes a kernel address. `table` is a zeroed frame that comes back if it wasn't needed. `carrick-mem`'s `Stacks` owns the stacks and reuses them. A `KernelStack` is private inside, because `prepare_stack` writes to whatever it's given.
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -175,17 +194,22 @@ pub trait State: Send + 'static {
     fn ready(&self, want: &Self::Want) -> bool;  // may look only at `self` and `want`
     fn take(&mut self, want: &Self::Want) -> Self::Got;
 }
-impl<T: State, L: Level> Gate<T, L> {
+impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `Drain`
     pub fn with<H: Level, R>(&self, at: &mut At<H>, f: impl FnOnce(&mut T, &mut At<L>) -> R) -> R;  // then grants
     pub fn try_now<H: Level>(&self, at: &mut At<H>, want: &T::Want) -> Option<T::Got>;  // for non-blocking calls only
     pub fn wait<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want, until: Until) -> Result<T::Got, Ended>;
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got where T: Prompt;
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
+    pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
 }  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
+pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
+impl Timers { pub fn tick<H: Level>(&self, at: &mut At<H>, now: Instant) -> Option<Instant>; }  // the next deadline, for the alarm
 ```
+
+What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe fn` of `Platform`. Only `carrick-sync` and whoever implements `Platform` call those.
 
 **One mechanism, two kinds of waiter.** A sending stream, an exit report, an `epoll` item and an interval timer wait too, but have no thread. They use the same queue, `ready`, `take` and grant:
 
@@ -197,12 +221,22 @@ pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 | Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
 
+**`withdraw` can meet a node that is already on another CPU's drain list,** which it can't touch. It takes the result and leaves the entry linked. The entry keeps its own count on the owner until it runs and finds nothing. A new grant before then must not link it twice.
+
+**An object's gate may go away once the grant is made.** The node has a small lock of its own, last in the order, which decides whether `granted` or `withdraw` gets the result. Nothing follows a node back to its gate. The owner names the gate each time, as it does to withdraw, and a gate that was moved with a node in it is noticed there.
+
+**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. An object's owner calls `Gate::check` with its node. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
+
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
-**What #4403 corrected.** Its 25 scenarios hold and all 23 planted mistakes are caught, though it has no objects yet and the largest scenarios are cut short. Three rules came out of it:
-- *The clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later is a bug.
-- *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate. The old `requeue` couldn't.
+**What #4403 settled.** Of its 25 scenarios for threads, 20 hold in every possible order and 5 up to a limit. All 24 planted mistakes are caught. Objects aren't modelled yet: that's piece 0.8. The rules that came out of it:
+
+- *Each CPU's clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later makes a later wait time out.
+- *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate.
 - *`wait_any` looks at its gates before it looks at alerts,* because Linux's `ppoll` reports a ready descriptor even with a signal waiting.
+- *Results are handed over inside the lock, but woken threads are queued after it opens.* Waking 100 threads took 4.5 to 5 times as long as `std` the other way, and 1.3 times this way. With one kernel lock, "after it opens" means the outermost one, so an inner `with` passes its threads outwards.
+- *A thread tries briefly for a busy sleeping lock before it joins the queue.* Without that, contended locks were 3 to 93 times slower than `std`. It tries only while nothing else is ready on its CPU, and takes the lock only if nobody is queued, so first come, first served still holds.
+- *Parking must release, and claiming and posting must acquire.* A thread's saved registers reach the next CPU through its word, not through the run queue's lock.
 
 **One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2).
 
@@ -216,8 +250,13 @@ pub struct MemObject<A: Arch> { pages: Gate<PageMap<A>, PagesL>, back: Back }  /
 pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef { Ram(Counted), Image(Frame) }  // an image page is never written, counted or freed
 
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; }  // where all that allocates gets its memory
+pub trait Pooled: Send + Sync + 'static { fn last(&mut self, at: &mut At<Drain>); }  // its last `Ref` has gone
+impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
+
 impl<A: Arch> Space<A> {
-    pub fn new(at: &mut At<Top>, memory: &'static Memory<A>) -> Result<Ref<Space<A>>, NoMemory>;
+    pub fn new(at: &mut At<Top>) -> Result<Ref<Space<A>>, NoMemory>;
+    pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
     pub fn map(&self, at: &mut At<Top>, me: &Current, m: NewMapping<A>) -> Result<UserVa, MapError>;  // also unmap, protect
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current) -> Result<Ref<Space<A>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, va: UserVa, k: Access) -> Result<(), AccessError>;
@@ -229,12 +268,18 @@ impl<A: Arch> Transfer<'_, A> {
     pub fn get<H: MayWaitForever>(&mut self, at: &mut At<H>, me: &Current, to: &Racy<'_>) -> Result<(), AccessError>;
 }
 pub enum AccessError { Killed(Killed), Fault { done: usize } }
+impl<A: Arch> Shootdown<A> { pub fn release<H: MaySleep>(self, at: &mut At<H>); }  // nobody waits for a flush under a spinlock
+impl<A: Arch> Stacks<A> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<KernelStack, NoMemory>; }  // and give, for reuse
 ```
 
-- **A copy tries the CPU's own copy instruction once.** If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
+- **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
+
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
-- **A new frame is written before anyone reads it,** and frames are handed out densely. Reading first makes the host map a page of zeros and undo it: 49 ms per 2 MiB against 0.3 on nested KVM.
+- **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
 - **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
+- **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
 
 ### 4.6 The process and its end (`carrick-kernel`)
 
@@ -243,13 +288,15 @@ pub enum Phase { Open, Narrowing(ThreadId), Ending(End), Closed(End) }  // in Ga
 impl<A: Arch> Process<A> {
     pub fn end<H: Level>(&self, at: &mut At<H>, how: How);  // anyone who holds a Ref; code is 0
     pub fn narrow(&self, at: &mut At<Top>, me: &Current) -> Result<Sole, Ended>;  // exec
-    pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, new: Ref<Space<A>>) -> OldSpace<A>;
+    pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, mine: &mut ActiveSpace<A>, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&self, s: Sole, at: &mut At<Top>);
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
 }
 impl<A: Arch> Cx<'_, A> { pub fn end_process(&mut self, end: End); }  // only a process sets its own code
+impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
+- **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at`, `me` and an `Until`, and never the whole `Cx`. File reads need that anyway, because they run while a file's position is locked.
 - **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
@@ -272,7 +319,7 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
 }
 pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
-    fn admit(&self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;
+    fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
@@ -295,6 +342,7 @@ pub enum StreamOp  { Open, Recv, Send, Accept, Option, Close }
 pub enum ControlOp { NextCommand, Report }
 pub struct Reply   { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
 pub enum InFlight<A: Arch> { Stream { stream: Ref<Stream>, half: Half }, Command { held: Held }, Report }
+impl Ring { pub fn push(&self, slot: SlotId) -> bool;  pub fn pop(&self) -> Result<Option<SlotId>, BadSlot>; }  // a bad number stops the machine
 impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
     pub fn start(&self, slot: OwnedSlot, request: Request, owner: InFlight<A>);
     pub fn ring(&self);  // one doorbell for everything started since the last
@@ -303,7 +351,9 @@ impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
 pub(crate) struct ReplyTo { /* host side */ }  // dropped unanswered, it answers with an error
 ```
 
-Eight operations, down from 24. Each stream owns three slots for life (receive, send, control) and the control thread owns two, so nothing ever waits for a slot. The outbox is a ring in RAM, and only `ring` decides whether an exit is needed. Slice 9 adds file requests, with 64 slots per folder so that one dead folder can't stop another.
+Eight operations, down from 24. Each stream owns three slots for life (receive, send, control) and the control thread owns two, so nothing ever waits for a slot. The outbox is a ring in RAM, and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines. Slice 9 adds file requests, with 64 slots per folder so that one dead folder can't stop another.
+
+**Commands.** The host answers `NextCommand` with a `Command` and its payload, in the buffer that came with the request: launch a job, kill it, or stop the machine. `Report` carries what became of a job in its four `args`. A launch offers the host's streams by number, and the kernel names each one when it opens it. The same number twice is one stream, so stdout and stderr keep their order. `slot.rs` says what each operation's `args` mean.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
@@ -344,13 +394,13 @@ impl Asked { pub fn serves(self, op: Began) -> bool { self.0 >= op.0 } }
 
 So there is no name cache, no remembered size, and no read-ahead kept for a later call.
 
-**What a trip costs.** #4400 measured 5 to 14 µs with both sides asleep, and 0.1 to 0.35 µs with both awake, plus the host's own call. A small file takes four trips (`open`, `fstat`, `read`, and the `read` that finds the end), so 20 to 56 µs from cold. Three things make a big compile bearable:
+**What a trip costs.** #4400's medians, before the host's own call: 5 to 8 µs when requests come close together, and when they are 1 ms apart, 8 µs on the Mac and 11 to 21 µs on bare-metal x86. With both sides awake it's 0.1 to 0.35 µs. A small file takes four trips (`open`, `fstat`, `read`, and the `read` that finds the end), so 20 to 32 µs in a busy folder and up to 84 µs in a quiet one. Three things make a big compile bearable:
 
 - **Most of it isn't in the folder.** The compiler, its libraries and the system headers are in the image, and `/tmp` is scratch.
 - **The folder's worker stays awake** for about 50 µs after each request and watches the outbox, and a CPU with nothing else to run watches for the answer. In a busy folder few trips need an exit or a wake-up. The price is up to one host core for each busy folder.
 - **Requests travel together.** One exit carries everything started since the last one, a big `read` goes out as several requests at once, and several workers serve a folder.
 
-By my arithmetic, 5,000 compiles that each open 300 project headers make 6 million trips: 30 to 84 CPU-seconds from cold, under 1% of such a build at 2 CPU-seconds a compile. `git status` over 50,000 files is the hard case: 0.25 to 0.7 s from cold. *Prototype before slice 9, 300 lines:* that `git status`, worker asleep and awake. *It fails if* it takes over 3 times native. *Then* a CPU makes the host call itself when the host can promise not to block, which Linux can and macOS can't.
+By my arithmetic, 5,000 compiles that each open 300 project headers make 6 million trips, close together: 30 to 48 CPU-seconds, under 1% of such a build at 2 CPU-seconds a compile. `git status` over 50,000 files is the hard case: 0.25 to 0.4 s. *Prototype before slice 9:* that `git status`, worker asleep and awake. *It fails if* it takes over 3 times native. *Then* a CPU makes the host call itself when the host can promise not to block, which Linux can and macOS can't.
 
 **Mapped files.** A page a program has mapped may stay old, with these rules:
 
@@ -398,7 +448,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 | Conflict | Decision | What would flip it |
 |---|---|---|
 | **User copies:** repair and retry, or copy while the page is held | **The CPU's copy once, then held.** Held only would put every copy in the machine in one queue, behind the one lock. PR #4383 already works this way: 0 of 60 runs lost, against 7 of 60 | Slice 0 measures 1, 4 and 8 threads at 1 byte and 64 KiB. If held only is within 20% in every case, the first try goes |
-| **x86 interrupt controller** | **x2APIC.** #4400's guest uses it. The soft engine needs about 150 lines | Nothing I expect |
+| **x86 interrupt controller** | **x2APIC.** #4400's guest uses it. The soft engine has to learn it | Nothing I expect |
 | **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The engine still needs `CASP` | Nothing I expect |
 | **When a host edit shows** | **At every `read`, `stat` and `open`** (the owner's decision, 4.10) | An owner decision |
 
@@ -406,28 +456,28 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 ### 6.2 What we took from the critique's simpler design
 
-**One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. It saves little code: 800 to 1,100 lines of `sync`, against 1,150 to 1,550 with many locks. Splitting is cheap only because the ranks are in the signatures from the first day. #4403 already checks the gates with separate locks.
+**One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. Splitting is cheap only because the ranks are in the signatures from the first day. #4403 already checks the gates with separate locks.
 
 *Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. Run queues first, then gates, then memory. I expect that in slice 4 or 5.
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
-- *Risk:* the old carrier already maps host files into a guest on KVM (#2975). HVF needs a row in #4400. If it refuses, we read the packed file into RAM, and nothing else changes.
+- *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
 
 **Soft CPUs taking turns: only while building.** The owner decided that they count when they run in parallel (section 7).
 
 ### 6.3 Where the critique is wrong
 
 - **M2, the futex check.** Its fix loses a wake. T1 takes a reference to page P. T2 stores a new value, which breaks copy-on-write and moves the address to page P2, then wakes the futex: nobody is queued. T1 locks the bucket, reads the old value in P, and sleeps for ever. *Instead:* one `user_u32` load under the bucket lock. If that's refused, take the layout lock (shared), then the bucket, and read the word through the page map, which always knows the current page. That's two tries at most.
-- **S6, letting a running thread take a free lock.** Right about the cost. But as written, a release that finds only young waiters leaves the lock free and a waiter asleep, which is a lost wake. *Instead:* the release still picks the first waiter and queues it, but as an offer. A running thread may take the lock before the offer is used. The waiter then looks again, at the head of the queue, and after 50 µs in all it can't be overtaken. That's about 80 lines above the gate, for the layout lock only, and the gate's own rule doesn't change.
+- **S6, letting a running thread take a free lock.** Right about the cost, as #4403 measured. But as written, a release that finds only young waiters leaves the lock free and a waiter asleep, which is a lost wake. *Instead:* a thread tries briefly before it queues (4.4), and a release still hands the lock to the first in the queue. If slice 4 finds that queues still form convoys, the release can make an *offer*, which a running thread may take first and the waiter then looks again. That goes above the gate and changes nothing in it.
 - **M20, moving pages on copy-up.** Image pages can't move. A program that mapped the old file keeps the old bytes, as in Docker on Linux.
 
 ## 7. The build plan
 
 **A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, and the idle check has found nothing. Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
 
-| | Demonstration | The soft engines, beside it | New lines |
+| | Demonstration | The soft engines, beside it | Rough size, lines |
 |---|---|---|---:|
 | **0** | A bare guest takes interrupts, flushes, wakes and faults on two CPUs, on both machines | | 3,700–5,600 |
 | **1** | A static `hello` and a toy program, side by side | x86-64 imported. Its harness passes in parallel | 5,500–7,800 |
@@ -440,7 +490,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 | **8** | **`apt-get install git gcc` from the internet, then compile and run: the first proof** | The same | 5,500–8,900 |
 | **9** | Your own folder, readable and writable | | 2,800–4,500 |
 
-The soft engines add 4,500 to 7,500 lines across slices 1 to 8.
+The sizes help us share out the work. No slice stops or closes because of one.
 
 **What the census says.** The programs make 165 different calls and use 42 paths under `/proc`, `/sys` and `/dev`. Slices 1 to 7 need 2, 32, 26, 8, 21, 38 and 27 new ones. Slice 8 needs only the internet half of the socket calls. The last 11 can wait: System V shared memory (only PostgreSQL), `io_uring`, `inotify`, `seccomp`, `pkey_alloc`, `name_to_handle_at`.
 
@@ -452,9 +502,9 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Slice 0. A bare machine.** Two or three people, growing #4400's guest, which already boots on both.
 - *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403) with objects added. The ladder's missing native results are recorded.
-- *Already settled by #4400:* no wake or kick was lost, in 300,000 host interrupts on the Mac and 600,000 on bare-metal x86, and planted bugs were caught.
-- *Still to measure:* copies, hardware-first against held. A mapped image running code on HVF. **The KVM kick without a signal handler:** the prototype installs a handler for `SIGUSR1`, which a library mustn't, so the masked signal in `machine.md` needs its own proof.
-- *Stop if* objects need a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.* Slice 1 waits for #4403's verdict.
+- *Already settled by #4400:* no wake or kick was lost, in 4 million host interrupts on bare-metal x86 and 300,000 on the Mac. A KVM kick needs no signal handler. KVM runs code from a mapped file, and flushes a parked CPU when asked.
+- *Still to measure:* copies, hardware-first against held. On the Mac: code run from a mapped image, and the full million.
+- *Stop if* objects need a second way to wake, or some release can't be written without `Drop`. *Everything else has a named fallback.* #4403's verdict on threads is in. Slice 1 waits for objects to pass in 0.8.
 
 **Slice 1. Hello.** Six people, in separate files, and one on the soft engine. `SLICES.md` has the detail for slices 0 and 1.
 - *Built:* the kernel lock, spaces, `Transfer`, threads, control thread, streams, trace ring, stall report.
@@ -466,7 +516,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, `Members`, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
-- *Must pass:* rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn.
+- *Must pass:* rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.
 - *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at fork.
 
@@ -478,9 +528,10 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 - *Stop if* `files` needs something that only Linux wants.
 
 **Slice 4. Threads.**
-- *Built:* `clone`, futexes, timers, time slices, stealing, `exit_group`, exec beside siblings, vfork, offers on the layout lock.
+- *Built:* `clone`, futexes, timers, time slices, stealing, `exit_group`, exec beside siblings, vfork.
 - *Faked:* `kill` accepts only SIGKILL.
 - *Must pass:* rows 10 to 13 and 18 to 20; S2, S5, S6, S7; S8 with a pipe; S9 without signals; N3, N5, N7, N8.
+- *Measured:* contended locks on the real scheduler, with a Go allocation benchmark.
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
@@ -491,7 +542,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 - *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.
 - *Stop if* any stress failure has no explanation.
 
-**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* by family, as in section 9. *Stop if* a slice reaches its high figure with a fifth of its census calls unwritten.
+**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* by family, as in section 9. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
 ### The soft engines
 
@@ -501,7 +552,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it.
 3. **Taking turns** on one host thread, in an order set by a seed. This is a building stage and stays as a race finder, because a failure replays from its seed.
 4. **In parallel** on every ladder program so far.
-5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. Both must be under 10 times before slice 8 can pass there. That's 500 to 800 lines on x86-64, designed and not built.
+5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. Both must be under 10 times before slice 8 can pass there. The x86-64 half is designed and not built.
 
 **What a slice may close without:** any soft lane. A slice closes on KVM and HVF. *Tripwire:* if either engine falls two slices behind this table, the owner hears why.
 
@@ -534,11 +585,13 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 
 **What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches; stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 
-## 9. Size, risks and stops
+## 9. Risks and stops, and sizes for planning
 
-The first version said 42,000 lines and gave the Linux side 18,500, which was far too low. These figures come from gVisor, which is Apache-licensed and runs the same kinds of program (code lines at `4641f62`, no tests), with the census beside it.
+The owner doesn't want line counts as targets or limits, and nothing here is one. We stop for broken principles, failed proofs and unexplained failures. These sizes only show where the work is.
 
-| Family | gVisor | In the census | Ours, low to high |
+The figures come from gVisor, which is Apache-licensed and runs the same kinds of program (code lines at `4641f62`, no tests), with the census beside it.
+
+| Family | gVisor, lines | In the census | Ours, a rough guess |
 |---|---:|---:|---:|
 | Numbers, structures, signal frames | 5,100 | | 2,500–3,800 |
 | Processes, groups, credentials, limits | 8,100 | 44 calls | 3,200–4,800 |
@@ -553,27 +606,26 @@ The first version said 42,000 lines and gave the Linux side 18,500, which was fa
 | Scratch files, overlay, image reader | 8,500 | | 3,500–5,500 |
 | **Linux side** | **60,300** | | **27,500–43,200** |
 
-**First proof: 50,000 to 76,000 new lines, soft engines included, and about 33,000 imported before trimming.** Plan near the top, because the census counts calls and not their corner cases. Slice 9 adds 2,800 to 4,500.
+More than half of the new work is the Linux side. The census counts calls and not their corner cases, so expect the upper ends.
 
 ### The riskiest guesses, in order
 
 | | Guess | Evidence so far | If it fails |
 |---|---|---|---|
-| 1 | The Linux side fits its range | gVisor's count and the census | The owner cuts the proof, not the quality |
-| 2 | The one way to wait is right, for threads and objects | #4403: threads hold in 25 scenarios, some cut short. Objects aren't modelled yet | Fix it before anything uses it |
-| 3 | One kernel lock lasts until slice 4 | None | Split early. The callers don't change |
-| 4 | HVF runs code from a mapped file | KVM does (#2975) | Read the image into RAM |
-| 5 | A KVM kick works without a signal handler | The API document. #4400 used a handler | The embedder lends us a signal, and we say so |
-| 6 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
-| 7 | The soft engines are correct in parallel inside a real kernel, and fast enough for `gcc` | With the fixes, x86 passes every row on one machine. arm64 passed on two, before its newest fix. Calls are far too slow | The proof waits for them. Slices don't |
-| 8 | Guest sockets over host sockets act like Linux | None. A 900-line prototype runs before slice 8 | A packet stack |
+| 1 | The Linux side needs no mechanism that this design lacks | The census: 165 calls and 42 paths, all placed in a slice | Stop and design it. No shim |
+| 2 | The one way to wait is right for objects too | For threads, #4403 checked 20 of 25 scenarios in every order. Objects are next, in 0.8 | Fix it before anything uses it |
+| 3 | One kernel lock lasts until slice 4, and contended sleeping locks are fast enough | On OS threads, trying briefly first came to 0.7 to 2 times `std` for a 1.7 µs hold, and 1.2 to 8 times for a very short one | Split the lock early, or add the offer (6.3) |
+| 4 | HVF runs code from a mapped file | KVM does, on bare metal | Read the image into RAM |
+| 5 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
+| 6 | The soft engines are correct in parallel inside a real kernel, and fast enough for `gcc` | With the fixes, x86 passes every row on one machine. arm64 passed on two, before its newest fix. Calls are far too slow | The proof waits for them. Slices don't |
+| 7 | Guest sockets over host sockets act like Linux | None. A prototype runs before slice 8 | A packet stack |
 
 ### How this redesign could fail
 
 | How | Tripwire |
 |---|---|
-| **Second-system syndrome** | The core passes 10,000 lines, a slice passes its high figure, or a type has no user in the current slice |
-| **Linux's breadth swallows us** | Lines per finished census call rise for two slices running |
+| **Second-system syndrome** | A type, a rule or a kind of wait has no user in the current slice |
+| **Linux's breadth swallows us** | A slice's list of unwritten census calls stops getting shorter |
 | **The old split returns** "just this once" | A request that names a thread, signal or wait |
 | **One lock becomes permanent** | Slice 5 closes with it still over the 10% mark |
 | **Tests share the code's misunderstanding** | The stress fails in a way no ladder program shows. Add a program |
@@ -593,10 +645,11 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 6 | **Network first, then host folders** | as proposed |
 | 7 | **The m4 belongs to this branch first.** The old carrier's lane shares it | as proposed. We have no M1, so its paths are tested only by pretending |
 | 8 | **An embedder limits memory** and doesn't supply it | as proposed |
+| 9 | **Line counts are neither targets nor limits.** What matters is keeping to our principles | the design had used them as stop conditions |
 
 ## 11. Not now
 
-- **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back, which on a Mac works only by unmapping and mapping again. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
+- **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back. On a Mac that works only by unmapping and mapping again, which leaves a hole in the guest's view for about 15 µs per 2 MiB, so the kernel must hold the memory back until the host answers. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
 - **Also:** all NT code; 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
@@ -607,13 +660,13 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 |---|---|---|
 | F1 release from `Drop` | Adopted | RANK. Releases take `at`; turns are closures; the queue empties before every switch |
 | F2 256 address-space ids | Changed: the number is wrong here | The M4 gives 16 bits, and 300 ids were told apart. An M1 may give 8, so the leaf rolls over anyway |
-| F3 allocation can't fail safely | Adopted | ALLOC. 600–900 lines of collections, plus injection |
+| F3 allocation can't fail safely | Adopted | ALLOC. Our own collections, plus injection |
 | S1 fork starved by a timer | Adopted | 4.6. Only a kill or a group signal restarts it |
 | S2 stale instructions on Apple | Changed: moot on the M4 | Its cache is physically indexed. The leaf checks at boot, for chips where it isn't |
 | S3 observers have no contract | Adopted | 4.4. One mechanism with threads, seen by the idle check |
 | S4 Linux undercounted | Adopted | Section 9, from gVisor and the census. Its own guess was too high |
 | S5 one lock per space for copies | Adopted, and I changed sides | The CPU's copy goes first. Table pages live as long as the space. Slice 0 measures |
-| S6 convoys on handed-over locks | Changed | 6.3. An offer, not a free lock with a sleeper |
+| S6 convoys on handed-over locks | Changed | 6.3. Try briefly, then queue. Never a free lock with a sleeper |
 | S7 scratch has no limit | Adopted | Slice 6 |
 | S8 soft on the critical path | Changed by the owner | Soft never blocks a slice, but the proof needs it in parallel (section 7) |
 | S9 exit gives up, or can't be killed | Changed | 4.6. A reserve of frames, since the thread waiting for memory may be the one that must exit to free it. Waits for the host come only in slice 9 |

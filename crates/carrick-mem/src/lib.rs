@@ -6,6 +6,7 @@ mod collections;
 mod frames;
 mod ref_;
 mod space;
+mod stacks;
 mod tables;
 mod transfer;
 
@@ -13,6 +14,7 @@ pub use collections::*;
 pub use frames::*;
 pub use ref_::*;
 pub use space::*;
+pub use stacks::*;
 pub use tables::*;
 pub use transfer::*;
 
@@ -22,4 +24,7 @@ use carrick_sync::Platform;
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
     type A: Arch;
+    /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
+    /// any of it. There from before the first allocation until the machine stops.
+    fn memory() -> &'static Memory<Self>;
 }
