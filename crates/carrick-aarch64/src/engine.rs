@@ -3908,7 +3908,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         let stores = self.page_tables.host_stores();
         stores.open(address, len);
         let stored = self
-            .drop_untouched_tags(address, len)
+            .record_host_store(address, len)
             .and_then(|()| store(self));
         stores.close(address, len);
         stored
@@ -3957,10 +3957,15 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         Ok(())
     }
 
-    /// Drop the untouched tag of every page of an open host store. The store
-    /// takes no fault that would, and with the tag kept a fork child would
-    /// take its own zero page for one that holds the parent's bytes (#3415).
-    fn drop_untouched_tags(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
+    /// Record a host store into `[address, address+len)`: no page of it may
+    /// still say that it holds nothing. The store takes no fault that would
+    /// publish the page, and a fork child would take its own zero page for
+    /// one that holds the parent's bytes (#3415).
+    fn record_host_store(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
+        use carrick_mmu_core::aarch64::{
+            terminal_descriptor, terminal_descriptor_holds_nothing,
+            terminal_descriptor_is_reservation_placeholder,
+        };
         if len == 0 || self.protections.owner().is_some() {
             // An owner's stores are EL1's, through leaves it publishes.
             return Ok(());
@@ -3973,7 +3978,19 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 address,
                 length: len,
             })?;
-        let tagged = (start..end).step_by(4096).any(|page| {
+        // Elsewhere the backing is a VA-keyed alias, which its first store
+        // publishes: nothing lands under a word that names no output.
+        let identity = !carrick_mem::memory::is_high_va(start)
+            && !carrick_mem::memory::needs_stage1_translation(start, end - start);
+        let (stale, rule): (fn(u64) -> bool, _) = if identity {
+            (terminal_descriptor_holds_nothing, TerminalRule::HOST_STORE)
+        } else {
+            (
+                terminal_descriptor_is_reservation_placeholder,
+                TerminalRule::DROP_UNTOUCHED,
+            )
+        };
+        let stale = (start..end).step_by(4096).any(|page| {
             // A parked vCPU has no TTBR0 to walk from. Every tag was set
             // through the stage-1 manager, so that answers for it.
             self.diagnostic_fault_page_tables(page)
@@ -3982,17 +3999,13 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     self.page_tables
                         .with_manager(|manager| manager.debug_walk(page))
                 })
-                .is_some_and(|walk| {
-                    carrick_mmu_core::aarch64::terminal_descriptor_is_reservation_placeholder(
-                        carrick_mmu_core::aarch64::terminal_descriptor(walk),
-                    )
-                })
+                .is_some_and(|walk| stale(terminal_descriptor(walk)))
         });
-        if !tagged {
+        if !stale {
             return Ok(());
         }
         let pages = (end - start) as usize;
-        self.apply_stage1_rules((start, pages), &[(start, pages, TerminalRule::HOST_STORE)])
+        self.apply_stage1_rules((start, pages), &[(start, pages, rule)])
     }
 
     /// One page-bounded VA→IPA segment of a syscall buffer. Page bounding is
@@ -5259,7 +5272,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             stores.open(range.guest.raw(), range.len);
         }
         for range in ranges {
-            self.drop_untouched_tags(range.guest.raw(), range.len)?;
+            self.record_host_store(range.guest.raw(), range.len)?;
         }
         self.vm.begin_host_write(ranges)
     }
@@ -5655,7 +5668,12 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             } else {
                 UntouchedTag::Drop
             };
-            self.publish_protection(address, len, 0, owner_reserved, tag)
+            self.publish_protection(address, len, 0, owner_reserved, tag)?;
+            if untouched {
+                Ok(())
+            } else {
+                self.record_host_store(address, len)
+            }
         })
     }
 
@@ -5728,6 +5746,10 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     ) -> Result<(), MappingRetirementError> {
         let address = address.raw();
         let span = carrick_mmu_core::aarch64::descriptor_txn::PageSpan::new(address, len as u64);
+        // A copyout already in flight can land after the retirement, in the
+        // pages it leaves saying they hold nothing.
+        let stores = self.page_tables.host_stores();
+        let claim = stores.claim(address, len);
         trace_el1_mapping_leafs(
             self,
             El1MappingLeafPhase::BeforeUnmap,
@@ -5757,6 +5779,15 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 "retire backend mapping after munmap: {error}"
             )))
         })?;
+        stores
+            .settle(claim, |untouched| {
+                if untouched {
+                    Ok(())
+                } else {
+                    self.record_host_store(address, len)
+                }
+            })
+            .map_err(MappingRetirementError::Indeterminate)?;
         self.set_unmapped(address, len, true);
         trace_el1_mapping_leafs(
             self,
@@ -10685,6 +10716,16 @@ mod transfer_service_tests {
     impl Vm {
         /// Whether the live tables (`bootstrap`) tag `va`'s page untouched.
         fn page_is_untouched(&self, va: u64) -> bool {
+            carrick_mmu_core::aarch64::terminal_descriptor_is_reservation_placeholder(
+                self.terminal(va),
+            )
+        }
+        /// The page's terminal says it holds nothing, so a fork child
+        /// inherits nothing for it.
+        fn page_holds_nothing(&self, va: u64) -> bool {
+            carrick_mmu_core::aarch64::terminal_descriptor_holds_nothing(self.terminal(va))
+        }
+        fn terminal(&self, va: u64) -> u64 {
             let tables = self.bootstrap.as_ref().expect("live tables");
             // SAFETY: `tables` is the whole primary table region, borrowed
             // for the walk; the fixture has no other table arena.
@@ -10697,9 +10738,7 @@ mod transfer_service_tests {
                     |_| None,
                 )
             };
-            carrick_mmu_core::aarch64::terminal_descriptor_is_reservation_placeholder(
-                carrick_mmu_core::aarch64::terminal_descriptor(walk),
-            )
+            carrick_mmu_core::aarch64::terminal_descriptor(walk)
         }
     }
 
@@ -12093,6 +12132,81 @@ mod transfer_service_tests {
         // Any other hiding edit says nothing about stores.
         engine.protect_range(page(5), 4096, 0).unwrap();
         assert!(!untouched(&engine, 5));
+    }
+
+    /// #3415: a retired page (its last mapping ended, or its bytes were
+    /// discarded) also tells a fork child that nothing is there, so a host
+    /// store into the page ends that too. The three ways a guest gets such a
+    /// page under a live mapping, and a copyout already in flight when the
+    /// page is retired.
+    #[test]
+    fn a_host_store_into_a_retired_page_leaves_it_holding_something() {
+        use carrick_guest_mem::{HostVa, HostWriteRange, MappingSharing};
+        const RW: u64 = 3;
+        let page = arena_page;
+        let mut engine = host_store_fixture();
+        let nothing =
+            |engine: &Aarch64EngineCore<Vm>, index| engine.vm.page_holds_nothing(page(index));
+        let retire = |engine: &mut Aarch64EngineCore<Vm>, index| {
+            engine
+                .retire_mapping(GuestVa::new(page(index)), 4096)
+                .unwrap();
+        };
+        let map = |engine: &mut Aarch64EngineCore<Vm>, index| {
+            engine.set_mapping_protection_and_sharing(
+                page(index),
+                4096,
+                false,
+                false,
+                MappingSharing::Private,
+            );
+        };
+        engine.protect_range(page(0), 8 * 4096, RW).unwrap();
+
+        // Discarded inside its mapping.
+        retire(&mut engine, 0);
+        map(&mut engine, 0);
+        assert!(nothing(&engine, 0));
+        engine.write_bytes_raw(page(0), b"stored").unwrap();
+        assert!(!nothing(&engine, 0), "discarded");
+
+        // Unmapped, reserved again, and made writable through the owner's
+        // reservation, which skips a page with no live output.
+        retire(&mut engine, 1);
+        let claim = engine.claim_untouched(page(1), 4096);
+        map(&mut engine, 1);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        engine.reprotect_range(page(1), 4096, RW, true).unwrap();
+        assert!(nothing(&engine, 1));
+        engine.write_bytes_raw(page(1), b"stored").unwrap();
+        assert!(!nothing(&engine, 1), "reused reservation");
+
+        // The copyout overlaps the retirement, or the claim of the mapping
+        // that follows it.
+        let range = |index| {
+            [HostWriteRange {
+                guest: GuestVa::new(page(index)),
+                len: 4096,
+                host: HostVa::new(0x1000),
+            }]
+        };
+        engine.begin_host_write(&range(2)).unwrap();
+        retire(&mut engine, 2);
+        assert!(!nothing(&engine, 2), "copyout across the retirement");
+        engine.finish_host_write(&range(2));
+        retire(&mut engine, 3);
+        let claim = engine.claim_untouched(page(3), 4096);
+        engine.begin_host_write(&range(3)).unwrap();
+        engine.finish_host_write(&range(3));
+        retire(&mut engine, 3);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(!nothing(&engine, 3), "copyout inside the claim");
+
+        // With no store in between, a retired page stays one.
+        retire(&mut engine, 4);
+        let claim = engine.claim_untouched(page(4), 4096);
+        engine.hide_untouched_private_range(claim, true).unwrap();
+        assert!(nothing(&engine, 4) && !nothing(&engine, 5));
     }
 
     /// #3415: a root whose reservations EL1 owns publishes a new `PROT_NONE`
