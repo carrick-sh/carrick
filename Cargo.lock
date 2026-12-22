@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-cpu-model"
+version = "0.0.0"
+
+[[package]]
 name = "carrick-kernel"
 version = "0.0.0"
 dependencies = [
