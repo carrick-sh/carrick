@@ -8989,8 +8989,8 @@ mod tests {
         };
         frame.x[8] = carrick_abi::syscall::nr::MMAP.raw();
         frame.x[1] = 0x1000;
-        frame.x[2] = u64::from(carrick_abi::LINUX_PROT_READ);
-        frame.x[3] = u64::from(carrick_abi::LINUX_MAP_PRIVATE);
+        frame.x[2] = carrick_abi::LINUX_PROT_READ;
+        frame.x[3] = carrick_abi::LINUX_MAP_PRIVATE;
         frame.x[4] = 3;
         let stage = |origin| {
             native_host_file_stage(

@@ -6658,6 +6658,9 @@ mod switched_native_el0_tests {
         WantedHead,
         /// The host retired the head while EL1 held it.
         CancelledHead,
+        /// The host asked for the ring-owned head after the stop was settled,
+        /// so the settlement's own drain never saw it.
+        LateWantedHead,
         /// The head is a thread only a host executor can run.
         HostHead,
         /// A member of the root's own process stopped at EL0.
@@ -6759,8 +6762,9 @@ mod switched_native_el0_tests {
             };
             // The host asks for the thread while EL1 runs it: the request
             // stays with the record EL1 then queues.
+            let root_mm = soft.mm_raw;
             let asked_for = |kind| {
-                let record = member(502, soft.mm_raw);
+                let record = member(502, root_mm);
                 queue(record);
                 assert_eq!(zone.switch_in(slot, &passes), Some(record));
                 assert_eq!(
@@ -6816,6 +6820,9 @@ mod switched_native_el0_tests {
             let publisher: carrick_kernel::el1_zone::HandbackPublisher = Arc::new(|_| {});
             let kept = carrick_kernel::el1_zone::with_test_handback_publisher(publisher, || {
                 let exit = soft.settle_exit().expect("settle the slot");
+                if stop == ResidentStop::LateWantedHead {
+                    asked_for(carrick_el1_abi::Handback::Signal);
+                }
                 soft.serve_loaded(Ok(None), exit)
             });
             ResidentSeat {
@@ -6842,6 +6849,7 @@ mod switched_native_el0_tests {
             (ResidentStop::GatedHead, 0),
             (ResidentStop::WantedHead, 1),
             (ResidentStop::CancelledHead, 1),
+            (ResidentStop::LateWantedHead, 1),
             (ResidentStop::Member, 0),
             (ResidentStop::ForkedChild, 0),
             (ResidentStop::RetiringChild, 0),
