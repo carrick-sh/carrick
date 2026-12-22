@@ -2,8 +2,8 @@
 pub use crate::leaf::{Extra, Regs, programs};
 use carrick_arch::*;
 use carrick_bare::Shared;
-use carrick_wire::BootRecord;
-pub use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use carrick_wire::{BootRecord, CrashRecord};
+pub use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use core::{
     fmt::{self, Write},
     panic::PanicInfo,
@@ -23,6 +23,14 @@ pub const FIRST: CpuId = CpuId(0);
 impl Cx {
     pub fn rounds(&self) -> u32 {
         self.shared.rounds.load(Relaxed)
+    }
+    /// Records this CPU's completed round count in `shared.done[cpu]`.
+    pub fn record_done(&self, n: u32) {
+        self.shared.done[self.cpu.0 as usize].store(n, Release);
+    }
+    /// Increments this CPU's counter in `shared.done[cpu]`.
+    pub fn bump_done(&self) {
+        self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
     }
     /// Does nothing for a while, up to `most` turns of a loop.
     pub fn spin(&mut self, most: u64) {
@@ -53,32 +61,46 @@ impl Chance {
 /// The host's page comes first, then the free frames.
 static HOST_PAGE: AtomicU64 = AtomicU64::new(0);
 static NEXT_FREE: AtomicU64 = AtomicU64::new(0);
+static FRAME_LIMIT: AtomicU64 = AtomicU64::new(0);
 static CRASH_RECORDS: AtomicU64 = AtomicU64::new(0);
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
+static FINISHED: AtomicU32 = AtomicU32::new(0);
+static WORDS_LOCK: AtomicBool = AtomicBool::new(false);
 fn shared() -> &'static Shared {
     let page = Frame(HOST_PAGE.load(Acquire));
     // SAFETY: the host put it there before any CPU ran, and all its uses are atomic.
     unsafe { A::window(page).cast().as_ref() }
 }
-/// Writes the current thread id into this CPU's crash record (offset 8 in `CrashRecord`).
+/// Writes the current thread id into this CPU's crash record.
 pub fn set_crash_thread(cpu: CpuId, thread: u64) {
     let base = CRASH_RECORDS.load(Acquire);
     if base == 0 {
         return;
     }
-    let at = Frame((base + cpu.0 as u64 * 512) / PAGE as u64);
-    let off = (cpu.0 as usize * 512) % PAGE + 8;
-    // SAFETY: the host placed one 512-byte `CrashRecord` per CPU at `record.crash`.
-    let slot = unsafe { &*A::window(at).add(off).cast::<AtomicU64>().as_ptr() };
-    slot.store(thread, Release);
+    let addr = base + cpu.0 as u64 * size_of::<CrashRecord>() as u64;
+    let at = Frame(addr / PAGE as u64);
+    let off = (addr % PAGE as u64) as usize;
+    // SAFETY: the host placed one `CrashRecord` per CPU at `record.crash`.
+    let record = unsafe { &*A::window(at).add(off).cast::<CrashRecord>().as_ptr() };
+    record.thread.store(thread, Release);
 }
 
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     // Every CPU stores the same number, and the test starts with the frame after it.
     let host_page = record.free_base / PAGE as u64;
+    let ram_end = record
+        .ram_base
+        .checked_add(record.ram_len)
+        .expect("guest RAM overflows u64");
+    let frame_limit = if record.crash >= record.free_base && record.crash < ram_end {
+        record.crash
+    } else {
+        ram_end
+    };
     HOST_PAGE.store(host_page, Release);
     CRASH_RECORDS.store(record.crash, Release);
+    FRAME_LIMIT.store(frame_limit / PAGE as u64, Release);
     NEXT_FREE.fetch_max(host_page + 1, SeqCst);
     let shared = shared();
     assert!(record.cpus > 0, "record.cpus is 0");
@@ -96,8 +118,12 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
         chance: Chance::new(cpu.0 as u64),
     });
     if cpu == FIRST {
+        while FINISHED.load(Acquire) < record.cpus - 1 {
+            core::hint::spin_loop();
+        }
         A::halt(HaltCode::DONE)
     }
+    FINISHED.fetch_add(1, AcqRel);
     loop {
         A::cpu().pending.swap(0, SeqCst);
         A::idle();
@@ -106,12 +132,24 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
 
 /// Zeroed, because nobody has touched it. Nothing goes back.
 pub fn new_frame() -> Frame {
-    Frame(NEXT_FREE.fetch_add(1, SeqCst))
+    let frame = NEXT_FREE.fetch_add(1, SeqCst);
+    let limit = FRAME_LIMIT.load(Acquire);
+    assert!(
+        frame < limit,
+        "guest ran out of RAM (frame {frame:#x} >= limit {limit:#x})"
+    );
+    Frame(frame)
 }
 /// Zeroed memory for the kernel, of any size.
 pub fn new_bytes(len: usize) -> *mut u8 {
     let frames = len.div_ceil(PAGE) as u64;
-    A::window(Frame(NEXT_FREE.fetch_add(frames, SeqCst))).as_ptr()
+    let first = NEXT_FREE.fetch_add(frames, SeqCst);
+    let limit = FRAME_LIMIT.load(Acquire);
+    assert!(
+        first.checked_add(frames).is_some_and(|end| end <= limit),
+        "guest ran out of RAM ({len} bytes at frame {first:#x}, limit {limit:#x})"
+    );
+    A::window(Frame(first)).as_ptr()
 }
 /// A kernel stack in a place that nobody has used.
 pub fn new_stack(place: usize) -> KernelStack {
@@ -186,9 +224,6 @@ impl Space {
     pub fn root(&self) -> &<A as Arch>::Root {
         &self.root
     }
-    pub fn table(&self) -> Frame {
-        self.table
-    }
     pub fn activate(&self) {
         // SAFETY: nothing goes back, so its tables live for ever.
         unsafe { A::activate(&self.root) }
@@ -200,7 +235,19 @@ pub fn user(at: u64) -> UserVa {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Serialize concurrent CPU panics so messages never interleave letter by letter.
+    while WORDS_LOCK
+        .compare_exchange_weak(false, true, Acquire, Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    if shared().words_len.load(Relaxed) > 0 {
+        let _ = Words.write_str("\n");
+    }
     let _ = write!(Words, "{info}");
+    // `Words::write_str` cannot panic, so release explicitly before halting.
+    WORDS_LOCK.store(false, Release);
     A::halt(HaltCode::FATAL)
 }
 /// Why the test failed, for the host. As much as fits.
@@ -208,12 +255,18 @@ struct Words;
 impl Write for Words {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let shared = shared();
-        for byte in s.bytes() {
-            let at = shared.words_len.load(Relaxed);
-            let to = shared.words.get(at as usize).ok_or(fmt::Error)?;
-            to.store(byte, Relaxed);
-            shared.words_len.store(at + 1, Release);
+        let start = shared.words_len.load(Relaxed) as usize;
+        let room = shared.words.len().saturating_sub(start);
+        let bytes = s.as_bytes();
+        let take = bytes.len().min(room);
+        for (i, &byte) in bytes[..take].iter().enumerate() {
+            shared.words[start + i].store(byte, Relaxed);
         }
-        Ok(())
+        shared.words_len.store((start + take) as u32, Release);
+        if take < bytes.len() {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
     }
 }

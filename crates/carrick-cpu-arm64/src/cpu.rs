@@ -159,6 +159,13 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         "guest RAM outside the direct window"
     );
     assert!(
+        record
+            .images_base
+            .checked_add(record.images_len)
+            .is_some_and(|end| end <= WINDOW_LEN),
+        "guest image area outside the direct window"
+    );
+    assert!(
         record.cpus <= MAX_CPUS as u32,
         "more CPUs than static slots"
     );

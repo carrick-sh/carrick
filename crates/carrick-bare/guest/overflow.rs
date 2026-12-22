@@ -19,18 +19,19 @@ pub fn is_caught(cx: &mut Cx) {
         return;
     }
     cx.shared.out[0].store(cx.rounds() as u64, Relaxed);
-    cx.shared.done.store(cx.rounds(), Release);
+    cx.record_done(cx.rounds());
     let mut stack = new_stack(STACK_PLACE);
-    cx.shared.out[1].store(stack.lowest().as_ptr() as u64, Release);
+    let lowest = stack.lowest().as_ptr() as usize;
+    cx.shared.out[1].store(lowest as u64, Release);
     set_crash_thread(cx.cpu, THREAD_MARK);
-    let target = A::prepare_stack(&mut stack, recurse_entry, 0);
+    let target = A::prepare_stack(&mut stack, recurse_entry, lowest);
     // SAFETY: only CPU 0 touches `HOME`, and `stack` is freshly mapped and never reused.
     unsafe { A::switch(HOME.0.get(), target) };
     unreachable!("stack overflow returned")
 }
 
-extern "C" fn recurse_entry(depth: usize) -> ! {
-    recurse(depth)
+extern "C" fn recurse_entry(lowest: usize) -> ! {
+    recurse(0, lowest)
 }
 
 #[inline(never)]
@@ -38,9 +39,13 @@ extern "C" fn recurse_entry(depth: usize) -> ! {
     unconditional_recursion,
     reason = "deliberately overflows the kernel stack into its guard page"
 )]
-fn recurse(depth: usize) -> ! {
+fn recurse(depth: usize, lowest: usize) -> ! {
     let mut buf = [depth as u64; 128]; // 1 KiB per frame
     let p = core::hint::black_box(&mut buf);
+    assert!(
+        (p.as_ptr() as usize) >= lowest,
+        "something is mapped below the stack"
+    );
     p[0] = p[0].wrapping_add(1);
-    recurse(depth + 1)
+    recurse(depth + 1, lowest)
 }

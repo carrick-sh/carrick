@@ -190,7 +190,9 @@ fn run_inner<B: Backend>(
     let shared: &Shared = view(ram, Gpa(free));
     shared.test.store(number, Relaxed);
     shared.rounds.store(rounds, Relaxed);
-    shared.done.store(0, Relaxed);
+    for slot in &shared.done {
+        slot.store(0, Relaxed);
+    }
 
     let (roster, seats) = Roster::new(cpus);
     let over = Arc::new(AtomicBool::new(false));
@@ -386,7 +388,7 @@ fn read_end(ram: &GuestRam, crashes: Gpa, shared: &Shared, cpus: u32, rings: u64
     });
     End {
         halt: HaltCode::FATAL,
-        done: shared.done.load(Acquire),
+        done: shared.done[0].load(Acquire),
         words: text(&shared.words_len, &shared.words),
         crashes: crashes.collect(),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),

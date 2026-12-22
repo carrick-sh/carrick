@@ -7,12 +7,16 @@ use carrick_arch::*;
 ///
 /// It goes on until as many rounds as the host asked for were interrupted inside the program, by
 /// the alarm or by another CPU. It reports how many rounds that took.
+static REGISTERS_DONE: AtomicBool = AtomicBool::new(false);
+
 pub fn survive_a_trap(cx: &mut Cx) {
     if cx.cpu != FIRST {
-        loop {
+        while !REGISTERS_DONE.load(Acquire) {
             A::wake(FIRST);
+            cx.bump_done();
             cx.spin(1000);
         }
+        return;
     }
     const CODE: u64 = 0x40_0000;
     const TIMES: u64 = 1000;
@@ -53,6 +57,7 @@ pub fn survive_a_trap(cx: &mut Cx) {
         interrupted += inside as u32;
         rounds += 1;
         cx.shared.out[0].store(rounds, Relaxed);
-        cx.shared.done.store(interrupted, Release);
+        cx.record_done(interrupted);
     }
+    REGISTERS_DONE.store(true, Release);
 }

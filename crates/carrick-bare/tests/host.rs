@@ -186,7 +186,7 @@ impl Cpu for FakeCpu {
                     assert_eq!(shared.rounds.load(Relaxed), 42);
                     self.vm.bell.ring(id);
                     shared.out[0].store(0xbeef, Relaxed);
-                    shared.done.store(42, Release);
+                    shared.done[0].store(42, Release);
                     Stop::Halted(HaltCode::DONE)
                 } else {
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
@@ -231,7 +231,7 @@ impl Cpu for FakeCpu {
             }
             Action::DoneBeforePeerFatal => {
                 if id == CpuId(0) {
-                    shared.done.store(1, Release);
+                    shared.done[0].store(1, Release);
                     Stop::Halted(HaltCode::DONE)
                 } else {
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
@@ -250,7 +250,7 @@ impl Cpu for FakeCpu {
             }
             Action::DoneWithWords => {
                 if id == CpuId(0) {
-                    shared.done.store(1, Release);
+                    shared.done[0].store(1, Release);
                     write_text(&shared.words_len, &shared.words, "stray guest warning");
                     Stop::Halted(HaltCode::DONE)
                 } else {
@@ -262,7 +262,7 @@ impl Cpu for FakeCpu {
             }
             Action::DoneWithCrash => {
                 if id == CpuId(0) {
-                    shared.done.store(1, Release);
+                    shared.done[0].store(1, Release);
                     let at = crash_base + id.0 as u64 * size_of::<CrashRecord>() as u64;
                     let crash: &CrashRecord = view(&self.vm.ram, Gpa(at));
                     write_text(&crash.text_len, &crash.text, "silent crash");
