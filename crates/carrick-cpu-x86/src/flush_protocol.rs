@@ -1,11 +1,25 @@
 //! The x86-64 TLB flush ordering protocol, shared verbatim by `cpu::spaces` and
 //! `tests/flush_model.rs`.
 //!
+//! Each CPU remembers translations until it is told otherwise, and only it can drop them. So
+//! whoever changes a table interrupts every CPU that has the space, and waits for all of them.
+//! Every request gets a number, and each CPU says how far it has got:
+//!
 //! ```text
 //! asker:   unmap; n = ++ASKED; who has the space? (next before active); interrupt/park; wait
 //! asked:   n = ASKED; reload CR3; seen = n
 //! arrives: mask; next = space; n = ASKED; load CR3; seen = n; active = space; next = 0; unmask
 //! ```
+//!
+//! - *A CPU arrives while the table changes.* Either the asker sees it in `next`, or it wrote
+//!   `next` after the asker looked. Then it loads the table after the change, and has nothing old.
+//! - *A CPU leaves meanwhile.* `active` names the old space until the CPU has dropped it.
+//! - *The asker reads `next` before `active`.* The other way round, it could see `active` before
+//!   the change and `next` after it, and miss the CPU in both.
+//! - *The numbers are for all spaces together.* With one count for each, a CPU that comes from
+//!   another space would show that one's larger number.
+//! - *`arrive` masks interrupts.* Otherwise an interrupt could read a newer `ASKED`, store `seen`,
+//!   and return to `arrive` overwriting `seen` with the older number.
 //!
 //! On bare hardware `Yield` is `core::convert::Infallible`, so every `?` optimizes away. The
 //! exhaustive model in `tests/flush_model.rs` uses `Yield` to pause between individual operations

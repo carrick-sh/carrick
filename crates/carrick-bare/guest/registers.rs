@@ -7,29 +7,45 @@ use carrick_arch::*;
 ///
 /// It goes on until as many rounds as the host asked for were interrupted inside the program, by
 /// the alarm or by another CPU. It reports how many rounds that took.
-static REGISTERS_DONE: AtomicBool = AtomicBool::new(false);
+/// Current armed round published by CPU 0 (`0` during calibration, `u64::MAX` when done).
+/// Helpers wake CPU 0 at most once per round so they exercise cross-CPU traps without starving it.
+static REGISTERS_ROUND: AtomicU64 = AtomicU64::new(0);
 
 pub fn survive_a_trap(cx: &mut Cx) {
     if cx.cpu != FIRST {
         cx.bump_done();
-        while !REGISTERS_DONE.load(Acquire) {
-            A::wake(FIRST);
-            cx.bump_done();
-            cx.spin(1000);
+        let mut last = 0;
+        loop {
+            let now = REGISTERS_ROUND.load(Acquire);
+            if now == u64::MAX {
+                break;
+            }
+            if now > last {
+                last = now;
+                cx.spin(200);
+                A::wake(FIRST);
+                cx.bump_done();
+            } else {
+                core::hint::spin_loop();
+            }
         }
         return;
     }
     const CODE: u64 = 0x40_0000;
-    const TIMES: u64 = 1000;
+    // Long enough (~20-40 µs on fast cores) to dwarf timer arming and scheduling jitter so the
+    // self-correcting alarm lands inside the program on a large fraction of rounds.
+    const TIMES: u64 = 16_000;
     let space = Space::new();
     let end = space.map_code(CODE, programs::count(), TIMES);
     space.map_code(end, programs::call(), 1);
     space.activate();
     let (mut rounds, mut interrupted) = (0u64, 0u32);
-    // Measure how long arming the timer and running the program each take on this CPU and
-    // hypervisor (no fixed tick count, since counter rates and exit costs vary by orders of
-    // magnitude across machines).
-    let (mut arm_cost, mut body) = (0u64, 0u64);
+    let (mut early_alarms, mut late_alarms) = (0u64, 0u64);
+    let (mut alarm_hits, mut wake_hits) = (0u64, 0u64);
+    // Start with one uninterrupted measurement, then steer `aim` from what actually happened each
+    // round (too early -> grow, too late -> shrink, inside -> hold). `spread` keeps hits spread
+    // across the body while avoiding a single short or preempted sample locking `aim` off target.
+    let mut aim = 0u64;
     while interrupted < cx.rounds() {
         let mut regs = Regs::start(user(CODE), user(0));
         programs::fill(&mut regs, || cx.chance.next());
@@ -40,19 +56,21 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let (mut extra, mut now) = (Extra::default(), Extra::default());
         programs::fill_extra(&mut extra, || cx.chance.next());
         A::load_extra(&extra);
-        let before_arm = A::now().0;
-        if rounds == 0 {
-            A::alarm(Some(Ticks(before_arm.saturating_add(1 << 50))));
-            arm_cost = A::now().0 - before_arm;
-            A::alarm(None);
+        let armed = rounds > 0;
+        if armed {
+            let spread = (aim / 4).max(1);
+            let jitter = cx.chance.below(spread.saturating_mul(2).saturating_add(1));
+            let delay = aim.saturating_sub(spread).saturating_add(jitter).max(1);
+            let before_arm = A::now().0;
+            A::alarm(Some(Ticks(before_arm.saturating_add(delay))));
+            REGISTERS_ROUND.store(rounds + 1, Release);
         } else {
-            let aim = arm_cost.saturating_add(cx.chance.below(body));
-            A::alarm(Some(Ticks(before_arm.saturating_add(aim))));
-            arm_cost = A::now().0 - before_arm;
+            A::alarm(None);
         }
         let run_start = A::now().0;
         let mut inside = false;
-        let mut saw_pending = false;
+        let mut saw_alarm = false;
+        let mut early_alarm = false;
         let stopped = loop {
             match A::enter_user(&mut regs) {
                 Trap::Pending => {
@@ -60,9 +78,20 @@ pub fn survive_a_trap(cx: &mut Cx) {
                         programs::kernel_is_kept_out(),
                         "round {rounds}: kernel flags dirty after interrupt"
                     );
-                    saw_pending = true;
-                    A::cpu().pending.swap(0, SeqCst);
-                    inside |= regs.pc() != CODE;
+                    let why = A::cpu().pending.swap(0, SeqCst);
+                    let hit = regs.pc() != CODE;
+                    if why & CpuHead::ALARM != 0 {
+                        saw_alarm = true;
+                        if !hit {
+                            early_alarm = true;
+                        } else {
+                            alarm_hits += 1;
+                        }
+                    }
+                    if hit && why & CpuHead::WAKE != 0 {
+                        wake_hits += 1;
+                    }
+                    inside |= hit;
                 }
                 other => {
                     assert!(
@@ -73,9 +102,16 @@ pub fn survive_a_trap(cx: &mut Cx) {
                 }
             }
         };
-        if rounds == 0 || !saw_pending {
+        if !armed {
             let took = (A::now().0 - run_start).max(1);
-            body = if body == 0 { took } else { body.min(took) };
+            aim = (took / 2).max(1);
+        } else if early_alarm {
+            early_alarms += 1;
+            aim = aim.saturating_add((aim / 8).max(1));
+        } else if !saw_alarm {
+            A::alarm(None);
+            late_alarms += 1;
+            aim = aim.saturating_sub((aim / 8).max(1)).max(1);
         }
         assert_eq!(stopped, how, "round {rounds}");
         let wrong = programs::first_difference(&regs, &want);
@@ -85,8 +121,13 @@ pub fn survive_a_trap(cx: &mut Cx) {
         interrupted += inside as u32;
         rounds += 1;
         cx.shared.out[0].store(rounds, Relaxed);
+        cx.shared.out[1].store(early_alarms, Relaxed);
+        cx.shared.out[2].store(late_alarms, Relaxed);
+        cx.shared.out[3].store(aim, Relaxed);
+        cx.shared.out[4].store(alarm_hits, Relaxed);
+        cx.shared.out[5].store(wake_hits, Relaxed);
         cx.record_done(interrupted);
     }
     A::alarm(None);
-    REGISTERS_DONE.store(true, Release);
+    REGISTERS_ROUND.store(u64::MAX, Release);
 }

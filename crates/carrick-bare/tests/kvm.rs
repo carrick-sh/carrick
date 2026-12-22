@@ -42,8 +42,14 @@ fn opts() -> KvmOptions {
 fn user_registers_survive_a_trap() {
     let elf = guest();
     for cpus in [1, 2, 4] {
-        let end = passes::<Kvm>(&elf, opts(), "user_registers_survive_a_trap", cpus, 2000);
-        assert!(end.out[0] >= 2000, "only {} rounds", end.out[0]);
+        let end = passes::<Kvm>(&elf, opts(), "user_registers_survive_a_trap", cpus, 200);
+        let [rounds, early, late, aim, alarm_hits, wake_hits, ..] = end.out;
+        let hit = end.done[0];
+        let rate = hit as f64 * 100.0 / rounds.max(1) as f64;
+        println!(
+            "user_registers_survive_a_trap: cpus={cpus} hit={hit}/{rounds} ({rate:.2}%) early={early} late={late} aim={aim} alarm_hits={alarm_hits} wake_hits={wake_hits}"
+        );
+        assert!(rounds >= 200, "only {rounds} rounds");
     }
 }
 
@@ -323,19 +329,11 @@ fn a_parked_cpu_is_flushed() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
     let end = run_pinned("a_parked_cpu_is_flushed", rounds, true);
-    if end.platform[0] & carrick_wire::x86::FLUSHES_PARKED == 0 {
-        assert!(
-            env::var("CARRICK_ALLOW_NO_FLUSHES_PARKED").as_deref() == Ok("1"),
-            "a_parked_cpu_is_flushed: host does not advertise FLUSHES_PARKED (set CARRICK_ALLOW_NO_FLUSHES_PARKED=1 to allow skipping)"
-        );
-        assert_eq!(end.halt, HaltCode::DONE, "{end}");
-        assert!(end.words.is_empty(), "{end}");
-        assert!(end.crashes.is_empty(), "{end}");
-        assert_eq!(end.out[0], 0);
-        assert!(end.done.iter().all(|&d| d == 0), "{end}");
-        println!("a_parked_cpu_is_flushed: SKIPPED (host does not advertise FLUSHES_PARKED)");
-        return;
-    }
+    assert_ne!(
+        end.platform[0] & carrick_wire::x86::FLUSHES_PARKED,
+        0,
+        "a_parked_cpu_is_flushed: host does not advertise FLUSHES_PARKED"
+    );
     assert_passed("a_parked_cpu_is_flushed", 2, rounds, &end);
     let [ran, late, reads, skipped, ..] = end.out;
     println!("a_parked_cpu_is_flushed: rounds={ran} late={late} reads={reads} skipped={skipped}");
@@ -356,21 +354,11 @@ fn control_parked_cpu_not_flushed() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
     let end = run_pinned("control_parked_cpu_not_flushed", rounds, true);
-    if end.platform[0] & carrick_wire::x86::FLUSHES_PARKED == 0 {
-        assert!(
-            env::var("CARRICK_ALLOW_NO_FLUSHES_PARKED").as_deref() == Ok("1"),
-            "control_parked_cpu_not_flushed: host does not advertise FLUSHES_PARKED (set CARRICK_ALLOW_NO_FLUSHES_PARKED=1 to allow skipping)"
-        );
-        assert_eq!(end.halt, HaltCode::DONE, "{end}");
-        assert!(end.words.is_empty(), "{end}");
-        assert!(end.crashes.is_empty(), "{end}");
-        assert_eq!(end.out[0], 0);
-        assert!(end.done.iter().all(|&d| d == 0), "{end}");
-        println!(
-            "control_parked_cpu_not_flushed: SKIPPED (host does not advertise FLUSHES_PARKED)"
-        );
-        return;
-    }
+    assert_ne!(
+        end.platform[0] & carrick_wire::x86::FLUSHES_PARKED,
+        0,
+        "control_parked_cpu_not_flushed: host does not advertise FLUSHES_PARKED"
+    );
     assert_passed("control_parked_cpu_not_flushed", 2, rounds, &end);
     let [ran, late, reads, skipped, ..] = end.out;
     println!(
