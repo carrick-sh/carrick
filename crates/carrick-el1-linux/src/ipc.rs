@@ -39,9 +39,10 @@ extern crate alloc;
 
 use super::sched::{Sched, Served, ThreadCpu, UserWord};
 use crate::dispatch::GuestDispatchFrame;
+use carrick_core::mm::transaction::{CopyoutDelivery, CopyoutRequest};
 use carrick_el1::substrate::file::UserCopy;
 use carrick_el1::substrate::ipc::{
-    PrefixCopy, StepStatus, from_sched_token, to_sched_token, wait_key,
+    PrefixCopy, StepStatus, from_sched_token, to_sched_token, wait_key, with_ipc_token,
 };
 #[cfg(test)]
 use carrick_el1_abi::TrapFrame;
@@ -617,7 +618,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                         crate::dispatch::NativeInvariant::EntryBinding,
                     );
                 }
-                let served = handback(sched, frame, token, op, IpcHandback::Continue, 0, venue);
+                let served = handback(sched, frame, token, &op, IpcHandback::Continue, 0, venue);
                 return (leave(sched, IpcLeave::ForeignOperation, served), false);
             }
             let reason = sched
@@ -715,7 +716,7 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                     finish_native(sched, token, &venue.region);
                     return (IpcServed::Forward, false);
                 }
-                let served = handback(sched, frame, token, op, IpcHandback::Restart, 0, venue);
+                let served = handback(sched, frame, token, &op, IpcHandback::Restart, 0, venue);
                 return (leave(sched, IpcLeave::Restart, served), false);
             }
         },
@@ -1944,7 +1945,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             frame,
             region,
             token,
-            op,
+            &op,
             object,
             lane,
             snap,
@@ -2488,7 +2489,185 @@ fn release_pin<E: IpcExecution>(sched: &mut E, pin: OfdPin, region: &IpcRegion<'
     }
 }
 
+/// What one pass of an operation over its locked object did.
+struct Pass {
+    status: StepStatus,
+    /// The lane a blocked call waits on, observed under the object lock.
+    parking: Option<(WaitFor, Option<ObjectStateSnapshot>)>,
+    wakes: [Option<WakeEffects>; 2],
+    epoll_wakes: [Option<WakeEffects>; carrick_el1_abi::ipc::epoll::MAX_MEMBER_ITEMS],
+    /// The output its copier refused, with the bytes still at their source.
+    refused: Option<CopyoutRequest>,
+}
+
+impl Pass {
+    /// Nothing moved, and the destination can never be written.
+    const FAULT: Self = Self {
+        status: StepStatus::Fault,
+        parking: None,
+        wakes: [None; 2],
+        epoll_wakes: [None; carrick_el1_abi::ipc::epoll::MAX_MEMBER_ITEMS],
+        refused: None,
+    };
+}
+
+/// A pass that never reached its transfer.
+enum PassRefusal {
+    NoMemory,
+    Leave(IpcLeave),
+}
+
+/// Lock the operation's object, transfer as far as it goes without waiting,
+/// and publish what that owes. The object gives up only the bytes `copy`
+/// delivered. The lock is released on return; the caller finishes the wakes.
+/// `out` is the caller's one slot, so a held pass keeps no copy on its stack.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn pass<E: IpcExecution, U: UserCopy>(
+    sched: &E,
+    region: &IpcRegion<'_>,
+    object: IpcObjectHandle,
+    token: &IpcOpToken,
+    op: &mut IpcOperation,
+    user: &mut U,
+    nonblock: bool,
+    out: &mut Pass,
+) -> Result<(), PassRefusal> {
+    // Wait for an EL1 holder: its section never waits on another vCPU,
+    // and one a host kick stopped mid-section is resumed to completion
+    // on its vCPU (`should_resume_mid_el1`); giving up turned a transfer
+    // that could complete into a host round trip. A host holder is
+    // waited for only a bounded while: it may itself wait for this vCPU
+    // to stop, which a kick landing in EL1 never does.
+    let mut guard = region
+        .lock(object, &ObjectLockWait { region, object })
+        .map_err(|_| {
+            PassRefusal::Leave(match region.lock_holder(object) {
+                Some(IpcLockHolder::Host) => IpcLeave::ObjectBusyHost,
+                Some(IpcLockHolder::El1 { .. }) => IpcLeave::ObjectBusyEl1,
+                None => IpcLeave::ObjectBusy,
+            })
+        })?;
+    let vectored_io = region.has_vectors(token).unwrap_or_else(|_| {
+        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+    });
+    let buf = op.buf.0;
+    let mut copy = PrefixCopy::new(user);
+    let transferred = carrick_el1::substrate::ipc::transfer_with_io(
+        &mut guard,
+        op,
+        &mut copy,
+        |copy, at, dst| {
+            if vectored_io {
+                match region.copy_vector_input(token, at, dst, |bytes, address| {
+                    copy.copy_in(bytes, address.0)
+                }) {
+                    Ok(copied) => copied,
+                    Err(
+                        carrick_el1_abi::ipc::VectorInputInvariant::Token(_)
+                        | carrick_el1_abi::ipc::VectorInputInvariant::Custody(_)
+                        | carrick_el1_abi::ipc::VectorInputInvariant::CorruptRange,
+                    ) => crate::dispatch::invalid_completion(
+                        crate::dispatch::NativeInvariant::EntryBinding,
+                    ),
+                }
+            } else {
+                copy.copy_in(dst, buf.wrapping_add(at))
+            }
+        },
+        |copy, at, src| {
+            if vectored_io {
+                match region.copy_vector_output(token, at, src, |address, bytes| {
+                    copy.copy_out(address.0, bytes)
+                }) {
+                    Ok(delivered) => delivered,
+                    Err(
+                        carrick_el1_abi::ipc::VectorInputInvariant::Token(_)
+                        | carrick_el1_abi::ipc::VectorInputInvariant::Custody(_)
+                        | carrick_el1_abi::ipc::VectorInputInvariant::CorruptRange,
+                    ) => crate::dispatch::invalid_completion(
+                        crate::dispatch::NativeInvariant::EntryBinding,
+                    ),
+                }
+            } else {
+                copy.copy_out(buf.wrapping_add(at), src)
+            }
+        },
+    );
+    let (status, wake) = transferred.map_err(|error| match error {
+        IpcError::Fd(FdError::NoMemory) => PassRefusal::NoMemory,
+        _ => PassRefusal::Leave(IpcLeave::TransferRefused),
+    })?;
+    let published = guard.publish(wake);
+    if published.host_owed {
+        sched.task().linux.mark_pending_host_work();
+    }
+    out.wakes = notify(sched, object, wake);
+    out.epoll_wakes = notify_epolls(sched, &published);
+    // A call that would block parks in the zone even with host work
+    // pending (a kick, an owed host wake, possibly a signal for this
+    // thread): `park` then leaves for the host at once, which settles the
+    // parked thread there and interrupts it for a pending signal (Linux
+    // checks for one before it sleeps). Moving the wait to the host
+    // instead gives the object a host subscriber, whose owed wakes mark
+    // pending host work on every later writer's vCPU.
+    out.parking = match status {
+        StepStatus::Blocked(lane) if !nonblock => Some((lane, snapshot(sched, object, lane))),
+        _ => None,
+    };
+    drop(guard);
+    out.status = status;
+    out.refused = user.take_copyout_refusal();
+    Ok(())
+}
+
+/// The destination a refused output needs held before its next pass can
+/// deliver: the rest of the page its cursor stands on, whatever chunk the
+/// object offers next, or an eventfd's whole value, which is all or nothing.
+fn held_window(
+    region: &IpcRegion<'_>,
+    token: &IpcOpToken,
+    op: &IpcOperation,
+) -> Option<CopyoutRequest> {
+    let window = |address: u64, len: u64| CopyoutRequest {
+        address: carrick_guest_arch::UserVa::new(address),
+        len: carrick_guest_arch::GuestLen::new(len),
+    };
+    if op.kind == IpcOpKind::EventFdRead {
+        return Some(window(op.buf.0, linux::EVENTFD_WORD));
+    }
+    let granule = carrick_el1::substrate::ipc::USER_COPY_GRANULE;
+    let remaining = op.progress.remaining().min(granule as usize);
+    let mut next = None;
+    if region.has_vectors(token).ok()? {
+        region
+            .visit_vector_output(token, op.progress.written, remaining, |address, len| {
+                next.get_or_insert((address.0, len as u64));
+            })
+            .ok()?;
+    } else {
+        next = Some((op.buf.0.checked_add(op.progress.written)?, remaining as u64));
+    }
+    let (address, len) = next.filter(|(_, len)| *len != 0)?;
+    Some(window(address, len.min(granule - address % granule)))
+}
+
+/// An operation's token as the scheduler and the memory's owner retain it.
+fn owned_token(token: IpcOpToken) -> OperationToken {
+    to_sched_token(token).unwrap_or_else(|_| {
+        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+    })
+}
+
+fn returned_token(operation: OperationToken) -> IpcOpToken {
+    from_sched_token(operation).unwrap_or_else(|| {
+        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+    })
+}
+
+/// Out of line: its frame must not sit beneath an epoll wait's own chain.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn run<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
@@ -2502,12 +2681,12 @@ fn run<E: IpcExecution, M: UserCopy>(
 ) -> (IpcServed, bool) {
     let region = &venue.region;
     let object = IpcObjectHandle::from_raw(op.object);
-    let mut copy = PrefixCopy::new(user);
-    let mut prepared_offset = None;
+    // The destination the next pass runs under, once a direct copy to it was
+    // refused. The page can be taken again whenever nobody holds it (a
+    // sibling's fork write-protects it), so the owner runs the pass inside
+    // the hold that made it writable instead of answering "ready" (#4374).
+    let mut held: Option<CopyoutRequest> = None;
     loop {
-        // Only the immediate Ready retry keeps its preparation guard. A
-        // different dependency/yield must get a fresh preparation attempt.
-        let previous_prepared_offset = prepared_offset.take();
         let nonblock = {
             let pin = OfdPin::from_raw(op.pin);
             let flags = region
@@ -2523,11 +2702,11 @@ fn run<E: IpcExecution, M: UserCopy>(
                             sched,
                             frame,
                             token,
-                            op,
+                            &op,
                             resumed,
                             venue,
                             IpcLeave::FlagsRefused,
-                            copy.user,
+                            user,
                             native_signals,
                         ) {
                             Ok(served) => served,
@@ -2541,187 +2720,62 @@ fn run<E: IpcExecution, M: UserCopy>(
                 }
             }
         };
-        // Wait for an EL1 holder: its section never waits on another vCPU,
-        // and one a host kick stopped mid-section is resumed to completion
-        // on its vCPU (`should_resume_mid_el1`); giving up turned a transfer
-        // that could complete into a host round trip. A host holder is
-        // waited for only a bounded while: it may itself wait for this vCPU
-        // to stop, which a kick landing in EL1 never does.
-        let mut guard = match region.lock(object, &ObjectLockWait { region, object }) {
-            Ok(guard) => guard,
-            Err(_) => {
-                let why = match region.lock_holder(object) {
-                    Some(IpcLockHolder::Host) => IpcLeave::ObjectBusyHost,
-                    Some(IpcLockHolder::El1 { .. }) => IpcLeave::ObjectBusyEl1,
-                    None => IpcLeave::ObjectBusy,
-                };
-                return (
-                    match bail(
-                        sched,
-                        frame,
-                        token,
-                        op,
-                        resumed,
-                        venue,
-                        why,
-                        copy.user,
-                        native_signals,
-                    ) {
-                        Ok(served) => served,
-                        Err(retry) => {
-                            token = retry;
-                            continue;
-                        }
-                    },
-                    false,
-                );
-            }
-        };
-        let vectored_io = venue.region.has_vectors(&token).unwrap_or_else(|_| {
-            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-        });
-        let buf = op.buf.0;
-        let transferred = carrick_el1::substrate::ipc::transfer_with_io(
-            &mut guard,
-            &mut op,
-            &mut copy,
-            |copy, at, dst| {
-                if vectored_io {
-                    match venue
-                        .region
-                        .copy_vector_input(&token, at, dst, |bytes, address| {
-                            copy.copy_in(bytes, address.0)
-                        }) {
-                        Ok(copied) => copied,
-                        Err(
-                            carrick_el1_abi::ipc::VectorInputInvariant::Token(_)
-                            | carrick_el1_abi::ipc::VectorInputInvariant::Custody(_)
-                            | carrick_el1_abi::ipc::VectorInputInvariant::CorruptRange,
-                        ) => crate::dispatch::invalid_completion(
-                            crate::dispatch::NativeInvariant::EntryBinding,
-                        ),
-                    }
-                } else {
-                    copy.copy_in(dst, buf.wrapping_add(at))
-                }
-            },
-            |copy, at, src| {
-                if vectored_io {
-                    match venue
-                        .region
-                        .copy_vector_output(&token, at, src, |address, bytes| {
-                            copy.copy_out(address.0, bytes)
-                        }) {
-                        Ok(delivered) => delivered,
-                        Err(
-                            carrick_el1_abi::ipc::VectorInputInvariant::Token(_)
-                            | carrick_el1_abi::ipc::VectorInputInvariant::Custody(_)
-                            | carrick_el1_abi::ipc::VectorInputInvariant::CorruptRange,
-                        ) => crate::dispatch::invalid_completion(
-                            crate::dispatch::NativeInvariant::EntryBinding,
-                        ),
-                    }
-                } else {
-                    copy.copy_out(buf.wrapping_add(at), src)
-                }
-            },
-        );
-        let (status, wake) = match transferred {
-            Ok(step) => step,
-            Err(IpcError::Fd(FdError::NoMemory)) => {
-                drop(guard);
-                let written = op.progress.written;
-                finish_native(sched, token, region);
-                let result = if written > 0 {
-                    written
-                } else {
-                    carrick_syscall_abi::LINUX_ENOMEM.guest_retval() as u64
-                };
-                set_result(frame, result);
-                return (IpcServed::Returned { switched: false }, false);
-            }
-            Err(_) => {
-                drop(guard);
-                return (
-                    match bail(
-                        sched,
-                        frame,
-                        token,
-                        op,
-                        resumed,
-                        venue,
-                        IpcLeave::TransferRefused,
-                        copy.user,
-                        native_signals,
-                    ) {
-                        Ok(served) => served,
-                        Err(retry) => {
-                            token = retry;
-                            continue;
-                        }
-                    },
-                    false,
-                );
-            }
-        };
-        let published = guard.publish(wake);
-        if published.host_owed {
-            sched.task().linux.mark_pending_host_work();
-        }
-        let effects = notify(sched, object, wake);
-        let epoll_effects = notify_epolls(sched, &published);
-        // A call that would block parks in the zone even with host work
-        // pending (a kick, an owed host wake, possibly a signal for this
-        // thread): `park` then leaves for the host at once, which settles the
-        // parked thread there and interrupts it for a pending signal (Linux
-        // checks for one before it sleeps). Moving the wait to the host
-        // instead gives the object a host subscriber, whose owed wakes mark
-        // pending host work on every later writer's vCPU.
-        let parking = match status {
-            StepStatus::Blocked(lane) if !nonblock => Some((lane, snapshot(sched, object, lane))),
-            _ => None,
-        };
-        drop(guard);
-        for e in effects.into_iter().chain(epoll_effects).flatten() {
-            sched.finish_object_wake(e);
-        }
-        let mut owner_wait = copy.user.take_owner_wait();
-        if let Some(request) = copy.user.take_copyout_refusal() {
-            use carrick_core::mm::transaction::CopyoutPreparation;
+        let window = held.take();
+        let mut passed = Pass::FAULT;
+        let ran = if let Some(window) = window {
             region.update_operation(&token, op).unwrap_or_else(|_| {
                 crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
             });
-            let operation = to_sched_token(token).unwrap_or_else(|_| {
-                crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+            let mut ran = None;
+            let delivery = user.deliver_copyout(window, owned_token(token), &mut |owned, dest| {
+                ran = with_ipc_token(owned, |token| {
+                    pass(
+                        &*sched,
+                        region,
+                        object,
+                        token,
+                        &mut op,
+                        dest,
+                        nonblock,
+                        &mut passed,
+                    )
+                });
             });
-            // One successful preparation may retry the hardware copy once
-            // at this cursor. A persistent refusal has no progress authority.
-            let preparation = if previous_prepared_offset == Some(op.progress.written) {
-                CopyoutPreparation::Unrouted(operation)
-            } else {
-                copy.user.prepare_copyout(request, operation)
-            };
-            let operation = match preparation {
-                CopyoutPreparation::Ready(operation) => {
-                    prepared_offset = Some(op.progress.written);
-                    token = from_sched_token(operation).unwrap_or_else(|| {
+            match delivery {
+                CopyoutDelivery::Delivered(operation) => {
+                    token = returned_token(operation);
+                    ran.unwrap_or_else(|| {
                         crate::dispatch::invalid_completion(
                             crate::dispatch::NativeInvariant::EntryBinding,
                         )
-                    });
-                    continue;
+                    })
                 }
-                CopyoutPreparation::Wait { operation, wait } => {
-                    owner_wait = Some(wait);
-                    operation
-                }
-                CopyoutPreparation::Fault(operation) => operation,
-                CopyoutPreparation::Busy(operation) => {
-                    let restored = from_sched_token(operation).unwrap_or_else(|| {
+                CopyoutDelivery::Wait { operation, wait } => {
+                    if wait.handle().mm().raw() != mm_key(sched.task()).0 {
                         crate::dispatch::invalid_completion(
                             crate::dispatch::NativeInvariant::EntryBinding,
-                        )
-                    });
+                        );
+                    }
+                    match park_result(sched.park_owner(frame, wait, operation)) {
+                        Parked::Done(served) => return (served, false),
+                        Parked::Retry(t) => {
+                            token = t;
+                            held = Some(window);
+                            continue;
+                        }
+                        Parked::Refused(_) => crate::dispatch::invalid_completion(
+                            crate::dispatch::NativeInvariant::EntryBinding,
+                        ),
+                    }
+                }
+                // No page of the window can be written: the call ends with
+                // what it already delivered, or EFAULT.
+                CopyoutDelivery::Fault(operation) => {
+                    token = returned_token(operation);
+                    passed = Pass::FAULT;
+                    Ok(())
+                }
+                CopyoutDelivery::Busy(operation) => {
                     // Report an already-delivered prefix; before any bytes,
                     // yield the same operation through its CarrierWork owner.
                     let why = if op.progress.written > 0 {
@@ -2733,75 +2787,121 @@ fn run<E: IpcExecution, M: UserCopy>(
                         match bail(
                             sched,
                             frame,
-                            restored,
-                            op,
+                            returned_token(operation),
+                            &op,
                             resumed,
                             venue,
                             why,
-                            copy.user,
+                            user,
                             native_signals,
                         ) {
                             Ok(served) => served,
                             Err(retry) => {
                                 token = retry;
+                                held = Some(window);
                                 continue;
                             }
                         },
                         false,
                     );
                 }
-                CopyoutPreparation::Unrouted(operation) => {
-                    let restored = from_sched_token(operation).unwrap_or_else(|| {
-                        crate::dispatch::invalid_completion(
-                            crate::dispatch::NativeInvariant::EntryBinding,
-                        )
-                    });
-                    if native_signals {
-                        if op.progress.written == 0 {
-                            // A structural refusal supplies no valid execution
-                            // authority. Busy takes the owned yield arm above;
-                            // stale/quarantined execution keeps terminal custody.
-                            retain_native_operation(sched, restored);
-                            crate::dispatch::invalid_completion(
-                                crate::dispatch::NativeInvariant::EntryBinding,
-                            );
+                CopyoutDelivery::Unrouted(operation) => {
+                    match undeliverable(
+                        sched,
+                        frame,
+                        returned_token(operation),
+                        &op,
+                        resumed,
+                        venue,
+                        user,
+                        native_signals,
+                    ) {
+                        Ok(served) => return (served, false),
+                        Err(retry) => {
+                            token = retry;
+                            continue;
                         }
-                        // Only copied bytes were consumed. Report that exact
-                        // prefix and leave the refused suffix at its source.
-                        finish_native(sched, restored, region);
-                        set_result(frame, op.progress.written);
-                        return (IpcServed::Returned { switched: false }, false);
                     }
-                    return (
-                        match bail(
-                            sched,
-                            frame,
-                            restored,
-                            op,
-                            resumed,
-                            venue,
-                            IpcLeave::FaultFirst,
-                            copy.user,
-                            native_signals,
-                        ) {
-                            Ok(served) => served,
-                            Err(retry) => {
-                                token = retry;
-                                continue;
-                            }
-                        },
-                        false,
-                    );
                 }
-                CopyoutPreparation::Complete(result) => {
-                    set_result(frame, result as u64);
-                    return (IpcServed::Returned { switched: false }, false);
+                CopyoutDelivery::Suspended => return (IpcServed::Idle, false),
+            }
+        } else {
+            pass(
+                &*sched,
+                region,
+                object,
+                &token,
+                &mut op,
+                user,
+                nonblock,
+                &mut passed,
+            )
+        };
+        match ran {
+            Ok(()) => {}
+            Err(PassRefusal::NoMemory) => {
+                let written = op.progress.written;
+                finish_native(sched, token, region);
+                let result = if written > 0 {
+                    written
+                } else {
+                    carrick_syscall_abi::LINUX_ENOMEM.guest_retval() as u64
+                };
+                set_result(frame, result);
+                return (IpcServed::Returned { switched: false }, false);
+            }
+            Err(PassRefusal::Leave(why)) => {
+                return (
+                    match bail(
+                        sched,
+                        frame,
+                        token,
+                        &op,
+                        resumed,
+                        venue,
+                        why,
+                        user,
+                        native_signals,
+                    ) {
+                        Ok(served) => served,
+                        Err(retry) => {
+                            token = retry;
+                            continue;
+                        }
+                    },
+                    false,
+                );
+            }
+        };
+        let wakes = passed.wakes.iter().chain(&passed.epoll_wakes);
+        for e in wakes.flatten() {
+            sched.finish_object_wake(*e);
+        }
+        let owner_wait = user.take_owner_wait();
+        if let Some(refused) = passed.refused {
+            match window {
+                // The owner lent this page writable and the copy still
+                // refused it: no contention explains that.
+                Some(window) if window.covers(refused.address) => match undeliverable(
+                    sched,
+                    frame,
+                    token,
+                    &op,
+                    resumed,
+                    venue,
+                    user,
+                    native_signals,
+                ) {
+                    Ok(served) => return (served, false),
+                    Err(retry) => token = retry,
+                },
+                // The held page is full. What follows it is tried directly.
+                Some(_) => {}
+                None => {
+                    held = Some(held_window(region, &token, &op).unwrap_or(refused));
                 }
-                CopyoutPreparation::Suspended => return (IpcServed::Idle, false),
-            };
-            token = from_sched_token(operation).unwrap_or_else(|| {
-                crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-            });
+            }
+            continue;
         }
         if let Some(wait) = owner_wait {
             if wait.handle().mm().raw() != mm_key(sched.task()).0 {
@@ -2810,10 +2910,7 @@ fn run<E: IpcExecution, M: UserCopy>(
             if region.update_operation(&token, op).is_err() {
                 crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding);
             }
-            let operation = to_sched_token(token).unwrap_or_else(|_| {
-                crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-            });
-            match park_result(sched.park_owner(frame, wait, operation)) {
+            match park_result(sched.park_owner(frame, wait, owned_token(token))) {
                 Parked::Done(served) => return (served, false),
                 Parked::Retry(t) => {
                     token = t;
@@ -2825,7 +2922,7 @@ fn run<E: IpcExecution, M: UserCopy>(
             }
         }
         let written = op.progress.written;
-        let result = match status {
+        let result = match passed.status {
             StepStatus::Complete => written as i64,
             StepStatus::EndOfFile => written as i64,
             StepStatus::Invalid => linux::EINVAL,
@@ -2847,17 +2944,17 @@ fn run<E: IpcExecution, M: UserCopy>(
                 }
             }
             StepStatus::Blocked(lane) => {
-                let Some((_, Some(snap))) = parking else {
+                let Some((_, Some(snap))) = passed.parking else {
                     return (
                         match bail(
                             sched,
                             frame,
                             token,
-                            op,
+                            &op,
                             resumed,
                             venue,
                             IpcLeave::ParkRefused,
-                            copy.user,
+                            user,
                             native_signals,
                         ) {
                             Ok(served) => served,
@@ -2874,12 +2971,12 @@ fn run<E: IpcExecution, M: UserCopy>(
                     frame,
                     region,
                     token,
-                    op,
+                    &op,
                     object,
                     lane,
                     snap,
                     None,
-                    &mut || copy.user.interrupt_pending_wait() || interrupt(),
+                    &mut || user.interrupt_pending_wait() || interrupt(),
                 ) {
                     Parked::Done(served) => return (served, false),
                     Parked::Retry(t) => {
@@ -2892,11 +2989,11 @@ fn run<E: IpcExecution, M: UserCopy>(
                                 sched,
                                 frame,
                                 t,
-                                op,
+                                &op,
                                 resumed,
                                 venue,
                                 IpcLeave::ParkRefused,
-                                copy.user,
+                                user,
                                 native_signals,
                             ) {
                                 Ok(served) => served,
@@ -2939,7 +3036,15 @@ fn run<E: IpcExecution, M: UserCopy>(
                 } else {
                     linux::EPIPE
                 };
-                let served = handback(sched, frame, token, op, IpcHandback::Sigpipe, result, venue);
+                let served = handback(
+                    sched,
+                    frame,
+                    token,
+                    &op,
+                    IpcHandback::Sigpipe,
+                    result,
+                    venue,
+                );
                 return (leave(sched, IpcLeave::SigpipeHandback, served), false);
             }
             StepStatus::Fault if native_signals => {
@@ -2970,11 +3075,11 @@ fn run<E: IpcExecution, M: UserCopy>(
                         sched,
                         frame,
                         token,
-                        op,
+                        &op,
                         resumed,
                         venue,
                         IpcLeave::FaultFirst,
-                        copy.user,
+                        user,
                         native_signals,
                     ) {
                         Ok(served) => served,
@@ -2991,6 +3096,45 @@ fn run<E: IpcExecution, M: UserCopy>(
         set_result(frame, result as u64);
         return (IpcServed::Returned { switched: false }, false);
     }
+}
+
+/// A copy with no owner to deliver it, or one the owner's own hold did not
+/// make possible. It supplies no valid execution authority: a native call
+/// fails the run unless bytes were already delivered, and then reports
+/// exactly those, leaving the refused rest at its source.
+#[allow(clippy::too_many_arguments)]
+fn undeliverable<E: IpcExecution, M: UserCopy>(
+    sched: &mut E,
+    frame: &mut E::Frame,
+    token: IpcOpToken,
+    op: &IpcOperation,
+    resumed: bool,
+    venue: &IpcVenue<'_>,
+    user: &mut M,
+    native: bool,
+) -> Result<IpcServed, IpcOpToken> {
+    if native {
+        if op.progress.written == 0 {
+            // Busy yields instead (`run`); stale or quarantined execution
+            // keeps terminal custody.
+            retain_native_operation(sched, token);
+            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding);
+        }
+        finish_native(sched, token, &venue.region);
+        set_result(frame, op.progress.written);
+        return Ok(IpcServed::Returned { switched: false });
+    }
+    bail(
+        sched,
+        frame,
+        token,
+        op,
+        resumed,
+        venue,
+        IpcLeave::FaultFirst,
+        user,
+        native,
+    )
 }
 
 /// Notify the waiters of every zone epoll a member's change queued items
@@ -3092,7 +3236,7 @@ fn park<E: IpcExecution>(
     frame: &mut E::Frame,
     region: &IpcRegion<'_>,
     token: IpcOpToken,
-    op: IpcOperation,
+    op: &IpcOperation,
     object: IpcObjectHandle,
     lane: WaitFor,
     snap: ObjectStateSnapshot,
@@ -3121,13 +3265,13 @@ fn park_key<E: IpcExecution>(
     frame: &mut E::Frame,
     region: &IpcRegion<'_>,
     token: IpcOpToken,
-    op: IpcOperation,
+    op: &IpcOperation,
     key: carrick_sched_core::object_wait::ObjectWaitKey,
     snap: ObjectStateSnapshot,
     deadline: Option<u64>,
     interrupt: Option<&mut dyn FnMut() -> bool>,
 ) -> Parked {
-    if region.update_operation(&token, op).is_err() {
+    if region.update_operation(&token, *op).is_err() {
         return Parked::Refused(token);
     }
     let sched_token = match to_sched_token(token) {
@@ -3293,7 +3437,7 @@ fn bail<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
     token: IpcOpToken,
-    op: IpcOperation,
+    op: &IpcOperation,
     resumed: bool,
     venue: &IpcVenue<'_>,
     why: IpcLeave,
@@ -3307,7 +3451,7 @@ fn bail<E: IpcExecution, M: UserCopy>(
             // through the existing carrier boundary with the same operation.
             venue
                 .region
-                .update_operation(&token, op)
+                .update_operation(&token, *op)
                 .unwrap_or_else(|_| {
                     crate::dispatch::invalid_completion(
                         crate::dispatch::NativeInvariant::EntryBinding,
@@ -3433,11 +3577,12 @@ fn handback<E: IpcExecution>(
     sched: &mut E,
     frame: &mut E::Frame,
     token: IpcOpToken,
-    mut op: IpcOperation,
+    op: &IpcOperation,
     what: IpcHandback,
     result: i64,
     venue: &IpcVenue<'_>,
 ) -> IpcServed {
+    let mut op = *op;
     op.handback = what;
     op.result = result;
     if op.nr == 0 {
@@ -4503,9 +4648,9 @@ mod tests {
     /// restored event once. Nothing leaves for the host.
     #[test]
     fn el1_epoll_native_copy_out_busy_once_then_prepared_never_forwards() {
-        use carrick_core::mm::transaction::{
-            CopyoutPreparation, CopyoutRequest, OwnedOperationYield,
-        };
+        use crate::native_process_runtime::host_test_support::deliver_held;
+        use carrick_core::mm::transaction::{CopyoutDelivery, CopyoutRequest, OwnedOperationYield};
+        use carrick_el1::substrate::file::CopyoutSource;
         use carrick_sched_core::object_wait::OperationToken;
         struct Untouched<'a> {
             inner: User<'a>,
@@ -4533,18 +4678,21 @@ mod tests {
             fn take_copyout_refusal(&mut self) -> Option<CopyoutRequest> {
                 self.request.take()
             }
-            fn prepare_copyout(
+            fn deliver_copyout(
                 &mut self,
-                _: CopyoutRequest,
+                request: CopyoutRequest,
                 operation: OperationToken,
-            ) -> CopyoutPreparation {
+                source: &mut CopyoutSource<'_>,
+            ) -> CopyoutDelivery {
                 self.preparations += 1;
                 if self.preparations == 1 {
-                    return CopyoutPreparation::Busy(operation);
+                    return CopyoutDelivery::Busy(operation);
                 }
                 self.inner.mem.map(MM, self.page, PAGE);
                 self.mapped = true;
-                CopyoutPreparation::Ready(operation)
+                deliver_held(request, operation, source, &mut |at, bytes| {
+                    self.inner.copy_out(at, bytes)
+                })
             }
             fn yield_owned_operation(&mut self, operation: OperationToken) -> OwnedOperationYield {
                 self.yields += 1;
@@ -4603,8 +4751,8 @@ mod tests {
     }
 
     /// A native owner stand-in for a refused events copy-out: the page at
-    /// `page` is refused until the owner prepares it. Preparation answers
-    /// from `answers` (then Ready, supplying the page); an owned yield
+    /// `page` is refused until the owner supplies it. A delivery answers
+    /// from `answers` (then supplies the page and holds it); an owned yield
     /// retains the operation on the record, as the native owner's
     /// `suspend_adapter_operation` does, and suspends. It records the
     /// temporary mask it armed and what each post-enrollment probe saw.
@@ -4613,6 +4761,8 @@ mod tests {
         zone: &'a ZoneTables,
         page: u64,
         mapped: bool,
+        /// A sibling takes the page back whenever its owner does not hold it.
+        taken_back: bool,
         request: Option<carrick_core::mm::transaction::CopyoutRequest>,
         answers: Vec<&'static str>,
         preparations: usize,
@@ -4635,6 +4785,7 @@ mod tests {
                 zone: &w.zone,
                 page,
                 mapped: false,
+                taken_back: false,
                 request: None,
                 answers: Vec::new(),
                 preparations: 0,
@@ -4666,21 +4817,28 @@ mod tests {
         ) -> Option<carrick_core::mm::transaction::CopyoutRequest> {
             self.request.take()
         }
-        fn prepare_copyout(
+        fn deliver_copyout(
             &mut self,
-            _: carrick_core::mm::transaction::CopyoutRequest,
+            request: carrick_core::mm::transaction::CopyoutRequest,
             operation: OperationToken,
-        ) -> carrick_core::mm::transaction::CopyoutPreparation {
-            use carrick_core::mm::transaction::CopyoutPreparation;
+            source: &mut carrick_el1::substrate::file::CopyoutSource<'_>,
+        ) -> carrick_core::mm::transaction::CopyoutDelivery {
+            use carrick_core::mm::transaction::CopyoutDelivery;
             self.preparations += 1;
             match (!self.answers.is_empty()).then(|| self.answers.remove(0)) {
-                Some("busy") => return CopyoutPreparation::Busy(operation),
-                Some("fault") => return CopyoutPreparation::Fault(operation),
+                Some("busy") => return CopyoutDelivery::Busy(operation),
+                Some("fault") => return CopyoutDelivery::Fault(operation),
                 _ => {}
             }
             self.inner.mem.map(MM, self.page, PAGE);
-            self.mapped = true;
-            CopyoutPreparation::Ready(operation)
+            // Held for this one call; `mapped` says whether it stays so.
+            self.mapped = !self.taken_back;
+            crate::native_process_runtime::host_test_support::deliver_held(
+                request,
+                operation,
+                source,
+                &mut |at, bytes| self.inner.copy_out(at, bytes),
+            )
         }
         fn yield_owned_operation(
             &mut self,
@@ -4724,6 +4882,81 @@ mod tests {
         }
         fn take_accepted_epoll_wait(&mut self) -> Option<carrick_core_abi::wait::AcceptedWait> {
             self.accepted.take()
+        }
+    }
+
+    /// #4374: a sibling's fork protects the events page again whenever its
+    /// owner does not hold it, so no direct copy ever lands. The harvest
+    /// runs inside the hold and each edge is reported once, in order, also
+    /// when an event straddles two pages.
+    #[test]
+    fn el1_epoll_native_events_page_taken_back_whenever_released_still_reports() {
+        use carrick_el1_abi::ipc::epoll::{EpollMember, events::ET};
+        for events in [0x40000, 0x40000 + PAGE - 24] {
+            let mut w = world();
+            let t = w.table(w.a_tid);
+            let first = w.eventfd(t, 1, EventMode::Counter, NONBLOCK);
+            let (ep, epoll) = zone_epoll(&w, t, first, 0xfeed);
+            let second = w.eventfd(t, 1, EventMode::Counter, NONBLOCK);
+            let backing = w.host().get(t, Fd(second)).unwrap().backing;
+            let Some(IpcBacking::EventFd { object }) = IpcBacking::decode(backing) else {
+                panic!("eventfd");
+            };
+            w.region
+                .epoll_add(
+                    epoll,
+                    object,
+                    EpollMember::EventFd,
+                    second,
+                    0x52,
+                    EPOLL_IN | ET,
+                    carrick_abi::EpollUserData::from_guest(0xbeef),
+                    &HostWait,
+                )
+                .unwrap();
+            w.mem.map(MM, 0x40000 + PAGE, PAGE);
+            let mask = accepting_mask();
+            let mut cpu = core::mem::take(&mut w.cpu);
+            let mut user = NativeOwner::new(&w, 0x40000, &mask);
+            user.taken_back = true;
+            let mut sched = Sched {
+                handoff: None,
+                zone: &w.zone,
+                slot: SLOT,
+                task: &w.task,
+                cpu: &mut cpu,
+                user: &HardwareUserWord,
+                counters: w.counters,
+            };
+            let venue = IpcVenue {
+                region: *w.region,
+                tables: &w.tables,
+            };
+            // The level-triggered item stays ready; the edge does not.
+            for (call, expected) in [&[0xfeedu64, 0xbeef][..], &[0xfeed]]
+                .into_iter()
+                .enumerate()
+            {
+                let mut frame = epoll_pwait(ep, events, 8, 0, A_SVC);
+                let (served, _) = serve_ipc_with_signals(
+                    &mut sched,
+                    &mut frame,
+                    &venue,
+                    &mut user,
+                    true,
+                    &mut || false,
+                );
+                assert_eq!((served, frame.x[0]), (RETURNED, expected.len() as u64));
+                for (index, data) in expected.iter().enumerate() {
+                    let event = w.mem.read(MM, events + index as u64 * 16, 16);
+                    assert_eq!(event[..4], EPOLL_IN.to_ne_bytes());
+                    assert_eq!(event[8..], data.to_ne_bytes());
+                }
+                // One hold delivers a call's report.
+                assert_eq!((user.preparations, user.yields), (call + 1, 0));
+            }
+            assert_eq!(leaves(&w, IpcLeave::EpollCopyOut), 0);
+            assert_eq!(w.host().refcount(t, Fd(ep)), Ok(1), "the pin was dropped");
         }
     }
 
@@ -8179,12 +8412,16 @@ mod tests {
     }
 
     /// Inject physical refusal through the production native classifier, or
-    /// a Ready reply whose hardware copy still refuses. Drive the real loop.
+    /// a held page whose hardware copy still refuses. Drive the real loop.
     fn refused_preparation_read(
         prefix: usize,
         error: Option<crate::native_process_runtime::NativeProcessError>,
     ) {
-        use carrick_core::mm::transaction::{CopyoutPreparation, CopyoutRequest};
+        use crate::native_process_runtime::host_test_support::{
+            deliver_copyout_with_error, deliver_held,
+        };
+        use carrick_core::mm::transaction::{CopyoutDelivery, CopyoutRequest};
+        use carrick_el1::substrate::file::CopyoutSource;
         use carrick_sched_core::object_wait::OperationToken;
         let mut w = world();
         let table = w.table(w.a_tid);
@@ -8218,23 +8455,17 @@ mod tests {
             fn take_copyout_refusal(&mut self) -> Option<CopyoutRequest> {
                 self.request.take()
             }
-            fn prepare_copyout(
+            fn deliver_copyout(
                 &mut self,
                 request: CopyoutRequest,
                 operation: OperationToken,
-            ) -> CopyoutPreparation {
+                source: &mut CopyoutSource<'_>,
+            ) -> CopyoutDelivery {
                 self.preparations += 1;
-                assert_eq!(
-                    self.preparations, 1,
-                    "preparation repeated without progress"
-                );
+                assert_eq!(self.preparations, 1, "delivery repeated without progress");
                 match self.error {
-                    None => CopyoutPreparation::Ready(operation),
-                    Some(error) => {
-                        crate::native_process_runtime::host_test_support::prepare_copyout_with_error(
-                            request, operation, error,
-                        )
-                    }
+                    None => deliver_held(request, operation, source, &mut |_, _| false),
+                    Some(error) => deliver_copyout_with_error(request, operation, error),
                 }
             }
         }
@@ -8325,26 +8556,30 @@ mod tests {
     }
 
     #[test]
-    fn native_pipe_ready_without_hardware_progress_returns_prefix() {
+    fn native_pipe_refusal_inside_the_hold_returns_prefix() {
         refused_preparation_read(4096, None);
     }
 
     /// What stands between a read's first copy and its bytes.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Contention {
-        /// The owner answers the preparation Busy.
+        /// The owner answers the delivery Busy.
         Busy,
-        /// The page is prepared, then a host borrow holds the object.
-        ReadyThenHostBusy,
-        /// The page is prepared, then refuses the copy once more: a sibling's
-        /// fork write-protected it again in between (#4374).
-        ReadyThenProtectedAgain,
+        /// The page is held, but a host borrow holds the object.
+        HeldThenHostBusy,
+        /// A sibling's fork write-protects the page again whenever its owner
+        /// does not hold it, so no direct copy ever lands (#4374).
+        TakenBackWheneverReleased,
     }
 
     /// One refused output, an owned yield, then the same operation completes.
-    /// A Ready followed by host contention also requires a fresh preparation.
+    /// A hold that met host contention also requires a fresh delivery.
     fn zero_progress_read_recovers(event: bool, contention: Contention) {
-        use carrick_core::mm::transaction::{CopyoutPreparation, CopyoutRequest};
+        use crate::native_process_runtime::host_test_support::{
+            deliver_copyout_with_error, deliver_held,
+        };
+        use carrick_core::mm::transaction::{CopyoutDelivery, CopyoutRequest};
+        use carrick_el1::substrate::file::CopyoutSource;
         use carrick_sched_core::object_wait::OperationToken;
         let mut w = world();
         let table = w.table(w.a_tid);
@@ -8401,30 +8636,31 @@ mod tests {
             fn take_copyout_refusal(&mut self) -> Option<CopyoutRequest> {
                 self.request.take()
             }
-            fn prepare_copyout(
+            fn deliver_copyout(
                 &mut self,
                 request: CopyoutRequest,
                 operation: OperationToken,
-            ) -> CopyoutPreparation {
+                source: &mut CopyoutSource<'_>,
+            ) -> CopyoutDelivery {
                 assert!(self.region.lock_holder(self.object).is_none());
                 self.preparations += 1;
-                if self.contention == Contention::Busy {
-                    assert_eq!(self.preparations, 1);
-                    return crate::native_process_runtime::host_test_support::prepare_copyout_with_error(
+                if self.contention == Contention::Busy && self.preparations == 1 {
+                    return deliver_copyout_with_error(
                         request,
                         operation,
                         crate::native_process_runtime::NativeProcessError::Busy,
                     );
                 }
-                match self.preparations {
-                    1 if self.contention == Contention::ReadyThenHostBusy => {
-                        self.held = Some(self.region.lock(self.object, &HostWait).unwrap());
-                    }
-                    1 => {}
-                    2 => self.allowed = true,
-                    _ => panic!("preparation repeated without a new dependency"),
+                if self.contention == Contention::HeldThenHostBusy && self.preparations == 1 {
+                    self.held = Some(self.region.lock(self.object, &HostWait).unwrap());
                 }
-                CopyoutPreparation::Ready(operation)
+                assert!(
+                    self.preparations <= 3,
+                    "delivery repeated without a new dependency"
+                );
+                deliver_held(request, operation, source, &mut |at, bytes| {
+                    self.inner.copy_out(at, bytes)
+                })
             }
             fn yield_owned_operation(
                 &mut self,
@@ -8444,7 +8680,7 @@ mod tests {
                     assert_eq!(guard.pipe().unwrap().unread_bytes(), 8192);
                 }
                 drop(guard);
-                self.allowed = self.contention != Contention::ReadyThenHostBusy;
+                self.allowed = self.contention != Contention::HeldThenHostBusy;
                 carrick_core::mm::transaction::OwnedOperationYield::Ready(
                     to_sched_token(token).unwrap(),
                 )
@@ -8490,13 +8726,14 @@ mod tests {
                 .0,
                 RETURNED
             );
-            // How a second refusal gets its fresh attempt is the owner's
-            // choice; that the read then completes is not.
-            if contention != Contention::ReadyThenProtectedAgain {
-                assert_eq!(user.yields, 1);
-                let host_busy = contention == Contention::ReadyThenHostBusy;
-                assert_eq!(user.preparations, if host_busy { 2 } else { 1 });
-            }
+            let (yields, deliveries) = match contention {
+                // The rerun delivers through the hold it was refused.
+                Contention::Busy => (1, 2),
+                Contention::HeldThenHostBusy => (1, 3),
+                // One hold for each page of output.
+                Contention::TakenBackWheneverReleased => (0, if event { 1 } else { 2 }),
+            };
+            assert_eq!((user.yields, user.preparations), (yields, deliveries));
         }
         assert_eq!(frame.x[0], bytes.len() as u64);
         assert_eq!(w.mem.read(MM, 0x20000, bytes.len()), bytes);
@@ -8584,11 +8821,11 @@ mod tests {
             );
         }
         #[test]
-        fn native_copyout_host_yield_clears_the_ready_progress_guard() {
+        fn native_copyout_host_yield_delivers_through_a_fresh_hold() {
             preparation_child(
-                "ipc::tests::serial_host::native_copyout_host_yield_clears_the_ready_progress_guard",
+                "ipc::tests::serial_host::native_copyout_host_yield_delivers_through_a_fresh_hold",
                 false,
-                || zero_progress_read_recovers(false, Contention::ReadyThenHostBusy),
+                || zero_progress_read_recovers(false, Contention::HeldThenHostBusy),
             );
         }
         /// #4374: two threads, one reading and one forking, reach this
@@ -8598,13 +8835,21 @@ mod tests {
             preparation_child(
                 "ipc::tests::serial_host::native_pipe_page_protected_again_after_its_preparation_still_delivers",
                 false,
-                || zero_progress_read_recovers(false, Contention::ReadyThenProtectedAgain),
+                || zero_progress_read_recovers(false, Contention::TakenBackWheneverReleased),
             );
         }
         #[test]
-        fn native_pipe_zero_progress_ready_refusal_is_bounded() {
+        fn native_eventfd_page_protected_again_after_its_preparation_still_delivers() {
             preparation_child(
-                "ipc::tests::serial_host::native_pipe_zero_progress_ready_refusal_is_bounded",
+                "ipc::tests::serial_host::native_eventfd_page_protected_again_after_its_preparation_still_delivers",
+                false,
+                || zero_progress_read_recovers(true, Contention::TakenBackWheneverReleased),
+            );
+        }
+        #[test]
+        fn native_pipe_refusal_inside_the_hold_fails_closed() {
+            preparation_child(
+                "ipc::tests::serial_host::native_pipe_refusal_inside_the_hold_fails_closed",
                 true,
                 || refused_preparation_read(0, None),
             );
@@ -8698,7 +8943,7 @@ mod tests {
                     };
                     assert!(matches!(
                         bail(
-                            &mut sched, &mut frame, token, op, true, &venue, why, &mut user, true
+                            &mut sched, &mut frame, token, &op, true, &venue, why, &mut user, true
                         ),
                         Ok(RETURNED)
                     ));

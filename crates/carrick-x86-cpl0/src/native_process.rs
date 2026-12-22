@@ -1268,17 +1268,17 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         }
     }
 
-    fn prepare_owned_write(
+    fn write_owned_output(
         &mut self,
         mm: &Mm,
         request: carrick_core::mm::transaction::CopyoutRequest,
+        write: carrick_core::mm::transaction::HeldWrite<'_>,
     ) -> Result<(), NativeProcessError> {
-        self.access_user_target(
+        self.write_owned(
             mm,
-            request.address,
-            request.len,
-            None,
-            carrick_guest_arch::Access::Write,
+            request,
+            write,
+            carrick_core::mm::transaction::Supply::Selects,
         )
     }
     fn prepare_owned_read(
@@ -1290,8 +1290,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             mm,
             request.address,
             request.len,
-            None,
-            carrick_guest_arch::Access::Read,
+            carrick_core::mm::transaction::UserAccess::PrepareRead,
         )
     }
     fn service_mm_handle(&self, mm: &Mm) -> Result<carrick_core_abi::El1MmHandle, NativeFailure> {
@@ -1642,20 +1641,15 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         address: UserVa,
         bytes: &[u8],
     ) -> Result<(), NativeProcessError> {
-        #[cfg(feature = "test-support")]
-        if crate::test_support::take_owned_copy_busy(true) {
-            return Err(NativeProcessError::Busy);
-        }
-        #[cfg(feature = "test-support")]
-        let rerun = crate::test_support::begin_owned_copy();
-        let copied = self.copy_user_bytes(mm, address, bytes);
-        #[cfg(feature = "test-support")]
-        if copied.is_ok() {
-            crate::test_support::hold_armed_owned_publication(bytes);
-        } else {
-            crate::test_support::abort_owned_copy(rerun);
-        }
-        copied
+        self.write_owned(
+            mm,
+            carrick_core::mm::transaction::CopyoutRequest {
+                address,
+                len: carrick_guest_arch::GuestLen::new(bytes.len() as u64),
+            },
+            carrick_core::mm::transaction::HeldWrite::Bytes(bytes),
+            carrick_core::mm::transaction::Supply::Refuses,
+        )
     }
     fn copy_signal_frame_bytes(
         &mut self,

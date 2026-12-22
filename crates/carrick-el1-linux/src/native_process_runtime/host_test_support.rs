@@ -1042,10 +1042,11 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             Err(carrick_core::mm::transaction::MmError::Core)
         }
     }
-    fn prepare_owned_write(
+    fn write_owned_output(
         &mut self,
         mm: &Self::Mm,
         request: carrick_core::mm::transaction::CopyoutRequest,
+        write: carrick_core::mm::transaction::HeldWrite<'_>,
     ) -> Result<(), NativeProcessError> {
         #[cfg(test)]
         ENTROPY_PREPARES.with(|count| count.set(count.get() + 1));
@@ -1092,8 +1093,35 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
                 error
             });
         }
-        if let Some(hook) = &mut self.on_copy_complete {
-            hook(request.address);
+        match write {
+            carrick_core::mm::transaction::HeldWrite::Bytes(bytes) => {
+                return match self.copy_owned_bytes(mm, request.address, bytes) {
+                    // The production write supplies the page and copies again
+                    // before it answers.
+                    Err(NativeProcessError::NeedsSupply) => {
+                        self.copy_owned_bytes(mm, request.address, bytes)
+                    }
+                    copied => copied,
+                };
+            }
+            carrick_core::mm::transaction::HeldWrite::Prepare => {
+                if let Some(hook) = &mut self.on_copy_complete {
+                    hook(request.address);
+                }
+            }
+            carrick_core::mm::transaction::HeldWrite::Source(source) => {
+                // The page is prepared before the source may write to it.
+                if let Some(hook) = &mut self.on_copy_complete {
+                    hook(request.address);
+                }
+                // SAFETY: nothing else edits the fixture's memory.
+                source(&unsafe {
+                    carrick_core::mm::transaction::HeldOutput::under_editor(
+                        request.address,
+                        request.len,
+                    )
+                });
+            }
         }
         Ok(())
     }
@@ -13296,7 +13324,7 @@ fn pipe_constructor_output_cancellation_reclaims_both_claims_and_endpoints() {
 
 #[cfg(test)]
 #[test]
-fn owner_copyout_never_prepares_under_an_ipc_object_lock() {
+fn owner_copyout_takes_its_hold_before_the_ipc_object_lock() {
     use crate::file::UserCopy;
     use carrick_el1::substrate::ipc::{PrefixCopy, StepStatus, transfer};
     use carrick_el1_abi::ipc::{IpcOpKind, IpcOperation, IpcUserVa, pipe::WriteProgress};
@@ -13318,7 +13346,7 @@ fn owner_copyout_never_prepares_under_an_ipc_object_lock() {
     service.on_copy_complete = Some(Box::new(move |_| {
         assert!(
             retained.region().lock_holder(object).is_none(),
-            "owner graph/MM preparation must run after the IPC object unlocks"
+            "the MM hold must not begin under the IPC object lock"
         );
     }));
     let mut entry = fixture
@@ -13335,17 +13363,30 @@ fn owner_copyout_never_prepares_under_an_ipc_object_lock() {
             &mut service,
         )
         .unwrap();
-    struct Refuses;
-    impl UserCopy for Refuses {
+    /// The caller's page: writable only while its owner holds it.
+    struct Protected<'a> {
+        writable: &'a core::cell::Cell<bool>,
+        delivered: &'a core::cell::Cell<Option<(u64, [u8; 8])>>,
+    }
+    impl UserCopy for Protected<'_> {
         fn copy_in(&mut self, _: &mut [u8], _: u64) -> bool {
             false
         }
-        fn copy_out(&mut self, _: u64, _: &[u8]) -> bool {
-            false
+        fn copy_out(&mut self, address: u64, bytes: &[u8]) -> bool {
+            if !self.writable.get() {
+                return false;
+            }
+            self.delivered
+                .set(Some((address, bytes.try_into().unwrap())));
+            true
         }
     }
+    let (writable, delivered) = (core::cell::Cell::new(false), core::cell::Cell::new(None));
     let mut user = crate::file::OwnerCopy {
-        inner: Refuses,
+        inner: Protected {
+            writable: &writable,
+            delivered: &delivered,
+        },
         owner: Some(&mut *entry),
         wait: None,
         input_wait: None,
@@ -13366,24 +13407,57 @@ fn owner_copyout_never_prepares_under_an_ipc_object_lock() {
     );
     let request = user.take_copyout_refusal().unwrap();
     drop(guard);
-    let prepared = user.prepare_copyout(
-        request,
-        carrick_sched_core::object_wait::OperationToken::new(7, 1).unwrap(),
-    );
+    let operation = carrick_sched_core::object_wait::OperationToken::new(7, 1).unwrap();
+    let identity = operation.identity();
+    let mut runs = 0;
+    let delivery = user.deliver_copyout(request, operation, &mut |owned, held| {
+        runs += 1;
+        assert_eq!(owned.identity(), identity);
+        writable.set(true);
+        let mut guard = region.lock(object, &wait).unwrap();
+        let result = transfer(&mut guard, &mut op, &mut PrefixCopy::new(held)).unwrap();
+        assert_eq!(result.0, StepStatus::Complete);
+        writable.set(false);
+    });
     assert!(matches!(
-        prepared,
-        carrick_core::mm::transaction::CopyoutPreparation::Ready(_)
+        delivery,
+        carrick_core::mm::transaction::CopyoutDelivery::Delivered(token)
+            if token.identity() == identity
     ));
+    assert_eq!(runs, 1);
+    assert_eq!(delivered.get(), Some((0x10000, 7u64.to_ne_bytes())));
+    let mut guard = region.lock(object, &wait).unwrap();
+    assert_eq!(guard.eventfd().unwrap().value(), 0, "consumed once");
 }
 
-/// Inject only the physical preparation error, retaining the production
-/// native owner's refusal classification for IPC adapter witnesses.
+/// Run `source` as an owner that holds `request` does, over a fixture's
+/// `copy`.
 #[cfg(test)]
-pub(crate) fn prepare_copyout_with_error(
+pub(crate) fn deliver_held(
+    request: carrick_core::mm::transaction::CopyoutRequest,
+    operation: carrick_sched_core::object_wait::OperationToken,
+    source: &mut carrick_el1::substrate::file::CopyoutSource<'_>,
+    copy: &mut dyn FnMut(u64, &[u8]) -> bool,
+) -> carrick_core::mm::transaction::CopyoutDelivery {
+    // SAFETY: nothing else edits a fixture's memory during the call.
+    let held = unsafe {
+        carrick_core::mm::transaction::HeldOutput::under_editor(request.address, request.len)
+    };
+    source(
+        &operation,
+        &mut carrick_el1::substrate::file::HeldCopy::new(&held, copy),
+    );
+    carrick_core::mm::transaction::CopyoutDelivery::Delivered(operation)
+}
+
+/// Inject only the physical write's error, retaining the production native
+/// owner's refusal classification for IPC adapter witnesses.
+#[cfg(test)]
+pub(crate) fn deliver_copyout_with_error(
     request: carrick_core::mm::transaction::CopyoutRequest,
     operation: carrick_sched_core::object_wait::OperationToken,
     error: NativeProcessError,
-) -> carrick_core::mm::transaction::CopyoutPreparation {
+) -> carrick_core::mm::transaction::CopyoutDelivery {
     let fixture = native_exec_fixture();
     let mut service = fixture.service();
     service.child_copy_error = Some(error);
@@ -13401,7 +13475,9 @@ pub(crate) fn prepare_copyout_with_error(
             &mut service,
         )
         .unwrap();
-    entry.prepare_owned_copyout(request, operation)
+    entry.deliver_owned_copyout(request, operation, &mut |_, _| {
+        panic!("a refused write never runs its source")
+    })
 }
 
 #[cfg(test)]
@@ -13446,22 +13522,23 @@ fn owner_copyout_unavailable_is_not_a_user_memory_fault() {
             NativeProcessError::Busy | NativeProcessError::Stale | NativeProcessError::Quarantined
         ) {
             let operation = carrick_sched_core::object_wait::OperationToken::new(7, 1).unwrap();
-            let preparation = entry.prepare_owned_copyout(
+            let delivery = entry.deliver_owned_copyout(
                 carrick_core::mm::transaction::CopyoutRequest {
                     address: UserVa::new(0x10000),
                     len: carrick_guest_arch::GuestLen::new(8),
                 },
                 operation,
+                &mut |_, _| panic!("a refused write never runs its source"),
             );
             if error == NativeProcessError::Busy {
                 assert!(matches!(
-                    preparation,
-                    carrick_core::mm::transaction::CopyoutPreparation::Busy(_)
+                    delivery,
+                    carrick_core::mm::transaction::CopyoutDelivery::Busy(_)
                 ));
             } else {
                 assert!(matches!(
-                    preparation,
-                    carrick_core::mm::transaction::CopyoutPreparation::Unrouted(_)
+                    delivery,
+                    carrick_core::mm::transaction::CopyoutDelivery::Unrouted(_)
                 ));
             }
         }
@@ -13644,10 +13721,12 @@ fn retained_ipc_supply_for<
                 carrick_core::mm::transaction::OwnedOperationYield::Suspended
             ));
         } else if selected_lane.is_some() {
-            // The shipping copy refusal: its preparation selects the page.
+            // The shipping copy refusal: its held write selects the page.
             assert!(matches!(
-                entry.prepare_owned_copyout(copy_request, token),
-                carrick_core::mm::transaction::CopyoutPreparation::Suspended
+                entry.deliver_owned_copyout(copy_request, token, &mut |_, _| panic!(
+                    "a selected page is not held yet"
+                )),
+                carrick_core::mm::transaction::CopyoutDelivery::Suspended
             ));
         } else {
             entry.suspend_adapter_operation(
@@ -13879,8 +13958,10 @@ fn retained_ipc_supply_for<
                     window(5)
                 ));
                 assert!(matches!(
-                    entry.prepare_owned_copyout(copy_request, retained),
-                    carrick_core::mm::transaction::CopyoutPreparation::Suspended
+                    entry.deliver_owned_copyout(copy_request, retained, &mut |_, _| panic!(
+                        "a selected page is not held yet"
+                    )),
+                    carrick_core::mm::transaction::CopyoutDelivery::Suspended
                 ));
             } else {
                 assert!(matches!(

@@ -1921,7 +1921,6 @@ fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
 #[test]
 fn arm_host_root_vfork_child_keeps_sibling_block_copyout_completable() {
     use carrick_core::mm::transaction::{SelectionVenues, UserWriteRequest, UserWriteVenue};
-    use carrick_core::mm::transfer::ValidatedChunk;
     use carrick_el1::fault::{CowResolution, CowResolver, NoopPreparedResolver};
     use carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity;
 
@@ -2076,7 +2075,6 @@ fn arm_host_root_vfork_child_keeps_sibling_block_copyout_completable() {
     struct ClockOutput<'a, W> {
         cow: ResolveBlockCow<'a, W>,
         prepared: NoopPreparedResolver,
-        handle: carrick_el1_abi::El1MmHandle,
         copied: [u8; 16],
     }
     impl<'a, W: carrick_mmu_core::aarch64::descriptor_txn::LiveDescriptorWords>
@@ -2096,7 +2094,7 @@ fn arm_host_root_vfork_child_keeps_sibling_block_copyout_completable() {
         }
         fn settle_completions(
             &mut self,
-            _: &UserWriteRequest<'_>,
+            _: carrick_el1_abi::El1MmHandle,
         ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<()>> {
             Ok(())
         }
@@ -2108,10 +2106,10 @@ fn arm_host_root_vfork_child_keeps_sibling_block_copyout_completable() {
         }
         fn copy(
             &mut self,
-            fence: &ValidatedChunk<'_, carrick_el1_abi::Aarch64ParkedContext>,
+            held: &carrick_core::mm::transaction::HeldOutput<'_>,
             bytes: &[u8],
         ) -> bool {
-            assert_eq!(fence.selected().handle(), self.handle);
+            assert_eq!(held.address().raw(), OUTPUT);
             self.copied[..bytes.len()].copy_from_slice(bytes);
             true
         }
@@ -2125,7 +2123,6 @@ fn arm_host_root_vfork_child_keeps_sibling_block_copyout_completable() {
             residency: &residency,
         },
         prepared: NoopPreparedResolver,
-        handle,
         copied: [0; 16],
     };
     let result = portal

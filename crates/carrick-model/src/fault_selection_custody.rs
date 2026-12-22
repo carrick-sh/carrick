@@ -18,7 +18,7 @@
 //! time: a yielded operation resumes only when its CPU is free. The ops, each with the production
 //! call it stands for:
 //!
-//! - **`Select(t)`** (`prepare_owned_copyout` → `prepare_owner_output` →
+//! - **`Select(t)`** (`deliver_owned_copyout` → `write_owner_output` →
 //!   `SupplySelected` → `copyout_fault`, then `suspend_adapter_operation`,
 //!   `native_process_runtime.rs`): the copy's selection is published on
 //!   this CPU's lane with a fresh transfer sequence (`adapter_ready`).

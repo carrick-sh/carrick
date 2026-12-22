@@ -35,12 +35,9 @@ impl<C: carrick_el1_abi::EntryContext> IpcLockRelease for EpollLockRelease<'_, C
     }
 }
 
-// The owned operation record travels by value between two frames of one
-// entry (208 bytes since a splice pins two ends, #1790).
-#[allow(clippy::large_enum_variant)]
 pub(super) enum Harvest {
     Ready(EpollHarvest),
-    WaitForRelease(IpcOperation, ObjectWaitKey, ObjectStateSnapshot),
+    WaitForRelease(ObjectWaitKey, ObjectStateSnapshot),
     Refused,
 }
 
@@ -48,7 +45,7 @@ pub(super) fn harvest<E: IpcExecution>(
     sched: &E,
     region: &IpcRegion<'_>,
     epoll: IpcObjectHandle,
-    operation: IpcOperation,
+    operation: &IpcOperation,
     reports: &mut [EpollReport],
     taken: &mut [EpollItemRef],
 ) -> Harvest {
@@ -96,9 +93,8 @@ pub(super) fn harvest<E: IpcExecution>(
         // directly to its scheduler park below. A raced park returns the
         // same operation for one immediate rerun. No guard crosses the park.
         Err(Refusal::Contended(ticket)) => unsafe {
-            ticket.park_and_rerun(operation, |op, enrollment| {
+            ticket.park_and_rerun(operation, |_, enrollment| {
                 Harvest::WaitForRelease(
-                    op,
                     enrollment.key(),
                     ObjectStateSnapshot::before_object_probe(enrollment.observed()),
                 )

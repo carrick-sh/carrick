@@ -297,9 +297,9 @@ fn harvest_in_ring<E: IpcExecution>(
         EL1_HARVEST_WINDOW,
         EL1_HARVEST_SCANS,
         op.kind,
-        |reports, taken| match harvest(sched, region, epoll, op, reports, taken) {
+        |reports, taken| match harvest(sched, region, epoll, &op, reports, taken) {
             Harvest::Ready(harvest) => Ok(harvest),
-            Harvest::WaitForRelease(_, key, observed) => {
+            Harvest::WaitForRelease(key, observed) => {
                 Err(Unharvested::WaitForRelease(key, observed))
             }
             Harvest::Refused => Err(Unharvested::Refused),
@@ -1063,7 +1063,7 @@ fn wait<E: IpcExecution, M: UserCopy>(
                     frame,
                     region,
                     admitted,
-                    op,
+                    &op,
                     key,
                     observed,
                     None,
@@ -1145,7 +1145,7 @@ fn wait<E: IpcExecution, M: UserCopy>(
             frame,
             region,
             admitted,
-            op,
+            &op,
             epoll,
             WaitFor::Readable,
             snap,

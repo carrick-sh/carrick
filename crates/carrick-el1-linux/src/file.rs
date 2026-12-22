@@ -1,8 +1,8 @@
 //! Linux file syscall result and seek-origin mapping.
 use carrick_el1::substrate::file::{self as core_file, FileError, SeekFrom};
 pub use carrick_el1::substrate::file::{
-    FileDataEvent, HardwareValidator, InstanceLockPolicy, MemoryValidator, TryInstanceLock,
-    UserCopy, ValidatedCopy, ZoneFile, with_data_marks,
+    CopyoutSource, FileDataEvent, HardwareValidator, HeldCopy, InstanceLockPolicy, MemoryValidator,
+    TryInstanceLock, UserCopy, ValidatedCopy, ZoneFile, with_data_marks,
 };
 #[cfg(test)]
 pub use carrick_el1::substrate::file::{SIMULATE_COPY_FAULT, SIMULATE_COPYOUT_FAULT};
@@ -330,14 +330,25 @@ impl<U: UserCopy, C: carrick_core_abi::EntryContext> UserCopy for OwnerCopy<'_, 
             None => carrick_core::mm::transaction::OwnedOperationYield::Unrouted(operation),
         }
     }
-    fn prepare_copyout(
+    fn deliver_copyout(
         &mut self,
         request: carrick_core::mm::transaction::CopyoutRequest,
         operation: carrick_sched_core::object_wait::OperationToken,
-    ) -> carrick_core::mm::transaction::CopyoutPreparation {
+        source: &mut CopyoutSource<'_>,
+    ) -> carrick_core::mm::transaction::CopyoutDelivery {
+        let inner = &mut self.inner;
         match self.owner.as_deref_mut() {
-            Some(owner) => owner.prepare_owned_copyout(request, operation),
-            None => carrick_core::mm::transaction::CopyoutPreparation::Unrouted(operation),
+            Some(owner) => {
+                owner.deliver_owned_copyout(request, operation, &mut |operation, held| {
+                    source(
+                        operation,
+                        &mut HeldCopy::new(held, &mut |address, bytes| {
+                            inner.copy_out(address, bytes)
+                        }),
+                    )
+                })
+            }
+            None => carrick_core::mm::transaction::CopyoutDelivery::Unrouted(operation),
         }
     }
     fn interrupt_pending_wait(&mut self) -> bool {

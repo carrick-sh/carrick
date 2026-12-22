@@ -264,14 +264,36 @@ impl Frames {
             + self.sum(&["::store::", "::unlink::"])
             + self.qualified("descriptor_txn::InlineJournal", "::reserve::")
             + allocation;
-        let write = self.required("::copy_signal_bytes::")?
-            + self.required("::access_user_target::")?
+        // One user write: the ISA venue, the shared protocol, and the editor
+        // hold its page is selected, and its bytes copied, under.
+        let hold = self.required("::access_user_target::")?
+            + self.maximum("::access_user::")
             + self
                 .maximum("::write_user_bytes::")
-                .max(self.maximum("::prepare_user_write::"))
-            + self.maximum("::write_user_target::")
-            + self.sum(&["::authorize::", "::root_for::"])
-            + root;
+                .max(self.maximum("::write_user::"))
+            + self.required("::step_user_target::")?
+            + self.required("::write_held::")?;
+        let select = self.sum(&[
+            "::select_window::",
+            "::select_held::",
+            "::authorize::",
+            "::root_for::",
+        ]) + root;
+        let write = self.required("::copy_signal_bytes::")? + hold + select;
+        // A ring output its owner delivers: the operation's own pass runs as
+        // the held write's source, so it nests beneath the hold (#4374).
+        let deliver = self.sum(&[
+            "::deliver_copyout::",
+            "::deliver_owned_copyout::",
+            "::write_owner_output::",
+            "::write_owned_output::",
+        ]) + hold;
+        let source = self.sum(&[
+            "::deliver_owned_copyout::_$u7b$$u7b$closure",
+            "::deliver_copyout::_$u7b$$u7b$closure",
+        ]);
+        // What a pass publishes once its bytes moved.
+        let publish = self.sum(&["::notify_epolls::", "::notify::", "::notify_object::"]);
         // A failed caught signal can force SIGSEGV once; a failed SIGSEGV
         // delivery terminates, so two delivery frames is the maximum nesting.
         let shared_delivery = 2 * self
@@ -660,14 +682,46 @@ impl Frames {
                         "::ipc_transfer::",
                         "::ipc::serve_ipc_with_sigpipe::",
                         "::ipc::run::",
-                        "::substrate::ipc::transfer::",
-                        "::prepare_copyout::",
-                        "::prepare_owned_copyout::",
-                        "::prepare_owned_write::",
                     ])
-                    + self.qualified("PrefixCopy", "::copy_out::")
-                    + self.qualified("OwnerCopy", "::copy_out::")
-                    + write,
+                    + deliver
+                    + select.max(
+                        source
+                            + self.maximum("::ipc::run::_$u7b$$u7b$closure")
+                            + self.required("::ipc::pass::")?
+                            + publish.max(
+                                self.sum(&[
+                                    "::transfer_with_io::",
+                                    "::read_action::",
+                                    "::copy_vector_range::",
+                                ]) + self.qualified("PrefixCopy", "::copy_out::")
+                                    + self.qualified("HeldCopy", "::copy_out::"),
+                            ),
+                    ),
+            ),
+            (
+                "ring epoll copyout",
+                native
+                    + self.sum(&[
+                        "::ipc_transfer::",
+                        "::ipc::serve_ipc_with_sigpipe::",
+                        "::epoll::serve::",
+                        "::epoll::serve_with::",
+                        "::epoll::deliver::",
+                    ])
+                    + deliver
+                    + select.max(
+                        source
+                            + self.maximum("::epoll::deliver::_$u7b$$u7b$closure")
+                            + self.required("::epoll::report::")?
+                            + (self.maximum("::epoll_harvest::harvest::")
+                                + self
+                                    .maximum("::epoll_harvest::")
+                                    .max(self.maximum("::epoll_harvest_locked::")))
+                            .max(
+                                self.required("::epoll::copy_events::")?
+                                    + self.qualified("HeldCopy", "::copy_out::"),
+                            ),
+                    ),
             ),
             ("ring pipe backing preparation", adapter_stage),
             (

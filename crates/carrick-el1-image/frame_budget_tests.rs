@@ -203,6 +203,11 @@ fn small_frames() -> Frames {
         "x::finish_copyout::h0",
         "x::write_user_bytes::h0",
         "x::access_user_target::h0",
+        "x::step_user_target::h0",
+        "x::write_held::h0",
+        "x::ipc::pass::h0",
+        "x::ipc::epoll::report::h0",
+        "x::ipc::epoll::copy_events::h0",
         "x::arm_signal::deliver_on_user_return::h0",
         "x::signal_delivery::deliver_signal_on_syscall_return::h0",
         "x::admit_entry_runtime::h0",
@@ -297,10 +302,29 @@ fn retained_ring_copyout_chains_are_bounded() {
     frames.0.insert("x::copy_owner_frame::h0".to_owned(), 11500);
     frames
         .0
-        .insert("x::prepare_owned_copyout::h0".to_owned(), 11500);
+        .insert("x::deliver_owned_copyout::h0".to_owned(), 11500);
     let error = frames.check(16384, 288).unwrap_err();
     assert!(error.contains("ring completed copyout"));
     assert!(error.contains("ring pipe copyout"));
+}
+
+/// #4374: an owned delivery runs the operation's pass beneath the editor
+/// hold, so the hold's frame and the pass's are live together.
+#[test]
+fn a_held_delivery_charges_its_pass_beneath_the_hold() {
+    for (pass, chain) in [
+        ("x::ipc::pass::h0", "ring pipe copyout"),
+        ("x::ipc::epoll::report::h0", "ring epoll copyout"),
+    ] {
+        let mut frames = small_frames();
+        for hold in ["step_user_target", "write_held", "deliver_owned_copyout"] {
+            frames.0.insert(format!("x::{hold}::h0"), 2800);
+        }
+        assert_eq!(frames.check(16384, 288).err(), None);
+        frames.0.insert(pass.to_owned(), 2800);
+        let error = frames.check(16384, 288).unwrap_err();
+        assert!(error.contains(chain), "{pass}: {error}");
+    }
 }
 
 /// #3093: a resumed wait4 reruns its query beneath the owned checkpoint

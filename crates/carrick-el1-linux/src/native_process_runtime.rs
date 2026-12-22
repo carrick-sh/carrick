@@ -1203,10 +1203,11 @@ pub enum NativeProcessError {
     ForkRefused(super::native_fork_refusal::NativeForkRefusal),
     Unsupported,
     /// A copy met a page with no backing yet. A copy may not select a page
-    /// for the fault service (nothing would take the selection): its owner
-    /// prepares the range, which answers [`Self::SupplySelected`] (#3004).
+    /// for the fault service unless its caller runs that service (nothing
+    /// else would take the selection): then the write itself answers
+    /// [`Self::SupplySelected`] (#3004).
     NeedsSupply,
-    /// A preparation published this CPU's fault selection for the range.
+    /// A write published this CPU's fault selection for the range.
     /// The caller runs `ServiceOperation::Fault` with that selection
     /// (`copyout_fault`) and reruns its operation once supply lands.
     SupplySelected,
@@ -2003,7 +2004,7 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         self.copy_signal_bytes(mm, address, bytes)
     }
     /// Whether the memory owner can write or prepare `mm`'s user memory at
-    /// all ([`Self::copy_owned_bytes`], [`Self::prepare_owned_write`],
+    /// all ([`Self::copy_owned_bytes`], [`Self::write_owned_output`],
     /// [`Self::prepare_owned_read`]). A copy the owner cannot reach has no
     /// one to wait for: the refusal where it was tried is the answer.
     fn owner_reaches(&self, _mm: &Self::Mm) -> bool {
@@ -2025,10 +2026,16 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     }
     /// Hook invoked once an owner-wait suspension has enrolled and parked.
     fn note_owner_wait_parked(&mut self) {}
-    fn prepare_owned_write(
+    /// Write `request` for a caller that can run the fault service: `write`
+    /// happens under the hold that made its pages writable, and a page with
+    /// no frame yet answers [`NativeProcessError::SupplySelected`], whose
+    /// fault the caller then runs ([`Self::copyout_fault`]). Nothing of a
+    /// refused hold was copied.
+    fn write_owned_output(
         &mut self,
         _mm: &Self::Mm,
         _request: carrick_core::mm::transaction::CopyoutRequest,
+        _write: carrick_core::mm::transaction::HeldWrite<'_>,
     ) -> Result<(), NativeProcessError> {
         Err(NativeProcessError::Unsupported)
     }
@@ -9276,10 +9283,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         while next < end {
             let page_end = (next | 4095).saturating_add(1).min(end);
             let address = UserVa::new(next);
-            match self.prepare_owner_output(carrick_core::mm::transaction::CopyoutRequest {
-                address,
-                len: carrick_guest_arch::GuestLen::new(page_end - next),
-            }) {
+            match self.write_owner_output(
+                carrick_core::mm::transaction::CopyoutRequest {
+                    address,
+                    len: carrick_guest_arch::GuestLen::new(page_end - next),
+                },
+                carrick_core::mm::transaction::HeldWrite::Prepare,
+            ) {
                 Ok(()) => next = page_end,
                 Err(NativeProcessError::Busy) => return Ok(SignalCopyDeferral::Service),
                 Err(NativeProcessError::OwnerWait(wait)) => {
@@ -9326,9 +9336,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             reply,
         }));
     }
-    fn prepare_owner_output(
+    fn write_owner_output(
         &mut self,
         request: carrick_core::mm::transaction::CopyoutRequest,
+        write: carrick_core::mm::transaction::HeldWrite<'_>,
     ) -> Result<(), NativeProcessError> {
         if !carrick_guest_arch::lower_half_range(request.address.raw(), request.len.raw()) {
             return Err(NativeProcessError::Fault);
@@ -9344,7 +9355,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .resources()
             .mm
             .clone();
-        self.service.prepare_owned_write(&mm, request)
+        self.service.write_owned_output(&mm, request, write)
     }
     fn copy_owner_frame(
         &mut self,
@@ -14748,36 +14759,41 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
                 }),
         )
     }
-    fn prepare_owned_copyout(
+    fn deliver_owned_copyout(
         &mut self,
         request: carrick_core::mm::transaction::CopyoutRequest,
         operation: carrick_sched_core::object_wait::OperationToken,
-    ) -> carrick_core::mm::transaction::CopyoutPreparation {
-        use carrick_core::mm::transaction::CopyoutPreparation;
+        source: &mut carrick_personality_linux::lifecycle::OwnedCopyoutSource<'_>,
+    ) -> carrick_core::mm::transaction::CopyoutDelivery {
+        use carrick_core::mm::transaction::{CopyoutDelivery, HeldWrite};
         // Reserve the selected fault's reply before the copy can select
         // (#3398 P0-3): once a selection exists nothing on its way to the
         // request allocates, so kernel-heap exhaustion never needs a release
         // event a contended rerun could wait on. Exhaustion here is the
         // copy's own, answered as its preparation's is below.
         let Ok(reply) = FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve() else {
-            return CopyoutPreparation::Unrouted(operation);
+            return CopyoutDelivery::Unrouted(operation);
         };
-        match self.prepare_owner_output(request) {
-            Ok(()) => return CopyoutPreparation::Ready(operation),
+        let delivered = self.write_owner_output(
+            request,
+            HeldWrite::Source(&mut |held| source(&operation, held)),
+        );
+        match delivered {
+            Ok(()) => return CopyoutDelivery::Delivered(operation),
             Err(NativeProcessError::OwnerWait(wait)) => {
-                return CopyoutPreparation::Wait { operation, wait };
+                return CopyoutDelivery::Wait { operation, wait };
             }
-            Err(NativeProcessError::Fault) => return CopyoutPreparation::Fault(operation),
-            Err(NativeProcessError::Busy) => return CopyoutPreparation::Busy(operation),
+            Err(NativeProcessError::Fault) => return CopyoutDelivery::Fault(operation),
+            Err(NativeProcessError::Busy) => return CopyoutDelivery::Busy(operation),
             Err(NativeProcessError::SupplySelected) => {}
             Err(_) => {
                 // Invalid execution has no user-memory errno authority.
                 // Busy is distinct: the caller keeps custody and yields.
-                return CopyoutPreparation::Unrouted(operation);
+                return CopyoutDelivery::Unrouted(operation);
             }
         }
         let Some((fault, sequence)) = self.service.copyout_fault(request.address) else {
-            return CopyoutPreparation::Unrouted(operation);
+            return CopyoutDelivery::Unrouted(operation);
         };
         self.suspend_adapter_operation(
             operation,
@@ -14785,7 +14801,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
             Some(sequence),
             Some(reply.zeroed()),
         );
-        CopyoutPreparation::Suspended
+        CopyoutDelivery::Suspended
     }
     fn yield_owned_operation(
         &mut self,

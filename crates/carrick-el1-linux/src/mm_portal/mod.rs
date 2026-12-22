@@ -31,4 +31,6 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod absent_source_tests;
 #[cfg(test)]
+mod held_write_tests;
+#[cfg(test)]
 mod x86_tests;

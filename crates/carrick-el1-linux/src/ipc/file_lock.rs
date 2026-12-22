@@ -587,7 +587,7 @@ pub(crate) fn serve_file_lock<E: IpcExecution, M: UserCopy>(
                     frame,
                     region,
                     token,
-                    op,
+                    &op,
                     object,
                     WaitFor::Readable,
                     snap,
