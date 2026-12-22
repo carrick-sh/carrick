@@ -60,6 +60,17 @@
  *   prot_none_image_data
  *                       the same for a page of the program's own writable
  *                       data, a private file mapping.
+ *   prot_none_toggled   the same, made accessible and PROT_NONE once more
+ *                       before the fork without another store.
+ *   prot_none_copyout   the same where the page's only store is a read(2) of
+ *                       a file: the kernel's bytes are the parent's too.
+ *   prot_none_arena     the same for one page in the middle of a 4 MiB
+ *                       PROT_NONE reservation, as an allocator's arena
+ *                       shrinks: the page beside it still reads zero.
+ *   prot_none_child_data
+ *                       the same one generation down: the child writes the
+ *                       page its parent never touched, and its own child is
+ *                       owed those bytes.
  *
  * A case may be refused: a syscall Linux serves answers an error, or the
  * child dies on its access. The case then prints `REFUSED <case> <side>
@@ -80,6 +91,7 @@ typedef long i64;
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define MAP_SHARED 0x01
+#define MIB (1024 * 1024)
 #define MAP_PRIVATE 0x02
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
@@ -908,8 +920,14 @@ static int shared_prot_none(void) {
     return outcome | reap(pid, &ch);
 }
 
-/* The parent wrote 'D' over `page` and made it PROT_NONE. */
-static int fork_inaccessible_data(unsigned char *page) {
+/* The parent wrote 'D' over the page. */
+static i64 not_data(volatile unsigned char *p) {
+    return first_other(p, PAGE, 'D');
+}
+
+/* The parent stored into `page` and made it PROT_NONE; `other` finds the
+ * first byte that is not what it stored. */
+static int fork_inaccessible(unsigned char *page, i64 (*other)(volatile unsigned char *)) {
     struct channel ch;
     if (open_channel(&ch)) {
         return FAILED;
@@ -928,9 +946,9 @@ static int fork_inaccessible_data(unsigned char *page) {
         if (r != 0) {
             refused("mprotect_rw", r);
         }
-        i64 at = first_other(page, PAGE, 'D');
+        i64 at = other(page);
         if (at >= 0) {
-            fail("inherited_bytes", page[at], 'D');
+            fail("inherited_bytes", at, -1);
         }
         fill(page, PAGE, 'E');
         send(ch.c2p[1], 'e');
@@ -948,7 +966,7 @@ static int fork_inaccessible_data(unsigned char *page) {
     if (r != 0) {
         return fail("mprotect_rw", r, 0);
     }
-    i64 at = first_other(page, PAGE, 'D');
+    i64 at = other(page);
     if (at >= 0) {
         return fail("own_bytes", at, -1);
     }
@@ -959,8 +977,8 @@ static int fork_inaccessible_data(unsigned char *page) {
     return outcome | reap(pid, &ch);
 }
 
-static int prot_none_data(void) {
-    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+/* Write 'D' over the accessible `page`, hide it and fork. */
+static int store_hide_fork(unsigned char *page) {
     if (!page) {
         return FAILED;
     }
@@ -969,7 +987,11 @@ static int prot_none_data(void) {
     if (r != 0) {
         return fail("mprotect_none", r, 0);
     }
-    return fork_inaccessible_data(page);
+    return fork_inaccessible(page, not_data);
+}
+
+static int prot_none_data(void) {
+    return store_hide_fork(map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS));
 }
 
 /* A page of the program's own initialised data: file bytes the parent
@@ -977,12 +999,86 @@ static int prot_none_data(void) {
 static unsigned char image_page[PAGE] __attribute__((aligned(4096))) = {'F'};
 
 static int prot_none_image_data(void) {
-    fill(image_page, PAGE, 'D');
-    i64 r = sys_mprotect(image_page, PAGE, PROT_NONE);
+    return store_hide_fork(image_page);
+}
+
+static int prot_none_toggled(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!page) {
+        return FAILED;
+    }
+    fill(page, PAGE, 'D');
+    for (int i = 0; i < 3; i++) {
+        i64 r = sys_mprotect(page, PAGE, i == 1 ? PROT_READ | PROT_WRITE : PROT_NONE);
+        if (r != 0) {
+            return fail("mprotect_toggle", r, i);
+        }
+    }
+    return fork_inaccessible(page, not_data);
+}
+
+static int prot_none_copyout(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!page) {
+        return FAILED;
+    }
+    i64 fd = sys_open_read(program);
+    if (fd < 0) {
+        return fail("open", fd, 0);
+    }
+    i64 r = sys_read((int)fd, page, 4);
+    (void)sys_close((int)fd);
+    if (r != 4) {
+        return fail("read", r, 4);
+    }
+    r = sys_mprotect(page, PAGE, PROT_NONE);
     if (r != 0) {
         return fail("mprotect_none", r, 0);
     }
-    return fork_inaccessible_data(image_page);
+    return fork_inaccessible(page, not_elf);
+}
+
+static int prot_none_arena(void) {
+    unsigned char *arena = map(4 * MIB, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!arena) {
+        return FAILED;
+    }
+    unsigned char *page = arena + 2 * MIB + 5 * PAGE;
+    i64 r = sys_mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    if (r != 0) {
+        return fail("mprotect_rw", r, 0);
+    }
+    int outcome = store_hide_fork(page);
+    if (outcome == FAILED) {
+        return FAILED;
+    }
+    /* The page is accessible again and only this process's. */
+    int beside = fork_inaccessible_untouched(page + PAGE);
+    return beside ? beside : outcome;
+}
+
+static int prot_none_child_data(void) {
+    unsigned char *page = map(PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if (!page) {
+        return FAILED;
+    }
+    i64 pid = fork_case();
+    if (pid < 0) {
+        return FAILED;
+    }
+    if (pid == 0) {
+        in_child = 1;
+        sys_exit(store_hide_fork(page) == REFUSED ? REFUSED_EXIT : 0);
+    }
+    int status = -1;
+    i64 r = sys_wait4(pid, &status);
+    if (r != pid) {
+        return fail("wait4", r, pid);
+    }
+    if (status == REFUSED_EXIT << 8) {
+        return REFUSED;
+    }
+    return status ? fail("child_status", status, 0) : 0;
 }
 
 /* `-DFORK_UNTOUCHED_ONLY=n` runs only the n-th case (1-based), to
@@ -1026,6 +1122,10 @@ __attribute__((used, noreturn)) static void start(u64 *stack) {
     failed += run("prot_none_rw_untouched", prot_none_rw_untouched);
     failed += run("prot_none_data", prot_none_data);
     failed += run("prot_none_image_data", prot_none_image_data);
+    failed += run("prot_none_toggled", prot_none_toggled);
+    failed += run("prot_none_copyout", prot_none_copyout);
+    failed += run("prot_none_arena", prot_none_arena);
+    failed += run("prot_none_child_data", prot_none_child_data);
     if (!failed && FORK_UNTOUCHED_ONLY == 0) {
         puts_fd(1, "FORK_UNTOUCHED_OK\n");
     }
