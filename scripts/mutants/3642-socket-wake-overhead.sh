@@ -83,7 +83,7 @@ mutant M10 "$staging" 's/^    staged.extend_from_slice(bytes);/    for byte in b
     'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
 # M11: a counter that reads zero passes.
 mutant M11 "$gate" 's/executed.user_m > 0.0,/executed.user_m >= 0.0,/' \
-    'test did not panic as expected' a_counter_that_reads_zero_fails -- "${cli_tests[@]}" overhead_budget
+    'test did not panic as expected' 'a_counter_that_reads_zero_fails - should panic' -- "${cli_tests[@]}" overhead_budget
 
 "${spec_tests[@]}" > "$logs/after-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/after-cli.log" 2>&1
