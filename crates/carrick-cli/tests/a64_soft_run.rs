@@ -3751,20 +3751,15 @@ fn soft_run_ring_signals_end_the_roots_host_read() {
 /// takes it. On main `SIGCHLD` was queued and the wait went on. Compared with
 /// the same binary run on the host.
 ///
-/// `HOST_LOADED_ROOT` leaves the root's own wait out: no signal, `kill`'s
-/// included, interrupts a ring wait of a root the host loaded (#4366).
+/// The last case is the root's own read. It needs the root on its registered
+/// record: a signal finds a ring wait through that record (#4366).
 #[test]
 fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
     const NAME: &str = "child_exit_interrupts_waits";
     let rootfs = fixture_rootfs_with_flags(
         "child_exit_interrupts_waits.c",
         NAME,
-        &[
-            "-ffreestanding",
-            "-O2",
-            "-fno-stack-protector",
-            "-DHOST_LOADED_ROOT",
-        ],
+        &["-ffreestanding", "-O2", "-fno-stack-protector"],
     );
     let native = Command::new(rootfs.path().join(NAME))
         .timeout(THREAD_RUN_BOUND)
@@ -3778,7 +3773,7 @@ fn soft_run_a_childs_exit_interrupts_its_parents_waits() {
         (
             Some(0),
             "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
-             default\nignored\nblocked\none\n"
+             default\nignored\nblocked\none\nroot\n"
         ),
         "native oracle"
     );
