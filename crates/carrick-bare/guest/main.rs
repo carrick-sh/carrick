@@ -73,7 +73,7 @@ const _: () = {
     assert!(TESTS.len() == carrick_bare::TESTS.len());
     let mut i = 0;
     while i < TESTS.len() {
-        let (a, b) = (TESTS[i].0.as_bytes(), carrick_bare::TESTS[i].as_bytes());
+        let (a, b) = (TESTS[i].0.as_bytes(), carrick_bare::TESTS[i].name.as_bytes());
         assert!(a.len() == b.len());
         let mut j = 0;
         while j < a.len() {

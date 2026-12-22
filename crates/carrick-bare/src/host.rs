@@ -1,5 +1,5 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{Shared, TESTS};
+use crate::{CountRule, Shared, TESTS, TestRule};
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster, Stop,
     VmConfig, run_cpu,
@@ -101,6 +101,13 @@ pub fn passes<B: Backend>(
     cpus: u32,
     rounds: u32,
 ) -> End {
+    let spec = TESTS
+        .iter()
+        .find(|spec| spec.name == test)
+        .unwrap_or_else(|| panic!("unknown test {test:?}"));
+    let TestRule::Done(rule) = spec.rule else {
+        panic!("{test} expects FATAL; call run instead of passes");
+    };
     let end = run::<B>(kernel, own, test, cpus, rounds);
     assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end}");
     assert!(
@@ -117,53 +124,34 @@ pub fn passes<B: Backend>(
         "{test} on {cpus} CPUs returned {} done counts: {end}",
         end.done.len()
     );
-    match test {
-        "kernel_switch_keeps_registers" => {
+    for (cpu, &count) in end.done.iter().enumerate() {
+        assert!(
+            count > 0,
+            "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+        );
+    }
+    match rule {
+        CountRule::EachCpu => {
             for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
-            }
-            let total: u64 = end.done.iter().copied().map(u64::from).sum();
-            assert!(
-                total >= u64::from(rounds),
-                "{test} on {cpus} CPUs finished only {total} of {rounds} rounds: {end}"
-            );
-        }
-        // In the two wake tests, CPU 0 can finish before a helper sends its first wake, though
-        // every CPU still passed the guest's start and finish barriers (#4415 third review).
-        "wake_reaches_the_target" | "idle_never_misses_a_wake" => {
-            assert!(
-                end.done[0] >= rounds,
-                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
-                end.done[0]
-            );
-        }
-        "user_registers_survive_a_trap" => {
-            for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
-            }
-            assert!(
-                end.done[0] >= rounds,
-                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
-                end.done[0]
-            );
-        }
-        _ => {
-            for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
                 assert!(
                     count >= rounds,
                     "{test} on {cpus} CPUs: cpu {cpu} finished only {count} of {rounds} rounds: {end}"
                 );
             }
+        }
+        CountRule::FirstCpu => {
+            assert!(
+                end.done[0] >= rounds,
+                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
+                end.done[0]
+            );
+        }
+        CountRule::TotalInOut0 => {
+            assert!(
+                end.out[0] >= u64::from(rounds),
+                "{test} on {cpus} CPUs finished only {} of {rounds} rounds: {end}",
+                end.out[0]
+            );
         }
     }
     end
@@ -209,7 +197,7 @@ fn run_inner<B: Backend>(
     join_wait: Duration,
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
-    let number = TESTS.iter().position(|name| *name == test);
+    let number = TESTS.iter().position(|spec| spec.name == test);
     let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
     let kernel = KernelFile::parse(kernel, B::ELF_MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
@@ -623,7 +611,7 @@ mod tests {
             run_inner::<StuckVm>(
                 &elf,
                 release.clone(),
-                TESTS[0],
+                TESTS[0].name,
                 2,
                 1,
                 Duration::from_secs(5),
