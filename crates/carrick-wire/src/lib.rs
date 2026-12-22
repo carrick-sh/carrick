@@ -1,0 +1,15 @@
+//! What the host and the guest kernel agree on. The only code that both sides compile.
+//!
+//! It has no word for a thread, a wait, a signal or an address space (OWNER).
+#![no_std]
+#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+
+mod boot;
+mod end;
+mod racy;
+mod slot;
+
+pub use boot::*;
+pub use end::*;
+pub use racy::*;
+pub use slot::*;

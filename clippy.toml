@@ -1,0 +1,10 @@
+# These abort the kernel when memory runs out. Use `carrick_mem`'s collections, which can fail.
+disallowed-types = [
+    { path = "alloc::boxed::Box", reason = "allocation must be able to fail: use carrick_mem::Ref" },
+    { path = "alloc::collections::BTreeMap", reason = "allocation must be able to fail: use carrick_mem::Map" },
+    { path = "alloc::collections::BTreeSet", reason = "allocation must be able to fail: use carrick_mem::Map" },
+    { path = "alloc::collections::VecDeque", reason = "allocation must be able to fail: use carrick_mem::Array" },
+    { path = "alloc::string::String", reason = "allocation must be able to fail: use carrick_mem::Bytes" },
+    { path = "alloc::vec::Vec", reason = "allocation must be able to fail: use carrick_mem::Array" },
+    { path = "std::collections::HashMap", reason = "allocation must be able to fail: use carrick_mem::Map" },
+]

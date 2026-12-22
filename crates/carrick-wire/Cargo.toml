@@ -1,0 +1,10 @@
+[package]
+name = "carrick-wire"
+description = "What the host and the guest kernel agree on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
