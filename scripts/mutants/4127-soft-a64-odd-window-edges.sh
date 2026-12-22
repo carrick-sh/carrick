@@ -12,10 +12,13 @@
 #        recovery; killed by Witness A, B, C).
 #   M3: skip `EL0_SIGNAL_HOOK`'s (`HookEntry::SignalCheck`) served-path
 #       `pending_host_work` bounce in `carrick-mem/src/memory.rs` (killed by
-#       Witness B via pure-EL0-spin block-budget exhaustion).
+#       Witness B via pure-EL0-spin block-budget exhaustion). The hook's
+#       served path is a resident root's return from a call the host completes
+#       itself, so B holds its window on the return of a `brk`; a ring
+#       service's return is EL1's idle entry, which leaves for the work first.
 #   M4: drop `has_owed_return_work()` in `carrick-personality-linux/src/dispatch.rs`
-#       (rebuilds `carrick-el1-image`; killed by Witness C because direct-EL0
-#       `FUTEX_WAKE_PRIVATE` no longer forwards, `recovery_futex_fwd == 0 != 1`).
+#       (rebuilds `carrick-el1-image`; killed by Witness C because the first
+#       `FUTEX_WAKE_PRIVATE` after host work lands at EL0 no longer forwards).
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host).
 # Refuses a dirty tree on the mutated files and restores them (and clean EL1) on exit.
