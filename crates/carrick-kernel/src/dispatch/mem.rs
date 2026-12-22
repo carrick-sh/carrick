@@ -2533,6 +2533,12 @@ impl SyscallDispatcher {
         self.mem_view().mmap_fault_is_sigbus(addr)
     }
 
+    /// Why first touch left a host-owned page unresolved; see
+    /// [`UnresolvedHostPage`].
+    pub fn unresolved_host_page(&self, addr: u64) -> UnresolvedHostPage {
+        self.mem_view().unresolved_host_page(addr)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn record_mmap_bus_fault_range_for_test(&self, start: u64, len: u64) {
         self.mem_view().record_mmap_bus_fault_range(start, len);
