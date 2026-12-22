@@ -92,7 +92,7 @@ pub fn passes<B: Backend>(
 pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
     let number = TESTS.iter().position(|name| *name == test);
     let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
-    let kernel = KernelFile::parse(kernel).expect("the guest's own file");
+    let kernel = KernelFile::parse(kernel, B::ELF_MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
     let rings = Arc::new(Rings(AtomicU64::new(0)));
     let (vm, facts) =

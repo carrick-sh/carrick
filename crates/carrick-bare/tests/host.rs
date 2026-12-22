@@ -60,6 +60,7 @@ struct FakeCpu {
 impl Backend for FakeVm {
     type Cpu = FakeCpu;
     type Options = (Arc<Script>, Option<CpuId>);
+    const ELF_MACHINE: u32 = MACHINE as u32;
 
     fn create(
         cfg: &VmConfig,
