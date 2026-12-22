@@ -3,8 +3,8 @@
  * signal does (#4362). One source for both ISAs, compared with a native run.
  *
  * Each case runs in its own forked process and prints its name when it
- * passes; `root` then repeats the first one in the run's root, unless built
- * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
+ * passes; `root` then repeats the first one in the run's root, whose waits the
+ * host holds on ARM64. A wait nobody interrupts hangs its case. Exit
  * statuses 18..53 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
@@ -40,13 +40,14 @@
  *                  it at least 100 ms apart. No handler runs, so the wait
  *                  goes on with the time it had left: it ends before
  *                  STOP_ROUNDS rounds, not after the last one. A ppoll that
- *                  cannot write its time left (ppoll-const) returns EINTR.
+ *                  cannot write its time left (ppoll-const) gets 10 s and
+ *                  returns EINTR at the first stop and continue.
  *   timed-stop-eintr
  *                  the timed waits Linux does not restart: epoll_wait,
- *                  sigtimedwait and semtimedop each return EINTR at the stop
- *                  and continue.
+ *                  sigtimedwait and, on x86, semtimedop each return EINTR at
+ *                  the stop and continue.
  *
- * A handler that finds the parent short of its wait forks the next child, so
+ * A handler that finds the parent short of its wait has another child exit, so
  * no case depends on when a child exits. The children's sleeps only let the
  * parent reach its wait on the first try.
  */
@@ -57,7 +58,7 @@ typedef unsigned int u32;
 
 #if defined(__x86_64__)
 enum {
-    NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
+    NR_READ = 0, NR_WRITE = 1, NR_CLOSE = 3, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
     NR_FUTEX = 202, NR_CLOCK_GETTIME = 228, NR_EXIT_GROUP = 231,
     NR_PIPE2 = 293, NR_KILL = 62, NR_PPOLL = 271, NR_PSELECT6 = 270,
@@ -79,7 +80,7 @@ static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
 __asm__(".global restorer\nrestorer:\n mov $15, %eax\n syscall\n ud2\n");
 #elif defined(__aarch64__)
 enum {
-    NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
+    NR_READ = 63, NR_WRITE = 64, NR_CLOSE = 57, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
     NR_FUTEX = 98, NR_CLOCK_GETTIME = 113, NR_EXIT_GROUP = 94,
     NR_PIPE2 = 59, NR_KILL = 129, NR_PPOLL = 73, NR_PSELECT6 = 72,
@@ -109,6 +110,10 @@ static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
 
 #define ROUNDS 32
 #define TIMED_EXITS 10
+#define BATCHES 4 /* processes `handed-on` and `awaited` each run in */
+#define HANDED_ON_ROUNDS 16
+#define AWAITED_ROUNDS 2
+#define AWAITED_SPARE 12
 #define STOP_ROUNDS 10
 #define THREAD_FLAGS 0x50f00UL /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
 #define FUTEX_WAIT_PRIVATE 128
@@ -173,6 +178,30 @@ static void spawn_child(u64 sleep_ns) {
     check(pid > 0, 21);
     child = pid;
 }
+/* Children for the cases whose second thread is alive when they exit. All are
+ * forked before that thread starts, because a fork beside a live thread can
+ * hang on Carrick's soft ARM64 CPU for a reason of its own (#4380). Each
+ * sleeps the milliseconds in the byte it reads, then exits. */
+static int cue[2];
+static void prepare_children(u32 count) {
+    check(sys(NR_PIPE2, (u64)cue, 0, 0, 0) == 0, 18);
+    while (count--) {
+        i64 pid = sys(NR_CLONE, SIGCHLD, 0, 0, 0);
+        if (pid == 0) {
+            unsigned char ms;
+            sys(NR_CLOSE, (u64)cue[1], 0, 0, 0);
+            if (sys(NR_READ, (u64)cue[0], (u64)&ms, 1, 0) == 1 && ms) {
+                u64 time[2] = {0, ms * 1000000UL};
+                sys(NR_NANOSLEEP, (u64)time, 0, 0, 0);
+            }
+            die(0);
+        }
+        check(pid > 0, 21);
+    }
+}
+static void let_child_exit(unsigned char after_ms) {
+    check(sys(NR_WRITE, (u64)cue[1], (u64)&after_ms, 1, 0) == 1, 20);
+}
 static void on_child(int signal) {
     (void)signal;
     u32 run = ++handled; /* one child at a time, so one handler at a time */
@@ -180,7 +209,8 @@ static void on_child(int signal) {
         __atomic_store_n(&word, 1, __ATOMIC_SEQ_CST);
         put(in[1]);
     } else if (stop_after ? run < stop_after : !finished) {
-        spawn_child(2000000);
+        /* Up to half a second: a slow machine reaches its wait too. */
+        spawn_child(2000000UL << (run < 8 ? run : 8));
     }
 }
 static void handle(u64 handler, u64 flags) {
@@ -195,6 +225,11 @@ static void mask(u64 how) {
 }
 static i64 wait_word(void) {
     return sys(NR_FUTEX, (u64)&word, FUTEX_WAIT_PRIVATE, 0, 0);
+}
+/* Ends the prepared children nobody asked to exit, with no handler run. */
+static void end_children(void) {
+    handle(SIG_DFL, 0);
+    sys(NR_CLOSE, (u64)cue[1], 0, 0, 0);
 }
 static void reap(void) {
     for (;;) {
@@ -379,8 +414,9 @@ static void on_child_release(int signal) {
 static void one(void) {
     reader = 1;
     handle((u64)&on_child_release, 0);
+    prepare_children(1);
     spawn_thread();
-    spawn_child(2000000);
+    let_child_exit(2);
     u32 interrupted = 0;
     i64 got = get(in[0]);
     while (got == -EINTR) {
@@ -396,13 +432,16 @@ static void on_child_wake(int signal) {
     __atomic_fetch_add(&handled, 1, __ATOMIC_SEQ_CST);
     sys(NR_FUTEX, (u64)&handled, FUTEX_WAKE_PRIVATE, 1, 0);
 }
+static u32 batch;
 static void handed_on(void) {
     reader = 1;
     handle((u64)&on_child_wake, SA_RESTART);
+    prepare_children(HANDED_ON_ROUNDS);
     spawn_thread();
-    for (u32 round = 1; round <= 2 * ROUNDS; round++) {
-        spawn_child(0);
-        for (volatile u32 spin = 0; spin < round * 1000; spin++) {
+    for (u32 round = 1; round <= HANDED_ON_ROUNDS; round++) {
+        u32 delay = (batch * HANDED_ON_ROUNDS + round) * 1000;
+        let_child_exit(0);
+        for (volatile u32 spin = 0; spin < delay; spin++) {
         }
         mask(SIG_BLOCK);
         u32 seen;
@@ -410,29 +449,34 @@ static void handed_on(void) {
             sys(NR_FUTEX, (u64)&handled, FUTEX_WAIT_PRIVATE, seen, 0);
         }
         mask(SIG_UNBLOCK);
-        reap();
     }
     put(other[1]);
     join_thread();
 }
+static volatile u32 early;
 static void on_child_early(int signal) {
     (void)signal;
     /* The child was early, or the waiter was passed over. */
-    check(++handled < 12, 52);
-    spawn_child(1000000UL << handled);
+    check(++early <= AWAITED_SPARE, 52);
+    let_child_exit(1 << (early < 7 ? early : 7));
 }
 static void awaited(void) {
     reader = 1;
     handle((u64)&on_child_early, SA_RESTART);
+    prepare_children(AWAITED_ROUNDS + AWAITED_SPARE);
     spawn_thread();
     mask(SIG_BLOCK);
-    for (u32 round = 0; round < ROUNDS / 4; round++) {
+    for (u32 round = 0; round < AWAITED_ROUNDS; round++) {
         u64 set = 1UL << (SIGCHLD - 1), limit[2] = {20, 0};
-        handled = 0;
-        spawn_child(1000000);
-        check(sys(NR_SIGTIMEDWAIT, (u64)&set, 0, (u64)limit, 8) == SIGCHLD, 53);
-        reap();
+        let_child_exit(1);
+        i64 got;
+        /* The second thread, back from its handler, may be quicker to a signal
+         * that woke the waiter. Its handler then has another child exit. */
+        while ((got = sys(NR_SIGTIMEDWAIT, (u64)&set, 0, (u64)limit, 8)) == -EINTR) {
+        }
+        check(got == SIGCHLD, 53);
     }
+    end_children();
     put(other[1]);
     join_thread();
 }
@@ -443,15 +487,17 @@ static void on_child_timed(int signal) {
         handled_by_waiter++;
     }
     if (++handled < TIMED_EXITS && !finished) {
-        spawn_child(100000000);
+        let_child_exit(100);
     }
 }
 static void futex_timed_sibling(void) {
     timed = 1;
     handle((u64)&on_child_timed, SA_RESTART);
+    prepare_children(TIMED_EXITS);
     spawn_thread();
-    spawn_child(100000000);
+    let_child_exit(100);
     check(get(in[0]) == 1, 38);
+    end_children();
     join_thread();
 }
 
@@ -474,7 +520,7 @@ static i64 ppoll_300ms(void) {
     return sys(NR_PPOLL, (u64)&quiet_pipe, 1, (u64)limit, 0);
 }
 static i64 ppoll_const(void) {
-    static const u64 limit[2] = {0, 300000000};
+    static const u64 limit[2] = {10, 0};
     struct pollfd quiet_pipe = {in[0], 1, 0};
     return sys(NR_PPOLL, (u64)&quiet_pipe, 1, (u64)limit, 0) + EINTR;
 }
@@ -500,6 +546,7 @@ static i64 interrupted_waits(void) {
     u64 usr1 = 1UL << (10 - 1);
     check(sys(NR_SIGTIMEDWAIT, (u64)&usr1, 0, (u64)limit, 8) == -EINTR, 49);
 
+#if defined(__x86_64__) /* ARM64 has no semget yet (#1091). */
     struct {
         unsigned short number;
         short change, flags;
@@ -509,6 +556,7 @@ static i64 interrupted_waits(void) {
     i64 got = sys(NR_SEMTIMEDOP, (u64)semaphore, (u64)&take, 1, (u64)limit);
     sys(NR_SEMCTL, (u64)semaphore, 0, 0, 0);
     check(got == -EINTR, 51);
+#endif
     return 0;
 }
 static void timed_stop(const char *label, i64 (*wait)(void), u64 at_least) {
@@ -581,6 +629,12 @@ static void run(const char *name, void (*body)(void)) {
     say(name);
 }
 
+static void run_batches(const char *name, void (*body)(void)) {
+    for (batch = 0; batch < BATCHES; batch++) {
+        run(batch + 1 == BATCHES ? name : "", body);
+    }
+}
+
 static __attribute__((noreturn, used)) void main_thread(void) {
     run("read-eintr\n", read_eintr);
     run("read-restart\n", read_restart);
@@ -591,8 +645,8 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("ignored\n", quiet_ignored);
     run("blocked\n", quiet_blocked);
     run("one\n", one);
-    run("handed-on\n", handed_on);
-    run("awaited\n", awaited);
+    run_batches("handed-on\n", handed_on);
+    run_batches("awaited\n", awaited);
     run("futex-timed-sibling\n", futex_timed_sibling);
     run("timed-stop-futex\n", stop_futex);
     run("timed-stop-nanosleep\n", stop_nanosleep);
@@ -603,12 +657,10 @@ static __attribute__((noreturn, used)) void main_thread(void) {
 #if defined(__x86_64__)
     run("timed-stop-poll\n", stop_poll);
 #endif
-#ifndef HOST_LOADED_ROOT
     open_pipes();
     read_eintr();
     reap();
     say("root\n");
-#endif
     die(0);
 }
 

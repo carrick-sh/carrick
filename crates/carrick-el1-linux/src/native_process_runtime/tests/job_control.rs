@@ -6,7 +6,9 @@ use super::{native_exec_fixture, words};
 use carrick_el1_abi::BornInZoneSource;
 use carrick_el1_abi::ipc::IpcCounterDeadline;
 use carrick_personality_linux::lifecycle::ProcessNative;
-use carrick_personality_linux::signal::ProcessSignals;
+use carrick_personality_linux::signal::{
+    ProcessSignals, SignalInfo, SignalRequest, SignalThreadSelector,
+};
 use carrick_sched_core::ParkedContextWords;
 use carrick_sched_core::process::job_control::{BeginStopOutcome, JobReach, JobReport};
 use carrick_sched_core::process::wait::{WaitJobControl, WaitQuery};
@@ -582,5 +584,170 @@ fn a_childs_stop_and_continue_ring_its_parents_host_wait() {
                 .unwrap();
             assert_eq!(taken, Signal::CHLD);
         }
+    }
+}
+
+/// #4350: the main thread takes a signal while it runs or is on its way
+/// through the host. A thread the host loads has no record then, or one the
+/// host claimed; it reads its signals before it sleeps. Only a ring thread the
+/// host claimed may sleep there unseen (#4359), so its sibling takes the
+/// signal, unless the host counts the wait.
+#[test]
+fn a_thread_on_its_way_through_the_host_takes_its_signal() {
+    #[derive(Clone, Copy, Debug)]
+    enum Main {
+        NoRecord,
+        HostLoaded,
+        RingThread,
+        CountedRingThread,
+    }
+    let usr1 = Signal::from_number(10).unwrap();
+    for (main, takes) in [
+        (Main::NoRecord, true),
+        (Main::HostLoaded, true),
+        (Main::RingThread, false),
+        (Main::CountedRingThread, true),
+    ] {
+        let fixture = native_exec_fixture();
+        let sibling = super::add_signal_sibling(&fixture, None, true);
+        let zone = fixture.zone;
+        let mut record = fixture.record;
+        if matches!(main, Main::NoRecord | Main::HostLoaded) {
+            // The host gives up the record it made for a kernel call.
+            let identity = zone.record(record.id).identity();
+            zone.free_record(record.id);
+            if matches!(main, Main::HostLoaded) {
+                record = zone.record_ref(zone.alloc_record(identity).unwrap());
+                fixture.control.bind_zone_record(record);
+            }
+        }
+        if !matches!(main, Main::NoRecord) {
+            assert_eq!(
+                zone.record(record.id).has_native_execution_owner(),
+                !matches!(main, Main::HostLoaded),
+            );
+            let seq = zone.next_seq(record.id);
+            zone.publish_park(record.id, seq);
+            let claim = zone.claim_for_host(
+                record,
+                None,
+                carrick_sched_core::Handback::Signal,
+                &carrick_sched_core::BoundedSpin(0),
+                &|_| panic!("the record waits for no object"),
+                &carrick_sched_core::OwedPasses::new(),
+            );
+            assert!(
+                matches!(
+                    zone.record(record.id).claim(),
+                    carrick_sched_core::Claim::Host { .. }
+                ),
+                "{main:?}: {claim:?}"
+            );
+        }
+        if matches!(main, Main::CountedRingThread) {
+            fixture.control.enrol_host_wait();
+        }
+        let process = root_key(&fixture);
+        let signals = {
+            let graph = fixture.runtime.graph.lock();
+            let resources = graph.owner.task(process).unwrap().native().resources();
+            resources.signals().clone()
+        };
+        signals
+            .install_action(
+                process,
+                usr1,
+                Action {
+                    disposition: Disposition::Handler(HandlerAddress(0x4000)),
+                    ..Action::default()
+                },
+            )
+            .unwrap();
+        let _ = signals
+            .enqueue_with_effects(process, usr1, None, None, false)
+            .unwrap();
+        assert_eq!(
+            [fixture.control, sibling.control].map(|thread| thread.given_signals().0 != 0),
+            [takes, !takes],
+            "{main:?}"
+        );
+    }
+}
+
+/// #4366: a signal ends a wait in ring whoever loads the thread. The ring puts
+/// its own thread back on a run queue. A thread the host loads goes back to
+/// the host, whose lane it leaves the guest for; it was left asleep.
+#[test]
+fn a_signal_ends_a_pipe_read_of_a_thread_the_host_loads() {
+    let usr1 = Signal::from_number(10).unwrap();
+    for ring_thread in [true, false] {
+        let fixture = native_exec_fixture();
+        let sibling = super::add_signal_sibling(&fixture, None, false);
+        let zone = fixture.zone;
+        if ring_thread {
+            assert!(zone.mark_native_owned(sibling.record.id));
+        }
+        // The shared fixture pins the sibling to the leader's CPU.
+        zone.record(sibling.record.id).set_affinity(0b11);
+        let (region, ..) =
+            super::terminal_entry_tests::park_sibling_in_a_pipe_read(&fixture, &sibling);
+        let process = root_key(&fixture);
+        let signals = {
+            let graph = fixture.runtime.graph.lock();
+            let resources = graph.owner.task(process).unwrap().native().resources();
+            resources.signals().clone()
+        };
+        signals
+            .install_action(
+                process,
+                usr1,
+                Action {
+                    disposition: Disposition::Handler(HandlerAddress(0x4000)),
+                    ..Action::default()
+                },
+            )
+            .unwrap();
+        {
+            let mut service = fixture.service();
+            service.native_ipc = Some(region);
+            let mut root = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    BornInZoneSource {
+                        zone,
+                        slot: fixture.slot,
+                    },
+                    fixture.task,
+                    fixture.address,
+                    &(fixture.make_words)(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            root.tgkill(
+                SignalThreadSelector::from_abi(41),
+                SignalThreadSelector::from_abi(zone.record(sibling.record.id).identity().tid),
+                SignalRequest::Deliver(usr1),
+                SignalInfo::Generated(None),
+            )
+            .unwrap();
+            assert!(root.take_run_failure().is_none());
+        }
+        let mut handed_to_host = Vec::new();
+        zone.take_completion_handbacks(&carrick_sched_core::ShortLockSpin, &mut |record| {
+            handed_to_host.push(record)
+        });
+        let claim = zone.record(sibling.record.id).claim();
+        if ring_thread {
+            assert!(matches!(claim, Claim::Queued { .. }), "{claim:?}");
+            assert!(handed_to_host.is_empty());
+        } else {
+            assert!(matches!(claim, Claim::Host { .. }), "{claim:?}");
+            assert_eq!(handed_to_host, [sibling.record]);
+        }
+        assert_eq!(
+            zone.record(sibling.record.id).handback(),
+            Some(carrick_sched_core::Handback::Signal)
+        );
     }
 }

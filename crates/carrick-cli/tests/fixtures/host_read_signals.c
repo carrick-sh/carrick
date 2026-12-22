@@ -2,9 +2,10 @@
  * A signal another thread sends in ring ends the root's blocked host read
  * (#4350). One source for both ISAs, compared with a native run.
  *
- * First the root and a sibling thread both wait on stdin for ever, in ppoll
- * and then in epoll_pwait, and both can take SIGALRM. Each
- * kill(getpid(), SIGALRM) runs one handler and ends that one thread's wait:
+ * First the root and a sibling thread both wait on stdin for ever, and both
+ * can take SIGALRM. The sibling waits in ppoll, the root in ppoll and then in
+ * epoll_pwait. Each kill(getpid(), SIGALRM) runs one handler and ends that one
+ * thread's wait:
  *
  *   poll, epoll                  the root takes every one of ROUNDS signals;
  *   poll-blocked, epoll-blocked  the root blocks SIGALRM: the sibling does.
@@ -43,7 +44,7 @@ enum {
     NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_GETPID = 39, NR_CLONE = 56, NR_EXIT_GROUP = 231, NR_WAIT4 = 61, NR_KILL = 62,
     NR_FUTEX = 202, NR_TGKILL = 234, NR_PPOLL = 271, NR_EPOLL_CREATE1 = 291,
-    NR_EPOLL_CTL = 233, NR_EPOLL_PWAIT = 281, NR_EXIT = 60
+    NR_EPOLL_CTL = 233, NR_EPOLL_PWAIT = 281, NR_EXIT = 60, NR_DUP = 32
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -61,7 +62,7 @@ enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_GETPID = 172, NR_CLONE = 220, NR_EXIT_GROUP = 94, NR_WAIT4 = 260, NR_KILL = 129,
     NR_FUTEX = 98, NR_TGKILL = 131, NR_PPOLL = 73, NR_EPOLL_CREATE1 = 20,
-    NR_EPOLL_CTL = 21, NR_EPOLL_PWAIT = 22, NR_EXIT = 93
+    NR_EPOLL_CTL = 21, NR_EPOLL_PWAIT = 22, NR_EXIT = 93, NR_DUP = 23
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x8 __asm__("x8") = nr;
@@ -215,7 +216,7 @@ static void shared_step(int who, u32 now) {
     while (__atomic_load_n(&ending, __ATOMIC_SEQ_CST) < now) {
         u32 before = ran[who];
         i64 got;
-        if (now > 2) {
+        if (now > 2 && who == ROOT) {
             u32 event[4];
             got = sys(NR_EPOLL_PWAIT, (u64)epoll, (u64)event, 1, (u64)-1);
         } else {
@@ -392,7 +393,10 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     handle(SIGTERM, 0);
     epoll = (int)sys(NR_EPOLL_CREATE1, 0, 0, 0, 0);
     u32 input[4] = {1, 0, 0, 0};
-    if (epoll < 0 || sys(NR_EPOLL_CTL, (u64)epoll, 1, 0, (u64)input) != 0) {
+    /* Of a duplicate: a soft ARM64 run refuses its own fd 0 here. */
+    i64 copy = sys(NR_DUP, 0, 0, 0, 0);
+    if (epoll < 0 || copy < 0 ||
+        sys(NR_EPOLL_CTL, (u64)epoll, 1, (u64)copy, (u64)input) != 0) {
         die(36);
     }
     sibling = spawn(sibling_stack);

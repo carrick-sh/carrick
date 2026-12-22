@@ -2187,36 +2187,19 @@ fn x86_terminal_close_with_foreign_service_control_quarantines_at_member_guard()
     >(words);
 }
 
-#[derive(Clone, Copy)]
-enum ClosingObjectParkCause {
-    ExitGroup,
-    Abort,
-}
-
-/// #2620 (npm after a V8 fatal): a sibling parked in an in-ring object wait
-/// (the readable lane of a ring pipe, as a ring `epoll_pwait(-1)` parks) while
-/// its leader closes the process. The close interrupts the park; the member
-/// must be placed back in the ring without a carrier round trip, and its next
-/// owner entry must retire it with the close status, settling its operation,
-/// rather than replay the wait.
-fn closing_process_retires_object_parked_member_for<
-    C: ProcessContext + 'static,
-    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
->(
-    make_words: fn(AddressContext<RootGpa>) -> C,
-    cause: ClosingObjectParkCause,
+/// Park `sibling` in ring, in a read of an empty ring pipe, as production does.
+/// Returns the pipe's region and the pin and token of the read.
+pub(super) fn park_sibling_in_a_pipe_read<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
+    sibling: &ExecSibling,
+) -> (
+    carrick_el1_abi::ipc::IpcRegion<'static>,
+    carrick_el1_abi::ipc::OfdPin,
+    (u64, u64),
 ) {
     use carrick_core::wait::{ObjectParkRequest, observe_object, park_object_record};
     use carrick_el1_abi::ipc::{object_wait_key, pipe::WaitFor};
     use carrick_sched_core::object_wait::ObjectWaitError;
-
-    let fixture = native_exec_fixture_for::<C, B>(make_words);
-    let sibling = add_signal_sibling(&fixture, None, false);
-    assert!(fixture.zone.mark_native_owned(sibling.record.id));
-    // An unbound thread may run on either CPU, as in production; the shared
-    // sibling fixture pins it to the leader's.
-    fixture.zone.record(sibling.record.id).set_affinity(0b11);
-    assert_eq!(fixture.page.live(), 2);
 
     let (region, object, pin, token) = retained_pipe_read(fixture.zone, sibling.slot, sibling.task);
     let (token_index, token_generation) = (token.index(), token.generation());
@@ -2263,6 +2246,38 @@ fn closing_process_retires_object_parked_member_for<
             .record(sibling.record.id)
             .has_adapter_operation()
     );
+    (region, pin, (token_index, token_generation))
+}
+
+#[derive(Clone, Copy)]
+enum ClosingObjectParkCause {
+    ExitGroup,
+    Abort,
+}
+
+/// #2620 (npm after a V8 fatal): a sibling parked in an in-ring object wait
+/// (the readable lane of a ring pipe, as a ring `epoll_pwait(-1)` parks) while
+/// its leader closes the process. The close interrupts the park; the member
+/// must be placed back in the ring without a carrier round trip, and its next
+/// owner entry must retire it with the close status, settling its operation,
+/// rather than replay the wait.
+fn closing_process_retires_object_parked_member_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    cause: ClosingObjectParkCause,
+) {
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_signal_sibling(&fixture, None, false);
+    assert!(fixture.zone.mark_native_owned(sibling.record.id));
+    // An unbound thread may run on either CPU, as in production; the shared
+    // sibling fixture pins it to the leader's.
+    fixture.zone.record(sibling.record.id).set_affinity(0b11);
+    assert_eq!(fixture.page.live(), 2);
+
+    let (region, pin, (token_index, token_generation)) =
+        park_sibling_in_a_pipe_read(&fixture, &sibling);
 
     let (status, signaled) = match cause {
         ClosingObjectParkCause::ExitGroup => (LinuxWaitStatus::exited(7), false),
