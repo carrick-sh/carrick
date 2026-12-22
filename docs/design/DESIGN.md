@@ -99,7 +99,7 @@ The signatures leave out one thing. Above `carrick-arch`, types carry one parame
 
 ```rust
 /// Bytes that somebody else may be changing. No method returns a reference to plain bytes.
-/// Copies are volatile or in assembly, because an ordinary copy would still be a data race in Rust.
+/// Copies are atomic or in assembly, because an ordinary or volatile copy would still be a data race in Rust.
 pub struct Racy<'a> { at: NonNull<u8>, len: usize, life: PhantomData<&'a Cell<u8>> }
 impl Racy<'_> {
     pub fn copy_to(&self, out: &mut [u8]);  pub fn copy_from(&self, src: &[u8]);
