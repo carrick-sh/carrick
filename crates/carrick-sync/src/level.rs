@@ -60,6 +60,9 @@ pub type TimerL = Rank<85>;
 pub type CpuL = Rank<90>;
 /// The frame allocator.
 pub type HeapL = Rank<95>;
+/// One waiting object's own state. The last of all: whoever holds it takes nothing else, and calls
+/// nothing.
+pub(crate) type NodeL = Rank<100>;
 
 impl MaySleep for Top {}
 impl MaySleep for PositionL {}
@@ -90,12 +93,8 @@ impl<L: Level> At<'_, L> {
     /// from "no spinlock" to a spinlock's level: under one kernel lock, that level says it's held.
     pub fn lend<To: Level>(&mut self) -> At<'_, To> {
         const {
-            let spin = Drain::RANK + 1;
             assert!(L::RANK <= To::RANK, "a token lent as an earlier level");
-            assert!(
-                To::RANK < spin || L::RANK >= spin,
-                "no spinlock is held here"
-            );
+            assert!(!spins::<To>() || spins::<L>(), "no spinlock is held here");
         }
         At(PhantomData)
     }
@@ -105,4 +104,14 @@ impl<L: Level> At<'_, L> {
         const { assert!(L::RANK < To::RANK, "lock taken out of order") };
         At(PhantomData)
     }
+
+    /// A token for what has to wait until no spinlock is held. `None` while one is.
+    pub(crate) fn unlocked(&mut self) -> Option<At<'_, Drain>> {
+        (!spins::<L>()).then_some(At(PhantomData))
+    }
+}
+
+/// Does `At<L>` say that a spinlock is held?
+pub(crate) const fn spins<L: Level>() -> bool {
+    L::RANK > Drain::RANK
 }

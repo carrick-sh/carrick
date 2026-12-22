@@ -1,111 +1,188 @@
-//! Waiters in the order they came. Nodes live on their waiter's stack, linked through themselves.
-use crate::gate::{Gate, State};
-use crate::lock::Level;
-use crate::word::{Source, Thread};
-use crate::{AtomPtr, Platform, Slot, check};
-use core::marker::PhantomPinned;
-use core::ptr;
+//! A gate's queue, in the order they came. A thread's place in it is on the thread's own stack, and
+//! an object's is in the object. Each is linked through itself.
+use crate::{
+    At, AtomPtr, Drain, Gate, Level, Node, Platform, Slot, State, Waits, Word, check,
+    word::{Look, Source},
+};
+use core::{
+    fmt,
+    marker::PhantomPinned,
+    ptr::{self, NonNull},
+    sync::atomic::Ordering::Relaxed,
+};
 
-const ALIVE: u32 = 0x600d_60de;
+/// Who waits in a place.
+pub(crate) enum Who<T: State, L: Level, P: Platform> {
+    /// And what a claim for this place would mean to the thread.
+    Thread(*const Word<P>, Source),
+    Object(*const Node<T, L, P>),
+}
+impl<T: State, L: Level, P: Platform> Clone for Who<T, L, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: State, L: Level, P: Platform> Copy for Who<T, L, P> {}
 
-pub(crate) struct Node<T: State, L: Level, P: Platform> {
-    /// The gate that holds this node, or did last. Changed only with both gates locked.
-    pub home: P::Ptr<Gate<T, L, P>>,
-    pub thread: *const Thread<P>,
-    pub source: Source,
+pub(crate) struct Place<T: State, L: Level, P: Platform> {
+    /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
+    home: P::Ptr<Gate<T, L, P>>,
     inner: P::Cell<Inner<T, L, P>>,
     _pin: PhantomPinned,
 }
 pub(crate) struct Inner<T: State, L: Level, P: Platform> {
-    prev: *const Node<T, L, P>,
-    next: *const Node<T, L, P>,
+    prev: *const Place<T, L, P>,
+    next: *const Place<T, L, P>,
     linked: bool,
-    alive: u32,
-    pub want: T::Want,
+    /// Set before it is linked.
+    pub waiter: Option<(Who<T, L, P>, T::Want)>,
+    /// For a thread, which takes it as it leaves. An object's result is in its node.
     pub got: Option<T::Got>,
+    /// The next place of the same thread's wait, for the idle check.
+    pub also: Option<NonNull<dyn Look>>,
+    #[cfg(test)]
+    gone: bool,
 }
 
-impl<T: State, L: Level, P: Platform> Node<T, L, P> {
-    pub fn new(home: &Gate<T, L, P>, thread: &Thread<P>, source: Source, want: T::Want) -> Self {
-        let inner = Inner { prev: ptr::null(), next: ptr::null(), linked: false, alive: ALIVE, want, got: None };
-        let home = AtomPtr::new(ptr::from_ref(home).cast_mut());
-        Node { home, thread, source, inner: Slot::new(inner), _pin: PhantomPinned }
+impl<T: State, L: Level, P: Platform> Place<T, L, P> {
+    pub fn new() -> Self {
+        let inner = Inner {
+            prev: ptr::null(),
+            next: ptr::null(),
+            linked: false,
+            waiter: None,
+            got: None,
+            also: None,
+            #[cfg(test)]
+            gone: false,
+        };
+        Place {
+            home: AtomPtr::new(ptr::null_mut()),
+            inner: Slot::new(inner),
+            _pin: PhantomPinned,
+        }
     }
-    /// Only under the home gate's lock, or by the waiter once it has left the queue.
-    pub fn inner<R>(&self, f: impl FnOnce(&mut Inner<T, L, P>) -> R) -> R {
+    /// # Safety
+    /// The caller holds the lock of the gate that has this place in its queue. If none has, the
+    /// caller is the thread or the object that owns the place.
+    pub unsafe fn inner<R>(&self, f: impl FnOnce(&mut Inner<T, L, P>) -> R) -> R {
         self.inner.with(|i| {
-            // SAFETY: the caller has the lock that guards it.
+            // SAFETY: the caller's.
             let i = unsafe { &mut *i };
-            check(i.alive == ALIVE, "I12: a node was used after its wait returned");
+            #[cfg(test)]
+            check(!i.gone, "I12: a place was used after its wait returned");
             f(i)
         })
     }
-    pub fn thread(&self) -> &Thread<P> {
-        // SAFETY: a thread outlives its own waits.
-        unsafe { &*self.thread }
+    /// # Safety
+    /// As for `inner`, and somebody waits here.
+    pub unsafe fn waiter(&self) -> (Who<T, L, P>, T::Want) {
+        // SAFETY: the caller's.
+        unsafe { self.inner(|i| i.waiter) }.expect("a place in a queue has a waiter")
+    }
+    pub fn home(&self) -> *const Gate<T, L, P> {
+        self.home.load(Relaxed)
+    }
+    /// Under the locks of both the old gate and the new one, or of the new one if it is in no queue.
+    pub fn move_to(&self, home: *const Gate<T, L, P>) {
+        self.home.store(home.cast_mut(), Relaxed)
     }
 }
-impl<T: State, L: Level, P: Platform> Drop for Node<T, L, P> {
+impl<T: State, L: Level, P: Platform> Drop for Place<T, L, P> {
     fn drop(&mut self) {
-        self.inner(|i| {
-            if i.linked {
-                panic!("I6: a wait returned while still enrolled")
+        self.inner.with(|i| {
+            // SAFETY: we have the only reference.
+            let i = unsafe { &mut *i };
+            check(!i.linked, "I6: a waiter went away while it was in a queue");
+            #[cfg(test)]
+            {
+                i.gone = true
             }
-            i.alive = 0
         })
     }
 }
-
-pub(crate) struct List<T: State, L: Level, P: Platform> {
-    head: *const Node<T, L, P>,
-    pub tail: *const Node<T, L, P>,
+impl<T: State, L: Level, P: Platform> Look for Place<T, L, P> {
+    unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
+        // SAFETY: the caller's. A gate stays for as long as somebody waits for it.
+        unsafe { (*self.home()).look(self, at, out) }
+    }
+    unsafe fn also(&self) -> Option<NonNull<dyn Look>> {
+        // SAFETY: as above.
+        unsafe { self.inner(|i| i.also) }
+    }
 }
-impl<T: State, L: Level, P: Platform> List<T, L, P> {
+
+pub(crate) struct Queue<T: State, L: Level, P: Platform> {
+    first: *const Place<T, L, P>,
+    last: *const Place<T, L, P>,
+}
+/// A place in the queue is valid, because whoever put it there promised so. All of these need the
+/// gate's lock, which guards the queue.
+impl<T: State, L: Level, P: Platform> Queue<T, L, P> {
     pub fn new() -> Self {
-        List { head: ptr::null(), tail: ptr::null() }
+        Queue {
+            first: ptr::null(),
+            last: ptr::null(),
+        }
     }
     pub fn is_empty(&self) -> bool {
-        self.head.is_null()
+        self.first.is_null()
     }
-    pub fn first<'a>(&self) -> Option<&'a Node<T, L, P>> {
-        // SAFETY: a linked node is alive, because its waiter unlinks it before returning.
-        unsafe { self.head.as_ref() }
+    pub fn first<'a>(&self) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: it is in the queue, so it is valid.
+        unsafe { self.first.as_ref() }
     }
-    pub fn after<'a>(&self, n: &Node<T, L, P>) -> Option<&'a Node<T, L, P>> {
-        // SAFETY: as in `first`.
-        unsafe { n.inner(|i| i.next).as_ref() }
+    pub fn last(&self) -> *const Place<T, L, P> {
+        self.last
     }
-    pub fn push_back(&mut self, n: &Node<T, L, P>) {
-        let old = self.tail;
-        n.inner(|i| {
-            check(!i.linked, "I6: a node was enrolled twice");
-            (i.prev, i.next, i.linked) = (old, ptr::null(), true);
-        });
-        // SAFETY: as in `first`.
-        match unsafe { old.as_ref() } {
-            Some(t) => t.inner(|i| i.next = n),
-            None => self.head = n,
+    pub fn after<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: both are in the queue.
+        unsafe { place.inner(|i| i.next).as_ref() }
+    }
+    /// # Safety
+    /// The place neither moves nor goes away until `unlink`.
+    pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
+        let old = self.last;
+        // SAFETY: it is in no queue yet, and the caller is about to wait in it. The last one is in
+        // this queue.
+        unsafe {
+            place.inner(|i| {
+                check(!i.linked, "I6: a place joined two queues");
+                (i.prev, i.next, i.linked) = (old, ptr::null(), true);
+            });
+            match old.as_ref() {
+                Some(last) => last.inner(|i| i.next = place),
+                None => self.first = place,
+            }
         }
-        self.tail = n;
+        self.last = place;
     }
-    /// Does nothing if it isn't linked.
-    pub fn unlink(&mut self, n: &Node<T, L, P>) {
-        let (prev, next, linked) = n.inner(|i| {
-            let old = (i.prev, i.next, i.linked);
-            (i.prev, i.next, i.linked) = (ptr::null(), ptr::null(), false);
-            old
-        });
-        if !linked {
-            return;
-        }
-        // SAFETY: as in `first`.
-        match unsafe { prev.as_ref() } {
-            Some(p) => p.inner(|i| i.next = next),
-            None => self.head = next,
-        }
-        match unsafe { next.as_ref() } {
-            Some(s) => s.inner(|i| i.prev = prev),
-            None => self.tail = prev,
+    /// Does nothing if it is in no queue.
+    ///
+    /// # Safety
+    /// It isn't in another gate's queue.
+    pub unsafe fn unlink(&mut self, place: &Place<T, L, P>) {
+        // SAFETY: the caller's, and its neighbours are in this queue too.
+        unsafe {
+            let (prev, next, linked) = place.inner(|i| {
+                let old = (i.prev, i.next, i.linked);
+                (i.prev, i.next, i.linked) = (ptr::null(), ptr::null(), false);
+                old
+            });
+            if !linked {
+                return;
+            }
+            let ours = (!prev.is_null() || ptr::eq(self.first, place))
+                && (!next.is_null() || ptr::eq(self.last, place));
+            check(ours, "I6: a waiter left a queue that it wasn't in");
+            match prev.as_ref() {
+                Some(p) => p.inner(|i| i.next = next),
+                None => self.first = next,
+            }
+            match next.as_ref() {
+                Some(n) => n.inner(|i| i.prev = prev),
+                None => self.last = prev,
+            }
         }
     }
 }

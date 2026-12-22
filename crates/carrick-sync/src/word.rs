@@ -1,29 +1,106 @@
-//! The thread's word (`core.md` 3.3): the only record of how a wait ends.
-use crate::{AtomU64, Platform, Slot, bug, check};
-use core::ptr;
-use core::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
+//! The thread's word: the only record of whether it sleeps, and of how its wait ends.
+use crate::{
+    At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, State, check,
+    drain::{nothing_woken, queue_woken},
+    list::Place,
+};
+use core::{
+    cell::Cell,
+    fmt,
+    marker::PhantomData,
+    ptr::NonNull,
+    sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release},
+};
 
-/// The core's own alert. Never cleared. The other seven bits belong to the personality.
-pub const KILL: u8 = 1;
-
-/// Why a wait ended without its result.
+/// One thing a thread can be told, whatever it is doing. The personality gives it its meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alert(u8);
+impl Alert {
+    /// 1 to 7. The eighth is the kill, which only [`Word::kill`] posts.
+    pub const fn new(n: u8) -> Alert {
+        assert!(n >= 1 && n <= 7);
+        Alert(1 << n)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Alerts(u8);
+impl Alerts {
+    pub const NONE: Alerts = Alerts(0);
+    pub(crate) const KILL: Alerts = Alerts(1);
+    pub const fn with(self, a: Alert) -> Alerts {
+        Alerts(self.0 | a.0)
+    }
+    pub const fn has(self, a: Alert) -> bool {
+        self.0 & a.0 != 0
+    }
+    pub(crate) const fn or(self, other: Alerts) -> Alerts {
+        Alerts(self.0 | other.0)
+    }
+    pub(crate) const fn both(self, other: Alerts) -> Alerts {
+        Alerts(self.0 & other.0)
+    }
+    pub(crate) const fn any(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// This thread must end. Only a wait or [`Word::alive`] makes one: pass it up to the kernel.
+#[derive(Debug)]
+pub struct Killed(());
+/// These alerts were accepted by the wait, and posted. They stay until `take_attention`.
+#[derive(Debug)]
+pub struct Attention(Alerts);
+impl Attention {
+    pub fn alerts(&self) -> Alerts {
+        self.0
+    }
+}
+
+/// Why a wait ended without its result. It never converts to an error code (NOT-YET): a
+/// personality matches on it, and says what each case means for the call at hand.
+#[must_use]
+#[derive(Debug)]
 pub enum Ended {
-    Killed,
-    /// These accepted alerts were posted. They stay posted until `take_attention`.
-    Attention(u8),
+    Killed(Killed),
+    Attention(Attention),
     TimedOut,
 }
+impl Ended {
+    /// By these alerts. A kill comes first.
+    pub(crate) fn by(alerts: Alerts) -> Ended {
+        if alerts.both(Alerts::KILL).any() {
+            Ended::Killed(Killed(()))
+        } else {
+            Ended::Attention(Attention(alerts))
+        }
+    }
+}
+
+/// What the idle check finds out about a waiter.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// It isn't waiting.
+    No,
+    /// Nothing that it waits for has come.
+    Rightly,
+    /// It should have gone on, and nobody saw to it.
+    Overlooked,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
+enum Phase {
+    /// Not in a wait: in the kernel, or in user mode.
     Running,
+    /// In a wait, and still on its CPU.
     Arming,
+    /// Asleep.
     Parked,
+    /// Its wait has been decided.
     Woken,
 }
-/// Who ended the wait. The design keeps a 16-bit index here. Nothing needs it: the node that won
-/// holds the result, so the index is found while leaving the queues.
+/// Who decided it. Whichever place won holds the result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Gate,
@@ -31,6 +108,7 @@ pub(crate) enum Source {
     Alert,
 }
 
+/// The phase (2 bits), the source (2), 4 unused, the alerts (8), and those that this wait accepts (8).
 #[derive(Clone, Copy)]
 struct Bits(u64);
 impl Bits {
@@ -38,13 +116,21 @@ impl Bits {
         [Phase::Running, Phase::Arming, Phase::Parked, Phase::Woken][(self.0 & 3) as usize]
     }
     fn source(self) -> Source {
-        [Source::Gate, Source::Clock, Source::Alert, Source::Alert][(self.0 >> 2 & 3) as usize]
+        match self.0 >> 2 & 3 {
+            0 => Source::Gate,
+            1 => Source::Clock,
+            _ => Source::Alert,
+        }
     }
-    fn alerts(self) -> u8 {
-        (self.0 >> 8) as u8
+    fn alerts(self) -> Alerts {
+        Alerts((self.0 >> 8) as u8)
     }
-    fn accept(self) -> u8 {
-        (self.0 >> 16) as u8
+    fn accept(self) -> Alerts {
+        Alerts((self.0 >> 16) as u8)
+    }
+    /// Posted, and accepted.
+    fn due(self) -> Alerts {
+        self.alerts().both(self.accept())
     }
     fn to(self, p: Phase) -> Self {
         Bits(self.0 & !3 | p as u64)
@@ -57,43 +143,115 @@ impl Bits {
     }
 }
 
-pub(crate) enum Claim<P: Platform> {
-    /// We decide this wait. If the thread was asleep, we must queue it.
-    Won(Option<Runnable<P>>),
-    Lost,
+/// A place that a thread waits in, with its types forgotten.
+pub(crate) trait Look {
+    /// # Safety
+    /// Every CPU is idle, and somebody waits here.
+    unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits;
+    /// # Safety
+    /// As above.
+    unsafe fn also(&self) -> Option<NonNull<dyn Look>>;
 }
 
-/// What `post` found.
-pub enum Posted<P: Platform> {
-    /// It was asleep and now isn't. Queue it.
-    Queue(Runnable<P>),
-    /// Asleep in a wait that doesn't accept this. It will see the alert later.
-    Noted,
-    /// Awake. The design interrupts its CPU here, in case it is in user mode.
-    Awake,
-}
-
-pub struct Thread<P: Platform> {
+/// What `carrick-sync` keeps for each thread.
+#[repr(C)]
+pub struct Word<P: Platform> {
+    /// Queues the thread. It belongs to whoever has claimed the thread, until then. It is first, so
+    /// that a pointer to it is a pointer to the word.
+    errand: Errand,
     word: P::U64,
-    /// Links threads that one lock hold has claimed, until they are queued.
-    next: P::Cell<*const Thread<P>>,
-    pub seat: P::Seat,
+    /// Where the thread waits now. Only the thread changes it, and only the idle check reads it.
+    places: P::Cell<Option<NonNull<dyn Look>>>,
+    seat: P::Seat,
 }
-// SAFETY: `next` belongs to whoever claimed the thread. The rest is atomic or the platform's.
-unsafe impl<P: Platform> Sync for Thread<P> {}
-unsafe impl<P: Platform> Send for Thread<P> {}
+// SAFETY: `errand` belongs to whoever claimed the thread, and `places` to the thread. The rest is
+// atomic, or `Sync` itself.
+unsafe impl<P: Platform> Send for Word<P> {}
+// SAFETY: as above.
+unsafe impl<P: Platform> Sync for Word<P> {}
 
-impl<P: Platform> Default for Thread<P> {
-    fn default() -> Self {
-        Thread { word: P::U64::new(0), next: P::Cell::new(ptr::null()), seat: P::Seat::default() }
+impl<P: Platform> Word<P> {
+    pub fn new(seat: P::Seat) -> Self {
+        Word {
+            errand: Errand {
+                next: Cell::new(None),
+                run: Self::queue,
+            },
+            word: P::U64::new(0),
+            places: P::Cell::new(None),
+            seat,
+        }
     }
-}
+    pub fn seat(&self) -> &P::Seat {
+        &self.seat
+    }
+    /// Ends the thread's wait if it accepts this, and otherwise interrupts its CPU. The caller has
+    /// nothing left to do. Whoever sees the alert sees what the caller did before.
+    pub fn post<H: Level>(&self, at: &mut At<'_, H>, alert: Alert) {
+        self.tell(at, Alerts(alert.0))
+    }
+    /// Never taken back: the thread can't return to user mode.
+    pub fn kill<H: Level>(&self, at: &mut At<'_, H>) {
+        self.tell(at, Alerts::KILL)
+    }
+    pub fn alive(&self) -> Result<(), Killed> {
+        let alerts = Bits(self.word.load(Acquire)).alerts();
+        if alerts.both(Alerts::KILL).any() {
+            Err(Killed(()))
+        } else {
+            Ok(())
+        }
+    }
+    /// Clears the alerts and returns them. Do it before looking at what they mean.
+    pub fn take_attention(&self) -> Alerts {
+        let order = order!(Acquire, AttentionRelaxed);
+        let (Ok(old) | Err(old)) = self.update(order, |b| Some(Bits(b.0 & !(0xfe << 8))));
+        Alerts(old.alerts().0 & !Alerts::KILL.0)
+    }
+    /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for.
+    ///
+    /// # Safety
+    /// Every CPU is idle, and stays so. The caller has seen what each did before.
+    pub unsafe fn check(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
+        let b = Bits(self.word.load(Acquire));
+        // If the report has no room for the text, the answer still counts.
+        match b.phase() {
+            Phase::Running => return Waits::No,
+            Phase::Arming | Phase::Woken => {
+                let _ = write!(out, "nothing: its wait is over, and it never ran again");
+                return Waits::Overlooked;
+            }
+            Phase::Parked if b.due().any() => {
+                let _ = write!(out, "nothing: it was told something that ends its wait");
+                return Waits::Overlooked;
+            }
+            Phase::Parked => {}
+        }
+        let mut all = Waits::Rightly;
+        // SAFETY: it sleeps, so its places are where it left them.
+        let mut next = self.places.with(|p| unsafe { *p });
+        while let Some(place) = next {
+            // SAFETY: as above, and the caller's.
+            unsafe {
+                if place.as_ref().look(at, out) == Waits::Overlooked {
+                    all = Waits::Overlooked
+                }
+                next = place.as_ref().also();
+            }
+            if next.is_some() {
+                let _ = write!(out, ", or ");
+            }
+        }
+        all
+    }
 
-impl<P: Platform> Thread<P> {
-    fn update<R>(&self, ok: Ordering, mut f: impl FnMut(Bits) -> Result<Bits, R>) -> Result<Bits, R> {
+    /// The old bits, as `Err` if `f` refuses them.
+    fn update(&self, ok: Ordering, f: impl Fn(Bits) -> Option<Bits>) -> Result<Bits, Bits> {
         let mut old = self.word.load(Relaxed);
         loop {
-            let new = f(Bits(old))?;
+            let Some(new) = f(Bits(old)) else {
+                return Err(Bits(old));
+            };
             match self.word.cas(old, new.0, ok, Relaxed) {
                 Ok(_) => return Ok(Bits(old)),
                 Err(now) => old = now,
@@ -101,181 +259,189 @@ impl<P: Platform> Thread<P> {
         }
     }
 
-    /// For steps that hand over nothing by themselves. The design says `AcqRel` for all of them.
-    fn rest() -> Ordering {
-        if P::bug() == bug::REST_RELAXED { Relaxed } else { AcqRel }
-    }
-
     /// Running -> Arming. Refused if an accepted alert is already posted.
-    pub(crate) fn arm(&self, accept: u8) -> Result<(), u8> {
-        let hit = |b: Bits| b.alerts() & accept;
-        if P::bug() == bug::ARM_CHECKS_FIRST && hit(Bits(self.word.load(Relaxed))) != 0 {
-            return Err(hit(Bits(self.word.load(Relaxed))));
-        }
-        self.update(Self::rest(), |b| {
-            check(b.phase() == Phase::Running, "I6: armed while already in a wait");
-            if hit(b) != 0 && P::bug() != bug::ARM_CHECKS_FIRST {
-                return Err(hit(b));
+    pub(crate) fn arm(&self, accept: Alerts) -> Result<(), Alerts> {
+        #[cfg(test)]
+        if wrong!(ArmChecksFirst) {
+            let due = Bits(self.word.load(Relaxed)).alerts().both(accept);
+            if due.any() {
+                return Err(due);
             }
-            Ok(Bits(b.to(Phase::Arming).0 & !(0xff << 16) | (accept as u64) << 16))
-        })?;
-        P::note("arms");
-        Ok(())
+        }
+        let armed = self.update(Relaxed, |b| {
+            check(
+                b.phase() == Phase::Running,
+                "I6: a thread began a wait inside another",
+            );
+            let refused = b.alerts().both(accept).any() && !wrong!(ArmChecksFirst);
+            let accepts = Bits(b.0 & !(0xff << 16) | (accept.0 as u64) << 16);
+            (!refused).then(|| accepts.to(Phase::Arming))
+        });
+        note!("arms");
+        armed.map(|_| ()).map_err(|b| b.alerts().both(accept))
     }
 
-    /// Arming -> Parked, once the CPU is off the thread's stack. False: something has claimed it.
+    /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.
     fn park(&self) -> bool {
-        if P::bug() == bug::PARK_STORES {
+        #[cfg(test)]
+        if wrong!(ParkStores) {
             let b = Bits(self.word.load(Relaxed));
             self.word.store(b.to(Phase::Parked).0, Release);
             return true;
         }
-        // Release: whoever claims the thread, and the CPU that runs it next, must see its registers.
-        let order = if P::bug() == bug::PARK_RELAXED { Relaxed } else { AcqRel };
-        let parked = self.update(order, |b| {
+        // Release: whoever claims the thread, and so the CPU that runs it next, must see its saved
+        // registers.
+        let parked = self.update(order!(Release, ParkRelaxed), |b| {
             if b.phase() == Phase::Woken {
-                return Err(());
+                return None;
             }
-            let missed = P::bug() != bug::ARM_CHECKS_FIRST && b.alerts() & b.accept() != 0;
-            check(!missed, "I7: going to sleep with an accepted alert posted");
-            Ok(b.to(Phase::Parked))
+            check(
+                !b.due().any() || wrong!(ArmChecksFirst),
+                "I7: going to sleep with an accepted alert posted",
+            );
+            Some(b.to(Phase::Parked))
         });
-        P::note(if parked.is_ok() { "parks" } else { "can't park, already claimed" });
+        note!(if parked.is_ok() {
+            "parks"
+        } else {
+            "can't park, already claimed"
+        });
         parked.is_ok()
     }
 
-    /// Arming or Parked -> Woken. One caller wins.
-    pub(crate) fn claim(&self, by: Source) -> Claim<P> {
-        if P::bug() == bug::TIMEOUT_ALWAYS_WINS && by == Source::Clock {
+    /// Arming or Parked -> Woken. One caller wins, and this wait ends as it says. If the thread was
+    /// asleep, it is queued once this CPU holds no spinlock.
+    pub(crate) fn claim(&self, by: Source) -> bool {
+        #[cfg(test)]
+        if wrong!(TimeoutAlwaysWins) && by == Source::Clock {
             let b = Bits(self.word.load(Relaxed));
             self.word.store(b.woken(by).0, Release);
-            return Claim::Won((b.phase() == Phase::Parked).then(|| Runnable(self)));
+            if b.phase() == Phase::Parked {
+                self.woken()
+            }
+            return true;
         }
-        let order = if P::bug() == bug::CLAIM_RELAXED { Relaxed } else { AcqRel };
-        match self.update(order, |b| if b.waiting() { Ok(b.woken(by)) } else { Err(()) }) {
+        // Acquire: `park`'s saved registers.
+        match self.update(order!(Acquire, ClaimRelaxed), |b| {
+            b.waiting().then(|| b.woken(by))
+        }) {
             Ok(old) => {
-                P::note(match by {
-                    Source::Gate => "a gate claims a thread",
+                note!(match by {
                     Source::Clock => "the clock claims a thread",
-                    Source::Alert => unreachable!(),
+                    _ => "a gate claims a thread",
                 });
-                Claim::Won((old.phase() == Phase::Parked).then(|| Runnable(self)))
+                if old.phase() == Phase::Parked {
+                    self.woken()
+                }
+                true
             }
-            Err(()) => {
-                P::note("a claim loses");
-                Claim::Lost
+            Err(_) => {
+                note!("a claim loses");
+                false
             }
         }
     }
 
-    /// Tell a thread something, whatever it is doing.
-    #[must_use]
-    pub fn post(&self, bit: u8) -> Posted<P> {
-        let hit = |b: Bits| b.waiting() && b.accept() & bit != 0 && !(P::bug() == bug::POST_IGNORES_ARMING && b.phase() == Phase::Arming);
-        let order = if P::bug() == bug::POST_RELAXED { Relaxed } else { AcqRel };
-        let old = self.update(order, |b| {
-            let new = Bits(b.0 | (bit as u64) << 8);
-            Ok::<_, ()>(if hit(b) { new.woken(Source::Alert) } else { new })
+    fn tell<H: Level>(&self, at: &mut At<'_, H>, alert: Alerts) {
+        let hits = |b: Bits| {
+            let deaf = wrong!(PostIgnoresArming) && b.phase() == Phase::Arming;
+            b.waiting() && b.accept().both(alert).any() && !deaf
+        };
+        // Acquire: `park`'s saved registers. Release: whoever sees the alert sees what we did
+        // before.
+        let order = if wrong!(PostRelaxed) {
+            Relaxed
+        } else {
+            order!(AcqRel, PostWithoutRelease)
+        };
+        let (Ok(old) | Err(old)) = self.update(order, |b| {
+            let told = Bits(b.0 | (alert.0 as u64) << 8);
+            Some(if hits(b) {
+                told.woken(Source::Alert)
+            } else {
+                told
+            })
         });
-        let Ok(old) = old else { unreachable!() };
-        P::note(if hit(old) { "an alert claims a thread" } else { "an alert is noted" });
-        match (old.phase(), hit(old)) {
-            (Phase::Parked, true) => Posted::Queue(Runnable(self)),
-            (Phase::Parked, false) => Posted::Noted,
-            _ => Posted::Awake,
+        note!(if hits(old) {
+            "an alert claims a thread"
+        } else {
+            "an alert is noted"
+        });
+        match old.phase() {
+            Phase::Parked if hits(old) => {
+                self.woken();
+                queue_woken::<H, P>(at)
+            }
+            Phase::Running if !wrong!(NoNudge) => P::nudge(&self.seat),
+            // It is in the kernel. It looks at its alerts before it leaves, or sleeps again.
+            _ => {}
         }
     }
 
-    /// `post`, and queue the thread if that woke it.
-    pub fn alert(&self, bit: u8) {
-        if let Posted::Queue(r) = self.post(bit) {
-            r.queue()
+    /// It was asleep, and we have claimed it.
+    fn woken(&self) {
+        // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,
+        // so it can't end. The pointer is to the whole word.
+        P::drain_list(|list| unsafe { list.push_woken(NonNull::from(self).cast()) })
+    }
+    /// # Safety
+    /// The errand of a thread that was claimed asleep, and not queued since.
+    unsafe fn queue(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        note!("queues a thread");
+        // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs.
+        P::queue(unsafe { &(*errand.cast::<Self>().as_ptr()).seat }, at)
+    }
+
+    /// This thread is about to wait in this place too.
+    pub(crate) fn remember<T: State, L: Level>(&self, place: &Place<T, L, P>) {
+        let look: NonNull<dyn Look> = NonNull::from(place);
+        // SAFETY: only this thread changes its places, and this one is in no queue yet.
+        unsafe {
+            let also = self.places.with(|p| (*p).replace(look));
+            place.inner(|i| i.also = also)
         }
     }
 
-    pub fn alerts(&self) -> u8 {
-        Bits(self.word.load(if P::bug() == bug::REST_RELAXED { Relaxed } else { Acquire })).alerts()
+    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        nothing_woken::<P>();
+        P::switch_away(&self.seat, at, || self.park());
     }
 
-    /// Clear the personality's alerts, and return them. Do this *before* looking at what they mean.
-    pub fn take_attention(&self) -> u8 {
-        let old = self.update(Self::rest(), |b| Ok::<_, ()>(Bits(b.0 & !((!KILL as u64) << 8))));
-        old.map_or(0, Bits::alerts) & !KILL
+    /// Woken -> Running. Says who won, and the alerts that were due.
+    pub(crate) fn disarm(&self) -> (Source, Alerts) {
+        // SAFETY: only this thread changes it.
+        self.places.with(|p| unsafe { *p = None });
+        // Acquire: what the poster of the alerts did before.
+        let (Ok(old) | Err(old)) = self.update(Acquire, |b| {
+            check(
+                b.phase() == Phase::Woken,
+                "I1: a wait ended that nothing claimed",
+            );
+            Some(b.to(Phase::Running))
+        });
+        (old.source(), old.due())
     }
-
+    /// In a wait that nothing has decided yet.
     pub(crate) fn waiting(&self) -> bool {
         Bits(self.word.load(Relaxed)).waiting()
     }
-    pub(crate) fn running(&self) -> bool {
-        Bits(self.word.load(Relaxed)).phase() == Phase::Running
-    }
-
-    pub(crate) fn sleep(&self) {
-        P::linger(|| !self.waiting());
-        P::switch_away(&self.seat, || self.park());
-    }
-
-    /// Woken -> Running. Says who won, and the alerts that were accepted.
-    pub(crate) fn disarm(&self) -> (Source, u8) {
-        let old = self.update(Self::rest(), |b| {
-            check(b.phase() == Phase::Woken, "I1: a wait ended that nothing claimed");
-            Ok::<_, ()>(b.to(Phase::Running))
-        });
-        let Ok(old) = old else { unreachable!() };
-        (old.source(), old.alerts() & old.accept())
-    }
 }
 
-/// A thread that must be put on a run queue. It can't be dropped.
-#[must_use]
-pub struct Runnable<P: Platform>(*const Thread<P>);
-impl<P: Platform> Runnable<P> {
-    pub fn queue(self) {
-        P::note("queues a thread");
-        // SAFETY: a thread that is claimed but not queued can't run, so it can't go away.
-        P::queue(unsafe { &(*self.0).seat });
-        core::mem::forget(self);
-    }
+/// Proof that this thread is the one running. It can't leave the thread.
+pub struct Current<'a, P: Platform> {
+    word: &'a Word<P>,
+    here: PhantomData<*mut ()>,
 }
-impl<P: Platform> Drop for Runnable<P> {
-    fn drop(&mut self) {
-        panic!("I5: a claimed thread was never queued")
-    }
-}
-
-/// Threads that one lock hold has claimed, in order.
-pub(crate) struct Batch<P: Platform> {
-    first: *const Thread<P>,
-    last: *const Thread<P>,
-}
-impl<P: Platform> Batch<P> {
-    pub fn new() -> Self {
-        Batch { first: ptr::null(), last: ptr::null() }
-    }
-    pub fn push(&mut self, r: Runnable<P>) {
-        let t = r.0;
-        core::mem::forget(r);
-        // SAFETY: claimed and not queued, so its link is ours. The same holds in `queue`.
-        unsafe {
-            (*t).next.with(|n| *n = ptr::null());
-            match self.first.is_null() {
-                true => self.first = t,
-                false => (*self.last).next.with(|n| *n = t),
-            }
+impl<'a, P: Platform> Current<'a, P> {
+    /// # Safety
+    /// `word` belongs to the thread that calls this.
+    pub unsafe fn new(word: &'a Word<P>) -> Self {
+        Current {
+            word,
+            here: PhantomData,
         }
-        self.last = t;
     }
-    pub fn queue(&mut self) {
-        while !self.first.is_null() {
-            let t = self.first;
-            // Read the link first. Once queued, the thread may run, and wait again.
-            if P::bug() != bug::BATCH_READS_LATE {
-                self.first = unsafe { (*t).next.with(|n| *n) };
-            }
-            Runnable(t).queue();
-            if P::bug() == bug::BATCH_READS_LATE {
-                self.first = unsafe { (*t).next.with(|n| *n) };
-            }
-        }
+    pub fn word(&self) -> &'a Word<P> {
+        self.word
     }
 }

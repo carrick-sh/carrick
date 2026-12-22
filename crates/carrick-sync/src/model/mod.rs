@@ -1,0 +1,219 @@
+//! The real wait code under loom: the orders in which threads can run, and the values that a relaxed
+//! load may return. Each scenario runs with a lock for each gate, and with one lock under them all.
+//! Then each planted mistake must fail in the scenarios named for it.
+//!
+//! Large scenarios stop at the number of forced switches in their table. `MODEL_FULL=1` lifts that.
+mod locks;
+mod objects;
+mod platform;
+mod threads;
+
+use crate::{mistake::Mistake, *};
+use platform::*;
+use std::{
+    boxed::Box,
+    env, format, panic, println,
+    process::{self, Command},
+    string::{String, ToString},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    time::Instant,
+    vec::Vec,
+};
+
+/// Its name, with many locks and with one, and how many forced switches the quick run allows.
+type Scenario = (&'static str, [fn(); 2], Option<usize>);
+fn scenario(name: &str) -> Scenario {
+    let mut all = threads::ALL
+        .iter()
+        .chain(objects::ALL)
+        .chain(objects::STOPS)
+        .chain(locks::ALL);
+    *all.find(|s| s.0 == name)
+        .unwrap_or_else(|| panic!("no scenario {name}"))
+}
+
+/// Explores one scenario in this process. The first failure tells its story and exits, because loom
+/// can't unwind out of a deadlock.
+#[test]
+#[ignore = "run by the others"]
+fn child() {
+    let Ok(what) = env::var("MODEL") else { return };
+    let v: Vec<&str> = what.split(':').collect();
+    let f = scenario(v[0]).1[(v[1] == "one") as usize];
+    let mistake = Mistake::ALL.iter().find(|m| format!("{m:?}") == v[2]);
+    assert!(mistake.is_some() || v[2] == "-", "no mistake {}", v[2]);
+    mistake::plant(mistake.copied());
+    panic::set_hook(Box::new(|p| {
+        let why = p.payload_as_str().unwrap_or("?").split(';').next().unwrap();
+        let why = if why == "deadlock" {
+            "a thread sleeps for ever"
+        } else {
+            why
+        };
+        println!("\nWHY {}", why.replace('\n', " "));
+        for (who, what) in mistake::story() {
+            println!("  {who} {what}")
+        }
+        process::exit(9)
+    }));
+    let orders = Arc::new(AtomicU32::new(0));
+    let count = orders.clone();
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = v[3].parse().ok();
+    b.max_branches = 10_000;
+    b.check(move || {
+        count.fetch_add(1, SeqCst);
+        mistake::tell();
+        begin();
+        f();
+        finish()
+    });
+    println!("\nORDERS {}", orders.load(SeqCst));
+}
+/// How many orders were explored, or what went wrong.
+fn explore(name: &str, one: bool, mistake: &str, bound: Option<usize>) -> Result<String, String> {
+    let locks = if one { "one" } else { "many" };
+    let bound = bound.map_or("all".to_string(), |b| b.to_string());
+    let out = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "model::child", "--nocapture"])
+        .env("MODEL", format!("{name}:{locks}:{mistake}:{bound}"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    match (
+        out.status.success(),
+        text.split_once("ORDERS "),
+        text.split_once("WHY "),
+    ) {
+        (true, Some((_, n)), _) => Ok(n.lines().next().unwrap().to_string()),
+        (_, _, Some((_, why))) => Err(why.trim().to_string()),
+        _ => panic!(
+            "{name}: the child broke\n{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+fn holds(name: &str, one: bool) {
+    let start = Instant::now();
+    let full = env::var("MODEL_FULL").is_ok();
+    let bound = if full { None } else { scenario(name).2 };
+    let limit = bound.map_or("every order".to_string(), |b| {
+        format!("up to {b} forced switches")
+    });
+    let locks = if one { "one lock" } else { "many locks" };
+    match explore(name, one, "-", bound) {
+        Ok(n) => println!(
+            "HOLDS {name}, {locks}: {n} orders, {limit}, {:.1?}",
+            start.elapsed()
+        ),
+        Err(e) => panic!("{name}, {locks}: {e}"),
+    }
+}
+/// The fewest forced switches that show a mistake give the shortest story.
+fn caught(mistake: &str, one: bool, scenarios: &[&str]) {
+    for name in scenarios {
+        let found = (0..=4).find_map(|k| Some((k, explore(name, one, mistake, Some(k)).err()?)));
+        let Some((k, why)) = found else {
+            panic!("SURVIVED: {mistake} in {name}")
+        };
+        println!("CAUGHT {mistake} by {name} with {k} forced switches: {why}");
+    }
+}
+
+/// A test with many locks and one with one lock, for each scenario.
+macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $bound:expr;)*) => {
+    pub const ALL: &[super::Scenario] = &[$((
+        stringify!($name),
+        [|| $f::<false>($($arg),*), || $f::<true>($($arg),*)],
+        $bound,
+    )),*];
+    mod many { $(#[test] fn $name() { crate::model::holds(stringify!($name), false) })* }
+    mod one { $(#[test] fn $name() { crate::model::holds(stringify!($name), true) })* }
+} }
+use scenarios;
+
+/// Scenarios that must stop the kernel, and with which words.
+macro_rules! stops { ($($name:ident = $f:ident(), $why:expr;)*) => {
+    pub const STOPS: &[super::Scenario] = &[$((
+        stringify!($name),
+        [|| $f::<false>(), || $f::<true>()],
+        None,
+    )),*];
+    mod stops { $(#[test] fn $name() {
+        for one in [false, true] {
+            crate::model::stopped(stringify!($name), one, $why)
+        }
+    })* }
+} }
+use stops;
+fn stopped(name: &str, one: bool, why: &str) {
+    let said = explore(name, one, "-", None).expect_err("it didn't stop");
+    assert!(said.starts_with(why), "{name}: {said}");
+}
+
+/// Each planted mistake, and the scenarios that must catch it. `one`: with one lock under them all.
+macro_rules! planted { ($($name:ident $($one:ident)?: $($in_:ident),+;)*) => {
+    #[allow(non_snake_case)]
+    mod planted { $(#[test] fn $name() {
+        let _ = crate::mistake::Mistake::$name;
+        crate::model::caught(stringify!($name), planted!(@ $($one)?), &[$(stringify!($in_)),+])
+    })* }
+    const PLANTED: &[Mistake] = &[$(Mistake::$name),*];
+}; (@) => { false }; (@ one) => { true } }
+
+planted! {
+    TakeBeforeClaim: timeout, kill, futex_deadline;
+    GrantOutsideLock: wake_one;
+    TimeoutAlwaysWins: timeout;
+    RequeueMovesClaimed: requeue_timed_out;
+    ArmChecksFirst: kill;
+    PostIgnoresArming: kill, signal;
+    ParkRelaxed: wake_one, timeout, kill;
+    ClaimRelaxed: wake_one;
+    PostRelaxed: kill, signal;
+    PostWithoutRelease: alert_carries;
+    AttentionRelaxed: alert_carries;
+    ParkStores: wake_one, timeout, kill;
+    CheckThenEnrol: wake_one, futex;
+    TimerClaimsLate: next_wait;
+    LeavesThisCpusClock: clock_of_another_cpu;
+    LeaveWithoutLaw: fifo_quits;
+    PromptTakesKill: prompt;
+    StaleHome: requeue_deadline;
+    AnyStays: any;
+    AnyRefusedBlind: any_ready_and_signalled;
+    OnePass: two_passes;
+    Barge: fifo_quits;
+    NextReadLate: wake_all, objects_in_a_row;
+    NoNudge: user_mode;
+    WokenNeverQueued: nested;
+    LooksThenClears: signal;
+
+    UnlockRelaxed: spinlock;
+    LocksOneGateTwice: requeue_same_gate;
+    LocksTheOneLockTwice one: nested, object_granted_once;
+
+    SettleSkipsAnObject: object_granted_once;
+    ObjectRunsTwice: object_granted_again_while_listed, object_on_three_cpus;
+    ResultGivenTwice: object_withdrawn_while_granted;
+    ResultDropped: object_withdrawn_while_granted;
+    NodeTakesNoCount: object_kept_alive_while_enrolled;
+    WithdrawFreesALinkedNode: object_withdrawn_and_dropped;
+    CountNeverGivenBack: object_granted_once;
+    ErrandTakesTheNewCount: object_granted_again_while_listed;
+    ErrandLocksTheGate: object_outlives_its_gate;
+    EnrolWithoutLaw: object_enrols_as_it_becomes_ready;
+    ObjectChecksThenEnrols: object_enrols_as_it_becomes_ready;
+    ClearsAfterGranted: object_enrols_again_from_granted;
+    DrainsOnce: object_before_idle;
+}
+#[test]
+fn every_mistake_is_looked_for() {
+    for m in Mistake::ALL {
+        assert!(PLANTED.contains(m), "nothing looks for {m:?}")
+    }
+}

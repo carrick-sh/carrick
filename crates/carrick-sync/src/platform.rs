@@ -1,5 +1,5 @@
 //! What the wait code needs from the machine under it.
-use crate::{At, DrainList, Level, MaySleep};
+use crate::{At, Drain, DrainList, MaySleep, Timers};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
@@ -8,8 +8,8 @@ use core::{
 /// The atomics, the lock, and how a thread leaves its CPU.
 ///
 /// # Safety
-/// Everything here trusts it: `Lock` keeps others out, a parked thread's `queue` runs it once, and
-/// `drain_list` lends a list that no other CPU touches.
+/// Everything here trusts it: `Lock` keeps others out, a parked thread's `queue` runs it once,
+/// `drain_list` lends a list that no other CPU touches, and a clock is never freed.
 pub unsafe trait Platform: Sized + 'static {
     type U64: AtomU64;
     type Ptr<T>: AtomPtr<T>;
@@ -21,12 +21,18 @@ pub unsafe trait Platform: Sized + 'static {
     /// Leaves the thread's stack, and only then calls `park`. If that says yes, the thread sleeps
     /// until `queue`. If it says no, the wait is already over. A drain point.
     fn switch_away<H: MaySleep>(seat: &Self::Seat, at: &mut At<'_, H>, park: impl FnOnce() -> bool);
-    /// Puts a parked thread on a run queue. Called exactly once for each `park` that said yes.
-    fn queue<H: Level>(seat: &Self::Seat, at: &mut At<'_, H>);
-    /// The thread was told something while awake. Interrupts its CPU, in case it is in user mode.
+    /// Puts a parked thread on a run queue. Called exactly once for each `park` that said yes, with
+    /// no spinlock held. Once another CPU can run the thread it may end, and take `seat` with it.
+    fn queue(seat: &Self::Seat, at: &mut At<'_, Drain>);
+    /// The thread was told something, and may be in user mode. Interrupts its CPU.
     fn nudge(seat: &Self::Seat);
     /// Lends this CPU's own list.
     fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
+    /// This CPU's clock. A thread that moves to another CPU while it waits leaves the one it joined.
+    fn clock() -> &'static Timers<Self>;
+    /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
+    /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
+    fn try_again(tries: u32) -> bool;
 }
 
 pub trait AtomU64: Send + Sync {
@@ -44,6 +50,8 @@ pub trait Slot<T> {
     fn new(v: T) -> Self;
     /// The caller must have the value to itself while it uses the pointer.
     fn with<R>(&self, f: impl FnOnce(*mut T) -> R) -> R;
+    /// Others may read it at the same time, and nobody may change it.
+    fn read<R>(&self, f: impl FnOnce(*const T) -> R) -> R;
 }
 pub trait RawLock {
     /// Every lock of this type is the same lock, so whoever holds one spinlock holds them all.
@@ -82,6 +90,9 @@ impl<T> Slot<T> for UnsafeCell<T> {
         UnsafeCell::new(v)
     }
     fn with<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+        f(self.get())
+    }
+    fn read<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
         f(self.get())
     }
 }
