@@ -35,7 +35,9 @@ enabled by the carrier's execve and inherited by every thread and child. User
 mode is always checked. The kernel is counted and checked where the host permits
 it (kernel.perf_event_paranoid <= 1), and the report says so where it does not. A
 host with no counter, no permission for user mode, a counter that reads zero or one
-that had to share its hardware fails the gate; it never skips.
+that had to share its hardware fails the gate; it never skips. GitHub's hosted KVM
+runner has no counter, so `just test-kvm-counter` runs the two tests that need one
+on a host that has it, and the hosted lane names them as left out (#4336).
 
 The populations are 18 quiet runs, 17 under 16 CPU hogs and 5 with the carrier's
 binary evicted from the page cache, which nearly doubles boot's kernel count and
@@ -88,7 +90,8 @@ vm_free = [
   "carrick-cli::x86_kvm_run::overhead_budget::tests::a_live_run_is_timed_and_counted_by_line",
 ]
 embed = [
-  "KVM CLI: carrick-cli::x86_kvm_run::mounted_static_x86_child_socket_wake_matches_native (`carrick run` of the fixture: output equals the native run's, no socket call refused, and both budgets above hold)",
+  "KVM CLI: carrick-cli::x86_kvm_run::mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget (`carrick run` of the fixture: both budgets above hold, on a run whose output equals the native run's with no socket call refused)",
+  "KVM CLI, any host: carrick-cli::x86_kvm_run::mounted_static_x86_child_socket_wake_matches_native (the same correctness checks with no budget, so a host without a counter still makes them)",
 ]
 
 [bindings.unresolved]
