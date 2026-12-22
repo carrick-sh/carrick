@@ -26,6 +26,9 @@ impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
         todo!()
     }
+    pub(crate) fn root(&self) -> &<S::A as Arch>::Root {
+        &self.root
+    }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks
     /// to see whether the CPU's own copy would reach the right one.

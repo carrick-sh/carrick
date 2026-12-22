@@ -1,8 +1,10 @@
 //! The test runner, and what tests need: a CPU made of host threads, and a second personality.
 #![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
+mod alone;
 pub mod fake_cpu;
 pub mod toy;
+pub use alone::*;
 
 /// The least that a pool can hold, for tests.
 pub struct Thing;

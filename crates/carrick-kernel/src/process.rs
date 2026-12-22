@@ -50,6 +50,15 @@ impl<S: Sys> Process<S> {
     pub fn reopen(&self, s: Sole, at: &mut At<'_, Top>) {
         todo!()
     }
+    /// Waits until it has loaded, or never will.
+    pub fn loaded(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Result<(), StartError>, Ended> {
+        todo!()
+    }
     /// Waits until the last thread has left.
     pub fn closed(
         &self,
@@ -74,27 +83,31 @@ impl<S: Sys> Kernel<S> {
 }
 
 /// The only record of who is in a process. A thread is on it until its very last act.
-struct Members<S: Sys> {
+pub(crate) struct Members<S: Sys> {
     phase: Phase,
+    /// How the load went, once it is over.
+    loaded: Option<Result<(), StartError>>,
     threads: PhantomData<Ref<Thread<S>>>,
 }
 #[derive(Clone, Copy, Debug)]
-enum Want {
+pub(crate) enum MembersWant {
+    Loaded,
     Sole(ThreadId),
     Closed,
 }
-enum Got {
+pub(crate) enum MembersGot {
+    Loaded(Result<(), StartError>),
     Sole(Sole),
     Closed(End),
 }
 impl<S: Sys> State for Members<S> {
-    type Want = Want;
-    type Got = Got;
+    type Want = MembersWant;
+    type Got = MembersGot;
     const NAME: &'static str = "the members of a process";
-    fn ready(&self, want: &Want) -> bool {
+    fn ready(&self, want: &MembersWant) -> bool {
         todo!()
     }
-    fn take(&mut self, want: &Want) -> Got {
+    fn take(&mut self, want: &MembersWant) -> MembersGot {
         todo!()
     }
 }

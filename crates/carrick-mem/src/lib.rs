@@ -4,6 +4,7 @@
 
 mod collections;
 mod frames;
+mod heap;
 mod ref_;
 mod space;
 mod stacks;

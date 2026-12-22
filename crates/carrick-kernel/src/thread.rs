@@ -13,10 +13,14 @@ pub struct ThreadId(pub u64);
 pub struct Thread<S: Sys> {
     id: ThreadId,
     word: Word<S>,
-    process: Ref<Process<S>>,
-    role: Ref<dyn ThreadRole<S>>,
+    /// The control thread has none. A [`Cx`] borrows it, so only a thread with a program has one.
+    program: Option<Program<S>>,
     /// Gone once it has been given back.
     stack: Option<KernelStack>,
+}
+struct Program<S: Sys> {
+    process: Ref<Process<S>>,
+    role: Ref<dyn ThreadRole<S>>,
 }
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -56,7 +60,7 @@ pub struct Cx<'a, S: Sys> {
     pub at: At<'a, Top>,
     pub me: Current<'a, S>,
     pub space: ActiveSpace<S>,
-    thread: &'a Thread<S>,
+    program: &'a Program<S>,
     kernel: &'static Kernel<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
@@ -65,7 +69,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         self.kernel
     }
     pub fn process(&self) -> &'a Ref<Process<S>> {
-        &self.thread.process
+        &self.program.process
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs

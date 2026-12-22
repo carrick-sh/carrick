@@ -1,11 +1,16 @@
 //! The counted pointer. Holding one means the memory is valid, so nothing can be stale.
+#![expect(clippy::disallowed_types, reason = "whoever drops a count releases, and the last one acquires")]
 use crate::{NoMemory, Sys};
+use carrick_arch::PAGE;
 use carrick_sync::{At, Drain, Errand, Keep, LayoutL, MaySleep};
+use carrick_wire::Count;
 use core::{
+    alloc::Layout,
+    cell::Cell,
     marker::PhantomData,
     ops::Deref,
-    ptr::{NonNull, null_mut},
-    sync::atomic::{AtomicPtr, AtomicUsize},
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering::*, fence},
 };
 
 /// When the last one goes, the object ends at this CPU's next drain point: first
@@ -40,7 +45,29 @@ impl<T: Pooled> Ref<T> {
         pool: &'static Pool<T>,
         v: T,
     ) -> Result<Ref<T>, NoMemory> {
-        todo!()
+        let place = (pool.common.take)(&mut at.lend())?.cast::<Inner<T>>();
+        let errand = Errand { next: Cell::new(None), run: end::<T> };
+        // SAFETY: new memory of the right size, which is ours alone.
+        unsafe { place.write(Inner { errand, count: AtomicUsize::new(1), pool: &pool.common, value: v }) };
+        pool.common.live.fetch_add(1, Relaxed);
+        (pool.common.count)(Count::ObjectMade);
+        Ok(Ref(place))
+    }
+}
+/// The object's errand: `last`, then its fields, then its memory.
+///
+/// # Safety
+/// `errand` is the first field of an `Inner<T>` whose last `Ref` has gone.
+unsafe fn end<T: Pooled>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+    let mut inner = errand.cast::<Inner<T>>();
+    // SAFETY: the caller's. Nobody else can reach it, and it isn't used after `give`.
+    unsafe {
+        let pool = inner.as_ref().pool;
+        inner.as_mut().value.last(at);
+        inner.drop_in_place();
+        pool.live.fetch_sub(1, Relaxed);
+        (pool.count)(Count::ObjectEnded);
+        (pool.give)(at, inner.cast())
     }
 }
 impl<T: ?Sized> Ref<T> {
@@ -69,7 +96,13 @@ impl<T: ?Sized> Deref for Ref<T> {
 }
 impl<T: ?Sized> Drop for Ref<T> {
     fn drop(&mut self) {
-        todo!()
+        // SAFETY: this count keeps it.
+        let inner = unsafe { self.0.as_ref() };
+        if inner.count.fetch_sub(1, Release) == 1 {
+            fence(Acquire);
+            // SAFETY: the errand is the first field, and that was the last count.
+            unsafe { (inner.pool.bury)(self.0.cast()) }
+        }
     }
 }
 // SAFETY: the object lives at one address until the last clone has gone.
@@ -102,28 +135,39 @@ pub struct Pool<T> {
 }
 /// What doesn't depend on the type, so that a `Ref<dyn Trait>` can reach it.
 struct Common {
-    /// Asks [`Sys::memory`] for more, at the latest level that may sleep.
-    grow: fn(&mut At<'_, LayoutL>) -> Result<NonNull<()>, NoMemory>,
+    /// From [`Sys::memory`]'s heap, at the latest level that may sleep.
+    take: fn(&mut At<'_, LayoutL>) -> Result<NonNull<()>, NoMemory>,
+    /// Back to it, at a drain point.
+    give: unsafe fn(&mut At<'_, Drain>, NonNull<()>),
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
     bury: unsafe fn(NonNull<Errand>),
-    free: AtomicPtr<()>,
+    count: fn(Count),
     live: AtomicUsize,
 }
 impl<T: Pooled> Pool<T> {
     /// It allocates nothing yet.
     pub const fn new<S: Sys>() -> Pool<T> {
+        const { assert!(size_of::<Inner<T>>() <= PAGE, "an object is at most a page") };
         Pool {
             common: Common {
-                grow: |at| todo!(),
+                take: |at| S::memory().heap.take(at, Layout::new::<Inner<T>>()),
+                give: |at, piece| {
+                    // SAFETY: the caller's.
+                    unsafe { S::memory().heap.give(at, piece, Layout::new::<Inner<T>>()) }
+                },
                 bury: |errand| {
                     // SAFETY: `push` doesn't sleep. The object is on no list, because it was still
                     // in use, and it stays until its errand has run.
                     unsafe { S::drain_list(|list| list.push(errand)) }
                 },
-                free: AtomicPtr::new(null_mut()),
+                count: S::count,
                 live: AtomicUsize::new(0),
             },
             holds: PhantomData,
         }
+    }
+    /// How many haven't ended. Exact only when every CPU is idle.
+    pub fn live(&self) -> usize {
+        self.common.live.load(Relaxed)
     }
 }
