@@ -242,7 +242,14 @@ fn x86_flush_storm() {
     let elf = guest();
     for (cpus, rounds) in [(4, 1000), (12, 300), (20, 150)] {
         let end = passes::<Kvm>(&elf, opts(), "x86_flush_storm", cpus, rounds);
+        let readers = cpus - (cpus / 3).max(1);
         assert!(end.out[0] > 0, "readers never read a page on {cpus} CPUs");
+        assert_eq!(
+            end.out[1],
+            u64::from(readers),
+            "only {} of {readers} readers read during the storm on {cpus} CPUs",
+            end.out[1]
+        );
     }
 }
 

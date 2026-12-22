@@ -210,6 +210,7 @@ mod imp {
     static STORM_STOP: AtomicU32 = AtomicU32::new(0);
     static WRITERS_DONE: AtomicU32 = AtomicU32::new(0);
     static READERS_READY: AtomicU32 = AtomicU32::new(0);
+    static READERS_READ: AtomicU32 = AtomicU32::new(0);
 
     /// A third of the CPUs unmap and poison pages across three spaces while the rest switch
     /// spaces, read, and idle.
@@ -249,8 +250,8 @@ mod imp {
             let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
             assert_eq!(left, 0, "initial storm read faulted");
             assert_eq!(got, 0, "initial storm read saw {got:#x}");
-            cx.shared.out[0].fetch_add(1, Relaxed);
             READERS_READY.fetch_add(1, AcqRel);
+            let mut my_reads = 0u64;
             while STORM_STOP.load(Acquire) == 0 {
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
@@ -267,7 +268,14 @@ mod imp {
                         left != 0 || (got >= floor && got >> 48 == 0),
                         "got={got:#x}, floor={floor:#x}"
                     );
-                    cx.shared.out[0].fetch_add(u64::from(left == 0), Relaxed);
+                    if left == 0 {
+                        cx.shared.out[0].fetch_add(1, Relaxed);
+                        if my_reads == 0 {
+                            cx.shared.out[1].fetch_add(1, Relaxed);
+                            READERS_READ.fetch_add(1, Release);
+                        }
+                        my_reads += 1;
+                    }
                 }
                 let next = cx.chance.below(6);
                 if next < 2 {
@@ -281,11 +289,14 @@ mod imp {
             }
             cx.record_done(cx.rounds());
         } else {
-            while READERS_READY.load(Acquire) < cx.cpus - writers {
+            let readers = cx.cpus - writers;
+            while READERS_READY.load(Acquire) < readers {
                 core::hint::spin_loop();
             }
-            while round < cx.rounds() {
-                round += 1;
+            while round < cx.rounds() || READERS_READ.load(Acquire) < readers {
+                if round < cx.rounds() {
+                    round += 1;
+                }
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
                 if cx.chance.below(4) == 0 {
