@@ -222,9 +222,12 @@ impl Machine {
     /// With the programs loaded. The guest sees the first GiB, where the interrupt controller is,
     /// and the one that starts with RAM, each where it is.
     fn new(cpus: u32) -> Machine {
-        let alone = alone();
         let rings = Arc::new(Rings::default());
-        let (hvf, facts) = Hvf::create(&config(cpus), (), rings.clone()).unwrap();
+        Self::with_bell(cpus, rings.clone(), rings)
+    }
+    fn with_bell(cpus: u32, bell: Arc<dyn Bell>, rings: Arc<Rings>) -> Machine {
+        let alone = alone();
+        let (hvf, facts) = Hvf::create(&config(cpus), (), bell).unwrap();
         let m = Machine {
             hvf: Arc::new(hvf),
             facts,
@@ -579,4 +582,128 @@ fn what_cannot_work_is_refused_at_once() {
     };
     let why = create(&huge).err();
     assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
+}
+
+#[test]
+fn odd_drop_orders_free_the_machine() {
+    let alone = alone();
+    let (hvf, _) = create(&config(1)).unwrap();
+    let hvf = Arc::new(hvf);
+    let ram = hvf.ram().clone();
+    // Bound, never run, and outlives the caller's handle to the machine.
+    let (_, mut seats) = Roster::new(config(1).cpus);
+    let entry = EntryState {
+        pc: RAM_BASE.0,
+        record: DATA,
+        registers: vec![],
+    };
+    let cpu = hvf.bind(seats.pop().unwrap(), &entry).unwrap();
+    let kick_target = hvf.clone();
+    drop(hvf);
+    drop(cpu);
+    kick_target.kick(CpuId(0));
+    drop(kick_target);
+    // RAM stays valid after the VM is destroyed.
+    let mut word = [0; 8];
+    ram.bytes(RAM_BASE, 8).unwrap().copy_to(&mut word);
+    drop(alone);
+
+    // And the old VM really is gone while `ram` is still held.
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(Program::Halt.start());
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+    drop(cpu);
+    drop(m);
+    drop(ram);
+}
+
+#[test]
+fn a_dropped_cpu_ignores_concurrent_kicks() {
+    let m = Machine::new(1);
+    let entry = m.entry(Program::Spin.start());
+    let stop = Arc::new(AtomicBool::new(false));
+    let kicker = {
+        let (hvf, stop) = (m.hvf.clone(), stop.clone());
+        thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                hvf.kick(CpuId(0));
+            }
+        })
+    };
+    for _ in 0..200 {
+        let (_, mut seats) = Roster::new(m.cpus);
+        let cpu = m.hvf.bind(seats.pop().unwrap(), &entry).unwrap();
+        drop(cpu);
+    }
+    stop.store(true, SeqCst);
+    kicker.join().unwrap();
+}
+
+#[test]
+fn a_panicking_cpu_does_not_strand_the_others() {
+    struct PanicOnZero;
+    impl Bell for PanicOnZero {
+        fn ring(&self, cpu: CpuId) {
+            if cpu == CpuId(0) {
+                panic!("doorbell boom");
+            }
+        }
+    }
+
+    let m = Machine::with_bell(2, Arc::new(PanicOnZero), Arc::new(Rings::default()));
+
+    let (roster, mut seats) = Roster::new(m.cpus);
+    let seat0 = seats.remove(0);
+    let seat1 = seats.remove(0);
+    let entry0 = m.entry(Program::Ring.start());
+    let entry1 = m.entry(Program::Spin.start());
+    let over = Arc::new(AtomicBool::new(false));
+    let (done1, rx1) = channel::<()>();
+
+    let h0 = {
+        let (vm, roster) = (m.hvf.clone(), roster.clone());
+        thread::spawn(move || {
+            run_cpu(vm, roster, seat0, &entry0, &|_, stop| {
+                panic!("unexpected stop on cpu 0: {stop:?}");
+            });
+        })
+    };
+    let h1 = {
+        let (vm, roster, over) = (m.hvf.clone(), roster.clone(), over.clone());
+        thread::spawn(move || {
+            run_cpu(vm, roster, seat1, &entry1, &|_, stop| {
+                assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+                if over.load(SeqCst) {
+                    Next::Leave
+                } else {
+                    Next::Again
+                }
+            });
+            let _ = done1.send(());
+        })
+    };
+
+    let err = h0.join().expect_err("cpu 0 should have panicked");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(msg.contains("doorbell boom"), "{msg}");
+    // Kicking the dead CPU is harmless, and CPU 1 keeps running.
+    m.hvf.kick(CpuId(0));
+    let before = m.get(DATA + 8);
+    until("cpu 1 stopped advancing after cpu 0 panicked", || {
+        m.get(DATA + 8) > before
+    });
+    over.store(true, SeqCst);
+    m.hvf.kick(CpuId(1));
+    assert_eq!(rx1.recv_timeout(STUCK), Ok(()));
+    h1.join().unwrap();
+    drop(m);
+
+    // And a fresh machine works after the panic.
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(Program::Halt.start());
+    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
 }

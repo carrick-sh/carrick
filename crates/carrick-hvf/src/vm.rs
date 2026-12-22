@@ -100,16 +100,7 @@ impl Vm {
             os_release(config);
             created
         };
-        const BUSY: hv_return_t = hv_error_t::HV_BUSY as hv_return_t;
-        const DENIED: hv_return_t = hv_error_t::HV_DENIED as hv_return_t;
-        const NO_RESOURCES: hv_return_t = hv_error_t::HV_NO_RESOURCES as hv_return_t;
-        const UNSUPPORTED: hv_return_t = hv_error_t::HV_UNSUPPORTED as hv_return_t;
-        match created {
-            BUSY | NO_RESOURCES => return Err(CreateError::Busy),
-            DENIED => return Err(CreateError::Denied),
-            UNSUPPORTED => return Err(CreateError::Absent),
-            other => check(other).map_err(CreateError::Host)?,
-        }
+        create_error(created)?;
         let vm = Vm(());
         // SAFETY: as above. It comes after the machine and before any CPU.
         let made = unsafe {
@@ -146,11 +137,24 @@ unsafe fn show(
     check(unsafe { hv_vm_map(memory.as_ptr().cast(), at.0, len as usize, may) })
 }
 
+/// Maps the hypervisor's creation errors to ours, before falling back to [`CreateError::Host`].
+fn create_error(answer: hv_return_t) -> Result<(), CreateError> {
+    const BUSY: hv_return_t = hv_error_t::HV_BUSY as hv_return_t;
+    const DENIED: hv_return_t = hv_error_t::HV_DENIED as hv_return_t;
+    const NO_RESOURCES: hv_return_t = hv_error_t::HV_NO_RESOURCES as hv_return_t;
+    const UNSUPPORTED: hv_return_t = hv_error_t::HV_UNSUPPORTED as hv_return_t;
+    match answer {
+        BUSY | NO_RESOURCES => Err(CreateError::Busy),
+        DENIED => Err(CreateError::Denied),
+        UNSUPPORTED => Err(CreateError::Absent),
+        other => check(other).map_err(CreateError::Host),
+    }
+}
 /// A number that the hypervisor knows without a machine.
 fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, CreateError> {
     let mut answer = 0;
     // SAFETY: it writes one number.
-    check(unsafe { what(&mut answer) }).map_err(CreateError::Host)?;
+    create_error(unsafe { what(&mut answer) })?;
     Ok(answer)
 }
 /// The guest reads the same counter as this process, which macOS calls Mach time.

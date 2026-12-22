@@ -183,10 +183,14 @@ pub(crate) struct Kick {
 impl Kick {
     pub(crate) fn send(&self) {
         self.wanted.store(true, SeqCst);
-        if let Some(cpu) = *self.cpu.lock().expect("a hypervisor call doesn't panic") {
-            // SAFETY: any thread may call it. If the CPU isn't in the guest, its next `hv_vcpu_run`
-            // returns at once.
-            let sent = check(unsafe { hv_vcpus_exit(&cpu, 1) });
+        let guard = self.cpu.lock().expect("a hypervisor call doesn't panic");
+        if let Some(cpu) = *guard {
+            // SAFETY: holding `guard` keeps `Drop` from calling `hv_vcpu_destroy` while
+            // `hv_vcpus_exit` runs. If the CPU isn't in the guest, its next `hv_vcpu_run` returns
+            // at once. Release the lock before asserting so a failure never poisons it.
+            let sent = unsafe { hv_vcpus_exit(&cpu, 1) };
+            drop(guard);
+            let sent = check(sent);
             debug_assert!(sent.is_ok(), "{sent:?}");
         }
     }
