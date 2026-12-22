@@ -17,7 +17,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef LEN
 #define LEN (64ul << 20)
+#endif
 #define PAGE 4096ul
 #define ROUNDS 2
 

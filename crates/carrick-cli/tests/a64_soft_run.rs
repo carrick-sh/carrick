@@ -3642,6 +3642,33 @@ fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
     );
 }
 
+/// Scratch probe, not for landing: the largest process that rewrites its
+/// memory and forks twice (#4394). Prints each size's answer.
+#[test]
+fn soft_run_forks_again_probe_4394_sizes() {
+    for mib in [256, 304, 320, 384] {
+        let size = format!("-DLEN=({mib}ul<<20)");
+        let rootfs = fixture_rootfs_with_flags(
+            "fork_rewritten_memory.c",
+            "fork_rewritten_memory",
+            &["-O2", "-fno-stack-protector", &size],
+        );
+        let started = std::time::Instant::now();
+        let (status, out, _, _, stall) = soft_run_bounded(
+            rootfs.path(),
+            "/fork_rewritten_memory",
+            std::time::Duration::from_secs(420),
+        );
+        println!(
+            "PROBE4394 {mib} MiB status={status:?} out={:?} stalled={} {:?}",
+            String::from_utf8_lossy(&out),
+            stall.is_some(),
+            started.elapsed()
+        );
+    }
+    panic!("PROBE4394 done");
+}
+
 /// #4394: a 64 MiB process forks, rewrites its memory and forks again, so
 /// the second fork needs a kernel record for every page. AArch64's heap grows
 /// for them; x86's could not (`x86_kvm_run.rs` has the same program).
