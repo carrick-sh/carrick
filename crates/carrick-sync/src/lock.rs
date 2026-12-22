@@ -53,7 +53,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
         let mut inner = at.take::<L>();
-        let r = shut::<H, L, P, R>(&self.raw, || {
+        let r = shut::<H, P, R>(&self.raw, || {
             // SAFETY: we hold `raw`.
             self.value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -77,8 +77,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, L, P, R>(&first.raw, || {
-            shut::<L, L, P, R>(&second.raw, || {
+        let r = shut::<H, P, R>(&first.raw, || {
+            shut::<L, P, R>(&second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -99,7 +99,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {

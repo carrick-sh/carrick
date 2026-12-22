@@ -24,11 +24,13 @@ scenarios! {
     gate_dropped_after_the_grant = gate_dropped_after_the_grant(), None;
     object_moves_between_gates = moves_between_gates(), None;
     object_timer = timer(), None;
+    object_timer_set_again_as_it_fires = timer_set_again(), None;
     clock_says_what_is_next = clock_says_what_is_next(), None;
     objects_in_a_row = in_a_row(), None;
     object_before_idle = before_idle(), None;
     object_on_three_cpus = on_three_cpus(), Some(4);
     object_idle_check = idle_check(), None;
+    object_checked_at_any_moment = checked_at_any_moment(), None;
 }
 stops! {
     gate_dropped_with_an_object_enrolled = gate_dropped(),
@@ -349,6 +351,65 @@ fn timer<const ONE: bool>() {
     assert_eq!(log.calls(), early + 1, "O1: the second timer");
 }
 
+/// As a personality would write a timer: what it is set to is under a lock of its own.
+struct Timer<const ONE: bool> {
+    node: Node<Clock, TimerL, Loom<ONE>>,
+    set: Locked<Setting, MembersL, Loom<ONE>>,
+    /// The hardware's.
+    now: AtomicU32,
+}
+#[derive(Default)]
+struct Setting {
+    when: Option<u32>,
+    fired: std::vec::Vec<u32>,
+}
+impl Law for Setting {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<const ONE: bool> Observer<Clock> for Timer<ONE> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
+        this.set.with(at, |s, _| {
+            let now = this.now.load(SeqCst);
+            if s.when.is_some_and(|w| now >= w) || wrong!(TrustsALateCall) {
+                s.fired.extend(s.when.take())
+            }
+        })
+    }
+}
+/// It is set to 9 just as it fires for 5. The call for 5 may come after that, though the withdraw
+/// returned nothing.
+fn timer_set_again<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let timer = Ref::new(Timer::<ONE> {
+        node: Node::new(),
+        set: Locked::new(Setting::default()),
+        now: AtomicU32::new(0),
+    });
+    let set = |when| {
+        timer.set.with(&mut top(), |s, at| {
+            let _ = w.clock(0).withdraw(at, &timer.node);
+            s.when = Some(when);
+            let when = Instant(when as u64);
+            w.clock(0).enrol(at, &timer, |t: &Timer<ONE>| &t.node, when)
+        })
+    };
+    let time = |timer: &Timer<ONE>, w: &World<ONE>, now| {
+        timer.now.store(now, SeqCst);
+        w.clock(0).tick(&mut top(), Instant(now as u64));
+        drain()
+    };
+    set(5);
+    let t = go!([w, timer] time(&timer, &w, 5));
+    set(9);
+    join(t);
+    let early = timer.set.with(&mut top(), |s, _| s.fired.clone());
+    assert!(early.is_empty() || early == [5], "it fired at 5 for 9");
+    time(&timer, &w, 9);
+    let last = timer.set.with(&mut top(), |s, _| s.fired.pop());
+    assert_eq!(last, Some(9));
+}
+
 /// The alarm is set for the earliest deadline that is left, not for the oldest wait.
 fn clock_says_what_is_next<const ONE: bool>() {
     let w = World::<ONE>::new();
@@ -505,6 +566,23 @@ struct Blind<const ONE: bool> {
 impl<const ONE: bool> Observer<Peeks> for Blind<ONE> {
     type Ref = Ref<Self>;
     fn granted(_: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {}
+}
+/// Asking is safe while another CPU grants it, though the answer may be old by then.
+fn checked_at_any_moment<const ONE: bool>() {
+    let bag = gate(Tokens(0));
+    let (taker, log) = Taker::<ONE>::new(&bag, 1);
+    Taker::enrol(&taker, &mut top());
+    let t = go!([bag] add(&bag));
+    let mut out = std::string::String::new();
+    let waits = bag.check(&mut top(), &taker.node, &mut out);
+    let said = match waits {
+        Waits::Rightly => "tokens (1)",
+        Waits::Overlooked => "nothing: it was granted, and it never ran",
+        Waits::No => "",
+    };
+    assert_eq!(out, said);
+    join(t);
+    assert_eq!(log.calls(), 1);
 }
 /// O8, and what the idle check says of each stage.
 fn idle_check<const ONE: bool>() {

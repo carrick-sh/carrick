@@ -74,8 +74,10 @@ enum Stage<T: State> {
 struct Count<T: State> {
     owner: NonNull<()>,
     /// Hands over the result, if there is one, and gives the count back.
-    spend: unsafe fn(NonNull<()>, Option<(T::Got, &mut At<'_, Drain>)>),
+    spend: unsafe fn(NonNull<()>, Option<Granted<'_, '_, T>>),
 }
+/// A result, and where [`Observer::granted`] runs.
+type Granted<'a, 'c, T> = (<T as State>::Got, &'a mut At<'c, Drain>);
 // SAFETY: a `Keep` is `Send`, and this is one.
 unsafe impl<T: State> Send for Count<T> {}
 impl<T: State> Count<T> {
@@ -96,7 +98,7 @@ impl<T: State> Count<T> {
         }
     }
     /// Its last count may take the owner away, and the node with it.
-    fn spend(self, granted: Option<(T::Got, &mut At<'_, Drain>)>) {
+    fn spend(self, granted: Option<Granted<'_, '_, T>>) {
         // SAFETY: a count is made once, and this takes it.
         unsafe { (self.spend)(self.owner, granted) }
     }

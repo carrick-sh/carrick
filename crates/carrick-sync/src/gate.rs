@@ -480,6 +480,10 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
     /// been called yet, the result comes back here instead. One step decides which of the two gets
     /// it.
+    ///
+    /// After a `None`, one last `granted` may still be on its way on another CPU, even once the node
+    /// has been enrolled again. So an object that enrols again must be able to tell which wait a
+    /// call belongs to: by its `Got`, or, for a timer, by looking at the time.
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }

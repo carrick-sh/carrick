@@ -19,7 +19,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
-    time::Instant,
+    time::{Duration, Instant},
     vec::Vec,
 };
 
@@ -48,7 +48,6 @@ fn last_words(name: &str) -> Option<&'static str> {
 fn child() {
     let Ok(what) = env::var("MODEL") else { return };
     let v: Vec<&str> = what.split(':').collect();
-    let f = scenario(v[0]).1[(v[1] == "one") as usize];
     let mistake = Mistake::ALL.iter().find(|m| format!("{m:?}") == v[2]);
     assert!(mistake.is_some() || v[2] == "-", "no mistake {}", v[2]);
     mistake::plant(mistake.copied());
@@ -65,6 +64,16 @@ fn child() {
         }
         process::exit(9)
     }));
+    if v[0] == "storm" {
+        let time = Duration::from_secs(1);
+        let r = match v[1] {
+            "one" => storm::storm::<true>(time, 1),
+            _ => storm::storm::<false>(time, 1),
+        };
+        r.unwrap_or_else(|e| panic!("{e}"));
+        return println!("\nORDERS 1");
+    }
+    let f = scenario(v[0]).1[(v[1] == "one") as usize];
     let orders = Arc::new(AtomicU32::new(0));
     let count = orders.clone();
     let mut b = loom::model::Builder::new();
@@ -222,6 +231,21 @@ planted! {
     ObjectChecksThenEnrols: object_enrols_as_it_becomes_ready;
     ClearsAfterGranted: object_enrols_again_from_granted;
     DrainsOnce: object_before_idle;
+    TrustsALateCall: object_timer_set_again_as_it_fires;
+}
+/// One for each way in which the storm can fail: a check inside this crate, the count of the tokens,
+/// and the count of the objects.
+#[test]
+fn the_storm_can_fail() {
+    for (mistake, why) in [
+        ("ParkStores", "I"),
+        ("ResultDropped", "I4: tokens"),
+        ("CountNeverGivenBack", "O2: readers"),
+    ] {
+        let said = explore("storm", false, mistake, None).expect_err("it didn't fail");
+        assert!(said.starts_with(why), "{mistake}: {said}");
+        println!("CAUGHT {mistake} by the storm: {said}");
+    }
 }
 #[test]
 fn every_mistake_is_looked_for() {

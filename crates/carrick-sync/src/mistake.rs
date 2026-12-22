@@ -128,6 +128,8 @@ mod for_tests {
         ClearsAfterGranted,
         /// One round of the drain list, without what the errands added.
         DrainsOnce,
+        /// Not in this crate: a timer that was set again takes a late call for the new time.
+        TrustsALateCall,
     }
 
     // Set before a model starts, or a storm. Each has a process to itself.

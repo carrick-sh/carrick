@@ -2,16 +2,20 @@
 //!
 //! Everything is generic over a [`Platform`], so the model checker, hosted tests and the kernel
 //! run the same source. The README says what must hold, and how that is checked.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![deny(clippy::todo)]
 
+/// The storm calls this crate by its name.
 #[cfg(test)]
-extern crate std;
+extern crate self as carrick_sync;
 
 #[macro_use]
 mod mistake;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+#[path = "../tests/storm/run.rs"]
+mod storm;
 
 mod drain;
 mod gate;
