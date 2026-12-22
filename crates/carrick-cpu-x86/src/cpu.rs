@@ -182,6 +182,22 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // instead of faulting recursively while writing the crash record.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
+    let cpu = &CPUS[id as usize];
+    if id == 0 {
+        segments::init_gates();
+        READY.store(true, Release);
+    }
+    while !READY.load(Acquire) {
+        core::hint::spin_loop();
+    }
+    segments::load(id as usize, &cpu.tss);
+    // SAFETY: no kernel code uses GS for anything else. XCR0 gets the three parts that `Extra` has.
+    unsafe {
+        asm!("wrgsbase {}", in(reg) cpu);
+        asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
+    }
+    // Check boot limits after `segments::load` and `wrgsbase` so a failing assert writes a crash
+    // record via `here()` instead of resetting silently.
     assert!(
         record
             .ram_base
@@ -200,20 +216,6 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         record.cpus <= MAX_CPUS as u32,
         "more CPUs than static slots"
     );
-    let cpu = &CPUS[id as usize];
-    if id == 0 {
-        segments::init_gates();
-        READY.store(true, Release);
-    }
-    while !READY.load(Acquire) {
-        core::hint::spin_loop();
-    }
-    segments::load(id as usize, &cpu.tss);
-    // SAFETY: no kernel code uses GS for anything else. XCR0 gets the three parts that `Extra` has.
-    unsafe {
-        asm!("wrgsbase {}", in(reg) cpu);
-        asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
-    }
     spaces::init(record);
     interrupts::init();
     unmask();
@@ -238,12 +240,9 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         return interrupts::on_interrupt(frame.cause);
     }
     let address = fault_address();
-    // Only instructions in the recovery table may fault: a `#PF` inside the canonical user half
-    // (including the unmapped guard page `[UserVa::END, 1 << 47)`), or a `#GP` from crossing the
-    // canonical boundary.
-    if (frame.cause == trap::PAGE_FAULT && address < USER_HALF_END)
-        || frame.cause == trap::GENERAL_PROTECTION
-    {
+    // Only instructions in the recovery table touching the canonical user half (including the
+    // unmapped guard page `[UserVa::END, 1 << 47)`) may fault.
+    if frame.cause == trap::PAGE_FAULT && address < USER_HALF_END {
         let (start, end) = (&raw const recovery, &raw const recovery_end);
         let len = (end as usize - start as usize) / size_of::<[u64; 2]>();
         // SAFETY: the assembler wrote the table, and nothing changes it.
@@ -347,7 +346,7 @@ unsafe impl Arch for X86 {
         // Only selectors ring 3 keeps across `iretq` on our GDT: USER_DATA (0x28..=0x2b) or readable
         // USER_CODE (0x30..=0x33). Null selectors (`0..=3`, which `iretq` clears to 0 anyway) and
         // anything else become 0 so a forged `Extra` can never fault in ring 0 or hand out a kernel
-        // selector (Intel SDM Vol. 3A §6.12.1; AMD64 APM Vol. 2).
+        // selector (Intel SDM Vol. 2A `IRET/IRETD/IRETQ`; AMD64 APM Vol. 2).
         const USER_DATA_BASE: u16 = USER_DATA as u16 & !3;
         const USER_CODE_BASE: u16 = USER_CODE as u16 & !3;
         let safe_sel = |sel: u16| match sel & !3 {

@@ -56,11 +56,21 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let stopped = loop {
             match A::enter_user(&mut regs) {
                 Trap::Pending => {
+                    assert!(
+                        programs::kernel_is_kept_out(),
+                        "round {rounds}: kernel flags dirty after interrupt"
+                    );
                     saw_pending = true;
                     A::cpu().pending.swap(0, SeqCst);
                     inside |= regs.pc() != CODE;
                 }
-                other => break other,
+                other => {
+                    assert!(
+                        programs::kernel_is_kept_out(),
+                        "round {rounds}: kernel flags dirty after exit"
+                    );
+                    break other;
+                }
             }
         };
         if rounds == 0 || !saw_pending {

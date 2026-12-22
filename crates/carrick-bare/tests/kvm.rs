@@ -235,7 +235,8 @@ fn x86_step_over_syscall() {
 fn x86_flush_storm() {
     let elf = guest();
     for (cpus, rounds) in [(4, 1000), (12, 300), (20, 150)] {
-        passes::<Kvm>(&elf, opts(), "x86_flush_storm", cpus, rounds);
+        let end = passes::<Kvm>(&elf, opts(), "x86_flush_storm", cpus, rounds);
+        assert!(end.out[0] > 0, "readers never read a page on {cpus} CPUs");
     }
 }
 
@@ -323,6 +324,10 @@ fn a_parked_cpu_is_flushed() {
         .unwrap_or(500);
     let end = run_pinned("a_parked_cpu_is_flushed", rounds, true);
     if end.platform[0] & carrick_wire::x86::FLUSHES_PARKED == 0 {
+        assert!(
+            env::var("CARRICK_ALLOW_NO_FLUSHES_PARKED").as_deref() == Ok("1"),
+            "a_parked_cpu_is_flushed: host does not advertise FLUSHES_PARKED (set CARRICK_ALLOW_NO_FLUSHES_PARKED=1 to allow skipping)"
+        );
         assert_eq!(end.halt, HaltCode::DONE, "{end}");
         assert!(end.words.is_empty(), "{end}");
         assert!(end.crashes.is_empty(), "{end}");
@@ -352,6 +357,10 @@ fn control_parked_cpu_not_flushed() {
         .unwrap_or(500);
     let end = run_pinned("control_parked_cpu_not_flushed", rounds, true);
     if end.platform[0] & carrick_wire::x86::FLUSHES_PARKED == 0 {
+        assert!(
+            env::var("CARRICK_ALLOW_NO_FLUSHES_PARKED").as_deref() == Ok("1"),
+            "control_parked_cpu_not_flushed: host does not advertise FLUSHES_PARKED (set CARRICK_ALLOW_NO_FLUSHES_PARKED=1 to allow skipping)"
+        );
         assert_eq!(end.halt, HaltCode::DONE, "{end}");
         assert!(end.words.is_empty(), "{end}");
         assert!(end.crashes.is_empty(), "{end}");
