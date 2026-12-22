@@ -147,7 +147,7 @@ pub trait Bell: Send + Sync { fn ring(&self, cpu: CpuId); }  // on that CPU's th
 pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platform: [u64; 4] }
 ```
 
-`bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac `bind` also asks for a time-constraint thread, because alarms came 0.3 ms late without it and 0.03 ms with it. `platform` carries the interrupt controller's addresses to the CPU leaf.
+`bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac, CPU threads stay on the default scheduling policy (ruling on #4419): on a busy M4 with ten other threads keeping all ten cores busy (#4400 run `697140df47`), always-on time-constraint threads made another program's 1 ms sleep end 3.66–3.70 ms late at the median (20.8–22.1 ms p99), while default threads ended 0.5 ms late. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 

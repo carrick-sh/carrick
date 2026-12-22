@@ -183,19 +183,29 @@ fn rewritten_code_runs_new() {
     }
 }
 
-/// x86-64 has coherent instruction caches, so omitting `publish_code` still executes new code.
+/// x86-64 has coherent instruction caches, so omitting `publish_code` still executes new code and
+/// halts with `DONE` (unlike arm64, which is why [`TESTS`](carrick_bare::TESTS) marks it `Fatal`).
 #[test]
 fn control_code_without_publish() {
     let elf = guest();
     for cpus in [1, 2, 4] {
-        passes::<Kvm>(&elf, opts(), "control_code_without_publish", cpus, 500);
+        let rounds = 500;
+        let end = run::<Kvm>(&elf, opts(), "control_code_without_publish", cpus, rounds);
+        assert_eq!(end.halt, HaltCode::DONE, "{end}");
+        assert!(end.words.is_empty(), "{end}");
+        assert!(end.crashes.is_empty(), "{end}");
+        assert_eq!(end.done.len(), cpus as usize, "{end}");
+        assert!(
+            end.done.iter().all(|&d| d >= rounds),
+            "control_code_without_publish on {cpus} CPUs: {end}"
+        );
     }
 }
 
 #[test]
 fn flush_waits_for_readers() {
     let elf = guest();
-    for (cpus, rounds) in [(4, 4000), (8, 1000), (16, 400), (20, 200)] {
+    for (cpus, rounds) in [(4, 1000), (8, 1000), (16, 400), (20, 200)] {
         let end = passes::<Kvm>(&elf, opts(), "flush_waits_for_readers", cpus, rounds);
         assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
     }

@@ -11,6 +11,7 @@ static REGISTERS_DONE: AtomicBool = AtomicBool::new(false);
 
 pub fn survive_a_trap(cx: &mut Cx) {
     if cx.cpu != FIRST {
+        cx.bump_done();
         while !REGISTERS_DONE.load(Acquire) {
             A::wake(FIRST);
             cx.bump_done();

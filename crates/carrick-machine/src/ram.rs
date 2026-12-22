@@ -73,9 +73,16 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip as usize), len as usize) })
     }
-    /// Call it after every write, because a soft CPU may have translated what was there. Hardware
-    /// has nothing to be told; the soft engine (1.7) adds who is.
-    pub fn wrote(&self, _at: Gpa, _len: u64) {}
+    /// Call it after every write. The soft engine (1.7) learns what changed.
+    pub fn wrote(&self, at: Gpa, len: u64) {
+        debug_assert!(
+            self.bytes(at, len).is_ok(),
+            "wrote({at:?}, {len}) outside RAM ({:?}..+{})",
+            self.base,
+            self.len
+        );
+        let _ = (at, len);
+    }
 }
 impl Drop for GuestRam {
     fn drop(&mut self) {

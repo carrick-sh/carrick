@@ -1,5 +1,5 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{Shared, TESTS};
+use crate::{CountRule, Shared, TESTS, TestRule};
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster, Stop,
     VmConfig, run_cpu,
@@ -120,9 +120,16 @@ pub fn passes_with<B: Backend>(
     end
 }
 
-/// Asserts that `end` finished cleanly with no message, no crash record, and at least `rounds`
-/// rounds completed.
+/// Asserts that `end` finished cleanly with no message, no crash record, and satisfied the test's
+/// [`crate::TestSpec`] rule in [`TESTS`].
 pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
+    let spec = TESTS
+        .iter()
+        .find(|spec| spec.name == test)
+        .unwrap_or_else(|| panic!("unknown test {test:?}"));
+    let TestRule::Done(rule) = spec.rule else {
+        panic!("{test} expects FATAL; call run instead of passes");
+    };
     assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end}");
     assert!(
         end.words.is_empty(),
@@ -138,53 +145,34 @@ pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
         "{test} on {cpus} CPUs returned {} done counts: {end}",
         end.done.len()
     );
-    match test {
-        "kernel_switch_keeps_registers" => {
+    for (cpu, &count) in end.done.iter().enumerate() {
+        assert!(
+            count > 0,
+            "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
+        );
+    }
+    match rule {
+        CountRule::EachCpu => {
             for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
-            }
-            let total: u64 = end.done.iter().copied().map(u64::from).sum();
-            assert!(
-                total >= u64::from(rounds),
-                "{test} on {cpus} CPUs finished only {total} of {rounds} rounds: {end}"
-            );
-        }
-        // In the two wake tests, CPU 0 can finish before a helper sends its first wake, though
-        // every CPU still passed the guest's start and finish barriers (#4415 third review).
-        "wake_reaches_the_target" | "idle_never_misses_a_wake" => {
-            assert!(
-                end.done[0] >= rounds,
-                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
-                end.done[0]
-            );
-        }
-        "user_registers_survive_a_trap" => {
-            for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
-            }
-            assert!(
-                end.done[0] >= rounds,
-                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
-                end.done[0]
-            );
-        }
-        _ => {
-            for (cpu, &count) in end.done.iter().enumerate() {
-                assert!(
-                    count > 0,
-                    "{test} on {cpus} CPUs: cpu {cpu} never ran: {end}"
-                );
                 assert!(
                     count >= rounds,
                     "{test} on {cpus} CPUs: cpu {cpu} finished only {count} of {rounds} rounds: {end}"
                 );
             }
+        }
+        CountRule::FirstCpu => {
+            assert!(
+                end.done[0] >= rounds,
+                "{test} on {cpus} CPUs: cpu 0 finished only {} of {rounds} rounds: {end}",
+                end.done[0]
+            );
+        }
+        CountRule::TotalInOut0 => {
+            assert!(
+                end.out[0] >= u64::from(rounds),
+                "{test} on {cpus} CPUs finished only {} of {rounds} rounds: {end}",
+                end.out[0]
+            );
         }
     }
 }
@@ -267,7 +255,7 @@ fn run_inner<B: Backend>(
     join_wait: Duration,
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
-    let number = TESTS.iter().position(|name| *name == test);
+    let number = TESTS.iter().position(|spec| spec.name == test);
     let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
     let kernel = KernelFile::parse(kernel, B::ELF_MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
@@ -443,6 +431,14 @@ fn run_inner<B: Backend>(
         .collect();
     if !stuck.is_empty() {
         let failed = roster.failure();
+        if roster.is_panicked() {
+            panic!(
+                "{test} on {} CPUs: timed out after {join_wait:?} waiting for [{}] to stop after kick; CPU panicked while running: {failed:?}; last state per CPU: [{}]; panicked={panicked:?}, {details}",
+                cpus.get(),
+                stuck.join(", "),
+                states(),
+            );
+        }
         panic!(
             "{test} on {} CPUs: timed out after {join_wait:?} waiting for [{}] to stop after kick; last state per CPU: [{}]; panicked={panicked:?}, bind_failure={failed:?}, {details}",
             cpus.get(),
@@ -594,18 +590,20 @@ mod tests {
     struct StuckVm {
         ram: Arc<GuestRam>,
         release: Arc<AtomicBool>,
+        panic_on: Option<CpuId>,
     }
     struct StuckCpu {
         seat: Seated,
         release: Arc<AtomicBool>,
+        panic_on: Option<CpuId>,
     }
     impl Backend for StuckVm {
         type Cpu = StuckCpu;
-        type Options = Arc<AtomicBool>;
+        type Options = (Arc<AtomicBool>, Option<CpuId>);
         const ELF_MACHINE: u32 = MACHINE as u32;
         fn create(
             cfg: &VmConfig,
-            release: Self::Options,
+            (release, panic_on): Self::Options,
             _: Arc<dyn Bell>,
         ) -> Result<(Self, HostFacts), CreateError> {
             let ram = Arc::new(GuestRam::new(carrick_machine::RAM_BASE, cfg.ram)?);
@@ -616,7 +614,14 @@ mod tests {
                 images_len: 0,
                 platform: [0; 4],
             };
-            Ok((StuckVm { ram, release }, facts))
+            Ok((
+                StuckVm {
+                    ram,
+                    release,
+                    panic_on,
+                },
+                facts,
+            ))
         }
         fn ram(&self) -> &Arc<GuestRam> {
             &self.ram
@@ -628,6 +633,7 @@ mod tests {
             Ok(StuckCpu {
                 seat: seat.sit(),
                 release: self.release.clone(),
+                panic_on: self.panic_on,
             })
         }
         fn interrupt(&self, _: CpuId) {}
@@ -638,7 +644,10 @@ mod tests {
             &self.seat
         }
         fn run(&mut self, _: &Sealed) -> Stop {
-            if self.seat.id() == CpuId(0) {
+            if self.panic_on == Some(self.seat.id()) {
+                panic!("boom inside cpu {}", self.seat.id().0);
+            }
+            if self.panic_on.is_none() && self.seat.id() == CpuId(0) {
                 Stop::Halted(HaltCode::DONE)
             } else {
                 while !self.release.load(SeqCst) {
@@ -707,8 +716,8 @@ mod tests {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<StuckVm>(
                 &elf,
-                release.clone(),
-                TESTS[0],
+                (release.clone(), None),
+                TESTS[0].name,
                 2,
                 1,
                 Arc::new(|_| {}),
@@ -721,5 +730,29 @@ mod tests {
         assert!(msg.contains("cpu 1"), "{msg}");
         assert!(msg.contains("timed out"), "{msg}");
         assert!(!msg.contains("halt 1"), "{msg}");
+    }
+
+    #[test]
+    fn a_panicking_cpu_with_a_stuck_peer_names_the_panicked_cpu() {
+        let release = Arc::new(AtomicBool::new(false));
+        let elf = tiny_elf();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_inner::<StuckVm>(
+                &elf,
+                (release.clone(), Some(CpuId(1))),
+                TESTS[0].name,
+                2,
+                1,
+                Arc::new(|_| {}),
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+            )
+        }));
+        release.store(true, SeqCst);
+        let msg = panic_message(res.expect_err("expected panic timeout"));
+        assert!(msg.contains("CPU panicked while running"), "{msg}");
+        assert!(msg.contains("CpuId(1)"), "{msg}");
+        assert!(msg.contains("cpu 0"), "{msg}");
+        assert!(!msg.contains("bind_failure"), "{msg}");
     }
 }

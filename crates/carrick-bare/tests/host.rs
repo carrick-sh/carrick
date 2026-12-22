@@ -52,8 +52,7 @@ enum Action {
     DoneBeforePeerFatal,
     DoneWithWords,
     DoneWithCrash,
-    DoneShortRounds,
-    DonePeerZero,
+    DoneCounts { done: [u32; 2], out0: u64 },
     PeerPanics,
 }
 
@@ -293,24 +292,11 @@ impl Cpu for FakeCpu {
                     Stop::Kicked
                 }
             }
-            Action::DoneShortRounds => {
+            Action::DoneCounts { done, out0 } => {
                 if id == CpuId(0) {
-                    shared.done[0].store(1, Release);
-                    while shared.done[1].load(Acquire) == 0 {
-                        std::thread::yield_now();
-                    }
-                    Stop::Halted(HaltCode::DONE)
-                } else {
-                    shared.done[id.0 as usize].store(1, Release);
-                    while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
-                        std::thread::yield_now();
-                    }
-                    Stop::Kicked
-                }
-            }
-            Action::DonePeerZero => {
-                if id == CpuId(0) {
-                    shared.done[0].store(1, Release);
+                    shared.out[0].store(out0, Relaxed);
+                    shared.done[0].store(done[0], Release);
+                    shared.done[1].store(done[1], Release);
                     Stop::Halted(HaltCode::DONE)
                 } else {
                     while !self.vm.kicked[id.0 as usize].swap(false, SeqCst) {
@@ -435,7 +421,7 @@ fn passes_reads_output_and_rings_on_two_cpus() {
     let end = passes::<FakeVm>(
         &elf,
         (script(Action::PassAfterKickAndRing, None), None),
-        TESTS[1],
+        TESTS[1].name,
         2,
         42,
     );
@@ -451,7 +437,7 @@ fn failure_reports_guest_words_and_crash_record() {
     let end = run::<FakeVm>(
         &elf,
         (script(Action::FailWithWordsAndCrash, None), None),
-        TESTS[0],
+        TESTS[0].name,
         2,
         1,
     );
@@ -467,7 +453,7 @@ fn failure_reports_guest_words_and_crash_record() {
         passes::<FakeVm>(
             &elf,
             (script(Action::FailWithWordsAndCrash, None), None),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
         );
@@ -485,7 +471,7 @@ fn broken_peer_is_not_hidden_by_halt() {
         let _ = run::<FakeVm>(
             &elf,
             (script(Action::DoneWhilePeerBreaks, Some(barrier)), None),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
         );
@@ -500,7 +486,7 @@ fn failed_bind_is_reported() {
         let _ = run::<FakeVm>(
             &elf,
             (script(Action::PassAfterKickAndRing, None), Some(CpuId(1))),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
         );
@@ -514,7 +500,7 @@ fn later_fatal_halt_is_not_hidden_by_done() {
     let end = run::<FakeVm>(
         &elf,
         (script(Action::DoneBeforePeerFatal, None), None),
-        TESTS[0],
+        TESTS[0].name,
         2,
         1,
     );
@@ -527,7 +513,7 @@ fn later_fatal_halt_is_not_hidden_by_done() {
         passes::<FakeVm>(
             &elf,
             (script(Action::DoneBeforePeerFatal, None), None),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
         );
@@ -537,41 +523,83 @@ fn later_fatal_halt_is_not_hidden_by_done() {
 }
 
 #[test]
-fn passes_refuses_words_crashes_short_rounds_or_silent_peer() {
+fn passes_enforces_every_test_rule() {
     let elf = fake_kernel_elf();
-    for (action, test, rounds, needle) in [
-        (Action::DoneWithWords, TESTS[0], 1, "stray guest warning"),
-        (Action::DoneWithCrash, TESTS[0], 1, "silent crash"),
-        (
-            Action::DoneShortRounds,
-            TESTS[2],
-            2,
-            "cpu 0 finished only 1 of 2 rounds",
-        ),
-        (Action::DonePeerZero, TESTS[0], 1, "cpu 1 never ran"),
-        (Action::DonePeerZero, TESTS[2], 1, "cpu 1 never ran"),
-        (Action::DonePeerZero, TESTS[1], 1, "cpu 1 never ran"),
-    ] {
+    let fail = |action, test, rounds, needle| {
         let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
             passes::<FakeVm>(&elf, (script(action, None), None), test, 2, rounds);
         })));
-        assert!(msg.contains(needle), "{msg}");
-    }
-    // The two wake tests allow a helper to finish with 0 wakes sent when CPU 0 completes first.
-    for wake in ["wake_reaches_the_target", "idle_never_misses_a_wake"] {
-        let end = passes::<FakeVm>(&elf, (script(Action::DonePeerZero, None), None), wake, 2, 1);
-        assert_eq!(end.done, [1, 0]);
-    }
-    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
-        passes::<FakeVm>(
-            &elf,
-            (script(Action::PassAfterKickAndRing, None), None),
-            TESTS[0],
+        assert!(msg.contains(needle), "{test}: {msg}");
+    };
+    let counts = |done, out0| Action::DoneCounts { done, out0 };
+
+    fail(
+        Action::DoneWithWords,
+        TESTS[0].name,
+        1,
+        "stray guest warning",
+    );
+    fail(Action::DoneWithCrash, TESTS[0].name, 1, "silent crash");
+    fail(
+        Action::PassAfterKickAndRing,
+        TESTS[0].name,
+        0,
+        "rounds must be at least 1",
+    );
+    fail(counts([1, 1], 1), "no_such_test", 1, "unknown test");
+
+    // CountRule::EachCpu: every CPU must report > 0 and >= rounds.
+    let each = "copy_stops_at_a_hole";
+    fail(
+        counts([1, 2], 0),
+        each,
+        2,
+        "cpu 0 finished only 1 of 2 rounds",
+    );
+    fail(
+        counts([2, 1], 0),
+        each,
+        2,
+        "cpu 1 finished only 1 of 2 rounds",
+    );
+    fail(counts([2, 0], 0), each, 2, "cpu 1 never ran");
+    let end = passes::<FakeVm>(&elf, (script(counts([2, 2], 0), None), None), each, 2, 2);
+    assert_eq!(end.done, [2, 2]);
+
+    // CountRule::FirstCpu: CPU 0 must reach rounds, and every helper must report > 0.
+    for first in [
+        "user_registers_survive_a_trap",
+        "wake_reaches_the_target",
+        "idle_never_misses_a_wake",
+    ] {
+        fail(
+            counts([1, 1], 0),
+            first,
             2,
-            0,
+            "cpu 0 finished only 1 of 2 rounds",
         );
-    })));
-    assert!(msg.contains("rounds must be at least 1"), "{msg}");
+        fail(counts([2, 0], 0), first, 2, "cpu 1 never ran");
+        let end = passes::<FakeVm>(&elf, (script(counts([2, 1], 0), None), None), first, 2, 2);
+        assert_eq!(end.done, [2, 1]);
+    }
+
+    // CountRule::TotalInOut0: out[0] must reach rounds (not sum(done)), and every CPU > 0.
+    let total = "kernel_switch_keeps_registers";
+    fail(counts([2, 2], 1), total, 2, "finished only 1 of 2 rounds");
+    fail(counts([1, 0], 5), total, 5, "cpu 1 never ran");
+    let end = passes::<FakeVm>(&elf, (script(counts([1, 1], 5), None), None), total, 2, 5);
+    assert_eq!(end.done, [1, 1]);
+    assert_eq!(end.out[0], 5);
+
+    // TestRule::Fatal: passes refuses tests that are meant to halt with FATAL.
+    for fatal in [
+        "stack_overflow_is_caught",
+        "null_write_before_any_space_faults",
+        "control_flush_without_flush",
+        "control_code_without_publish",
+    ] {
+        fail(counts([1, 1], 1), fatal, 1, "expects FATAL");
+    }
 }
 
 #[test]
@@ -582,7 +610,7 @@ fn a_panicking_cpu_thread_is_reported_at_once() {
         let _ = run::<FakeVm>(
             &elf,
             (script(Action::PeerPanics, None), None),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
         );
@@ -603,7 +631,7 @@ fn before_bind_runs_on_each_cpu_thread_before_bind() {
     let end = passes_with::<FakeVm>(
         &elf,
         (run_script.clone(), None),
-        TESTS[1],
+        TESTS[1].name,
         2,
         42,
         move |id| {
@@ -639,7 +667,7 @@ fn panic_in_before_bind_aborts_peers_at_once() {
         let _ = run_with::<FakeVm>(
             &elf,
             (script(Action::PassAfterKickAndRing, None), None),
-            TESTS[0],
+            TESTS[0].name,
             2,
             1,
             |id| {

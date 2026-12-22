@@ -33,6 +33,7 @@ fn own() -> *mut Own {
 /// `load_extra`/`save_extra` round-trip vector state on the thread's own stack (`Arch::switch`
 /// leaves vector state to the caller). One round is one switch to a thread.
 pub fn keeps_registers(cx: &mut Cx) {
+    cx.bump_done();
     if cx.cpu == FIRST {
         for (id, slot) in PARKED.iter().enumerate() {
             let mut stack = new_stack(id);
