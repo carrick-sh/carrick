@@ -1,0 +1,10 @@
+[package]
+name = "carrick-cpu-model"
+description = "The CPU that every x86-64 guest sees, whatever the host has"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

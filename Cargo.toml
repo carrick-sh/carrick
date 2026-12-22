@@ -10,7 +10,9 @@ publish = false
 
 [workspace.dependencies]
 carrick-arch = { path = "crates/carrick-arch" }
+carrick-cpu-model = { path = "crates/carrick-cpu-model" }
 carrick-kernel = { path = "crates/carrick-kernel" }
+carrick-kvm = { path = "crates/carrick-kvm" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
