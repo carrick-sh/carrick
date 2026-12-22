@@ -2,7 +2,7 @@
 
 For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided. The speed target and three more rules followed the same day. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-The signatures of 4.1 to 4.8 compile, in `crates/`. The bare machine, both CPU layers and the wait primitive are built, and the last of them are in review. Lines marked *slice 1* below are decided and not in the code yet. Their signatures were compiled against stubs: hosted, and for both bare targets with the real CPU layers. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+The signatures of 4.1 to 4.8 compile, in `crates/`. The bare machine and both CPU layers are built and have landed. The wait primitive is in review (#4418). Lines marked *slice 1* below are decided and not in the code yet. Their signatures were compiled against stubs: hosted, and for both bare targets with the real CPU layers. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
@@ -64,7 +64,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernel | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
-| `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | machine, cpu-model |
+| `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
 
 Other imports: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
@@ -117,7 +117,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Numbers that wrap unnoticed** | Overflow checks stay on in the product, kernel included. So a wrap stops with its line. Code that means to wrap says so with `wrapping_add` |
 | **Casts that lose bits or the sign** | `cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`. `carrick_wire::index` turns 64 bits into an index, because both sides are 64-bit and an assertion says so |
 | **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, so `stop` is the only way |
-| **Bytes read by hand** | `little_endian_bytes`, `host_endian_bytes` and `big_endian_bytes`; `disallowed_methods` for `from_raw_parts`, `transmute` and `read_unaligned`; `indexing_slicing`. Only `bytes.rs` and `racy.rs` in `carrick-wire` expect them. The CPU leaves may index, because their tables are the CPU's. The soft engines may too |
+| **Bytes read by hand** | `little_endian_bytes`, `host_endian_bytes` and `big_endian_bytes`; `disallowed_methods` for `from_raw_parts`, `transmute` and `read_unaligned`; `indexing_slicing`. Only `bytes.rs` and `racy.rs` in `carrick-wire` expect them. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
 | **A program's number that stops the kernel** | `arithmetic_side_effects`, in the crates that take what a program or the guest sent: `linux-abi`, `guest-linux`, `files`, `net`, and `carrick`. And `indexing_slicing`, above |
 | **A match that swallows a new case** | `wildcard_enum_match_arm` |
 | **Results thrown away** | `let_underscore_must_use`, `unused_result_ok`. The compiler already warns about the rest, and CI refuses a warning |
@@ -233,6 +233,8 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 - `create` refuses a signal that has a handler, or that is ignored, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). It only looks. An embedder that installs a handler later isn't caught, and the documentation says so.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
+
+**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So `GuestRam::wrote` tells whoever asked with `GuestRam::tell`: the soft engine, once, from its `create`. On hardware nobody asks. *(1.7b)*
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 
@@ -722,8 +724,8 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **They count only when their CPUs run in parallel** (charter decision 5). Two builders, one for each engine, work from slice 1 to the end. They share no files with anyone else: their crates depend only on `carrick-machine`'s traits.
 
-1. **Import, with the fixes in the first commit that builds.** x86-64 brings #4397's seven, three of them as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step. arm64 brings #4398's native exclusives and its latest fix: a page's version is read before its code is fetched, not after. With three CPUs racing over a page that was becoming code, and a code change that didn't stop the others, the engine ran stale code 6,157 times in 20,000 rewrites without the fix and never with it. That's under emulation so far. Its slow stores also go through `memcpy`, like x86's bug 6, so they need the one way to store too.
-2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it.
+1. **Import, with the fixes in the first commit that builds.** Copy only what an engine needs, and nothing that was the old kernel's. x86-64 brings #4397's seven, three of them as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step. The engine then becomes a `Backend` like the others, and last it is cleaned to our own rules (`SLICES.md` 1.7a to c). arm64 brings #4398's native exclusives and its latest fix: a page's version is read before its code is fetched, not after. With three CPUs racing over a page that was becoming code, and a code change that didn't stop the others, the engine ran stale code 6,157 times in 20,000 rewrites without the fix and never with it. That's under emulation so far. Its slow stores also go through `memcpy`, like x86's bug 6, so they need the one way to store too.
+2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it. Each bug that we fixed is also a planted mistake, and its row must catch it.
 3. **Taking turns** on one host thread, in an order set by a seed. This is a building stage and stays as a race finder, because a failure replays from its seed.
 4. **In parallel** on every ladder program so far.
 5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. We aim for under 10 times on both. The x86-64 half is designed and not built. What counts in the end is the owner's limit for the whole proof (Speed, above).
