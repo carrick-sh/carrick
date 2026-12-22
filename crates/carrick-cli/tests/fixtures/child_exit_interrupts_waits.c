@@ -3,9 +3,8 @@
  * signal does (#4362). One source for both ISAs, compared with a native run.
  *
  * Each case runs in its own forked process and prints its name when it
- * passes; `root` then repeats the first one in the run's root, unless built
- * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
- * statuses 18..39 name the failed check.
+ * passes; `root` then repeats the first one in the run's root. A wait nobody
+ * interrupts hangs its case. Exit statuses 18..39 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the
@@ -339,12 +338,10 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("ignored\n", quiet_ignored);
     run("blocked\n", quiet_blocked);
     run("one\n", one);
-#ifndef HOST_LOADED_ROOT
     open_pipes();
     read_eintr();
     reap();
     say("root\n");
-#endif
     die(0);
 }
 
