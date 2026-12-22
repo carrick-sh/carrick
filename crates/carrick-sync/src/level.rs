@@ -1,0 +1,108 @@
+//! Lock order, checked by the compiler (RANK).
+//!
+//! A wrong order fails in `cargo build`, not in `cargo check`.
+use core::marker::PhantomData;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A place in the one order in which locks are taken. Only this crate makes them.
+pub trait Level: sealed::Sealed + 'static {
+    const RANK: u8;
+}
+/// No spinlock is held, so a thread may allocate, and may sleep for what comes promptly.
+#[diagnostic::on_unimplemented(
+    message = "nothing may sleep or allocate here: a spinlock is held, or this is a drain point"
+)]
+pub trait MaySleep: Level {}
+/// Nothing is held that others need promptly, so a thread may sleep for ever.
+#[diagnostic::on_unimplemented(message = "nothing may wait here for a program or the host")]
+pub trait MayWaitForever: MaySleep {}
+
+/// The level with rank `N`. Use the names below.
+pub struct Rank<const N: u8>;
+impl<const N: u8> sealed::Sealed for Rank<N> {}
+impl<const N: u8> Level for Rank<N> {
+    const RANK: u8 = N;
+}
+
+/// Nothing is held.
+pub type Top = Rank<0>;
+/// A file's position.
+pub type PositionL = Rank<8>;
+/// One name in one directory.
+pub type NameL = Rank<10>;
+/// A file's size.
+pub type SizeL = Rank<12>;
+/// A space's mappings. Its holder is prompt.
+pub type LayoutL = Rank<20>;
+/// No lock: what runs at a drain point may take any spinlock, but can't sleep, wait or allocate.
+pub type Drain = Rank<25>;
+// Spinlocks from here on.
+/// A personality's families of processes.
+pub type FamilyL = Rank<30>;
+/// What a personality has to tell a process.
+pub type SignalsL = Rank<40>;
+/// Who is in a process.
+pub type MembersL = Rank<50>;
+/// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
+pub type ObjectL = Rank<60>;
+/// A mapping's private pages.
+pub type FrontL = Rank<70>;
+/// A memory object's pages.
+pub type PagesL = Rank<75>;
+/// A space's page-table entries.
+pub type TablesL = Rank<80>;
+/// The clock.
+pub type TimerL = Rank<85>;
+/// A CPU's run queue.
+pub type CpuL = Rank<90>;
+/// The frame allocator.
+pub type HeapL = Rank<95>;
+
+impl MaySleep for Top {}
+impl MaySleep for PositionL {}
+impl MaySleep for NameL {}
+impl MaySleep for SizeL {}
+impl MaySleep for LayoutL {}
+impl MayWaitForever for Top {}
+impl MayWaitForever for PositionL {}
+impl MayWaitForever for NameL {}
+impl MayWaitForever for SizeL {}
+
+/// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
+/// can't use it again until that lock opens.
+pub struct At<'c, L: Level>(PhantomData<(&'c mut (), *mut L)>);
+
+impl At<'static, Top> {
+    /// Every other token comes from this one.
+    ///
+    /// # Safety
+    /// This thread holds no lock and has no other token: at kernel entry, or on a new stack.
+    pub unsafe fn enter() -> Self {
+        At(PhantomData)
+    }
+}
+
+impl<L: Level> At<'_, L> {
+    /// Pretends to be later in the order, for code that asks for less. Never earlier, and never
+    /// from "no spinlock" to a spinlock's level: under one kernel lock, that level says it's held.
+    pub fn lend<To: Level>(&mut self) -> At<'_, To> {
+        const {
+            let spin = Drain::RANK + 1;
+            assert!(L::RANK <= To::RANK, "a token lent as an earlier level");
+            assert!(
+                To::RANK < spin || L::RANK >= spin,
+                "no spinlock is held here"
+            );
+        }
+        At(PhantomData)
+    }
+
+    /// What each method that takes a lock at `To` calls first.
+    pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
+        const { assert!(L::RANK < To::RANK, "lock taken out of order") };
+        At(PhantomData)
+    }
+}

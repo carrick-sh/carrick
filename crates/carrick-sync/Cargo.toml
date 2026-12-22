@@ -1,0 +1,10 @@
+[package]
+name = "carrick-sync"
+description = "Lock order, and the one way to wait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
