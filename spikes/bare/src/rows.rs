@@ -786,7 +786,10 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
             for &(bell, park, idle) in host::REQUESTS {
                 request(b, setting, bell, park, idle, 20, some(20_000));
             }
-            request(b, setting, host::REQUESTS[0].0, true, true, 1000, some(1000));
+            // Far apart: every thread involved has gone to sleep by then.
+            for &(bell, park, idle) in host::REQUESTS.iter().filter(|r| r.1) {
+                request(b, setting, bell, park, idle, 1000, some(1000));
+            }
         }
         if want("ring") {
             for cpus in [2, 4] {
@@ -802,13 +805,16 @@ pub fn all(b: &'static Bench, only: &str, percent: u64, one_setting: Option<usiz
     b.vm.set(0);
     if want("flush") {
         let n = some(3000);
+        // Skipping takes so little time that a parked CPU wouldn't run again
+        // before the row ended, and a missed flush would go unseen.
+        let rounds = |how, cpus| if how >= HOW_SKIP && cpus > 8 { 50 * n } else { n };
         flush(b, 2, HOW_NOBODY, AT_USER, 0, n);
         flush(b, 2, HOW_NOBODY, AT_KERNEL_ON, 0, n);
         if cfg!(target_os = "linux") && b.cpus > 8 {
-            flush(b, b.cpus, HOW_SKIP_UNMARKED, AT_USER, 0, n);
+            flush(b, b.cpus, HOW_SKIP_UNMARKED, AT_USER, 0, rounds(HOW_SKIP, b.cpus));
         }
         for cpus in [2, 4, 8, 16].into_iter().filter(|&c| c <= b.cpus) {
-            host::FLUSHES.iter().for_each(|&(how, mode, us)| flush(b, cpus, how, mode, us, n));
+            host::FLUSHES.iter().for_each(|&(how, mode, us)| flush(b, cpus, how, mode, us, rounds(how, cpus)));
         }
     }
     if want("parked") && cfg!(target_os = "linux") {
