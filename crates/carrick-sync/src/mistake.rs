@@ -72,6 +72,10 @@ mod for_tests {
         LeavesThisCpusClock,
         /// A waiter that gives up doesn't let the next one go.
         LeaveWithoutLaw,
+        /// `try_now` takes something without settling waiters it unblocked.
+        TryNowWithoutLaw,
+        /// `join` takes something without settling waiters it unblocked.
+        JoinWithoutLaw,
         /// New waiters join at the front of the queue instead of the back.
         LifoQueue,
         /// A FIFO gate skips a first waiter that isn't ready yet.
@@ -107,6 +111,8 @@ mod for_tests {
         WokenNeverQueued,
         /// The clock's next deadline is that of the first in its queue, which came first.
         TickLooksAtOne,
+        /// A timer that belongs in the middle of the clock's queue is appended to the back.
+        TimerMiddleToBack,
         /// Not in this crate: a personality that looks at its signals, and then clears the alert.
         LooksThenClears,
 

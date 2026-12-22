@@ -26,7 +26,7 @@ use std::{
 /// Its name, with many locks and with one, and how many forced switches the quick run allows.
 type Scenario = (&'static str, [fn(); 2], Option<usize>);
 fn scenario(name: &str) -> Scenario {
-    let stops = objects::STOPS.iter().map(|(s, _)| s);
+    let stops = threads::STOPS.iter().chain(objects::STOPS).map(|(s, _)| s);
     let mut all = threads::ALL
         .iter()
         .chain(objects::ALL)
@@ -37,7 +37,7 @@ fn scenario(name: &str) -> Scenario {
 }
 /// The words with which a scenario must stop the kernel, if it must.
 fn last_words(name: &str) -> Option<&'static str> {
-    let mut stops = objects::STOPS.iter();
+    let mut stops = threads::STOPS.iter().chain(objects::STOPS);
     stops.find(|(s, _)| s.0 == name).map(|(_, why)| *why)
 }
 
@@ -209,6 +209,8 @@ planted! {
     TimerClaimsLate: next_wait;
     LeavesThisCpusClock: clock_of_another_cpu;
     LeaveWithoutLaw: fifo_quits;
+    TryNowWithoutLaw: take_lets_somebody_go_try_now;
+    JoinWithoutLaw: take_lets_somebody_go_any;
     PromptTakesKill: prompt;
     StaleHome: requeue_deadline;
     AnyStays: any;
@@ -219,6 +221,7 @@ planted! {
     NoNudge: user_mode;
     WokenNeverQueued: threads_queue_after_the_outer_lock;
     TickLooksAtOne: clock_says_what_is_next;
+    TimerMiddleToBack: timers_in_any_order;
     LooksThenClears: signal;
 
     UnlockRelaxed: spinlock;

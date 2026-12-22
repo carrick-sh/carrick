@@ -2,7 +2,7 @@
 use super::{
     platform::*,
     scenarios, stops,
-    threads::{Event, FOREVER, Pass, Peeks, Tokens, add, left},
+    threads::{Event, FOREVER, Pass, Peeks, SOON, Tokens, add, left},
 };
 use crate::*;
 use std::sync::{
@@ -38,6 +38,14 @@ scenarios! {
     object_and_killed_thread_in_line = object_and_killed_thread_in_line(), Some(3);
     withdrawn_twice = withdrawn_twice(), None;
     object_and_thread_two_grants_withdraw = object_and_thread_two_grants_withdraw(), Some(3);
+    object_enrols_at_a_ready_fifo_gate = object_enrols_at_a_ready_fifo_gate(), None;
+    object_enrols_as_a_fifo_gate_becomes_ready = object_enrols_as_a_fifo_gate_becomes_ready(), None;
+    object_enrols_behind_a_dead_head = object_enrols_behind_a_dead_head(), Some(4);
+    head_object_withdrawn = head_object_withdrawn(), Some(4);
+    timers_moved_by_hand = timers_moved_by_hand(), None;
+    timers_in_any_order = timers_in_any_order(), None;
+    timers_set_and_cancelled = timers_set_and_cancelled(), None;
+    earlier_timer_while_ticking = earlier_timer_while_ticking(), None;
 }
 stops! {
     gate_dropped_with_an_object_enrolled = gate_dropped(),
@@ -852,4 +860,186 @@ fn object_and_thread_two_grants_withdraw<const ONE: bool>() {
     assert_eq!(join(t), 1, "the thread was overlooked");
     join(a);
     assert_eq!(1 + back + got.load(SeqCst) + left(&g), 2, "I4");
+}
+fn wants<const ONE: bool>() -> (Ref<Wants<ONE>>, Arc<AtomicU32>) {
+    let got = Arc::new(AtomicU32::new(0));
+    (
+        Ref::new(Wants {
+            node: Node::new(),
+            got: got.clone(),
+        }),
+        got,
+    )
+}
+fn alarm<const ONE: bool>() -> (Ref<Alarm<ONE>>, Arc<Log>) {
+    let log = Arc::new(Log::default());
+    (
+        Ref::new(Alarm {
+            node: Node::new(),
+            log: log.clone(),
+        }),
+        log,
+    )
+}
+/// If a FIFO gate is ready for an object already, it is granted at once.
+fn object_enrols_at_a_ready_fifo_gate<const ONE: bool>() {
+    let (g, (o, got)) = (gate(Tokens::<true>(1)), wants::<ONE>());
+    g.enrol(&mut top(), &o, |o: &Wants<ONE>| &o.node, 1);
+    let mut out = std::string::String::new();
+    let waits = g.check(&mut top(), &o.node, &mut out);
+    drain();
+    let n = got.load(SeqCst);
+    let _ = g.withdraw(&mut top(), &o.node);
+    assert_eq!(
+        n, 1,
+        "O6: a ready gate was missed, and the idle check says {waits:?}: {out}"
+    );
+}
+fn object_enrols_as_a_fifo_gate_becomes_ready<const ONE: bool>() {
+    let (g, (o, got)) = (gate(Tokens::<true>(0)), wants::<ONE>());
+    let t = go!([g] add(&g));
+    g.enrol(&mut top(), &o, |o: &Wants<ONE>| &o.node, 1);
+    join(t);
+    let n = got.load(SeqCst);
+    let _ = g.withdraw(&mut top(), &o.node);
+    assert_eq!(n, 1, "O6: a ready gate was missed");
+}
+/// A thread at the head is killed, and an object joins behind it before it has left.
+fn object_enrols_behind_a_dead_head<const ONE: bool>() {
+    let (w, g, (o, got)) = (World::<ONE>::new(), gate(Tokens::<true>(1)), wants::<ONE>());
+    let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).is_ok());
+    while !mistake::story().iter().any(|(_, d)| *d == "parks") {
+        loom::thread::yield_now()
+    }
+    let k = go!([w] w.kill(0));
+    g.enrol(&mut top(), &o, |o: &Wants<ONE>| &o.node, 1);
+    assert!(!join(big));
+    join(k);
+    drain();
+    let n = got.load(SeqCst);
+    let _ = g.withdraw(&mut top(), &o.node);
+    assert_eq!(n, 1, "O6: forgotten behind a dead head");
+}
+/// The head is an object that wants two. It is withdrawn, and the thread behind it goes.
+fn head_object_withdrawn<const ONE: bool>() {
+    let (w, g, (o, _)) = (World::<ONE>::new(), gate(Tokens::<true>(1)), wants::<ONE>());
+    g.enrol(&mut top(), &o, |o: &Wants<ONE>| &o.node, 2);
+    let t = go!([w, g] g.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    assert!(g.withdraw(&mut top(), &o.node).is_none());
+    join(t);
+}
+/// Clocks are gates, and safe code may requeue between gates that live for ever.
+fn timers_moved_by_hand<const ONE: bool>() {
+    let (w, never) = (World::<ONE>::new(), gate(Event(None)));
+    let (a, _) = alarm::<ONE>();
+    let t = go!([w, never] {
+        matches!(
+            never.wait(&mut top(), &w.me(0), (), SOON),
+            Err(Ended::TimedOut)
+        )
+    });
+    while !mistake::story().iter().any(|(_, d)| *d == "parks") {
+        loom::thread::yield_now()
+    }
+    w.clock(1)
+        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Instant(100));
+    // SAFETY: the world outlives the call. In the kernel `Platform::clock` gives these safely.
+    let (from, to): (&'static Timers<_>, &'static Timers<_>) = unsafe {
+        (
+            &*std::ptr::from_ref(w.clock(0)),
+            &*std::ptr::from_ref(w.clock(1)),
+        )
+    };
+    let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |d| Some(*d), |_| ());
+    let next = to.tick(&mut top(), Instant(5));
+    let late = mistake::story()
+        .iter()
+        .all(|(_, d)| *d != "the clock claims a thread");
+    if late {
+        to.tick(&mut top(), Instant(100));
+    }
+    join(t);
+    let _ = to.withdraw(&mut top(), &a.node);
+    assert!(
+        !late,
+        "a timer due at 5 didn't fire at 5, and the next alarm is {next:?}"
+    );
+}
+fn timers_in_any_order<const ONE: bool>() {
+    for order in [
+        [5, 7, 9],
+        [9, 7, 5],
+        [7, 9, 5],
+        [7, 5, 9],
+        [5, 9, 7],
+        [9, 5, 7],
+        [5, 5, 7],
+        [7, 5, 5],
+        [5, 7, 5],
+    ] {
+        let w = World::<ONE>::new();
+        let all = order.map(|t| {
+            let a = alarm::<ONE>();
+            w.clock(0)
+                .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Instant(t));
+            (t, a)
+        });
+        for now in 1..10 {
+            let next = w.clock(0).tick(&mut top(), Instant(now));
+            drain();
+            for (t, (_, log)) in &all {
+                assert_eq!(log.calls(), (*t <= now) as u32, "{order:?} at {now}")
+            }
+            assert_eq!(
+                next,
+                order.iter().filter(|t| **t > now).min().map(|t| Instant(*t)),
+                "{order:?} at {now}"
+            );
+        }
+    }
+}
+/// The one in the middle, the first and the last are cancelled in turn, and set again elsewhere.
+fn timers_set_and_cancelled<const ONE: bool>() {
+    for gone in 0..4 {
+        for back in [1, 4, 6, 8, 20] {
+            let w = World::<ONE>::new();
+            let at = [3, 5, 5, 9];
+            let all = at.map(|t| {
+                let a = alarm::<ONE>();
+                w.clock(0)
+                    .enrol(&mut top(), &a.0, |a: &Alarm<ONE>| &a.node, Instant(t));
+                a
+            });
+            assert!(w.clock(0).withdraw(&mut top(), &all[gone].0.node).is_none());
+            w.clock(0).enrol(
+                &mut top(),
+                &all[gone].0,
+                |a: &Alarm<ONE>| &a.node,
+                Instant(back),
+            );
+            let mut at = at;
+            at[gone] = back;
+            for now in 1..22 {
+                w.clock(0).tick(&mut top(), Instant(now));
+                drain();
+                for (t, (_, log)) in at.iter().zip(&all) {
+                    assert_eq!(log.calls(), (*t <= now) as u32)
+                }
+            }
+        }
+    }
+}
+/// A thread sets an earlier deadline as another CPU's tick looks for the next one.
+fn earlier_timer_while_ticking<const ONE: bool>() {
+    let (w, never) = (World::<ONE>::new(), gate(Event(None)));
+    let (a, log) = alarm::<ONE>();
+    w.clock(0)
+        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Instant(9));
+    let t = go!([w, never] never.wait(&mut top(), &w.me(0), (), SOON).is_err());
+    w.tick();
+    assert!(join(t));
+    assert_eq!(log.calls(), 0);
+    w.clock(0).tick(&mut top(), Instant(9));
+    drain();
+    assert_eq!(log.calls(), 1);
 }

@@ -1,5 +1,5 @@
 //! Threads that wait. The first 25 come from the prototype (#4403).
-use super::{platform::*, scenarios};
+use super::{platform::*, scenarios, stops};
 use crate::{mistake::did, *};
 use loom::sync::atomic::AtomicU32;
 use std::{
@@ -64,6 +64,15 @@ scenarios! {
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
     any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
     idle_check = idle_check(), None;
+    thread_joins_behind_a_dead_head = thread_joins_behind_a_dead_head(), Some(4);
+    old_result_of_a_watch_that_never_joined = old_result_of_a_watch_that_never_joined(), None;
+    take_lets_somebody_go_try_now = take_lets_somebody_go(0), None;
+    take_lets_somebody_go_wait = take_lets_somebody_go(1), None;
+    take_lets_somebody_go_any = take_lets_somebody_go(2), None;
+    head_any_leaves = head_any_leaves(), Some(3);
+}
+stops! {
+    one_watch_twice = one_watch_twice(), "I6: a place joined two queues";
 }
 
 // ---- things to wait for -------------------------------------------------------------------------
@@ -1056,4 +1065,95 @@ fn thread_timer_moves_cpu<const ONE: bool>() {
     let got = join(t);
     join(c);
     assert_eq!(got + left(&g), 1);
+}
+/// A thread joins a FIFO gate behind a killed head before the head has left.
+fn thread_joins_behind_a_dead_head<const ONE: bool>() {
+    let (w, g, never) = (
+        World::<ONE>::new(),
+        gate(Tokens::<true>(1)),
+        gate(Event(None)),
+    );
+    let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).is_ok());
+    while !did_anyone("parks") {
+        loom::thread::yield_now()
+    }
+    let k = go!([w] w.kill(0));
+    let me = w.me(1);
+    let (x, y) = (pin!(Watch::new(&**g, &me, 1)), pin!(Watch::new(&**never, &me, ())));
+    assert_eq!(
+        wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], FOREVER).unwrap(),
+        0
+    );
+    assert!(!join(big));
+    join(k);
+}
+/// Safe code may list one watch twice. The kernel stops, and nothing may race.
+fn one_watch_twice<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([g] add(&g));
+    let me = w.me(0);
+    let x = pin!(Watch::new(&**g, &me, 1));
+    let _ = wait_any(&mut top(), &me, &[x.as_ref(), x.as_ref()], FOREVER);
+    join(t);
+}
+/// `y` won the first time, and nobody fetched it. The second time `x` is there at once.
+fn old_result_of_a_watch_that_never_joined<const ONE: bool>() {
+    let (w, a, b) = (
+        World::<ONE>::new(),
+        gate(Tokens::<false>(0)),
+        gate(Tokens::<false>(1)),
+    );
+    let me = w.me(0);
+    let (x, y) = (
+        pin!(Watch::new(&**a, &me, 1)),
+        pin!(Watch::new(&**b, &me, 1)),
+    );
+    let set = [x.as_ref() as std::pin::Pin<&dyn Watched<_>>, y.as_ref()];
+    assert_eq!(wait_any(&mut top(), &me, &set, FOREVER).unwrap(), 1);
+    add(&a);
+    assert_eq!(wait_any(&mut top(), &me, &set, FOREVER).unwrap(), 0);
+    let got = (x.as_ref().got(), y.as_ref().got());
+    assert_eq!(
+        got,
+        (Some(1), None),
+        "an old result was dropped only at the wait after next"
+    );
+}
+/// What somebody takes without waiting lets a sleeper go: it empties the slot a writer waits for.
+fn take_lets_somebody_go<const ONE: bool>(how: u32) {
+    let (w, g) = (
+        World::<ONE>::new(),
+        gate(Pass {
+            full: true,
+            flag: true,
+        }),
+    );
+    let writer = go!([w, g] g.wait(&mut top(), &w.me(0), false, FOREVER).unwrap());
+    let me = w.me(1);
+    match how {
+        0 => assert!(g.try_now(&mut top(), &true).is_some()),
+        1 => g.wait(&mut top(), &me, true, FOREVER).unwrap(),
+        _ => {
+            let x = pin!(Watch::new(&**g, &me, true));
+            wait_any(&mut top(), &me, &[x.as_ref()], FOREVER).unwrap();
+        }
+    }
+    join(writer);
+}
+/// The head waits in two gates, and the other one wins.
+fn head_any_leaves<const ONE: bool>() {
+    let (w, g, h) = (
+        World::<ONE>::new(),
+        gate(Tokens::<true>(1)),
+        gate(Event(None)),
+    );
+    let big = go!([w, g, h] {
+        let me = w.me(0);
+        let (x, y) = (pin!(Watch::new(&**g, &me, 2)), pin!(Watch::new(&**h, &me, ())));
+        wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], FOREVER).unwrap()
+    });
+    let small = go!([w, g] g.wait(&mut top(), &w.me(1), 1, FOREVER).unwrap());
+    h.with(&mut top(), |e, _| e.0 = Some(1));
+    assert_eq!(join(big), 1);
+    join(small);
 }
