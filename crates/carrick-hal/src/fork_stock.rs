@@ -116,6 +116,11 @@ pub trait HostBackingRetention: Send + Sync {
     fn host_file(&self) -> Option<std::os::fd::OwnedFd> {
         None
     }
+    /// Whether this retained source represents a live `MAP_SHARED` window
+    /// rather than a private copy-on-write byte source.
+    fn is_shared_window(&self) -> bool {
+        false
+    }
     /// Device, inode, and byte length read directly via `fstat` without
     /// duplicating the descriptor (#2975 Codex P0 #4).
     fn host_file_metadata(&self) -> Option<HostFileMetadata> {
@@ -4003,8 +4008,89 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     where
         C: crate::physical_grants::NativePreparedSupplyCustody,
     {
+        self.stage_native_backing_reply_inner(
+            ledger,
+            owner,
+            root,
+            reply,
+            window,
+            publication_len,
+            false,
+            allocate,
+            release_unused,
+        )
+    }
+
+    /// Stage a `DescriptorOp::MapAlias` reply for a shared file window page
+    /// (`GrantPages::SharedWindow`, #1338, #4275) instead of private `Prepare`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_native_window_backing_reply(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        window: carrick_el1_abi::PortalGrantWindow,
+        publication_len: u64,
+        allocate: impl FnOnce(
+            crate::GuestFrameOwner,
+            std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        ) -> Result<
+            crate::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+            crate::TrapError,
+        >,
+        release_unused: impl FnOnce(
+            &C::Backing,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<Option<carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn>, crate::TrapError>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
+        self.stage_native_backing_reply_inner(
+            ledger,
+            owner,
+            root,
+            reply,
+            window,
+            publication_len,
+            true,
+            allocate,
+            release_unused,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_native_backing_reply_inner(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        window: carrick_el1_abi::PortalGrantWindow,
+        publication_len: u64,
+        is_window: bool,
+        allocate: impl FnOnce(
+            crate::GuestFrameOwner,
+            std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        ) -> Result<
+            crate::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+            crate::TrapError,
+        >,
+        release_unused: impl FnOnce(
+            &C::Backing,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<Option<carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn>, crate::TrapError>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
         use carrick_mmu_core::aarch64::descriptor_txn::{
-            DescriptorOp, DescriptorTxn, DescriptorTxnId, MAX_TABLE_GRANTS, PageSpan,
+            AliasAccess, DescriptorOp, DescriptorTxn, DescriptorTxnId, MAX_TABLE_GRANTS, PageSpan,
         };
         use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
 
@@ -4061,28 +4147,46 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     return Ok(None);
                 }
             };
+        let writable = window
+            .protection
+            .permits(carrick_el1_abi::ReservationProtection::WRITE);
         let executable = window
             .protection
             .permits(carrick_el1_abi::ReservationProtection::EXECUTE);
+        let op = if is_window {
+            let Some(offset) = window.fault_page.checked_sub(window.range.start()) else {
+                let _ = unpublished.abort_with_release(release_unused);
+                return Err(stale());
+            };
+            DescriptorOp::MapAlias {
+                access: AliasAccess::User {
+                    writable,
+                    executable,
+                },
+                span: PageSpan::new(window.fault_page, 4096),
+                target_ipa: SubstrateGpa(data.gpa.raw().wrapping_add(offset)),
+                backing: data.identity,
+            }
+        } else {
+            DescriptorOp::Prepare {
+                publication: GuestLeafPublication {
+                    va: window.range.start(),
+                    ipa: data.gpa.raw(),
+                    len: publication_len,
+                    writable,
+                    executable,
+                },
+                resident: PageSpan::new(window.fault_page, 4096),
+                backing: data.identity,
+            }
+        };
         let txn = DescriptorTxn {
             id: DescriptorTxnId {
                 mm_key: NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
                 generation: window.operation.sequence,
             },
             root: SubstrateGpa(root.address().raw()),
-            op: DescriptorOp::Prepare {
-                publication: GuestLeafPublication {
-                    va: window.range.start(),
-                    ipa: data.gpa.raw(),
-                    len: publication_len,
-                    writable: window
-                        .protection
-                        .permits(carrick_el1_abi::ReservationProtection::WRITE),
-                    executable,
-                },
-                resident: PageSpan::new(window.fault_page, 4096),
-                backing: data.identity,
-            },
+            op,
             tables: table_reservation.descriptor_tables(),
         };
         if self

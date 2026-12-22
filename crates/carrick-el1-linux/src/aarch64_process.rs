@@ -2556,16 +2556,17 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             .map_err(|_| NativeFailure::Stale)
     }
 
-    fn futex_shared_private(
+    fn futex_shared_mapping(
         &mut self,
         mm: &Mm,
         address: UserVa,
-    ) -> Result<bool, NativeProcessError> {
+    ) -> Result<Option<carrick_personality_linux::sched::SharedFutexClass>, NativeProcessError>
+    {
         // The neutral MM owner authenticates the mapping, as on x86 CPL0;
         // this service supplies only its portal, the authenticated MM handle
         // and the current worker.
         let handle = self.service_mm_handle(mm)?;
-        super::native_process_runtime::private_anonymous_futex_mapping(
+        super::native_process_runtime::shared_futex_mapping(
             &self.portal()?,
             handle,
             self.worker(),

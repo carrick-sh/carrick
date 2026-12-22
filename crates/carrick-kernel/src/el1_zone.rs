@@ -14,7 +14,7 @@
 //! - [`claim`]: take a parked thread for a signal, a timeout, a control wake
 //!   or a cancellation; a thread EL1 holds is reached by kicking its vCPU
 //!   slot (its executor hands it back at that exit), never by writing it.
-//! - [`wake`] / [`requeue`]: host wakes, whose woken records the runtime then
+//! - [`wake`] / [`requeue_key`]: host wakes, whose woken records the runtime then
 //!   hands back to their threads.
 
 use std::sync::{Arc, OnceLock};
@@ -600,7 +600,10 @@ fn hatch_enabled() -> bool {
     })
 }
 
-static GUEST_SCHEDULER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ZONE_MODE_GUEST_INTERRUPTS: u8 = 1 << 0;
+const ZONE_MODE_SHARED_FUTEX: u8 = 1 << 1;
+
+static GUEST_SCHEDULER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The carrier schedules threads in the guest: its VM has the interrupt
 /// controller the in-guest scheduler needs (virtual timer and SGIs taken at
@@ -608,12 +611,66 @@ static GUEST_SCHEDULER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// exactly as with `CARRICK_EL1_FUTEX=0`: a woken thread could otherwise
 /// wait behind a running one with nothing to preempt it.
 pub fn enable(guest_interrupts: bool) {
-    GUEST_SCHEDULER.store(guest_interrupts, std::sync::atomic::Ordering::Release);
+    if guest_interrupts {
+        GUEST_SCHEDULER.fetch_or(
+            ZONE_MODE_GUEST_INTERRUPTS,
+            std::sync::atomic::Ordering::Release,
+        );
+    } else {
+        GUEST_SCHEDULER.fetch_and(
+            !ZONE_MODE_GUEST_INTERRUPTS,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// Enable routing `SharedFutexLocation::File` through [`ZoneTables`]
+/// (`FutexQueueKey::SharedObject`) on carriers whose native ring and host
+/// dispatcher share the one zone queue (`soft-a64`). HVF stays disabled until
+/// the L7b.8 cutover (#4308).
+pub fn enable_shared_futex(enabled: bool) {
+    if enabled {
+        GUEST_SCHEDULER.fetch_or(ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::Release);
+    } else {
+        GUEST_SCHEDULER.fetch_and(
+            !ZONE_MODE_SHARED_FUTEX,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+pub fn shared_futex_enabled() -> bool {
+    #[cfg(feature = "test-support")]
+    if let Some(enabled) = TEST_SHARED_FUTEX.get() {
+        return enabled;
+    }
+    GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_SHARED_FUTEX != 0
+}
+
+/// Scoped opt-in for [`enable_shared_futex`], matching [`GuestSchedulerScope`].
+pub struct SharedFutexZoneScope(bool);
+
+impl SharedFutexZoneScope {
+    pub fn enable(enabled: bool) -> Self {
+        let prev = if enabled {
+            GUEST_SCHEDULER.fetch_or(ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::AcqRel)
+        } else {
+            GUEST_SCHEDULER.fetch_and(!ZONE_MODE_SHARED_FUTEX, std::sync::atomic::Ordering::AcqRel)
+        };
+        Self(prev & ZONE_MODE_SHARED_FUTEX != 0)
+    }
+}
+
+impl Drop for SharedFutexZoneScope {
+    fn drop(&mut self) {
+        enable_shared_futex(self.0);
+    }
 }
 
 #[cfg(feature = "test-support")]
 std::thread_local! {
     static TEST_ZONE: std::cell::Cell<Option<&'static ZoneTables>> = const { std::cell::Cell::new(None) };
+    static TEST_SHARED_FUTEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Bind a VM-free fixture's real scheduler tables to host operations on this
@@ -627,6 +684,21 @@ pub fn with_test_zone<T>(zone: &'static ZoneTables, run: impl FnOnce() -> T) -> 
         }
     }
     let _restore = Restore(TEST_ZONE.replace(Some(zone)));
+    run()
+}
+
+/// Decide [`shared_futex_enabled`] for host operations on this thread, as
+/// [`with_test_zone`] decides their zone: [`SharedFutexZoneScope`] would switch
+/// it for every test running beside this one.
+#[cfg(feature = "test-support")]
+pub fn with_test_shared_futex<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SHARED_FUTEX.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_SHARED_FUTEX.replace(Some(enabled)));
     run()
 }
 
@@ -644,7 +716,10 @@ pub fn zone() -> Option<&'static ZoneTables> {
     if let Some(zone) = TEST_ZONE.get() {
         return Some(zone);
     }
-    if !hatch_enabled() || !GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) {
+    if !hatch_enabled()
+        || GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_GUEST_INTERRUPTS
+            == 0
+    {
         return None;
     }
     zone_tables()
@@ -979,16 +1054,27 @@ impl ZoneFutexQueue {
         bitset: u32,
         count: u32,
     ) -> ZoneWake {
-        wake(
-            self.tables,
-            self.key(),
-            uaddr.scheduler_address(),
+        self.wake_key(
+            carrick_sched_core::FutexQueueKey::Mm {
+                mm: self.key(),
+                uaddr: uaddr.scheduler_address(),
+            },
             bitset,
             count,
         )
     }
 
-    /// Host `FUTEX_(CMP_)REQUEUE` on this queue ([`requeue`]).
+    /// Host `FUTEX_WAKE(_BITSET)` for `key` (MM-scoped or `MAP_SHARED` object).
+    pub fn wake_key(
+        self,
+        key: carrick_sched_core::FutexQueueKey,
+        bitset: u32,
+        count: u32,
+    ) -> ZoneWake {
+        wake_key(self.tables, key, bitset, count)
+    }
+
+    /// Host `FUTEX_(CMP_)REQUEUE` on this queue ([`requeue_key`]).
     pub fn requeue<E>(
         self,
         from: carrick_personality_linux::sched::MmFutexKey,
@@ -997,15 +1083,31 @@ impl ZoneFutexQueue {
         requeue_count: u32,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<(Vec<RecordRef>, u32), E> {
-        requeue(
-            self.tables,
-            self.key(),
-            from.scheduler_address(),
-            to.scheduler_address(),
+        self.requeue_key(
+            carrick_sched_core::FutexQueueKey::Mm {
+                mm: self.key(),
+                uaddr: from.scheduler_address(),
+            },
+            carrick_sched_core::FutexQueueKey::Mm {
+                mm: self.key(),
+                uaddr: to.scheduler_address(),
+            },
             wake_count,
             requeue_count,
             check,
         )
+    }
+
+    /// Host `FUTEX_(CMP_)REQUEUE` for `from`/`to` keys (MM-scoped or shared object).
+    pub fn requeue_key<E>(
+        self,
+        from: carrick_sched_core::FutexQueueKey,
+        to: carrick_sched_core::FutexQueueKey,
+        wake_count: u32,
+        requeue_count: u32,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(Vec<RecordRef>, u32), E> {
+        requeue_key(self.tables, from, to, wake_count, requeue_count, check)
     }
 }
 
@@ -1097,21 +1199,36 @@ pub fn publish_owner_physical_release(
 /// of `(mm, uaddr)` matching `bitset`. Guest futexes reach it only through
 /// [`ZoneFutexQueue::wake`].
 fn wake(zone: &ZoneTables, mm: u64, uaddr: u64, bitset: u32, count: u32) -> ZoneWake {
+    wake_key(
+        zone,
+        carrick_sched_core::FutexQueueKey::Mm { mm, uaddr },
+        bitset,
+        count,
+    )
+}
+
+fn wake_key(
+    zone: &ZoneTables,
+    key: carrick_sched_core::FutexQueueKey,
+    bitset: u32,
+    count: u32,
+) -> ZoneWake {
     let mut wake = ZoneWake::default();
+    let Some(bucket) = ZoneTables::bucket_of_key(key) else {
+        return wake;
+    };
     let mut placements = Vec::new();
     let mut transfers = Vec::new();
-    let Some(guard) = zone.lock(ZoneTables::bucket_of_with_context(mm, uaddr), &HostLockWait)
-    else {
+    let Some(guard) = zone.lock(bucket, &HostLockWait) else {
         return wake;
     };
     // The wake consumes the bucket's guard and runs these callbacks (and
     // every placement) only after releasing it (#3191).
     wake.count = {
         let passes = carrick_sched_core::OwedPasses::new();
-        let owed = zone.wake_host(
+        let owed = zone.wake_host_for(
             guard,
-            mm,
-            uaddr,
+            key,
             bitset,
             count,
             schedules_in_guest(),
@@ -1142,18 +1259,21 @@ fn wake(zone: &ZoneTables, mm: u64, uaddr: u64, bitset: u32, count: u32) -> Zone
 /// wake up to `wake_count` waiters of `from`, then move up to
 /// `requeue_count` of the rest to `to`. Returns the woken records and the
 /// number moved. Guest futexes reach it only through
-/// [`ZoneFutexQueue::requeue`].
-fn requeue<E>(
+/// [`ZoneFutexQueue::requeue_key`].
+fn requeue_key<E>(
     zone: &ZoneTables,
-    mm: u64,
-    from: u64,
-    to: u64,
+    from: carrick_sched_core::FutexQueueKey,
+    to: carrick_sched_core::FutexQueueKey,
     wake_count: u32,
     requeue_count: u32,
     check: impl FnOnce() -> Result<(), E>,
 ) -> Result<(Vec<RecordRef>, u32), E> {
-    let from_bucket = ZoneTables::bucket_of_with_context(mm, from);
-    let to_bucket = ZoneTables::bucket_of_with_context(mm, to);
+    let (Some(from_bucket), Some(to_bucket)) = (
+        ZoneTables::bucket_of_key(from),
+        ZoneTables::bucket_of_key(to),
+    ) else {
+        return Ok((Vec::new(), 0));
+    };
     let (first, second) = if from_bucket <= to_bucket {
         (from_bucket, to_bucket)
     } else {
@@ -1180,7 +1300,7 @@ fn requeue<E>(
         let mut remaining = wake_count;
         let mut batch = [const { carrick_el1_abi::WakeRecord::Empty }; 64];
         while remaining > 0 {
-            let n = zone.wake(from_guard, mm, from, u32::MAX, remaining, &mut batch);
+            let n = zone.wake_for(from_guard, from, u32::MAX, remaining, &mut batch);
             transfers.extend(
                 batch
                     .iter_mut()
@@ -1192,7 +1312,7 @@ fn requeue<E>(
             }
             remaining -= n;
         }
-        moved = zone.requeue(from_guard, to_guard, mm, from, to, requeue_count);
+        moved = zone.requeue_for(from_guard, to_guard, from, to, requeue_count);
     }
     woken.extend(transfers.iter_mut().filter_map(|entry| {
         entry.take_ready(&HostLockWait, &|owned| {
@@ -2706,7 +2826,8 @@ mod tests {
         }
         let _restore = Restore(
             previous,
-            GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire),
+            GUEST_SCHEDULER.load(std::sync::atomic::Ordering::Acquire) & ZONE_MODE_GUEST_INTERRUPTS
+                != 0,
         );
         carrick_el1_abi::record_el1_region_host_ptr(region.as_mut_ptr() as usize);
         enable(false);

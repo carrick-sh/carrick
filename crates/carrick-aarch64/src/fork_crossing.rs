@@ -3748,13 +3748,157 @@ where
     C::Backing: Send + 'static,
     L: carrick_hal::fork_stock::ForkTableLedger,
 {
+    let publication_len = bytes.map_or(window.range.len(), |bytes| bytes.len() as u64);
+    stage_arm_child_backing_reply_with_len(
+        stock,
+        ledger,
+        handle,
+        root,
+        reply_slot,
+        window,
+        publication_len,
+        bytes,
+        allocate,
+        release_unused,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_arm_child_backing_reply_with_len<T, C, L>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut L,
+    handle: carrick_el1_abi::El1MmHandle,
+    root: carrick_guest_arch::RootGpa,
+    reply_slot: &carrick_el1_abi::PortalGrantSlot,
+    window: carrick_el1_abi::PortalGrantWindow,
+    publication_len: u64,
+    bytes: Option<&[u8]>,
+    allocate: impl FnOnce(
+        carrick_hal::GuestFrameOwner,
+        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+        u64,
+        carrick_hal::MemPerms,
+        Option<&[u8]>,
+    ) -> Result<
+        carrick_hal::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+        carrick_hal::TrapError,
+    >,
+    release_unused: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<ArmChildBackingStage, carrick_hal::TrapError>
+where
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativePreparedSupplyCustody,
+    C::Backing: Send + 'static,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+{
+    stage_arm_child_backing_reply_inner(
+        stock,
+        ledger,
+        handle,
+        root,
+        reply_slot,
+        window,
+        publication_len,
+        bytes,
+        false,
+        allocate,
+        release_unused,
+    )
+}
+
+/// Stage a `DescriptorOp::MapAlias` reply for a shared file window page
+/// (`GrantPages::SharedWindow`, #1338, #4275).
+#[allow(clippy::too_many_arguments)]
+pub fn stage_arm_child_window_reply<T, C, L>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut L,
+    handle: carrick_el1_abi::El1MmHandle,
+    root: carrick_guest_arch::RootGpa,
+    reply_slot: &carrick_el1_abi::PortalGrantSlot,
+    window: carrick_el1_abi::PortalGrantWindow,
+    publication_len: u64,
+    allocate: impl FnOnce(
+        carrick_hal::GuestFrameOwner,
+        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+        u64,
+        carrick_hal::MemPerms,
+    ) -> Result<
+        carrick_hal::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+        carrick_hal::TrapError,
+    >,
+    release_unused: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<ArmChildBackingStage, carrick_hal::TrapError>
+where
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativePreparedSupplyCustody,
+    C::Backing: Send + 'static,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+{
+    stage_arm_child_backing_reply_inner(
+        stock,
+        ledger,
+        handle,
+        root,
+        reply_slot,
+        window,
+        publication_len,
+        None,
+        true,
+        |owner, rollback, data_len, perms, _| allocate(owner, rollback, data_len, perms),
+        release_unused,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_arm_child_backing_reply_inner<T, C, L>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut L,
+    handle: carrick_el1_abi::El1MmHandle,
+    root: carrick_guest_arch::RootGpa,
+    reply_slot: &carrick_el1_abi::PortalGrantSlot,
+    window: carrick_el1_abi::PortalGrantWindow,
+    publication_len: u64,
+    bytes: Option<&[u8]>,
+    is_window: bool,
+    allocate: impl FnOnce(
+        carrick_hal::GuestFrameOwner,
+        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+        u64,
+        carrick_hal::MemPerms,
+        Option<&[u8]>,
+    ) -> Result<
+        carrick_hal::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+        carrick_hal::TrapError,
+    >,
+    release_unused: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<ArmChildBackingStage, carrick_hal::TrapError>
+where
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativePreparedSupplyCustody,
+    C::Backing: Send + 'static,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+{
     if stock.child_owner(handle.mm()) != Some(handle)
         || stock.child_root(handle.mm()) != Some(root)
         || stock.is_quarantined(handle.mm())
     {
         return Ok(ArmChildBackingStage::Refused);
     }
-    let publication_len = bytes.map_or(window.range.len(), |bytes| bytes.len() as u64);
     if window.fault_page >= window.range.start() + publication_len {
         return Ok(ArmChildBackingStage::Eof);
     }
@@ -3769,16 +3913,29 @@ where
             .permits(carrick_el1_abi::ReservationProtection::WRITE),
         exec: executable,
     };
-    let staged = stock.stage_native_backing_reply(
-        ledger,
-        handle,
-        root,
-        reply_slot,
-        window,
-        publication_len,
-        |owner, rollback| allocate(owner, rollback, data_len, inventory_perms, bytes),
-        release_unused,
-    )?;
+    let staged = if is_window {
+        stock.stage_native_window_backing_reply(
+            ledger,
+            handle,
+            root,
+            reply_slot,
+            window,
+            publication_len,
+            |owner, rollback| allocate(owner, rollback, data_len, inventory_perms, bytes),
+            release_unused,
+        )?
+    } else {
+        stock.stage_native_backing_reply(
+            ledger,
+            handle,
+            root,
+            reply_slot,
+            window,
+            publication_len,
+            |owner, rollback| allocate(owner, rollback, data_len, inventory_perms, bytes),
+            release_unused,
+        )?
+    };
     Ok(ArmChildBackingStage::Staged(staged))
 }
 

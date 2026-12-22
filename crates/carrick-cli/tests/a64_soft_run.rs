@@ -372,6 +372,21 @@ fn soft_run_bounded(
     soft_run_bounded_with_release(rootfs, command, bound, false)
 }
 
+fn soft_run_bounded_with_upper(
+    rootfs: &Path,
+    upper: &Path,
+    command: &str,
+    bound: Duration,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
+    soft_run_bounded_inner(rootfs, Some(upper), &[command], bound, false)
+}
+
 /// [`soft_run_bounded`] for a command with arguments (`argv[0]` first).
 fn soft_run_bounded_argv(
     rootfs: &Path,
@@ -384,7 +399,7 @@ fn soft_run_bounded_argv(
     serde_json::Value,
     Option<String>,
 ) {
-    soft_run_bounded_inner(rootfs, argv, bound, false)
+    soft_run_bounded_inner(rootfs, None, argv, bound, false)
 }
 
 fn soft_run_bounded_with_release(
@@ -399,11 +414,12 @@ fn soft_run_bounded_with_release(
     serde_json::Value,
     Option<String>,
 ) {
-    soft_run_bounded_inner(rootfs, &[command], bound, release_after_host_wait)
+    soft_run_bounded_inner(rootfs, None, &[command], bound, release_after_host_wait)
 }
 
 fn soft_run_bounded_inner(
     rootfs: &Path,
+    upper: Option<&Path>,
     argv: &[&str],
     bound: Duration,
     release_after_host_wait: bool,
@@ -422,9 +438,12 @@ fn soft_run_bounded_inner(
         carrick_test_support::report_watch::ReportWatch::new(&stall_report)
             .expect("watch the root settlement report before starting the run")
     });
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
-        .args(["debug", "soft-run", "--rootfs"])
-        .arg(rootfs)
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"));
+    cmd.args(["debug", "soft-run", "--rootfs"]).arg(rootfs);
+    if let Some(upper) = upper {
+        cmd.arg("--upper").arg(upper);
+    }
+    let mut child = cmd
         .arg("--el1-elf")
         .arg(el1_elf())
         .arg("--summary-out")
@@ -3482,5 +3501,202 @@ fn soft_run_host_kicks_at_a_forked_childs_el0_only_pause_it() {
     assert!(
         kicks > 0,
         "the run ended before any host interrupt: {record}"
+    );
+}
+
+/// #4275: two live processes (root and forked native child) synchronize
+/// through non-private `MAP_SHARED` futexes in the shared `ZoneTables` queue
+/// on soft A64 (`MAP_SHARED|MAP_ANONYMOUS` and file-backed at distinct VAs).
+#[test]
+fn soft_run_shared_futex_two_proc_matches_native() {
+    let rootfs = tempfile::tempdir().unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(upper.path().join("tmp")).unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_futex_two_proc.c");
+    let elf = rootfs.path().join("shared_futex_two_proc");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_futex_two_proc.c");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let (status, out, stderr, record, stall) = soft_run_bounded_with_upper(
+        rootfs.path(),
+        upper.path(),
+        "/shared_futex_two_proc",
+        THREAD_RUN_BOUND,
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stall.as_deref()),
+        (Some(7), None),
+        "shared futex two-proc diverged on soft A64: {record}; stall: {stall:?}; stdout:\n{stdout}\nstderr: {stderr}"
+    );
+    for expected in [
+        "anon_child_wait_parent_wake=1",
+        "anon_parent_wait_child_wake=1",
+        "file_diff_va_child_wait_parent_wake=1",
+        "file_diff_va_parent_wait_child_wake=1",
+        "anon_diff_offset_no_wake=1",
+        "diff_object_same_va_no_wake=1",
+        "private_wait_shared_wake_disjoint=1",
+        "shared_wait_private_wake_disjoint=1",
+        "anon_timed_rel_etimedout=1",
+        "bitset_mono_abs_past_etimedout=1",
+        "bitset_mono_abs_wake=1",
+        "bitset_real_abs_past_etimedout=1",
+        "bitset_real_abs_wake=1",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected} in soft A64 stdout:\n{stdout}\nrecord: {record}"
+        );
+    }
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
+    );
+}
+
+/// #4275 review P0: a read-only `MAP_SHARED` file mapping in a forked native
+/// child is private copied custody (`SHARED_READ_ONLY`), not a live window.
+/// After the root stores 1 and wakes, the child's `FUTEX_WAIT(w, 0)` must
+/// never block (returning `-ENOSYS` when unrouted, or `-EAGAIN` if read-only
+/// shared maps become live windows — never `ETIMEDOUT` or `0`).
+#[test]
+fn soft_run_shared_ro_file_futex_never_blocks() {
+    let rootfs = tempfile::tempdir().unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(rootfs.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(upper.path().join("tmp")).unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_ro_file_futex.c");
+    let elf = rootfs.path().join("shared_ro_file_futex");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_ro_file_futex.c");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let (status, out, stderr, record, stall) = soft_run_bounded_with_upper(
+        rootfs.path(),
+        upper.path(),
+        "/shared_ro_file_futex",
+        THREAD_RUN_BOUND,
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert_eq!(
+        (status, stall.as_deref()),
+        (Some(7), None),
+        "shared ro file futex failed on soft A64: {record}; stall: {stall:?}; stdout:\n{stdout}\nstderr: {stderr}"
+    );
+    let line = stdout.trim();
+    assert!(
+        line == "ro_wait_ret=-1 ro_wait_err=38" || line == "ro_wait_ret=-1 ro_wait_err=11",
+        "read-only MAP_SHARED FUTEX_WAIT must return ENOSYS (unrouted) or EAGAIN (live window), never block: got {line:?}\nrecord: {record}"
+    );
+    if line == "ro_wait_ret=-1 ro_wait_err=38" {
+        let counted_futex = record["counted_enosys"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row[0].as_u64() == Some(98)));
+        assert!(
+            counted_futex,
+            "unrouted read-only MAP_SHARED futex must be counted in counted_enosys: {record}"
+        );
+    }
+}
+
+/// #3415: fork(2) with anonymous pages neither process has touched. A
+/// private page is each process's own on its first store (the child's store
+/// into a page the parent never touched SIGSEGVed the native child), and a
+/// shared page is one object both see. Both processes stay live across
+/// every store the fixture checks; each case names its failing stage.
+#[test]
+fn soft_run_fork_untouched_anonymous_pages_are_private_and_shared() {
+    let rootfs = fixture_rootfs_with_flags(
+        "fork_untouched_anon.c",
+        "fork_untouched_anon",
+        &["-fno-stack-protector"],
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_untouched_anon", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
+    // The native output, except that this lane still refuses to hand the
+    // child a page that may hold the parent's bytes and is absent at the
+    // fork (#4317). Wrong bytes print `FAIL` and match nothing here; a
+    // refusal that starts being served changes this list.
+    let expected = [
+        "CASE w12_child_write OK",
+        "CASE both_write_private OK",
+        "CASE parent_first OK",
+        "CASE mixed_pages OK",
+        "CASE copyout_before_fork OK",
+        "CASE host_copyout_before_fork OK",
+        "CASE host_copyout_reused OK",
+        "CASE host_copyout_reused_none OK",
+        "CASE shared_anon OK",
+        "CASE shared_parent_first OK",
+        "CASE shared_parent_unmaps OK",
+        "CASE shared_fixed OK",
+        "REFUSED shared_prot_none child mprotect_rw got=-38",
+        "REFUSED shared_fixed_none child mprotect_rw got=-38",
+        "CASE prot_none_untouched OK",
+        "CASE prot_none_rw_untouched OK",
+        "REFUSED prot_none_data child mprotect_rw got=-38",
+        "REFUSED prot_none_image_data child mprotect_rw got=-38",
+        "REFUSED prot_none_toggled child mprotect_rw got=-38",
+        "REFUSED prot_none_copyout child mprotect_rw got=-38",
+        "REFUSED prot_none_arena child mprotect_rw got=-38",
+        "CASE prot_none_child_data OK",
+        "FORK_UNTOUCHED_OK",
+        "",
+    ]
+    .join("\n");
+    // First, so that a truncated log still says what went wrong.
+    let failed: Vec<_> = stderr.lines().filter(|l| l.starts_with("FAIL")).collect();
+    let unexpected: Vec<_> = stdout.lines().filter(|l| !expected.contains(l)).collect();
+    assert!(
+        status == Some(0) && stdout == expected,
+        "fork_untouched_anon: status={status:?} failed={failed:?} unexpected={unexpected:?}\nstdout={stdout}\nexpected={expected}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
     );
 }

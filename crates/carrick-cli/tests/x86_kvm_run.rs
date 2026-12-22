@@ -2283,10 +2283,10 @@ fn mounted_static_x86_shared_file_window_maps_line_matches_native() {
     }
 }
 
-/// #1338 v3 C5 (A1 fence): a non-private futex WAIT and WAKE on a shared
-/// file window. Until shared futex keys for file pages land (#1338 B), both
-/// are a counted ENOSYS (-38) on x86, never a hang: the root WAITs on a
-/// window word while a forked child stores to it and WAKEs it.
+/// #1338 v3 C5 / #4275: a non-private futex WAIT and WAKE on a shared file
+/// window now meet through the neutral `ZoneTables` owner (keyed by backing
+/// `(st_dev, st_ino, offset)`), never returning the retired `-ENOSYS` fence or
+/// hanging either process.
 #[test]
 fn mounted_static_x86_shared_file_window_futex_is_fenced_never_hangs() {
     if skip_without_kvm() {
@@ -2315,14 +2315,25 @@ fn mounted_static_x86_shared_file_window_futex_is_fenced_never_hangs() {
     let mut rows: Vec<&str> = stdout.lines().collect();
     rows.sort_unstable();
     assert_eq!(
-        (guest.status.code(), rows),
-        (
-            Some(7),
-            vec!["child_wake=ffffffffffffffda", "root_wait=ffffffffffffffda"]
-        ),
+        guest.status.code(),
+        Some(7),
         "stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
+    assert_eq!(rows.len(), 2, "unexpected rows: {rows:?}");
+    let wake = rows[0];
+    let wait = rows[1];
+    assert!(
+        wake == "child_wake=0000000000000000" || wake == "child_wake=0000000000000001",
+        "child_wake must be 0 or 1, got {wake:?} (all: {rows:?})"
+    );
+    assert!(
+        wait == "root_wait=0000000000000000" || wait == "root_wait=fffffffffffffff5",
+        "root_wait must be 0 (woken) or -EAGAIN, got {wait:?} (all: {rows:?})"
+    );
+    if wake == "child_wake=0000000000000001" {
+        assert_eq!(wait, "root_wait=0000000000000000");
+    }
 }
 
 /// #1338 A1 interim shrink fence: a shrink of a host file a shared file
@@ -6110,6 +6121,62 @@ fn mounted_static_x86_native_child_owed_retouch_matches_native() {
     assert_eq!(
         String::from_utf8_lossy(&guest.stdout),
         String::from_utf8_lossy(&native.stdout),
+        "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), Some(0));
+}
+
+/// #3415: fork(2) with anonymous pages neither process has touched, two
+/// live processes per case. A private page is each process's own on its
+/// first store and a shared page is one object both see; the native run is
+/// the oracle.
+#[test]
+fn mounted_static_x86_fork_untouched_anonymous_pages_match_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("fork-untouched-anon");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fork_untouched_anon.c");
+    x86_process_entry::compile_static_fixture(
+        &source,
+        &elf,
+        &["-O2", "-nostdlib", "-fno-stack-protector"],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native x86 fork-untouched-anon oracle");
+    assert!(
+        String::from_utf8_lossy(&native.stdout).ends_with("FORK_UNTOUCHED_OK\n"),
+        "native oracle: {:?}; stderr: {}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.status.code(), Some(0));
+    // The one difference allowed: x86 refuses to fork a space holding a
+    // page that was stored to and is now PROT_NONE (#2875, #4317). Anything
+    // else there, the parent's bytes included, changes this list.
+    let mut expected = String::from_utf8_lossy(&native.stdout).into_owned();
+    for (case, forker) in [
+        ("prot_none_data", "parent"),
+        ("prot_none_image_data", "parent"),
+        ("prot_none_toggled", "parent"),
+        ("prot_none_copyout", "parent"),
+        ("prot_none_arena", "parent"),
+        ("prot_none_child_data", "child"),
+    ] {
+        let served = format!("CASE {case} OK\n");
+        assert!(expected.contains(&served), "native oracle: {expected}");
+        expected = expected.replace(&served, &format!("REFUSED {case} {forker} fork got=-5\n"));
+    }
+    let guest = run_mounted_binary(&elf, "fork-untouched-anon", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        expected,
         "guest stdout vs the native oracle; status: {:?}; stderr: {}",
         guest.status,
         String::from_utf8_lossy(&guest.stderr)
@@ -11333,4 +11400,138 @@ fn mounted_static_x86_host_write_faults_matches_native() {
     let elf = dir.path().join("host_write_faults");
     compile_assembly("host_write_faults.c", &elf);
     compare_mounted_binary_with_native(&elf, b"HOST_WRITE_FAULTS_OK\n", 0, "host_write_faults.c");
+}
+
+/// #4275: two live processes (parent and forked child) synchronize through
+/// non-private `MAP_SHARED` futexes in the ring (`MAP_SHARED|MAP_ANONYMOUS`
+/// and file-backed at distinct guest VAs and mapping offsets), verifying
+/// exact wait/wake returns, distinct-offset and distinct-object isolation,
+/// private/shared disjointness, relative timeout `ETIMEDOUT`, and
+/// `FUTEX_WAIT_BITSET` (monotonic and `FUTEX_CLOCK_REALTIME` absolute
+/// deadlines + bitset filtering).
+#[test]
+fn mounted_static_x86_shared_futex_two_proc() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/shared_futex_two_proc.c");
+    let elf = dir.path().join("shared-futex-two-proc");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_futex_two_proc.c");
+    assert!(
+        compile.status.success(),
+        "compile failed: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let work = tempfile::tempdir().unwrap();
+    let native = clean_command(&elf)
+        .current_dir(work.path())
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run native shared-futex-two-proc oracle");
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "native oracle stderr: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let guest = run_mounted_binary(&elf, "shared-futex-two-proc", false);
+    assert_eq!(
+        guest.status.code(),
+        Some(7),
+        "guest stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest output must match native Linux oracle"
+    );
+}
+
+/// #4275 review P0: a read-only `MAP_SHARED` file mapping in a forked native
+/// child is private copied custody (`SHARED_READ_ONLY`), not a live window.
+/// After a writable parent mapping stores 1 and wakes, the child's
+/// `FUTEX_WAIT(w, 0)` must never block (returning `-ENOSYS` when unrouted, or
+/// `-EAGAIN` if read-only shared maps become live windows — never `ETIMEDOUT`
+/// or `0`).
+#[test]
+fn mounted_static_x86_shared_ro_file_futex_never_blocks() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/shared_ro_file_futex.c");
+    let elf = dir.path().join("shared-ro-file-futex");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
+        ])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile shared_ro_file_futex.c");
+    assert!(
+        compile.status.success(),
+        "compile failed: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let work = tempfile::tempdir().unwrap();
+    let native = clean_command(&elf)
+        .current_dir(work.path())
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("run native shared-ro-file-futex oracle");
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "native oracle stderr: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout).trim(),
+        "ro_wait_ret=-1 ro_wait_err=11",
+        "native Linux oracle must return EAGAIN on live read-only MAP_SHARED"
+    );
+    let guest = run_mounted_binary(&elf, "shared-ro-file-futex", false);
+    let stdout = String::from_utf8_lossy(&guest.stdout);
+    assert_eq!(
+        guest.status.code(),
+        Some(7),
+        "guest stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    let line = stdout.trim();
+    assert!(
+        line == "ro_wait_ret=-1 ro_wait_err=38" || line == "ro_wait_ret=-1 ro_wait_err=11",
+        "read-only MAP_SHARED FUTEX_WAIT must return ENOSYS (unrouted) or EAGAIN (live window), never block: got {line:?}"
+    );
 }

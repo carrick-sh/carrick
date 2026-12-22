@@ -1218,7 +1218,7 @@ pub(super) mod tests {
             DescriptorTxnId, InlineJournal, PageSpan, PrimaryTableWords, TableGrants, TerminalEdit,
             execute_descriptor_txn,
         };
-        use carrick_mmu_core::aarch64::{PtOp, SubstrateGpa, TerminalRule, indices};
+        use carrick_mmu_core::aarch64::{PtOp, SubstrateGpa, TerminalRule, UntouchedTag, indices};
         use core::sync::atomic::{AtomicU64, Ordering};
         use std::io::{Read, Seek, Write};
         use std::os::fd::AsRawFd;
@@ -1363,6 +1363,7 @@ pub(super) mod tests {
                                 deny_host_buffers: false,
                                 fork_arm: true,
                                 adopt_private: true,
+                                untouched: UntouchedTag::Drop,
                             },
                             asid_scoped: true,
                             excluded_ipa: 0,

@@ -1447,6 +1447,11 @@ fn shared_futex_opaque_private_and_shared_classification<
         Ok(false),
         "MAP_SHARED read-only file mapping must stay unadmitted"
     );
+    assert_eq!(
+        shared_futex_mapping(portal, handle, PROBE_SLOT, UserVa::new(shared_ro_file + 8),),
+        Ok(None),
+        "SHARED_READ_ONLY snapshot mapping must stay unrouted for shared futexes"
+    );
 }
 
 #[test]
@@ -3016,4 +3021,560 @@ fn refundable_peer_rebound_before_enrol_probes_once_and_retires_aarch64() {
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
+}
+
+/// #4275: `shared_futex_mapping` classifies `MAP_PRIVATE` as `SharedPrivate`,
+/// live `MAP_SHARED` window mappings with a recorded `(st_dev, st_ino)` as
+/// `SharedObject { object, offset }` (advancing `offset` from mapping base),
+/// and leaves `SHARED_READ_ONLY` snapshots and unbacked/missing-object/
+/// misaligned/straddling words unrouted.
+fn shared_futex_object_classification_and_cross_mm_wake<
+    'a,
+    P: carrick_core_abi::PinnedMetadataExtent,
+    Policy: carrick_core::mm::reservation::ReservationPolicy,
+    Geometry: carrick_core::mm::reservation::ReservationGeometry,
+    Venue: carrick_core::mm::transaction::OwnerVenue<C>,
+    B: carrick_mmu_core::owner_mmu::OwnerMmu,
+    C: ProcessContext + 'static,
+>(
+    portal: &carrick_core::mm::transaction::MmPortal<'a, P, Policy, Geometry, Venue, B, C>,
+    zone: &carrick_sched_core::ZoneTables<C>,
+    handle_a: carrick_core_abi::El1MmHandle,
+    handle_b: carrick_core_abi::El1MmHandle,
+    base: u64,
+) {
+    use carrick_core_abi::{
+        HostBackingIdentity, HostFileObjectIdentity, ReservationNodeFlags, ReservationProtection,
+        ReservationRange,
+    };
+    use carrick_personality_linux::sched::SharedFutexClass;
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let rw = ReservationProtection::READ_WRITE;
+    let ro = ReservationProtection::READ;
+    let page = 0x1000u64;
+    let va_a = base + 0x20_0000;
+    let va_b = base + 0x35_0000;
+    let va_unbacked = base + 0x40_0000;
+    let va_no_obj = base + 0x41_0000;
+    let va_other_obj = base + 0x42_0000;
+    let va_ro_shared = base + 0x43_0000;
+
+    let backing_a = HostBackingIdentity::new(nz(101), nz(1), 0x1000);
+    let backing_b = HostBackingIdentity::new(nz(202), nz(1), 0x1000);
+    let backing_no_obj = HostBackingIdentity::new(nz(303), nz(1), 0);
+    let backing_other = HostBackingIdentity::new(nz(404), nz(1), 0x1000);
+    let backing_ro = HostBackingIdentity::new(nz(405), nz(1), 0x1000);
+    let obj_main = HostFileObjectIdentity::new(9, nz(777));
+    let obj_other = HostFileObjectIdentity::new(9, nz(888));
+    let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+    let ro_flags = ReservationNodeFlags::PRIVATE
+        .union(ReservationNodeFlags::FILE)
+        .union(ReservationNodeFlags::SHARED_READ_ONLY);
+
+    {
+        let mut root_a = portal.root(handle_a.mm(), HELD_SLOT).unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_a, va_a + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_a),
+            )
+            .unwrap();
+        root_a.record_source_object(backing_a, obj_main).unwrap();
+        root_a
+            .insert_opaque(
+                ReservationRange::new(va_unbacked, va_unbacked + page).unwrap(),
+                rw,
+                ReservationNodeFlags::SHARED_ANONYMOUS,
+            )
+            .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_no_obj, va_no_obj + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_no_obj),
+            )
+            .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_other_obj, va_other_obj + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_other),
+            )
+            .unwrap();
+        root_a
+            .record_source_object(backing_other, obj_other)
+            .unwrap();
+        root_a
+            .insert_opaque_backed(
+                ReservationRange::new(va_ro_shared, va_ro_shared + page).unwrap(),
+                ro,
+                ro_flags,
+                Some(backing_ro),
+            )
+            .unwrap();
+        root_a.record_source_object(backing_ro, obj_main).unwrap();
+    }
+    {
+        let mut root_b = portal.root(handle_b.mm(), HELD_SLOT).unwrap();
+        root_b
+            .insert_opaque_backed(
+                ReservationRange::new(va_b, va_b + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_b),
+            )
+            .unwrap();
+        root_b.record_source_object(backing_b, obj_main).unwrap();
+    }
+
+    let class_a = shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_a + 0x40))
+        .unwrap()
+        .expect("va_a must resolve to SharedObject");
+    let class_b = shared_futex_mapping(portal, handle_b, PROBE_SLOT, UserVa::new(va_b + 0x40))
+        .unwrap()
+        .expect("va_b must resolve to SharedObject");
+    assert_eq!(
+        class_a,
+        SharedFutexClass::SharedObject {
+            object: obj_main,
+            offset: 0x1040,
+        }
+    );
+    assert_eq!(class_a, class_b);
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_unbacked + 0x40)
+        ),
+        Ok(None),
+        "unbacked SHARED_ANONYMOUS must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_no_obj + 0x40)),
+        Ok(None),
+        "SHARED_WINDOW without source_object must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(portal, handle_a, PROBE_SLOT, UserVa::new(va_a + 0x42)),
+        Ok(None),
+        "misaligned address must remain unrouted"
+    );
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_other_obj + 0x40),
+        ),
+        Ok(Some(SharedFutexClass::SharedObject {
+            object: obj_other,
+            offset: 0x1040,
+        }))
+    );
+    assert_eq!(
+        shared_futex_mapping(
+            portal,
+            handle_a,
+            PROBE_SLOT,
+            UserVa::new(va_ro_shared + 0x40),
+        ),
+        Ok(None),
+        "SHARED_READ_ONLY snapshot must stay unrouted even with a recorded source_object"
+    );
+
+    // Cross-MM wake via distinct VAs meets in ZoneTables.
+    let key_a = carrick_personality_linux::sched::shared_futex_queue_key(
+        class_a,
+        handle_a.mm(),
+        UserVa::new(va_a + 0x40),
+    )
+    .unwrap();
+    let key_b = carrick_personality_linux::sched::shared_futex_queue_key(
+        class_b,
+        handle_b.mm(),
+        UserVa::new(va_b + 0x40),
+    )
+    .unwrap();
+    assert_eq!(key_a, key_b);
+    let rec_a = zone
+        .alloc_record(carrick_sched_core::ThreadIdentity {
+            tid: 901,
+            serial: 901,
+            mm: handle_a.mm().raw(),
+            file_table: 0,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    let guard = zone.futex_bucket_for(key_a).unwrap();
+    let seq = zone.next_seq(rec_a);
+    zone.enqueue_observed_for(&guard, rec_a, seq, key_a, u32::MAX, 0, None)
+        .unwrap();
+    zone.publish_park(rec_a, seq);
+    drop(guard);
+
+    let wake_guard = zone.futex_bucket_for(key_b).unwrap();
+    let mut effects = carrick_sched_core::WakeEffects::default();
+    let woken = zone.wake_placed_for(
+        wake_guard,
+        key_b,
+        u32::MAX,
+        1,
+        SlotId::from_index(0).unwrap(),
+        &mut effects,
+    );
+    assert_eq!(
+        woken, 1,
+        "process B at va_b must wake process A waiting at va_a via shared (st_dev, st_ino, offset)"
+    );
+}
+
+#[test]
+fn shared_futex_object_cross_mm_wake_aarch64() {
+    use crate::mm_portal::test_support::{ROOT, Region, VA, admit_notified, nodes};
+    let region = Region::new();
+    let zone = region.zone();
+    let mm_a = admit_notified(&region, 81, ROOT, 1, 0);
+    let mm_b = admit_notified(&region, 82, ROOT + 0x4000, 1, 0);
+    let view = nodes(&region);
+    let portal: crate::mm_portal::MmPortal<'_, crate::mm_portal::test_support::NoPin> =
+        crate::mm_portal::MmPortal::new(
+            NonZeroU64::new(1).unwrap(),
+            region.table(),
+            &zone.spaces,
+            &view,
+        )
+        .with_zone(zone)
+        .unwrap();
+    let handle_a = portal.admitted_handle(mm_a, 0).unwrap();
+    let handle_b = portal.admitted_handle(mm_b, 0).unwrap();
+    shared_futex_object_classification_and_cross_mm_wake(&portal, zone, handle_a, handle_b, VA);
+}
+
+#[test]
+fn shared_futex_object_cross_mm_wake_x86() {
+    use crate::mm_portal::test_support::{
+        NoPin, ROOT, Region, VA, admit_notified_x86, x86_nodes, x86_roots, x86_zone,
+    };
+    type X86Portal<'a> = carrick_core::mm::transaction::MmPortal<
+        'a,
+        NoPin,
+        carrick_personality_linux::mm::LinuxReservationPolicy,
+        carrick_el1::memory::reservations::X86Cpl0ReservationGeometry,
+        X86Venue,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        carrick_sched_core::ParkedContextWords,
+    >;
+    let region = Region::new();
+    let zone = x86_zone(&region);
+    let mm_a = admit_notified_x86(&region, 81, ROOT, 1, 0);
+    let mm_b = admit_notified_x86(&region, 82, ROOT + 0x4000, 1, 0);
+    let view = x86_nodes(&region);
+    let portal: X86Portal<'_> = carrick_core::mm::transaction::MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        x86_roots(&region),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap()
+    .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let handle_a = portal.admitted_handle(mm_a, 0).unwrap();
+    let handle_b = portal.admitted_handle(mm_b, 0).unwrap();
+    shared_futex_object_classification_and_cross_mm_wake(&portal, zone, handle_a, handle_b, VA);
+}
+
+struct FutexMappingClassGuard;
+impl Drop for FutexMappingClassGuard {
+    fn drop(&mut self) {
+        crate::native_process_runtime::host_test_support::FUTEX_MAPPING_CLASS
+            .with(|slot| slot.set(None));
+    }
+}
+
+struct SnapshotWordCopy {
+    expected_addr: u64,
+    word: u32,
+}
+impl UserCopy for SnapshotWordCopy {
+    fn copy_in(&mut self, dst: &mut [u8], _: UserVa) -> CopyOutcome {
+        dst.fill(0);
+        CopyOutcome::Done
+    }
+    fn copy_out(&mut self, _: UserVa, _: &[u8]) -> CopyOutcome {
+        panic!("futex snapshot witness only reads")
+    }
+    fn atomic_load_u32(&mut self, address: UserVa, out: &mut u32) -> CopyOutcome {
+        assert_eq!(address.raw(), self.expected_addr);
+        *out = self.word;
+        CopyOutcome::Done
+    }
+}
+
+/// #4275 review P0: a `SHARED_READ_ONLY` mapping is private copied custody
+/// (`PRIVATE|FILE`, a snapshot taken at fault time). When another process
+/// holding a writable `SHARED_WINDOW` on the same `(st_dev, st_ino)` stores 1
+/// and wakes, the reader's `FUTEX_WAIT(w, 0)` on its stale snapshot word 0
+/// must never block (it stays unrouted, returning `None` / counted `ENOSYS`,
+/// and never falls through to `SharedPrivate`).
+fn shared_ro_file_futex_never_blocks_on_private_snapshot<
+    'a,
+    P: carrick_core_abi::PinnedMetadataExtent,
+    Policy: carrick_core::mm::reservation::ReservationPolicy,
+    Geometry: carrick_core::mm::reservation::ReservationGeometry,
+    Venue: carrick_core::mm::transaction::OwnerVenue<C>,
+    B: carrick_mmu_core::owner_mmu::OwnerMmu,
+    BFork: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    C: ProcessContext + 'static,
+>(
+    portal: &carrick_core::mm::transaction::MmPortal<'a, P, Policy, Geometry, Venue, B, C>,
+    zone: &carrick_sched_core::ZoneTables<C>,
+    handle_reader: carrick_core_abi::El1MmHandle,
+    handle_writer: carrick_core_abi::El1MmHandle,
+    base: u64,
+    make: impl Fn(AddressContext<RootGpa>) -> C,
+) {
+    use carrick_core_abi::{
+        HostBackingIdentity, HostFileObjectIdentity, ReservationNodeFlags, ReservationProtection,
+        ReservationRange,
+    };
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let rw = ReservationProtection::READ_WRITE;
+    let ro = ReservationProtection::READ;
+    let page = 0x1000u64;
+    let va_reader = base + 0x20_0000;
+    let va_writer = base + 0x35_0000;
+    let backing_reader = HostBackingIdentity::new(nz(501), nz(1), 0x1000);
+    let backing_writer = HostBackingIdentity::new(nz(502), nz(1), 0x1000);
+    let obj_main = HostFileObjectIdentity::new(9, nz(777));
+    let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+    let ro_flags = ReservationNodeFlags::PRIVATE
+        .union(ReservationNodeFlags::FILE)
+        .union(ReservationNodeFlags::SHARED_READ_ONLY);
+
+    {
+        let mut root_reader = portal.root(handle_reader.mm(), HELD_SLOT).unwrap();
+        root_reader
+            .insert_opaque_backed(
+                ReservationRange::new(va_reader, va_reader + page).unwrap(),
+                ro,
+                ro_flags,
+                Some(backing_reader),
+            )
+            .unwrap();
+        root_reader
+            .record_source_object(backing_reader, obj_main)
+            .unwrap();
+    }
+    {
+        let mut root_writer = portal.root(handle_writer.mm(), HELD_SLOT).unwrap();
+        root_writer
+            .insert_opaque_backed(
+                ReservationRange::new(va_writer, va_writer + page).unwrap(),
+                rw,
+                win_flags,
+                Some(backing_writer),
+            )
+            .unwrap();
+        root_writer
+            .record_source_object(backing_writer, obj_main)
+            .unwrap();
+    }
+
+    let writer_class = shared_futex_mapping(
+        portal,
+        handle_writer,
+        PROBE_SLOT,
+        UserVa::new(va_writer + 0x40),
+    );
+    let reader_class = shared_futex_mapping(
+        portal,
+        handle_reader,
+        PROBE_SLOT,
+        UserVa::new(va_reader + 0x40),
+    )
+    .expect("shared_futex_mapping must succeed for reader");
+    assert!(
+        matches!(
+            writer_class,
+            Ok(Some(carrick_personality_linux::sched::SharedFutexClass::SharedObject {
+                object,
+                offset: 0x1040,
+            })) if object == obj_main
+        ),
+        "writable SHARED_WINDOW mapping must resolve to SharedObject: {writer_class:?}"
+    );
+
+    let fixture = Fixture::<C>::new::<BFork>(&make);
+    let run_zone = fixture.zone;
+    let mut service = Physical {
+        zone: run_zone,
+        page: fixture.page,
+        controls: core::slice::from_ref(fixture.control),
+        copies: Vec::new(),
+        tid_words: BTreeMap::new(),
+        tid_wakes: 0,
+        tid_writes: Vec::new(),
+        child_copy_error: None,
+        prepare_copy_error: None,
+        child_copy_error_at: None,
+        on_copy_complete: None,
+        native_ipc: None,
+        refuse_copy: false,
+        waker_slot: carrick_sched_core::SlotId::new(0),
+        on_signal_clock: None,
+    };
+    let source = BornInZoneSource {
+        zone: run_zone,
+        slot: fixture.slot,
+    };
+    let saved = make(fixture.address);
+    let _guard = FutexMappingClassGuard;
+
+    // Writer stores 1 in its live window and issues FUTEX_WAKE(w, 1).
+    crate::native_process_runtime::host_test_support::FUTEX_MAPPING_CLASS
+        .with(|slot| slot.set(Some(Ok(writer_class.unwrap()))));
+    let mut writer_copy = SnapshotWordCopy {
+        expected_addr: va_writer + 0x40,
+        word: 1,
+    };
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let wake = entry.native_futex(
+            FutexCall {
+                args: [va_writer + 0x40, 1 /* FUTEX_WAKE */, 1, 0, 0, 0],
+            },
+            &mut writer_copy,
+        );
+        assert!(
+            matches!(wake, Some(LifecycleOutcome::Returned { result, .. }) if result.raw() == 0),
+            "writer wake with no waiters yet must return 0"
+        );
+    }
+
+    // Reader still holds stale snapshot word 0 and calls FUTEX_WAIT(w, 0).
+    // It must stay unrouted (None -> counted ENOSYS), never park/block.
+    crate::native_process_runtime::host_test_support::FUTEX_MAPPING_CLASS
+        .with(|slot| slot.set(Some(Ok(reader_class))));
+    let mut reader_copy = SnapshotWordCopy {
+        expected_addr: va_reader + 0x40,
+        word: 0,
+    };
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let wait = entry.native_futex(
+            FutexCall {
+                args: [va_reader + 0x40, 0 /* FUTEX_WAIT */, 0, 0, 0, 0],
+            },
+            &mut reader_copy,
+        );
+        assert!(
+            wait.is_none() && reader_class.is_none(),
+            "SHARED_READ_ONLY reader FUTEX_WAIT on stale snapshot must be unrouted, never block (reader_class={reader_class:?}, parked={})",
+            matches!(wait, Some(LifecycleOutcome::Transferred { .. }))
+        );
+    }
+    let _ = zone;
+}
+
+#[test]
+fn shared_ro_file_futex_never_blocks_aarch64() {
+    use crate::mm_portal::test_support::{ROOT, Region, VA, admit_notified, nodes};
+    let region = Region::new();
+    let zone = region.zone();
+    let mm_reader = admit_notified(&region, 91, ROOT, 1, 0);
+    let mm_writer = admit_notified(&region, 92, ROOT + 0x4000, 1, 0);
+    let view = nodes(&region);
+    let portal: crate::mm_portal::MmPortal<'_, crate::mm_portal::test_support::NoPin> =
+        crate::mm_portal::MmPortal::new(
+            NonZeroU64::new(1).unwrap(),
+            region.table(),
+            &zone.spaces,
+            &view,
+        )
+        .with_zone(zone)
+        .unwrap();
+    let handle_reader = portal.admitted_handle(mm_reader, 0).unwrap();
+    let handle_writer = portal.admitted_handle(mm_writer, 0).unwrap();
+    shared_ro_file_futex_never_blocks_on_private_snapshot::<
+        _,
+        _,
+        _,
+        _,
+        _,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        _,
+    >(&portal, zone, handle_reader, handle_writer, VA, arm_words);
+}
+
+#[test]
+fn shared_ro_file_futex_never_blocks_x86() {
+    use crate::mm_portal::test_support::{
+        NoPin, ROOT, Region, VA, admit_notified_x86, x86_nodes, x86_roots, x86_zone,
+    };
+    type X86Portal<'a> = carrick_core::mm::transaction::MmPortal<
+        'a,
+        NoPin,
+        carrick_personality_linux::mm::LinuxReservationPolicy,
+        carrick_el1::memory::reservations::X86Cpl0ReservationGeometry,
+        X86Venue,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        carrick_sched_core::ParkedContextWords,
+    >;
+    let region = Region::new();
+    let zone = x86_zone(&region);
+    let mm_reader = admit_notified_x86(&region, 91, ROOT, 1, 0);
+    let mm_writer = admit_notified_x86(&region, 92, ROOT + 0x4000, 1, 0);
+    let view = x86_nodes(&region);
+    let portal: X86Portal<'_> = carrick_core::mm::transaction::MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        x86_roots(&region),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap()
+    .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let handle_reader = portal.admitted_handle(mm_reader, 0).unwrap();
+    let handle_writer = portal.admitted_handle(mm_writer, 0).unwrap();
+    shared_ro_file_futex_never_blocks_on_private_snapshot::<
+        _,
+        _,
+        _,
+        _,
+        _,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        _,
+    >(&portal, zone, handle_reader, handle_writer, VA, words);
 }

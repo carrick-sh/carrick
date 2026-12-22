@@ -3097,7 +3097,7 @@ impl SoftA64ExitService {
                     let ZoneFutexWaitForward {
                         queue,
                         guest_address,
-                        scheduler_address,
+                        queue_key,
                         value,
                         bitset,
                         timeout,
@@ -3127,7 +3127,7 @@ impl SoftA64ExitService {
                         generation,
                         queue,
                         guest_address,
-                        scheduler_address,
+                        queue_key,
                         value,
                         bitset,
                         index,

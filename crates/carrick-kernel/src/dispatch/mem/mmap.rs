@@ -1100,15 +1100,42 @@ impl<'a> MemView<'a> {
             // invariant). The dispatcher reserves the alias IPA and hands the
             // runtime a MapHostAlias carrying a dup'd fd; the runtime mmaps it
             // and builds the VA->IPA stage-1 path.
-            if !map_flags.contains(LinuxMmapFlags::ANONYMOUS)
+            // On Linux, live `MAP_SHARED` file aliases only need host page
+            // alignment (4 KiB on standard x86_64/arm64 hosts), whereas macOS
+            // HVF requires the 16 KiB Apple Silicon granule.
+            let shared_alias_granule = if cfg!(target_os = "linux") {
+                // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+                let host = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if host > 0 && (host as u64).is_power_of_two() {
+                    host as u64
+                } else {
+                    hvf_page
+                }
+            } else {
+                hvf_page
+            };
+            let shared_file_alias_candidate = !map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Shared
                 && !map_flags.contains(LinuxMmapFlags::FIXED)
-                && offset.is_multiple_of(hvf_page)
-            {
+                && offset.is_multiple_of(shared_alias_granule);
+            let shared_anon_window = map_flags.contains(LinuxMmapFlags::ANONYMOUS)
+                && map_sharing == MmapSharing::Shared
+                && !map_flags.contains(LinuxMmapFlags::FIXED)
+                && crate::el1_zone::shared_futex_enabled()
+                && (requested.0 == 0
+                    || !mmap_address_uses_alias(
+                        requested.0,
+                        length,
+                        this.mem().lock().layout,
+                        user_ceiling,
+                    ));
+            if shared_file_alias_candidate || shared_anon_window {
                 let mut alias_description: Option<(
                     Arc<crate::kernel::FileDescription>,
                     Option<Arc<crate::kernel::objects::MappedFileReference>>,
                 )> = None;
+                let mut alias_offset = offset;
+                let mut alias_path = proc_map_path.clone();
                 // Sealing bookkeeping for a memfd alias, computed exactly as the
                 // snapshot path below computes it: a mapping of a memfd sealed
                 // F_SEAL_WRITE/F_SEAL_FUTURE_WRITE is read-only and must refuse
@@ -1116,7 +1143,77 @@ impl<'a> MemView<'a> {
                 // unsealed memfd makes F_ADD_SEALS F_SEAL_WRITE EBUSY.
                 let mut alias_write_sealed_shared = false;
                 let mut alias_writable_memfd: Option<Arc<crate::kernel::FileDescription>> = None;
-                let dup_fd = {
+                let dup_fd = if shared_anon_window {
+                    // On carriers where root and native descendants share
+                    // `ZoneTables` for `MAP_SHARED` futexes (`soft-a64`, #4275),
+                    // back root `MAP_SHARED|MAP_ANONYMOUS` with an unlinked host
+                    // file window so both processes share the same pages and
+                    // `(st_dev, st_ino, offset)` futex queue key.
+                    let map_len = align_up_u64(length, hvf_page).unwrap_or(length);
+                    let Ok(size) = libc::off_t::try_from(map_len) else {
+                        return Ok(request.refused(
+                            MmapRefusal::Internal("shared anon length overflows off_t"),
+                            LINUX_ENOMEM,
+                        ));
+                    };
+                    let Some(host_file) = crate::dispatch::fd_table::create_unlinked_host_file("shmem")
+                    else {
+                        return Ok(request.refused(
+                            MmapRefusal::Internal("shared anon host file creation failed"),
+                            LINUX_ENOMEM,
+                        ));
+                    };
+                    use std::os::fd::{AsRawFd, IntoRawFd};
+                    // SAFETY: `host_file` is a fresh descriptor owned by this call.
+                    if unsafe { libc::ftruncate(host_file.as_raw_fd(), size) } != 0 {
+                        return Ok(request.refused(
+                            MmapRefusal::Internal("shared anon host file resize failed"),
+                            LINUX_ENOMEM,
+                        ));
+                    }
+                    // SAFETY: `host_file` is open and valid; `dup_fd` is transferred
+                    // to `MapHostAlias` or closed on any early refusal below.
+                    let d = unsafe { libc::dup(host_file.as_raw_fd()) };
+                    if d < 0 {
+                        return Ok(request.refused(
+                            MmapRefusal::Internal("shared anon host file dup failed"),
+                            LINUX_ENOMEM,
+                        ));
+                    }
+                    let description = OpenDescription::HostFile {
+                        base: crate::dispatch::fd_table::OpenDescriptionBase::new(
+                            carrick_abi::LINUX_O_RDWR,
+                        )
+                        .with_fs_identity(carrick_vfs::FsIdentity::Tmpfs),
+                        host_fd: crate::dispatch::fd_table::HostFdRef::new(host_file.into_raw_fd()),
+                        metadata: carrick_vfs::rootfs::RootFsMetadata {
+                            path: std::path::PathBuf::from("/dev/zero (deleted)"),
+                            kind: carrick_vfs::rootfs::RootFsEntryKind::File,
+                            mode: 0o600,
+                            size: size as usize,
+                        },
+                        writable: true,
+                    };
+                    let file = crate::dispatch::fd_table::kernel_file_description(
+                        Arc::new(parking_lot::RwLock::new(description)),
+                        carrick_abi::LINUX_O_RDWR,
+                    );
+                    file.retain_fd_ref();
+                    let mapping =
+                        file.retain_mapping(crate::kernel::objects::MappingAdmission::Descriptor);
+                    file.release_fd_ref();
+                    let Some(mapping) = mapping else {
+                        unsafe { libc::close(d) };
+                        return Ok(request.refused(
+                            MmapRefusal::Internal("shared anon mapping retention failed"),
+                            LINUX_ENOMEM,
+                        ));
+                    };
+                    alias_description = Some((file, Some(mapping)));
+                    alias_offset = 0;
+                    alias_path = "/dev/zero (deleted)".to_owned();
+                    Some(d)
+                } else {
                     let Some(open_file) = this.open_file(fd.0) else {
                         return Ok(request.refused(
                             MmapRefusal::Internal("file description vanished mid-dispatch (shared file alias)"),
@@ -1291,9 +1388,9 @@ impl<'a> MemView<'a> {
                                 len: length,
                                 prot: prot_flags,
                                 sharing: ProcMapSharing::Shared,
-                                path: proc_map_path.clone(),
-                                file_page_offset: (!proc_map_path.is_empty()).then_some(
-                                    offset / crate::core_dump::GUEST_PAGE as u64,
+                                path: alias_path.clone(),
+                                file_page_offset: (!alias_path.is_empty()).then_some(
+                                    alias_offset / crate::core_dump::GUEST_PAGE as u64,
                                 ),
                                 droppable: map_flags.contains(LinuxMmapFlags::DROPPABLE),
                                 semantic_vmas: None,
@@ -1309,8 +1406,8 @@ impl<'a> MemView<'a> {
                                     SharedFileAliasCommit {
                                         description,
                                         mapping,
-                                        extent_base: Gpa::new(ipa.saturating_sub(offset)),
-                                        row_file_offset: offset,
+                                        extent_base: Gpa::new(ipa.saturating_sub(alias_offset)),
+                                        row_file_offset: alias_offset,
                                     }
                                 }),
                             },
@@ -1328,7 +1425,7 @@ impl<'a> MemView<'a> {
                             // descriptor created above and is transferred into
                             // the non-cloneable outcome exactly once.
                             fd: HostAliasOwnedFd::from(unsafe { OwnedFd::from_raw_fd(dup_fd) }),
-                            offset: offset as libc::off_t,
+                            offset: alias_offset as libc::off_t,
                             host_prot,
                             sharing: HostAliasSharing::Shared,
                         },
@@ -1737,13 +1834,18 @@ impl<'a> MemView<'a> {
             // an eager-backing heuristic (even a fresh low hint is below it).
             // Do not scrub a guest VA with no physical backing. Eager backends
             // still need the permission-independent scrub for PROT_NONE reuse.
-            let private_sparse_anonymous = (sparse_anonymous_backing || lazy_external_anonymous)
-                && map_flags.contains(LinuxMmapFlags::ANONYMOUS)
+            let private_anonymous = map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Private;
+            let private_sparse_anonymous =
+                (sparse_anonymous_backing || lazy_external_anonymous) && private_anonymous;
             let reuse_scrub_needed = !private_sparse_anonymous
                 && (reused || fixed_anonymous) && !address_uses_alias
                 && (map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                     || map_sharing == MmapSharing::Private);
+            // Before the range's old bytes go: what a host copyout by a
+            // sibling stores from here on is the new mapping's.
+            let untouched =
+                private_anonymous.then(|| memory.claim_untouched(address, length_usize));
             if reuse_scrub_needed && !lowering_candidate && !owner_file_backed {
                 // Scrub the reused region's PHYSICAL backing. MUST bypass the
                 // guest-visible permission: a region just reclaimed from munmap
@@ -1809,7 +1911,9 @@ impl<'a> MemView<'a> {
                 // is fatal only inside the eager arena (where eager backends
                 // must succeed); an out-of-arena protect_range failure is
                 // benign (KVM/NVMM host-map lazily, HVF maps the arena eagerly).
-                let publication = if owner_proposal {
+                let publication = if let Some(untouched) = untouched {
+                    memory.hide_untouched_private_range(untouched, owner_proposal)
+                } else if owner_proposal {
                     memory.protect_owner_reserved_range(address, length_usize, 0)
                 } else {
                     memory.protect_range(address, length_usize, 0)
@@ -1966,7 +2070,9 @@ impl<'a> MemView<'a> {
                     && memory
                         .resident_pages(GuestVa::new(address), 1, this.linux_page_size())
                         .is_none()
-                    && memory.protect_range(address, length_usize, 0).is_ok())
+                    && untouched.is_some_and(|untouched| {
+                        memory.hide_untouched_private_range(untouched, false).is_ok()
+                    }))
                 {
                     this.track_resident_fault_range(address, length, prot_flags);
                     // The temporary inaccessible backing is NOT the guest's VMA
@@ -4438,12 +4544,9 @@ impl<'a> MemView<'a> {
             // A committed high-VA alias has a live stage-1 translation, so its
             // protection must be edited just like the mmap arena below.
             if owner_proposal || range_within(address.0, length, layout.mmap_base, layout.mmap_size) {
-                let publication = if owner_proposal {
-                    cx.memory.protect_owner_reserved_range(address.0, len, prot)
-                } else {
-                    cx.memory.protect_range(address.0, len, prot)
-                };
-                if let Err(error) = publication {
+                if let Err(error) =
+                    cx.memory.reprotect_range(address.0, len, prot, owner_proposal)
+                {
                     tracing::error!(
                         address = address.0,
                         length,

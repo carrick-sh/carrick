@@ -218,6 +218,10 @@ pub enum DescriptorOp {
     /// Retire prepared and resident private leaves, retaining outputs for the
     /// host's lease reconciliation.
     Retire(PageSpan),
+    /// Clear shared file window leaves (unowned host-mapped L3 entries, #1338,
+    /// #4275) without creating private retirement leases. Absent entries skip
+    /// cleanly; private leaves and blocks are refused without splitting.
+    UnmapWindow(PageSpan),
     /// Repoint a private compound from `old_ipa` to the private copy at
     /// `new_ipa`. Tagged resident leaves recover only recorded write intent;
     /// backend user leaves use exact per-page permissions, and kernel leaves
@@ -445,10 +449,14 @@ impl TerminalEdit {
     /// The reclaim budget is at most `MAX_TABLE_GRANTS` (8): four bits.
     const RECLAIM_MASK: u64 = 0xf;
     const ADOPT_PRIVATE: u64 = 1 << 12;
+    const UNTOUCHED_KEEP: u64 = 1 << 13;
+    const UNTOUCHED_SET: u64 = 1 << 14;
+    /// Both bits: no page both keeps its evidence and is proven untouched.
+    const UNTOUCHED_STORED: u64 = Self::UNTOUCHED_KEEP | Self::UNTOUCHED_SET;
     const KNOWN: u64 = 0xffff;
 
     fn wire(self) -> u64 {
-        use super::{PtOp, TerminalRule};
+        use super::{PtOp, TerminalRule, UntouchedTag};
         let scoped = if self.asid_scoped {
             Self::ASID_SCOPED
         } else {
@@ -464,6 +472,7 @@ impl TerminalEdit {
                 deny_host_buffers,
                 fork_arm,
                 adopt_private,
+                untouched,
             } => {
                 let (code, exec) = match op {
                     None => (Self::OP_NONE, false),
@@ -479,13 +488,19 @@ impl TerminalEdit {
                     | flag(deny_host_buffers, Self::DENY_HOST_BUFFERS)
                     | flag(fork_arm, Self::FORK_ARM)
                     | flag(adopt_private, Self::ADOPT_PRIVATE)
+                    | match untouched {
+                        UntouchedTag::Drop => 0,
+                        UntouchedTag::Keep => Self::UNTOUCHED_KEEP,
+                        UntouchedTag::Set => Self::UNTOUCHED_SET,
+                        UntouchedTag::Stored => Self::UNTOUCHED_STORED,
+                    }
                     | scoped
             }
         }
     }
 
     fn from_wire(word: u64, excluded_ipa: u64, excluded_len: u64) -> Option<Self> {
-        use super::{PtOp, TerminalRule};
+        use super::{PtOp, TerminalRule, UntouchedTag};
         if word & !Self::KNOWN != 0 {
             return None;
         }
@@ -495,7 +510,15 @@ impl TerminalEdit {
             & (Self::RESET_RETIRED
                 | Self::DENY_HOST_BUFFERS
                 | Self::FORK_ARM
-                | Self::ADOPT_PRIVATE);
+                | Self::ADOPT_PRIVATE
+                | Self::UNTOUCHED_KEEP
+                | Self::UNTOUCHED_SET);
+        let untouched = match flags & Self::UNTOUCHED_STORED {
+            0 => UntouchedTag::Drop,
+            Self::UNTOUCHED_KEEP => UntouchedTag::Keep,
+            Self::UNTOUCHED_SET => UntouchedTag::Set,
+            _ => UntouchedTag::Stored,
+        };
         let op = match word & 0b111 {
             Self::OP_NONE => None,
             Self::OP_INVALIDATE => Some(PtOp::Invalidate),
@@ -534,6 +557,7 @@ impl TerminalEdit {
                 deny_host_buffers: word & Self::DENY_HOST_BUFFERS != 0,
                 fork_arm: word & Self::FORK_ARM != 0,
                 adopt_private: word & Self::ADOPT_PRIVATE != 0,
+                untouched,
             },
             asid_scoped: word & Self::ASID_SCOPED != 0,
             excluded_ipa,
@@ -554,6 +578,7 @@ impl DescriptorOp {
     const KIND_MAP_ALIAS: u64 = 7;
     const KIND_RELINK: u64 = 8;
     const KIND_EXPOSE_RELINK: u64 = 9;
+    const KIND_UNMAP_WINDOW: u64 = 10;
 
     /// The complete semantic span this operation may edit.
     #[must_use]
@@ -562,6 +587,7 @@ impl DescriptorOp {
             Self::Prepare { publication, .. } => PageSpan::new(publication.va, publication.len),
             Self::Publish { span, .. }
             | Self::Retire(span)
+            | Self::UnmapWindow(span)
             | Self::ExposeRelink(span)
             | Self::Terminal { span, .. }
             | Self::MapAlias { span, .. } => span,
@@ -603,6 +629,7 @@ impl DescriptorOp {
             Self::MapAlias { .. } => Self::KIND_MAP_ALIAS,
             Self::Relink { .. } => Self::KIND_RELINK,
             Self::ExposeRelink(_) => Self::KIND_EXPOSE_RELINK,
+            Self::UnmapWindow(_) => Self::KIND_UNMAP_WINDOW,
         }
     }
 
@@ -641,7 +668,7 @@ impl DescriptorOp {
                 0,
                 0,
             ],
-            Self::Retire(span) => [span.va, span.len, 0, 0, 0, 0],
+            Self::Retire(span) | Self::UnmapWindow(span) => [span.va, span.len, 0, 0, 0, 0],
             Self::CowRepoint {
                 access,
                 va,
@@ -717,6 +744,9 @@ impl DescriptorOp {
                 }))
             }
             Self::KIND_RETIRE => Some(Self::Retire(PageSpan::new(payload[0], payload[1]))),
+            Self::KIND_UNMAP_WINDOW if payload[2..] == [0; 4] => {
+                Some(Self::UnmapWindow(PageSpan::new(payload[0], payload[1])))
+            }
             Self::KIND_COW_REPOINT => Some(Self::CowRepoint {
                 access: CowRepointAccess::from_wire(payload[4])?,
                 len: payload[3],
@@ -1446,6 +1476,7 @@ impl DescriptorTxnSlot {
             DescriptorOp::KIND_PUBLISH
             | DescriptorOp::KIND_PROTECT
             | DescriptorOp::KIND_RETIRE
+            | DescriptorOp::KIND_UNMAP_WINDOW
             | DescriptorOp::KIND_TERMINAL => PageSpan::new(payload[0], payload[1]),
             DescriptorOp::KIND_COW_REPOINT => PageSpan::new(payload[0], PT_PAGE),
             _ => return false,
@@ -2127,7 +2158,7 @@ impl Executor<'_> {
         // the first touch maps from (mprotect(2) ignores residency, #3073).
         if descriptor == 0
             && match self.op {
-                DescriptorOp::Retire(_) => true,
+                DescriptorOp::Retire(_) | DescriptorOp::UnmapWindow(_) => true,
                 DescriptorOp::Protect(edit) => edit.absent == crate::aarch64::AbsentLeaves::Lazy,
                 // A lazy source page moves as a lazy destination page.
                 DescriptorOp::Relink { .. } => matches!(self.walk, Walk::RelinkClear { .. }),
@@ -2159,6 +2190,14 @@ impl Executor<'_> {
             && !matches!(self.op, DescriptorOp::ExposeRelink(_))
         {
             return Err(DescriptorRefusal::RelinkStaged);
+        }
+        if matches!(self.op, DescriptorOp::UnmapWindow(_))
+            && level > 0
+            && level < 3
+            && descriptor != 0
+        {
+            // Shared window unmaps clear only unowned L3 leaves, never split blocks.
+            return Err(DescriptorRefusal::NotPrivateAnonymous);
         }
         let covers_entry = self.start <= base && base + span <= self.end;
         if let DescriptorOp::Relink { .. } | DescriptorOp::ExposeRelink(_) = self.op
@@ -2615,6 +2654,12 @@ impl Executor<'_> {
                 }
                 _ => Err(DescriptorRefusal::NotPrivateAnonymous),
             },
+            DescriptorOp::UnmapWindow(_) => {
+                if level != 3 || state != El1PrivateLeafState::Unowned {
+                    return Err(DescriptorRefusal::NotPrivateAnonymous);
+                }
+                Ok(0)
+            }
             DescriptorOp::CowRepoint {
                 access,
                 va,
@@ -2768,7 +2813,7 @@ fn validate_op(op: &DescriptorOp) -> Result<(), DescriptorRefusal> {
                     .checked_add(span.len)
                     .is_some_and(|end| end <= PA_MASK_4KIB + PT_PAGE)
         }
-        DescriptorOp::Protect(_) | DescriptorOp::Retire(_) => true,
+        DescriptorOp::Protect(_) | DescriptorOp::Retire(_) | DescriptorOp::UnmapWindow(_) => true,
         DescriptorOp::ExposeRelink(_) => true,
         DescriptorOp::Relink { src, dst } => {
             let target = PageSpan::new(dst, src.len);
@@ -3471,6 +3516,7 @@ mod tests {
                 absent: crate::aarch64::AbsentLeaves::Refuse,
             }),
             DescriptorOp::Retire(PageSpan::new(0x8000, 3 * PT_PAGE)),
+            DescriptorOp::UnmapWindow(PageSpan::new(0x8000, 3 * PT_PAGE)),
             DescriptorOp::CowRepoint {
                 access: CowRepointAccess::RecordedPrivate,
                 len: PT_PAGE,
@@ -3557,7 +3603,7 @@ mod tests {
 
     #[test]
     fn every_terminal_rule_round_trips_and_invalid_rule_words_are_refused() {
-        use super::super::{PtOp, TerminalRule};
+        use super::super::{PtOp, TerminalRule, UntouchedTag};
         let mut ops = alloc::vec![None];
         for exec in [false, true] {
             ops.extend([
@@ -3573,21 +3619,22 @@ mod tests {
         ]);
         let mut rules = alloc::vec![TerminalRule::BusFault];
         for op in ops {
-            for bits in 0..8u8 {
-                rules.push(TerminalRule::Pt {
-                    op,
-                    reset_retired: bits & 1 != 0,
-                    deny_host_buffers: bits & 2 != 0,
-                    fork_arm: bits & 4 != 0,
-                    adopt_private: false,
-                });
-                rules.push(TerminalRule::Pt {
-                    op,
-                    reset_retired: bits & 1 != 0,
-                    deny_host_buffers: bits & 2 != 0,
-                    fork_arm: bits & 4 != 0,
-                    adopt_private: true,
-                });
+            for bits in 0..16u8 {
+                for untouched in [
+                    UntouchedTag::Drop,
+                    UntouchedTag::Keep,
+                    UntouchedTag::Set,
+                    UntouchedTag::Stored,
+                ] {
+                    rules.push(TerminalRule::Pt {
+                        op,
+                        reset_retired: bits & 1 != 0,
+                        deny_host_buffers: bits & 2 != 0,
+                        fork_arm: bits & 4 != 0,
+                        adopt_private: bits & 8 != 0,
+                        untouched,
+                    });
+                }
             }
         }
         for rule in rules {
@@ -3652,6 +3699,8 @@ mod tests {
             TerminalEdit::OP_NONE | TerminalEdit::EXEC,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::FORK_ARM,
             TerminalEdit::RULE_BUS_FAULT | TerminalEdit::EXEC,
+            TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_KEEP,
+            TerminalEdit::RULE_BUS_FAULT | TerminalEdit::UNTOUCHED_STORED,
         ] {
             assert_eq!(decode(word), None, "{word:#x}");
         }
@@ -5165,6 +5214,72 @@ mod tests {
                     assert_ne!(leaf & NON_GLOBAL, 0);
                 }
             }
+        }
+
+        #[test]
+        fn unmap_window_clears_unowned_leaves_skips_holes_and_refuses_private() {
+            // Two pages: VA is an unowned MapAlias leaf, VA + PT_PAGE is a hole.
+            let words = fixture(3);
+            applied(run(
+                &words,
+                DescriptorOp::MapAlias {
+                    access: AliasAccess::User {
+                        writable: true,
+                        executable: false,
+                    },
+                    span: PageSpan::new(VA, PT_PAGE),
+                    target_ipa: SubstrateGpa(IPA),
+                    backing: backing(90),
+                },
+                &TableGrants::NONE,
+            ));
+            let two_pages = PageSpan::new(VA, 2 * PT_PAGE);
+            applied(run(
+                &words,
+                DescriptorOp::UnmapWindow(two_pages),
+                &TableGrants::NONE,
+            ));
+            assert_eq!(words.get(leaf_pa(VA)), 0);
+            assert_eq!(words.get(leaf_pa(VA + PT_PAGE)), 0);
+
+            // Private leaves (prepared, resident, retired) must never be cleared.
+            let words = fixture(3);
+            applied(run(
+                &words,
+                prepare(2, PageSpan::new(VA, PT_PAGE), true),
+                &TableGrants::NONE,
+            ));
+            assert_eq!(
+                run(
+                    &words,
+                    DescriptorOp::UnmapWindow(PageSpan::new(VA, PT_PAGE)),
+                    &TableGrants::NONE,
+                ),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+            );
+            assert_ne!(words.get(leaf_pa(VA)), 0);
+
+            // An L2 block inside the range is refused without splitting.
+            let words = fixture(2);
+            let l2_slot = page(2) + indices(VA)[2] as u64 * 8;
+            let block = (IPA & !((1 << 21) - 1)) | crate::aarch64::USER_BLOCK_FLAGS;
+            words.set(l2_slot, block);
+            assert_eq!(
+                run(
+                    &words,
+                    DescriptorOp::UnmapWindow(PageSpan::new(VA, PT_PAGE)),
+                    &TableGrants::NONE,
+                ),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+            );
+            assert_eq!(words.get(l2_slot), block);
+
+            // An absent L0 entry skips cleanly with no table grant.
+            applied(run(
+                &fixture(0),
+                DescriptorOp::UnmapWindow(PageSpan::new(VA, PT_PAGE)),
+                &TableGrants::NONE,
+            ));
         }
 
         #[test]
@@ -6958,7 +7073,7 @@ mod carrick_owned_window_tests {
         }
     }
 
-    fn ops(span: PageSpan) -> [DescriptorOp; 10] {
+    fn ops(span: PageSpan) -> [DescriptorOp; 11] {
         // A relink names two spans: the window may be either one.
         let far = 0x1000_0000;
         let ipa = SubstrateGpa(0x40_0000_0000);
@@ -6989,6 +7104,7 @@ mod carrick_owned_window_tests {
                 absent: crate::aarch64::AbsentLeaves::Refuse,
             }),
             DescriptorOp::Retire(span),
+            DescriptorOp::UnmapWindow(span),
             DescriptorOp::CowRepoint {
                 access: CowRepointAccess::Kernel,
                 va: span.va,

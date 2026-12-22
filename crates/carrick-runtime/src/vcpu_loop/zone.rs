@@ -1010,7 +1010,7 @@ pub(crate) fn park_zone_futex_record<E: ThreadedEngine>(
     generation: u64,
     queue: carrick_kernel::el1_zone::ZoneFutexQueue,
     guest_address: carrick_guest_arch::UserVa,
-    scheduler_address: u64,
+    queue_key: carrick_sched_core::FutexQueueKey,
     value: u32,
     bitset: u32,
     index: u32,
@@ -1030,10 +1030,12 @@ pub(crate) fn park_zone_futex_record<E: ThreadedEngine>(
         control_slot: 0,
     };
     let parked = {
-        let Some(guard) = zone.lock(
-            ZoneTables::bucket_of_with_context(mm, scheduler_address),
-            &HostLockWait,
-        ) else {
+        let Some(bucket) = ZoneTables::bucket_of_key(queue_key) else {
+            return Ok(Err(DispatchOutcome::Errno {
+                errno: crate::linux_abi::LINUX_EINVAL,
+            }));
+        };
+        let Some(guard) = zone.lock(bucket, &HostLockWait) else {
             return Err(RuntimeError::Configuration(
                 "zone park: host bucket lock gave up".to_owned(),
             ));
@@ -1064,12 +1066,11 @@ pub(crate) fn park_zone_futex_record<E: ThreadedEngine>(
                         frame: observed_frame,
                     };
                     if zone
-                        .enqueue_observed(
+                        .enqueue_observed_for(
                             &guard,
                             record,
                             seq,
-                            mm,
-                            scheduler_address,
+                            queue_key,
                             bitset,
                             index,
                             Some(enrollment),
@@ -1432,6 +1433,7 @@ where
         frame: carrick_hal::RawSyscall,
         queue: carrick_kernel::el1_zone::ZoneFutexQueue,
         uaddr: carrick_personality_linux::sched::MmFutexKey,
+        object: Option<carrick_sched_core::FutexQueueKey>,
         value: u32,
         bitset: u32,
         timeout: Option<std::time::Duration>,
@@ -1450,13 +1452,17 @@ where
             .current_submission_key()
             .map(|(_, generation)| generation.raw())
             .unwrap_or(0);
+        let queue_key = object.unwrap_or(carrick_sched_core::FutexQueueKey::Mm {
+            mm: queue.key(),
+            uaddr: uaddr.scheduler_address(),
+        });
         let (record, seq, state) = match park_zone_futex_record(
             engine,
             context,
             generation,
             queue,
             uaddr.guest_address(),
-            uaddr.scheduler_address(),
+            queue_key,
             value,
             bitset,
             index,

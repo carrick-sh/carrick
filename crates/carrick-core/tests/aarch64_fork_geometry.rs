@@ -764,6 +764,207 @@ fn arm_fork_split_tables_never_inherit_leaf_upper_bits() {
     );
 }
 
+/// #3415: what a native child inherits for a page the parent's host left
+/// absent on a host-owned stage-1 (soft-a64), where hiding a page clears
+/// only VALID and keeps its identity output.
+///
+/// The word alone does not say whether that frame holds bytes the parent
+/// stored (a written page made `PROT_NONE`) or none (first-touch arming of a
+/// fresh page), so only the host's untouched tag lets the child take its own
+/// first touch. A private page without it keeps the word, on which the
+/// child's `mprotect` or first touch is refused: never zeros for the
+/// parent's bytes. Inside a shared mapping with no host source the child
+/// shares the frame: the output published valid with the mapping's
+/// protection, under shared frame custody, as a touched page's is; a shared
+/// mapping that grants no access, or one with a host source, keeps the word.
+/// Past every mapping (an untouched `[heap]` page) it is inherited as it is.
+/// A block partly inside a shared mapping is split in the child only, and
+/// the parent keeps every word.
+#[test]
+fn arm_fork_child_inherits_absent_leaves_by_their_evidence() {
+    const VALID: u64 = 1;
+    let req = sample_arm_request(1);
+    let mem = TestMemory::new();
+    let [root_pa, l1_pa, l2_pa, l3_pa] = [0x10_0000, 0x10_1000, 0x10_2000, 0x10_3000];
+    mem.store(root_pa, l1_pa | TYPE_TABLE_OR_PAGE);
+    mem.store(l1_pa, l2_pa | TYPE_TABLE_OR_PAGE);
+    mem.store(l2_pa, l3_pa | TYPE_TABLE_OR_PAGE);
+    // The word the host's first-touch arming leaves: VALID clear, the
+    // identity output and every other attribute kept, nG set.
+    let armed = |va: u64| (va | USER_PAGE_FLAGS | UXN | NON_GLOBAL) & !VALID;
+    let armed_block = |va: u64| (va | USER_BLOCK_FLAGS | UXN | NON_GLOBAL) & !VALID;
+    // The tag the host adds where nothing stored to the page
+    // (`UntouchedTag::Set`; the mmu-core witness pins the bit).
+    const UNTOUCHED: u64 = 1 << 62;
+    let page = |index: u64| index * GRANULE_SIZE;
+    // L3[1], L3[2]: untouched private pages, RW and PROT_NONE. L3[3]: a
+    // shared RW page. L3[4], L3[9]: private pages without the tag, PROT_NONE
+    // (written, then made inaccessible) and RW (its only store was the
+    // host's). L3[5]: past every mapping. L3[6]: a shared read-only page.
+    // L3[7]: a shared PROT_NONE page. L3[8]: a shared page with a host
+    // source.
+    for index in 1..=9 {
+        let tag = if index <= 2 { UNTOUCHED } else { 0 };
+        mem.store(l3_pa + index * 8, armed(page(index)) | tag);
+    }
+    // L2[1]: a 2 MiB block whose second page a shared mapping covers and
+    // third a private one. L2[2], L2[3]: 2 MiB blocks wholly inside a
+    // private mapping, untouched and not known to be.
+    let block_va = 1u64 << SHIFTS[2];
+    mem.store(l2_pa + 8, armed_block(block_va));
+    mem.store(l2_pa + 2 * 8, armed_block(2 << SHIFTS[2]) | UNTOUCHED);
+    mem.store(l2_pa + 3 * 8, armed_block(3 << SHIFTS[2]));
+    let mapping = |start: u64, len: u64, protection, flags| Mapping {
+        range: ReservationRange::new(start, start + len).unwrap(),
+        protection,
+        anonymous: true,
+        flags,
+        generation: ReservationGeneration::new(1).unwrap(),
+        host_backing: None,
+    };
+    let private = ReservationNodeFlags::ANONYMOUS_PRIVATE;
+    let shared = ReservationNodeFlags::SHARED_ANONYMOUS;
+    let rw = ReservationProtection::READ_WRITE;
+    let mut sourced = mapping(page(8), GRANULE_SIZE, rw, ReservationNodeFlags::FILE);
+    sourced.host_backing = Some(carrick_core_abi::HostBackingIdentity::new(
+        NonZeroU64::new(7).unwrap(),
+        NonZeroU64::new(1).unwrap(),
+        0,
+    ));
+    let mappings = vec![
+        mapping(page(1), GRANULE_SIZE, rw, private),
+        mapping(page(2), GRANULE_SIZE, ReservationProtection::NONE, private),
+        mapping(page(3), GRANULE_SIZE, rw, shared),
+        mapping(page(4), GRANULE_SIZE, ReservationProtection::NONE, private),
+        mapping(page(6), GRANULE_SIZE, ReservationProtection::READ, shared),
+        mapping(page(7), GRANULE_SIZE, ReservationProtection::NONE, shared),
+        sourced,
+        mapping(page(9), GRANULE_SIZE, rw, private),
+        mapping(block_va + GRANULE_SIZE, GRANULE_SIZE, rw, shared),
+        mapping(block_va + 2 * GRANULE_SIZE, GRANULE_SIZE, rw, private),
+        mapping(2 << SHIFTS[2], 2 << SHIFTS[2], rw, private),
+    ];
+    let mut census = ForkCensus {
+        child: 0,
+        parent: 0,
+        live: 0,
+        custody: 0,
+    };
+    census_table::<Aarch64Mmu, _, _>(
+        &LinuxForkPolicy,
+        &mem,
+        &mappings,
+        root_pa,
+        0,
+        0,
+        &mut census,
+    )
+    .unwrap();
+    let mut scratch = ForkScratch::bounded(
+        req,
+        mappings.len(),
+        census.child,
+        census.parent,
+        census.live,
+        census.custody,
+    )
+    .unwrap();
+    scratch.mappings = mappings;
+    let before = mem.snapshot();
+    copy_table::<Aarch64Mmu, _, _>(
+        &LinuxForkPolicy,
+        &mem,
+        req,
+        &mut scratch,
+        ForkTableCursor {
+            table: root_pa,
+            level: 0,
+            base: 0,
+            child_offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(scratch.child_used, census.child, "child table budget exact");
+    assert_eq!(scratch.parent_used, 0, "no parent table");
+    assert!(scratch.edits.is_empty(), "the parent keeps every word");
+    assert_eq!(mem.snapshot(), before);
+    // Only the three shared pages that grant access are shared frames.
+    let shared_frame = |va: u64| PortalForkCustody::Frame {
+        va,
+        ipa: va,
+        len: GRANULE_SIZE,
+        shared: true,
+    };
+    assert_eq!(
+        scratch.custody,
+        vec![
+            shared_frame(page(3)),
+            shared_frame(page(6)),
+            shared_frame(block_va + GRANULE_SIZE)
+        ]
+    );
+    assert_eq!(scratch.custody.len(), census.custody, "custody count exact");
+    let offset = |word: u64| ((word & Aarch64Mmu::ADDRESS_MASK) - req.child_tables.base) / 8;
+    let child_l1 = offset(scratch.child[0]) as usize;
+    let child_l2 = offset(scratch.child[child_l1]) as usize;
+    let child_l3 = offset(scratch.child[child_l2]) as usize;
+    let child = |table: usize, index: u64| scratch.child[table + index as usize];
+    assert_eq!(child(child_l3, 1), 0, "an untouched private RW page");
+    assert_eq!(child(child_l3, 2), 0, "an untouched private PROT_NONE page");
+    assert_eq!(
+        child(child_l3, 4),
+        armed(page(4)),
+        "a private PROT_NONE page that may hold the parent's bytes"
+    );
+    assert_eq!(
+        child(child_l3, 9),
+        armed(page(9)),
+        "a private RW page that may hold the parent's bytes"
+    );
+    // A shared page is the parent's frame, valid with the mapping's
+    // protection: EL0 read/write (AP 01) or read-only (AP 11), UXN kept.
+    assert_eq!(
+        child(child_l3, 3),
+        armed(page(3)) | VALID,
+        "a shared RW page"
+    );
+    assert_eq!(
+        child(child_l3, 6),
+        (armed(page(6)) & !AP_RW) | AP_RO | VALID,
+        "a shared read-only page"
+    );
+    assert_eq!(
+        child(child_l3, 7),
+        armed(page(7)),
+        "a shared PROT_NONE page"
+    );
+    assert_eq!(
+        child(child_l3, 8),
+        armed(page(8)),
+        "a shared page with a host source"
+    );
+    assert_eq!(child(child_l3, 5), armed(page(5)), "past every mapping");
+    assert_eq!(child(child_l2, 2), 0, "an untouched private block");
+    assert_eq!(
+        child(child_l2, 3),
+        armed_block(3 << SHIFTS[2]),
+        "a private block that may hold the parent's bytes"
+    );
+    let split = child(child_l2, 1);
+    assert!(Aarch64Mmu::is_table(split, 2), "{split:#x}");
+    let split_l3 = offset(split) as usize;
+    for index in 0..512 {
+        let original = Aarch64Mmu::split(armed_block(block_va), 2, index as usize).unwrap();
+        let expected = if index == 1 {
+            original | VALID
+        } else {
+            original
+        };
+        assert_eq!(child(split_l3, index), expected, "split page {index}");
+    }
+    assert!(Aarch64Mmu::is_absent_unowned(child(split_l3, 0)));
+}
+
 #[test]
 fn arm_fork_aliases_only_the_admitted_child_table_prefix() {
     let memory = TestMemory::new();

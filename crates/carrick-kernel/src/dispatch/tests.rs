@@ -5422,6 +5422,195 @@ mod overlay_dispatch_tests {
         );
     }
 
+    /// #4275: when `el1_zone::shared_futex_enabled()` is on (`soft-a64`),
+    /// `dispatch_threaded_futex` routes `SharedFutexLocation::File` into the
+    /// same `ZoneTables` queue as native ring children (`FutexQueueKey::SharedObject`),
+    /// so a root waiter and a ring-child wake at distinct VAs meet. When off
+    /// (HVF default until #4308), it stays on `SharedFutexWait`.
+    #[test]
+    fn shared_file_futex_routes_to_zone_tables_when_enabled_and_stays_on_table_when_disabled() {
+        struct SharedFileWord {
+            word: u32,
+            identity: carrick_guest_mem::SharedFutexFileIdentity,
+            offset: u64,
+        }
+        impl GuestMemory for SharedFileWord {
+            fn read_bytes_raw(&self, _address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+                Ok(self.word.to_le_bytes()[..length.min(4)].to_vec())
+            }
+            fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                Err(MemoryError::OutOfBounds {
+                    address,
+                    length: bytes.len(),
+                })
+            }
+            fn shared_futex_location(
+                &self,
+                _guest_addr: u64,
+            ) -> Option<carrick_guest_mem::SharedFutexLocation> {
+                Some(carrick_guest_mem::SharedFutexLocation::File {
+                    word: HostVa::new(&self.word as *const u32 as usize),
+                    identity: self.identity,
+                    offset: self.offset,
+                    waiter_key: 0x55,
+                })
+            }
+        }
+        impl CurrentMmMemory for SharedFileWord {}
+
+        // `with_test_zone` takes a zone that lives as long as the process.
+        // SAFETY: all-zero is the empty zone state.
+        let zone = carrick_test_support::ZeroedBox::leak(unsafe {
+            carrick_test_support::ZeroedBox::<carrick_el1_abi::ZoneTables>::new_zeroed()
+        });
+
+        let identity = carrick_guest_mem::SharedFutexFileIdentity {
+            device: 17,
+            inode: 909,
+        };
+        let mut memory = SharedFileWord {
+            word: 0,
+            identity,
+            offset: 0x1040,
+        };
+        crate::el1_zone::with_test_zone(zone, || {
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().unwrap();
+        let reporter = CompatReporter::default();
+        let futex = crate::thread::FutexTable::new();
+        let registry =
+            crate::thread::ThreadRegistry::new(crate::thread::ThreadId::synthetic_for_tests(1000));
+        let clock = crate::kernel::container::ClockDomain::default();
+        let shared = carrick_thread::platform_futex::SharedFutexTable::new();
+        let queue = crate::el1_zone::FutexQueueAuthority::of_context(&context);
+
+        let wait_req = SyscallRequest::new(
+            98,
+            SyscallArgs::from([0x20_1040, LINUX_FUTEX_WAIT, 0, 0, 0, 0]),
+        );
+
+        // Disabled (HVF default): stays on SharedFutexWait.
+        crate::el1_zone::with_test_shared_futex(false, || {
+            let outcome = dispatch_threaded_futex(
+                &context,
+                &clock,
+                &shared,
+                wait_req,
+                &mut memory,
+                &reporter,
+                &futex,
+                crate::thread::ThreadId::synthetic_for_tests(1001),
+                &registry,
+                None,
+                None,
+                queue,
+                None,
+            );
+            assert!(
+                matches!(outcome, DispatchOutcome::SharedFutexWait { .. }),
+                "disabled shared zone futex must stay on SharedFutexWait, got {outcome:?}"
+            );
+        });
+
+        // Enabled (soft-a64): routes to ZoneFutexWait with SharedObject key.
+        crate::el1_zone::with_test_shared_futex(true, || {
+            let expected_key = carrick_sched_core::FutexQueueKey::SharedObject {
+                device: 17,
+                inode: core::num::NonZeroU64::new(909).unwrap(),
+                offset: 0x1040,
+            };
+            let outcome = dispatch_threaded_futex(
+                &context,
+                &clock,
+                &shared,
+                wait_req,
+                &mut memory,
+                &reporter,
+                &futex,
+                crate::thread::ThreadId::synthetic_for_tests(1001),
+                &registry,
+                None,
+                None,
+                queue,
+                None,
+            );
+            // The zone and its routing reach this test's thread only. Seen by
+            // the tests running beside it, they put unrelated objects on this
+            // zone's queues and abort the whole test binary (#4331).
+            let bystander = std::thread::spawn(|| {
+                (
+                    crate::el1_zone::zone().is_some(),
+                    crate::el1_zone::shared_futex_enabled(),
+                )
+            });
+            assert_eq!(
+                bystander.join().unwrap(),
+                (false, false),
+                "(zone, shared-futex routing) as another test sees them"
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    DispatchOutcome::ZoneFutexWait {
+                        object: Some(key),
+                        ..
+                    } if key == expected_key
+                ),
+                "enabled shared zone futex must route to ZoneFutexWait(SharedObject), got {outcome:?}"
+            );
+
+            // Park a native child record on the same object key at a different VA
+            // and verify the root's host FUTEX_WAKE wakes it in ZoneTables.
+            let child_rec = zone
+                .alloc_record(carrick_sched_core::ThreadIdentity {
+                    tid: 202,
+                    serial: 202,
+                    mm: context.shared().mm_id().raw() + 1,
+                    file_table: 0,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            let guard = zone.futex_bucket_for(expected_key).unwrap();
+            let seq = zone.next_seq(child_rec);
+            zone.enqueue_observed_for(&guard, child_rec, seq, expected_key, u32::MAX, 0, None)
+                .unwrap();
+            zone.publish_park(child_rec, seq);
+            drop(guard);
+
+            let wake_req = SyscallRequest::new(
+                98,
+                SyscallArgs::from([0x20_1040, LINUX_FUTEX_WAKE, 1, 0, 0, 0]),
+            );
+            let wake_outcome = dispatch_threaded_futex(
+                &context,
+                &clock,
+                &shared,
+                wake_req,
+                &mut memory,
+                &reporter,
+                &futex,
+                crate::thread::ThreadId::synthetic_for_tests(1001),
+                &registry,
+                None,
+                None,
+                queue,
+                None,
+            );
+            assert!(
+                matches!(
+                    wake_outcome,
+                    DispatchOutcome::ZoneFutexWoken { value: 1, .. }
+                ),
+                "root host FUTEX_WAKE must wake native child parked on SharedObject, got {wake_outcome:?}"
+            );
+        });
+        });
+    }
+
     /// On the LIVE multithreaded futex path (`dispatch_threaded_futex`), a present
     /// (non-NULL) `{tv_sec:0, tv_nsec:0}` relative `FUTEX_WAIT` timeout means
     /// "expire NOW" (ETIMEDOUT immediately), NOT "block forever" (the NULL-timeout

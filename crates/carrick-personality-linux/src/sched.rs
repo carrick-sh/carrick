@@ -34,6 +34,40 @@ pub const FUTEX_WAIT_BITSET_PRIVATE_REALTIME: u64 =
 pub const EAGAIN: i64 = -11;
 pub const ETIMEDOUT_RESULT: u64 = (-110_i64) as u64;
 
+pub use carrick_core_abi::SharedFutexClass;
+
+/// Map an authenticated [`SharedFutexClass`] to its disjoint
+/// [`carrick_sched_core::FutexQueueKey`] (#2124, #4275).
+pub const fn shared_futex_queue_key(
+    class: SharedFutexClass,
+    mm: ReservationMm,
+    address: UserVa,
+) -> Option<carrick_sched_core::FutexQueueKey> {
+    match class {
+        SharedFutexClass::SharedPrivate => {
+            if address.raw() & 3 != 0 {
+                None
+            } else {
+                Some(carrick_sched_core::FutexQueueKey::Mm {
+                    mm: mm.raw(),
+                    uaddr: address.raw() | 1,
+                })
+            }
+        }
+        SharedFutexClass::SharedObject { object, offset } => {
+            if offset & 3 != 0 {
+                None
+            } else {
+                Some(carrick_sched_core::FutexQueueKey::SharedObject {
+                    device: object.device(),
+                    inode: object.inode(),
+                    offset,
+                })
+            }
+        }
+    }
+}
+
 /// MM-scoped futex identity, distinct from the aligned address used for
 /// guest memory access. Shared mappings require a different object authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

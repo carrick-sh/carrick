@@ -143,7 +143,7 @@ pub enum HostFileOp {
     /// Retain the descriptor's host file as a shared file window source for
     /// a writable `MAP_SHARED` mapping (#1338): the same request and reply
     /// as [`HostFileOp::MapPrivate`] (`args[0]` offset, `args[1]` length,
-    /// releases as input, a [`MapSourceReply`] as output), but the carrier
+    /// releases as input, a [`MapSourceObjectReply`] as output), but the carrier
     /// maps the file's own pages for it rather than copying them, so a store
     /// reaches the file. Only a carrier that installs windows admits it.
     /// With [`MAP_SHARED_ANONYMOUS`] in the header `flags` and `fd` `-1`, the
@@ -772,13 +772,116 @@ pub fn refusal_ordinal(bytes: &[u8]) -> u64 {
         + request_parts(bytes).map_or(0, |(header, _, _)| header.op as u16 as u64)
 }
 
-/// The byte-source identity a [`HostFileOp::MapPrivate`] reply carries: the
-/// carrier-minted handle and generation of the retained source. The ring
-/// adds the mapping's file offset itself.
+/// Host backing object identity (`st_dev`, `st_ino`) for mapping-independent
+/// `MAP_SHARED` futex rendezvous across virtual addresses and separate
+/// `open()`/`mmap()` calls (#4275).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostFileObjectIdentity {
+    device: u64,
+    inode: core::num::NonZeroU64,
+}
+
+impl HostFileObjectIdentity {
+    pub const fn new(device: u64, inode: core::num::NonZeroU64) -> Self {
+        Self { device, inode }
+    }
+
+    pub const fn from_raw(device: u64, inode: u64) -> Option<Self> {
+        match core::num::NonZeroU64::new(inode) {
+            Some(inode) => Some(Self { device, inode }),
+            None => None,
+        }
+    }
+
+    pub const fn device(self) -> u64 {
+        self.device
+    }
+
+    pub const fn inode(self) -> core::num::NonZeroU64 {
+        self.inode
+    }
+}
+
+/// Authenticated queue identity of a non-private futex word (#2124, #4275).
+///
+/// Private-backed mappings key by `(mm, va)` in a domain distinct from
+/// `FUTEX_*_PRIVATE`; `MAP_SHARED` mappings backed by a host object key by
+/// `(st_dev, st_ino)` and byte offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedFutexClass {
+    SharedPrivate,
+    SharedObject {
+        object: HostFileObjectIdentity,
+        offset: u64,
+    },
+}
+
+/// The byte-source identity a [`HostFileOp::MapPrivate`] request carries in
+/// its release list: the carrier-minted handle and generation of the retained
+/// source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MapSourceReply {
     pub handle: core::num::NonZeroU64,
     pub generation: core::num::NonZeroU64,
+}
+
+/// The reply payload of [`HostFileOp::MapPrivate`] and
+/// [`HostFileOp::MapShared`]: the retained custody token ([`MapSourceReply`])
+/// plus the backing host file's `(st_dev, st_ino)` identity when backed by a
+/// host file (#4275).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MapSourceObjectReply {
+    pub source: MapSourceReply,
+    pub object: Option<HostFileObjectIdentity>,
+}
+
+/// Little-endian wire layout of a [`MapSourceObjectReply`].
+#[derive(zerocopy::IntoBytes, zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout)]
+#[repr(C)]
+struct MapSourceObjectWire {
+    handle: zerocopy::little_endian::U64,
+    generation: zerocopy::little_endian::U64,
+    device: zerocopy::little_endian::U64,
+    inode: zerocopy::little_endian::U64,
+}
+
+impl MapSourceObjectReply {
+    pub const BYTES: usize = core::mem::size_of::<MapSourceObjectWire>();
+
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let (device, inode) = match self.object {
+            Some(object) => (object.device(), object.inode().get()),
+            None => (0, 0),
+        };
+        let wire = MapSourceObjectWire {
+            handle: self.source.handle.get().into(),
+            generation: self.source.generation.get().into(),
+            device: device.into(),
+            inode: inode.into(),
+        };
+        let mut bytes = [0u8; Self::BYTES];
+        bytes.copy_from_slice(zerocopy::IntoBytes::as_bytes(&wire));
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let wire = <MapSourceObjectWire as zerocopy::FromBytes>::read_from_bytes(bytes).ok()?;
+        let source = MapSourceReply {
+            handle: core::num::NonZeroU64::new(wire.handle.get())?,
+            generation: core::num::NonZeroU64::new(wire.generation.get())?,
+        };
+        let device = wire.device.get();
+        let inode = wire.inode.get();
+        let object = if inode == 0 {
+            if device != 0 {
+                return None;
+            }
+            None
+        } else {
+            HostFileObjectIdentity::from_raw(device, inode)
+        };
+        Some(Self { source, object })
+    }
 }
 
 /// Little-endian wire layout of a [`MapSourceReply`].
@@ -1698,13 +1801,43 @@ mod tests {
     }
 
     #[test]
+    fn map_source_object_reply_round_trips_and_rejects_device_without_inode() {
+        let source = MapSourceReply {
+            handle: core::num::NonZeroU64::new(7).unwrap(),
+            generation: core::num::NonZeroU64::new(3).unwrap(),
+        };
+        let with_obj = MapSourceObjectReply {
+            source,
+            object: Some(HostFileObjectIdentity::new(
+                42,
+                core::num::NonZeroU64::new(99).unwrap(),
+            )),
+        };
+        assert_eq!(
+            MapSourceObjectReply::decode(&with_obj.encode()),
+            Some(with_obj)
+        );
+        let without_obj = MapSourceObjectReply {
+            source,
+            object: None,
+        };
+        assert_eq!(
+            MapSourceObjectReply::decode(&without_obj.encode()),
+            Some(without_obj)
+        );
+        let mut bad = without_obj.encode();
+        bad[16..24].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(MapSourceObjectReply::decode(&bad), None);
+    }
+
+    #[test]
     fn refuse_written_reply_rewrites_reply_to_errno_and_rejects_pending_or_non_negative() {
-        let mut bytes = vec![0u8; record_len(0, MapSourceReply::BYTES).unwrap()];
+        let mut bytes = vec![0u8; record_len(0, MapSourceObjectReply::BYTES).unwrap()];
         encode(
             &mut bytes,
             header(HostFileOp::MapShared),
             &[],
-            MapSourceReply::BYTES,
+            MapSourceObjectReply::BYTES,
         )
         .unwrap();
         assert_eq!(
@@ -1712,9 +1845,12 @@ mod tests {
             Err(HostFileRecordError::Invalid),
             "pending record must be rejected"
         );
-        let output = MapSourceReply {
-            handle: core::num::NonZeroU64::new(3).unwrap(),
-            generation: core::num::NonZeroU64::MIN,
+        let output = MapSourceObjectReply {
+            source: MapSourceReply {
+                handle: core::num::NonZeroU64::new(3).unwrap(),
+                generation: core::num::NonZeroU64::MIN,
+            },
+            object: None,
         }
         .encode();
         HostFileRequestView::parse(&mut bytes)

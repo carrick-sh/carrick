@@ -1039,3 +1039,96 @@ fn soft_parent_unmap_refused_by_a_pinned_span_changes_nothing() {
     assert!(free(&stage2, page(1)), "the unmapped page's GPA was kept");
     stage2.core.check_invariants().expect("core invariants");
 }
+
+/// #4275 review before landing: confirm that retiring a soft-a64 root's
+/// `MAP_SHARED` file alias through `Aarch64Vmm::on_unmap` (called by
+/// `Aarch64Engine::unmap_range` during `HostReturnRetirement::prepare`)
+/// releases the stage-2 file alias GPA, `host_aliases` entry, kernel frame
+/// inventory records, and underlying host `mmap` backing.
+#[test]
+fn soft_root_shared_file_alias_on_unmap_releases_stage2_and_host_mmap() {
+    use carrick_hal::{FrameEventCapacity, HostAliasBacking};
+    use std::os::fd::OwnedFd;
+    let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+    let granule = vmm
+        .stage2
+        .arbiter
+        .borrow_when_released()
+        .geometry()
+        .host_backing_granule;
+    let len = 2 * granule;
+    let file = tempfile::tempfile().expect("create shared backing file");
+    file.set_len(len).expect("size shared backing file");
+    let fd: OwnedFd = file.into();
+
+    let host_before = vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes();
+    let occupied_before = vmm.alias_arena_occupied_bytes();
+    let aliases_before = vmm.live_host_alias_count();
+    let reservation = kernel
+        .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
+        .expect("reserve shared file alias");
+    vmm.begin_alias_inventory(reservation)
+        .expect("begin_alias_inventory");
+    let (gpa, writable) = vmm
+        .add_alias(
+            PARENT_VA,
+            0,
+            len,
+            &[],
+            HostAliasBacking::File {
+                fd: fd.into(),
+                offset: 0,
+                host_prot: libc::PROT_READ | libc::PROT_WRITE,
+                sharing: HostAliasSharing::Shared,
+            },
+        )
+        .expect("add shared file alias");
+    assert!(writable);
+    let commit = vmm.take_alias_inventory().expect("staged alias inventory");
+    kernel
+        .frame_inventory()
+        .apply(mm, commit)
+        .expect("apply alias inventory");
+    assert_eq!(
+        vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes(),
+        host_before + len as usize
+    );
+    assert_eq!(vmm.alias_arena_occupied_bytes(), occupied_before + len);
+    assert_eq!(vmm.live_host_alias_count(), aliases_before + 1);
+
+    // Partial unmap of the first host granule immediately frees that slice.
+    vmm.on_unmap(PARENT_VA, granule as usize)
+        .expect("partial unmap of shared file alias");
+    assert_eq!(
+        vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes(),
+        host_before + granule as usize
+    );
+    assert_eq!(vmm.alias_arena_occupied_bytes(), occupied_before + granule);
+    assert!(free(&vmm.stage2.arbiter.borrow_when_released(), gpa));
+    assert!(!free(
+        &vmm.stage2.arbiter.borrow_when_released(),
+        gpa + granule
+    ));
+
+    // Unmapping the remainder releases the stage-2 GPA, host_aliases entry,
+    // kernel frame-inventory records, and host mmap backing completely.
+    vmm.on_unmap(PARENT_VA + granule, granule as usize)
+        .expect("full unmap of shared file alias");
+    assert_eq!(vmm.live_host_alias_count(), aliases_before);
+    assert_eq!(vmm.alias_arena_occupied_bytes(), occupied_before);
+    let stage2 = vmm.stage2.arbiter.borrow_when_released();
+    assert_eq!(stage2.host_mmap_bytes(), host_before);
+    assert!(free(&stage2, gpa + granule));
+    stage2.core.check_invariants().expect("core invariants");
+    let snap = kernel.frame_inventory().snapshot();
+    assert!(
+        snap.mappings.is_empty(),
+        "frame inventory mappings must be retired: {:?}",
+        snap.mappings
+    );
+    assert!(
+        snap.frames.is_empty(),
+        "frame inventory frames must be retired: {:?}",
+        snap.frames
+    );
+}

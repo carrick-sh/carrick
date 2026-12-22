@@ -1482,6 +1482,40 @@ impl<
         self.set_source_tree(tree);
         Ok(id)
     }
+    /// Backing host object identity (`st_dev`, `st_ino`) retained with
+    /// `backing` in the source index, when recorded (#4275).
+    pub fn source_object(
+        &mut self,
+        backing: HostBackingIdentity,
+    ) -> Option<carrick_core_abi::HostFileObjectIdentity> {
+        let id = self.source_find(backing.handle().get(), backing.generation().get());
+        if id == 0 {
+            return None;
+        }
+        let node = self.read(id);
+        carrick_core_abi::HostFileObjectIdentity::from_raw(node.last, node.bytes)
+    }
+    /// Record the backing host object identity (`st_dev`, `st_ino`) for an
+    /// already-reserved source index entry (#4275). Rejects conflicting
+    /// identities for the same `(handle, generation)`.
+    pub fn record_source_object(
+        &mut self,
+        backing: HostBackingIdentity,
+        object: carrick_core_abi::HostFileObjectIdentity,
+    ) -> Result<(), Refusal> {
+        let id = self.source_find(backing.handle().get(), backing.generation().get());
+        if id == 0 {
+            return Err(Refusal::Stale);
+        }
+        let mut node = self.read(id);
+        if node.bytes != 0 && (node.last != object.device() || node.bytes != object.inode().get()) {
+            return Err(Refusal::Invalid);
+        }
+        node.last = object.device();
+        node.bytes = object.inode().get();
+        self.write(id, node);
+        Ok(())
+    }
     fn source_add(&mut self, backing: HostBackingIdentity, bytes: u64) -> Result<(), Refusal> {
         let id = self.source_find(backing.handle().get(), backing.generation().get());
         if id == 0 {
@@ -2375,10 +2409,26 @@ impl<
                 | ReservationOperation::ClearAttributes
         ) && self
             .outside_authority_cover(range, ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT);
+        // A shared file window the host placed in its alias aperture lives
+        // outside the allocation layout (#4275). Unmapping or re-protecting
+        // it, or replacing it with another shared file window inside its own
+        // span, remains a root-owned window edit; straddling outside or
+        // replacing non-window mappings still forwards.
+        let shared_window_edit = matches!(
+            operation,
+            ReservationOperation::Retire | ReservationOperation::Protect
+        ) && self
+            .outside_authority_cover(range, ReservationNodeFlags::SHARED_WINDOW);
+        let shared_window_prepare = operation == ReservationOperation::Prepare
+            && source.is_none()
+            && flags.contains(ReservationNodeFlags::SHARED_WINDOW)
+            && self.outside_authority_cover(range, ReservationNodeFlags::SHARED_WINDOW);
         if !external_placement
             && !image_edit
             && !external_prepare
             && !external_advice
+            && !shared_window_edit
+            && !shared_window_prepare
             && !self.in_layout(range)
         {
             return Err(Refusal::ForeignMapping);
@@ -3940,7 +3990,11 @@ impl<
                         return Err(reason);
                     }
                     if let Some(source) = n.host_backing {
+                        let object = self.source_object(source);
                         child.source_reserve(source)?;
+                        if let Some(object) = object {
+                            child.record_source_object(source, object)?;
+                        }
                         child.source_add(source, n.end - n.start)?;
                     }
                 } else {
@@ -5947,6 +6001,56 @@ mod tests {
             );
         }
         assert_eq!(table.el1_slot_holding(5), None, "released with the guard");
+    }
+
+    /// #4275: `record_source_object` stores `(st_dev, st_ino)` in the source
+    /// tree node's unused fields, rejects conflicting identities, survives
+    /// `split_at`, and propagates to the child across `copy_walk` (fork).
+    #[test]
+    fn source_object_survives_split_and_fork_and_rejects_conflict() {
+        let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+        let table = table();
+        let parent_mm = ReservationMm::new(91).unwrap();
+        let child_mm = ReservationMm::new(92).unwrap();
+        table.publish(0, parent_mm, layout()).unwrap();
+        table.publish(1, child_mm, layout()).unwrap();
+        let backing = HostBackingIdentity::new(nz(55), nz(1), 0x1000);
+        let obj = carrick_core_abi::HostFileObjectIdentity::new(12, nz(3456));
+        let conflict = carrick_core_abi::HostFileObjectIdentity::new(12, nz(9999));
+        let base = 0x50_0000u64;
+        let two_pages = ReservationRange::new(base, base + 0x2000).unwrap();
+        let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+        let mut parent = table.lock(0, parent_mm).unwrap();
+        parent.finish_import().unwrap();
+        parent
+            .insert_opaque_backed(
+                two_pages,
+                ReservationProtection::READ_WRITE,
+                win_flags,
+                Some(backing),
+            )
+            .unwrap();
+        parent.record_source_object(backing, obj).unwrap();
+        assert_eq!(parent.source_object(backing), Some(obj));
+        assert_eq!(parent.record_source_object(backing, obj), Ok(()));
+        assert!(parent.record_source_object(backing, conflict).is_err());
+
+        // Split the mapping by retiring the second page; the first half keeps
+        // the exact source object identity.
+        parent
+            .retire_opaque(ReservationRange::new(base + 0x1000, base + 0x2000).unwrap())
+            .unwrap();
+        let half = parent.mapping(base).unwrap();
+        assert_eq!(parent.source_object(half.host_backing.unwrap()), Some(obj));
+
+        let mut child = table.lock(1, child_mm).unwrap();
+        parent.clone_into(&mut child).unwrap();
+        let child_map = child.mapping(base).unwrap();
+        assert_eq!(
+            child.source_object(child_map.host_backing.unwrap()),
+            Some(obj),
+            "fork copy_walk must propagate source_object into child source tree"
+        );
     }
 
     #[test]
@@ -8163,6 +8267,103 @@ mod tests {
         let discard = g.discard_range(mapped).unwrap();
         complete(&mut g, discard);
         assert_eq!(snapshot(&mut g), before, "a discard keeps every node");
+    }
+
+    #[test]
+    fn outside_layout_shared_window_allows_retire_protect_and_window_replace() {
+        let nz = |v| core::num::NonZeroU64::new(v).unwrap();
+        let table = table();
+        let mut g = admitted(&table, 0, 93);
+        let win_base = 0x100_0000_0000u64;
+        let win_span = range(win_base, win_base + 0x2000);
+        let first_page = range(win_base, win_base + 0x1000);
+        let second_page = range(win_base + 0x1000, win_base + 0x2000);
+        let win_flags = ReservationNodeFlags::FILE.union(ReservationNodeFlags::SHARED_WINDOW);
+        let backing_a = HostBackingIdentity::new(nz(41), nz(1), 0x1000);
+        let obj_a = carrick_core_abi::HostFileObjectIdentity::new(7, nz(1001));
+        let backing_b = HostBackingIdentity::new(nz(42), nz(1), 0);
+        let obj_b = carrick_core_abi::HostFileObjectIdentity::new(7, nz(2002));
+
+        g.insert_opaque_backed(
+            win_span,
+            ReservationProtection::READ_WRITE,
+            win_flags,
+            Some(backing_a),
+        )
+        .unwrap();
+        g.record_source_object(backing_a, obj_a).unwrap();
+
+        // Straddling beyond the window or replacing with an anonymous mapping
+        // outside layout stays ForeignMapping.
+        assert_eq!(
+            g.munmap(range(win_base + 0x1000, win_base + 0x3000)),
+            Err(Refusal::ForeignMapping)
+        );
+        assert_eq!(
+            g.mmap(
+                Placement::Fixed(win_base),
+                0x1000,
+                ReservationProtection::READ_WRITE,
+            ),
+            Err(Refusal::ForeignMapping)
+        );
+        let Decision::Work(req) = g
+            .mmap_private_file(
+                Placement::Fixed(win_base),
+                0x2000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            )
+            .unwrap()
+        else {
+            panic!("expected Work proposal for outside-layout shared window replacement");
+        };
+        g.refuse(req).unwrap();
+        assert_eq!(
+            g.mmap_private_file(
+                Placement::Fixed(win_base + 0x1000),
+                0x2000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            ),
+            Err(Refusal::ForeignMapping)
+        );
+
+        // mprotect inside the outside-layout shared window succeeds.
+        let protect = g.mprotect(first_page, ReservationProtection::READ).unwrap();
+        complete(&mut g, protect);
+        assert_eq!(
+            g.mapping(win_base).unwrap().protection,
+            ReservationProtection::READ
+        );
+
+        // MAP_FIXED replacement with another shared file window keeps
+        // SHARED_WINDOW and binds the replacement object identity.
+        let replace = g
+            .mmap_private_file(
+                Placement::Fixed(win_base),
+                0x1000,
+                ReservationProtection::READ_WRITE,
+                backing_b,
+                FileMapSharing::Shared,
+            )
+            .unwrap();
+        g.record_source_object(backing_b, obj_b).unwrap();
+        complete(&mut g, replace);
+        let replaced = g.mapping(win_base).unwrap();
+        assert!(replaced.flags.contains(ReservationNodeFlags::SHARED_WINDOW));
+        assert_eq!(replaced.host_backing, Some(backing_b));
+        assert_eq!(g.source_object(backing_b), Some(obj_b));
+
+        // munmap on both the replaced and original window pages succeeds.
+        let retire_first = g.munmap(first_page).unwrap();
+        complete(&mut g, retire_first);
+        assert!(g.mapping(win_base).is_none());
+        let retire_second = g.munmap(second_page).unwrap();
+        complete(&mut g, retire_second);
+        assert!(g.mapping(win_base + 0x1000).is_none());
     }
 
     #[test]

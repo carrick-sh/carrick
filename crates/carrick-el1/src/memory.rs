@@ -538,7 +538,14 @@ pub fn decide_reservation_syscall<
     model: &mut ReservationModel<'_, G, C>,
     file: Option<NativeFileSource>,
 ) -> ReservationDisposition {
-    decide_reservation_syscall_for_origin(frame, current, model, file, ServiceOrigin::Initial)
+    decide_reservation_syscall_for_origin_with_object(
+        frame,
+        current,
+        model,
+        file,
+        None,
+        ServiceOrigin::Initial,
+    )
 }
 
 /// Decide against the same placement venue on initial dispatch and release reprobe.
@@ -550,6 +557,30 @@ pub fn decide_reservation_syscall_for_origin<
     current: &CurrentTask,
     model: &mut ReservationModel<'_, G, C>,
     file: Option<NativeFileSource>,
+    service_origin: ServiceOrigin,
+) -> ReservationDisposition {
+    decide_reservation_syscall_for_origin_with_object(
+        frame,
+        current,
+        model,
+        file,
+        None,
+        service_origin,
+    )
+}
+
+/// Decide against the same placement venue, recording `file_object` in the
+/// source index when a host-file or shared-anonymous mapping is prepared
+/// (#4275).
+pub fn decide_reservation_syscall_for_origin_with_object<
+    G: ReservationGeometry,
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+>(
+    frame: &(impl AnonymousCallView + ?Sized),
+    current: &CurrentTask,
+    model: &mut ReservationModel<'_, G, C>,
+    file: Option<NativeFileSource>,
+    file_object: Option<carrick_core_abi::HostFileObjectIdentity>,
     service_origin: ServiceOrigin,
 ) -> ReservationDisposition {
     use carrick_el1_abi::{ReservationProtection, ReservationRange};
@@ -589,13 +620,23 @@ pub fn decide_reservation_syscall_for_origin<
             let source_offset = MmapSource::of(flags).offset(frame.arguments());
             match file {
                 Some((source, sharing)) => match source.advance(source_offset) {
-                    Some(source) => model.mmap_private_file(
-                        placement,
-                        frame.arguments()[1],
-                        prot,
-                        source,
-                        sharing,
-                    ),
+                    Some(source) => {
+                        let decision = model.mmap_private_file(
+                            placement,
+                            frame.arguments()[1],
+                            prot,
+                            source,
+                            sharing,
+                        );
+                        if let (Ok(Decision::Work(request)), Some(object)) = (decision, file_object)
+                            && let Err(refusal) = model.record_source_object(source, object)
+                        {
+                            let _ = model.refuse(request);
+                            Err(refusal)
+                        } else {
+                            decision
+                        }
+                    }
                     None => return ReservationDisposition::Return(-EINVAL),
                 },
                 // Linux places a free hint at the address asked for
@@ -1171,6 +1212,34 @@ impl AnonymousRetirementEditor for HardwareAnonymousRetirementEditor {
         crate::substrate::sched::ThreadCpu::invalidate_asid(&mut cpu, ttbr0);
         Ok(())
     }
+    fn unmap_window_and_invalidate(
+        &mut self,
+        ttbr0: carrick_guest_arch::AddressSpaceRegister,
+        address: carrick_guest_arch::UserVa,
+        len: carrick_guest_arch::GuestLen,
+    ) -> Result<(), GuestRetirementError> {
+        let ttbr0 = ttbr0.raw();
+        const TTBR_BADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+        let physical_base = ttbr0 & TTBR_BADDR_MASK;
+        let words =
+            carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE as *mut core::sync::atomic::AtomicU64;
+        let byte_len = carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE as usize;
+        // SAFETY: the caller holds the exact-MM editor over the live root
+        // tables mapped at the primary alias and pool window.
+        unsafe {
+            carrick_mmu_core::aarch64::unmap_existing_el1_window_pages(
+                words,
+                physical_base,
+                byte_len,
+                Some(carrick_el1_abi::stage1_table_pool_window()),
+                address.raw(),
+                len.raw(),
+            )?;
+        }
+        let mut cpu = crate::substrate::sched::HardwareCpu;
+        crate::substrate::sched::ThreadCpu::invalidate_asid(&mut cpu, ttbr0);
+        Ok(())
+    }
     fn grow_residency(&mut self) -> bool {
         grow_guest_residency()
     }
@@ -1544,6 +1613,42 @@ impl<T> AnonymousDescriptorEditor for T where
 pub struct HardwareAnonymousEditor;
 
 #[cfg(target_os = "none")]
+fn hardware_stage1_windows(
+    ttbr0: carrick_guest_arch::AddressSpaceRegister,
+) -> (
+    u64,
+    carrick_mmu_core::aarch64::descriptor_txn::TableWindow,
+    carrick_mmu_core::aarch64::descriptor_txn::TableWindow,
+) {
+    const TTBR_BADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+    let root = ttbr0.raw() & TTBR_BADDR_MASK;
+    let primary = carrick_mmu_core::aarch64::descriptor_txn::TableWindow {
+        words: carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE
+            as *mut core::sync::atomic::AtomicU64,
+        physical_base: root,
+        byte_len: carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE as usize,
+    };
+    (root, primary, carrick_el1_abi::stage1_table_pool_window())
+}
+
+#[cfg(target_os = "none")]
+fn read_hardware_stage1_word(
+    primary: carrick_mmu_core::aarch64::descriptor_txn::TableWindow,
+    pool: carrick_mmu_core::aarch64::descriptor_txn::TableWindow,
+    pa: u64,
+) -> Option<u64> {
+    [primary, pool].iter().find_map(|window| {
+        let offset = pa.checked_sub(window.physical_base)?;
+        (offset.is_multiple_of(8) && offset.checked_add(8)? <= window.byte_len as u64).then(|| {
+            // SAFETY: the primary alias maps this MM's primary arena at `root`,
+            // and the pool window every arena at its own address; the caller
+            // holds the MM's exact editor, and the offset was bounds-checked.
+            unsafe { (*window.words.add((offset / 8) as usize)).load(Ordering::Acquire) }
+        })
+    })
+}
+
+#[cfg(target_os = "none")]
 impl AnonymousBackingProbe for HardwareAnonymousEditor {
     fn backing(
         &mut self,
@@ -1551,35 +1656,27 @@ impl AnonymousBackingProbe for HardwareAnonymousEditor {
         va: carrick_guest_arch::UserVa,
         len: carrick_guest_arch::GuestLen,
     ) -> Stage1Backing {
-        let ttbr0 = ttbr0.raw();
-        let va = va.raw();
-        let len = len.raw();
-        const TTBR_BADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
-        let root = ttbr0 & TTBR_BADDR_MASK;
-        let primary = carrick_mmu_core::aarch64::descriptor_txn::TableWindow {
-            words: carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE
-                as *mut core::sync::atomic::AtomicU64,
-            physical_base: root,
-            byte_len: carrick_el1_abi::AARCH64_STAGE1_TABLES_PRIMARY_SIZE as usize,
-        };
-        let pool = carrick_el1_abi::stage1_table_pool_window();
-        let read = |pa: u64| {
-            [primary, pool].iter().find_map(|window| {
-                let offset = pa.checked_sub(window.physical_base)?;
-                (offset.is_multiple_of(8) && offset.checked_add(8)? <= window.byte_len as u64).then(
-                    || {
-                        // SAFETY: the primary alias maps this MM's primary
-                        // arena at `root`, and the pool window every arena at
-                        // its own address; the caller holds the MM's exact
-                        // editor, and the offset was bounds-checked above.
-                        unsafe {
-                            (*window.words.add((offset / 8) as usize)).load(Ordering::Acquire)
-                        }
-                    },
-                )
-            })
-        };
-        classify_stage1_range(&read, root, va, len)
+        let (root, primary, pool) = hardware_stage1_windows(ttbr0);
+        let read = |pa: u64| read_hardware_stage1_word(primary, pool, pa);
+        classify_stage1_range(&read, root, va.raw(), len.raw())
+    }
+
+    fn window_backing(
+        &mut self,
+        ttbr0: carrick_guest_arch::AddressSpaceRegister,
+        va: carrick_guest_arch::UserVa,
+        len: carrick_guest_arch::GuestLen,
+        windows: &[(u64, u64)],
+    ) -> Stage1Backing {
+        let (root, primary, pool) = hardware_stage1_windows(ttbr0);
+        let read = |pa: u64| read_hardware_stage1_word(primary, pool, pa);
+        classify_window_range::<carrick_mmu_core::owner_mmu::Aarch64Mmu>(
+            &read,
+            root,
+            va.raw(),
+            len.raw(),
+            windows,
+        )
     }
 
     fn stock_span(
@@ -1618,6 +1715,14 @@ impl AnonymousRetirementEditor for HardwareAnonymousEditor {
         len: carrick_guest_arch::GuestLen,
     ) -> Result<(), GuestRetirementError> {
         HardwareAnonymousRetirementEditor.retire_and_invalidate(mm, ttbr0, address, len)
+    }
+    fn unmap_window_and_invalidate(
+        &mut self,
+        ttbr0: carrick_guest_arch::AddressSpaceRegister,
+        address: carrick_guest_arch::UserVa,
+        len: carrick_guest_arch::GuestLen,
+    ) -> Result<(), GuestRetirementError> {
+        HardwareAnonymousRetirementEditor.unmap_window_and_invalidate(ttbr0, address, len)
     }
     fn grow_residency(&mut self) -> bool {
         grow_guest_residency()
@@ -1967,6 +2072,9 @@ impl NativeFileSource {
 #[derive(Clone, Copy)]
 pub struct NativeMapping {
     pub file: Option<NativeFileSource>,
+    /// Host backing object identity (`st_dev`, `st_ino`) returned alongside
+    /// `file` when backed by a host file (#4275).
+    pub file_object: Option<carrick_core_abi::HostFileObjectIdentity>,
     pub origin: ServiceOrigin,
 }
 
@@ -2114,6 +2222,7 @@ pub fn serve_delegated_anonymous<
         editor,
         NativeMapping {
             file: file.map(NativeFileSource::Copied),
+            file_object: None,
             origin: ServiceOrigin::Initial,
         },
         &crate::alloc::GLOBAL_ALLOCATOR,
@@ -2244,11 +2353,12 @@ fn serve_delegated_anonymous_attempt<
         }
         Err(_) => return forward(Leave::RootUnavailableStale),
     };
-    let decision = decide_reservation_syscall_for_origin(
+    let decision = decide_reservation_syscall_for_origin_with_object(
         frame,
         current,
         &mut model,
         mapping.file,
+        mapping.file_object,
         mapping.origin,
     );
     // Node exhaustion is a metadata-capacity request, not a refusal of the
@@ -2293,11 +2403,12 @@ fn serve_delegated_anonymous_attempt<
             }
             Err(_) => return forward(Leave::RootUnavailableStale),
         };
-        decide_reservation_syscall_for_origin(
+        decide_reservation_syscall_for_origin_with_object(
             frame,
             current,
             &mut model,
             mapping.file,
+            mapping.file_object,
             mapping.origin,
         )
     } else {
@@ -3630,6 +3741,7 @@ mod tests {
                 editor,
                 NativeMapping {
                     file: file.map(NativeFileSource::Copied),
+                    file_object: None,
                     origin: ServiceOrigin::Initial,
                 },
             );
@@ -4452,6 +4564,7 @@ mod tests {
                             &mut Editor::over(RangeBacking::Empty),
                             NativeMapping {
                                 file: None,
+                                file_object: None,
                                 origin: ServiceOrigin::Initial,
                             },
                             &window,
@@ -4572,6 +4685,7 @@ mod tests {
                         &mut Editor::over(RangeBacking::Empty),
                         NativeMapping {
                             file,
+                            file_object: None,
                             origin: ServiceOrigin::Initial,
                         },
                         &storage,
@@ -6929,6 +7043,7 @@ mod tests {
                 &mut editor,
                 NativeMapping {
                     file: Some(NativeFileSource::Window(window_id)),
+                    file_object: None,
                     origin: ServiceOrigin::Initial,
                 },
             );

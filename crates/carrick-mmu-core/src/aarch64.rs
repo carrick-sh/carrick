@@ -177,6 +177,8 @@ const NON_GLOBAL: u64 = 1 << 11;
 // `mprotect` set it per `PROT_EXEC` so a data page is non-executable (W^X / NX),
 // matching Linux. PXN (bit 53, already in USER_*_FLAGS) keeps EL1 from fetching.
 const UXN: u64 = 1 << 54;
+/// PXN (Privileged eXecute Never), bit 53.
+const PXN: u64 = 1 << 53;
 
 // EL1 leaf layout (software bits 58:55, ignored by AArch64 hardware):
 // 55: invalid = retired lease; valid private = fork COW.
@@ -258,21 +260,37 @@ pub fn terminal_descriptor_is_relink_staged(descriptor: u64) -> bool {
     descriptor & (VALID | SW_RELINK_STAGED) == SW_RELINK_STAGED
 }
 
-/// A Carrick reservation placeholder (#3408): an invalid, untagged terminal
-/// that [`PageTableManager::reserve_placeholder`] left over a root's sparse
-/// mmap arena. It keeps its identity output only for the root's own host
-/// process, whose `mmap` replaces it; no guest mapping owns it. Every other
-/// edit of the terminal drops the tag, so a guest `PROT_NONE` (or any host
-/// mapping) there is never a placeholder. Only an invalid word carries it
-/// (bits 62:59 are PBHA on a valid one).
+/// A Carrick reservation placeholder: an invalid terminal with no EL1
+/// custody whose retained output holds nothing of the guest's. Either no
+/// guest mapping owns it ([`PageTableManager::reserve_placeholder`] left it
+/// over a root's sparse mmap arena, #3408), or a private anonymous mapping
+/// does and no store has reached the page ([`UntouchedTag::Set`], #3415).
+/// The output serves only the root's own host process, which publishes it.
+///
+/// The tag is evidence, so it fails closed: every edit but the two
+/// [`UntouchedTag`] names drops it, and so does a host write into the page
+/// ([`TerminalRule::HOST_STORE`]). An absent page that lost it may hold the
+/// parent's bytes. Only an invalid word carries it (bits 62:59 are PBHA on a
+/// valid one).
 const SW_RESERVATION_PLACEHOLDER: u64 = 1 << 62;
 
-/// Whether `descriptor` is a Carrick reservation placeholder: no guest
-/// mapping and no EL1 custody, so a native fork child inherits nothing for it.
+/// Whether `descriptor` is a Carrick reservation placeholder: a page with
+/// none of the guest's bytes and no EL1 custody, so a native fork child
+/// inherits nothing for it.
 pub fn terminal_descriptor_is_reservation_placeholder(descriptor: u64) -> bool {
     descriptor
         & (VALID | SW_EL1_PRIVATE | SW_RETIRED | SW_RELINK_STAGED | SW_RESERVATION_PLACEHOLDER)
         == SW_RESERVATION_PLACEHOLDER
+}
+
+/// Whether `descriptor` says its page holds none of the guest's bytes: no
+/// output recorded, a retired one, or a reservation placeholder. A native
+/// fork child inherits nothing for such a word, so it must never cover a page
+/// a host store reached ([`UntouchedTag::Stored`]).
+pub fn terminal_descriptor_holds_nothing(descriptor: u64) -> bool {
+    descriptor == 0
+        || terminal_descriptor_is_retired(descriptor)
+        || terminal_descriptor_is_reservation_placeholder(descriptor)
 }
 
 /// An aarch64 terminal leaf word that no move holds staged (#3232). Only
@@ -352,6 +370,43 @@ fn arm_resident_fork_cow(resident: u64) -> u64 {
     } else {
         armed
     }
+}
+
+/// The valid leaf a native fork child shares for an absent, untagged
+/// terminal of a shared mapping (#3415): the parent's host invalidated the
+/// word (first-touch arming, or a sealed window) by clearing only VALID, so
+/// its output and memory attributes still name the frame the parent's own
+/// first touch republishes. The child gets that output valid, with nG and
+/// the access flag, EL0 permission from the mapping (AArch64 has no
+/// write-only EL0 access, so write implies read), UXN unless the mapping
+/// executes, and always PXN: EL1 never fetches from a guest page. `None`:
+/// no output, or nothing to grant.
+pub(crate) fn publish_absent_shared_terminal(
+    descriptor: u64,
+    read: bool,
+    write: bool,
+    execute: bool,
+) -> Option<u64> {
+    if descriptor & VALID != 0
+        || descriptor
+            & (SW_EL1_PRIVATE | SW_RETIRED | SW_RELINK_STAGED | SW_RESERVATION_PLACEHOLDER)
+            != 0
+        || descriptor & PA_MASK_4KIB == 0
+        || !(read || write || execute)
+    {
+        return None;
+    }
+    let ap = if write { AP_RW } else { AP_RO };
+    let uxn = if execute { 0 } else { UXN };
+    Some(
+        (descriptor & !(AP_MASK | UXN | SW_FORK_COW_DEFERRED))
+            | VALID
+            | ACCESS_FLAG
+            | NON_GLOBAL
+            | PXN
+            | ap
+            | uxn,
+    )
 }
 
 /// Settle the deferred fork-COW marker of `before` in its edited successor
@@ -632,6 +687,7 @@ mod deferred_fork_cow_tests {
                 deny_host_buffers: true,
                 fork_arm: false,
                 adopt_private: false,
+                untouched: UntouchedTag::Drop,
             },
             leaf,
         )
@@ -1337,7 +1393,53 @@ pub unsafe fn retire_existing_el1_private_pages(
     va: u64,
     len: u64,
 ) -> Result<usize, GuestRetirementError> {
-    use descriptor_txn::{DescriptorOp, DescriptorOutcome, DescriptorRefusal, PageSpan};
+    unsafe {
+        execute_existing_el1_span_op(
+            words,
+            physical_base,
+            byte_len,
+            extra,
+            descriptor_txn::DescriptorOp::Retire(descriptor_txn::PageSpan::new(va, len)),
+        )
+    }
+}
+
+/// Clear existing unowned shared-file-window L3 leaves in `[va, va + len)`
+/// under EL1 authority (#1338, #4275). Absent entries skip cleanly; private
+/// leaves and blocks are refused without splitting. The caller owns the
+/// exact-MM editor and performs the architectural TLB invalidation after
+/// success.
+///
+/// # Safety
+///
+/// Same contract as [`retire_existing_el1_private_pages`].
+pub unsafe fn unmap_existing_el1_window_pages(
+    words: *mut core::sync::atomic::AtomicU64,
+    physical_base: u64,
+    byte_len: usize,
+    extra: Option<descriptor_txn::TableWindow>,
+    va: u64,
+    len: u64,
+) -> Result<usize, GuestRetirementError> {
+    unsafe {
+        execute_existing_el1_span_op(
+            words,
+            physical_base,
+            byte_len,
+            extra,
+            descriptor_txn::DescriptorOp::UnmapWindow(descriptor_txn::PageSpan::new(va, len)),
+        )
+    }
+}
+
+unsafe fn execute_existing_el1_span_op(
+    words: *mut core::sync::atomic::AtomicU64,
+    physical_base: u64,
+    byte_len: usize,
+    extra: Option<descriptor_txn::TableWindow>,
+    op: descriptor_txn::DescriptorOp,
+) -> Result<usize, GuestRetirementError> {
+    use descriptor_txn::{DescriptorOutcome, DescriptorRefusal};
 
     let maintenance = descriptor_txn::CallerInvalidatesAsid;
     let Ok(live) = (unsafe {
@@ -1353,7 +1455,7 @@ pub unsafe fn retire_existing_el1_private_pages(
     match descriptor_txn::execute_descriptor_op(
         &live,
         SubstrateGpa(physical_base),
-        DescriptorOp::Retire(PageSpan::new(va, len)),
+        op,
         &descriptor_txn::TableGrants::NONE,
         &mut journal,
     ) {
@@ -1729,6 +1831,39 @@ pub(crate) fn pt_terminal_edit(
     )
 }
 
+/// What a [`TerminalRule::Pt`] does with the "no store has reached this
+/// page" evidence ([`terminal_descriptor_is_reservation_placeholder`]) of
+/// each terminal it leaves invalid. A valid terminal never carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntouchedTag {
+    /// The rule knows nothing about stores, or a store follows it: the
+    /// terminal is untagged.
+    Drop,
+    /// The rule stores nothing and leaves the page its mapping's (`mprotect`,
+    /// fork arming): a tagged terminal stays tagged, and one a store reached
+    /// stays untagged.
+    Keep,
+    /// The caller proves the page holds no store: it was just mapped
+    /// private and anonymous.
+    Set,
+    /// The host stores into the page through its identity mapping of the
+    /// frame. A terminal that says the page holds nothing
+    /// ([`terminal_descriptor_holds_nothing`]) becomes the page's absent
+    /// identity leaf, which is where the bytes land; any other is as it was.
+    Stored,
+}
+
+/// `descriptor` as a reservation placeholder, when it can be one: invalid
+/// with an output, and in no EL1, retired or in-flight custody.
+fn tag_untouched(descriptor: u64) -> Option<u64> {
+    (descriptor != 0
+        && descriptor & VALID == 0
+        && el1_private_leaf_state(descriptor) == El1PrivateLeafState::Unowned
+        && !terminal_descriptor_is_retired(descriptor)
+        && !terminal_descriptor_is_relink_staged(descriptor))
+    .then_some(descriptor | SW_RESERVATION_PLACEHOLDER)
+}
+
 /// One range rule that the host editor ([`PageTableManager::apply_rule`]) and
 /// guest EL1 descriptor transactions ([`descriptor_txn::DescriptorOp::Terminal`])
 /// both apply per covering terminal, so the two venues share one semantic
@@ -1753,6 +1888,8 @@ pub enum TerminalRule {
         /// non-kernel ranges; the host editor and the EL1 executor apply
         /// this one definition.
         adopt_private: bool,
+        /// After `op`, and before `fork_arm`, which leaves a placeholder be.
+        untouched: UntouchedTag,
     },
     /// Remove EL1-private authority from prepared (invalid) file BUS-tail
     /// leaves. A resident or malformed private leaf is refused.
@@ -1760,6 +1897,28 @@ pub enum TerminalRule {
 }
 
 impl TerminalRule {
+    /// The host is about to store into the page through its own mapping of
+    /// the frame, which takes no fault. A sibling's first touch that
+    /// published the page meanwhile stays published.
+    pub const HOST_STORE: Self = Self::Pt {
+        op: None,
+        reset_retired: false,
+        deny_host_buffers: false,
+        fork_arm: false,
+        adopt_private: false,
+        untouched: UntouchedTag::Stored,
+    };
+
+    /// Forget that the page was untouched, and nothing else.
+    pub const DROP_UNTOUCHED: Self = Self::Pt {
+        op: None,
+        reset_retired: false,
+        deny_host_buffers: false,
+        fork_arm: false,
+        adopt_private: false,
+        untouched: UntouchedTag::Drop,
+    };
+
     /// The plain [`PtOp`] rule with no composition.
     #[must_use]
     pub const fn pt(op: PtOp) -> Self {
@@ -1769,6 +1928,11 @@ impl TerminalRule {
             deny_host_buffers: false,
             fork_arm: false,
             adopt_private: false,
+            // Arming restricts what a leaf permits; it stores nothing.
+            untouched: match op {
+                PtOp::ForkReadOnly => UntouchedTag::Keep,
+                _ => UntouchedTag::Drop,
+            },
         }
     }
 
@@ -1793,6 +1957,7 @@ impl TerminalRule {
             deny_host_buffers: false,
             fork_arm: false,
             adopt_private,
+            untouched: UntouchedTag::Keep,
         }
     }
 }
@@ -1867,6 +2032,7 @@ pub fn terminal_rule_edit(
             deny_host_buffers,
             fork_arm,
             adopt_private,
+            untouched,
         } => {
             let mut current = desc;
             if reset_retired {
@@ -1894,6 +2060,19 @@ pub fn terminal_rule_edit(
                 && current & AP_MASK != AP_PRIV_RO
             {
                 current = (current & !AP_MASK) | AP_PRIV_RO;
+            }
+            let tag = match untouched {
+                UntouchedTag::Drop | UntouchedTag::Stored => false,
+                UntouchedTag::Keep => terminal_descriptor_is_reservation_placeholder(desc),
+                UntouchedTag::Set => true,
+            };
+            if tag {
+                current = tag_untouched(current).unwrap_or(current);
+            } else if terminal_descriptor_is_reservation_placeholder(current) {
+                current &= !SW_RESERVATION_PLACEHOLDER;
+            }
+            if untouched == UntouchedTag::Stored && terminal_descriptor_holds_nothing(current) {
+                current = pt_desc_for(asid_scoped_leaves, PtOp::Invalidate, block_start, level);
             }
             // Imported private backing can arrive restricted. Its admitted
             // permission operation supplies the write intent before COW arming.
@@ -6180,6 +6359,7 @@ impl PageTableManager {
                 deny_host_buffers: false,
                 fork_arm: false,
                 adopt_private: false,
+                untouched: UntouchedTag::Keep,
             },
             source,
         )?;
@@ -6280,12 +6460,10 @@ impl PageTableManager {
             if descriptor == 0 || descriptor & VALID != 0 {
                 current = next.min(end);
             } else if current == start && next <= end || level == 3 {
-                if el1_private_leaf_state(descriptor) == El1PrivateLeafState::Unowned
-                    && !terminal_descriptor_is_retired(descriptor)
-                    && !terminal_descriptor_is_relink_staged(descriptor)
-                    && descriptor & SW_RESERVATION_PLACEHOLDER == 0
+                if let Some(tagged) = tag_untouched(descriptor)
+                    && tagged != descriptor
                 {
-                    self.write_desc(location, descriptor | SW_RESERVATION_PLACEHOLDER)?;
+                    self.write_desc(location, tagged)?;
                     outcome.changed = true;
                 }
                 current = next.min(end);
@@ -6384,6 +6562,7 @@ impl PageTableManager {
                 deny_host_buffers: true,
                 fork_arm: false,
                 adopt_private: false,
+                untouched: UntouchedTag::Drop,
             },
             source,
         )
@@ -9182,6 +9361,115 @@ mod tests {
         // Fork arming restricts mappings only: a placeholder keeps its tag.
         mgr.set_fork_readonly(base + 0x4000, 0x1000, None).unwrap();
         assert!(placeholder(&mgr, base + 0x4000));
+    }
+
+    /// #3415: the untouched tag is evidence that no store reached a page, so
+    /// every way to lose that evidence loses the tag, and a permission change
+    /// can neither create nor lose it.
+    #[test]
+    fn untouched_tag_follows_the_stores_and_never_a_permission_change() {
+        let hide = |untouched| TerminalRule::Pt {
+            op: Some(PtOp::Invalidate),
+            reset_retired: false,
+            deny_host_buffers: true,
+            fork_arm: false,
+            adopt_private: false,
+            untouched,
+        };
+        let mut mgr = manager();
+        let base = LINUX_MMAP_BASE;
+        let page = |index: u64| base + index * PT_PAGE;
+        let one = PT_PAGE as usize;
+        let word = |mgr: &PageTableManager, index| terminal_descriptor(mgr.debug_walk(page(index)));
+        let untouched = |mgr: &PageTableManager, index| {
+            terminal_descriptor_is_reservation_placeholder(word(mgr, index))
+        };
+        // A fresh private anonymous mapping, hidden until its first touch.
+        mgr.set_rw(base, 8 * one, false, None).unwrap();
+        mgr.apply_rule(base, 8 * one, hide(UntouchedTag::Set), None)
+            .unwrap();
+        for index in 0..8 {
+            assert!(untouched(&mgr, index), "{index}: {:#x}", word(&mgr, index));
+            assert_eq!(word(&mgr, index) & VALID, 0);
+        }
+        assert!(mgr.is_valid(page(8)), "past the range");
+
+        // The written page of the P0: its first touch published it, and
+        // mprotect(PROT_NONE) hides it with the parent's bytes in it.
+        mgr.set_rw(page(1), one, false, None).unwrap();
+        mgr.apply_rule(base, 2 * one, hide(UntouchedTag::Keep), None)
+            .unwrap();
+        assert!(untouched(&mgr, 0), "never stored to");
+        assert!(!untouched(&mgr, 1), "stored to, then PROT_NONE");
+        assert_eq!(word(&mgr, 1) & VALID, 0);
+        // Again: hiding a hidden page tells nothing new about it.
+        mgr.apply_rule(base, 2 * one, hide(UntouchedTag::Keep), None)
+            .unwrap();
+        assert!(untouched(&mgr, 0));
+        assert!(!untouched(&mgr, 1));
+
+        // A host store takes the tag and nothing else, in any state: a
+        // sibling's first touch may have published the page meanwhile.
+        let before = word(&mgr, 2);
+        mgr.apply_rule(page(2), one, TerminalRule::HOST_STORE, None)
+            .unwrap();
+        assert_eq!(word(&mgr, 2), before & !SW_RESERVATION_PLACEHOLDER);
+        mgr.set_rw(page(3), one, false, None).unwrap();
+        let live = word(&mgr, 3);
+        mgr.apply_rule(page(3), one, TerminalRule::HOST_STORE, None)
+            .unwrap();
+        assert_eq!(word(&mgr, 3), live, "a published page stays published");
+        assert!(untouched(&mgr, 4), "the neighbour keeps its tag");
+
+        // So does one into a page whose word is retired (its last mapping
+        // ended, or its bytes were discarded) or empty: it holds bytes now.
+        for (index, word_before) in [(6, "retired"), (7, "empty")] {
+            mgr.unmap_aliased(page(index), one, None).unwrap();
+            if word_before == "empty" {
+                let (location, _) = mgr.covering_terminal_offset(page(index)).unwrap();
+                mgr.write_desc(location, 0).unwrap();
+            }
+            assert!(terminal_descriptor_holds_nothing(word(&mgr, index)));
+            mgr.apply_rule(page(index), one, TerminalRule::HOST_STORE, None)
+                .unwrap();
+            let stored = word(&mgr, index);
+            assert!(
+                !terminal_descriptor_holds_nothing(stored),
+                "{word_before}: {stored:#x}"
+            );
+            assert_eq!(stored & VALID, 0, "{word_before}: no access is granted");
+            assert_eq!(stored & PA_MASK_4KIB, page(index), "{word_before}");
+        }
+
+        // An access that publishes the page ends its untouched life.
+        mgr.apply_rule(
+            page(4),
+            one,
+            TerminalRule::pt(PtOp::ReadOnly { exec: false }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(word(&mgr, 4) & SW_RESERVATION_PLACEHOLDER, 0);
+        assert!(mgr.is_valid(page(4)));
+        // Any other hiding edit proves nothing.
+        mgr.set_prot_none(page(5), one, None).unwrap();
+        assert!(!untouched(&mgr, 5));
+        // Discarded bytes: untouched again.
+        mgr.apply_rule(page(1), one, hide(UntouchedTag::Set), None)
+            .unwrap();
+        assert!(untouched(&mgr, 1));
+    }
+
+    /// The shared leaf a fork child publishes for its parent's absent page
+    /// is never executable by EL1, whatever the retained word says.
+    #[test]
+    fn absent_shared_leaf_is_never_privileged_executable() {
+        for execute in [false, true] {
+            let word = (LINUX_MMAP_BASE | USER_PAGE_FLAGS) & !(VALID | PXN);
+            let leaf = publish_absent_shared_terminal(word, true, true, execute).unwrap();
+            assert_eq!(leaf & PXN, PXN, "{leaf:#x}");
+            assert_eq!(leaf & UXN == 0, execute, "{leaf:#x}");
+        }
     }
 
     #[test]
@@ -14260,6 +14548,7 @@ mod tests {
                     deny_host_buffers: false,
                     fork_arm: true,
                     adopt_private: true,
+                    untouched: UntouchedTag::Drop,
                 },
                 None,
             )
@@ -14287,6 +14576,7 @@ mod tests {
             deny_host_buffers: false,
             fork_arm: true,
             adopt_private: true,
+            untouched: UntouchedTag::Drop,
         };
         let admitted = terminal_rule_edit(true, rule, source, 3, 0x4000_0000)
             .unwrap()
@@ -14355,6 +14645,7 @@ mod tests {
             deny_host_buffers,
             fork_arm,
             adopt_private: false,
+            untouched: UntouchedTag::Drop,
         };
         // Each case gets its own disjoint neighbourhood: (va, len, rule).
         let mut image = hvpatch_manager();
@@ -14437,6 +14728,48 @@ mod tests {
             adopt_va + 3 * PT_PAGE,
             4 * PT_PAGE,
             TerminalRule::fork_arm(true),
+        ));
+        // The untouched tag: set over part of a coarse block (and over a
+        // resident grant, which never takes it), kept by an mprotect, and
+        // dropped alone by a host store.
+        let hide = |untouched| TerminalRule::Pt {
+            op: Some(PtOp::Invalidate),
+            reset_retired: false,
+            deny_host_buffers: true,
+            fork_arm: false,
+            adopt_private: false,
+            untouched,
+        };
+        let untouched_va = LINUX_MMAP_BASE + 16 * TWO_MIB;
+        image
+            .set_rw(untouched_va, 3 * TWO_MIB as usize, false, None)
+            .unwrap();
+        cases.push((
+            untouched_va + 3 * PT_PAGE,
+            4 * PT_PAGE,
+            hide(UntouchedTag::Set),
+        ));
+        for (block, rule) in [(1, hide(UntouchedTag::Keep)), (2, TerminalRule::HOST_STORE)] {
+            let va = untouched_va + block * TWO_MIB;
+            image
+                .apply_rule(va, 2 * PT_PAGE as usize, hide(UntouchedTag::Set), None)
+                .unwrap();
+            cases.push((va + PT_PAGE, 2 * PT_PAGE, rule));
+        }
+        let va = next(&mut image, 2);
+        cases.push((va, 4 * PT_PAGE, hide(UntouchedTag::Set)));
+        // A host store over part of a retired block.
+        let retired_va = untouched_va + 3 * TWO_MIB;
+        image
+            .set_rw(retired_va, TWO_MIB as usize, false, None)
+            .unwrap();
+        image
+            .unmap_aliased(retired_va, TWO_MIB as usize, None)
+            .unwrap();
+        cases.push((
+            retired_va + 5 * PT_PAGE,
+            2 * PT_PAGE,
+            TerminalRule::HOST_STORE,
         ));
         image.declare_live_hardware_image();
 
@@ -14568,6 +14901,7 @@ mod tests {
                     deny_host_buffers: false,
                     fork_arm: false,
                     adopt_private: false,
+                    untouched: UntouchedTag::Drop,
                 },
                 DescriptorRefusal::Occupied,
             ),

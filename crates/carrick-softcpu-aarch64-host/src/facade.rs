@@ -617,12 +617,35 @@ impl WindowBacking {
     }
 }
 
+/// Backing host file object identity and file offset of a shared stage-2
+/// window (#4275), matching HVF's `shared_key_base`/`shared_key_offset`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SharedFileObject {
+    identity: carrick_guest_mem::SharedFutexFileIdentity,
+    offset: u64,
+}
+
+impl SharedFileObject {
+    fn advance(self, delta: u64) -> Option<Self> {
+        let (identity, offset) = carrick_aarch64::alias_registry::advance_shared_key(
+            Some(self.identity),
+            self.offset,
+            delta,
+        );
+        Some(Self {
+            identity: identity?,
+            offset,
+        })
+    }
+}
+
 /// What one soft stage-2 window's backend mapping owns in the carrier core:
 /// its host backing and its default permissions. The core keeps it until
 /// the window's unmap or the carrier's destroy.
 struct WindowHost {
     default_perms: MemPerms,
     shared: bool,
+    shared_object: Option<SharedFileObject>,
     access: HostAccess,
     _backing: WindowBacking,
 }
@@ -665,6 +688,7 @@ impl HostAccess {
 struct WindowTemplate {
     default_perms: MemPerms,
     shared: bool,
+    shared_object: Option<SharedFileObject>,
     access: HostAccess,
 }
 
@@ -673,14 +697,21 @@ impl WindowTemplate {
         Self {
             default_perms: host.default_perms,
             shared: host.shared,
+            shared_object: host.shared_object,
             access: host.access,
         }
+    }
+
+    fn advance_shared(mut self, delta: u64) -> Self {
+        self.shared_object = self.shared_object.and_then(|obj| obj.advance(delta));
+        self
     }
 
     fn host(self, backing: WindowBacking) -> WindowHost {
         WindowHost {
             default_perms: self.default_perms,
             shared: self.shared,
+            shared_object: self.shared_object,
             access: self.access,
             _backing: backing,
         }
@@ -730,6 +761,7 @@ struct Stage2Window {
     host: NonNull<u8>,
     default_perms: MemPerms,
     shared: bool,
+    shared_object: Option<SharedFileObject>,
     access: HostAccess,
 }
 
@@ -743,6 +775,7 @@ struct CachedWindow {
     host: usize,
     default_perms: MemPerms,
     shared: bool,
+    shared_object: Option<SharedFileObject>,
     access: HostAccess,
 }
 
@@ -757,6 +790,7 @@ impl CachedWindow {
             exec: false,
         },
         shared: false,
+        shared_object: None,
         access: HostAccess::Opaque,
     };
 
@@ -767,6 +801,7 @@ impl CachedWindow {
             host: window.host.as_ptr() as usize,
             default_perms: window.default_perms,
             shared: window.shared,
+            shared_object: window.shared_object,
             access: window.access,
         }
     }
@@ -778,6 +813,7 @@ impl CachedWindow {
             host: NonNull::new(self.host as *mut u8)?,
             default_perms: self.default_perms,
             shared: self.shared,
+            shared_object: self.shared_object,
             access: self.access,
         })
     }
@@ -1553,6 +1589,7 @@ impl SoftStage2 {
             host: NonNull::new(view.host_addr as *mut u8)?,
             default_perms: view.host.default_perms,
             shared: view.host.shared,
+            shared_object: view.host.shared_object,
             access: view.host.access,
         };
         let frame_gpa = gpa & !(GUEST_PAGE_BYTES - 1);
@@ -1756,6 +1793,7 @@ impl SoftStage2 {
             WindowHost {
                 default_perms: perms,
                 shared,
+                shared_object: None,
                 access: HostAccess::ReadWrite,
                 _backing: backing,
             },
@@ -1854,6 +1892,63 @@ impl SoftStage2 {
         };
         Ok((
             host,
+            base,
+            owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
+        ))
+    }
+
+    /// Allocate and map a shared host-file window `[offset, offset + len)` into
+    /// a free stage-2 GPA slot, returning the GPA and linear owner token
+    /// (#4275). The host page cache backs the window directly so stores from
+    /// root and native children are coherent across distinct GPAs and VAs.
+    pub(crate) fn allocate_shared_file_window_backing(
+        &mut self,
+        raw_fd: std::os::fd::RawFd,
+        file_offset: u64,
+        len: u64,
+        perms: MemPerms,
+    ) -> Result<(u64, owner_fork::SoftNativeOwner), TrapError> {
+        let guest_len = self
+            .geometry
+            .align_up_guest(len)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                TrapError::Hypervisor(format!("invalid shared window length {len:#x}"))
+            })?;
+        if !file_offset.is_multiple_of(self.geometry.host_backing_granule) {
+            return Err(TrapError::Hypervisor(format!(
+                "unaligned shared window file offset {file_offset:#x}"
+            )));
+        }
+        let offset = libc::off_t::try_from(file_offset)
+            .map_err(|_| TrapError::Hypervisor("shared window offset overflow".into()))?;
+        let limit = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE.min(SOFT_ALIAS_GPA_LIMIT);
+        let base = self
+            .allocate_free_gpa(SOFT_ALIAS_GPA_BASE, limit, guest_len)
+            .ok_or_else(|| TrapError::Hypervisor("soft native backing arena exhausted".into()))?;
+        let host_prot = if perms.write {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        self.map_file_alias(
+            base,
+            guest_len,
+            FileAliasSpec {
+                raw_fd,
+                offset,
+                host_prot,
+                sharing: HostAliasSharing::Shared,
+                perms,
+            },
+        )?;
+        let Some(live) = self.core.live_extent_at(base) else {
+            let _ = self.unmap_stage2(base, guest_len);
+            return Err(TrapError::Hypervisor(
+                "soft shared window missing live extent".into(),
+            ));
+        };
+        Ok((
             base,
             owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
         ))
@@ -2190,12 +2285,20 @@ impl SoftStage2 {
             HostAliasSharing::Shared => HostAccess::of_shared_alias(host_prot),
             HostAliasSharing::Private => HostAccess::ReadWrite,
         };
+        let shared_object = shared
+            .then(|| carrick_host::futex_key::shared_file_key_base(raw_fd))
+            .flatten()
+            .map(|identity| SharedFileObject {
+                identity,
+                offset: offset_u64,
+            });
         self.install_window(
             extent,
             base,
             WindowHost {
                 default_perms: perms,
                 shared,
+                shared_object,
                 access,
                 _backing: backing,
             },
@@ -2254,6 +2357,7 @@ impl SoftStage2 {
             WindowHost {
                 default_perms: perms,
                 shared,
+                shared_object: None,
                 access,
                 _backing: WindowBacking::External,
             },
@@ -2481,7 +2585,11 @@ impl SoftStage2 {
             }
             if let Some(right) = right {
                 let right_extent = Self::checked_window_extent(cut_end, win_end)?;
-                self.reinstall_survivor(right_extent, right, template);
+                self.reinstall_survivor(
+                    right_extent,
+                    right,
+                    template.advance_shared(cut_end_off as u64),
+                );
             }
         }
         Ok(())
@@ -2561,14 +2669,31 @@ impl SoftStage2 {
     }
 
     #[must_use]
-    pub fn shared_futex_host_addr(&self, gpa: u64, len: usize) -> Option<u64> {
+    pub fn shared_futex_location(&self, gpa: u64, len: usize) -> Option<SharedFutexLocation> {
         let window = self.window_for_range(gpa, len)?;
         if !window.shared {
             return None;
         }
-        let offset = usize::try_from(gpa - window.start).ok()?;
+        let delta = gpa - window.start;
+        let offset = usize::try_from(delta).ok()?;
         // SAFETY: `window_for_range` verified `[gpa, gpa + len)` lies within `window`.
-        Some(unsafe { window.host.as_ptr().add(offset) } as usize as u64)
+        let word = unsafe { window.host.as_ptr().add(offset) } as usize;
+        if let Some(object) = window.shared_object
+            && let Some(file_offset) = object.offset.checked_add(delta)
+        {
+            let waiter_key =
+                carrick_host::futex_key::shared_futex_waiter_key(object.identity, file_offset);
+            return Some(SharedFutexLocation::File {
+                word: HostVa::new(word),
+                identity: object.identity,
+                offset: file_offset,
+                waiter_key,
+            });
+        }
+        Some(SharedFutexLocation::Direct {
+            word: HostVa::new(word),
+            waiter_key: word,
+        })
     }
 
     pub fn read_gpa_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), TrapError> {
@@ -7849,16 +7974,10 @@ where
     }
 
     fn shared_futex_location(&self, backing_gpa: Gpa) -> Option<SharedFutexLocation> {
-        let word = self
-            .stage2
+        self.stage2
             .arbiter
             .borrow_when_released()
-            .shared_futex_host_addr(backing_gpa.raw(), 4)?;
-        let word_usize = usize::try_from(word).ok()?;
-        Some(SharedFutexLocation::Direct {
-            word: HostVa::new(word_usize),
-            waiter_key: word_usize,
-        })
+            .shared_futex_location(backing_gpa.raw(), 4)
     }
 
     fn publish_shared_repoint(
@@ -12157,5 +12276,87 @@ mod tests {
         assert_eq!(next.seq, 4);
         assert_eq!(next.pc, 0x2d_0414_a500);
         assert_eq!(next.el, 0);
+    }
+
+    #[test]
+    fn soft_stage2_shared_file_window_preserves_object_identity_and_offset_across_splits() {
+        use std::os::fd::AsRawFd;
+        let file_a = tempfile::NamedTempFile::new().expect("temp file a");
+        let file_b = tempfile::NamedTempFile::new().expect("temp file b");
+        file_a.as_file().set_len(3 * GUEST_PAGE_BYTES).unwrap();
+        file_b.as_file().set_len(GUEST_PAGE_BYTES).unwrap();
+
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let rw = rw_perms();
+        let gpa_a1 = SOFT_ALIAS_GPA_BASE;
+        let gpa_a2 = SOFT_ALIAS_GPA_BASE + 8 * GUEST_PAGE_BYTES;
+        let gpa_b = SOFT_ALIAS_GPA_BASE + 16 * GUEST_PAGE_BYTES;
+
+        stage2
+            .map_file_alias(
+                gpa_a1,
+                3 * GUEST_PAGE_BYTES,
+                FileAliasSpec {
+                    raw_fd: file_a.as_file().as_raw_fd(),
+                    offset: 0,
+                    host_prot: libc::PROT_READ | libc::PROT_WRITE,
+                    sharing: HostAliasSharing::Shared,
+                    perms: rw,
+                },
+            )
+            .expect("map file a first view");
+        stage2
+            .map_file_alias(
+                gpa_a2,
+                GUEST_PAGE_BYTES,
+                FileAliasSpec {
+                    raw_fd: file_a.as_file().as_raw_fd(),
+                    offset: (2 * GUEST_PAGE_BYTES) as libc::off_t,
+                    host_prot: libc::PROT_READ | libc::PROT_WRITE,
+                    sharing: HostAliasSharing::Shared,
+                    perms: rw,
+                },
+            )
+            .expect("map file a second view at page 2");
+        stage2
+            .map_file_alias(
+                gpa_b,
+                GUEST_PAGE_BYTES,
+                FileAliasSpec {
+                    raw_fd: file_b.as_file().as_raw_fd(),
+                    offset: 0,
+                    host_prot: libc::PROT_READ | libc::PROT_WRITE,
+                    sharing: HostAliasSharing::Shared,
+                    perms: rw,
+                },
+            )
+            .expect("map file b");
+
+        let loc_a1_p2 = stage2
+            .shared_futex_location(gpa_a1 + 2 * GUEST_PAGE_BYTES + 0x40, 4)
+            .expect("loc a1 page 2");
+        let loc_a2_p2 = stage2
+            .shared_futex_location(gpa_a2 + 0x40, 4)
+            .expect("loc a2 page 2");
+        let loc_b = stage2
+            .shared_futex_location(gpa_b + 0x40, 4)
+            .expect("loc b");
+        assert!(matches!(loc_a1_p2, SharedFutexLocation::File { .. }));
+        assert_eq!(loc_a1_p2.key(), loc_a2_p2.key());
+        assert_ne!(loc_a1_p2.key(), loc_b.key());
+
+        // Cut the middle page out of gpa_a1; the right survivor (page 2) must
+        // advance its file offset to 2 * GUEST_PAGE_BYTES and still match gpa_a2.
+        stage2
+            .unmap_stage2_range(gpa_a1 + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES)
+            .expect("unmap middle page");
+        let loc_right = stage2
+            .shared_futex_location(gpa_a1 + 2 * GUEST_PAGE_BYTES + 0x40, 4)
+            .expect("loc right survivor");
+        assert_eq!(loc_right.key(), loc_a2_p2.key());
+        let loc_left = stage2
+            .shared_futex_location(gpa_a1 + 0x40, 4)
+            .expect("loc left survivor");
+        assert_ne!(loc_left.key(), loc_a2_p2.key());
     }
 }
