@@ -18,6 +18,9 @@ test = false
 carrick-arch.workspace = true
 carrick-wire.workspace = true
 
+[target.'cfg(not(target_os = "none"))'.dependencies]
+carrick-machine.workspace = true
+
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 carrick-cpu-arm64 = { workspace = true, features = ["programs"] }
 

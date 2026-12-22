@@ -28,6 +28,7 @@ dependencies = [
  "carrick-arch",
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
+ "carrick-machine",
  "carrick-wire",
 ]
 

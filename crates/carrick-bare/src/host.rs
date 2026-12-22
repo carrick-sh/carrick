@@ -1,16 +1,16 @@
 //! Starts the bare guest on any backend, and says how a test ended.
 use crate::{Shared, TESTS};
 use carrick_machine::{
-    Backend, Bell, BootRecord, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster,
-    Stop, VmConfig, run_cpu,
+    Backend, Bell, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster, Stop,
+    VmConfig, run_cpu,
 };
-use carrick_wire::{CrashRecord, MAX_CPUS};
+use carrick_wire::{Atomics, BootRecord, CrashRecord, MAX_CPUS};
 use std::{
-    fmt::Write,
+    fmt,
     mem::offset_of,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*},
         mpsc::channel,
     },
     thread,
@@ -18,6 +18,7 @@ use std::{
 };
 
 const RAM: u64 = 64 << 20;
+const PAGE: u64 = 4096;
 /// Far longer than any test takes.
 const STUCK: Duration = Duration::from_secs(60);
 
@@ -33,18 +34,54 @@ pub struct End {
     pub out: [u64; 8],
     pub rings: u64,
 }
+impl fmt::Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "halt {}", self.halt.0)?;
+        if !self.words.is_empty() {
+            write!(f, ": {}", self.words)?;
+        }
+        for crash in &self.crashes {
+            write!(f, "; {crash}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Crash {
     pub cpu: CpuId,
+    pub thread: u64,
     pub why: String,
     /// The program counter, the stack pointer, the frame pointer, the cause and the address.
     pub site: [u64; 5],
 }
+impl fmt::Display for Crash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cpu {} thread {:#x} crashed: {} (pc={:#x} sp={:#x} fp={:#x} cause={:#x} addr={:#x})",
+            self.cpu.0,
+            self.thread,
+            self.why,
+            self.site[0],
+            self.site[1],
+            self.site[2],
+            self.site[3],
+            self.site[4],
+        )
+    }
+}
 
 /// Runs a test, and fails with the guest's own words if the guest does.
-pub fn passes<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
+pub fn passes<B: Backend>(
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+) -> End {
     let end = run::<B>(kernel, own, test, cpus, rounds);
-    assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end:x?}");
+    assert_eq!(end.halt, HaltCode::DONE, "{test} on {cpus} CPUs: {end}");
     end
 }
 
@@ -53,14 +90,17 @@ pub fn passes<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32,
 /// # Panics
 /// If the machine can't be made or breaks, or the guest never halts.
 pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
-    let kernel = KernelFile::parse(kernel).expect("the guest's own file");
+    let number = TESTS.iter().position(|name| *name == test);
+    let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
+    let kernel = KernelFile::parse(kernel, B::ELF_MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
     let rings = Arc::new(Rings(AtomicU64::new(0)));
-    let (vm, facts) = B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
+    let (vm, facts) =
+        B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
     let vm = Arc::new(vm);
     let ram = vm.ram();
 
-    // The guest takes memory from the other end.
+    // The guest allocates upward from `free_base`, so the crash records sit at the top of RAM.
     let crashes = Gpa(ram.base().0 + RAM - (MAX_CPUS * size_of::<CrashRecord>()) as u64);
     let record = BootRecord {
         // The loader fills in the first ones.
@@ -81,10 +121,17 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
         seed: [0; 32],
     };
     let entry = kernel.load(ram, record).expect("room for the guest");
-    let free = entry.record + offset_of!(BootRecord, free_base) as u64;
-    let shared: &Shared = view(ram, Gpa(view::<AtomicU64>(ram, Gpa(free)).load(Relaxed)));
-    let number = TESTS.iter().position(|name| *name == test);
-    shared.test.store(number.expect("one of the tests") as u32, Relaxed);
+    let free = view::<AtomicU64>(
+        ram,
+        Gpa(entry.record + offset_of!(BootRecord, free_base) as u64),
+    )
+    .load(Relaxed);
+    assert!(
+        free + PAGE <= crashes.0,
+        "no room for shared page and crash records"
+    );
+    let shared: &Shared = view(ram, Gpa(free));
+    shared.test.store(number, Relaxed);
     shared.rounds.store(rounds, Relaxed);
 
     let (roster, seats) = Roster::new(cpus);
@@ -110,7 +157,9 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
     drop(tell);
     let first = news.recv_timeout(STUCK);
     over.store(true, SeqCst);
-    (0..cpus.get()).for_each(|cpu| vm.kick(CpuId(cpu)));
+    for cpu in 0..cpus.get() {
+        vm.kick(CpuId(cpu));
+    }
     for thread in threads {
         thread.join().expect("a CPU's thread");
     }
@@ -119,9 +168,15 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
         let left: &CrashRecord = view(ram, Gpa(at));
         let why = text(&left.text_len, &left.text);
+        let thread = left.thread.load(Relaxed);
         let site = left.site.each_ref().map(|word| word.load(Relaxed));
         let cpu = CpuId(cpu);
-        (!why.is_empty()).then_some(Crash { cpu, why, site })
+        (!why.is_empty()).then_some(Crash {
+            cpu,
+            thread,
+            why,
+            site,
+        })
     });
     let end = End {
         halt: HaltCode::FATAL,
@@ -130,19 +185,33 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings: rings.0.load(Relaxed),
     };
+    let broken = news
+        .try_iter()
+        .find(|(_, stop)| matches!(stop, Stop::Broken(_)));
     let failed = roster.failure();
-    match first {
-        Ok((_, Stop::Halted(halt))) => End { halt, ..end },
-        other => panic!("{test}: {other:x?}, {failed:?}, and so far {end:x?}"),
+    match (first, broken) {
+        (Ok((_, Stop::Halted(halt))), None) => End { halt, ..end },
+        (first, broken) => panic!(
+            "{test} on {} CPUs: first={first:x?}, broken={broken:x?}, bind_failure={failed:?}, {end}",
+            cpus.get()
+        ),
     }
 }
+
 struct Rings(AtomicU64);
 impl Bell for Rings {
     fn ring(&self, _: CpuId) {
         self.0.fetch_add(1, Relaxed);
     }
 }
-fn view<T: carrick_wire::Atomics>(ram: &GuestRam, at: Gpa) -> &T {
+
+fn view<T: Atomics>(ram: &GuestRam, at: Gpa) -> &T {
     let bytes = ram.bytes(at, size_of::<T>() as u64).expect("inside RAM");
     bytes.view(0).expect("aligned")
+}
+
+fn text(len: &AtomicU32, bytes: &[AtomicU8]) -> String {
+    let len = (len.load(Acquire) as usize).min(bytes.len());
+    let raw: Vec<u8> = bytes[..len].iter().map(|b| b.load(Relaxed)).collect();
+    String::from_utf8_lossy(&raw).into_owned()
 }

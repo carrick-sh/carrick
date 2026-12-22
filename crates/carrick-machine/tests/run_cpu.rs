@@ -41,6 +41,7 @@ struct FakeCpu {
 impl Backend for Fake {
     type Cpu = FakeCpu;
     type Options = ();
+    const ELF_MACHINE: u32 = 62;
     fn create(_: &VmConfig, _: (), _: Arc<dyn Bell>) -> Result<(Fake, HostFacts), CreateError> {
         unreachable!()
     }

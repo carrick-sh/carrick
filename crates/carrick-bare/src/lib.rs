@@ -1,5 +1,6 @@
 //! What the host and the bare guest agree on, and the host's side of a test.
 #![cfg_attr(target_os = "none", no_std)]
+#![deny(clippy::todo)]
 use carrick_wire::Atomics;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
@@ -23,7 +24,7 @@ pub struct Shared {
     pub words: [AtomicU8; 500],
 }
 const _: () = assert!(size_of::<Shared>() == 8 + 64 + 504);
-// SAFETY: every field is an atomic, and the assertion leaves no room for padding.
+// SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
 
 /// Every test, in the guest's order.

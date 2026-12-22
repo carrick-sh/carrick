@@ -6,15 +6,17 @@ use carrick_machine::{
 };
 use carrick_wire::x86::{DOORBELL_PORT, HALT_PORT, START_CODE, START_DATA, register};
 use kvm_bindings::{
-    KVM_MP_STATE_RUNNABLE, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_mp_state,
-    kvm_regs, kvm_segment, kvm_sregs,
+    KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_MP_STATE_RUNNABLE, KVM_VCPU_TSC_CTRL,
+    KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_enable_cap, kvm_mp_state, kvm_regs, kvm_segment,
+    kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use std::{io, sync::Arc};
 
 pub struct KvmCpu {
-    vm: Arc<Kvm>,
+    // Drop `cpu` before `vm` so the vCPU descriptor closes before `GuestRam` can be unmapped.
     cpu: VcpuFd,
+    vm: Arc<Kvm>,
     /// Which signals this thread blocked before it had a CPU.
     before: libc::sigset_t,
     seat: Seated,
@@ -23,7 +25,23 @@ impl KvmCpu {
     /// KVM can't destroy a CPU, so each seat has at most one for as long as the machine.
     pub(crate) fn new(vm: Arc<Kvm>, seat: Seat, entry: &EntryState) -> io::Result<KvmCpu> {
         let id = seat.id();
+        let kick = vm
+            .kicks
+            .get(id.0 as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CPU id out of range"))?;
         let cpu = vm.vm.create_vcpu(id.0.into())?;
+        if vm
+            .vm
+            .check_extension_raw(KVM_CAP_ENFORCE_PV_FEATURE_CPUID.into())
+            > 0
+        {
+            let enforce = kvm_enable_cap {
+                cap: KVM_CAP_ENFORCE_PV_FEATURE_CPUID,
+                args: [1, 0, 0, 0],
+                ..Default::default()
+            };
+            cpu.enable_cap(&enforce)?;
+        }
         cpu.set_cpuid2(&vm.leaves(id))?;
         set_registers(&cpu, id, entry)?;
         // The guest's counter is the host's, so all CPUs agree and so does this process.
@@ -40,10 +58,10 @@ impl KvmCpu {
         cpu.set_mp_state(kvm_mp_state {
             mp_state: KVM_MP_STATE_RUNNABLE,
         })?;
-        let before = vm.kicks[id.0 as usize].listen(&cpu)?;
+        let before = kick.listen(&cpu)?;
         Ok(KvmCpu {
-            vm,
             cpu,
+            vm,
             before,
             seat: seat.sit(),
         })

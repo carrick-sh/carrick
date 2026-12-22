@@ -384,9 +384,18 @@ fn an_interrupt_wakes_a_sleeping_cpu() {
         for round in 1..=2000 {
             for cpu in 0..stops.len() {
                 pause(round * 4 + cpu as u64);
-                let before = m.get(word(cpu));
+                let before: Vec<u64> = (0..stops.len()).map(|i| m.get(word(i))).collect();
                 m.kvm.interrupt(CpuId(cpu as u32));
-                until("an interrupt was lost", || m.get(word(cpu)) > before);
+                until("an interrupt was lost", || m.get(word(cpu)) > before[cpu]);
+                for (other, &was) in before.iter().enumerate() {
+                    if other != cpu {
+                        assert_eq!(
+                            m.get(word(other)),
+                            was,
+                            "CPU {other} woke when CPU {cpu} was interrupted"
+                        );
+                    }
+                }
             }
         }
         let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
@@ -606,12 +615,11 @@ fn kvm_says_when_it_has_parked_a_cpu() {
             assert!(matches!(cpu.run(&all), Stop::Kicked));
         });
         let parked = || record.parked.load(SeqCst);
-        let (one, ask) = (StealTime::PARKED, StealTime::PARKED | StealTime::FLUSH);
+        let ask = StealTime::PARKED | StealTime::FLUSH;
         let mut asked = 0;
         let start = Instant::now();
         while asked < 20 && start.elapsed() < STUCK {
-            let change = record.parked.compare_exchange(one, ask, SeqCst, SeqCst);
-            if change.is_ok() {
+            if record.flush_if_parked() {
                 asked += 1;
                 until("KVM never took our mark back", || parked() != ask);
             }
@@ -627,7 +635,7 @@ fn kvm_says_when_it_has_parked_a_cpu() {
 fn what_cannot_work_is_refused_at_once() {
     let error = |cfg: &VmConfig, signal| create(cfg, signal).err();
     let one = config(1);
-    for signal in [0, 65, libc::SIGKILL, libc::SIGSTOP] {
+    for signal in [0, 32, libc::SIGRTMIN(), 65, libc::SIGKILL, libc::SIGSTOP] {
         let Some(CreateError::Host(why)) = error(&one, signal) else {
             panic!("signal {signal} was accepted")
         };
@@ -642,6 +650,16 @@ fn what_cannot_work_is_refused_at_once() {
     let m = Machine::new(1);
     assert!(m.facts.max_ram >= 32 << 30);
 
+    // Out-of-range CPU ids must not panic.
+    m.kvm.kick(CpuId(99));
+    m.kvm.interrupt(CpuId(99));
+    let (_, mut bigger) = Roster::new(CpuCount::new(2).unwrap());
+    let bad_seat = bigger.pop().unwrap();
+    assert!(matches!(
+        m.kvm.bind(bad_seat, &m.entry(at!(spin))),
+        Err(CpuError(_))
+    ));
+
     // A register that only another CPU's leaf knows.
     let mut entry = m.entry(at!(spin));
     entry.registers[0].register = 0x7777;
@@ -650,4 +668,55 @@ fn what_cannot_work_is_refused_at_once() {
         panic!("it was accepted")
     };
     assert!(why.to_string().contains("0x7777"), "{why}");
+}
+
+#[test]
+fn a_leaked_cpu_does_not_kick_a_later_thread() {
+    for _ in 0..32 {
+        let m = Arc::new(Machine::new(1));
+        let m2 = m.clone();
+        thread::spawn(move || {
+            let (cpu, _) = m2.bind(at!(spin));
+            std::mem::forget(cpu);
+        })
+        .join()
+        .unwrap();
+        // Start a fresh thread likely to reuse the exited thread's pthread_t, and kick the leaked
+        // CPU while that thread is alive. Without the thread-exit guard, SIGUSR1 kills the process.
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let handle = thread::spawn(move || {
+            while !done2.load(SeqCst) {
+                std::hint::spin_loop();
+            }
+        });
+        for _ in 0..16 {
+            m.kvm.kick(CpuId(0));
+        }
+        done.store(true, SeqCst);
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn kicking_while_cpu_exits_never_kills_process() {
+    for _ in 0..64 {
+        let m = Arc::new(Machine::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mk, sk) = (m.clone(), stop.clone());
+        let kicker = thread::spawn(move || {
+            while !sk.load(SeqCst) {
+                mk.kvm.kick(CpuId(0));
+            }
+        });
+        let mb = m.clone();
+        thread::spawn(move || {
+            let (cpu, _) = mb.bind(at!(spin));
+            drop(cpu);
+        })
+        .join()
+        .unwrap();
+        stop.store(true, SeqCst);
+        kicker.join().unwrap();
+    }
 }
