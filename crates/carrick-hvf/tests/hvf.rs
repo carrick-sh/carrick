@@ -361,24 +361,20 @@ fn the_guest_rings_and_stops() {
 fn a_kick_before_entry_runs_nothing() {
     let m = Machine::new(1);
     m.hvf.kick(CpuId(0));
-    let (mut cpu, all) = m.bind(Program::Spin.start());
+    // `Program::Halt` ends by itself after ringing three times, so a missed kick fails at once
+    // instead of spinning for ever.
+    let (mut cpu, all) = m.bind(Program::Halt.start());
     assert!(matches!(cpu.run(&all), Stop::Kicked), "before `bind`");
     for _ in 0..3 {
         // Two merge, and none is left over.
         m.hvf.kick(CpuId(0));
         m.hvf.kick(CpuId(0));
         assert!(matches!(cpu.run(&all), Stop::Kicked), "before `run`");
-        assert_eq!(m.get(DATA), 0, "the guest ran");
+        assert_eq!(m.rings.1.load(SeqCst), 0, "the guest ran");
     }
-    // Without a kick it does run, and stays in until the next one.
-    thread::scope(|s| {
-        s.spawn(|| {
-            until("the guest never ran", || m.get(DATA) > 1000);
-            m.hvf.kick(CpuId(0));
-        });
-        assert!(matches!(cpu.run(&all), Stop::Kicked));
-    });
-    assert!(m.get(DATA) > 1000);
+    // Without a kick it does run, and no kick was left over.
+    assert!(matches!(cpu.run(&all), Stop::Halted(HaltCode(0x0102_0304))));
+    assert_eq!(m.rings.1.load(SeqCst), 3);
     // Nobody is there any more, and that is no error.
     drop(cpu);
     m.hvf.kick(CpuId(0));

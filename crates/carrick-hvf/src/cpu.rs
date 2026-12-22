@@ -18,6 +18,7 @@ use std::{
 };
 
 pub struct HvfCpu {
+    /// Keeps the VM, RAM and images alive past this CPU's drop (and past `mem::forget`).
     vm: Arc<Hvf>,
     cpu: hv_vcpu_t,
     /// Why it last stopped. The hypervisor's own memory, for as long as the CPU.

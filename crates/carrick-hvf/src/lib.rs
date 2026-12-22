@@ -15,6 +15,16 @@
 //!
 //! - idle between alarms: 433.8–501.4 µs median, 4.7–5.8 ms p99, 10.4–10.6 ms max
 //! - busy between alarms: 0.04 µs median, 14.0–15.3 ms p99, 32.2–86.8 ms max
+//!
+//! If one CPU's thread panics (for example inside `Bell::ring`), `run_cpu` releases its seat and
+//! destroys that CPU while unwinding, and the other CPUs keep running until the embedder kicks
+//! them.
+//!
+//! Every [`HvfCpu`] holds an `Arc<Hvf>`, so a CPU is destroyed before `hv_vm_destroy` runs and
+//! before guest RAM or images are unmapped, regardless of drop order. Leaking an [`HvfCpu`] with
+//! `mem::forget` leaks that `Arc<Hvf>` and keeps the underlying `hv_vcpu_t` alive, so a later kick
+//! cannot reach freed memory or another CPU/VM (though macOS requires destroying a vCPU on the
+//! thread that created it).
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![deny(clippy::todo)]
 
