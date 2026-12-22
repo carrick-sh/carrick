@@ -690,7 +690,7 @@ impl crate::dispatch::GuestDispatchFrame for RawExitStatusFrame {
 }
 
 #[cfg(test)]
-fn arm_syscall_words(
+pub(super) fn arm_syscall_words(
     address: super::AddressContext<super::RootGpa>,
 ) -> carrick_sched_core::Aarch64ParkedContext {
     let mut native = carrick_el1_abi::ThreadCtx::ZERO;

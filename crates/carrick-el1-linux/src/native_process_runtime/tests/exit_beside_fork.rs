@@ -1,0 +1,536 @@
+//! #4386: an exit that meets a relative's in-flight birth waits for that
+//! birth's release. A fork reserves the forking process across its MM
+//! preparation; an exit must reserve itself, its children, the process that
+//! adopts its orphans and a parent that reaps automatically.
+use super::{NativeSignalFixture, Physical, ProcessContext, words};
+use carrick_el1_abi::{BornInZoneSource, CurrentTask, SlotId, ThreadControlSlot};
+use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerForkMmu};
+use carrick_mmu_core::x86::owner_mmu::X86Mmu;
+use carrick_personality_linux::lifecycle::{
+    LifecycleOutcome, LinuxWaitStatus, ProcessForkChildTid, ProcessNative,
+};
+use carrick_personality_linux::signal::ProcessSignals;
+use carrick_sched_core::process::TaskKey;
+use carrick_sched_core::{Aarch64ParkedContext, Claim, OwedPasses, RecordRef};
+use carrick_signal_core::policy::{Action, Disposition, Signal};
+use core::sync::atomic::Ordering;
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// Which process the blocking birth reserved, as the exit sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reserved {
+    Itself,
+    Child,
+    Adopter,
+    AutoreapingParent,
+}
+
+/// How the exiting process dies. Each enters the one process-exit owner.
+#[derive(Clone, Copy, Debug)]
+enum Death {
+    ExitGroup,
+    RawExit,
+    FatalSignal,
+}
+
+impl Death {
+    fn status(self) -> LinuxWaitStatus {
+        match self {
+            Self::ExitGroup | Self::RawExit => LinuxWaitStatus::exited(5),
+            Self::FatalSignal => LinuxWaitStatus::signaled(9, false),
+        }
+    }
+}
+
+/// One CPU of the fixture, running one process at a time.
+#[derive(Clone, Copy)]
+struct Cpu {
+    task: &'static CurrentTask,
+    slot: SlotId,
+}
+
+/// A process tree whose members each run on a CPU of their own.
+struct Family<C: ProcessContext + 'static> {
+    fixture: &'static NativeSignalFixture<C>,
+    root: TaskKey,
+}
+impl<C: ProcessContext + 'static> Clone for Family<C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<C: ProcessContext + 'static> Copy for Family<C> {}
+
+impl<C: ProcessContext + 'static> Family<C> {
+    fn new<B: OwnerForkMmu>(
+        make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    ) -> (Self, Cpu) {
+        let fixture: &'static NativeSignalFixture<C> =
+            Box::leak(Box::new(NativeSignalFixture::<C>::with_identity_for::<B>(
+                true,
+                |_| {
+                    (
+                        carrick_el1_abi::ExecutionBinding {
+                            task: carrick_core_abi::EntryTaskKey::from_raw(7001),
+                            generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+                            mm: carrick_core_abi::EntryMmKey::from_raw(1),
+                            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(1),
+                        },
+                        carrick_core_abi::EntryTaskKey::from_raw(7001),
+                        carrick_core_abi::BirthSerial::of_task(
+                            super::TaskSerial::from_registry_allocation(core::num::NonZeroU64::MIN),
+                        ),
+                        5,
+                    )
+                },
+                make_words,
+                None,
+            )));
+        fixture.runtime.give_fixture_root_a_cwd();
+        let root = fixture.runtime.graph.lock().root_key;
+        (
+            Self { fixture, root },
+            Cpu {
+                task: fixture.task,
+                slot: fixture.slot,
+            },
+        )
+    }
+
+    /// A service whose next fork gets its own lifecycle page, as the
+    /// production fork stock gives every birth.
+    fn service(&self, cpu: Cpu) -> Physical<'static, C> {
+        let mut service = self.fixture.service();
+        service.page = Box::leak(Box::new(super::ThreadLifecyclePage::new()));
+        service.controls = Box::leak(Box::new(core::array::from_fn::<_, 9, _>(|_| {
+            ThreadControlSlot::new()
+        })));
+        service.waker_slot = cpu.slot;
+        service
+    }
+
+    fn record(&self, key: TaskKey) -> RecordRef {
+        let graph = self.fixture.runtime.graph.lock();
+        graph.owner.task(key).unwrap().native().resources().record
+    }
+
+    /// Enter `key`'s only thread on `cpu` and run `step` on its entry.
+    fn on<R>(
+        &self,
+        cpu: Cpu,
+        key: TaskKey,
+        step: impl FnOnce(
+            &mut super::super::NativeProcessEntry<
+                '_,
+                'static,
+                super::AddressContext<super::RootGpa>,
+                C,
+                Physical<'static, C>,
+            >,
+        ) -> R,
+    ) -> R {
+        let fixture = self.fixture;
+        let address = fixture.runtime.task_binding(key).unwrap().address;
+        let words = (fixture.make_words)(address);
+        let mut service = self.service(cpu);
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: cpu.slot,
+                },
+                cpu.task,
+                address,
+                &words,
+                &mut service,
+            )
+            .unwrap();
+        step(&mut entry)
+    }
+
+    fn fork(&self, cpu: Cpu, key: TaskKey) -> TaskKey {
+        let outcome = self.on(cpu, key, |entry| entry.fork(ProcessForkChildTid::NONE));
+        let LifecycleOutcome::Returned { result, .. } = outcome else {
+            panic!("the fork of {key:?} did not return");
+        };
+        assert!(result.raw() > 0, "fork answered {}", result.raw());
+        self.fixture
+            .runtime
+            .namespace_child_key(key, result.raw() as u32)
+            .unwrap()
+    }
+
+    /// Bring up CPU `index` and run the queued process `key` on it.
+    fn place(&self, index: u32, key: TaskKey) -> Cpu {
+        let zone = self.fixture.zone;
+        let slot = SlotId::new(index as u8);
+        zone.drive(slot, u64::from(index) + 1, &OwedPasses::new());
+        zone.publish_slot(slot, 1, Some(index), 1, &OwedPasses::new());
+        zone.enter_guest(slot);
+        let record = self.record(key);
+        assert_eq!(
+            zone.claim_for_host(
+                record,
+                None,
+                carrick_sched_core::Handback::Resumed,
+                &carrick_sched_core::BoundedSpin(0),
+                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+                &OwedPasses::new(),
+            ),
+            carrick_sched_core::HostClaim::Claimed
+        );
+        assert!(
+            zone.requeue_on(slot, record.id, &OwedPasses::new())
+                .is_some()
+        );
+        let cpu = Cpu {
+            task: Box::leak(Box::new(CurrentTask::new())),
+            slot,
+        };
+        assert!(self.select(cpu, key), "a queued process must be selectable");
+        cpu
+    }
+
+    /// Switch `key` in on `cpu`. False: nothing is runnable there.
+    fn select(&self, cpu: Cpu, key: TaskKey) -> bool {
+        let zone = self.fixture.zone;
+        let record = self.record(key);
+        match zone.switch_in(cpu.slot, &OwedPasses::new()) {
+            None => return false,
+            Some(selected) => assert_eq!(selected, record.id),
+        }
+        let identity = zone.record(record.id).identity();
+        zone.install_space(cpu.slot, identity.mm).unwrap();
+        cpu.task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(identity.tid as i32),
+            carrick_core_abi::SnapshotGeneration::from_raw(identity.generation),
+            identity.file_table,
+        );
+        cpu.task.mm.key.store(identity.mm, Ordering::Release);
+        cpu.task
+            .mm
+            .thread_generation
+            .store(identity.serial, Ordering::Release);
+        cpu.task.publish_visible_pid(self.namespace_pid(key));
+        cpu.task
+            .publish_lifecycle(identity.lifecycle_page, identity.control_slot);
+        true
+    }
+
+    fn namespace_pid(&self, key: TaskKey) -> u32 {
+        let graph = self.fixture.runtime.graph.lock();
+        graph.owner.task(key).unwrap().metadata().namespace_pid
+    }
+
+    fn ignore_sigchld(&self, cpu: Cpu, key: TaskKey) {
+        self.on(cpu, key, |entry| {
+            entry
+                .rt_sigaction(
+                    Signal::CHLD,
+                    Some(Action {
+                        disposition: Disposition::Ignore,
+                        ..Action::default()
+                    }),
+                )
+                .unwrap();
+        });
+    }
+
+    fn parent(&self, key: TaskKey) -> Option<TaskKey> {
+        let graph = self.fixture.runtime.graph.lock();
+        graph.owner.task(key).unwrap().parent()
+    }
+
+    fn is_live(&self, key: TaskKey) -> bool {
+        let graph = self.fixture.runtime.graph.lock();
+        graph.owner.task(key).is_ok()
+    }
+
+    /// The exit status a waiting parent would read, once it may read it.
+    fn zombie_status(&self, key: TaskKey) -> Option<LinuxWaitStatus> {
+        let graph = self.fixture.runtime.graph.lock();
+        graph
+            .owner
+            .zombies()
+            .get(&key.id)
+            .filter(|row| row.receipt.key == key)
+            .map(|row| row.receipt.status)
+    }
+
+    fn is_parked(&self, record: RecordRef) -> bool {
+        matches!(
+            self.fixture.zone.record(record.id).claim(),
+            Claim::Parked { .. }
+        )
+    }
+
+    /// Take one unit of a fresh semaphore with `SEM_UNDO` as `key`: only its
+    /// exit gives the unit back, so the value says whether the exit has torn
+    /// its SysV IPC state down.
+    fn take_semaphore_with_undo(&self, key: TaskKey) -> i32 {
+        let pid = self.namespace_pid(key);
+        let graph = self.fixture.runtime.graph.lock();
+        let creds = graph
+            .owner
+            .task(self.root)
+            .unwrap()
+            .leader_credentials()
+            .unwrap()
+            .clone();
+        let ipc = graph.ipc.clone();
+        drop(graph);
+        let mut ipc = ipc.lock();
+        let set = ipc.semget(&creds, 0, 1, 0o600).unwrap();
+        ipc.semctl_setval(&creds, pid, set, 0, 1).unwrap();
+        ipc.semop(&creds, pid, set, &[(0, -1, 0x1000)]).unwrap();
+        set
+    }
+
+    fn semaphore(&self, set: i32) -> i64 {
+        let graph = self.fixture.runtime.graph.lock();
+        let creds = graph
+            .owner
+            .task(self.root)
+            .unwrap()
+            .leader_credentials()
+            .unwrap()
+            .clone();
+        let ipc = graph.ipc.clone();
+        drop(graph);
+        let value = ipc.lock().semctl_getval(&creds, set, 0).unwrap();
+        value
+    }
+
+    /// `key` dies on `cpu` while another process's birth blocks its exit: it
+    /// must leave its CPU parked, with nothing irreversible done.
+    fn die_and_park(&self, cpu: Cpu, key: TaskKey, death: Death, semaphore: i32) {
+        let record = self.record(key);
+        let parent = self.parent(key);
+        let (failure, receipt) = self.on(cpu, key, |entry| {
+            let outcome = match death {
+                Death::ExitGroup => entry.exit_group(5),
+                Death::RawExit => entry
+                    .retire_sole_surviving_raw_exit(5)
+                    .expect("the last thread's raw exit retires its process"),
+                Death::FatalSignal => entry.exit_with_signal(Signal::KILL).unwrap(),
+            };
+            let failure = entry.take_run_failure();
+            assert!(
+                failure.is_some() || matches!(outcome, LifecycleOutcome::Transferred { .. }),
+                "an exit never returns to its caller"
+            );
+            (failure, entry.take_handoff_receipt())
+        });
+        assert_eq!(
+            failure, None,
+            "an exit that meets a relative's birth must wait, never end the run"
+        );
+        assert!(receipt.is_some(), "the waiting exit gives its CPU up");
+        assert!(self.is_parked(record), "the exit waits for the release");
+        assert!(self.fixture.zone.slot(cpu.slot).current().is_none());
+        assert!(self.is_live(key), "a blocked exit has published nothing");
+        assert_eq!(self.parent(key), parent);
+        assert_eq!(self.zombie_status(key), None);
+        assert_eq!(
+            self.semaphore(semaphore),
+            0,
+            "a blocked exit has not torn its SysV IPC state down"
+        );
+        assert!(
+            super::take_vfork_venue().retires.is_empty(),
+            "a blocked exit keeps its MM"
+        );
+        assert!(
+            !self.select(cpu, key),
+            "no CPU may select the exit before the release"
+        );
+    }
+
+    /// The released exit reruns on `cpu` and publishes its original status.
+    fn finish_exit(&self, cpu: Cpu, key: TaskKey, status: LinuxWaitStatus, reaped: bool) {
+        let mm = self
+            .fixture
+            .runtime
+            .task_binding(key)
+            .unwrap()
+            .address
+            .mm
+            .raw()
+            .get();
+        assert!(!self.is_parked(self.record(key)), "the release wakes it");
+        assert!(self.select(cpu, key), "a woken exit is runnable");
+        let failure = self.on(cpu, key, |entry| {
+            let outcome = entry
+                .resume_pending_lifecycle()
+                .expect("the woken owner reruns its exit");
+            assert!(matches!(outcome, LifecycleOutcome::Transferred { .. }));
+            assert!(entry.take_handoff_receipt().is_some());
+            entry.take_run_failure()
+        });
+        assert_eq!(failure, None);
+        assert!(!self.is_live(key), "the exit is published");
+        assert_eq!(
+            self.zombie_status(key),
+            (!reaped).then_some(status),
+            "the parent reads the status the process died with"
+        );
+        assert_eq!(super::take_vfork_venue().retires, [mm]);
+    }
+}
+
+/// The exiting process, the process whose birth blocks it, and the exiting
+/// process's child if the case needs one, each on its own CPU.
+struct Scene<C: ProcessContext + 'static> {
+    family: Family<C>,
+    exiting: (Cpu, TaskKey),
+    forking: (Cpu, TaskKey),
+    orphan: Option<TaskKey>,
+}
+
+fn scene<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    reserved: Reserved,
+) -> Scene<C>
+where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    let (family, root_cpu) = Family::<C>::new::<B>(make_words);
+    let root = family.root;
+    if reserved == Reserved::AutoreapingParent {
+        family.ignore_sigchld(root_cpu, root);
+    }
+    let exiting = family.fork(root_cpu, root);
+    let exit_cpu = family.place(1, exiting);
+    let orphan = matches!(reserved, Reserved::Child | Reserved::Adopter)
+        .then(|| family.fork(exit_cpu, exiting));
+    let forking = match reserved {
+        Reserved::Itself => (exit_cpu, exiting),
+        Reserved::Child => {
+            let child = orphan.unwrap();
+            (family.place(2, child), child)
+        }
+        Reserved::Adopter | Reserved::AutoreapingParent => (root_cpu, root),
+    };
+    let _ = super::take_vfork_venue();
+    Scene {
+        family,
+        exiting: (exit_cpu, exiting),
+        forking,
+        orphan,
+    }
+}
+
+/// Every way to die, met by a birth of each relative an exit reserves: the
+/// exit waits without doing anything it can't undo, the fork's own release
+/// wakes it, and it then publishes the status the process died with.
+fn exit_waits_for_the_birth_reserving<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    reserved: Reserved,
+) where
+    C: ProcessContext + 'static,
+    B: OwnerForkMmu,
+{
+    for death in [Death::ExitGroup, Death::RawExit, Death::FatalSignal] {
+        let Scene {
+            family,
+            exiting: (exit_cpu, exiting),
+            forking: (fork_cpu, forking),
+            orphan,
+        } = scene::<C, B>(make_words, reserved);
+        let semaphore = family.take_semaphore_with_undo(exiting);
+        if reserved == Reserved::Itself {
+            // A process's forking thread retires before its exit gets this
+            // far, so no live run holds this reservation. The exit owner
+            // doesn't rely on that: hold it by hand, then release it as the
+            // fork owner does.
+            let birth = family.on(exit_cpu, exiting, |entry| {
+                entry.fork_reserve(false).unwrap()
+            });
+            family.die_and_park(exit_cpu, exiting, death, semaphore);
+            let root_cpu = Cpu {
+                task: family.fixture.task,
+                slot: family.fixture.slot,
+            };
+            assert!(
+                family
+                    .fixture
+                    .runtime
+                    .graph
+                    .lock()
+                    .owner
+                    .rollback_birth(&birth.permit)
+            );
+            family.on(root_cpu, family.root, |entry| {
+                entry.release_birth_waiters(exiting).unwrap();
+            });
+            drop(birth);
+        } else {
+            let met = Rc::new(Cell::new(false));
+            super::on_next_prepare_mm(Box::new({
+                let met = met.clone();
+                move || {
+                    family.die_and_park(exit_cpu, exiting, death, semaphore);
+                    met.set(true);
+                }
+            }));
+            let born = family.fork(fork_cpu, forking);
+            assert!(met.get(), "the exit ran inside the relative's fork");
+            assert_eq!(family.parent(born), Some(forking));
+        }
+        family.finish_exit(
+            exit_cpu,
+            exiting,
+            death.status(),
+            reserved == Reserved::AutoreapingParent,
+        );
+        assert_eq!(family.semaphore(semaphore), 1, "the exit undid SEM_UNDO");
+        if let Some(orphan) = orphan {
+            assert_eq!(family.parent(orphan), Some(family.root));
+        }
+    }
+}
+
+macro_rules! both_isas {
+    ($contract:ident, $reserved:expr, $x86:ident, $aarch64:ident) => {
+        #[test]
+        fn $x86() {
+            $contract::<super::ParkedContextWords, X86Mmu>(words, $reserved);
+        }
+        #[test]
+        fn $aarch64() {
+            $contract::<Aarch64ParkedContext, Aarch64Mmu>(
+                super::terminal_park_tests::arm_syscall_words,
+                $reserved,
+            );
+        }
+    };
+}
+
+both_isas!(
+    exit_waits_for_the_birth_reserving,
+    Reserved::Itself,
+    exit_waits_for_its_own_birth_reservation_x86,
+    exit_waits_for_its_own_birth_reservation_aarch64
+);
+both_isas!(
+    exit_waits_for_the_birth_reserving,
+    Reserved::Child,
+    exit_waits_for_a_forking_child_x86,
+    exit_waits_for_a_forking_child_aarch64
+);
+both_isas!(
+    exit_waits_for_the_birth_reserving,
+    Reserved::Adopter,
+    exit_waits_for_a_forking_adopter_x86,
+    exit_waits_for_a_forking_adopter_aarch64
+);
+both_isas!(
+    exit_waits_for_the_birth_reserving,
+    Reserved::AutoreapingParent,
+    exit_waits_for_a_forking_autoreaping_parent_x86,
+    exit_waits_for_a_forking_autoreaping_parent_aarch64
+);

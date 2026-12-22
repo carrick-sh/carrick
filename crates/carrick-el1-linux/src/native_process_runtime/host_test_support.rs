@@ -170,6 +170,19 @@ pub struct VforkVenueLog {
     /// The ring's custody decision each exec adoption carried.
     pub exec_custodies: Vec<carrick_el1_abi::ExecPredecessorCustody>,
 }
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once inside the next `Physical::prepare_mm`, where a real fork
+    /// holds its parent's birth reservation and another CPU may run (#4386).
+    static ON_PREPARE_MM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn on_next_prepare_mm(hook: Box<dyn FnOnce()>) {
+    ON_PREPARE_MM.with(|slot| assert!(slot.borrow_mut().replace(hook).is_none()));
+}
+
 std::thread_local! {
     static VFORK_VENUE: std::cell::RefCell<VforkVenueLog> =
         std::cell::RefCell::new(VforkVenueLog::default());
@@ -734,6 +747,10 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         child: MmGeneration,
         _: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Self::PreparedMm, PrepareMmError<Self::PreparedMm>> {
+        #[cfg(test)]
+        if let Some(hook) = ON_PREPARE_MM.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         #[cfg(test)]
         if let Some(error) = PREPARE_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {
             return Err(PrepareMmError::Refused(error));
@@ -6687,6 +6704,10 @@ mod anonymous_wait_cancellation_tests {
 
 #[path = "tests/terminal_park.rs"]
 pub mod terminal_park_tests;
+
+#[cfg(test)]
+#[path = "tests/exit_beside_fork.rs"]
+mod exit_beside_fork_tests;
 
 #[cfg(test)]
 #[path = "tests/job_control.rs"]
@@ -18894,7 +18915,8 @@ fn reap_refused_by_sibling_birth_parks_then_reaps() {
     drop(birth);
     // SAFETY: the hook above has run and released its use of the entry.
     let sibling_entry = unsafe { &mut *sibling_entry };
-    sibling_entry.release_birth_waiters().unwrap();
+    let reserved = sibling_entry.key;
+    sibling_entry.release_birth_waiters(reserved).unwrap();
     assert!(!matches!(
         fixture.zone.record(root.id).claim(),
         Claim::Parked { .. }

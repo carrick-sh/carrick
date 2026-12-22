@@ -13318,21 +13318,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         // Every path through the birth has released or rolled back its
         // reservation by now.
-        self.release_birth_waiters()?;
+        self.release_birth_waiters(self.key)?;
         forked
     }
     /// A sibling's wait that found this process's birth reservation held
     /// parked on the process channel (#2095): publish it so that wait reruns.
     /// Called once the reservation is released or rolled back.
-    fn release_birth_waiters(&mut self) -> Result<(), NativeFailure> {
+    fn release_birth_waiters(&mut self, reserved: TaskKey) -> Result<(), NativeFailure> {
         let channel = {
             let mut graph = self.runtime.graph.lock();
-            if !graph.birth_waiters.remove(&self.key) {
+            if !graph.birth_waiters.remove(&reserved) {
                 return Ok(());
             }
             graph
                 .owner
-                .task(self.key)
+                .task(reserved)
                 .ok()
                 .and_then(|row| row.native().resources().channel.clone())
                 .ok_or(NativeFailure::Quarantined)?
