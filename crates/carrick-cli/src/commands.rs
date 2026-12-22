@@ -460,29 +460,36 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             }
-            // The named images are gone by now, so a cleanup that stops is
-            // reported after them and fails the command, as a layer Docker
-            // cannot delete does.
-            let cleanup = crate::lifecycle::clean_up_layers(&store);
-            if let Ok(reclaimed) = &cleanup
-                && reclaimed.blobs > 0
-            {
-                println!(
+            // The named images are gone by now. A cleanup that was skipped is
+            // only a warning; a layer that could not be deleted fails the
+            // command, as it does in Docker.
+            let mut cleanup_error = None;
+            match store.gc_blobs() {
+                Ok(reclaimed) if reclaimed.blobs > 0 => println!(
                     "Deleted {} layer(s), reclaimed {}",
                     reclaimed.blobs,
                     human_size(reclaimed.bytes)
-                );
+                ),
+                Ok(_) => {}
+                Err(skipped @ carrick_image::CleanupError::Unreadable(_)) => {
+                    eprintln!("Warning: {:#}", crate::lifecycle::explain_cleanup(skipped));
+                }
+                Err(failed) => cleanup_error = Some(failed),
             }
             if had_err {
-                if let Err(e) = cleanup {
-                    eprintln!("Error: {e:#}");
+                if let Some(e) = cleanup_error {
+                    eprintln!("Error: {e}");
                 }
                 bail!("one or more images failed to be removed");
             }
-            cleanup?;
+            if let Some(e) = cleanup_error {
+                return Err(e.into());
+            }
         }
         Commands::Prune => {
-            let reclaimed = crate::lifecycle::clean_up_layers(&store)?;
+            let reclaimed = store
+                .gc_blobs()
+                .map_err(crate::lifecycle::explain_cleanup)?;
             println!(
                 "Total reclaimed space: {} ({} unreferenced layer(s))",
                 human_size(reclaimed.bytes),
