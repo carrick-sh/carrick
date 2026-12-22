@@ -29,9 +29,9 @@
 //! The split is the load-bearing design choice. Metadata is cheap and
 //! per-reference; blobs are large and shared. `carrick rmi` deletes only the
 //! metadata directory (fast, always safe); blobs outlive it and are reclaimed
-//! separately by [`ImageStore::gc_blobs`], which deletes any `blobs/` file not
-//! in the union of all surviving summaries' layer digests (the private
-//! `referenced_blobs` helper). `docker tag` ([`ImageStore::tag_image`])
+//! separately by [`ImageStore::gc_blobs`], which deletes a `blobs/` file only
+//! once every stored entry has been read and none names it; one entry it cannot
+//! read stops the cleanup. `docker tag` ([`ImageStore::tag_image`])
 //! is therefore just a metadata copy — no blob is ever duplicated.
 //!
 //! ## Layer order is an invariant, not an incidental
@@ -106,6 +106,11 @@ use tokio::fs;
 pub use carrick_spec::{ImageConfig, ImageReference, OciBootstrapError};
 
 pub mod auth;
+mod entries;
+
+pub use entries::{
+    BlobUsage, BrokenEntry, CleanupError, EntryFault, ImageListing, Reclaimed, UnreadableEntries,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageStore {
@@ -730,36 +735,13 @@ fn display_repository(image: &ImageReference) -> String {
     }
 }
 
-impl ImageStore {
-    /// List every pulled image — one entry per stored `carrick-image.json`
-    /// summary (so per platform). Unreadable/partial entries are skipped;
-    /// sorted newest-first by the summary's mtime.
-    pub fn list_images(&self) -> Vec<ImageInfo> {
-        let mut out = Vec::new();
-        let mut stack = vec![self.root.join("images")];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.file_name().and_then(|n| n.to_str()) == Some("carrick-image.json")
-                    && let Some(info) = self.image_info_from_summary(&path)
-                {
-                    out.push(info);
-                }
-            }
-        }
-        out.sort_by_key(|o| std::cmp::Reverse(o.created_secs));
-        out
-    }
-
-    fn image_info_from_summary(&self, summary_path: &Path) -> Option<ImageInfo> {
-        let summary: PullSummary =
-            serde_json::from_slice(&std::fs::read(summary_path).ok()?).ok()?;
-        let image = ImageReference::parse(&summary.image).ok()?;
+impl ImageInfo {
+    fn new(
+        image: &ImageReference,
+        summary: &PullSummary,
+        summary_path: &Path,
+        image_dir: PathBuf,
+    ) -> Self {
         let id = summary
             .digest
             .as_deref()
@@ -774,33 +756,18 @@ impl ImageStore {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        Some(ImageInfo {
-            repository: display_repository(&image),
+        Self {
+            repository: display_repository(image),
             tag: image.tag().unwrap_or("<none>").to_string(),
             id,
             size,
             created_secs,
-            image_dir: summary_path.parent()?.to_path_buf(),
-        })
-    }
-
-    /// The set of blob digests referenced by every stored image (the union of
-    /// all summaries' layer digests). Drives [`ImageStore::gc_blobs`].
-    fn referenced_blobs(&self) -> std::collections::HashSet<String> {
-        let mut refs = std::collections::HashSet::new();
-        for info in self.list_images() {
-            let summary_path = info.image_dir.join("carrick-image.json");
-            if let Ok(bytes) = std::fs::read(&summary_path)
-                && let Ok(summary) = serde_json::from_slice::<PullSummary>(&bytes)
-            {
-                for layer in summary.layers {
-                    refs.insert(layer.digest);
-                }
-            }
+            image_dir,
         }
-        refs
     }
+}
 
+impl ImageStore {
     /// Remove a pulled image: delete its metadata directory (all platform
     /// variants of the tag). Returns `true` if it existed. Blobs are left for
     /// [`ImageStore::gc_blobs`] (they may be shared).
@@ -813,9 +780,11 @@ impl ImageStore {
         Ok(true)
     }
 
-    /// Remove an image identified by a reference (`name:tag`) OR a short image
-    /// id (the `IMAGE ID` from `carrick images`, full or prefix). Returns the
-    /// removed image's display id/ref, or `None` if nothing matched.
+    /// Remove an image identified by a reference (`name:tag`), by image id (the
+    /// `IMAGE ID` from `carrick images`, full or prefix), or by the whole
+    /// [`BrokenEntry::id`] of an entry that cannot be listed as an image. An id
+    /// may carry the `sha256:` the Docker API gives it. Returns the removed
+    /// image's display id/ref, or `None` if nothing matched.
     pub fn remove_image_by_spec(&self, spec: &str) -> std::io::Result<Option<String>> {
         // 1. As a reference.
         if let Ok(image) = ImageReference::parse(spec)
@@ -824,68 +793,22 @@ impl ImageStore {
             return Ok(Some(image.canonical()));
         }
         // 2. As an image id (prefix of the short manifest digest).
+        let id = spec.strip_prefix("sha256:").unwrap_or(spec);
         let matches: Vec<ImageInfo> = self
             .list_images()
+            .images
             .into_iter()
-            .filter(|i| !spec.is_empty() && i.id.starts_with(spec))
+            .filter(|i| !id.is_empty() && i.id.starts_with(id))
             .collect();
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        let id = matches[0].id.clone();
-        for info in matches {
-            std::fs::remove_dir_all(&info.image_dir)?;
-        }
-        Ok(Some(id))
-    }
-
-    /// Garbage-collect blobs no longer referenced by any stored image. Returns
-    /// `(count, bytes)` removed.
-    pub fn gc_blobs(&self) -> (usize, u64) {
-        let referenced = self.referenced_blobs();
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let Ok(entries) = std::fs::read_dir(&blobs_dir) else {
-            return (0, 0);
-        };
-        let (mut count, mut bytes) = (0usize, 0u64);
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(encoded) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if referenced.contains(&format!("sha256:{encoded}")) {
-                continue;
+        if let Some(first) = matches.first() {
+            let id = first.id.clone();
+            for info in matches {
+                std::fs::remove_dir_all(&info.image_dir)?;
             }
-            let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if std::fs::remove_file(&path).is_ok() {
-                count += 1;
-                bytes += sz;
-            }
+            return Ok(Some(id));
         }
-        (count, bytes)
-    }
-
-    /// Total bytes of all blobs on disk, and the bytes reclaimable by
-    /// [`ImageStore::gc_blobs`] (blobs not referenced by any image). Drives
-    /// `system df`.
-    pub fn blob_disk_usage(&self) -> (u64, u64) {
-        let referenced = self.referenced_blobs();
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let Ok(entries) = std::fs::read_dir(&blobs_dir) else {
-            return (0, 0);
-        };
-        let (mut total, mut reclaimable) = (0u64, 0u64);
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            total += sz;
-            if let Some(enc) = path.file_name().and_then(|n| n.to_str())
-                && !referenced.contains(&format!("sha256:{enc}"))
-            {
-                reclaimable += sz;
-            }
-        }
-        (total, reclaimable)
+        // 3. As the id of a broken entry.
+        Ok(self.remove_broken_entry(id)?.then(|| id.to_string()))
     }
 
     /// Tag a stored image under a new reference (`docker tag`): copy the
@@ -1500,7 +1423,7 @@ mod tests {
             "sha256:aabbccddeeff00112233",
             &[("sha256:11", 100), ("sha256:22", 200)],
         );
-        let imgs = store.list_images();
+        let imgs = store.list_images().images;
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].repository, "ubuntu"); // docker.io/library/ stripped
         assert_eq!(imgs[0].tag, "24.04");
@@ -1525,14 +1448,14 @@ mod tests {
             "sha256:b",
             &[("sha256:5ed", 50), ("sha256:0b", 20)],
         );
-        assert_eq!(store.list_images().len(), 2);
+        assert_eq!(store.list_images().images.len(), 2);
 
         // Remove image a: its private blob `la` becomes unreferenced; `lshared`
         // is still held by b.
         let a = ImageReference::parse("docker.io/library/a:1").unwrap();
         assert!(store.remove_image(&a).unwrap());
-        assert_eq!(store.list_images().len(), 1);
-        let (count, _bytes) = store.gc_blobs();
+        assert_eq!(store.list_images().images.len(), 1);
+        let count = store.gc_blobs().unwrap().blobs;
         assert_eq!(count, 1, "only a's private blob should be collected");
         // lshared + lb remain (referenced by b); la is gone.
         assert!(store.blob_path("sha256:5ed").unwrap().exists());
@@ -1570,8 +1493,184 @@ mod tests {
         let bytes = std::fs::read(&torn).unwrap();
         std::fs::write(&torn, &bytes[..bytes.len() / 2]).unwrap();
 
-        let _ = store.gc_blobs();
+        let err = store.gc_blobs().unwrap_err();
         assert_eq!(blob_names(&store), ["0a", "0b"]);
+        let CleanupError::Unreadable(unreadable) = &err else {
+            panic!("{err}");
+        };
+        let [entry] = unreadable.entries() else {
+            panic!("{err}");
+        };
+        assert_eq!(entry.dir, torn.parent().unwrap());
+        assert!(matches!(entry.fault, EntryFault::Json { .. }), "{err}");
+        assert!(err.to_string().contains(torn.to_str().unwrap()), "{err}");
+    }
+
+    /// Every way an entry can hide its digests, each on a store that also holds
+    /// a blob nothing uses. Cleanup must keep even that one.
+    #[test]
+    fn gc_deletes_nothing_when_an_entry_cannot_be_read() {
+        type Damage = fn(&Path);
+        let cases: [(&str, Damage, fn(&EntryFault) -> bool); 6] = [
+            (
+                "no summary",
+                |dir| std::fs::remove_file(dir.join("carrick-image.json")).unwrap(),
+                |fault| matches!(fault, EntryFault::MissingSummary { .. }),
+            ),
+            (
+                "torn manifest",
+                |dir| std::fs::write(dir.join("manifest.json"), b"{").unwrap(),
+                |fault| matches!(fault, EntryFault::Json { .. }),
+            ),
+            (
+                "digest that names no blob",
+                |dir| {
+                    let path = dir.join("carrick-image.json");
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, text.replace("sha256:0b", "sha256:../0b")).unwrap();
+                },
+                |fault| matches!(fault, EntryFault::Digest { .. }),
+            ),
+            (
+                // A read error for every user, root included.
+                "summary that loops",
+                |dir| {
+                    let path = dir.join("carrick-image.json");
+                    std::fs::remove_file(&path).unwrap();
+                    std::os::unix::fs::symlink(&path, &path).unwrap();
+                },
+                |fault| matches!(fault, EntryFault::Io { .. }),
+            ),
+            (
+                "directory on a missing disk",
+                |dir| {
+                    std::fs::remove_dir_all(dir).unwrap();
+                    std::os::unix::fs::symlink("/nonexistent/carrick", dir).unwrap();
+                },
+                |fault| matches!(fault, EntryFault::Io { .. }),
+            ),
+            (
+                "whole store on a missing disk",
+                |dir| {
+                    let images = dir.ancestors().find(|a| a.ends_with("images")).unwrap();
+                    std::fs::remove_dir_all(images).unwrap();
+                    std::os::unix::fs::symlink("/nonexistent/carrick", images).unwrap();
+                },
+                |fault| matches!(fault, EntryFault::Io { .. }),
+            ),
+        ];
+        for (what, damage, expected) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = ImageStore::new(tmp.path());
+            fake_image(&store, "good:1", "sha256:a", &[("sha256:0a", 10)]);
+            fake_image(&store, "bad:1", "sha256:b", &[("sha256:0b", 20)]);
+            std::fs::write(store.blob_path("sha256:0c").unwrap(), b"unused").unwrap();
+            let bad = store.image_dir(&ImageReference::parse("bad:1").unwrap());
+            std::fs::write(bad.join("config.json"), b"{}").unwrap();
+            damage(&bad);
+
+            let err = store.gc_blobs().expect_err(what);
+            assert_eq!(blob_names(&store), ["0a", "0b", "0c"], "{what}");
+            let CleanupError::Unreadable(unreadable) = &err else {
+                panic!("{what}: {err}");
+            };
+            let [entry] = unreadable.entries() else {
+                panic!("{what}: {err}");
+            };
+            assert!(expected(&entry.fault), "{what}: {err}");
+            let usage = store.blob_disk_usage().unwrap();
+            assert_eq!(usage.total, 10 + 20 + 6, "{what}");
+            assert!(usage.reclaimable.is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn gc_reports_a_blob_it_cannot_read_or_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        assert_eq!(store.gc_blobs().unwrap(), Reclaimed::default());
+        std::fs::create_dir_all(tmp.path().join("blobs")).unwrap();
+        std::fs::write(tmp.path().join("blobs/sha256"), b"not a directory").unwrap();
+        let err = store.gc_blobs().unwrap_err();
+        assert!(matches!(err, CleanupError::Blob { .. }), "{err}");
+        assert!(store.blob_disk_usage().is_err());
+    }
+
+    /// Both platforms of one tag, and the config and manifest digests each
+    /// names, count as used. An empty directory left by a removal does not
+    /// count as an entry.
+    #[test]
+    fn gc_keeps_every_blob_that_any_platform_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        let other = PlatformTarget::parse("linux/riscv64").unwrap();
+        for (image, target, id) in [
+            ("multi:1", &PlatformTarget::default_target(), 1),
+            ("multi:1", &other, 2),
+            ("gone:1", &other, 3),
+        ] {
+            let config = format!("sha256:c{id}");
+            let layer = format!("sha256:a{id}");
+            let digest = format!("sha256:d{id}");
+            fake_image(&store, "seed:1", &digest, &[(&layer, 1)]);
+            let seed = store.image_dir(&ImageReference::parse("seed:1").unwrap());
+            for blob in [&config, &digest] {
+                std::fs::write(store.blob_path(blob).unwrap(), b"x").unwrap();
+            }
+            let manifest = serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"mediaType": IMAGE_CONFIG_MEDIA_TYPE, "digest": config, "size": 1},
+                "layers": [{"mediaType": IMAGE_LAYER_MEDIA_TYPE, "digest": layer, "size": 1}],
+            });
+            std::fs::write(seed.join("manifest.json"), manifest.to_string()).unwrap();
+            let image = ImageReference::parse(image).unwrap();
+            let dir = store.image_dir_for(&image, target);
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in std::fs::read_dir(&seed).unwrap() {
+                let file = file.unwrap();
+                std::fs::rename(file.path(), dir.join(file.file_name())).unwrap();
+            }
+        }
+        let gone = ImageReference::parse("gone:1").unwrap();
+        assert!(store.remove_image(&gone).unwrap());
+
+        assert_eq!(store.gc_blobs().unwrap().blobs, 3, "only gone:1's");
+        assert_eq!(blob_names(&store), ["a1", "a2", "c1", "c2", "d1", "d2"]);
+    }
+
+    #[test]
+    fn broken_entries_are_listed_and_removed_by_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = ImageStore::new(tmp.path());
+        fake_image(&store, "good:1", "sha256:a", &[("sha256:0a", 10)]);
+        fake_image(&store, "torn:1", "sha256:b", &[("sha256:0b", 20)]);
+        fake_image(&store, "unnamed:1", "sha256:c", &[("sha256:0c", 30)]);
+        // Its directory sits inside torn:1's.
+        fake_image(&store, "torn/1:1", "sha256:d", &[("sha256:0d", 40)]);
+        let torn = store.image_summary_path(&ImageReference::parse("torn:1").unwrap());
+        std::fs::write(&torn, b"{").unwrap();
+        rename_stored_image(&store, "unnamed:1", "Not A Name");
+
+        let listing = store.list_images();
+        assert_eq!(listing.images.len(), 2);
+        let [torn, unnamed] = &listing.broken[..] else {
+            panic!("{:?}", listing.broken);
+        };
+        assert!(matches!(torn.fault, EntryFault::Json { .. }));
+        assert!(unnamed.to_string().contains("\"Not A Name\""), "{unnamed}");
+        assert_eq!(unnamed.id.len(), 12);
+
+        // Only the whole id removes a broken entry.
+        let prefix = &torn.id[..11];
+        assert_eq!(store.remove_image_by_spec(prefix).unwrap(), None);
+        for id in [torn.id.clone(), format!("sha256:{}", unnamed.id)] {
+            assert!(store.remove_image_by_spec(&id).unwrap().is_some(), "{id}");
+        }
+        let listing = store.list_images();
+        assert!(listing.broken.is_empty(), "{:?}", listing.broken);
+        assert_eq!(listing.images.len(), 2);
+        assert_eq!(store.gc_blobs().unwrap().blobs, 2);
+        assert_eq!(blob_names(&store), ["0a", "0d"]);
     }
 
     #[test]
@@ -1587,8 +1686,13 @@ mod tests {
             let gone = ImageReference::parse("gone:1").unwrap();
             assert!(store.remove_image(&gone).unwrap());
 
-            let _ = store.gc_blobs();
+            assert_eq!(store.gc_blobs().unwrap().blobs, 1);
             assert_eq!(blob_names(&store), ["0a"], "stored name {name:?}");
+            assert_eq!(
+                store.blob_disk_usage().unwrap().reclaimable.unwrap(),
+                0,
+                "stored name {name:?}"
+            );
         }
     }
 
@@ -1606,14 +1710,14 @@ mod tests {
         let dst = ImageReference::parse("myubuntu:dev").unwrap();
         store.tag_image(&src, &dst).unwrap();
         // Both refs now list; the tag points at the same image id; blobs not duplicated.
-        let imgs = store.list_images();
+        let imgs = store.list_images().images;
         assert_eq!(imgs.len(), 2);
         assert!(
             imgs.iter()
                 .any(|i| i.repository == "myubuntu" && i.tag == "dev")
         );
         assert!(imgs.iter().all(|i| i.id == "abcdef012345"));
-        let (count, _) = store.gc_blobs();
+        let count = store.gc_blobs().unwrap().blobs;
         assert_eq!(count, 0, "the shared blob is still referenced by both refs");
     }
 
@@ -1632,7 +1736,7 @@ mod tests {
             store.remove_image_by_spec("abcdef").unwrap().as_deref(),
             Some("abcdef012345")
         );
-        assert!(store.list_images().is_empty());
+        assert!(store.list_images().images.is_empty());
 
         // By reference.
         fake_image(
@@ -1645,7 +1749,7 @@ mod tests {
             store.remove_image_by_spec("alpine:3").unwrap().as_deref(),
             Some("docker.io/library/alpine:3")
         );
-        assert!(store.list_images().is_empty());
+        assert!(store.list_images().images.is_empty());
 
         // Unknown.
         assert_eq!(store.remove_image_by_spec("nope:latest").unwrap(), None);
@@ -1770,7 +1874,7 @@ mod tests {
 
         // The store now resolves the tag with no further work, and the layer
         // ordering re-derived from manifest.json matches.
-        assert_eq!(store.list_images().len(), 1);
+        assert_eq!(store.list_images().images.len(), 1);
     }
 
     #[test]
@@ -1838,12 +1942,12 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         // Both tags share the same image id (one set of content-addressed blobs).
         assert_eq!(summaries[0].digest, summaries[1].digest);
-        let imgs = store.list_images();
+        let imgs = store.list_images().images;
         assert_eq!(imgs.len(), 2);
         assert!(imgs.iter().any(|i| i.tag == "latest"));
         assert!(imgs.iter().any(|i| i.tag == "1.0"));
         // The shared layer blob is referenced by both tags, so GC keeps it.
-        let (count, _) = store.gc_blobs();
+        let count = store.gc_blobs().unwrap().blobs;
         assert_eq!(count, 0);
     }
 
