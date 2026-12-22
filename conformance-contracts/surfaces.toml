@@ -825,6 +825,7 @@ surfaces = [
   { path = "crates/carrick-host-jit/src/publish.rs", contracts = [] },
   { path = "crates/carrick-host-jit/src/sys.rs", contract = "softcpu.code-residency" },
   { path = "crates/carrick-host/src/host_mapping.rs", contract = "process.exec.backing" },
+  { path = "crates/carrick-image/src/entries.rs", contracts = [] },
   { path = "crates/carrick-kernel-example/src/personality.rs", contracts = [] },
   { path = "crates/carrick-kernel-example/tests/host_wait_cancellation.rs", contract = "kernel.scheduler.host-wait-handoff" },
   { path = "crates/carrick-kernel-example/tests/personality_handle_table.rs", contract = "core.personality.handle-table" },
