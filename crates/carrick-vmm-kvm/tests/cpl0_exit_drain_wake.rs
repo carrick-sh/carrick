@@ -61,7 +61,9 @@ const FAILED_MSI_CHILD: &str = "CARRICK_TEST_FAILED_MSI_CHILD";
 /// Two owners send a reschedule here, and whichever sends first fails the
 /// carrier (#4344): the table owner releasing the child's pipe end, and the
 /// idle peer re-entering after a kick with a record switched in. Either
-/// report is correct; any other failure is not this witness's.
+/// report is correct; any other failure is not this witness's. The table
+/// owner's own check has a deterministic witness in `el1_ipc.rs`,
+/// `release_fails_when_the_reschedule_is_not_delivered`.
 #[test]
 fn failed_resched_msi_is_a_carrier_error_not_a_hang() {
     if std::env::var_os(FAILED_MSI_CHILD).is_some() {
@@ -88,7 +90,8 @@ fn failed_resched_msi_is_a_carrier_error_not_a_hang() {
         "the failed MSI must settle in bounded time ({:?}): {stderr}",
         started.elapsed()
     );
-    let table_owner = stderr.contains("ipc::table");
+    let table_owner =
+        stderr.contains("carrick fatal [ipc::table]: invalid retired descriptor resource");
     let idle_peer = stderr.contains("idle reentry reschedule not delivered: WakeUndelivered(");
     assert!(
         !output.status.success() && (table_owner || idle_peer),
