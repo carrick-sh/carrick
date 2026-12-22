@@ -195,6 +195,10 @@ pub(crate) fn is_parked(cpu: CpuId) -> bool {
     CPUS[cpu.0 as usize].steal.parked.load(SeqCst) & StealTime::PARKED != 0
 }
 #[cfg(feature = "programs")]
+pub(crate) fn steal_version(cpu: CpuId) -> u32 {
+    CPUS[cpu.0 as usize].steal.version.load(SeqCst)
+}
+#[cfg(feature = "programs")]
 pub(crate) fn skipped_parked() -> u64 {
     SKIPPED_PARKED.load(Relaxed)
 }
