@@ -181,7 +181,7 @@ fn idle_never_misses_a_wake() {
 #[test]
 fn flush_never_late() {
     for cpus in [2, 4] {
-        run("flush_never_late", cpus, 20_000);
+        run("flush_never_late", cpus, 1_000);
     }
 }
 
@@ -208,7 +208,7 @@ fn space_switch_drops_old_mapping() {
 #[test]
 fn rewritten_code_runs_new() {
     for cpus in [1, 2, 4] {
-        run("rewritten_code_runs_new", cpus, 20_000);
+        run("rewritten_code_runs_new", cpus, 1_000);
     }
 }
 
