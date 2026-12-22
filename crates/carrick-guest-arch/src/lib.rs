@@ -874,6 +874,10 @@ pub enum FaultCause {
     /// The hardware found a translation that denies the access (x86 `P = 1`,
     /// an ARM permission fault), and no policy has declined it.
     Permission,
+    /// The hardware found no translation, and the page's mapping owner names
+    /// the host: it mapped the page from its own store and keeps no byte
+    /// source for the ring, so the host supplies it.
+    HostOwned,
     /// The shared fault policy declined it, for this reason.
     Declined(SegvCause),
 }
@@ -891,14 +895,14 @@ impl FaultCause {
     /// A fault the hardware reported without a translation, which a host
     /// supply may still fill. A declined fault is never one.
     pub const fn awaits_supply(self) -> bool {
-        matches!(self, Self::Translation)
+        matches!(self, Self::Translation | Self::HostOwned)
     }
 
     /// Why the fault is a segmentation fault, if nothing supplies it.
     pub const fn segv(self) -> SegvCause {
         match self {
             Self::Translation => SegvCause::Unmapped,
-            Self::Permission => SegvCause::Access,
+            Self::Permission | Self::HostOwned => SegvCause::Access,
             Self::Declined(cause) => cause,
         }
     }

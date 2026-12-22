@@ -124,10 +124,11 @@ impl BrokenReason {
 /// Classify a native guest fault that reached host fault supply without a
 /// selected supply request (`ServiceFaultSupply`).
 ///
-/// A fault that still awaits supply (`FaultCause::awaits_supply()`, i.e. a
-/// translation fault) is a broken ring invariant (`FaultSupplyUnselected`),
-/// never a guest `SIGSEGV`. A declined or non-supply fault declines to the
-/// guest with its policy cause (`fault.cause.segv()`).
+/// A fault that still awaits supply (`FaultCause::awaits_supply()`: a
+/// translation fault, or a host-owned page this address space's host does not
+/// back) is a broken ring invariant (`FaultSupplyUnselected`), never a guest
+/// `SIGSEGV`. A declined or non-supply fault declines to the guest with its
+/// policy cause (`fault.cause.segv()`).
 pub const fn unselected_fault_supply_refusal(
     fault: carrick_guest_arch::FaultInfo,
 ) -> ServiceRefusal {

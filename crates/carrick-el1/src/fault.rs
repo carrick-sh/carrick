@@ -91,8 +91,8 @@ fn x86_fault_class(fault: carrick_guest_arch::FaultInfo) -> FaultClass {
     }
     use carrick_guest_arch::FaultCause;
     match (fault.cause, fault.access) {
-        // The policy already declined it: nothing here may serve it again.
-        (FaultCause::Declined(_), _) => FaultClass::Other,
+        // The policy already answered it: nothing here may serve it again.
+        (FaultCause::Declined(_) | FaultCause::HostOwned, _) => FaultClass::Other,
         (FaultCause::Permission, Access::Write) => FaultClass::WritePermission,
         (FaultCause::Permission, Access::Read) => FaultClass::Protection(LeafAccess::Read),
         (FaultCause::Permission, Access::Execute) => FaultClass::Protection(LeafAccess::Execute),
@@ -1138,6 +1138,9 @@ pub enum OwnerFaultSupplyOutcome {
     /// settles the MM's owed returns through the settlement doorbell, then
     /// reruns the fault. Nothing was selected or published.
     Settle,
+    /// The host mapped the page from its own store ([`FaultVerdict::HostOwned`]).
+    /// Nothing was selected; the fault is the host's to supply.
+    HostOwned,
     Selected,
     CowSelected,
 }
@@ -1181,6 +1184,9 @@ pub enum FaultVerdict {
     WindowRefused,
     /// The page lies in an owed return: settle, then rerun (#3312).
     OwedReturn,
+    /// The root maps the page, permits the access and retains no source of its
+    /// bytes: the host mapped it, and supplies it.
+    HostOwned,
     /// The descriptor owner refused the selected backing window.
     BackingWindowRefused(carrick_mmu_core::descriptor_refusal::DescriptorRefusal),
     /// The selection could not be built or published, at the step named
@@ -1226,6 +1232,7 @@ impl FaultVerdict {
             Self::Selected => 0x13,
             Self::WindowDenied => 0x14,
             Self::OwedReturn => 0x15,
+            Self::HostOwned => 0x16,
         }
     }
 }
@@ -1376,7 +1383,8 @@ impl FaultVerdict {
     ///
     /// Returns `None` for verdicts that already succeeded (`Selected`),
     /// already settled/declined (`RootDeclined`, `RootUnmapped`, `WindowHole`,
-    /// `WindowDenied`, `OwedReturn`), or are non-owner/pre-task exits.
+    /// `WindowDenied`, `OwedReturn`), name the host (`HostOwned`), or are
+    /// non-owner/pre-task exits.
     pub fn owner_refusal(
         self,
         outcome: OwnerFaultSupplyOutcome,
@@ -1444,6 +1452,7 @@ impl FaultVerdict {
             | Self::RootUnmapped
             | Self::WindowHole
             | Self::WindowDenied
+            | Self::HostOwned
             | Self::OwedReturn => None,
         }
     }
@@ -2334,6 +2343,15 @@ fn dispatch_classified_fault<
                 Err(FaultWindowRefusal::OwedReturn) => {
                     owner.outcome.set(OwnerFaultSupplyOutcome::Settle);
                     supply.note(FaultVerdict::OwedReturn);
+                    return Err(None);
+                }
+                // The host mapped this page from its own store, and no byte
+                // source of it is retained here (#4258, M4).
+                Err(FaultWindowRefusal::Root(
+                    crate::memory::reservations::Refusal::ForeignMapping,
+                )) => {
+                    owner.outcome.set(OwnerFaultSupplyOutcome::HostOwned);
+                    supply.note(FaultVerdict::HostOwned);
                     return Err(None);
                 }
                 Err(FaultWindowRefusal::Root(_)) => {
@@ -5901,6 +5919,28 @@ mod tests {
         assert_eq!(FaultVerdict::CowSupplyUnselected(None).code(), 0x0b);
     }
 
+    /// What the dispatcher answered an owner's fault, and why.
+    type OwnerFaultAnswer = (Action, OwnerFaultSupplyOutcome, FaultVerdict);
+
+    /// The ring served nothing and answered the owner with `expected`.
+    fn assert_owner_answered(
+        (action, outcome, verdict): OwnerFaultAnswer,
+        expected: OwnerFaultSupplyOutcome,
+        what: impl core::fmt::Debug,
+    ) {
+        assert_eq!(
+            (action, outcome),
+            (Action::Forward, expected),
+            "{what:?}: {verdict:?}"
+        );
+    }
+
+    /// The fault is Linux's `SEGV_ACCERR`, decided in ring.
+    fn assert_declined_with_access(answer: OwnerFaultAnswer, what: impl core::fmt::Debug) {
+        let access = OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access);
+        assert_owner_answered(answer, access, what);
+    }
+
     fn dispatch_owner_fault_for_test<P: PreparedPageResolver, C: CowResolver>(
         fault: FaultClass,
         bind_carrier: bool,
@@ -5908,7 +5948,7 @@ mod tests {
         hold_editor: bool,
         resolver: P,
         cow_resolver: C,
-    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+    ) -> OwnerFaultAnswer {
         use crate::cow::test_support::VA;
         dispatch_owner_fault_with_root(
             fault,
@@ -5926,7 +5966,7 @@ mod tests {
         fault: FaultClass,
         protection: carrick_el1_abi::ReservationProtection,
         cow_resolver: C,
-    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+    ) -> OwnerFaultAnswer {
         use crate::cow::test_support::VA;
         dispatch_owner_fault_with_root(
             fault,
@@ -5964,7 +6004,7 @@ mod tests {
         hold_editor: bool,
         mut resolver: P,
         mut cow_resolver: C,
-    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+    ) -> OwnerFaultAnswer {
         use crate::cow::test_support::{ROOT, VA};
         use carrick_el1_abi::FrameGrantResidencyTable;
         let mm = 77;
@@ -6050,15 +6090,36 @@ mod tests {
             (touch(LeafAccess::Write), Prot::NONE),
             (touch(LeafAccess::Read), Prot::NONE),
         ] {
-            let (action, outcome, verdict) =
-                dispatch_host_backed_owner_fault(fault, protection, not_private());
+            assert_declined_with_access(
+                dispatch_host_backed_owner_fault(fault, protection, not_private()),
+                (fault, protection),
+            );
+        }
+    }
+
+    /// #4258 M4: the first touch of a page the host mapped from its own store
+    /// (a root's `MAP_PRIVATE` file page on ARM) is the host's to supply. The
+    /// ring holds no source of its bytes, so it selects nothing, and answered
+    /// the touch as a broken fault supply.
+    #[test]
+    fn owner_first_touch_of_a_host_mapped_page_names_the_host() {
+        use carrick_el1_abi::ReservationProtection as Prot;
+        for (access, grant_access) in [(LeafAccess::Read, 1), (LeafAccess::Write, 2)] {
+            let answer = dispatch_host_backed_owner_fault(
+                FaultClass::Translation {
+                    access,
+                    grant_access,
+                },
+                Prot::READ_WRITE,
+                FixedCow(CowResolution::Refused(None)),
+            );
+            assert_owner_answered(answer, OwnerFaultSupplyOutcome::HostOwned, access);
+            let (_, outcome, verdict) = answer;
+            assert_eq!(verdict, FaultVerdict::HostOwned, "{access:?}");
             assert_eq!(
-                (action, outcome),
-                (
-                    Action::Forward,
-                    OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access)
-                ),
-                "{fault:?} on {protection:?}: {verdict:?}"
+                verdict.owner_refusal(outcome),
+                None,
+                "a host-owned page is no refusal"
             );
         }
     }
@@ -6116,19 +6177,16 @@ mod tests {
             carrick_el1_abi::CowDecline::NoWriteIntent,
             carrick_el1_abi::CowDecline::NotCowArmed,
         ] {
-            let (action, outcome, _) = dispatch_owner_fault_for_test(
-                FaultClass::WritePermission,
-                true,
-                true,
-                false,
-                NoopPreparedResolver,
-                FixedCow(CowResolution::Refused(Some(decline))),
-            );
-            assert_eq!(action, Action::Forward);
-            assert_eq!(
-                outcome,
-                OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access),
-                "CowDecline::{decline:?} must decline with SEGV_ACCERR"
+            assert_declined_with_access(
+                dispatch_owner_fault_for_test(
+                    FaultClass::WritePermission,
+                    true,
+                    true,
+                    false,
+                    NoopPreparedResolver,
+                    FixedCow(CowResolution::Refused(Some(decline))),
+                ),
+                decline,
             );
         }
     }

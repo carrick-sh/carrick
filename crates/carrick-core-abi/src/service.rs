@@ -1766,7 +1766,7 @@ impl ServiceCell {
             }
             let first = cell.words[10].load(Ordering::Relaxed);
             let operation = match cell.words[9].load(Ordering::Relaxed) {
-                1 if first <= 0xe && first & 3 != 3 => ServiceOperation::Fault(FaultInfo {
+                1 if first <= 0x12 && first & 3 != 3 => ServiceOperation::Fault(FaultInfo {
                     address: carrick_guest_arch::UserVa::new(
                         cell.words[11].load(Ordering::Relaxed),
                     ),
@@ -1779,7 +1779,8 @@ impl ServiceCell {
                         0 => FaultCause::Translation,
                         1 => FaultCause::Permission,
                         2 => FaultCause::Declined(SegvCause::Access),
-                        _ => FaultCause::Declined(SegvCause::Unmapped),
+                        3 => FaultCause::Declined(SegvCause::Unmapped),
+                        _ => FaultCause::HostOwned,
                     },
                 }),
                 2 => ServiceOperation::Crossing {
@@ -2347,6 +2348,7 @@ fn fault_bits(fault: FaultInfo) -> u64 {
         FaultCause::Permission => 1,
         FaultCause::Declined(SegvCause::Access) => 2,
         FaultCause::Declined(SegvCause::Unmapped) => 3,
+        FaultCause::HostOwned => 4,
     };
     access | (cause << 2)
 }
@@ -3325,6 +3327,7 @@ mod tests {
             FaultCause::Permission,
             FaultCause::Declined(SegvCause::Access),
             FaultCause::Declined(SegvCause::Unmapped),
+            FaultCause::HostOwned,
         ] {
             for access in [Access::Read, Access::Write, Access::Execute] {
                 let cell = ServiceCell::new();

@@ -1834,6 +1834,17 @@ fn guest_fixed_anonymous_replacement_retires_stale_file_bus_range() {
         dispatcher.mmap_fault_is_sigbus(replaced + PAGE),
         "the adjacent file EOF page still signals BUS"
     );
+    // The same facts decide a ring fault the owner answered as the host's
+    // page and first touch left unresolved: only the EOF page is SIGBUS, and a
+    // page replaced since then is the ring's to decide again.
+    use crate::dispatch::mem::fault::UnresolvedHostPage;
+    assert_eq!(
+        [replaced + PAGE, replaced].map(|page| dispatcher.unresolved_host_page(page)),
+        [
+            UnresolvedHostPage::PastEndOfFile,
+            UnresolvedHostPage::Replaced
+        ]
+    );
 }
 
 #[test]
