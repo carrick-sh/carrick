@@ -78,11 +78,21 @@ retired. The exit enrols on that reservation's release under the same hold,
 samples its channel, and parks only if the channel has not moved. The fork
 publishes the release after it commits or rolls back.
 
+An exit whose topology is free first undoes its semaphores, then publishes in
+a second hold, because the IPC lock and the graph lock never nest. So a child
+that sees its new parent already finds the unit its old one held, as on
+Linux: 6,000 rounds of a child that takes it the moment `getppid` changes
+never missed there. A fork that starts between the two holds makes the exit
+wait after its undo, which looks the same as a slow exit.
+
 Work is bounded without a retry count. A waiting exit claims the process it
 waits for, and a claimed process starts no new fork until that exit ends, so
 each relative blocks one exit at most once. A claim holds back forks only:
 the claimed process still reaps with `wait4`. A fork that holds a reservation
 never parks, so held-back fork, waiting exit, running fork has no cycle.
+The container's first process is the one exit whose relatives can grow while
+it waits, because it adopts orphans. It claims every process, so it waits
+only for forks already running; its end ends the others (pid_namespaces(7)).
 
 `exit_beside_fork.c` repeats each overlap in a real guest and compares it
 with native Linux: an ignoring parent that forks without waiting, a subshell

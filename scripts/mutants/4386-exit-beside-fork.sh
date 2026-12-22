@@ -41,10 +41,24 @@ mutant ReservedIsFatal $R \
   $W::exit_waits_for_a_forking_child_x86 "must wait, never end the run"
 # A blocked exit has done nothing it can't undo.
 mutant IpcTeardownBeforeAdmission $R \
-  "            match self.try_publish_exit(page, &channel, wait_status)? {" \
+  "            match self.try_publish_exit(page, &channel, wait_status, ipc_retired)? {" \
   "            let _ = self.runtime.graph.lock().ipc.clone().lock().exit_process(child_pid);
-            match self.try_publish_exit(page, &channel, wait_status)? {" \
+            match self.try_publish_exit(page, &channel, wait_status, ipc_retired)? {" \
   $W::exit_waits_for_a_forking_adopter_aarch64 "has not torn its SysV IPC state down"
+# Its semaphores are undone before its children see their new parent.
+mutant PublishBeforeIpcTeardown $R \
+  "        if !ipc_retired {" \
+  "        if false && !ipc_retired {" \
+  $W::semaphores_are_undone_before_the_children_are_reparented_x86 "the semaphore its old one gave back"
+# The first process adopts orphans, so its waiting exit holds back every fork.
+mutant InitClaimsOneProcess $R \
+  "                let holds_back = if self.key == graph.root_key {" \
+  "                let holds_back = if false && self.key == graph.root_key {" \
+  $W::waiting_init_exit_holds_back_every_fork_aarch64 "no process forks while the first process waits"
+mutant InitKeepsItsClaim $T \
+  "        let init_ended = self.closing_init.take_if(|init| init == exiting).is_some();" \
+  "        let init_ended = self.closing_init.is_some_and(|init| init == *exiting);" \
+  $W::waiting_init_exit_holds_back_every_fork_x86 "no fork stays held back by an exit that has ended"
 # The fork that reserved the relative wakes the exit.
 mutant ForkForgetsTheRelease $R \
   "        self.release_reservation_waiters(self.key)?;

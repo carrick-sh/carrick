@@ -3261,6 +3261,9 @@ enum ExitAttempt<'a, M: Clone, C: ProcessContext> {
     /// A relative's birth reserved a process this exit must reserve. Nothing
     /// has changed; the exit is enrolled on that birth's release.
     Reserved(reservation_wait::ReservationWait),
+    /// Nothing blocks the exit, and its SysV IPC state is still in place:
+    /// retire that, then try again. Nothing has changed.
+    IpcOwed,
     /// A member still owes its retirement receipt.
     MembersOwed,
 }
@@ -12967,6 +12970,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             status: wait_status,
             entry,
         })?;
+        // Local: a rerun from the top retires the IPC state again, and finds
+        // nothing left to do.
+        let mut ipc_retired = false;
         let exit = loop {
             if let Some(outcome) = self.park_pending_exit(page, &channel, entry)? {
                 return Ok(outcome);
@@ -12996,12 +13002,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if !root_exit && let Some(outcome) = self.quiesce_exit_mm_editor(page, entry)? {
                 return Ok(outcome);
             }
-            match self.try_publish_exit(page, &channel, wait_status)? {
+            match self.try_publish_exit(page, &channel, wait_status, ipc_retired)? {
                 ExitAttempt::Published(exit) => break exit,
                 ExitAttempt::Reserved(wait) => {
                     if let Some(outcome) = self.park_reserved_exit(wait, entry)? {
                         return Ok(outcome);
                     }
+                }
+                ExitAttempt::IpcOwed => {
+                    self.retire_exit_ipc(child_pid);
+                    ipc_retired = true;
                 }
                 // Re-enrol on the channel and recheck under its lock.
                 ExitAttempt::MembersOwed => {}
@@ -13015,13 +13025,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             resources,
             mut published,
         } = *exit;
-        // The exit is published but its parent can't reap it yet: its SysV
-        // IPC state goes before `notify_exit_parent` makes it waitable.
-        let ipc = self.runtime.graph.lock().ipc.clone();
-        let channels = ipc.lock().exit_process(child_pid);
-        for ch in channels {
-            self.wake_ipc_channel(ch);
-        }
         // #3799 step 6: a borrower's exit returns its record; it never
         // retires the MM it ran on.
         let lent = published
@@ -13154,18 +13157,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// changed, and the exit is enrolled on that birth's release. Once the
     /// topology is admitted no reservation can appear before the hold ends,
     /// so nothing later in it can refuse for contention.
+    ///
+    /// On Linux a dying process's semaphores are undone before its children
+    /// see their new parent. The IPC lock never nests with this one, so the
+    /// first admitted attempt answers `IpcOwed` and the next one publishes. A
+    /// birth admitted in between makes the exit wait after its undo; nobody
+    /// can tell that from a slow exit.
     #[inline(never)]
     fn try_publish_exit(
         &mut self,
         page: &'a ThreadLifecyclePage,
         channel: &Arc<WaitChannel>,
         wait_status: LinuxWaitStatus,
+        ipc_retired: bool,
     ) -> Result<ExitAttempt<'a, M, C>, NativeFailure> {
         use super::process_owner::GuestProcessError;
         use carrick_sched_core::process::exit::ExitError;
         let mut graph = self.runtime.graph.lock();
         let graph = &mut *graph;
-        let transaction = graph.serials.allocate().ok_or(NativeFailure::Exhausted)?;
         let row = graph
             .owner
             .task_mut(self.key)
@@ -13182,14 +13191,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .get(&id)
                     .map(GuestTask::key)
                     .ok_or(NativeFailure::Quarantined)?;
+                // The run's first process adopts every orphan.
+                let holds_back = if self.key == graph.root_key {
+                    reservation_wait::HoldsBack::EveryProcess
+                } else {
+                    reservation_wait::HoldsBack::Reserved
+                };
                 return Ok(ExitAttempt::Reserved(graph.reservation_waiters.enrol_exit(
                     reserved,
                     self.key,
+                    holds_back,
                     channel.clone(),
                 )));
             }
             Err(_) => return Err(NativeFailure::Quarantined),
         };
+        if !ipc_retired {
+            return Ok(ExitAttempt::IpcOwed);
+        }
+        let transaction = graph.serials.allocate().ok_or(NativeFailure::Exhausted)?;
         let settled = {
             let pending = graph
                 .pending
@@ -13226,6 +13246,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             resources,
             published,
         })))
+    }
+    /// Undo the dying process's semaphores and withdraw its SysV waits.
+    #[inline(never)]
+    fn retire_exit_ipc(&mut self, pid: u32) {
+        let ipc = self.runtime.graph.lock().ipc.clone();
+        let channels = ipc.lock().exit_process(pid);
+        for channel in channels {
+            self.wake_ipc_channel(channel);
+        }
     }
     /// Park the exit owner until the birth it enrolled on is released. Its
     /// next entry reruns the exit from the top. `None` means the release was
