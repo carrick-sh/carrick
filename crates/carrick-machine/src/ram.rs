@@ -156,7 +156,10 @@ impl ImageFile {
         if len == 0 || !whole_blocks(len) {
             return Err(MapError::Host(io::ErrorKind::InvalidData.into()));
         }
-        let (protection, flags) = (libc::PROT_READ, libc::MAP_SHARED);
+        // Private, because HVF refuses memory that could never be written, and a shared mapping of
+        // a read-only file is that on macOS (#4400). Nobody writes it, so it stays the host's one
+        // copy of the file.
+        let (protection, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
         let host =
             map(len as usize, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
         Ok(ImageFile { host, len })
