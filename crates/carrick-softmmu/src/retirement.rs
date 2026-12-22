@@ -85,7 +85,7 @@ pub(crate) fn current_thread_token() -> usize {
 /// The terminal flag alone on its line: read (never written) per block.
 #[repr(C, align(128))]
 #[derive(Debug)]
-struct TerminalLine(AtomicBool);
+struct TerminalLine(AtomicBool, /* the member running alone, plus one */ AtomicUsize);
 
 /// Monotonic code-invalidation epoch on its own cache line: read per cached
 /// block entry and bumped only when a code page is written, cleared or retired.
@@ -142,7 +142,7 @@ impl<W: ServedWord> SoftDomainHandle<W> {
         Ok(Self(Arc::new(SoftDomain {
             table: ServedTable::with_domain(nonce),
             slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
-            terminal: TerminalLine(AtomicBool::new(false)),
+            terminal: TerminalLine(AtomicBool::new(false), AtomicUsize::new(0)),
             code_epoch: CodeEpochLine(AtomicU64::new(initial)),
             kicks: AtomicU64::new(0),
         })))
@@ -396,9 +396,20 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         // from a concurrent request only fires after observing `running = 1`,
         // so it lands after this store and stays set.
         self.slot().exit.store(false, Ordering::SeqCst);
-        self.slot()
-            .runner
-            .store(current_thread_token(), Ordering::Relaxed);
+        loop {
+            while self.peer_is_exclusive() {
+                core::hint::spin_loop();
+            }
+            // Dekker with `begin_exclusive`: say "running", then look again.
+            self.slot()
+                .runner
+                .store(current_thread_token(), Ordering::SeqCst);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !self.peer_is_exclusive() {
+                break;
+            }
+            self.slot().runner.store(0, Ordering::Release);
+        }
         let mut venue = self.domain.venue(Some(tlb), no_relax as NoRelax);
         let Ok(()) = self.seat.enter(&mut venue);
         self.running = true;
@@ -431,6 +442,11 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
             self.enter(tlb);
             return Ok(owed);
         }
+        if self.peer_is_exclusive() {
+            self.park();
+            self.enter(tlb);
+            return Ok(true);
+        }
         if self.seat.has_debt() {
             // Clear the advisory exit flag before serving: a kick for a
             // later request that lands after this store stays set.
@@ -447,9 +463,53 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
     pub fn park(&mut self) {
         if self.running {
             self.seat.stop();
-            self.slot().runner.store(0, Ordering::Relaxed);
+            self.slot().runner.store(0, Ordering::Release);
             self.running = false;
         }
+    }
+
+    #[inline]
+    fn peer_is_exclusive(&self) -> bool {
+        let owner = self.domain.0.terminal.1.load(Ordering::Acquire);
+        owner != 0 && owner != self.seat.cpu().raw() as usize + 1
+    }
+
+    /// Stop every other member at its next block entry and hold it there until
+    /// [`Self::end_exclusive`]. It may flush `tlb`, so the caller holds no
+    /// translated pointer.
+    ///
+    /// # Safety
+    /// `tlb` is the exact [`SoftTlb`] this seat was claimed with, and the
+    /// caller ends the exclusive section on every path.
+    pub unsafe fn begin_exclusive(&mut self, tlb: &mut SoftTlb) {
+        let me = self.seat.cpu().raw() as usize + 1;
+        while self
+            .domain
+            .0
+            .terminal
+            .1
+            .compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            // The CPU running alone waits for this one to stop.
+            self.park();
+            self.enter(tlb);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        for index in (0..SOFT_VCPU_MEMBERS).filter(|index| index + 1 != me) {
+            while self.domain.0.slots[index].runner.load(Ordering::Acquire) != 0 {
+                // The peer may itself be waiting for this CPU to flush.
+                if self.seat.has_debt() {
+                    let mut venue = self.domain.venue(Some(&mut *tlb), no_relax as NoRelax);
+                    let Ok(()) = self.seat.serve(&mut venue);
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    pub fn end_exclusive(&mut self) {
+        self.domain.0.terminal.1.store(0, Ordering::SeqCst);
     }
 
     /// Admission without a guard. A running CPU needs nothing: requests it

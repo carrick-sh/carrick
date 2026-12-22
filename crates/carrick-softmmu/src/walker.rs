@@ -286,6 +286,37 @@ impl ExtentViewCursor {
     }
 }
 
+/// SPIKE #4397: the proposed engine fixes that are switched on, one bit each,
+/// so one binary shows a row failing without a fix and passing with it.
+pub static SPIKE_FIXES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// A block never holds bytes from two versions of one page.
+pub const FIX_MIXED_BLOCK: u32 = 1;
+/// Every CPU that finds a page newly marked as code waits, not only the first.
+pub const FIX_ACTIVATION: u32 = 2;
+/// A store to a code page revokes its translations before it is visible.
+pub const FIX_CODE_WRITE: u32 = 4;
+/// `XCHG` with memory is a locked access without a `LOCK` prefix.
+pub const FIX_XCHG: u32 = 8;
+/// A page-crossing locked access runs while every other CPU is stopped.
+pub const FIX_SPLIT_STOP: u32 = 16;
+/// Helper stores write each element once, at its own width.
+pub const FIX_SINGLE_STORE: u32 = 32;
+#[inline]
+pub fn spike_fix(bit: u32) -> bool {
+    SPIKE_FIXES.load(Ordering::Relaxed) & bit != 0
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CodePageState {
+    active: bool,
+    generation: u64,
+    /// Every CPU has dropped the writable translations it held before this
+    /// page became code.
+    revoked: bool,
+    /// Guest stores to this page that have revoked it and are not yet done.
+    writers: u32,
+}
+
 /// Physical extent inventory and frame-keyed code-page tracker
 /// authenticating `(Stage1Gpa, len, OwnerGeneration) -> AuthenticatedGpa`.
 ///
@@ -297,7 +328,7 @@ impl ExtentViewCursor {
 pub struct ExtentTable {
     by_base: BTreeMap<u64, ExtentRecord>,
     root_generations: BTreeMap<u64, OwnerGeneration>,
-    code_pages: BTreeMap<u64, (bool, u64)>,
+    code_pages: BTreeMap<u64, CodePageState>,
     extents_visited: AtomicU64,
     domain: SoftDomainHandle,
     reclaim: ReclaimQueue<ReclaimItem>,
@@ -811,9 +842,9 @@ impl ExtentTable {
         let mut cleared_any = false;
         for k in keys {
             if let Some(entry) = self.code_pages.get_mut(&k)
-                && entry.0
+                && entry.active
             {
-                entry.0 = false;
+                entry.active = false;
                 cleared_any = true;
             }
         }
@@ -1043,19 +1074,22 @@ impl ExtentTable {
         requester: Option<crate::retirement::SoftRequester<'_>>,
         tlbs: &mut [&mut SoftTlb],
     ) -> (u64, Option<PendingRetirement>) {
-        let entry = self.code_pages.entry(frame_gpa.raw()).or_insert((false, 0));
-        let changed = !entry.0;
+        let entry = self.code_pages.entry(frame_gpa.raw()).or_default();
+        let changed = !entry.active;
         if changed {
             // Reactivation after retirement/clear is a new code incarnation.
             // Refuse caching on exhaustion rather than resurrect an old key.
-            let Some(next) = entry.1.checked_add(1) else {
+            let Some(next) = entry.generation.checked_add(1) else {
                 return (0, None);
             };
-            entry.1 = next;
-            entry.0 = true;
+            entry.generation = next;
+            entry.active = true;
+            entry.revoked = false;
         }
-        let code_gen = entry.1;
-        if changed {
+        let code_gen = entry.generation;
+        // Until one activation's wait has finished, a peer may still hold a
+        // writable translation, so every CPU that wants the bytes must wait.
+        if changed || (spike_fix(FIX_ACTIVATION) && !entry.revoked) {
             // Activation revokes writes in every seated CPU, including parked
             // peers whose write TLB predates the first code fetch. The local
             // caller is inside a block and must revoke immediately; every peer
@@ -1078,34 +1112,63 @@ impl ExtentTable {
     }
     pub fn clear_code_page(&mut self, frame_gpa: AuthenticatedGpa) {
         if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw())
-            && entry.0
+            && entry.active
         {
-            entry.0 = false;
+            entry.active = false;
             self.domain.bump_code_epoch();
         }
+    }
+    /// The wait of the activation that returned `generation` has finished.
+    fn code_page_revoked(&mut self, frame_gpa: AuthenticatedGpa, generation: u64) {
+        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw())
+            && entry.generation == generation
+        {
+            entry.revoked = true;
+        }
+    }
+    /// A guest store to this code page is about to become visible: revoke the
+    /// page's translations first, and refuse new ones until the store ends.
+    pub fn begin_code_write(&mut self, frame_gpa: AuthenticatedGpa) -> bool {
+        if !self.is_code_page(frame_gpa) || self.on_code_page_write(frame_gpa, &mut []).is_none() {
+            return false;
+        }
+        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw()) {
+            entry.writers += 1;
+        }
+        true
+    }
+    pub fn end_code_write(&mut self, frame_gpa: AuthenticatedGpa) {
+        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw()) {
+            entry.writers -= 1;
+        }
+    }
+    fn code_write_in_progress(&self, frame_gpa: AuthenticatedGpa) -> bool {
+        self.code_pages
+            .get(&frame_gpa.raw())
+            .is_some_and(|entry| entry.writers != 0)
     }
     pub fn is_code_page(&self, frame_gpa: AuthenticatedGpa) -> bool {
         self.code_pages
             .get(&frame_gpa.raw())
-            .is_some_and(|&(active, _)| active)
+            .is_some_and(|entry| entry.active)
     }
     pub fn code_generation(&self, frame_gpa: AuthenticatedGpa) -> u64 {
         self.code_pages
             .get(&frame_gpa.raw())
-            .map_or(0, |&(_, generation)| generation)
+            .map_or(0, |entry| entry.generation)
     }
     /// Single-lookup active code generation: `Some(generation)` iff
     /// `frame_gpa` is currently an active code page.
     pub fn active_code_generation(&self, frame_gpa: AuthenticatedGpa) -> Option<u64> {
         self.code_pages
             .get(&frame_gpa.raw())
-            .and_then(|&(active, generation)| active.then_some(generation))
+            .and_then(|entry| entry.active.then_some(entry.generation))
     }
     /// Single-lookup check that `frame_gpa` is an active code page at `generation`.
     pub fn code_page_matches(&self, frame_gpa: AuthenticatedGpa, generation: u64) -> bool {
         self.code_pages
             .get(&frame_gpa.raw())
-            .is_some_and(|&(active, current)| active && current == generation)
+            .is_some_and(|entry| entry.active && entry.generation == generation)
     }
 
     /// Invalidate translated code for a page already written through stopped
@@ -1139,9 +1202,11 @@ impl ExtentTable {
         let current = self
             .code_pages
             .get(&frame_gpa.raw())
-            .map_or(0, |&(_, generation)| generation);
+            .map_or(0, |entry| entry.generation);
         let code_gen = current.checked_add(1)?;
-        self.code_pages.insert(frame_gpa.raw(), (true, code_gen));
+        let entry = self.code_pages.entry(frame_gpa.raw()).or_default();
+        entry.active = true;
+        entry.generation = code_gen;
         self.domain.bump_code_epoch();
         for tlb in peer_tlbs {
             tlb.flush_write_plane();
@@ -1217,8 +1282,20 @@ pub unsafe trait SoftMmuMemory {
         requester: Option<crate::retirement::SoftRequester<'_>>,
         tlbs: &mut [&mut SoftTlb],
     ) -> u64 {
-        let (code_gen, pending) =
-            self.with_extents_mut(|extents| extents.start_code_page(frame_gpa, requester, tlbs));
+        let mut requester = Some(requester);
+        let (code_gen, pending) = loop {
+            // A peer's store to this page is between "revoked" and "visible":
+            // its one instruction waits on nothing, so wait for it here.
+            let started = self.with_extents_mut(|extents| {
+                (!extents.code_write_in_progress(frame_gpa)).then(|| {
+                    extents.start_code_page(frame_gpa, requester.take().flatten(), tlbs)
+                })
+            });
+            match started {
+                Some(started) => break started,
+                None => core::hint::spin_loop(),
+            }
+        };
         if let Some(mut pending) = pending {
             loop {
                 match pending.try_complete() {
@@ -1229,6 +1306,7 @@ pub unsafe trait SoftMmuMemory {
                     }
                 }
             }
+            self.with_extents_mut(|extents| extents.code_page_revoked(frame_gpa, code_gen));
         }
         code_gen
     }
@@ -1839,7 +1917,14 @@ mod tests {
         let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
         assert_eq!(table.mark_code_page(frame, &mut []), 1);
         assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
-        table.code_pages.insert(frame.raw(), (true, u64::MAX));
+        table.code_pages.insert(
+            frame.raw(),
+            CodePageState {
+                active: true,
+                generation: u64::MAX,
+                ..Default::default()
+            },
+        );
         assert_eq!(table.on_code_page_write(frame, &mut []), None);
         assert_eq!(table.code_generation(frame), u64::MAX, "nothing changed");
         table.clear_code_page(frame);

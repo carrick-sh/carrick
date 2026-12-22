@@ -594,8 +594,16 @@ fn walk_span_mode<M: SoftMmuMemory>(
                 return Err(SoftMemoryFault::GeneralProtection);
             }
             if pass {
+                let begun = code_frame.filter(|frame| {
+                    carrick_softmmu::spike_fix(carrick_softmmu::FIX_CODE_WRITE)
+                        && matches!(target, TranslatedTarget::Ram(_))
+                        && mem.with_extents_mut(|extents| extents.begin_code_write(*frame))
+                });
                 commit(access.context_mut(), off, target, chunk);
-                if let Some(frame) = code_frame
+                if let Some(frame) = begun {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    mem.with_extents_mut(|extents| extents.end_code_write(frame));
+                } else if let Some(frame) = code_frame
                     && matches!(target, TranslatedTarget::Ram(_))
                     && mem.is_code_page(frame)
                 {

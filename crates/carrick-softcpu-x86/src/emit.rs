@@ -618,7 +618,9 @@ fn emit_mem_insn_storing(
         size,
         access_code,
         align16,
-        insn.has_lock_prefix(),
+        insn.has_lock_prefix()
+            || (carrick_softmmu::spike_fix(carrick_softmmu::FIX_XCHG)
+                && insn.mnemonic() == iced_x86::Mnemonic::Xchg),
     );
 
     emit_mov_r15_disp32_from_gpr(code, CTX_PROBE_SPILL0_OFF as i32, 0);

@@ -10,6 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
+use carrick_softmmu::{FIX_CODE_WRITE, FIX_SINGLE_STORE, FIX_SPLIT_STOP, spike_fix};
+
 use crate::apic::{ApicCluster, ApicNode, LocalApic, TscClock};
 use crate::cflow::compute_effective_va;
 use crate::cpuid::DEFAULT_TSC_HZ;
@@ -68,6 +70,9 @@ unsafe fn mem_op_for_mem<M: SoftMmuMemory>(ctx: &mut SoftCpuContext, op: ActiveM
     };
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
     match op {
+        ActiveMemOp::CodePageWrite(frame) if spike_fix(FIX_CODE_WRITE) => {
+            mem.with_extents_mut(|extents| extents.end_code_write(frame));
+        }
         ActiveMemOp::CodePageWrite(frame) => {
             let _ = mem.with_extents_mut(|extents| extents.on_code_page_write(frame, &mut []));
         }
@@ -98,7 +103,11 @@ unsafe fn translate_for_mem<M: SoftMmuMemory>(
     let mem_ptr = ctx.active_mem_ptr.ok_or(SoftPageFault::new(va, 0))?;
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
     let (target, code_frame) = crate::mmu::translate_target_va_with_code_frame(ctx, mem, va, kind)?;
-    if let Some(frame) = code_frame {
+    if let Some(frame) = code_frame
+        && !ctx.pending_code_write_frames.contains(&Some(frame))
+        && (!spike_fix(FIX_CODE_WRITE)
+            || mem.with_extents_mut(|extents| extents.begin_code_write(frame)))
+    {
         ctx.record_pending_code_write(frame);
     }
     Ok(target)
@@ -1679,10 +1688,20 @@ impl SoftCpuContext {
                 return;
             }
         }
+        assert!(!spike_fix(FIX_CODE_WRITE), "a third code page in one store");
     }
 
     fn acquire_split_lock(&mut self) {
-        if !self.split_lock_held
+        if spike_fix(FIX_SPLIT_STOP) {
+            if !self.split_lock_held {
+                // SAFETY: the context's own TLB; `execute`'s guard releases on
+                // every path, and no translated pointer is held yet.
+                unsafe { self.seat.begin_exclusive(&mut self.tlb) };
+                self.split_lock_held = true;
+                // It may have flushed translations a chain link relies on.
+                self.cut_chain();
+            }
+        } else if !self.split_lock_held
             && let Some(op) = self.active_mem_op_fn
         {
             // SAFETY: active_mem_ptr is valid for the active execute() call.
@@ -1694,7 +1713,9 @@ impl SoftCpuContext {
     fn release_split_lock_if_held(&mut self) {
         if self.split_lock_held {
             self.split_lock_held = false;
-            if let Some(op) = self.active_mem_op_fn {
+            if spike_fix(FIX_SPLIT_STOP) {
+                self.seat.end_exclusive();
+            } else if let Some(op) = self.active_mem_op_fn {
                 // SAFETY: active_mem_ptr is valid for the active execute() call.
                 unsafe { op(self, ActiveMemOp::ReleaseSplitLock) };
             }
@@ -1749,6 +1770,9 @@ extern "sysv64" fn softcpu_mem_slow_path(
     let (insn_offset, size, access_code, align16, locked) = unpack_slow_path_meta(meta);
     let insn_va = ctx.block_start_va.wrapping_add(u64::from(insn_offset));
     ctx.bounce_active = 0;
+    if spike_fix(FIX_CODE_WRITE) {
+        ctx.flush_pending_code_writes();
+    }
     ctx.pending_code_write_frames = [None, None];
     ctx.release_split_lock_if_held();
 
@@ -1833,6 +1857,9 @@ extern "sysv64" fn softcpu_mem_slow_path(
     );
     let page1_va = (guest_va & SOFT_TLB_PAGE_MASK).wrapping_add(SOFT_TLB_PAGE_SIZE);
     let (needs_read, needs_write) = (access_code != 1, access_code != 0);
+    if locked && needs_write && spike_fix(FIX_SPLIT_STOP) {
+        ctx.acquire_split_lock();
+    }
 
     let mut read_ptrs = (std::ptr::null_mut(), std::ptr::null_mut());
     if needs_read {
@@ -2650,13 +2677,32 @@ fn write_int(
         |ctx, off, target, n| match target {
             TranslatedTarget::Ram(ptr) => {
                 // SAFETY: `ptr` has at least `n` writable bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(bytes[off..].as_ptr(), ptr, n) };
+                unsafe { store_element(bytes[off..].as_ptr(), ptr, n) };
             }
             TranslatedTarget::LapicMmio { offset } => {
                 ctx.lapic_mmio_write(offset, &bytes[off..off + n]);
             }
         },
     )
+}
+
+/// Copy one guest element of `n` bytes. `memcpy` may write the same bytes
+/// twice, and a peer's store between the two would be lost.
+///
+/// # Safety
+/// As [`std::ptr::copy_nonoverlapping`].
+unsafe fn store_element(src: *const u8, dst: *mut u8, n: usize) {
+    use core::arch::asm;
+    // SAFETY: the caller's contract covers `n` bytes at both ends.
+    unsafe {
+        match n {
+            _ if !spike_fix(FIX_SINGLE_STORE) => std::ptr::copy_nonoverlapping(src, dst, n),
+            8 => asm!("mov [{}], {}", in(reg) dst, in(reg) src.cast::<u64>().read_unaligned()),
+            4 => asm!("mov [{}], {:e}", in(reg) dst, in(reg) src.cast::<u32>().read_unaligned()),
+            2 => asm!("mov [{}], {:x}", in(reg) dst, in(reg) src.cast::<u16>().read_unaligned()),
+            _ => asm!("rep movsb", inout("rcx") n => _, inout("rsi") src => _, inout("rdi") dst => _),
+        }
+    }
 }
 
 pub(crate) fn read_reg_sized(ctx: &SoftCpuContext, r: Register) -> (u64, usize) {
@@ -2963,6 +3009,28 @@ fn step_string_op(
     Ok(())
 }
 
+/// The host's own `REP MOVS` at the guest's element width.
+///
+/// # Safety
+/// As [`std::ptr::copy_nonoverlapping`] for `count * width` bytes.
+unsafe fn rep_movs(src: *const u8, dst: *mut u8, count: usize, width: usize) {
+    use core::arch::asm;
+    macro_rules! rep {
+        ($insn:literal) => {
+            asm!($insn, inout("rcx") count => _, inout("rsi") src => _, inout("rdi") dst => _)
+        };
+    }
+    // SAFETY: the caller's contract; the ABI keeps DF clear.
+    unsafe {
+        match width {
+            1 => rep!("rep movsb"),
+            2 => rep!("rep movsw"),
+            4 => rep!("rep movsd"),
+            _ => rep!("rep movsq"),
+        }
+    }
+}
+
 // Authenticate at most one source/destination page per chunk. Never preflight
 // a later page: a fault there must expose all previously completed elements.
 // Intel SDM Vol. 2 REP/MOVS/STOS: overlap follows element order, including DF.
@@ -3047,7 +3115,11 @@ fn string_copy_chunk(
             let b = destination as usize;
             a + bytes <= b || b + bytes <= a
         }) {
-            std::ptr::copy_nonoverlapping(source, destination, bytes);
+            if spike_fix(FIX_SINGLE_STORE) {
+                rep_movs(source, destination, count as usize, width);
+            } else {
+                std::ptr::copy_nonoverlapping(source, destination, bytes);
+            }
         } else {
             for i in 0..count as usize {
                 let offset = if reverse {
@@ -3059,7 +3131,7 @@ fn string_copy_chunk(
                 if let Some(source) = source {
                     std::ptr::copy_nonoverlapping(source.add(offset), element.as_mut_ptr(), width);
                 }
-                std::ptr::copy_nonoverlapping(element.as_ptr(), destination.add(offset), width);
+                store_element(element.as_ptr(), destination.add(offset), width);
             }
         }
     }

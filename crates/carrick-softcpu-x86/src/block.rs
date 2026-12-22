@@ -148,6 +148,17 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         }
     };
     if let Some(existing) = pages.iter_mut().find(|p| p.va.raw() == page_va) {
+        // Earlier instructions of this block came from the page's previous
+        // version. End the block here: relabelling them as the new version
+        // would keep their old bytes for good.
+        if carrick_softmmu::spike_fix(carrick_softmmu::FIX_MIXED_BLOCK)
+            && (existing.generation != generation || existing.frame != frame)
+        {
+            return Err(BlockFetchFault::PageFault {
+                rip: fault_rip,
+                fault: SoftPageFault::new(fetch_va, 0),
+            });
+        }
         existing.generation = generation;
         existing.frame = frame;
         existing.host_page = host_page;

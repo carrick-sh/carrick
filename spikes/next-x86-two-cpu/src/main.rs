@@ -3,7 +3,7 @@
 //! same guest bytes also run on two KVM vCPUs. Throwaway prototype.
 //!
 //! `cargo run --release -- [--backend soft|kvm] [--load N] [--rounds N]
-//!  [--reps N] [--sabotage NAME] [row ...]`
+//!  [--reps N] [--sabotage NAME] [--fixes BITS] [--limit SECONDS] [row ...]`
 
 mod kvm;
 mod soft;
@@ -204,6 +204,8 @@ fn rows() -> Vec<Row> {
         row!("xchg_line", xchg_line, xchg_line, 10, |r, n| 2 * n - r.get(SH + CNT)),
         row!("xchg_split", xchg_page, xchg_page, 10, |r, n| 2 * n - r.get(SH + CNT)),
         row!("lock_code_page", inc_code_page, inc_code_page, 1, |r, n| 2 * n - r.get(0x3_0800)),
+        row!("turns_stos", turns_stos_0, turns_1, 100, none),
+        row!("turns_pop", turns_pop_0, turns_1, 100, none),
         row!("mp", mp_0, mp_1, 100, none),
         row!("sb_fence", sb_fence_0, sb_fence_1, 10, none),
         row!("sb_plain", sb_plain_0, sb_plain_1, 10, none),
@@ -297,6 +299,8 @@ fn main() {
             "--reps" => reps = val().parse().unwrap(),
             "--limit" => limit = Duration::from_secs(val().parse().unwrap()),
             "--speed" => do_speed = true,
+            // Bits of `carrick_softmmu::SPIKE_FIXES`.
+            "--fixes" => carrick_softmmu::SPIKE_FIXES.store(val().parse().unwrap(), SeqCst),
             "--sabotage" => {
                 sab = match val().as_str() {
                     "noflush" => Sabotage::NoFlush,

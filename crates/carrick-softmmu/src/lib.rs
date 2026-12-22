@@ -87,6 +87,10 @@ pub use tlb::{
     TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT, VaMatch, WriteTlbView,
 };
 pub use walker::{
+    FIX_ACTIVATION, FIX_CODE_WRITE, FIX_MIXED_BLOCK, FIX_SINGLE_STORE, FIX_SPLIT_STOP, FIX_XCHG,
+    SPIKE_FIXES, spike_fix,
+};
+pub use walker::{
     AccessOutcome, AuthenticatedDescriptorWords, ExtentCloneError, ExtentCursorError,
     ExtentEditError, ExtentEpoch, ExtentRecord, ExtentRefresh, ExtentTable, ExtentTableId,
     ExtentViewCursor, HostWriteError, LeafResolveError, Reclaimed, ResolvedAccess, ResolvedLeaf,

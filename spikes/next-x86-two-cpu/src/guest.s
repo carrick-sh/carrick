@@ -504,6 +504,43 @@ storer store_upper_page, SPLIT
 xchg_lock xchg_line, LINE
 xchg_lock xchg_page, SPLIT-2
 
+# Two CPUs take turns on one word. CPU 0 stores with an instruction the engine
+# runs in a helper; a helper that stores twice wipes out the peer's answer.
+.macro turns name, insns
+.globl \name
+\name:
+  begin
+  mov $1, %ebx
+  mov %rdi, %r8
+1: mov %ebx, %eax
+  \insns
+  mov %r8, %rdi
+2: cmp %ebx, ACK(%rdi)
+  jne 2b
+  incq CHECKS(%rdi)
+  mov LINE, %eax
+  add %ebx, %eax                # the peer's answer is -%ebx
+  jz 3f
+  lock incl FAIL_A(%rdi)
+3: next_round 1b
+.endm
+turns turns_stos_0, "mov $LINE, %edi; stosl"
+turns turns_pop_0, "push %rax; popq LINE"
+.globl turns_1
+turns_1:
+  begin
+  mov $1, %ebx
+1: cmp %ebx, LINE
+  jne 1b
+  mov %ebx, %eax
+  neg %eax
+  mov %eax, LINE
+  mov %ebx, ACK(%rdi)
+  inc %ebx
+  cmp %ebp, %ebx
+  jbe 1b
+  finish
+
 # ---- memory order ----------------------------------------------------------
 .globl mp_0
 mp_0:
@@ -580,7 +617,7 @@ retire:
   finish
 
 # ---- speed: %ebp iterations, per-CPU data on the stack ----------------------
-.macro speed name, insns:vararg
+.macro speed name, insns
 .globl \name
 \name:
   begin
@@ -589,10 +626,10 @@ retire:
   jnz 1b
   finish
 .endm
-speed p_alu, add $3, %eax; xor %ebp, %ecx; lea 5(%rax,%rcx), %edx; shl $1, %edx; sub %edx, %eax; or $1, %ecx; add %ecx, %ebx; rol $3, %ebx
-speed p_mem, mov -64(%rsp), %rax; add $1, %rax; mov %rax, -64(%rsp); mov -128(%rsp), %ecx; xor %eax, %ecx; mov %ecx, -128(%rsp); add %ecx, %edx; lea 1(%rdx), %ebx
-speed p_store, mov %ebp, -192(%rsp)
-speed p_lock, lock incl LINE
+speed p_alu, "add $3, %eax; xor %ebp, %ecx; lea 5(%rax,%rcx), %edx; shl $1, %edx; sub %edx, %eax; or $1, %ecx; add %ecx, %ebx; rol $3, %ebx"
+speed p_mem, "mov -64(%rsp), %rax; add $1, %rax; mov %rax, -64(%rsp); mov -128(%rsp), %ecx; xor %eax, %ecx; mov %ecx, -128(%rsp); add %ecx, %edx; lea 1(%rdx), %ebx"
+speed p_store, "mov %ebp, -192(%rsp)"
+speed p_lock, "lock incl LINE"
 .globl p_store_code             # data stores to a page that has been executed once
 p_store_code:
   begin
