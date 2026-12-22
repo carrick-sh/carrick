@@ -1,8 +1,13 @@
-//! What the host and the bare guest agree on.
-#![no_std]
+//! What the host and the bare guest agree on, and the host's side of a test.
+#![cfg_attr(target_os = "none", no_std)]
 #![deny(clippy::todo)]
 use carrick_wire::{Atomics, MAX_CPUS};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::*;
 
 /// In the first free page of RAM. The host asks for one test from [`TESTS`], and each
 /// participating CPU records completed rounds in `done[cpu]` (with summary counts in `out`).
@@ -17,8 +22,8 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 /// | `user_access_before_any_space_is_refused` | 1 | `DONE` | every CPU: `rounds` |
 /// | `null_write_before_any_space_faults` | 1 | `FATAL` (intentional) | CPU 0: `rounds`; crash `"a fault in the kernel"` at address `0` |
 /// | `concurrent_map_stack_loses_no_table` | 2 | `DONE` | every CPU: `rounds` |
-/// | `wake_reaches_the_target` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
-/// | `idle_never_misses_a_wake` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (`>= 1` once all join) |
+/// | `wake_reaches_the_target` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (may be `0` if CPU 0 finishes first; all still join barriers) |
+/// | `idle_never_misses_a_wake` | 2 | `DONE` | CPU 0: `rounds`; peers: wakes sent (may be `0` if CPU 0 finishes first; all still join barriers) |
 /// | `flush_never_late` | 2 | `DONE` | every CPU: `rounds` |
 /// | `control_flush_without_flush` | 2 | `FATAL` (intentional) | written until panic (`words` non-empty, no crash record) |
 /// | `space_switch_drops_old_mapping` | 1 | `DONE` | every CPU: `rounds` |
