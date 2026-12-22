@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 carrick-arch.workspace = true
+carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
 carrick-kernel.workspace = true
 carrick-machine.workspace = true

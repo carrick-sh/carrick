@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS,
+    BootRecord, MAX_CPUS, wrong,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -439,7 +439,12 @@ unsafe impl Arch for X86 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place + MAX_CPUS)
+        let before = if wrong!(StackAtIsShifted) {
+            0
+        } else {
+            MAX_CPUS
+        };
+        lowest(place + before)
     }
 
     unsafe fn new_root(table: Frame) -> Root {

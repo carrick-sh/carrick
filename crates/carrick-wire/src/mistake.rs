@@ -84,6 +84,10 @@ mod build {
     }
 
     /// Is this mistake on? Goes where it would be made. Its name is in the crate's own `mistakes.rs`.
+    #[expect(
+        clippy::crate_in_macro_def,
+        reason = "a mistake is in the list of the crate that has the hook"
+    )]
     #[macro_export]
     macro_rules! wrong {
         ($name:ident) => {
