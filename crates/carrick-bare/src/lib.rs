@@ -1,6 +1,13 @@
-//! What the host and the bare guest agree on.
-#![no_std]
+//! What the host and the bare guest agree on, and the host's side of a test.
+#![cfg_attr(target_os = "none", no_std)]
+#![deny(clippy::todo)]
+use carrick_wire::Atomics;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::*;
 
 /// In the first free page of RAM. The host asks for one test, and the guest halts when it's over:
 /// with [`HaltCode::DONE`](carrick_wire::HaltCode::DONE) if it passed.
@@ -16,6 +23,9 @@ pub struct Shared {
     pub words_len: AtomicU32,
     pub words: [AtomicU8; 500],
 }
+const _: () = assert!(size_of::<Shared>() == 8 + 64 + 504);
+// SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
+unsafe impl Atomics for Shared {}
 
 /// Every test, in the guest's order.
 pub const TESTS: &[&str] = &[
