@@ -1646,9 +1646,12 @@ mod tests {
         fake_image(&store, "good:1", "sha256:a", &[("sha256:0a", 10)]);
         fake_image(&store, "torn:1", "sha256:b", &[("sha256:0b", 20)]);
         fake_image(&store, "unnamed:1", "sha256:c", &[("sha256:0c", 30)]);
-        // Its directory sits inside torn:1's.
-        fake_image(&store, "torn/1:1", "sha256:d", &[("sha256:0d", 40)]);
-        let torn = store.image_summary_path(&ImageReference::parse("torn:1").unwrap());
+        let nested = "docker.io/library/torn/1:1";
+        fake_image(&store, nested, "sha256:d", &[("sha256:0d", 40)]);
+        let torn = ImageReference::parse("torn:1").unwrap();
+        let nested_dir = store.image_dir(&ImageReference::parse(nested).unwrap());
+        assert!(nested_dir.starts_with(store.image_dir(&torn)));
+        let torn = store.image_summary_path(&torn);
         std::fs::write(&torn, b"{").unwrap();
         rename_stored_image(&store, "unnamed:1", "Not A Name");
 
