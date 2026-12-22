@@ -7,31 +7,16 @@
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
 #![deny(clippy::todo)]
-// Hold this crate to the 1.0c lints (DESIGN.md 3.1, SLICES.md 1.0c).
+// `scripts/lint.sh` has the other lints of DESIGN.md 3.1. These still have to come to every crate:
+// the first three with 1.0a, and the rest with 1.0b.
 #![warn(
     clippy::little_endian_bytes,
     clippy::host_endian_bytes,
     clippy::big_endian_bytes,
-    clippy::indexing_slicing,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::unwrap_used,
-    clippy::wildcard_enum_match_arm,
-    clippy::let_underscore_must_use,
-    clippy::unused_result_ok,
-    clippy::undocumented_unsafe_blocks,
-    clippy::mem_forget,
-    clippy::fn_params_excessive_bools,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    clippy::ignore_without_reason,
     clippy::panic,
     clippy::expect_used,
     clippy::unreachable,
-    clippy::unimplemented,
-    clippy::large_stack_frames,
-    clippy::arithmetic_side_effects
+    clippy::unimplemented
 )]
 
 mod call;

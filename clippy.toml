@@ -1,3 +1,17 @@
+# Guest code only. The lint counts before the optimizer runs, so it says more than the program uses.
+stack-size-threshold = 2048
+# Two bools side by side can change places unnoticed. An enum can't.
+max-fn-params-bools = 0
+# Nobody outside this workspace uses these crates yet.
+avoid-breaking-exported-api = false
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "a pause isn't an order of events: wait for the event itself" },
+    { path = "std::env::set_current_dir", reason = "it belongs to the embedder's whole process" },
+    { path = "std::env::set_var", reason = "it belongs to the embedder's whole process" },
+    { path = "std::env::remove_var", reason = "it belongs to the embedder's whole process" },
+]
+
 # These abort the kernel when memory runs out. Use `carrick_mem`'s collections, which can fail.
 disallowed-types = [
     { path = "alloc::boxed::Box", reason = "allocation must be able to fail: use carrick_mem::Ref" },
@@ -9,4 +23,15 @@ disallowed-types = [
     { path = "alloc::sync::Arc", reason = "allocation must be able to fail: use carrick_mem::Ref" },
     { path = "alloc::vec::Vec", reason = "allocation must be able to fail: use carrick_mem::Array" },
     { path = "std::collections::HashMap", reason = "allocation must be able to fail: use carrick_mem::Map" },
+    # Shared state goes behind a lock or a gate.
+    { path = "core::sync::atomic::AtomicBool", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU8", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU16", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU32", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicU64", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicUsize", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI32", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI64", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicIsize", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicPtr", reason = "use a lock or a gate, or name the partner" },
 ]
