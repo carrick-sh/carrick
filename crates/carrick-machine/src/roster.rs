@@ -78,12 +78,16 @@ impl Roster {
     }
     fn end_on_panic(&self, id: CpuId) {
         let mut now = self.now();
-        now.panicked = true;
-        if now.failed.is_none() {
-            now.failed = Some((id, CpuError(io::Error::other("its thread panicked"))));
+        if !now.panicked {
+            now.panicked = true;
+            if now.failed.is_none() {
+                now.failed = Some((id, CpuError(io::Error::other("its thread panicked"))));
+            }
         }
     }
-    fn is_panicked(&self) -> bool {
+    /// True once any CPU thread has panicked while running. Safe to ask from any thread, any
+    /// number of times.
+    pub fn is_panicked(&self) -> bool {
         self.now().panicked
     }
     fn leave(&self) {
@@ -143,7 +147,7 @@ pub enum Next {
 ///
 /// Once another CPU has panicked, `Stop::Kicked` leaves without calling `on_stop`; every other
 /// stop is passed to `on_stop` once before leaving. Do not hold a CPU inside `on_stop` without
-/// checking [`Roster::failure`] or letting kicks through, or the panicking thread waits for it.
+/// checking [`Roster::is_panicked`], or the panicking thread waits for it.
 pub fn run_cpu<B: Backend>(
     vm: Arc<B>,
     roster: Arc<Roster>,
@@ -180,10 +184,10 @@ pub fn run_cpu<B: Backend>(
     if outcome.is_err() {
         roster.end_on_panic(id);
         for other in (0..roster.cpus.get()).filter(|&other| other != id.0) {
-            vm.kick(CpuId(other));
+            let _ = catch_unwind(AssertUnwindSafe(|| vm.kick(CpuId(other))));
         }
     }
-    place.running = false;
+    drop(place);
     roster.all_left(sealed);
     drop(cpu);
     if let Err(payload) = outcome {
