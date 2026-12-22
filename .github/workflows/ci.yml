@@ -1364,7 +1364,18 @@ jobs:
         run: scripts/ci/compiler-cache-start-local.sh
       - name: Prebuild cached xtask admission helpers
         run: just ci-prebuild-xtask
+      # GitHub's hosted runner has no hardware instruction counter
+      # (perf_event_open answers ENOENT, #4336), so this lane leaves out the two
+      # tests that need one, `_kvm_counter_tests` in the justfile:
+      #   mounted_static_x86_child_socket_wake_stays_within_its_overhead_budget
+      #   overhead_budget::tests::a_live_run_is_timed_and_counted_by_line
+      # The Willow KVM lane (kernel-runtime.yml) runs them on every landing;
+      # the hz clones take no pull-request code. The socket fixture's
+      # correctness checks still run here, as
+      # mounted_static_x86_child_socket_wake_matches_native.
       - name: Run x86 KVM lane tests
+        env:
+          CARRICK_KVM_COUNTER_TESTS: "0"
         run: |
           set -euo pipefail
           ulimit -c 0

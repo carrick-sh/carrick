@@ -291,6 +291,10 @@ jobs:
         id: lane
         if: env.SUITE == 'test-kvm'
         timeout-minutes: 100
+        env:
+          # Hosted runners have no instruction counter (#4336). The Willow KVM
+          # lane in kernel-runtime.yml runs the tests this leaves out.
+          CARRICK_KVM_COUNTER_TESTS: "0"
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
           args=()
