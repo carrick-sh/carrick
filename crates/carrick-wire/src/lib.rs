@@ -8,6 +8,7 @@ mod boot;
 mod end;
 mod racy;
 mod slot;
+pub mod x86;
 
 pub use boot::*;
 pub use end::*;
