@@ -4,8 +4,21 @@
 use carrick_wire::Atomics;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
-/// In the first free page of RAM. The host asks for one test, and the guest halts when it's over:
-/// with [`HaltCode::DONE`](carrick_wire::HaltCode::DONE) if it passed.
+/// In the first free page of RAM. The host asks for one test from [`TESTS`], and the guest reports
+/// completed rounds in `out[0]` and `done`.
+///
+/// Most tests halt with [`HaltCode::DONE`](carrick_wire::HaltCode::DONE) on pass. Four halt with
+/// [`HaltCode::FATAL`](carrick_wire::HaltCode::FATAL) on purpose:
+/// - `stack_overflow_is_caught` (crash record `"a kernel stack overflowed"`, `out[1]` holds the
+///   lowest mapped address of the stack)
+/// - `null_write_before_any_space_faults` (crash record `"a fault in the kernel"` at address 0)
+/// - `control_flush_without_flush` (panic message in `words`, no crash record)
+/// - `control_code_without_publish` (panic message in `words`, no crash record)
+///
+/// Five tests require at least 2 CPUs: `concurrent_map_stack_loses_no_table`,
+/// `wake_reaches_the_target`, `idle_never_misses_a_wake`, `flush_never_late`, and
+/// `control_flush_without_flush`. The two code rows (`rewritten_code_runs_new` and
+/// `control_code_without_publish`) run on 1 CPU or more.
 #[repr(C)]
 pub struct Shared {
     /// A place in [`TESTS`].
@@ -39,4 +52,6 @@ pub const TESTS: &[&str] = &[
     "flush_never_late",
     "control_flush_without_flush",
     "space_switch_drops_old_mapping",
+    "rewritten_code_runs_new",
+    "control_code_without_publish",
 ];

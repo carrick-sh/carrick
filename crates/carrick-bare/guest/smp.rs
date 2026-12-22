@@ -73,7 +73,7 @@ const RO: Rights = Rights {
     write: false,
     execute: false,
 };
-static FLUSH_TABLE: AtomicU64 = AtomicU64::new(0);
+static FLUSH_SPACE: AtomicU64 = AtomicU64::new(0);
 static FLUSH_READY: AtomicU32 = AtomicU32::new(0);
 static FLUSH_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FLUSH_ACK: AtomicU32 = AtomicU32::new(0);
@@ -95,8 +95,13 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
         // SAFETY: `a` is freshly allocated and not mapped yet.
         unsafe { A::window(a).cast::<u32>().as_ptr().write(0) };
         space.map(FLUSH_VA, a, RO);
-        FLUSH_TABLE.store(space.table().0, Release);
         let pte = space.entry(user(FLUSH_VA));
+        let shared = new_bytes(size_of::<Space>()).cast::<Space>();
+        // SAFETY: fresh memory of its own, which nobody frees.
+        unsafe { shared.write(space) };
+        // SAFETY: `shared` was just initialized and lives forever.
+        let space = unsafe { &*shared };
+        FLUSH_SPACE.store(shared as u64, Release);
         space.activate();
         while FLUSH_READY.load(Acquire) < cx.cpus - 1 {
             core::hint::spin_loop();
@@ -109,7 +114,8 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             let (old, new) = if round & 1 == 1 { (a, b) } else { (b, a) };
             // SAFETY: `new` is not currently mapped by any CPU.
             unsafe { A::window(new).cast::<AtomicU32>().as_ref() }.store(round as u32, Release);
-            pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            // Remove the old entry and flush before poisoning `old` or mapping `new` (rule PAGE).
+            pte.store(Pte::encode(Entry::Absent), Release);
             if do_flush {
                 A::flush(space.root(), range).wait();
             } else {
@@ -119,6 +125,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             // SAFETY: `old` is a live frame in our direct window.
             unsafe { A::window(old).cast::<AtomicU32>().as_ref() }
                 .store(0xbad0_0000 | round as u32, Release);
+            pte.store(Pte::encode(Entry::Page(new, RO)), Release);
             FLUSH_ACK.store(0, Release);
             FLUSH_EPOCH.store(round, Release);
             cx.shared.out[0].store(round, Relaxed);
@@ -128,17 +135,16 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             cx.shared.done.store(round as u32, Release);
         }
     } else {
-        let table = loop {
-            let t = FLUSH_TABLE.load(Acquire);
-            if t != 0 {
-                break Frame(t);
+        let space = loop {
+            let addr = FLUSH_SPACE.load(Acquire);
+            if addr != 0 {
+                // SAFETY: `FIRST` initialized `Space` before publishing `FLUSH_SPACE`, and it
+                // lives for the whole run.
+                break unsafe { &*(addr as *const Space) };
             }
             core::hint::spin_loop();
         };
-        // SAFETY: `FIRST` initialized `table` and keeps it live for the whole run.
-        let root = unsafe { A::new_root(table) };
-        // SAFETY: as above.
-        unsafe { A::activate(&root) };
+        space.activate();
         assert_eq!(A::user_u32(user(FLUSH_VA), UserOp::Load), Ok(0));
         FLUSH_READY.fetch_add(1, AcqRel);
         for round in 1..=rounds {

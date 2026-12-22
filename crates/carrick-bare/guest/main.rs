@@ -5,6 +5,8 @@
 #[cfg(target_os = "none")]
 mod boot_guard;
 #[cfg(target_os = "none")]
+mod code;
+#[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
 mod forged;
@@ -58,6 +60,11 @@ const TESTS: &[Test] = &[
     (
         "space_switch_drops_old_mapping",
         smp::space_switch_drops_old,
+    ),
+    ("rewritten_code_runs_new", code::rewritten_runs_new),
+    (
+        "control_code_without_publish",
+        code::control_without_publish,
     ),
 ];
 

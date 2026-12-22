@@ -1,8 +1,11 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Arm64, Extra, Regs};
-use carrick_arch::{Arch, SavedSp, Trap};
-use core::arch::{asm, global_asm};
+use carrick_arch::{Arch, Frame, SavedSp, Trap, UserFault};
+use core::{
+    arch::{asm, global_asm},
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
+};
 
 /// The kernel that the tests stand in for.
 pub type Cpu = Arm64;
@@ -197,6 +200,61 @@ program!(
     "str x1, [x0]",
     "svc #0",
 );
+
+/// One unprivileged probe that must stop with `trap`.
+pub struct Probe {
+    pub name: &'static str,
+    pub code: fn() -> &'static [u8],
+    pub trap: Trap,
+}
+
+/// Attempts a privileged operation, used to test forged register frames.
+pub fn privilege_probe() -> Probe {
+    Probe {
+        name: "CurrentEL",
+        code: probe_privilege,
+        trap: Trap::Fault(UserFault::Undefined),
+    }
+}
+
+/// Restricted CPU registers that must be closed to programs.
+pub fn restricted_probes() -> &'static [Probe] {
+    &[
+        Probe {
+            name: "MDCCSR_EL0",
+            code: probe_debug_read,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+        Probe {
+            name: "DBGDTRTX_EL0",
+            code: probe_debug_write,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+        Probe {
+            name: "PMCCNTR_EL0",
+            code: probe_pmu_read,
+            trap: Trap::Fault(UserFault::Undefined),
+        },
+    ]
+}
+
+/// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap.
+pub const PROBE_FLAGS_MASK: u64 = !0;
+
+/// Writes a one-instruction program into `frame` that calls the kernel carrying `tag`.
+///
+/// # Safety
+/// `frame` must be a live RAM frame that no CPU is executing from.
+pub unsafe fn write_code_tag(frame: Frame, tag: u16) {
+    let code = 0xd400_0001 | (u32::from(tag) << 5);
+    // SAFETY: caller guarantees `frame` is live and idle.
+    unsafe { Arm64::window(frame).cast::<AtomicU32>().as_ref() }.store(code, SeqCst);
+}
+
+/// Checks that `trap` and `regs` came from the program written by [`write_code_tag`].
+pub fn check_code_tag(trap: Trap, _regs: &Regs, tag: u16) {
+    assert_eq!(trap, Trap::Syscall { imm: tag }, "old code");
+}
 
 /// An address that belongs to the kernel, unreachable from any program.
 pub const KERNEL_ADDR: u64 = 0xffff_0001_0000_0000;
