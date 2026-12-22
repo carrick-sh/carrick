@@ -24,6 +24,14 @@ impl Cx {
     pub fn rounds(&self) -> u32 {
         self.shared.rounds.load(Relaxed)
     }
+    /// Records this CPU's completed round count in `shared.done[cpu]`.
+    pub fn record_done(&self, n: u32) {
+        self.shared.done[self.cpu.0 as usize].store(n, Release);
+    }
+    /// Increments this CPU's counter in `shared.done[cpu]`.
+    pub fn bump_done(&self) {
+        self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
+    }
     /// Does nothing for a while, up to `most` turns of a loop.
     pub fn spin(&mut self, most: u64) {
         for _ in 0..self.chance.below(most) {
@@ -56,6 +64,7 @@ static NEXT_FREE: AtomicU64 = AtomicU64::new(0);
 static FRAME_LIMIT: AtomicU64 = AtomicU64::new(0);
 static CRASH_RECORDS: AtomicU64 = AtomicU64::new(0);
 static ARRIVED: AtomicU32 = AtomicU32::new(0);
+static FINISHED: AtomicU32 = AtomicU32::new(0);
 static WORDS_LOCK: AtomicBool = AtomicBool::new(false);
 fn shared() -> &'static Shared {
     let page = Frame(HOST_PAGE.load(Acquire));
@@ -109,8 +118,12 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
         chance: Chance::new(cpu.0 as u64),
     });
     if cpu == FIRST {
+        while FINISHED.load(Acquire) < record.cpus - 1 {
+            core::hint::spin_loop();
+        }
         A::halt(HaltCode::DONE)
     }
+    FINISHED.fetch_add(1, AcqRel);
     loop {
         A::cpu().pending.swap(0, SeqCst);
         A::idle();

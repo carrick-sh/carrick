@@ -36,23 +36,22 @@ fn rewrite(cx: &mut Cx, publish: bool) {
             RAN.store(0, SeqCst);
             SPACE.store(shared as u64, SeqCst);
             ROUND.store(round, SeqCst);
-            run(round);
+            run(cx, round);
             while RAN.load(SeqCst) < cx.cpus {
                 core::hint::spin_loop();
             }
             cx.shared.out[0].store(round as u64, Relaxed);
-            cx.shared.done.store(round, Release);
         }
     } else {
         for round in 1..=cx.rounds() {
             while ROUND.load(SeqCst) < round {
                 core::hint::spin_loop();
             }
-            run(round);
+            run(cx, round);
         }
     }
 }
-fn run(round: u32) {
+fn run(cx: &Cx, round: u32) {
     if round == 1 {
         // SAFETY: CPU 0 wrote it before publishing the address, and nobody changes it.
         unsafe { &*(SPACE.load(SeqCst) as *const Space) }.activate();
@@ -60,5 +59,6 @@ fn run(round: u32) {
     let mut regs = Regs::start(user(AT), user(SP));
     let trap = A::enter_user(&mut regs);
     programs::check_code_tag(trap, &regs, round as u16);
+    cx.record_done(round);
     RAN.fetch_add(1, SeqCst);
 }

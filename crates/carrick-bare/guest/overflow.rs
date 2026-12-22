@@ -19,7 +19,7 @@ pub fn is_caught(cx: &mut Cx) {
         return;
     }
     cx.shared.out[0].store(cx.rounds() as u64, Relaxed);
-    cx.shared.done.store(cx.rounds(), Release);
+    cx.record_done(cx.rounds());
     let mut stack = new_stack(STACK_PLACE);
     let lowest = stack.lowest().as_ptr() as usize;
     cx.shared.out[1].store(lowest as u64, Release);

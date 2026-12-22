@@ -9,7 +9,6 @@ static SPACE: AtomicU64 = AtomicU64::new(0);
 static READ_PC: AtomicU64 = AtomicU64::new(0);
 static WRITE_PC: AtomicU64 = AtomicU64::new(0);
 static FIRST_PROBE_PC: AtomicU64 = AtomicU64::new(0);
-static FINISHED: AtomicU32 = AtomicU32::new(0);
 
 pub fn cannot_raise_privilege(cx: &mut Cx) {
     let priv_probe = programs::privilege_probe();
@@ -121,14 +120,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
         run_flags(cx.chance.next() & programs::PROBE_FLAGS_MASK);
         if cx.cpu == FIRST {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
-            cx.shared.done.store(round + 1, Release);
         }
-    }
-
-    FINISHED.fetch_add(1, AcqRel);
-    if cx.cpu == FIRST {
-        while FINISHED.load(Acquire) < cx.cpus {
-            core::hint::spin_loop();
-        }
+        cx.record_done(round + 1);
     }
 }

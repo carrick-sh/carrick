@@ -22,7 +22,7 @@ pub fn wake_reaches_target(cx: &mut Cx) {
                 "round {round}: woke empty"
             );
             cx.shared.out[0].store(round, Relaxed);
-            cx.shared.done.store(round as u32, Release);
+            cx.record_done(round as u32);
         }
         WAKE_ROUND.store(rounds + 1, Release);
     } else {
@@ -36,6 +36,7 @@ pub fn wake_reaches_target(cx: &mut Cx) {
                 last = now;
                 cx.spin(200);
                 A::wake(FIRST);
+                cx.bump_done();
             } else {
                 core::hint::spin_loop();
             }
@@ -57,13 +58,14 @@ pub fn idle_never_misses_wake(cx: &mut Cx) {
             A::cpu().pending.swap(0, SeqCst);
             A::idle();
             cx.shared.out[0].store(round, Relaxed);
-            cx.shared.done.store(round as u32, Release);
+            cx.record_done(round as u32);
         }
         IDLE_DONE.store(1, Release);
     } else {
         while IDLE_DONE.load(Acquire) == 0 {
             cx.spin(64);
             A::wake(FIRST);
+            cx.bump_done();
         }
     }
 }
@@ -132,7 +134,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             while FLUSH_ACK.load(Acquire) < cx.cpus - 1 {
                 core::hint::spin_loop();
             }
-            cx.shared.done.store(round as u32, Release);
+            cx.record_done(round as u32);
         }
     } else {
         let space = loop {
@@ -154,6 +156,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             }
             let got = A::user_u32(user(FLUSH_VA), UserOp::Load).expect("page is mapped");
             assert_eq!(got, round as u32, "stale translation on round {round}");
+            cx.record_done(round as u32);
             FLUSH_ACK.fetch_add(1, AcqRel);
         }
     }
@@ -188,7 +191,7 @@ pub fn space_switch_drops_old(cx: &mut Cx) {
         );
         if cx.cpu == FIRST {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
-            cx.shared.done.store(round + 1, Release);
         }
+        cx.record_done(round + 1);
     }
 }
