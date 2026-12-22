@@ -116,7 +116,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
         };
         for round in 1..=rounds {
             let range = VaRange {
-                pages: if round % 3 == 0 { 40 } else { 1 },
+                pages: Pages(if round % 3 == 0 { 40 } else { 1 }),
                 ..range
             };
             let (old, new) = if round & 1 == 1 { (a, b) } else { (b, a) };
@@ -135,8 +135,8 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
                 .store(0xbad0_0000 | round as u32, Release);
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
             if do_flush {
-                let got = A::user_u32(user(FLUSH_VA), UserOp::Load);
-                assert_eq!(got, Ok(round as u32), "this CPU's own old page");
+                let got = load_once_mapped(FLUSH_VA);
+                assert_eq!(got, round as u32, "this CPU's own old page");
             }
             FLUSH_ACK.store(0, Release);
             FLUSH_EPOCH.store(round, Release);
