@@ -34,20 +34,19 @@ The counts are perf_event_open's instruction events, opened before the spawn,
 enabled by the carrier's execve and inherited by every thread and child. User
 mode is always checked. The kernel is counted and checked where the host permits
 it (kernel.perf_event_paranoid <= 1), and the report says so where it does not. A
-host with no counter, no permission for user mode, or a counter that had to share
-its hardware fails the gate; it never skips.
+host with no counter, no permission for user mode, a counter that reads zero or one
+that had to share its hardware fails the gate; it never skips.
 
 The populations are 18 quiet runs, 17 under 16 CPU hogs and 5 with the carrier's
 binary evicted from the page cache, which nearly doubles boot's kernel count and
 leaves its user count alone: debug carrier, 8-vCPU nested-KVM VM on a Ryzen 9
-7950X3D. User budgets are 1.3 times the most measured, and kernel budgets about twice,
-since those also depend on the host's kernel. The
-two rows_ phases have more room: the line that ends each is followed at once by
-the next phase's work, and a harness thread that reads it late charges some of
-that work to the earlier phase. Boot took 2474 to 2476 M before two
-costs were cut: the image-reference grammar compiled Unicode classes at every
-start, and the initial guest image was staged a byte at a time. Either one alone
-is over the budget.
+7950X3D. User budgets are 1.3 times the most measured, and kernel budgets about
+twice, since those also depend on the host's kernel. The two rows_ phases have
+more room: the line that ends each is followed at once by the next phase's work,
+and a harness thread that reads it late charges some of that work to the earlier
+phase. Boot took 2473 to 2476 M before two costs were cut: the image-reference
+grammar compiled Unicode classes at every start, and the initial guest image was
+staged a byte at a time. Either one alone is over the budget.
 
 Waiting: the whole run's wall time beyond its sleeps, with load divided out.
 
@@ -81,6 +80,7 @@ correctness checks never depend on d.
 [bindings]
 vm_free = [
   "carrick-cli::x86_kvm_run::overhead_budget::tests::each_phase_is_held_to_its_own_instructions_at_any_load",
+  "carrick-cli::x86_kvm_run::overhead_budget::tests::a_counter_that_reads_zero_fails",
   "carrick-cli::x86_kvm_run::overhead_budget::tests::a_quiet_run_is_held_to_its_cost_beyond_the_sleeps",
   "carrick-cli::x86_kvm_run::overhead_budget::tests::load_excuses_the_phase_it_was_in",
   "carrick-cli::x86_kvm_run::overhead_budget::tests::a_quiet_sleep_does_not_hide_load_in_a_short_phase",

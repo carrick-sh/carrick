@@ -72,16 +72,19 @@ mutant M6 "$gate" 's/dilation: self.pace.dilation(start.at_ms, end.at_ms),/dilat
     '300.0 ms beyond its sleeps' a_quiet_sleep_does_not_hide_load_in_a_short_phase -- "${cli_tests[@]}" overhead_budget
 # M7: M1 again, caught on a host with no KVM and no counter.
 mutant M7 "$spec" "$parser" 'left == right` failed: "ubuntu:é"' a_reference_is_ascii -- "${spec_tests[@]}"
-# M8: the counter covers the process's first thread only.
+# M8: the counter is not inherited, so the carrier's work is not counted.
 mutant M8 "$gate" 's/\.inherit(true)/.inherit(false)/' \
-    'worked.user_m > 5.0' a_live_run_is_timed_and_counted_by_line -- "${cli_tests[@]}" overhead_budget
+    'Instructions { user_m: 0.0' a_live_run_is_timed_and_counted_by_line -- "${cli_tests[@]}" overhead_budget
 # M9: load excuses instructions as well as waiting.
 mutant M9 "$gate" 's/self.executed.user_m > self.phase.user_budget_m/self.executed.user_m \/ self.dilation > self.phase.user_budget_m/' \
     'left == right` failed' each_phase_is_held_to_its_own_instructions_at_any_load -- "${cli_tests[@]}" overhead_budget
 # M10: the initial guest image staged a byte at a time.
 mutant M10 "$staging" 's/^    staged.extend_from_slice(bytes);/    for byte in bytes { staged.extend_from_slice(core::slice::from_ref(byte)); }/' \
     'OVER boot_and_connect instructions' "$live" -- "${cli_tests[@]}" "$live"
+# M11: a counter that reads zero passes.
+mutant M11 "$gate" 's/executed.user_m > 0.0,/executed.user_m >= 0.0,/' \
+    'test did not panic as expected' a_counter_that_reads_zero_fails -- "${cli_tests[@]}" overhead_budget
 
 "${spec_tests[@]}" > "$logs/after-spec.log" 2>&1
 "${cli_tests[@]}" "$live" overhead_budget > "$logs/after-cli.log" 2>&1
-echo "Green on the restored tree, 10 mutants killed. Logs in $logs"
+echo "Green on the restored tree, 11 mutants killed. Logs in $logs"
