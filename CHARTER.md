@@ -10,6 +10,7 @@ A small, embeddable machine that runs unmodified programs. A guest kernel owned
 by carrick runs inside a virtual machine, on hardware virtualization where the
 host offers it and on a soft CPU where it doesn't. The kernel's core is neutral.
 Linux is the first personality. Windows NT is the second, as a separate module.
+Programs of both can run side by side in one machine.
 
 ## Why start again
 
@@ -35,15 +36,32 @@ commit.
    namespaces are part of the object model from the start.
 5. **x86-64 and arm64 are equals.** So are hardware virtualization (KVM, HVF)
    and the soft CPU. More than one CPU from the first day, on every backend.
-6. **Neutral crates, `no_std`.** Only a leaf crate may name an instruction set,
+6. **Personalities run side by side.** One machine and one guest kernel can hold
+   Linux and NT containers at once. A personality belongs to a process, never to
+   the machine. The core never asks which one it is serving.
+7. **Neutral crates, `no_std`.** Only a leaf crate may name an instruction set,
    a hypervisor or a host OS. Only a personality crate may name Linux or NT.
-7. **Clean room for personalities.** Never read GPL, LGPL or other copyleft
+8. **Clean room for personalities.** Never read GPL, LGPL or other copyleft
    source. Man pages, specifications, permissively licensed code and black-box
    tests against the real system are fine.
-8. **Reuse only proven leaf parts, after review:** the soft CPU engines,
+9. **Reuse only proven leaf parts, after review:** the soft CPU engines,
    page-table formats, hypervisor adapters, ABI constants, and test fixtures
-   with their native results. Everything that decides process, thread, memory,
-   signal or scheduling behaviour is written new.
+   with their native results. Also the host code that pulls and stores images,
+   the small model checker, and the scheme that keeps CPUs' memory maps in step.
+   Everything else that decides process, thread, memory, signal or scheduling
+   behaviour is written new.
+10. **A host change in flight finishes first.** If a program is killed while the
+    host is making a change for it, such as a rename, the program waits for the
+    answer. Other programs keep running, and the machine can always be stopped.
+11. **Shared host folders are always correct.** An edit on the host shows in the
+    guest at once. Only container images are cached. Caching more is decided
+    later, and only from measurements.
+
+## Known limits
+
+- A soft CPU runs programs built for its host's own instruction set, and it runs
+  only on Linux for now. A Mac has no soft CPU.
+- Macs need macOS 15 or later, and Apple allows one machine per process.
 
 ## First proof
 
@@ -59,7 +77,7 @@ Both of these, on x86-64 and arm64, on a hardware backend and a soft one:
 
 - The guest offering virtualization to its own programs (`/dev/kvm`).
 - The NT personality. The neutral core is checked against its needs on paper
-  before the core is built.
+  before the core is built, including running beside Linux.
 - A C interface.
 
 ## Guarding against the second-system trap
