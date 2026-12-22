@@ -101,6 +101,45 @@ fn the_first_entry_switches_the_registered_root_in() {
     assert_eq!(lane.retained_home(), RetainedHome::Record(home));
 }
 
+/// A root whose first call waits on a futex parks on the record that entry
+/// registered, and stays resident. The scheduler takes the thread's record
+/// from the slot, so a home switched in only as the entry ended made it park
+/// on a second, unregistered one, and the host took the root's wait over.
+#[test]
+fn a_first_call_that_waits_parks_the_registered_root() {
+    let fixture = slot_root();
+    fixture.zone.spaces.set_idle_ttbr(0x30000);
+    load_leader(
+        fixture,
+        HomeRetention::FirstRegistration,
+        fixture.leader.generation,
+    );
+    let word = carrick_test_support::GuestUserBuffer::from_value(0u32);
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x15 << 26,
+        ..Default::default()
+    };
+    frame.x[8] = crate::sched::SYS_FUTEX as u64;
+    frame.x[0] = word.arg();
+    frame.x[1] = crate::sched::FUTEX_WAIT_PRIVATE;
+    let mut service = fixture.process_service();
+    // Nothing else is runnable: the host's kick ends EL1's idle wait.
+    let mut cpu = crate::sched::FakeCpu {
+        pending: [carrick_el1_abi::GIC_KICK_INTID].into(),
+        ..Default::default()
+    };
+    arm_call_with_cpu(fixture, fixture.control, &mut service, &mut frame, &mut cpu).unwrap();
+    let lane = fixture.zone.slot(fixture.slot);
+    let parked = fixture.zone.record_ref(lane.host_record().unwrap());
+    let record = fixture.zone.record(parked.id);
+    assert!(matches!(record.claim(), Claim::Parked { .. }));
+    assert!(record.is_native_owned(), "the ring runs it when it wakes");
+    assert_eq!(lane.retained_home(), RetainedHome::Record(parked));
+    assert_eq!(fixture.control.zone_record(), Some(parked));
+    assert!(fixture.zone.is_resident_home(fixture.slot, parked.id));
+    assert_eq!(refusals(fixture), 0);
+}
+
 /// A seat that never opted in registers and rehomes its root as before: the
 /// entry's unpublished home is discarded and the leader stays the host's.
 #[test]
