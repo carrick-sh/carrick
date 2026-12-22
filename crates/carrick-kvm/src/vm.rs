@@ -1,0 +1,230 @@
+//! What all CPUs share.
+use crate::{KvmCpu, ioctl, kick::Kick, request};
+use carrick_cpu_model::{CpuModel, Lacks, Regs};
+use carrick_machine::{
+    Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
+    Images, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+};
+use carrick_wire::{MAX_CPUS, x86};
+use kvm_bindings::{
+    CpuId as Leaves, KVM_API_VERSION, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_VCPU_ATTRIBUTES,
+    KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES,
+    KVM_MEM_READONLY, kvm_cpuid_entry2, kvm_enable_cap, kvm_msi, kvm_userspace_memory_region,
+};
+use kvm_ioctls::{Cap, VmFd};
+use std::{
+    io,
+    num::{NonZeroU32, NonZeroU64},
+    ptr::{NonNull, null},
+    sync::Arc,
+};
+
+pub struct Kvm {
+    pub(crate) vm: VmFd,
+    ram: Arc<GuestRam>,
+    images: Images,
+    pub(crate) bell: Arc<dyn Bell>,
+    pub(crate) kicks: Vec<Kick>,
+    model: CpuModel,
+    /// The features of KVM's own that the guest may use.
+    features: u32,
+}
+pub struct KvmOptions {
+    /// Any signal that nobody else in this process uses. Its action never runs, and no handler is
+    /// installed: each CPU's thread blocks it, and only `KVM_RUN` lets it through.
+    pub kick_signal: i32,
+}
+
+/// The API numbers these as "KVM CPUID bits". The first two leaves of KVM's own name it, and list
+/// its features.
+const SIGNATURE: u32 = 0x4000_0000;
+const FEATURES: u32 = 0x4000_0001;
+const STEAL_TIME: u32 = 1 << 5;
+const PV_TLB_FLUSH: u32 = 1 << 9;
+
+impl Backend for Kvm {
+    type Cpu = KvmCpu;
+    type Options = KvmOptions;
+
+    fn create(
+        cfg: &VmConfig,
+        own: KvmOptions,
+        bell: Arc<dyn Bell>,
+    ) -> Result<(Kvm, HostFacts), CreateError> {
+        let kvm = kvm_ioctls::Kvm::new().map_err(refused)?;
+        if kvm.get_api_version() != KVM_API_VERSION as i32 {
+            return Err(CreateError::Lacks("the one version of KVM's API"));
+        }
+        let vm = kvm.create_vm().map_err(refused)?;
+        for (cap, what) in [
+            (KVM_CAP_SPLIT_IRQCHIP, "local APICs alone in the kernel"),
+            (KVM_CAP_VCPU_ATTRIBUTES, "a TSC offset for each CPU"),
+            (KVM_CAP_VM_TSC_CONTROL, "the TSC's rate before any CPU"),
+            (Cap::SignalMsi as u32, "interrupts by message"),
+            (Cap::ReadonlyMem as u32, "read-only memory"),
+            (Cap::TscDeadlineTimer as u32, "the TSC deadline timer"),
+        ] {
+            if vm.check_extension_raw(cap.into()) <= 0 {
+                return Err(CreateError::Lacks(what));
+            }
+        }
+        if kvm.get_max_vcpus() < cfg.cpus.get() as usize {
+            return Err(CreateError::Lacks("room for that many CPUs"));
+        }
+        // No I/O controller at all: the host raises interrupts by message.
+        let apics = kvm_enable_cap {
+            cap: KVM_CAP_SPLIT_IRQCHIP,
+            ..Default::default()
+        };
+        vm.enable_cap(&apics).map_err(host)?;
+
+        let khz = tsc_khz(&vm)?;
+        let shown = (kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)).map_err(host)?;
+        let get = |function, index| {
+            let mut all = shown.as_slice().iter();
+            let leaf = all.find(|l| l.function == function && l.index == index)?;
+            Some(Regs {
+                eax: leaf.eax,
+                ebx: leaf.ebx,
+                ecx: leaf.ecx,
+                edx: leaf.edx,
+            })
+        };
+        let model = CpuModel::new(get, khz).map_err(|Lacks(what)| CreateError::Lacks(what))?;
+        let both = STEAL_TIME | PV_TLB_FLUSH;
+        // Knowing who is parked helps only if KVM also does the flush.
+        let flushes = get(FEATURES, 0).is_some_and(|l| l.eax & both == both);
+        let features = if flushes { both } else { 0 };
+
+        let reach = 1 << model.physical_bits();
+        let images = Images::after(cfg.ram, reach)?;
+        let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
+        let facts = HostFacts {
+            counter_hz: NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).unwrap()),
+            max_ram: most_ram(reach),
+            images_base: images.base(),
+            images_len: images.room(),
+            platform: [if flushes { x86::FLUSHES_PARKED } else { 0 }, 0, 0, 0],
+        };
+        let kicks = (0..cfg.cpus.get()).map(|_| Kick::new(own.kick_signal));
+        let kvm = Kvm {
+            vm,
+            ram,
+            images,
+            bell,
+            kicks: kicks
+                .collect::<io::Result<_>>()
+                .map_err(CreateError::Host)?,
+            model,
+            features,
+        };
+        // SAFETY: `Kvm` keeps the RAM as long as the machine.
+        unsafe { kvm.show(0, 0, kvm.ram.base(), kvm.ram.mapping()) }.map_err(CreateError::Host)?;
+        Ok((kvm, facts))
+    }
+    fn ram(&self) -> &Arc<GuestRam> {
+        &self.ram
+    }
+    fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
+        self.images.add(image, |at, image, before| {
+            // SAFETY: `Images` keeps it from now on.
+            unsafe { self.show(1 + before as u32, KVM_MEM_READONLY, at, image.mapping()) }
+        })
+    }
+    fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<KvmCpu, CpuError> {
+        KvmCpu::new(self.clone(), seat, entry).map_err(CpuError)
+    }
+    fn interrupt(&self, cpu: CpuId) {
+        let message = kvm_msi {
+            // To one APIC, by its id. The architecture's own format for a message.
+            address_lo: 0xfee0_0000 | cpu.0 << 12,
+            data: x86::HOST_VECTOR.into(),
+            ..Default::default()
+        };
+        // KVM refuses with EPERM while that CPU's APIC is still off, and nobody is asleep there yet.
+        // The kernel turns it on first, and then looks once for what the host has left.
+        let sent = self.vm.signal_msi(message);
+        let early = |why: &kvm_ioctls::Error| why.errno() == libc::EPERM;
+        debug_assert!(sent.as_ref().err().is_none_or(early), "{sent:?}");
+    }
+    fn kick(&self, cpu: CpuId) {
+        self.kicks[cpu.0 as usize].send();
+    }
+}
+const _: () = assert!(MAX_CPUS < 255, "an APIC's id has eight bits in a message");
+
+impl Kvm {
+    /// # Safety
+    /// The host's memory stays mapped as long as the machine.
+    unsafe fn show(
+        &self,
+        slot: u32,
+        flags: u32,
+        at: Gpa,
+        (memory, len): (NonNull<u8>, u64),
+    ) -> io::Result<()> {
+        let region = kvm_userspace_memory_region {
+            slot,
+            flags,
+            guest_phys_addr: at.0,
+            memory_size: len,
+            userspace_addr: memory.as_ptr() as u64,
+        };
+        // SAFETY: the caller's promise.
+        Ok(unsafe { self.vm.set_user_memory_region(region) }?)
+    }
+    /// What `CPUID` says on this CPU.
+    pub(crate) fn leaves(&self, cpu: CpuId) -> Leaves {
+        let ours = self.model.leaves(cpu.0 as u8).into_iter();
+        let ours = ours.map(|leaf| kvm_cpuid_entry2 {
+            function: leaf.function,
+            index: leaf.index.unwrap_or(0),
+            flags: leaf.index.map_or(0, |_| KVM_CPUID_FLAG_SIGNIFCANT_INDEX),
+            eax: leaf.regs.eax,
+            ebx: leaf.regs.ebx,
+            ecx: leaf.regs.ecx,
+            edx: leaf.regs.edx,
+            ..Default::default()
+        });
+        // KVM offers a feature only to a guest that is shown it.
+        let name = |four: &[u8; 4]| u32::from_le_bytes(*four);
+        let kvms = [
+            kvm_cpuid_entry2 {
+                function: SIGNATURE,
+                eax: FEATURES,
+                ebx: name(b"KVMK"),
+                ecx: name(b"VMKV"),
+                edx: name(b"M\0\0\0"),
+                ..Default::default()
+            },
+            kvm_cpuid_entry2 {
+                function: FEATURES,
+                eax: self.features,
+                ..Default::default()
+            },
+        ];
+        Leaves::from_entries(&ours.chain(kvms).collect::<Vec<_>>()).expect("few enough")
+    }
+}
+
+/// How fast every CPU's counter runs. KVM answers for the machine, although `kvm-ioctls` asks only
+/// a CPU.
+fn tsc_khz(vm: &VmFd) -> Result<NonZeroU32, CreateError> {
+    // SAFETY: it takes no argument.
+    let khz = unsafe { ioctl(vm, request::GET_TSC_KHZ, null::<()>()) };
+    let khz = khz.map_err(CreateError::Host)?;
+    NonZeroU32::new(khz).ok_or(CreateError::Lacks("a TSC that keeps its rate"))
+}
+
+fn host(why: kvm_ioctls::Error) -> CreateError {
+    CreateError::Host(why.into())
+}
+/// Opening KVM or making a machine failed.
+fn refused(why: kvm_ioctls::Error) -> CreateError {
+    match why.errno() {
+        libc::ENOENT | libc::ENXIO | libc::ENODEV => CreateError::Absent,
+        libc::EACCES | libc::EPERM => CreateError::Denied,
+        libc::EMFILE | libc::ENFILE | libc::EBUSY => CreateError::Busy,
+        _ => host(why),
+    }
+}
