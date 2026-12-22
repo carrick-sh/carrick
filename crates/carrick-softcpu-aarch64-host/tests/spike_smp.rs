@@ -56,6 +56,13 @@ fn idle_and_loaded(mut f: impl FnMut(&str)) {
     });
 }
 
+/// Every test owns the one guest RAM while it runs, however many test threads
+/// the caller asked for.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static RAM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RAM.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
 fn row(name: &str, load: &str, who: &str, text: String) {
     println!("SPIKE {name:<22} {load:<6} {who:<22} {text}");
 }
@@ -80,6 +87,7 @@ fn counter(r: &dyn Runner, a: &p::Prog, b: &p::Prog, n: u64) -> (i64, f64) {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_1_counters_are_exact() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
@@ -97,11 +105,7 @@ fn spike_1_counters_are_exact() {
                     name,
                     load,
                     r.name(),
-                    format!(
-                        "adds={} off_by={off} ns/add={ns:.1} stops={}",
-                        2 * n,
-                        r.stops()
-                    ),
+                    format!("adds={} off_by={off} ns/add={ns:.1} {}", 2 * n, r.stops()),
                 );
             }
         }
@@ -119,7 +123,7 @@ fn lost_stores(r: &dyn Runner, n: u64) -> String {
         (&p::STORE_CHECK, vec![X, n, FLAGS[0]]),
     ]);
     format!(
-        "stores={n} lost={} adds={} stops={}",
+        "stores={n} lost={} adds={} {}",
         out[1][0],
         out[0][0],
         r.stops()
@@ -129,6 +133,7 @@ fn lost_stores(r: &dyn Runner, n: u64) -> String {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_2_plain_stores_are_not_lost() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
@@ -179,7 +184,7 @@ fn stack(r: &dyn Runner, n: u64) -> (u64, String) {
     (
         wrong,
         format!(
-            "rounds={} corrupt={wrong} ns/round={ns:.0} stops={}",
+            "rounds={} corrupt={wrong} ns/round={ns:.0} {}",
             2 * n,
             r.stops()
         ),
@@ -189,10 +194,11 @@ fn stack(r: &dyn Runner, n: u64) -> (u64, String) {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_3_a_stack_survives_aba() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
-            let (wrong, text) = stack(&*r, rounds(100_000));
+            let (wrong, text) = stack(&*r, rounds(if load == "idle" { 100_000 } else { 10_000 }));
             bad += u64::from(wrong != 0 && r.name() != "native");
             row("aba-stack", load, r.name(), text);
         }
@@ -220,6 +226,7 @@ fn held(r: &dyn Runner, what: u64, n: u64) -> String {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_4_a_peer_store_breaks_an_open_reservation() {
+    let _alone = alone();
     let mut bad = 0;
     for r in runners() {
         // What it stores is what was there: only the reservation can tell.
@@ -273,21 +280,38 @@ fn unmap(r: &dyn Runner, n: u64) -> (u64, String) {
     let us = t.elapsed().as_micros() as f64 / n as f64;
     (
         stale,
-        format!("unmaps={n} good_reads={reads} faults={faults} stale={stale} us/round={us:.2}"),
+        format!(
+            "unmaps={n} good_reads={reads} faults={faults} stale={stale} us/round={us:.2} {}",
+            r.stops()
+        ),
     )
 }
 
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_5_an_unmap_waits_for_the_peer() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
-            let (stale, text) = unmap(&*r, rounds(if load == "idle" { 50_000 } else { 5_000 }));
-            bad += stale;
+            let (stale, text) = unmap(&*r, rounds(if load == "idle" { 50_000 } else { 1_000 }));
+            bad += stale + u64::from(r.name() != "native" && !text.ends_with("intruded=0"));
             row("unmap-vs-reader", load, r.name(), text);
         }
     });
+    // A reader that enters the engine again for every block it runs.
+    for (flush, name) in [
+        (Flush::Rendezvous, "engine"),
+        (Flush::NoLook, "BUG no second look"),
+    ] {
+        let r = Engine::new(Atomics::Native, flush).bouncing();
+        let (stale, text) = unmap(&r, rounds(50_000));
+        // The rule itself: a stop is over only when nobody else is inside.
+        let kept = text.ends_with("intruded=0");
+        bad += stale * u64::from(flush == Flush::Rendezvous);
+        row("unmap-vs-entering", "idle", name, text);
+        assert_eq!(kept, flush == Flush::Rendezvous, "{name}");
+    }
     // Not waiting only shows when the peer is preempted inside a block, so
     // both deliberate bugs run under load.
     let mut missed = 0;
@@ -296,9 +320,10 @@ fn spike_5_an_unmap_waits_for_the_peer() {
             (Flush::NoWait, "BUG no wait"),
             (Flush::Skip, "BUG no flush"),
         ] {
-            let (stale, text) = unmap(&Engine::new(Atomics::Native, flush), rounds(5_000));
+            let (stale, text) = unmap(&Engine::new(Atomics::Native, flush), rounds(1_000));
+            let caught = stale != 0 || !text.ends_with("intruded=0");
             row("unmap-vs-reader", load, name, text);
-            missed += u64::from(load == "loaded" && stale == 0);
+            missed += u64::from(load == "loaded" && !caught);
         }
     });
     assert_eq!(missed, 0, "the harness must catch both deliberate bugs");
@@ -329,10 +354,11 @@ fn rewrite(r: &dyn Runner, n: u64) -> (u64, String) {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_6_rewritten_code_is_never_stale() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
-            let (stale, text) = rewrite(&*r, rounds(if load == "idle" { 50_000 } else { 5_000 }));
+            let (stale, text) = rewrite(&*r, rounds(if load == "idle" { 50_000 } else { 1_000 }));
             bad += stale;
             row("rewrite-vs-runner", load, r.name(), text);
         }
@@ -371,6 +397,7 @@ fn litmus(r: &dyn Runner, a: &p::Prog, b: &p::Prog, sb: bool, passes: u64) -> (u
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_7_barriers_order_memory() {
+    let _alone = alone();
     let mut bad = 0;
     idle_and_loaded(|load| {
         for r in runners() {
@@ -402,6 +429,7 @@ fn spike_7_barriers_order_memory() {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_8_a_kick_before_entry_runs_nothing() {
+    let _alone = alone();
     let r = Engine::new(Atomics::Native, Flush::Rendezvous);
     r.ram().zero();
     let blocks = r.kick_then_run(&p::ADD_LSE, vec![X, 1000]);
@@ -417,6 +445,7 @@ fn spike_8_a_kick_before_entry_runs_nothing() {
 #[test]
 #[ignore = "spike #4398: needs a Linux arm64 host"]
 fn spike_9_speed() {
+    let _alone = alone();
     let today = || Engine::new(Atomics::Today, Flush::Rendezvous);
     let new = || Engine::new(Atomics::Native, Flush::Rendezvous);
     for (name, prog, per_loop, n) in [

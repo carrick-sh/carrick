@@ -317,13 +317,18 @@ program!(
     "eret"
 );
 
-// x0 = code, x1 = version, x2 = rewrites. Retargets the branch at x0.
+// x0 = code, x1 = version (+8: calls done), x2 = rewrites. Retargets the branch
+// at x0 once the caller has finished a call since the last rewrite.
 program!(
     REWRITE,
     spk_rewrite,
     spk_rewrite_e,
     "mov x3, #1",
-    "1: and x4, x3, #63",
+    "1: ldr x7, [x1, #8]",
+    "2: ldr x8, [x1, #8]",
+    "cmp x8, x7",
+    "b.eq 2b",
+    "and x4, x3, #63",
     "lsl x5, x4, #1",
     "add x5, x5, #16",
     "movz w6, #0x1400, lsl #16",
@@ -361,6 +366,7 @@ program!(
     "cmp x11, x12",
     "cinc x14, x14, hi",
     "2: add x15, x15, #1",
+    "str x15, [x1, #8]",
     "cmp x9, x2",
     "b.lo 1b",
     "mov x0, x14",

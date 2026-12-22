@@ -137,9 +137,10 @@ pub trait Runner {
     fn ram(&self) -> &'static Ram {
         Ram::the()
     }
-    /// Times the last run stopped the other CPU.
-    fn stops(&self) -> u64 {
-        0
+    /// Times the last run stopped the other CPU, and times an entering CPU
+    /// met a stop and backed out.
+    fn stops(&self) -> String {
+        "stops=0".into()
     }
     fn one(&self, prog: &Prog, args: Args) -> Regs;
     fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2];
@@ -293,6 +294,8 @@ pub enum Flush {
     NoWait,
     /// A deliberate bug: tell nobody.
     Skip,
+    /// A deliberate bug: an entering CPU doesn't look at the gate again.
+    NoLook,
 }
 
 /// How exclusives and LSE atomics run.
@@ -310,7 +313,10 @@ pub enum Atomics {
 
 #[derive(Default)]
 struct Seat {
+    /// Announced: about to be in the engine, or in it.
     running: AtomicBool,
+    /// Past the gate.
+    inside: AtomicBool,
     control: RunControl,
 }
 
@@ -324,10 +330,16 @@ struct World {
     frames: Vec<AtomicU64>,
     table: ExclusiveGranuleTable,
     stops: AtomicU64,
+    backed_out: AtomicU64,
+    /// Stops that found another CPU past the gate. Must be 0.
+    intruded: AtomicU64,
+    look: bool,
+    /// Widen the entry and stop windows, so that they meet.
+    slow: bool,
 }
 
 impl World {
-    fn new() -> Self {
+    fn new(flush: Flush, slow: bool) -> Self {
         Self {
             gate: AtomicUsize::new(0),
             seats: Default::default(),
@@ -336,6 +348,10 @@ impl World {
             frames: (0..SIZE / PAGE).map(|_| AtomicU64::new(1)).collect(),
             table: ExclusiveGranuleTable::new(),
             stops: AtomicU64::new(0),
+            backed_out: AtomicU64::new(0),
+            intruded: AtomicU64::new(0),
+            look: flush != Flush::NoLook,
+            slow,
         }
     }
 
@@ -351,21 +367,29 @@ impl World {
         }
     }
 
+    fn dawdle(&self, spins: u64) {
+        (0..if self.slow { spins } else { 0 }).for_each(|_| std::hint::spin_loop());
+    }
+
     /// Announce, then look: a stopper either sees this CPU running and waits
     /// for it, or this CPU sees the gate and backs out.
     fn enter(&self, me: usize) {
         loop {
             Self::until(|| matches!(self.gate.load(SeqCst), g if g == 0 || g == me + 1));
+            self.dawdle(500);
             self.seats[me].running.store(true, SeqCst);
             fence(SeqCst);
-            if matches!(self.gate.load(SeqCst), g if g == 0 || g == me + 1) {
+            if !self.look || matches!(self.gate.load(SeqCst), g if g == 0 || g == me + 1) {
+                self.seats[me].inside.store(true, SeqCst);
                 return;
             }
+            self.backed_out.fetch_add(1, SeqCst);
             self.seats[me].running.store(false, SeqCst);
         }
     }
 
     fn leave(&self, me: usize) {
+        self.seats[me].inside.store(false, SeqCst);
         self.seats[me].running.store(false, SeqCst);
     }
 
@@ -709,7 +733,9 @@ impl GuestMemory for Mem<'_> {
 pub struct Engine {
     atomics: Atomics,
     flush: Flush,
-    stops: AtomicU64,
+    /// CPU 1 leaves and enters again after every block.
+    bounce: bool,
+    stops: [AtomicU64; 3],
 }
 
 /// Blocks a stopped-world window may run before the others go on and its
@@ -758,8 +784,14 @@ impl Engine {
         Self {
             atomics,
             flush,
-            stops: AtomicU64::new(0),
+            bounce: false,
+            stops: Default::default(),
         }
+    }
+
+    pub fn bouncing(mut self) -> Self {
+        self.bounce = true;
+        self
     }
 
     fn cpu(&self, world: &World, me: usize, args: &Args, first_only: bool) -> (Regs, u64) {
@@ -784,7 +816,11 @@ impl Engine {
         let mut held_for = 0;
         loop {
             world.enter(me);
-            let budget = if mem.held { 1 } else { u64::MAX / 2 };
+            let budget = if mem.held || (self.bounce && me == 1) {
+                1
+            } else {
+                u64::MAX / 2
+            };
             let report = run_controlled(
                 &mut cpu,
                 &mut monitor,
@@ -837,12 +873,17 @@ impl Engine {
                 world.frames[((frame - BASE) / PAGE) as usize].fetch_add(1, SeqCst);
                 world.code.fetch_add(1, SeqCst);
             }
+            let intruder = world.seats[1 - me].inside.load(SeqCst);
+            world.intruded.fetch_add(u64::from(intruder), SeqCst);
         };
         match self.flush {
             // An open stopped-world window already holds the gate.
             Flush::Rendezvous if mem.held => bump(mem),
-            Flush::Rendezvous => {
+            Flush::Rendezvous | Flush::NoLook => {
+                // Vary where in its cycle the stop meets the other CPU.
+                world.dawdle(world.stops.load(SeqCst) * 7919 % 2048);
                 world.stop(me);
+                world.dawdle(500);
                 bump(mem);
                 world.resume();
             }
@@ -883,7 +924,7 @@ impl Engine {
     }
 
     pub fn kick_then_run(&self, prog: &Prog, args: Args) -> u64 {
-        let world = World::new();
+        let world = World::new(self.flush, self.bounce);
         self.ram().load(CODE, prog.words());
         world.seats[0].control.kick();
         self.cpu(&world, 0, &args, true).1
@@ -895,8 +936,9 @@ impl Runner for Engine {
         "engine"
     }
 
-    fn stops(&self) -> u64 {
-        self.stops.load(SeqCst)
+    fn stops(&self) -> String {
+        let [stops, out, inside] = [0, 1, 2].map(|i| self.stops[i].load(SeqCst));
+        format!("stops={stops} backed_out={out} intruded={inside}")
     }
 
     fn one(&self, prog: &Prog, args: Args) -> Regs {
@@ -905,16 +947,19 @@ impl Runner for Engine {
             return self.today(prog, &args);
         }
         self.ram().load(CODE, prog.words());
-        self.cpu(&World::new(), 0, &args, false).0
+        self.cpu(&World::new(self.flush, self.bounce), 0, &args, false)
+            .0
     }
 
     fn pair(&self, work: [(&Prog, Args); 2]) -> [Regs; 2] {
         for (i, (prog, _)) in work.iter().enumerate() {
             self.ram().load(CODE + PAGE * i as u64, prog.words());
         }
-        let world = World::new();
+        let world = World::new(self.flush, self.bounce);
         let out = both(|i| self.cpu(&world, i, &work[i].1, false).0);
-        self.stops.store(world.stops.load(SeqCst), SeqCst);
+        self.stops[0].store(world.stops.load(SeqCst), SeqCst);
+        self.stops[1].store(world.backed_out.load(SeqCst), SeqCst);
+        self.stops[2].store(world.intruded.load(SeqCst), SeqCst);
         out
     }
 
