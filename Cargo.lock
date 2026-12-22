@@ -52,6 +52,15 @@ dependencies = [
 [[package]]
 name = "carrick-cpu-model"
 version = "0.0.0"
+
+[[package]]
+name = "carrick-elf"
+version = "0.0.0"
+dependencies = [
+ "carrick-wire",
+ "libc",
+]
+
 [[package]]
 name = "carrick-hvf"
 version = "0.0.0"
@@ -101,6 +110,7 @@ dependencies = [
 name = "carrick-machine"
 version = "0.0.0"
 dependencies = [
+ "carrick-elf",
  "carrick-wire",
  "libc",
 ]

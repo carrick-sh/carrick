@@ -1,4 +1,5 @@
 //! What each side tells the other before the first instruction runs.
+use crate::record;
 
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout here.
 pub const PROTOCOL: u32 = 1;
@@ -26,10 +27,9 @@ impl HaltCode {
     pub const FATAL: HaltCode = HaltCode(1);
 }
 
+record! {
 /// Written by the monitor into RAM before any CPU runs. Its address is each CPU's first argument,
 /// and the CPU's number is the second.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
 pub struct BootRecord {
     pub protocol: u32,
     pub bytes: u32,
@@ -53,6 +53,7 @@ pub struct BootRecord {
     pub platform: [u64; 4],
     pub seed: [u8; 32],
 }
+}
 const _: () = {
     use core::mem::offset_of;
     assert!(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
@@ -67,9 +68,8 @@ const _: () = {
     assert!(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
 };
 
+record! {
 /// An ELF note in the kernel file, with owner "carrick". The leaf writes it, the loader reads it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
 pub struct KernelNote {
     pub protocol: u32,
     /// The ELF machine number, checked again.
@@ -78,6 +78,7 @@ pub struct KernelNote {
     pub personalities: [PersonalityName; 4],
     /// What the first instruction expects to find.
     pub registers: [RegisterValue; 12],
+}
 }
 const _: () = {
     use core::mem::offset_of;
@@ -110,20 +111,22 @@ impl ElfNote {
 }
 const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
 
+record! {
 /// A register's number means something only to a leaf and to the adapters for the same CPU.
 /// Zero is an unused place.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
 pub struct RegisterValue {
     pub register: u32,
     pub _pad: u32,
     pub value: u64,
+}
 }
 
 /// What a launch asks for, and what a kernel file says it has. Up to 16 bytes, padded with zeros.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PersonalityName([u8; 16]);
+// SAFETY: single `[u8; 16]` field, no padding, any bytes are valid.
+unsafe impl crate::Record for PersonalityName {}
 impl PersonalityName {
     /// For constants: a name that doesn't fit fails to build.
     pub const fn new(name: &str) -> PersonalityName {

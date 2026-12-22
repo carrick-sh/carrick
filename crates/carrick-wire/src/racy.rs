@@ -1,4 +1,5 @@
 //! Memory that a program, another CPU or the host may be writing right now.
+use crate::Record;
 use core::{
     cell::Cell,
     marker::PhantomData,
@@ -91,6 +92,25 @@ impl<'a> Racy<'a> {
                 i += 1;
             }
         }
+    }
+    /// A copy of the record that lies `at` bytes in, however it's aligned. `None` if it doesn't fit.
+    pub fn read<T: Record>(&self, at: usize) -> Option<T> {
+        let there = self.part(at, size_of::<T>())?;
+        Some(crate::bytes::filled(|to| there.copy_to(to)))
+    }
+    /// Copies `record` into the bytes starting at `at`. `None` if it doesn't fit.
+    pub fn write<T: Record>(&self, at: usize, record: &T) -> Option<()> {
+        self.part(at, size_of::<T>())
+            .map(|there| there.copy_from(crate::bytes_of(record)))
+    }
+    /// A sub-view starting `at` bytes in for `len` bytes. `None` if out of range.
+    pub fn part(&self, at: usize, len: usize) -> Option<Racy<'a>> {
+        (at.checked_add(len)? <= self.len).then(|| Racy {
+            // SAFETY: checked `at + len <= self.len`.
+            at: unsafe { self.at.add(at) },
+            len,
+            life: PhantomData,
+        })
     }
     /// What lies `at` bytes in. `None` if it isn't aligned, or doesn't fit.
     pub fn view<T: Atomics>(&self, at: usize) -> Option<&'a T> {

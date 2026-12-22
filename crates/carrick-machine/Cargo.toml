@@ -10,5 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+carrick-elf.workspace = true
 carrick-wire.workspace = true
 libc = "0.2"

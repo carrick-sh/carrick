@@ -1,0 +1,16 @@
+[package]
+name = "carrick-elf"
+description = "Typed reader for 64-bit little-endian ELF headers, segments and notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+
+[dev-dependencies]
+libc = "0.2"

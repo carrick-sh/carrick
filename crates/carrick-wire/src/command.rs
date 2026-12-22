@@ -4,7 +4,7 @@
 //! The control thread keeps one [`NextCommand`](crate::ControlOp::NextCommand) out, with a buffer.
 //! The host answers it with a [`Command`] at the start of that buffer, and its payload right after.
 //! What became of a job goes the other way, in the `args` of a [`Report`](crate::ControlOp::Report).
-use crate::PersonalityName;
+use crate::{PersonalityName, record};
 use core::mem::offset_of;
 
 /// A program that the host started. The host picks the number, and never uses one twice. It is all
@@ -12,12 +12,16 @@ use core::mem::offset_of;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u32);
+// SAFETY: single `u32` field, no padding, any bytes are valid.
+unsafe impl crate::Record for JobId {}
 
 /// A stream that the host holds ready for a program it starts. The kernel gives it a
 /// [`StreamId`](crate::StreamId) when it opens it. 0 is none.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer(pub u32);
+// SAFETY: single `u32` field, no padding, any bytes are valid.
+unsafe impl crate::Record for Offer {}
 impl Offer {
     pub const NONE: Offer = Offer(0);
 }
@@ -34,12 +38,11 @@ pub enum Verb {
     Stop,
 }
 
+record! {
 /// The start of the buffer. Everything after `job` is for a launch, and zero otherwise. `Stop` has
 /// no job either.
 ///
 /// The host mustn't send what doesn't fit into the buffer: it tells the embedder instead.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
 pub struct Command {
     /// A [`Verb`].
     pub verb: u32,
@@ -50,6 +53,7 @@ pub struct Command {
     pub stdio: [Offer; 3],
     /// How many bytes follow. Only the personality reads them.
     pub payload: u32,
+}
 }
 const _: () = {
     assert!(size_of::<Command>() == 40);
