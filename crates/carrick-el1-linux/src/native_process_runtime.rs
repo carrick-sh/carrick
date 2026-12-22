@@ -13261,8 +13261,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait_status: LinuxWaitStatus,
         child_pid: u32,
     ) -> Result<(), NativeFailure> {
-        let mut wakes = PendingSignalWakes::default();
-        let (autoreaped_receipt, notified) = {
+        let (channels, autoreaped_receipt, notified) = {
             let mut graph = self.runtime.graph.lock();
             // Keep readiness and current-parent selection in one graph
             // projection: an adopter parked on this pending receipt owns
@@ -13284,7 +13283,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .vfork_loans
                 .end(self.key, vfork_loans::LoanEnd::Return)
                 .map(|verdict| verdict.loan().lender());
-            let channels = &mut wakes.wake_channels;
+            let mut channels = Vec::new();
             for key in [parent, adopter, vfork_parent].into_iter().flatten() {
                 if let Some(channel) = graph
                     .owner
@@ -13299,10 +13298,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let autoreaped_receipt = graph.owner.publish_exit_retirement(retirement);
             // Hold a delivery failure until the guard is released: automatic
             // removal custody is disposed outside graph custody on every path.
-            let notified = target.map_or(Ok(()), |target| {
+            let notified = target.map_or(Ok(None), |target| {
                 let notification = target.prepare();
                 let Some(signal) = notification.signal else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let signal = carrick_signal_core::policy::Signal::from_number(signal.raw())
                     .ok_or(NativeFailure::Invalid)?;
@@ -13328,6 +13327,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     code,
                     status,
                 );
+                let mut wakes = PendingSignalWakes {
+                    wake_channels: core::mem::take(&mut channels),
+                    ..Default::default()
+                };
                 signal_parent_of_child(
                     &graph,
                     notification.parent,
@@ -13336,11 +13339,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     info,
                     &mut wakes,
                 )
+                .map(|()| Some(wakes))
             });
-            (autoreaped_receipt, notified)
+            (channels, autoreaped_receipt, notified)
         };
-        notified?;
-        self.publish_signal_wakes(wakes)?;
+        match notified? {
+            // They carry the channels too.
+            Some(wakes) => self.publish_signal_wakes(wakes)?,
+            None => {
+                for channel in channels {
+                    self.publish_channel(&channel)?;
+                }
+            }
+        }
         drop(autoreaped_receipt);
         Ok(())
     }
