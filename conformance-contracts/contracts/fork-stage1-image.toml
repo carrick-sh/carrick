@@ -16,8 +16,9 @@
 # Semantics, bindings and budgets are unchanged.
 # #3415: the placeholder tag also marks a private anonymous page no store
 # has reached. It used to be inherited as an absent word the child could not
-# serve, so its first touch died with SIGSEGV. A private page written and then made PROT_NONE stays untagged
-# and inherited, as before; answering its child zeros was red in
+# serve, so its first touch died with SIGSEGV. A private page written and
+# then made PROT_NONE stays untagged and inherited, as before; answering its
+# child zeros was red in
 # arm_fork_child_inherits_absent_leaves_by_their_evidence. A host store into
 # a page whose last mapping ended, or that was discarded, left the leaf
 # retired, which a child does not inherit either: red in
