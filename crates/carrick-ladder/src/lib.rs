@@ -1,9 +1,21 @@
-//! The test runner, and what tests need: a CPU made of host threads, and a second personality.
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+//! The test runner, and what tests need: a CPU made of host threads, a real CPU without a kernel, and
+//! a second personality.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(
+    not(target_os = "none"),
+    expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")
+)]
 
+#[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+pub mod kernels;
+#[cfg(not(target_os = "none"))]
 pub mod native;
+#[cfg(target_os = "none")]
+pub mod one_each;
+#[cfg(not(target_os = "none"))]
 pub mod programs;
+#[cfg(not(target_os = "none"))]
 pub mod toy;
 
 /// The least that a pool can hold, for tests.
@@ -42,7 +54,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
-    ///     a.with(at, |_, at| b.wait(at, me, Instant(1), Until::default()).is_ok());
+    ///     a.with(at, |_, at| b.wait(at, me, Ticks(1), Until::default()).is_ok());
     /// }
     /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
     /// ```
@@ -52,7 +64,7 @@ pub mod must_not_compile {
     /// use carrick_sync::*;
     /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     a.with(at, |_, at| ());
-    ///     b.wait(at, me, Instant(1), Until::default()).is_ok();
+    ///     b.wait(at, me, Ticks(1), Until::default()).is_ok();
     /// }
     /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
     /// ```
@@ -128,7 +140,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
     /// use carrick_sync::*;
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Refusal> {
-    ///     Ok(gate.wait(at, me, Instant(1), Until::default())?)
+    ///     Ok(gate.wait(at, me, Ticks(1), Until::default())?)
     /// }
     /// ```
     /// Only as itself:
@@ -136,7 +148,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
     /// use carrick_sync::*;
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Ended> {
-    ///     Ok(gate.wait(at, me, Instant(1), Until::default())?)
+    ///     Ok(gate.wait(at, me, Ticks(1), Until::default())?)
     /// }
     /// ```
     pub mod ended_into_an_error_code {}
@@ -204,7 +216,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
-    ///     layout.read(at, me, |_, at| gate.wait(at, me, Instant(1), Until::default()).is_ok());
+    ///     layout.read(at, me, |_, at| gate.wait(at, me, Ticks(1), Until::default()).is_ok());
     /// }
     /// ```
     /// It may wait for something prompt, such as another lock of this kind:
@@ -222,7 +234,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
-    ///     gate.wait(at, me, Instant(1), Until::default()).is_ok();
+    ///     gate.wait(at, me, Ticks(1), Until::default()).is_ok();
     /// }
     /// ```
     /// It may look:
@@ -230,7 +242,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>) {
-    ///     gate.try_now(at, &Instant(1)).is_some();
+    ///     gate.try_now(at, &Ticks(1)).is_some();
     /// }
     /// let _: fn(&_, &mut At<Drain>) = f;
     /// ```
@@ -243,7 +255,7 @@ pub mod must_not_compile {
     /// use carrick_sync::*;
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
-    ///     gate.wait(&mut cx.at, &cx.me, Instant(1), Until::default()).is_ok();
+    ///     gate.wait(&mut cx.at, &cx.me, Ticks(1), Until::default()).is_ok();
     ///     cpu.host.ring();
     /// }
     /// ```
@@ -255,7 +267,7 @@ pub mod must_not_compile {
     /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
     ///     cpu.host.ring();
-    ///     gate.wait(&mut cx.at, &cx.me, Instant(1), Until::default()).is_ok();
+    ///     gate.wait(&mut cx.at, &cx.me, Ticks(1), Until::default()).is_ok();
     /// }
     /// let _: fn(&_, &mut Cx<Fake>) = f;
     /// ```
@@ -456,7 +468,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<HeapL>) {
-    ///     Fake::clock().tick(at, Instant(1));
+    ///     Fake::clock().tick(at, Ticks(1));
     /// }
     /// let _: fn(&mut At<HeapL>) = f;
     /// ```
@@ -468,7 +480,7 @@ pub mod must_not_compile {
     /// fn f(at: &mut At<SignalsL>, process: &Process<Fake>, loan: Loan<Fake>) {
     ///     process.end(at, carrick_wire::How::Killed);
     ///     loan.release(at);
-    ///     Fake::clock().tick(at, Instant(1));
+    ///     Fake::clock().tick(at, Ticks(1));
     /// }
     /// let _: fn(&mut At<SignalsL>, &_, _) = f;
     /// ```

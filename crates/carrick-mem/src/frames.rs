@@ -1,9 +1,31 @@
 //! Frames of RAM, and who counts them.
-use crate::{MemObject, Pool, Space, Stacks, Sys};
-use carrick_arch::Frame;
-use carrick_sync::{At, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{BootRecord, StartError};
-use core::marker::PhantomData;
+#![expect(
+    clippy::disallowed_types,
+    reason = "whoever drops a count releases, and the last one acquires"
+)]
+use crate::{
+    MemObject, Pool, Space, Stacks, Sys,
+    free_list::{FreeList, check_poison, poison},
+    heap::{Heap, Room},
+};
+use carrick_arch::{Arch, Frame, PAGE};
+use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
+use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, low_byte, must};
+use core::{
+    alloc::Layout,
+    array,
+    cell::Cell,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    ops::Range,
+    ptr::NonNull,
+    slice,
+    sync::atomic::{
+        AtomicU32,
+        Ordering::{Acquire, Relaxed, Release},
+        fence,
+    },
+};
 
 /// Memory ran out. Always possible, and never fatal by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,16 +40,28 @@ impl From<NoMemory> for StartError {
 pub struct Memory<S: Sys> {
     pub frames: Frames<S>,
     pub stacks: Stacks<S>,
+    pub(crate) heap: Heap<S>,
+    #[expect(dead_code, reason = "`Space::new` isn't written yet")]
     pub(crate) spaces: Pool<Space<S>>,
+    #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
 }
 impl<S: Sys> Memory<S> {
+    /// Takes the start of `free` for its own table: 4 bytes for each frame.
+    ///
     /// # Safety
-    /// Called once in the life of the machine. Everything from the record's `free_base` to the end
-    /// of RAM is unused. The result goes where [`Sys::memory`] finds it before it is used, and never
-    /// moves again.
-    pub unsafe fn new(record: &'static BootRecord) -> Memory<S> {
-        todo!()
+    /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
+    /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
+    /// never moves again.
+    pub unsafe fn new(free: Range<Gpa>) -> Memory<S> {
+        Memory {
+            // SAFETY: the caller's.
+            frames: unsafe { Frames::new(free) },
+            stacks: Stacks::new(),
+            heap: Heap::new(),
+            spaces: Pool::new::<S>(),
+            objects: Pool::new::<S>(),
+        }
     }
     /// For what lives as long as the machine, such as a personality. It is never freed, and no test
     /// counts it as a leak.
@@ -36,31 +70,306 @@ impl<S: Sys> Memory<S> {
         at: &mut At<'_, H>,
         v: T,
     ) -> Result<&'static T, NoMemory> {
-        todo!()
+        let place = ManuallyDrop::new(Room::<S>::new(at, Layout::new::<T>())?).at();
+        let place = place.cast::<T>();
+        // SAFETY: new memory of the right size, which nobody ever gives back.
+        unsafe {
+            place.write(v);
+            Ok(place.as_ref())
+        }
+    }
+    /// The same for what is too big for a stack, up to 2 MiB. It starts as zeros.
+    pub fn keep_zeroed<T: Atomics + 'static, H: MaySleep>(
+        &'static self,
+        at: &mut At<'_, H>,
+        n: usize,
+    ) -> Result<&'static [T], NoMemory> {
+        let what = Layout::array::<T>(n).map_err(|_| NoMemory)?;
+        let place = ManuallyDrop::new(Room::<S>::new(at, what)?).at();
+        // SAFETY: as above. Whatever bytes an `Atomics` has are a value, and so are zeros.
+        unsafe {
+            place.write_bytes(0, what.size());
+            Ok(slice::from_raw_parts(place.cast().as_ptr(), n))
+        }
     }
 }
 
-pub struct Frames<S: Sys> {
-    free: Locked<FreeFrames, HeapL, S>,
+/// A run is at most 2 MiB.
+const LARGEST: u8 = 9;
+/// What the table says about a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Now {
+    /// Nobody has had it yet, or it isn't the first frame of its run. The word is 0.
+    Nothing,
+    /// A free run of 2ⁿ frames starts here.
+    Free(u8),
+    /// Out, and so many share it. A run that is out counts as one.
+    Out(u32),
 }
-impl<S: Sys> Frames<S> {
-    /// Already zeroed. Handed out densely, so that the host can back them with large pages.
-    pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
-        todo!()
+impl Now {
+    const FREE: u32 = 1 << 31;
+    const fn read(word: u32) -> Now {
+        match word {
+            0 => Now::Nothing,
+            n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
+            n => Now::Out(n),
+        }
+    }
+    const fn word(self) -> u32 {
+        match self {
+            Now::Nothing => 0,
+            Now::Free(n) => Now::FREE | n as u32,
+            Now::Out(n) => n,
+        }
     }
 }
+
+/// Only the table says whether a frame is free. What is written in a frame may be a program's.
+pub struct Frames<S: Sys> {
+    free: Locked<FreeFrames, HeapL, S>,
+    /// One word for each frame, from `first` on.
+    table: &'static [AtomicU32],
+    first: Frame,
+}
 struct FreeFrames {
-    untouched: Frame,
+    /// Runs of 2ⁿ neighbours, each aligned to its own size.
+    runs: [FreeList; LARGEST as usize + 1],
+    /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
+    untouched: u64,
+    end: u64,
 }
 impl Law for FreeFrames {
     /// Nothing waits for this lock's state.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+impl FreeFrames {
+    fn runs(&mut self, n: u8) -> &mut FreeList {
+        must(self.runs.get_mut(usize::from(n)), "no run is that long")
+    }
+}
+impl<S: Sys> Frames<S> {
+    /// # Safety
+    /// As for [`Memory::new`].
+    unsafe fn new(free: Range<Gpa>) -> Frames<S> {
+        const PAGE64: u64 = PAGE as u64;
+        let whole = free.start.0.is_multiple_of(PAGE64) && free.end.0.is_multiple_of(PAGE64);
+        check(whole, "free memory isn't whole frames");
+        let (start, end) = (free.start.0 / PAGE64, free.end.0 / PAGE64);
+        // A frame of the table has room for 1,024 others.
+        let words = PAGE64 / 4;
+        let first = start + end.saturating_sub(start).div_ceil(1 + words);
+        let count = index(end.saturating_sub(first));
+        let table = S::A::window(Frame(start)).cast::<AtomicU32>();
+        Frames {
+            free: Locked::new(FreeFrames {
+                runs: array::from_fn(|_| FreeList::new()),
+                untouched: first,
+                end,
+            }),
+            // SAFETY: these frames are nobody else's, and zero is a word.
+            table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
+            first: Frame(first),
+        }
+    }
+    /// Already zeroed. Handed out densely, so that the host can back them with large pages.
+    pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
+        let frame = self.take_run(at, 0)?.into_first();
+        S::count(Count::FrameOut);
+        Ok(Counted {
+            frame,
+            from: PhantomData,
+        })
+    }
+    /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
+    /// side by side.
+    pub(crate) fn take_run<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        n: u8,
+    ) -> Result<Run<S>, NoMemory> {
+        if n > LARGEST {
+            return Err(NoMemory);
+        }
+        let found = self.free.with(at, |free, _| self.find(free, n));
+        let (first, used) = found.ok_or(NoMemory)?;
+        let run = Run {
+            first,
+            n,
+            from: PhantomData,
+        };
+        if used {
+            let place = S::A::window(first);
+            // SAFETY: it was free, and now it's ours.
+            unsafe {
+                check_poison(place, run.bytes());
+                place.write_bytes(0, run.bytes())
+            }
+        }
+        Ok(run)
+    }
+    /// The run is out from now on. True if somebody may have had it before.
+    fn find(&self, free: &mut FreeFrames, n: u8) -> Option<(Frame, bool)> {
+        let size = 1 << n;
+        loop {
+            let longer = |m| free.runs(m).pop().map(|run| (run, m));
+            if let Some((run, mut m)) = (n..=LARGEST).find_map(longer) {
+                let first = self.frame_at(run);
+                while m > n {
+                    m -= 1;
+                    self.link(free, Frame(first.0 + (1 << m)), m);
+                }
+                self.set(first, Now::Out(1));
+                return Some((first, true));
+            }
+            let first = free.untouched.next_multiple_of(size);
+            let fits = first + size <= free.end;
+            // Those before it are free. If it doesn't fit, all the rest is, and there may be a run that
+            // is partly in the lists already.
+            let until = if fits { first } else { free.end };
+            if !fits && free.untouched == free.end {
+                return None;
+            }
+            while free.untouched < until {
+                let frame = Frame(free.untouched);
+                free.untouched += 1;
+                // SAFETY: nobody has had it.
+                unsafe { poison(S::A::window(frame), PAGE) };
+                self.give(free, frame, 0);
+            }
+            if fits {
+                free.untouched = first + size;
+                self.set(Frame(first), Now::Out(1));
+                return Some((Frame(first), false));
+            }
+        }
+    }
+    /// Joins the run to its other half, as long as that is free too. Then it is free.
+    fn give(&self, free: &mut FreeFrames, mut first: Frame, mut n: u8) {
+        while n < LARGEST {
+            let other = Frame(first.0 ^ 1 << n);
+            if self.now(other) != Some(Now::Free(n)) {
+                break;
+            }
+            // SAFETY: the table says that it's on this list.
+            unsafe { free.runs(n).unlink(S::A::window(other)) };
+            self.set(other, Now::Nothing);
+            first = first.min(other);
+            n += 1;
+        }
+        self.link(free, first, n)
+    }
+    fn link(&self, free: &mut FreeFrames, first: Frame, n: u8) {
+        self.set(first, Now::Free(n));
+        // SAFETY: a frame has room for a link, and nobody has this one.
+        unsafe { free.runs(n).push(S::A::window(first)) }
+    }
+    /// All of RAM is in one window, so a place in it says which frame it is.
+    fn frame_at(&self, place: NonNull<u8>) -> Frame {
+        let from = S::A::window(self.first).addr().get();
+        Frame(self.first.0 + ((place.addr().get() - from) / PAGE) as u64)
+    }
+    fn word(&self, frame: Frame) -> Option<&'static AtomicU32> {
+        self.table.get(index(frame.0.checked_sub(self.first.0)?))
+    }
+    /// `None` if it isn't one of ours.
+    fn now(&self, frame: Frame) -> Option<Now> {
+        Some(Now::read(self.word(frame)?.load(Relaxed)))
+    }
+    fn set(&self, frame: Frame, now: Now) {
+        self.count_of(frame).store(now.word(), Relaxed)
+    }
+    fn count_of(&self, frame: Frame) -> &'static AtomicU32 {
+        must(self.word(frame), "this frame isn't ours to count")
+    }
+    /// One less has it. True if that was the last one.
+    fn let_go(&self, frame: Frame) -> bool {
+        let old = self.count_of(frame).fetch_sub(1, Release);
+        check(
+            matches!(Now::read(old), Now::Out(_)),
+            "PAGE: a frame came back that wasn't out",
+        );
+        if old == 1 {
+            fence(Acquire);
+        }
+        old == 1
+    }
+}
+
+/// 2ⁿ neighbouring frames with one owner. Dropped, it goes back at the next drain point.
+pub(crate) struct Run<S: Sys> {
+    first: Frame,
+    n: u8,
+    from: PhantomData<fn() -> S>,
+}
+impl<S: Sys> Run<S> {
+    pub(crate) fn first(&self) -> Frame {
+        self.first
+    }
+    pub(crate) fn frames(&self) -> usize {
+        1 << self.n
+    }
+    fn bytes(&self) -> usize {
+        self.frames() * PAGE
+    }
+    /// Its owner keeps the frames from now on.
+    pub(crate) fn into_first(self) -> Frame {
+        ManuallyDrop::new(self).first
+    }
+    /// # Safety
+    /// `first` came from `into_first` of a single frame, and nobody else uses it.
+    pub(crate) unsafe fn from_first(first: Frame) -> Run<S> {
+        Run {
+            first,
+            n: 0,
+            from: PhantomData,
+        }
+    }
+}
+impl<S: Sys> Drop for Run<S> {
+    fn drop(&mut self) {
+        let last = S::memory().frames.let_go(self.first);
+        check(last, "PAGE: a run has one owner");
+        // SAFETY: that was it.
+        unsafe { bury::<S>(self.first, self.n) }
+    }
+}
+
+/// Takes no token, because `Drop` has none. The run goes back at this CPU's next drain point.
+///
+/// # Safety
+/// Nobody uses the run any more: the last count has gone, and with it every page-table entry (PAGE).
+unsafe fn bury<S: Sys>(first: Frame, n: u8) {
+    /// What a dead run says about itself, in its own first bytes.
+    #[repr(C)]
+    struct Dead {
+        errand: Errand,
+        first: Frame,
+        n: u8,
+    }
+    unsafe fn give_back<S: Sys>(dead: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: it was written below, and an errand runs once.
+        let Dead { first, n, .. } = unsafe { dead.cast::<Dead>().read() };
+        // SAFETY: nobody uses the run.
+        unsafe { poison(dead.cast(), PAGE << n) };
+        let frames = &S::memory().frames;
+        frames.free.with(at, |free, _| frames.give(free, first, n))
+    }
+    let errand = Errand {
+        next: Cell::new(None),
+        run: give_back::<S>,
+    };
+    let dead = S::A::window(first).cast::<Dead>();
+    // SAFETY: the caller's. A frame is aligned, and large enough. `push` doesn't sleep.
+    unsafe {
+        dead.write(Dead { errand, first, n });
+        S::drain_list(|list| list.push(dead.cast()))
+    }
+}
 
 /// One count on a frame of RAM. The last one gives the frame back at the next drain point.
 pub struct Counted<S: Sys> {
     frame: Frame,
-    from: PhantomData<&'static Memory<S>>,
+    from: PhantomData<fn() -> S>,
 }
 impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
@@ -69,12 +378,25 @@ impl<S: Sys> Counted<S> {
 }
 impl<S: Sys> Clone for Counted<S> {
     fn clone(&self) -> Self {
-        todo!()
+        let count = S::memory().frames.count_of(self.frame);
+        let old = Now::read(count.fetch_add(1, Relaxed));
+        check(
+            matches!(old, Now::Out(n) if n < Now::FREE - 1),
+            "PAGE: a frame's count is wrong",
+        );
+        Counted {
+            frame: self.frame,
+            from: PhantomData,
+        }
     }
 }
 impl<S: Sys> Drop for Counted<S> {
     fn drop(&mut self) {
-        todo!()
+        if S::memory().frames.let_go(self.frame) {
+            S::count(Count::FrameBack);
+            // SAFETY: that was the last count.
+            unsafe { bury::<S>(self.frame, 0) }
+        }
     }
 }
 

@@ -1,0 +1,106 @@
+//! `carrick-mem` on this machine's real CPUs: `kernel/memory.rs` says what each test does.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use carrick_bare::{End, passes_of, run_of};
+#[cfg(target_os = "macos")]
+use carrick_hvf::Hvf as Machine;
+#[cfg(target_os = "linux")]
+use carrick_kvm::{Kvm as Machine, KvmOptions};
+use carrick_ladder::kernels::MEMORY;
+use carrick_machine::{Backend, HaltCode};
+use std::{
+    fs,
+    process::Command,
+    sync::{LazyLock, Mutex, PoisonError},
+};
+
+/// It is built here, as the ladder's own kernel files are: as fast as the product, and with every
+/// check on.
+static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let target = if cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-none"
+    } else {
+        "aarch64-unknown-none-softfloat"
+    };
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--profile=checked",
+            "--message-format=json",
+        ])
+        .args(["-p=carrick-ladder", "--bin=memory", "--target", target])
+        // Read now, not at build time: a shared target directory may hold another checkout's test.
+        .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"))
+        .output()
+        .expect("run cargo");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{why}");
+    let text = String::from_utf8(out.stdout).expect("JSON is text");
+    let file = text.lines().find_map(|line| {
+        let said: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
+        Some(said["executable"].as_str()?.to_owned())
+    });
+    fs::read(file.expect("cargo says where it is")).expect("read it")
+});
+
+#[cfg(target_os = "linux")]
+fn options() -> <Machine as Backend>::Options {
+    KvmOptions {
+        kick_signal: libc::SIGUSR1,
+    }
+}
+#[cfg(target_os = "macos")]
+fn options() -> <Machine as Backend>::Options {}
+
+/// One machine at a time: a Mac has one for each process, and each test wants its CPUs to itself.
+fn alone<R>(f: impl FnOnce() -> R) -> R {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _guard = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    f()
+}
+fn passes(test: &str, rounds: u32) -> End {
+    let end = alone(|| passes_of::<Machine>(MEMORY, &KERNEL, options(), test, 2, rounds));
+    println!("{test}: {end}");
+    end
+}
+
+#[test]
+fn freed_frames_are_never_read() {
+    passes("freed_frames_are_never_read", 20_000);
+}
+#[test]
+fn control_written_after_it_was_freed() {
+    let test = "control_written_after_it_was_freed";
+    let end = alone(|| run_of::<Machine>(MEMORY, &KERNEL, options(), test, 1, 1));
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    let [crash] = &end.crashes[..] else {
+        panic!("one CPU stops: {end}")
+    };
+    assert!(
+        crash
+            .why
+            .contains("wrote to memory after it was given back"),
+        "{end}"
+    );
+}
+#[test]
+fn stacks_are_reused() {
+    passes("stacks_are_reused", 5_000);
+}
+#[test]
+fn neighbouring_frames_or_no_memory() {
+    let end = passes("neighbouring_frames_or_no_memory", 1_000);
+    let [_, _, refused, long, single, ..] = end.out;
+    println!("{refused} refused; then {long} of 2 MiB, or {single} single frames");
+}
+#[test]
+fn the_last_ref_ends_at_a_drain_point() {
+    passes("the_last_ref_ends_at_a_drain_point", 5_000);
+}
+#[test]
+fn collections_keep_what_they_hold() {
+    passes("collections_keep_what_they_hold", 20);
+}
