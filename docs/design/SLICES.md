@@ -70,7 +70,7 @@ crates/carrick-ladder/src/   lib fake_cpu toy        tests/ layers.rs interface.
 
    `carrick-kernel` implements it for the real machine, and `carrick-ladder` for the fake one.
 2. *Lock levels.* `Top` 0, `PositionL` 8, `NameL` 10, `SizeL` 12, `LayoutL` 20, `Drain` 25, `FamilyL` 30, `SignalsL` 40, `MembersL` 50, `ObjectL` 60, `FrontL` 70, `PagesL` 75, `TablesL` 80, `TimerL` 85, `CpuL` 90, `HeapL` 95. The first four are `MayWaitForever`. They and `LayoutL` are `MaySleep`. Those after `Drain` are `Spin`, and only they can be a spinlock's. `carrick-sync` keeps one more for itself, `NodeL` 100, for a waiting object's own result.
-3. *Releases.* `fn release<H: Level>(self, at: &mut At<H>)` on `Shootdown`, `OldSpace` and `Loan`. Locks are closures.
+3. *Releases.* `fn release<H: Level>(self, at: &mut At<H>)` on `OldSpace` and `Loan`, and `fn release<H: MaySleep>(self, at: &mut At<H>)` on `Shootdown`. Locks are closures.
 4. *Trait objects.* Stable Rust won't turn our `Ref<T>` into `Ref<dyn Trait>`, so a small macro does it.
 5. *Records.* `record.rs` holds `Event`, `Entry`, `TraceRing` and `CrashRecord` (D4.1). `Event` is `repr(u32)` and starts at 1.
 6. *Stacks.* `Arch::STACKS`, `Arch::map_stack`, and `Stacks` in `carrick-mem` (D4.3, D4.5). `KernelStack::PAGES` is 4. Its field is private and its `new` is `unsafe`, because `prepare_stack` is safe and a forged stack would corrupt memory.
@@ -205,7 +205,7 @@ Every row has a `control_` twin that breaks it on purpose and must fail.
 - **A gate that goes away.** The review of 0.1 found two ways to use freed memory: a gate dropped after the grant but before `granted`, and a gate moved with a node in it. One lock in the node decides between `granted` and `withdraw`, and nothing follows a node back to its gate.
 - **Queueing after the lock opens.** Hand the result over inside the lock, and queue the threads once the *outermost* spinlock has opened. `with` knows from `H` whether it is the outermost.
 - **Trying before queueing,** in `Mutex` and `RwMutex`: a few microseconds, only while nothing else is ready on this CPU, and only taking a lock that nobody is queued for. Spinning after joining the queue was worse.
-- **One clock for each CPU.** `Current` holds one clock for the thread's whole life today, but a thread moves. Let a wait ask the `Platform` for this CPU's clock.
+- **One clock for each CPU.** The prototype's `Current` held one clock for the thread's whole life, but a thread moves. A wait asks the `Platform` for this CPU's clock (done in 0.1).
 - **One lock underneath.** Taking a spinlock when `H` is already a spinlock level locks nothing. Keep the many-lock version under test.
 - `post` wakes the CPU itself. The spike returns `Posted::Awake`, which a caller can ignore.
 - The FIFO mutex and read-write mutex, as closures.

@@ -28,3 +28,11 @@ carrick-wire = { path = "crates/carrick-wire" }
 todo = "warn"
 # `clippy.toml` lists the types. The crates that may not use them warn on it.
 disallowed_types = "allow"
+
+# The model of `carrick-sync` runs for minutes, so its tests are worth optimising.
+[profile.dev.package.loom]
+opt-level = 3
+[profile.dev.package.generator]
+opt-level = 3
+[profile.dev.package.carrick-sync]
+opt-level = 3

@@ -470,5 +470,20 @@ pub mod must_not_compile {
     /// }
     /// let _: fn(&mut At<SignalsL>, &_, _) = f;
     /// ```
+    /// `Thread::post` builds under any level, including `HeapL` (with no spinlock held it queues
+    /// the thread under the run queue's lock; under a spinlock, queueing waits until it opens):
+    /// ```
+    /// use carrick_kernel::Thread;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f<H: Level>(at: &mut At<H>, thread: &Thread<Fake>, bit: Alert) {
+    ///     thread.post(at, bit)
+    /// }
+    /// fn g(at: &mut At<HeapL>, thread: &Thread<Fake>, bit: Alert) {
+    ///     thread.post(at, bit)
+    /// }
+    /// let _: fn(&mut At<HeapL>, &_, Alert) = f::<HeapL>;
+    /// let _: fn(&mut At<HeapL>, &_, Alert) = g;
+    /// ```
     pub mod a_lock_inside_a_call {}
 }
