@@ -548,6 +548,16 @@ impl SoftForkStock {
         state.owner.with_live_child_sources(owner, root, f)
     }
 
+    /// Run `edit` on the host byte sources of the live address space `owner`
+    /// names ([`carrick_hal::fork_stock::ForkStock::with_live_sources`]).
+    pub(super) fn with_live_sources(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        edit: &mut dyn FnMut(&mut carrick_hal::fork_stock::ForkHostBackingCustody),
+    ) -> Option<()> {
+        self.lock().owner.with_live_sources(owner, edit)
+    }
+
     /// Register the root process's fork-seed handler for op 14
     /// (`GRANT_OP_ROOT_FORK_SEED`), bound to its exact `ExecCapabilityId`.
     pub(crate) fn install_root_fork_seed(
