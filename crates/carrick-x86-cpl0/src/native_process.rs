@@ -404,6 +404,12 @@ impl X86ExecMachine for ServiceExecMachine {
             carrick_x86_carrier::native_execution::source(self.slot),
         )
     }
+    fn install_context(&self, address: Mm) -> bool {
+        use carrick_guest_arch::MmuBackend;
+        carrick_el1::isa::x86::X86Backend
+            .install_context(address)
+            .is_ok()
+    }
     fn admit_context(&self, address: Mm) -> bool {
         anonymous::admit_context(address)
     }

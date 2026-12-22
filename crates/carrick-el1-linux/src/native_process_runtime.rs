@@ -11884,7 +11884,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .resume_owned_checkpoint()
             .and_then(|resumed| self.finish_host_resume(resumed, host_owned, checkpoint));
         self.exit_venue = previous_venue;
-        result
+        // Whatever ended the run root inside this resume, its status leaves
+        // here: the scheduler reads it nowhere else, and a run whose status is
+        // lost has no thread left and never ends (#4358).
+        match result {
+            Ok(NativeResume::Left(None)) => Ok(NativeResume::Left(self.take_root_exit())),
+            result => result,
+        }
     }
 
     // Physical reply application has returned before final signal/service
@@ -12153,7 +12159,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 if self.take_handoff_receipt().is_none() {
                     return Ok(NativeResume::Invalid);
                 }
-                Ok(NativeResume::Left(self.take_root_exit()))
+                Ok(NativeResume::Left(None))
             }
             Some(_) => Ok(NativeResume::Invalid),
         }

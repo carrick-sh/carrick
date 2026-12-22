@@ -48,6 +48,8 @@ pub(crate) trait X86ExecMachine {
     /// CR3 onto the carrier's maintenance root, so no process root is live
     /// while the slot's occupancy changes. False: the carrier has none.
     fn park_on_maintenance_root(&self) -> bool;
+    /// CR3 and this CPU's live context onto the successor's root.
+    fn install_context(&self, address: Mm) -> bool;
     /// The live-context census a first syscall capture authenticates against.
     fn admit_context(&self, address: Mm) -> bool;
     fn retire_context(&self, address: Mm) -> bool;
@@ -211,7 +213,9 @@ where
     /// Move the executing slot from the predecessor's space to the adopted
     /// successor's. The consuming adoption was the point of no return, so a
     /// refusal here is terminal (`Quarantined`). CR3 stays on the maintenance
-    /// root across the switch; the settling crossing loads the successor's.
+    /// root across the switch, where the settling crossing must run, and names
+    /// the successor's root when this returns: the graph already does, so an
+    /// exit right after the commit retires the space its CPU is on (#4358).
     pub(crate) fn finish(
         &self,
         predecessor: carrick_el1_linux::native_process_runtime::NativeExecPredecessor,
@@ -278,7 +282,11 @@ where
             &mut MachineSpaceRetired(&self.machine),
         );
         self.machine
-            .cross_settle(predecessor_mm, successor_mm, effects)
+            .cross_settle(predecessor_mm, successor_mm, effects)?;
+        if !self.machine.install_context(successor) {
+            return Err(NativeProcessError::Quarantined);
+        }
+        Ok(())
     }
 }
 
@@ -394,6 +402,10 @@ mod tests {
         fn park_on_maintenance_root(&self) -> bool {
             self.parked.set(self.parked.get() + 1);
             self.live.set(None);
+            true
+        }
+        fn install_context(&self, address: Mm) -> bool {
+            self.live.set(Some(address.root));
             true
         }
         fn admit_context(&self, address: Mm) -> bool {
