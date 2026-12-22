@@ -181,7 +181,7 @@ fn idle_never_misses_a_wake() {
 #[test]
 fn flush_never_late() {
     for cpus in [2, 4] {
-        run("flush_never_late", cpus, 500);
+        run("flush_never_late", cpus, 20_000);
     }
 }
 
