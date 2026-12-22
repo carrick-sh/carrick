@@ -1,0 +1,16 @@
+[package]
+name = "carrick-linux-abi"
+description = "Linux's numbers and exit status"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+
+[dev-dependencies]
+libc = "0.2"

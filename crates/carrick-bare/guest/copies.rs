@@ -65,6 +65,10 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
                 } else {
                     A::copy_user(mine, theirs, len)
                 };
+                assert!(
+                    programs::kernel_is_kept_out(),
+                    "kernel flags dirty after copy_user"
+                );
                 let what = (round, into_program, at, len, skip);
                 assert_eq!(left, len - fits, "{what:x?}");
                 let first = at.wrapping_sub(START) as usize;
@@ -101,6 +105,10 @@ fn words(cx: &mut Cx) {
     let swap = |at, old, new| A::user_u32(user(at), UserOp::CompareAndSwap { old, new });
     let at = START + 4 * cx.chance.below(2 * PAGE as u64 / 4);
     let was = load(at).unwrap();
+    assert!(
+        programs::kernel_is_kept_out(),
+        "kernel flags dirty after user_u32 load"
+    );
     assert_eq!(swap(at, was, old), Ok(was));
     assert!(
         programs::kernel_is_kept_out(),
@@ -116,10 +124,18 @@ fn words(cx: &mut Cx) {
         "PAN off after non-matching swap"
     );
     assert_eq!(load(at), Ok(old));
+    assert!(
+        programs::kernel_is_kept_out(),
+        "kernel flags dirty after second user_u32 load"
+    );
     assert!(load(END - 4).is_ok());
     assert_eq!(swap(END - 4, old, new), Err(Refused));
     for hole in [START - 4, END] {
         assert_eq!(load(hole), Err(Refused));
+        assert!(
+            programs::kernel_is_kept_out(),
+            "kernel flags dirty after refused user_u32 load"
+        );
         assert_eq!(swap(hole, old, new), Err(Refused));
     }
 }

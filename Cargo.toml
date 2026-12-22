@@ -17,6 +17,7 @@ carrick-cpu-x86 = { path = "crates/carrick-cpu-x86" }
 carrick-hvf = { path = "crates/carrick-hvf" }
 carrick-kernel = { path = "crates/carrick-kernel" }
 carrick-kvm = { path = "crates/carrick-kvm" }
+carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
@@ -34,4 +35,8 @@ opt-level = 3
 [profile.dev.package.generator]
 opt-level = 3
 [profile.dev.package.carrick-sync]
+opt-level = 3
+
+# The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.
+[profile.test.package.carrick-cpu-x86]
 opt-level = 3

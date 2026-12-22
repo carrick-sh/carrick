@@ -8,6 +8,8 @@
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 mod cpu;
+#[doc(hidden)]
+pub mod flush_protocol;
 mod note;
 #[cfg(all(target_os = "none", target_arch = "x86_64", feature = "programs"))]
 pub mod programs;

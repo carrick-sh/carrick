@@ -231,14 +231,21 @@ pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: Save
     unsafe { full_switch(seed, from, to, switch) }
 }
 
-/// Whether the kernel can touch a program's memory by accident, right now, and whether SMEP and
-/// SMAP are both enabled in `CR4` (Intel SDM Vol. 3A §2.5; AMD64 APM Vol. 2 §3.1.3).
+/// Whether the kernel can touch a program's memory by accident, whether `DF` is clear, whether
+/// `SYSCALL` clears what it must, and whether SMEP and SMAP are both enabled in `CR4` (Intel SDM
+/// Vol. 3A §2.5; AMD64 APM Vol. 2 §3.1.3).
 pub fn kernel_is_kept_out() -> bool {
+    const DIRECTION: u64 = 1 << 10;
     const ALLOWED: u64 = 1 << 18;
     const SMEP: u64 = 1 << 20;
     const SMAP: u64 = 1 << 21;
+    // What `SYSCALL` clears on the way in (`IA32_FMASK`). Without bit 9 (`IF`), an interrupt could
+    // arrive while `RSP` still points at the program's stack.
+    const SYSCALL_MASK: u32 = 0xc000_0084;
+    const CLEARED: u32 = USER_FLAGS as u32 | 1 << 9;
     let (flags, cr4): (u64, u64);
-    // SAFETY: reads RFLAGS and CR4 in ring 0.
+    let cleared: u32;
+    // SAFETY: reads RFLAGS, CR4, and `IA32_FMASK` in ring 0.
     unsafe {
         asm!(
             "pushfq; pop {flags}; mov {cr4}, cr4",
@@ -246,8 +253,17 @@ pub fn kernel_is_kept_out() -> bool {
             cr4 = out(reg) cr4,
             options(nomem, preserves_flags),
         );
+        asm!(
+            "rdmsr",
+            in("ecx") SYSCALL_MASK,
+            out("eax") cleared,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags),
+        );
     }
-    flags & ALLOWED == 0 && cr4 & (SMEP | SMAP) == SMEP | SMAP
+    flags & (ALLOWED | DIRECTION) == 0
+        && cr4 & (SMEP | SMAP) == SMEP | SMAP
+        && cleared & CLEARED == CLEARED
 }
 
 /// One user-mode instruction probe and the trap it must raise.
