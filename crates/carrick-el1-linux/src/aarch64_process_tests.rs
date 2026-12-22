@@ -405,6 +405,7 @@ struct TestStockCrossing {
     metadata_allocations: Arc<std::sync::Mutex<Vec<MetadataLifecycleAllocation>>>,
     exec_adopted: core::sync::atomic::AtomicBool,
     exec_cancelled: AtomicUsize,
+    exec_settled: AtomicUsize,
     #[cfg(all(test, target_os = "linux"))]
     require_stack_commit: bool,
     /// The host-served root's live cwd, as the root fork seed crossing
@@ -503,6 +504,7 @@ impl TestStockCrossing {
             metadata_allocations: Arc::new(std::sync::Mutex::new(Vec::new())),
             exec_adopted: core::sync::atomic::AtomicBool::new(false),
             exec_cancelled: AtomicUsize::new(0),
+            exec_settled: AtomicUsize::new(0),
             #[cfg(all(test, target_os = "linux"))]
             require_stack_commit: false,
             root_cwd: std::sync::Mutex::new(b"/".to_vec()),
@@ -578,6 +580,22 @@ impl ForkStockCrossing for TestStockCrossing {
             .and_then(|_| request.accept().then_some(()))
             .ok_or(NativeProcessError::Stale)?;
         self.exec_cancelled.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The host settles an adopted exec once, and only if the ring applied
+    /// every effect of the commit.
+    fn cross_exec_settle(
+        &self,
+        _predecessor: ReservationMm,
+        _successor: ReservationMm,
+        effects: carrick_el1_abi::ExecCommitEffects,
+        _cpu: u64,
+    ) -> Result<(), NativeProcessError> {
+        if !self.exec_adopted.load(Ordering::Acquire) || !effects.is_complete() {
+            return Err(NativeProcessError::Stale);
+        }
+        assert_eq!(self.exec_settled.fetch_add(1, Ordering::AcqRel), 0);
         Ok(())
     }
 
@@ -2465,15 +2483,14 @@ fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
     } = adopt_first_exec_after_fork_exit();
     let cause = carrick_sched_core::spaces::notification::SpaceWaitCause::Gate;
     // Exercise the production physical switch with the admitted successor's
-    // notification source. The test crossing deliberately refuses only the
-    // final host settlement, after the real gate and install transitions.
+    // notification source.
     assert_eq!(
         service.finish_exec_successor(
             super::native_process_runtime::NativeExecPredecessor::Owned(fixture.address),
             successor,
             carrick_el1_abi::ExecCommitEffects::COMPLETE,
         ),
-        Err(NativeProcessError::Unsupported),
+        Ok(()),
     );
     // Retirement unpublishes the predecessor at once, past the live
     // borrower; only the index's reuse waits for that borrower.
@@ -2530,15 +2547,13 @@ fn arm_borrowed_exec_leaves_the_lenders_space_open_published_and_unretired() {
     // Drop the fixture's own borrow first: nothing but a retirement could
     // then keep the lender's index from reuse.
     drop(predecessor_notifications);
-    // As in the owned row, the test crossing refuses only the final host
-    // settlement, after the real gate and install transitions.
     assert_eq!(
         service.finish_exec_successor(
             super::native_process_runtime::NativeExecPredecessor::Borrowed(fixture.address),
             successor,
             carrick_el1_abi::ExecCommitEffects::COMPLETE,
         ),
-        Err(NativeProcessError::Unsupported),
+        Ok(()),
     );
     assert!(
         fixture.zone.spaces.is_open(lender.get()),
@@ -7370,15 +7385,19 @@ fn exec_with_an_owed_fork_abort_enrols_on_the_holders_release(hold: OwedAbortHol
         woken,
         &mut service,
     );
-    assert!(
-        matches!(
-            completed,
-            crate::native_process_runtime::NativeResume::Left(None)
-                | crate::native_process_runtime::NativeResume::NoPending
-        ),
-        "exec must complete once the editor releases"
-    );
+    // The leader's lane is a host executor's: a finished exec hands it the
+    // successor's context. An exit would carry the root's status.
+    let exit = match completed {
+        crate::native_process_runtime::NativeResume::Left(exit) => exit,
+        _ => panic!("the completed exec returns its context to the host lane"),
+    };
+    assert_eq!(exit, None, "exec must complete once the editor releases");
     let crossing = &service.crossing;
+    assert_eq!(
+        crossing.exec_settled.load(Ordering::Acquire),
+        1,
+        "the host settled the adopted exec once"
+    );
     assert_eq!(
         crossing.root_exits.load(Ordering::Acquire),
         0,
