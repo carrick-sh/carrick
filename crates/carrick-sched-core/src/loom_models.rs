@@ -67,6 +67,7 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
         init!(record_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(entry_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(idle_map, core::array::from_fn(|_| AtomicU64::new(0)));
+        init!(gate_sleep_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(queued_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(held_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(completion_consumer, AtomicU32::new(0));
