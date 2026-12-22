@@ -1,6 +1,11 @@
 //! What a program can see of its CPU.
 use carrick_arch::{UserRegs, UserVa};
 
+/// The bits of `RFLAGS` that a program can set for itself: the six conditions, single steps, the
+/// direction of string instructions, a nested task, alignment checks, and the test for CPUID.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub(crate) const USER_FLAGS: u64 = 1 << 21 | 1 << 18 | 1 << 14 | 1 << 11 | 1 << 10 | 1 << 8 | 0xd5;
+
 /// The general registers. Any value is safe in any field: of `rflags`, only the bits that a program
 /// can set for itself reach the CPU, and it never gets to an `rip` outside its own half.
 #[repr(C)]
@@ -42,15 +47,21 @@ impl UserRegs for Regs {
 const MXCSR: usize = 24;
 const HEADER: usize = 512;
 
-/// The vector registers and the bases of FS and GS. Any base is safe. A new program starts with the
-/// state that its CPU has after a reset.
+/// The vector registers, the bases of FS and GS, and the four data segment selectors. Any base or
+/// selector value is safe: `load_extra` canonicalizes bases and replaces disallowed selectors with 0.
+/// A new program starts with the state that its CPU has after a reset.
 #[repr(C, align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extra {
     vectors: [u8; Extra::VECTORS],
     pub fs_base: u64,
     pub gs_base: u64,
+    pub ds: u16,
+    pub es: u16,
+    pub fs: u16,
+    pub gs: u16,
 }
+const _: () = assert!(core::mem::offset_of!(Extra, vectors) == 0);
 impl Extra {
     /// x87, SSE and AVX, as `XSAVE` lays them out. The CPU model shows a program nothing more.
     pub const VECTORS: usize = 832;
@@ -78,6 +89,10 @@ impl Default for Extra {
             vectors,
             fs_base: 0,
             gs_base: 0,
+            ds: 0,
+            es: 0,
+            fs: 0,
+            gs: 0,
         }
     }
 }

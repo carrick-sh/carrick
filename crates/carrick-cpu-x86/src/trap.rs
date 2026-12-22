@@ -5,6 +5,8 @@ use carrick_arch::{Access, Trap, UserFault, UserVa};
 pub(crate) const SYSCALL: u64 = 256;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) const DOUBLE_FAULT: u64 = 8;
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub(crate) const GENERAL_PROTECTION: u64 = 13;
 pub(crate) const PAGE_FAULT: u64 = 14;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) fn is_interrupt(cause: u64) -> bool {
@@ -68,8 +70,14 @@ mod tests {
                 let va = UserVa::new(0x1234).unwrap();
                 let want = Trap::PageFault { va, access };
                 assert_eq!(from_user(PAGE_FAULT, error, 0x1234), Some(want));
-                // The other half of the address space is the kernel's.
-                for va in [UserVa::END, 0xffff_8000_0000_0000, u64::MAX] {
+                // The guard page at the top of the user half and everything above it are out of reach.
+                for va in [
+                    UserVa::END,
+                    (1 << 47) - 1,
+                    1 << 47,
+                    0xffff_8000_0000_0000,
+                    u64::MAX,
+                ] {
                     let want = Trap::Fault(UserFault::OutOfReach { va, access });
                     assert_eq!(from_user(PAGE_FAULT, error, va), Some(want));
                 }

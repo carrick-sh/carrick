@@ -89,13 +89,10 @@ const TRAP_STACK_END: usize = 3 * PAGE;
 const PLACES: usize = 512 * PAGE / SLOT;
 const ALL_PLACES: usize = 512 * PLACES;
 
-/// The bits of the flags register that a program can set for itself: the six conditions, single
-/// steps, the direction of string instructions, a nested task, alignment checks and the test for
-/// CPUID. The rest say which level may use ports and whether interrupts come. They never come from
-/// here.
-const USER_FLAGS: u64 = 1 << 21 | 1 << 18 | 1 << 14 | 1 << 11 | 1 << 10 | 1 << 8 | 0xd5;
+/// The bits of `RFLAGS` that the kernel keeps set or clears on entry to a program.
 const INTERRUPTS: u64 = 1 << 9;
 const ALWAYS_SET: u64 = 1 << 1;
+use crate::regs::USER_FLAGS;
 
 /// What `enter_user_asm` returns.
 #[repr(C)]
@@ -140,6 +137,7 @@ global_asm!(
     DATA_BLOCK = const KERNEL | BLOCK,
     CODE_BLOCK = const (KERNEL | BLOCK) & !(pte::WRITE | pte::NO_EXECUTE),
     STACK_PAGE = const KERNEL,
+    MAX_CPUS = const MAX_CPUS,
 );
 unsafe extern "C" {
     static recovery: u8;
@@ -172,8 +170,36 @@ fn write_msr(register: u32, value: u64) {
     unsafe { asm!("wrmsr", in("ecx") register, in("eax") low, in("edx") high, options(nostack)) }
 }
 
+/// Top of the canonical lower half (47 bits). `UserVa::END` stops one page lower, leaving a guard
+/// page that `copy_user` and `user_u32` still recover from if crossed.
+const USER_HALF_END: u64 = 1 << 47;
+const WINDOW_LEN: u64 = 512 << 30;
+
 extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
+    // SAFETY: the loader wrote the boot record before any CPU ran, and `map.s` already maps the
+    // direct window. Recording `crash` first ensures an early fault (e.g. `xsetbv`) halts cleanly
+    // instead of faulting recursively while writing the crash record.
+    let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    crash::init(record);
+    assert!(
+        record
+            .ram_base
+            .checked_add(record.ram_len)
+            .is_some_and(|end| end <= WINDOW_LEN),
+        "guest RAM outside the 512 GiB direct window"
+    );
+    assert!(
+        record
+            .images_base
+            .checked_add(record.images_len)
+            .is_some_and(|end| end <= WINDOW_LEN),
+        "guest image area outside the 512 GiB direct window"
+    );
+    assert!(
+        record.cpus <= MAX_CPUS as u32,
+        "more CPUs than static slots"
+    );
     let cpu = &CPUS[id as usize];
     if id == 0 {
         segments::init_gates();
@@ -188,9 +214,6 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         asm!("wrgsbase {}", in(reg) cpu);
         asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
     }
-    // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
-    let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
-    crash::init(record);
     spaces::init(record);
     interrupts::init();
     unmask();
@@ -215,8 +238,12 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         return interrupts::on_interrupt(frame.cause);
     }
     let address = fault_address();
-    // Only a program's own page may be missing.
-    if frame.cause == trap::PAGE_FAULT && address < UserVa::END {
+    // Only instructions in the recovery table may fault: a `#PF` inside the canonical user half
+    // (including the unmapped guard page `[UserVa::END, 1 << 47)`), or a `#GP` from crossing the
+    // canonical boundary.
+    if (frame.cause == trap::PAGE_FAULT && address < USER_HALF_END)
+        || frame.cause == trap::GENERAL_PROTECTION
+    {
         let (start, end) = (&raw const recovery, &raw const recovery_end);
         let len = (end as usize - start as usize) / size_of::<[u64; 2]>();
         // SAFETY: the assembler wrote the table, and nothing changes it.
@@ -293,23 +320,66 @@ unsafe impl Arch for X86 {
         })
     }
     fn save_extra(out: &mut Extra) {
-        // SAFETY: writes the 832 bytes of the vector state, which are aligned. The kernel's own code
-        // never uses it. No interrupt sees the program's GS.
+        let (ds, es, fs, gs): (u16, u16, u16, u16);
+        // SAFETY: writes the 832 bytes of the vector state, which are aligned. Reading DS/ES/FS/GS
+        // never faults and does not change segment bases. No interrupt sees the program's GS base.
         unsafe {
             asm!("xsave64 [{}]", in(reg) out, in("eax") Extra::PARTS as u32, in("edx") 0);
-            asm!("rdfsbase {}", out(reg) out.fs_base);
+            asm!(
+                "mov {ds:x}, ds",
+                "mov {es:x}, es",
+                "mov {fs:x}, fs",
+                "mov {gs:x}, gs",
+                "rdfsbase {fs_base}",
+                ds = out(reg) ds,
+                es = out(reg) es,
+                fs = out(reg) fs,
+                gs = out(reg) gs,
+                fs_base = out(reg) out.fs_base,
+            );
             asm!("cli; swapgs; rdgsbase {}; swapgs; sti", out(reg) out.gs_base);
         }
+        (out.ds, out.es, out.fs, out.gs) = (ds, es, fs, gs);
     }
     fn load_extra(from: &Extra) {
         // The CPU refuses an address that isn't canonical.
         let canonical = |base: u64| (base as i64) << 16 >> 16;
-        // SAFETY: `Extra` holds only what the CPU can load, and is aligned. The kernel's own code
-        // never uses any of it. No interrupt sees the program's GS.
+        // Only selectors ring 3 keeps across `iretq` on our GDT: USER_DATA (0x28..=0x2b) or readable
+        // USER_CODE (0x30..=0x33). Null selectors (`0..=3`, which `iretq` clears to 0 anyway) and
+        // anything else become 0 so a forged `Extra` can never fault in ring 0 or hand out a kernel
+        // selector (Intel SDM Vol. 3A §6.12.1; AMD64 APM Vol. 2).
+        const USER_DATA_BASE: u16 = USER_DATA as u16 & !3;
+        const USER_CODE_BASE: u16 = USER_CODE as u16 & !3;
+        let safe_sel = |sel: u16| match sel & !3 {
+            USER_DATA_BASE | USER_CODE_BASE => sel,
+            _ => 0,
+        };
+        // Loading FS or GS resets the segment base (Intel SDM Vol. 2 `MOV`), so write the selector
+        // before `wrfsbase`/`wrgsbase`.
+        // SAFETY: `Extra` holds only what the CPU can load, and is aligned. No kernel code uses
+        // vectors or these selectors, and interrupts are masked across `swapgs`.
         unsafe {
             asm!("xrstor64 [{}]", in(reg) from, in("eax") Extra::PARTS as u32, in("edx") 0);
-            asm!("wrfsbase {}", in(reg) canonical(from.fs_base));
-            asm!("cli; swapgs; wrgsbase {}; swapgs; sti", in(reg) canonical(from.gs_base));
+            asm!(
+                "mov ds, {ds:x}",
+                "mov es, {es:x}",
+                "mov fs, {fs:x}",
+                "wrfsbase {fs_base}",
+                ds = in(reg) u32::from(safe_sel(from.ds)),
+                es = in(reg) u32::from(safe_sel(from.es)),
+                fs = in(reg) u32::from(safe_sel(from.fs)),
+                fs_base = in(reg) canonical(from.fs_base),
+            );
+            asm!(
+                "cli",
+                "swapgs",
+                "mov gs, {gs:x}",
+                "wrgsbase {gs_base}",
+                "swapgs",
+                "sti",
+                gs = in(reg) u32::from(safe_sel(from.gs)),
+                gs_base = in(reg) canonical(from.gs_base),
+            );
         }
     }
 
@@ -388,7 +458,12 @@ unsafe impl Arch for X86 {
         unsafe { copy_user_asm(to, from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
-        // SAFETY: a program's address, which can't be the kernel's. A refusal comes back.
+        if at.get() > UserVa::END - 4 {
+            return Err(Refused);
+        }
+        // SAFETY: `at..at + 4` lies strictly below `UserVa::END` (and therefore inside the
+        // canonical lower half). Any fault at `user_load` or `user_swap` returns `REFUSED` via the
+        // recovery table.
         let was = unsafe {
             match op {
                 UserOp::Load => user_load_asm(at.get()),

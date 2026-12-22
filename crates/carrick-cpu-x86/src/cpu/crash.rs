@@ -11,7 +11,11 @@ pub(super) fn init(record: &BootRecord) {
 /// `site` is the program counter, the stack pointer, the frame pointer, and the CPU's own words for
 /// the cause and the address. The kernel keeps the thread up to date itself.
 pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
-    let all = window(Gpa(RECORDS.load(Relaxed))).cast::<CrashRecord>();
+    let base = RECORDS.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    let all = window(Gpa(base)).cast::<CrashRecord>();
     // SAFETY: the loader made one for each CPU, and all their uses are atomic.
     let mine = unsafe { all.add(cpu.0 as usize).as_ref() };
     for (to, value) in mine.site.iter().zip(site) {

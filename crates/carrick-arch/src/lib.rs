@@ -231,8 +231,10 @@ impl Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UserVa(u64);
 impl UserVa {
-    /// The user half is the same size on both CPUs: 47 bits, all that x86-64 offers.
-    pub const END: u64 = 1 << 47;
+    /// The user half is the same size on both CPUs: 47 bits, less one guard page at the top so
+    /// code never runs beside the canonical boundary (AMD pub 55449, erratum 1058) and multi-byte
+    /// user accesses cannot step straight into the non-canonical hole.
+    pub const END: u64 = (1 << 47) - PAGE as u64;
     pub const fn new(at: u64) -> Option<UserVa> {
         if at < Self::END {
             Some(UserVa(at))

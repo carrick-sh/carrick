@@ -49,7 +49,7 @@ stacks_2:
 // Each CPU's place, from the bottom: nothing, its trap stack, nothing, the stack it starts on.
 cpu_stacks_3:
     .set at, 0
-    .rept 64
+    .rept {MAX_CPUS}
     .quad 0
     .rept 2
     .quad cpu_stacks + at - {DIRECT} + {STACK_PAGE}
@@ -65,5 +65,5 @@ cpu_stacks_3:
 .section .bss, "aw", @nobits
 .balign 4096
 cpu_stacks:
-    .skip 64 * 6 * 4096
+    .skip {MAX_CPUS} * 6 * 4096
 .text

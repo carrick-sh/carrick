@@ -80,13 +80,16 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
         last: size_of_val(&GATES) as u16 - 1,
         at: &raw const GATES as u64,
     };
-    // SAFETY: both tables live for ever. The segments that this code runs in stay as they were. The
-    // rest are empty, so that no program finds the kernel's.
+    // SAFETY: both tables live for ever. The segments that this code runs in stay as they were.
+    // Loading `LDTR` with the null selector marks it invalid/unusable (Intel SDM Vol. 3A Table 9-1
+    // and `LLDT`; AMD64 APM Vol. 2 Table 14-1 and pub 55449 erratum 1053), and the data selectors
+    // are zeroed so no program finds the kernel's.
     unsafe {
         asm!(
             "lgdt [{segments}]",
             "lidt [{gates}]",
             "ltr {task:x}",
+            "lldt {zero:x}",
             "mov ds, {zero:e}",
             "mov es, {zero:e}",
             "mov fs, {zero:e}",
@@ -94,7 +97,7 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
             segments = in(reg) &segments,
             gates = in(reg) &gates,
             task = in(reg) place * 8,
-            zero = in(reg) 0,
+            zero = in(reg) 0u32,
         );
     }
     init_syscall();
