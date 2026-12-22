@@ -43,8 +43,8 @@ pub fn survive_a_trap(cx: &mut Cx) {
     let (mut early_alarms, mut late_alarms) = (0u64, 0u64);
     let (mut alarm_hits, mut wake_hits) = (0u64, 0u64);
     // Start with one uninterrupted measurement, then steer `aim` from what actually happened each
-    // round (too early -> grow, too late -> shrink, inside -> hold). `spread` keeps hits spread
-    // across the body while avoiding a single short or preempted sample locking `aim` off target.
+    // round (too early -> grow, too late -> shrink, inside -> hold). `spread = aim` sweeps the
+    // whole program from `[1, 2 * aim]` so both entry and the trailing syscall are covered.
     let mut aim = 0u64;
     while interrupted < cx.rounds() {
         let mut regs = Regs::start(user(CODE), user(0));
@@ -58,7 +58,7 @@ pub fn survive_a_trap(cx: &mut Cx) {
         A::load_extra(&extra);
         let armed = rounds > 0;
         if armed {
-            let spread = (aim / 4).max(1);
+            let spread = aim;
             let jitter = cx.chance.below(spread.saturating_mul(2).saturating_add(1));
             let delay = aim.saturating_sub(spread).saturating_add(jitter).max(1);
             let before_arm = A::now().0;
