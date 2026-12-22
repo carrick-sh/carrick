@@ -149,6 +149,13 @@ pub fn changes_the_process() -> std::io::Result<()> {
     unsafe { std::env::remove_var("A") }; //~ disallowed_methods
     std::env::set_current_dir("/") //~ disallowed_methods
 }
+pub fn writes_a_program() -> std::fs::Permissions {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new().mode(0o755); //~ disallowed_methods
+    let mut may_run = std::fs::Permissions::from_mode(0o755); //~ disallowed_methods
+    may_run.set_mode(0o700); //~ disallowed_methods
+    may_run
+}
 
 // ---- types that `clippy.toml` lists -------------------------------------------------------------
 
@@ -171,6 +178,8 @@ pub type P = core::sync::atomic::AtomicI32; //~ disallowed_types
 pub type Q = core::sync::atomic::AtomicI64; //~ disallowed_types
 pub type R = core::sync::atomic::AtomicIsize; //~ disallowed_types
 pub type S = core::sync::atomic::AtomicPtr<u8>; //~ disallowed_types
+pub type T = core::sync::atomic::AtomicI8; //~ disallowed_types
+pub type U = core::sync::atomic::AtomicI16; //~ disallowed_types
 
 // ---- tests that don't run -----------------------------------------------------------------------
 

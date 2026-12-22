@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for `cargo` when `habits.rs` runs `scripts/lint.sh`. It writes its arguments down, and it
+# fails at one call, if that is wanted. No test writes this file, so it is never `text file busy`.
+echo "$*" >>"$CARGO_LINES"
+test "$(wc -l <"$CARGO_LINES")" -ne "$FAIL_AT"

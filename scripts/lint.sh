@@ -1,6 +1,7 @@
 #!/bin/sh
 # Every lint that a pull request must pass. CI runs this file too. DESIGN.md 3.1 has the reasons.
-# `every_habit_is_caught` in `carrick-ladder` checks that each set of flags finds what it should.
+# `carrick-ladder/tests/habits.rs` checks that each set of flags finds what it should, and that every
+# crate is linted wherever its code is. A new crate, target or set of flags goes into its tables too.
 set -eu
 cd "$(dirname "$0")/.."
 all="-D warnings -A clippy::todo"
@@ -13,10 +14,11 @@ guest="$all -W clippy::large_stack_frames"
 # Here every number may have come from a program or from the guest.
 door="-W clippy::arithmetic_side_effects"
 
+# Every line names its target, or `carrick-kvm` would go unseen on a Mac.
 # Not here: `carrick-ladder/programs`, because `rustc` builds them without Cargo.
-cargo clippy --locked --workspace --all-targets -- $tests
-cargo clippy --locked --workspace --lib --bins --exclude carrick-ladder --exclude carrick-bare \
-    --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
+cargo clippy --locked --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
+cargo clippy --locked --workspace --lib --bins --target x86_64-unknown-linux-gnu \
+    --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
 # The Mac's adapter is empty anywhere else, and so are its tests.
 cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- $tests
 cargo clippy --locked --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all
