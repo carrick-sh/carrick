@@ -410,3 +410,138 @@ fn t0_before_t1_and_deferred_t0_effects() {
     assert!(!signals.has_deliverable_with_init(fixture.record, SigBlockMask::NONE, false));
     assert!(!signals.stop_wanted(fixture.record, SigBlockMask::NONE, false));
 }
+
+/// #4350: a wait the host holds ends for a signal only if the sender's task
+/// rings the owner-wait doorbell. Every way a thread can send one in ring must
+/// ring it, and none may ring it for a thread that has no such wait.
+#[test]
+fn a_signal_for_a_member_in_a_host_wait_rings_the_senders_doorbell() {
+    use carrick_personality_linux::signal::{
+        SignalInfo, SignalProcessSelector, SignalRequest, SignalThreadSelector,
+    };
+    let usr1 = Signal::from_number(10).unwrap();
+    for (waiting, thread_directed) in [(false, true), (true, true), (false, false), (true, false)] {
+        let fixture = native_exec_fixture();
+        let sibling = super::add_signal_sibling(&fixture, None, true);
+        if waiting {
+            sibling.control.enrol_host_wait();
+        }
+        let saved = words(fixture.address);
+        let mut service = fixture.service();
+        let mut sender = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let (request, info) = (SignalRequest::Deliver(usr1), SignalInfo::Generated(None));
+        if thread_directed {
+            sender
+                .tgkill(
+                    SignalThreadSelector::from_abi(41),
+                    SignalThreadSelector::from_abi(42),
+                    request,
+                    info,
+                )
+                .unwrap();
+        } else {
+            sender
+                .kill(SignalProcessSelector::from_abi(41), request, info)
+                .unwrap();
+        }
+        assert!(sender.take_run_failure().is_none());
+        drop(sender);
+        assert_eq!(
+            service.host_wait_rings,
+            usize::from(waiting),
+            "waiting {waiting}, thread-directed {thread_directed}"
+        );
+    }
+}
+
+/// #4350: a child's stop and continue send its parent `SIGCHLD`, which ends
+/// the parent's host wait like any other signal.
+#[test]
+fn a_childs_stop_and_continue_ring_its_parents_host_wait() {
+    use carrick_sched_core::process::job_control::{ChildJobNotification, JobEffects};
+    let fixture = native_exec_fixture();
+    let parent = root_key(&fixture);
+    let saved = words(fixture.address);
+    let mut service = fixture.service();
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    entry
+        .rt_sigaction(
+            Signal::CHLD,
+            Some(Action {
+                disposition: Disposition::Handler(HandlerAddress(0x4000)),
+                ..Action::default()
+            }),
+        )
+        .unwrap();
+    let LifecycleOutcome::Returned { result, .. } = entry.fork(ProcessForkChildTid::NONE) else {
+        panic!("expected fork return");
+    };
+    drop(entry);
+    let child = fixture
+        .runtime
+        .namespace_child_key(parent, result.raw() as u32)
+        .unwrap();
+    let signals = fixture.runtime.current_signals(fixture.task).unwrap();
+    let sigstop = LinuxSignal::for_signal_number(19).unwrap();
+    let mut rung = 0;
+    for waiting in [false, true] {
+        if waiting {
+            fixture.control.enrol_host_wait();
+        }
+        for notification in [
+            ChildJobNotification::Stopped(sigstop),
+            ChildJobNotification::Continued,
+        ] {
+            apply_job_effects_raw(
+                &fixture.runtime,
+                child,
+                JobEffects {
+                    notify_parent: Some(notification),
+                    ..JobEffects::NONE
+                },
+                None,
+                fixture.zone,
+                fixture.slot,
+                &mut service,
+                Some(fixture.task),
+            )
+            .unwrap();
+            rung += usize::from(waiting);
+            assert_eq!(
+                service.host_wait_rings, rung,
+                "waiting {waiting}, {notification:?}"
+            );
+            // A handler takes it, so the next one is queued afresh.
+            let (taken, ..) = signals
+                .take_deliverable(fixture.record, SigBlockMask::NONE)
+                .unwrap();
+            assert_eq!(taken, Signal::CHLD);
+        }
+    }
+}

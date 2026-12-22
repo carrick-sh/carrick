@@ -3528,6 +3528,9 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     fn request_ingress_producer_boundary(&mut self) {
         self.task.linux.mark_pending_host_work();
     }
+    fn ring_host_waits(&mut self) {
+        self.task.linux.mark_native_signal_work();
+    }
     // The fork frame gate charges this frame by name.
     #[inline(never)]
     fn fork_fd_table(

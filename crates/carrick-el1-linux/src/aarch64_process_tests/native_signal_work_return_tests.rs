@@ -173,6 +173,7 @@ fn resident_signal_work_return(
         copies: Vec::new(),
         tid_words: Default::default(),
         tid_wakes: 0,
+        host_wait_rings: 0,
         tid_writes: Vec::new(),
         child_copy_error: None,
         prepare_copy_error: None,
