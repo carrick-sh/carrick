@@ -97,6 +97,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place) }
     }
+    /// True if `place` is linked in this gate's queue. Only compares pointers.
+    pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
+        self.queue.has(place)
+    }
 
     /// The law: nobody is left waiting for something that is already true.
     fn settle(&mut self, at: &mut At<'_, L>) {
@@ -464,9 +468,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// [`Observer::granted`] has returned. `node` finds it inside the owner. It must be waiting for
     /// nothing, here or at another gate. If the gate is ready for it already, it is granted at once.
     ///
+    /// Because the node keeps `owner` alive, an object waiting at its own gate never ends by
+    /// itself: its owner must withdraw the node first.
+    ///
     /// Nothing keeps the gate alive, so its owner must withdraw the node first. The kernel stops if
-    /// a gate is dropped with a node in it. It also stops if one was moved, at the next `withdraw`
-    /// or `check` of a node that was in it. Once the node is granted, the gate may go: nothing
+    /// a gate is dropped with a node in it. It also stops if one was moved, replaced or swapped, at
+    /// the next `withdraw` or `check` of a node that was in it: both compare the address and look
+    /// for the node in this gate's own queue. Once the node is granted, the gate may go: nothing
     /// looks for it again.
     pub fn enrol<O: Observer<T>, H: Level>(
         &self,

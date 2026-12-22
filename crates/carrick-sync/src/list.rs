@@ -26,6 +26,7 @@ impl<T: State, L: Spin, P: Platform> Copy for Who<T, L, P> {}
 
 pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
+    /// For an object, it is compared and never followed, alongside checking the gate's own queue.
     home: P::Ptr<Gate<T, L, P>>,
     inner: P::Cell<Inner<T, L, P>>,
     _pin: PhantomPinned,
@@ -138,6 +139,17 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub fn after<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.next).as_ref() }
+    }
+    /// True if `place` is linked in this queue. Only compares pointers, never follows `place`.
+    pub fn has(&self, place: &Place<T, L, P>) -> bool {
+        let mut next = self.first();
+        while let Some(p) = next {
+            if ptr::eq(p, place) {
+                return true;
+            }
+            next = self.after(p);
+        }
+        false
     }
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.

@@ -120,6 +120,10 @@ mod for_tests {
         AnErrandFollowsItsGate,
         /// The idle check looks for the gate where the node joined it. It may have moved since.
         ACheckFollowsItsGate,
+        /// Skips checking that the node's saved gate address matches this gate.
+        SkipsHomeCheck,
+        /// Trusts the node's saved gate address without looking for it in this gate's queue.
+        SkipsQueueCheck,
         /// An object that joins a gate that is ready for it isn't noticed.
         ObjectNobodyChecks,
         /// The state is looked at in one hold, and the node joins in the next.

@@ -203,7 +203,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
     /// With both locks held.
     fn leave(&self, w: &mut Waiting<T, L, P>, gate: &Gate<T, L, P>) {
-        self.must_be_in(gate);
+        self.must_be_in(w, gate);
         // SAFETY: it is in this queue, and we hold the lock.
         unsafe { w.leave(&self.place) };
         enrolled::<P>(-1);
@@ -276,7 +276,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         self.stage.hold(at, |stage, _| match stage {
             Stage::Free | Stage::Withdrawn(_) => Waits::No,
             Stage::Waiting(_) | Stage::Again(_) => {
-                self.must_be_in(gate);
+                self.must_be_in(w, gate);
                 // SAFETY: it is in this queue, and we hold the lock.
                 unsafe { w.look(&self.place, out) }
             }
@@ -291,12 +291,18 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     pub(crate) fn home(&self) -> *const Gate<T, L, P> {
         self.place.home()
     }
-    /// Its home is compared, and never followed: that gate may have been moved, or be gone.
-    fn must_be_in(&self, gate: &Gate<T, L, P>) {
+    /// Its home is compared and never followed: that gate may have moved or gone. It is also
+    /// looked for in this gate's own queue, because `mem::replace` or `mem::swap` can put another
+    /// gate at the same address.
+    fn must_be_in(&self, w: &Waiting<T, L, P>, gate: &Gate<T, L, P>) {
         check(
-            ptr::eq(self.place.home(), gate),
+            ptr::eq(self.place.home(), gate) || wrong!(SkipsHomeCheck),
             "O4: a node waits at another address than this gate's",
-        )
+        );
+        check(
+            w.has(&self.place) || wrong!(SkipsQueueCheck),
+            "O4: a node isn't in this gate's queue",
+        );
     }
 }
 /// This CPU's count of enrolled nodes changes by `by`.

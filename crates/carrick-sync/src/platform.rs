@@ -43,6 +43,8 @@ pub unsafe trait Platform: Sized + 'static {
     /// `f` doesn't sleep, or the thread could go on with another CPU's list.
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
     /// This CPU's clock. A thread that moves to another CPU while it waits leaves the one it joined.
+    /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
+    /// on another CPU's clock names the wrong gate and stops the kernel.
     fn clock() -> &'static Timers<Self>;
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.

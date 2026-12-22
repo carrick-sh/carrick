@@ -42,6 +42,10 @@ stops! {
         "O4: a node waits at another address than this gate's";
     gate_moved_and_then_withdrawn_from = gate_moved(true),
         "O4: a node waits at another address than this gate's";
+    gate_replaced_with_a_node_in_it = gate_replaced(true),
+        "O4: a node isn't in this gate's queue";
+    gate_replaced_and_checked = gate_replaced(false),
+        "O4: a node isn't in this gate's queue";
     object_requeued = requeued(), "an object can't be moved to another gate";
 }
 
@@ -530,6 +534,32 @@ fn gate_moved<const ONE: bool>(withdraw: bool) {
     } else {
         let _ = g.check(&mut top(), &nodes[1].0, &mut out);
     }
+    // Reached only when a planted mistake skips the address check.
+    g.with(&mut top(), |t, _| t.0 = 1);
+    drain();
+}
+/// O4: safe code can replace or swap a gate at the same address. The node's saved address still
+/// matches, so both `withdraw` and `check` must look for the node in this gate's own queue.
+fn gate_replaced<const ONE: bool>(withdraw: bool) {
+    let mut g = Gate::<Bag, ObjectL, Loom<ONE>>::new(Tokens(0));
+    let nodes = [(); 3].map(|_| Ref::new(Still::<ONE>(Node::new())));
+    for n in &nodes {
+        g.enrol(&mut top(), n, |s: &Still<ONE>| &s.0, 1)
+    }
+    let other = Ref::new(Still::<ONE>(Node::new()));
+    let replacement = Gate::new(Tokens(0));
+    replacement.enrol(&mut top(), &other, |s: &Still<ONE>| &s.0, 1);
+    let old = std::mem::replace(&mut g, replacement);
+    let mut out = std::string::String::new();
+    if withdraw {
+        let _ = g.withdraw(&mut top(), &nodes[1].0);
+    } else {
+        let _ = g.check(&mut top(), &nodes[1].0, &mut out);
+    }
+    // Reached only when a planted mistake skips the queue check.
+    g.with(&mut top(), |t, _| t.0 = 1);
+    old.with(&mut top(), |t, _| t.0 = 3);
+    drain();
 }
 /// It does nothing with what it gets.
 struct Still<const ONE: bool>(Node<Bag, ObjectL, Loom<ONE>>);

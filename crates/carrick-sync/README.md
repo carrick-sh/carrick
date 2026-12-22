@@ -62,7 +62,7 @@ CPU's list, which nobody else may touch.
 | **O1** | Each result reaches the object once: through `granted` or from `withdraw`, never both and never neither. |
 | **O2** | A node that isn't `Free` holds exactly one count on its owner. So the owner outlives its place in the queue, and its errand. |
 | **O3** | An errand is on at most one list, and one that is on a list runs once. |
-| **O4** | An errand never touches its gate. Once a node has left the queue, the gate may go away. A gate that goes away with a node in its queue stops the kernel. |
+| **O4** | An errand never touches its gate. Once a node has left the queue, the gate may go away. A gate that goes away, moves, or is replaced/swapped with a node in its queue stops the kernel (on drop, or at the next `withdraw` or `check`). |
 | **O5** | `granted` runs with no lock held. |
 | **O6** | I2, I4 and I10 hold for objects and threads together, in one queue. |
 | **O7** | A CPU's list is empty before it sleeps, switches or enters user mode. The kernel sees to that. `DrainList::run` returns only when nothing is left, including what the errands themselves added. |

@@ -227,6 +227,8 @@ planted! {
     ErrandTakesTheNewCount: object_withdrawn_from_another_cpus_list;
     AnErrandFollowsItsGate: gate_dropped_after_the_grant;
     ACheckFollowsItsGate: gate_moved_with_a_node_in_it;
+    SkipsHomeCheck: gate_moved_with_a_node_in_it, gate_moved_and_then_withdrawn_from;
+    SkipsQueueCheck: gate_replaced_with_a_node_in_it, gate_replaced_and_checked;
     ObjectNobodyChecks: object_enrols_as_it_becomes_ready;
     ObjectChecksThenEnrols: object_enrols_as_it_becomes_ready;
     ClearsAfterGranted: object_enrols_again_from_granted;
