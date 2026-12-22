@@ -257,7 +257,7 @@ impl Drop for AbortOnPanic {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each caller varies its own few")]
 fn run_inner<B: Backend>(
     kernel: &[u8],
     own: B::Options,
@@ -365,7 +365,7 @@ fn run_inner<B: Backend>(
                         set_state("kicked (leaving)".to_owned());
                         Next::Leave
                     }
-                    stop => {
+                    stop @ (Stop::Halted(_) | Stop::Broken(_)) => {
                         set_state(match &stop {
                             Stop::Halted(code) => format!("halted({})", code.0),
                             Stop::Broken(why) => format!("broken({})", why.0),
@@ -490,7 +490,7 @@ fn run_inner<B: Backend>(
     {
         return match stop {
             Stop::Halted(halt) => End { halt: *halt, ..end },
-            other => panic!(
+            other @ (Stop::Broken(_) | Stop::Kicked) => panic!(
                 "{test} on {} CPUs: cpu {} stopped with {other:x?}; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
                 cpus.get(),
                 id.0,

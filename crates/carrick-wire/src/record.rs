@@ -21,6 +21,33 @@ pub enum Event {
     Fatal,
 }
 
+/// What each CPU counts, for tests that want exact numbers. One that says "back" or "ended" pairs
+/// with the one before it, and the difference over all CPUs is what is out.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    Call = 0,
+    UnknownCall,
+    Fault,
+    Switch,
+    Wake,
+    Request,
+    Doorbell,
+    Reply,
+    Flush,
+    /// Held by a `Counted` or an `Array`. The heap's own pages and what is kept for ever aren't
+    /// counted.
+    FrameOut,
+    FrameBack,
+    ObjectMade,
+    ObjectEnded,
+    StackOut,
+    StackBack,
+}
+impl Count {
+    pub const ALL: usize = Count::StackBack as usize + 1;
+}
+
 /// One event. A number in `event` that isn't an [`Event`] means that nothing was written yet.
 #[repr(C)]
 pub struct Entry {
@@ -37,7 +64,8 @@ pub struct TraceRing {
     /// How many were ever written. The next goes to this number, modulo the length. It is raised
     /// after the entry is written, so the one at `next` may be half done, and no other.
     pub next: AtomicU64,
-    _pad: [AtomicU64; 15],
+    /// How often this CPU did each [`Count`].
+    pub counts: [AtomicU64; Count::ALL],
     pub entries: [Entry; 2048],
 }
 
@@ -66,8 +94,10 @@ const _: () = {
     assert!(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     assert!(offset_of!(Entry, thread) == 12);
     assert!(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
+    assert!(Count::ALL == 15);
     assert!(size_of::<TraceRing>() == 128 + 2048 * 32);
-    assert!(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, entries) == 128);
+    assert!(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
+    assert!(offset_of!(TraceRing, entries) == 128);
     assert!(size_of::<CrashRecord>() == 512);
     assert!(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
     assert!(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);

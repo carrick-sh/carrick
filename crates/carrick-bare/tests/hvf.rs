@@ -206,6 +206,19 @@ fn control_flush_without_flush() {
 }
 
 #[test]
+fn a_cpu_flushes_its_own_range() {
+    run("a_cpu_flushes_its_own_range", 1, 200);
+}
+
+#[test]
+fn control_own_range_not_flushed() {
+    let end = run_expecting_fatal("control_own_range_not_flushed", 1, 200);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.crashes.is_empty(), "{end}");
+    assert!(end.words.contains("stale translation"), "{end}");
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
     for cpus in [1, 2, 4] {
         run("space_switch_drops_old_mapping", cpus, 1_000);

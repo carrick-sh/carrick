@@ -1,7 +1,7 @@
 //! A second personality, with three calls: write a line, exit, and start a program. It shows that
 //! nothing in the core belongs to Linux.
 use crate::fake_cpu::FakeRegs;
-use carrick_arch::{Arch, PAGE, Rights, UserRegs, UserVa, VaRange};
+use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{Alerts, At, Drain, Ended, Top, Until};
@@ -131,7 +131,7 @@ where
             };
             let m = NewMapping {
                 at: None,
-                pages: 1,
+                pages: Pages(1),
                 rights,
                 what: Mapped::Private(None),
             };
@@ -160,7 +160,7 @@ where
                 &cx.me,
                 VaRange {
                     start: code,
-                    pages: 1,
+                    pages: Pages(1),
                 },
                 run,
             )

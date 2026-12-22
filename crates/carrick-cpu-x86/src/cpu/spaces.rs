@@ -195,6 +195,10 @@ pub(crate) fn is_parked(cpu: CpuId) -> bool {
     CPUS[cpu.0 as usize].steal.parked.load(SeqCst) & StealTime::PARKED != 0
 }
 #[cfg(feature = "programs")]
+pub(crate) fn steal_version(cpu: CpuId) -> u32 {
+    CPUS[cpu.0 as usize].steal.version.load(SeqCst)
+}
+#[cfg(feature = "programs")]
 pub(crate) fn skipped_parked() -> u64 {
     SKIPPED_PARKED.load(Relaxed)
 }
@@ -223,8 +227,8 @@ pub(super) fn flush(root: &Root, range: VaRange) -> Flushing {
 fn drop_here(range: VaRange) {
     /// From here on it's quicker to drop the whole space than to name its pages.
     const MANY: usize = 32;
-    if range.pages < MANY {
-        for page in 0..range.pages {
+    if range.pages.0 < MANY {
+        for page in 0..range.pages.0 {
             let at = range.start.get() + (page * PAGE) as u64;
             // SAFETY: only drops a cached translation.
             unsafe { asm!("invlpg [{}]", in(reg) at, options(nostack, preserves_flags)) }

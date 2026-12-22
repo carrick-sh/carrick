@@ -93,7 +93,7 @@ pub fn survive_a_trap(cx: &mut Cx) {
                     }
                     inside |= hit;
                 }
-                other => {
+                other @ (Trap::Syscall { .. } | Trap::PageFault { .. } | Trap::Fault(_)) => {
                     assert!(
                         programs::kernel_is_kept_out(),
                         "round {rounds}: kernel flags dirty after exit"

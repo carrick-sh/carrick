@@ -113,6 +113,8 @@ mod for_tests {
         TickLooksAtOne,
         /// A timer that belongs in the middle of the clock's queue is appended to the back.
         TimerMiddleToBack,
+        /// A timer goes ahead of those that were set earlier for the same moment.
+        EqualTimerGoesFirst,
         /// Not in this crate: a personality that looks at its signals, and then clears the alert.
         LooksThenClears,
 

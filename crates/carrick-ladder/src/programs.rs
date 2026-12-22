@@ -172,24 +172,82 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
     }
 }
 
-/// Returns the `rustc` binary path and its `--version` line.
-pub fn rustc_version() -> String {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    match Command::new(&rustc).arg("--version").output() {
+const TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain.toml");
+
+fn parse_channel(toml: &str) -> Option<&str> {
+    toml.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("channel")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    })
+}
+
+fn pinned_channel() -> Option<&'static str> {
+    parse_channel(TOOLCHAIN_TOML)
+}
+
+fn rustc_program() -> std::ffi::OsString {
+    std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())
+}
+
+fn rustc_command(
+    rustc: &std::ffi::OsStr,
+    work_dir: &Path,
+    toolchain: Option<&std::ffi::OsStr>,
+) -> Command {
+    let mut cmd = Command::new(rustc);
+    cmd.current_dir(work_dir);
+    match toolchain.or_else(|| pinned_channel().map(std::ffi::OsStr::new)) {
+        Some(channel) => {
+            cmd.env("RUSTUP_TOOLCHAIN", channel);
+        }
+        None => {
+            cmd.env_remove("RUSTUP_TOOLCHAIN");
+        }
+    }
+    cmd
+}
+
+/// Returns the `rustc` binary path and `--version` line observed inside `work_dir` using the same
+/// command as [`build`], noting when it differs from the pinned `rust-toolchain.toml` channel.
+pub fn rustc_version(work_dir: &Path) -> String {
+    let rustc = rustc_program();
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    rustc_version_in(&rustc, work_dir, toolchain.as_deref())
+}
+
+fn rustc_version_in(
+    rustc: &std::ffi::OsStr,
+    work_dir: &Path,
+    toolchain: Option<&std::ffi::OsStr>,
+) -> String {
+    match rustc_command(rustc, work_dir, toolchain)
+        .arg("--version")
+        .output()
+    {
         Ok(out) if out.status.success() => {
-            format!(
-                "{} ({})",
-                Path::new(&rustc).display(),
-                String::from_utf8_lossy(&out.stdout).trim()
-            )
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.trim();
+            let actual = line.split_whitespace().nth(1);
+            match (actual, pinned_channel()) {
+                (Some(actual), Some(pinned)) if actual != pinned => format!(
+                    "{} ({line}; NOT pinned {pinned} from rust-toolchain.toml)",
+                    Path::new(rustc).display()
+                ),
+                _ => format!("{} ({line})", Path::new(rustc).display()),
+            }
         }
         Ok(out) => format!(
             "{} (exit {}, stderr: {})",
-            Path::new(&rustc).display(),
+            Path::new(rustc).display(),
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ),
-        Err(err) => format!("{} (failed to run: {err})", Path::new(&rustc).display()),
+        Err(err) => format!("{} (failed to run: {err})", Path::new(rustc).display()),
     }
 }
 
@@ -201,10 +259,11 @@ fn compile(
     image_base: &str,
     flat: bool,
 ) -> Result<Vec<u8>, BuildError> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = rustc_program();
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
     let out_file = work_dir.join(format!("{}.{}.{image_base}.out", spec.name, arch.name()));
-    let mut cmd = Command::new(rustc);
-    cmd.current_dir(work_dir).args([
+    let mut cmd = rustc_command(&rustc, work_dir, toolchain.as_deref());
+    cmd.args([
         "--edition=2024",
         "--target",
         arch.triple(),
@@ -242,4 +301,23 @@ fn compile(
         });
     }
     Ok(fs::read(&out_file)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn rustc_version_uses_pinned_channel_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("carrick-rustc-dir-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let reported = rustc_version_in(OsStr::new("rustc"), &dir, None);
+        let _ = fs::remove_dir_all(&dir);
+        let pinned = pinned_channel().expect("rust-toolchain.toml must pin a channel");
+        assert!(
+            reported.contains(&format!("rustc {pinned} ")) && !reported.contains("NOT pinned"),
+            "{reported}"
+        );
+    }
 }

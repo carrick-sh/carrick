@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
 use crate::{NoMemory, PageRef, Pooled, Ref, Sys, tables::Tables};
-use carrick_arch::{Access, Arch, Frame, Rights, UserVa, VaRange};
+use carrick_arch::{Access, Arch, Frame, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
     At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
     TablesL, Top,
@@ -121,7 +121,7 @@ pub enum NoFork {
 pub struct NewMapping<S: Sys> {
     /// `None` lets the space choose. A given place replaces what was there.
     pub at: Option<UserVa>,
-    pub pages: usize,
+    pub pages: Pages,
     pub rights: Rights,
     pub what: Mapped<S>,
 }

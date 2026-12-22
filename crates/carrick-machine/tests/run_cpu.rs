@@ -212,6 +212,10 @@ fn run_with_vm(
 }
 fn slow(cpu: CpuId) {
     if cpu == LAST {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "it gives the others time to go on without it, which is the mistake"
+        )]
         thread::sleep(TOO_EARLY);
     }
 }

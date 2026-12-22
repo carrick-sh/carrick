@@ -92,6 +92,11 @@ const TESTS: &[Test] = &[
         "x86_flush_waits_out_masked_section",
         x86_probes::flush_waits_out_masked_section,
     ),
+    ("a_cpu_flushes_its_own_range", smp::flushes_own_range),
+    (
+        "control_own_range_not_flushed",
+        smp::control_own_range_not_flushed,
+    ),
 ];
 
 #[cfg(target_os = "none")]

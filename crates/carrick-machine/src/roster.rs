@@ -184,6 +184,10 @@ pub fn run_cpu<B: Backend>(
     if outcome.is_err() {
         roster.end_on_panic(id);
         for other in (0..roster.cpus.get()).filter(|&other| other != id.0) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first panic is the one to report, and the other CPUs need their kick"
+            )]
             let _ = catch_unwind(AssertUnwindSafe(|| vm.kick(CpuId(other))));
         }
     }

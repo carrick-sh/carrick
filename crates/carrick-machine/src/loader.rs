@@ -74,7 +74,7 @@ impl KernelFile {
         let at = Gpa(end.next_multiple_of(PAGE));
         let record = BootRecord {
             protocol: PROTOCOL,
-            bytes: size_of::<BootRecord>() as u32,
+            bytes: u32::try_from(size_of::<BootRecord>()).expect("the record is small"),
             planted: planted(),
             ram_base: ram.base().0,
             ram_len: ram.len(),
@@ -112,9 +112,10 @@ fn forget_old_code(ram: &GuestRam, at: Gpa, len: usize) {
         len as u64 <= ram_len.saturating_sub(skip),
         "segment inside RAM"
     );
+    let skip = usize::try_from(skip).expect("segment inside RAM");
     // SAFETY: `write` just checked and copied `len` bytes at `at` inside this mapping.
     unsafe {
-        let start = host.add(skip as usize);
+        let start = host.add(skip);
         sys_icache_invalidate(start.as_ptr().cast(), len);
     }
 }

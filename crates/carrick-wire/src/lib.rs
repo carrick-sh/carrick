@@ -14,6 +14,8 @@ pub mod mistakes;
 mod racy;
 mod record;
 mod slot;
+mod stop;
+mod ticks;
 pub mod x86;
 
 pub use boot::*;
@@ -23,3 +25,5 @@ pub use mistake::*;
 pub use racy::*;
 pub use record::*;
 pub use slot::*;
+pub use stop::*;
+pub use ticks::*;
