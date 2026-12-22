@@ -3835,13 +3835,24 @@ fn soft_run_root_resident_survives_a_workers_raw_exit() {
 }
 
 /// #4258 L7b.4: `exit_group` from the running worker while the root is
-/// parked in the ring. The process ends with the worker's status.
+/// parked in the ring. The process ends with the worker's status, and the
+/// ring retires the root itself: the run ends as the loaded root's own exit,
+/// with no call and no cancelled record handed to the host.
 #[test]
 fn soft_run_root_resident_exit_group_from_a_running_worker() {
     let record = assert_root_resident_row("root_resident_exit_group", (Some(7), ""));
-    assert!(
-        root_residency(&record, "resident_head_drains") > 0,
-        "the root's cancelled record is drained in place, on its own seat: {record}"
+    assert_eq!(
+        (
+            &record["terminal_owner"],
+            &record["forwarded_syscalls"],
+            root_residency(&record, "resident_head_drains"),
+        ),
+        (
+            &serde_json::json!("loaded_root_exit"),
+            &serde_json::json!([]),
+            0
+        ),
+        "the ring retires the resident root of a closing group: {record}"
     );
 }
 
@@ -3912,4 +3923,115 @@ fn soft_run_root_resident_host_read_returns_to_its_registered_record() {
         1,
         "the root's read is the run's one host read: {record}"
     );
+}
+
+/// What this host's own Linux gives the same binary: the stop rows' oracle.
+fn native_row(mode: &str, rootfs: &Path) -> (Option<i32>, String) {
+    let run = Command::new(rootfs.join(mode))
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run the fixture on the host's Linux");
+    (
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+    )
+}
+
+fn assert_root_resident_row_matches_native(mode: &str, expected: &str) {
+    let rootfs = fixture_rootfs("a64_root_resident.c", mode);
+    assert_eq!(
+        native_row(mode, rootfs.path()),
+        (Some(0), expected.to_owned()),
+        "{mode} on the host's Linux (exits named in a64_root_resident.c)"
+    );
+    assert_root_resident_row(mode, (Some(0), expected));
+}
+
+/// #4258 L7b.4 on L7b.3b's ring job control: the resident root stops and
+/// continues its child and waits for both, beside its live worker. Its waits
+/// end by child events, and it keeps its registered record.
+#[test]
+fn soft_run_root_resident_group_stop_and_continue() {
+    assert_root_resident_row_matches_native("root_resident_stop", "RESIDENT_STOP_OK\n");
+}
+
+/// #4258 L7b.4 edge 4: the resident root kills its child while the child is
+/// stopped in the ring, and reaps it by signal 9.
+#[test]
+fn soft_run_root_resident_sigkill_while_stopped() {
+    assert_root_resident_row_matches_native("root_resident_stop_kill", "RESIDENT_STOP_KILL_OK\n");
+}
+
+/// Run `root_resident_read_stop` under `command`: the byte its root reads is
+/// written only after its `C`, so no earlier pass of the read can return it.
+fn run_read_stop(mut command: std::process::Command) -> (Option<i32>, String) {
+    use std::io::{Read as _, Write as _};
+
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the read-stop row");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    // `timeout`'s kill closes stdout, so neither read can outlive the bound.
+    let mut out = vec![0u8; 2];
+    if stdout.read_exact(&mut out).is_ok() && out == b"C\n" {
+        stdin.write_all(b"R").expect("release the restarted read");
+    }
+    stdout
+        .read_to_end(&mut out)
+        .expect("read the guest's output");
+    let status = child.wait().expect("reap the run").code();
+    (status, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// #4258 L7b.4 edge 2: the root is off its seat in a host read when its child
+/// stops, and again when it continues. Each `SIGCHLD` interrupts the read,
+/// brings the root back onto its registered record for its `SA_RESTART`
+/// handler, and the read restarts and returns the harness's byte.
+#[test]
+fn soft_run_root_resident_host_read_survives_stop_and_continue() {
+    const MODE: &str = "root_resident_read_stop";
+    let bounded = || {
+        let mut command = std::process::Command::new("timeout");
+        command.args(["--signal=KILL", &THREAD_RUN_BOUND.as_secs().to_string()]);
+        command
+    };
+    let expected = (Some(0), "C\nRESIDENT_READ_STOP_OK\n".to_owned());
+    let rootfs = fixture_rootfs("a64_root_resident.c", MODE);
+
+    let mut native = bounded();
+    native.arg(rootfs.path().join(MODE));
+    assert_eq!(
+        run_read_stop(native),
+        expected,
+        "{MODE} on the host's Linux (exits named in a64_root_resident.c)"
+    );
+
+    let diag = tempfile::tempdir().unwrap();
+    let (summary, stderr) = (diag.path().join("summary.json"), diag.path().join("stderr"));
+    let mut soft = bounded();
+    soft.arg(assert_cmd::cargo::cargo_bin("carrick"))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .env(
+            "CARRICK_RUN_ID",
+            format!("3948-stop-{}", std::process::id()),
+        )
+        .args(["--", "/root_resident_read_stop"])
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    let ran = run_read_stop(soft);
+    let stderr = std::fs::read_to_string(&stderr).unwrap_or_default();
+    let record = std::fs::read_to_string(&summary).unwrap_or_default();
+    assert_eq!(
+        ran, expected,
+        "{MODE} (exits named in a64_root_resident.c): stderr={stderr}\nrecord={record}"
+    );
+    let record = serde_json::from_str(&record).expect("a finished run writes its summary");
+    assert_root_stayed_resident(&record, MODE);
 }
