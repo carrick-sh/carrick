@@ -5,7 +5,7 @@
  * Each case runs in its own forked process and prints its name when it
  * passes; `root` then repeats the first one in the run's root, unless built
  * with HOST_LOADED_ROOT. A wait nobody interrupts hangs its case. Exit
- * statuses 18..39 name the failed check.
+ * statuses 18..40 name the failed check.
  *
  *   read-eintr     SIGCHLD handler, no SA_RESTART: read(2) returns EINTR.
  *   read-restart   SA_RESTART: the read restarts and takes the byte that the
@@ -20,6 +20,15 @@
  *                  the parent's waits itself.
  *   one            two threads read and both can take SIGCHLD: the handler
  *                  runs once and at most one read is interrupted.
+ *   futex-timed-sibling
+ *                  a thread waits 300 ms on a word nobody changes while
+ *                  TIMED_EXITS children exit at least 100 ms apart and the
+ *                  main thread, in a read, runs their handler. Linux gives
+ *                  the main thread the signal, so no handler runs in the
+ *                  waiting thread and its wait ends with ETIMEDOUT at its
+ *                  first deadline: before the last exit. stderr gets the
+ *                  result, the time, the handler runs so far, and how many of
+ *                  them (`own`) were in the waiting thread.
  *
  * A handler that finds the parent short of its wait forks the next child, so
  * no case depends on when a child exits. The children's sleeps only let the
@@ -34,7 +43,8 @@ typedef unsigned int u32;
 enum {
     NR_READ = 0, NR_WRITE = 1, NR_SIGACTION = 13, NR_SIGPROCMASK = 14,
     NR_NANOSLEEP = 35, NR_CLONE = 56, NR_EXIT = 60, NR_WAIT4 = 61,
-    NR_FUTEX = 202, NR_EXIT_GROUP = 231, NR_PIPE2 = 293
+    NR_FUTEX = 202, NR_CLOCK_GETTIME = 228, NR_EXIT_GROUP = 231,
+    NR_PIPE2 = 293
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -51,7 +61,8 @@ __asm__(".global restorer\nrestorer:\n mov $15, %eax\n syscall\n ud2\n");
 enum {
     NR_READ = 63, NR_WRITE = 64, NR_SIGACTION = 134, NR_SIGPROCMASK = 135,
     NR_NANOSLEEP = 101, NR_CLONE = 220, NR_EXIT = 93, NR_WAIT4 = 260,
-    NR_FUTEX = 98, NR_EXIT_GROUP = 94, NR_PIPE2 = 59
+    NR_FUTEX = 98, NR_CLOCK_GETTIME = 113, NR_EXIT_GROUP = 94,
+    NR_PIPE2 = 59
 };
 static inline i64 sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x8 __asm__("x8") = nr;
@@ -71,12 +82,15 @@ __asm__(".global restorer\nrestorer:\n mov x8, #139\n svc #0\n brk #0\n");
 extern void restorer(void);
 
 #define ROUNDS 32
+#define TIMED_EXITS 10
 #define THREAD_FLAGS 0x50f00UL /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
 #define EINTR 4
 #define ECHILD 10
 #define EAGAIN 11
+#define ETIMEDOUT 110
+#define CLOCK_MONOTONIC 1
 #define SIGCHLD 17
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
@@ -198,10 +212,49 @@ static void race(void) {
     }
 }
 
-/* The second thread of the quiet cases and of `one`. */
+static u64 now_ms(void) {
+    u64 time[2];
+    check(sys(NR_CLOCK_GETTIME, CLOCK_MONOTONIC, (u64)time, 0, 0) == 0, 40);
+    return time[0] * 1000 + time[1] / 1000000;
+}
+static void note(const char *label, u64 value) {
+    char text[32];
+    u32 at = sizeof(text);
+    do {
+        text[--at] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    u64 len = 0;
+    while (label[len]) {
+        len++;
+    }
+    sys(NR_WRITE, 2, (u64)label, len, 0);
+    sys(NR_WRITE, 2, (u64)(text + at), sizeof(text) - at, 0);
+}
+static volatile u32 handled_by_waiter;
+static void timed_wait(void) {
+    u64 limit[2] = {0, 300000000};
+    u64 start = now_ms();
+    i64 got = sys(NR_FUTEX, (u64)&word, FUTEX_WAIT_PRIVATE, 0, (u64)limit);
+    u32 exits = handled;
+    u64 took = now_ms() - start;
+    finished = 1;
+    note("futex-timed-sibling errno=", (u64)-got);
+    note(" ms=", took);
+    note(" exits=", exits);
+    note(" own=", handled_by_waiter);
+    sys(NR_WRITE, 2, (u64) "\n", 1, 0);
+    check(got == -ETIMEDOUT && took >= 299 && exits < TIMED_EXITS, 40);
+    put(in[1]);
+}
+
+/* The second thread of the quiet cases, `one` and `futex-timed-sibling`. */
 static volatile u32 reader;
+static volatile u32 timed;
 static __attribute__((noreturn, used)) void thread_entry(void) {
-    if (reader) {
+    if (timed) {
+        timed_wait();
+    } else if (reader) {
         i64 got = get(other[0]);
         while (got == -EINTR) {
             other_result++;
@@ -307,6 +360,24 @@ static void one(void) {
     join_thread();
     check(handled == 1 && interrupted + other_result <= 1, 39);
 }
+static void on_child_timed(int signal) {
+    (void)signal;
+    u64 frame = (u64)__builtin_frame_address(0);
+    if (frame - (u64)thread_stack < sizeof(thread_stack)) {
+        handled_by_waiter++;
+    }
+    if (++handled < TIMED_EXITS && !finished) {
+        spawn_child(100000000);
+    }
+}
+static void futex_timed_sibling(void) {
+    timed = 1;
+    handle((u64)&on_child_timed, SA_RESTART);
+    spawn_thread();
+    spawn_child(100000000);
+    check(get(in[0]) == 1, 38);
+    join_thread();
+}
 
 static void open_pipes(void) {
     check(sys(NR_PIPE2, (u64)in, 0, 0, 0) == 0, 18);
@@ -339,6 +410,7 @@ static __attribute__((noreturn, used)) void main_thread(void) {
     run("ignored\n", quiet_ignored);
     run("blocked\n", quiet_blocked);
     run("one\n", one);
+    run("futex-timed-sibling\n", futex_timed_sibling);
 #ifndef HOST_LOADED_ROOT
     open_pipes();
     read_eintr();

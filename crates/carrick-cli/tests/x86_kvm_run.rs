@@ -3305,7 +3305,7 @@ fn mounted_static_x86_a_childs_exit_interrupts_its_parents_waits() {
         (
             Some(0),
             "read-eintr\nread-restart\nfutex-eintr\nfutex-restart\nrace\n\
-             default\nignored\nblocked\none\nroot\n"
+             default\nignored\nblocked\none\nfutex-timed-sibling\nroot\n"
         ),
         "native oracle"
     );
