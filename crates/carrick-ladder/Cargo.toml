@@ -16,6 +16,6 @@ carrick-machine.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
-
-[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
