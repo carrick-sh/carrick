@@ -9,8 +9,13 @@ carrick_wire::mistakes! {
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
     ClosedBesideErrands => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// A process is killed, and its thread never hears of it.
-    KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
-        says "a process ends, and its thread hasn't heard of it"];
+    KillTellsNobody => [
+        "carrick-ladder a_kill_ends_a_program"
+            says "a process ends, and its thread hasn't heard of it",
+        "carrick-kernel model::forks::one::the_end_and_a_kill"
+            says "a process ends, and its thread goes on",
+        "carrick-kernel model::forks::one::the_first_one_leaves_beside_a_kill"
+            says "a process ends, and its thread goes on"];
     /// Two want to end a process, and the second one says how it has ended.
     TheSecondEndWins => [
         "carrick-ladder the_first_to_end_a_process_wins"
