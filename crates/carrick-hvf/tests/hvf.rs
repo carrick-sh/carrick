@@ -318,7 +318,9 @@ impl Machine {
                 // 39 bits, 4 KiB pages, tables read through the caches, 36 physical bits.
                 register(arm64::TCR_EL1, 1 << 32 | 1 << 23 | 0x3500 | 25),
                 register(arm64::TTBR0_EL1, TABLE),
-                register(arm64::SCTLR_EL1, 0x30d5_1805), // translation and caches on
+                // Translation and caches on. Bits 7 and 8, ITD and SED, are reserved as 1 on a CPU that runs no
+                // 32-bit programs (Arm `SCTLR_EL1`), and no Mac's does. An M4 reads them as 1, whatever was written.
+                register(arm64::SCTLR_EL1, 0x30d5_1985),
             ],
         }
     }
@@ -426,7 +428,7 @@ fn a_dead_cpu_shows_its_registers() {
         want += &format!(" X{n}={:#x}", n + 1);
     }
     want += &format!(
-        " SCTLR_EL1=0x30d51805 TCR_EL1=0x100803519 MAIR_EL1=0xff TTBR0_EL1={TABLE:#x} TTBR1_EL1=0x0 \
+        " SCTLR_EL1=0x30d51985 TCR_EL1=0x100803519 MAIR_EL1=0xff TTBR0_EL1={TABLE:#x} TTBR1_EL1=0x0 \
          VBAR_EL1=0x800 TPIDR_EL1=0x42 SP_EL0=0x41 SP_EL1=0x40 ELR_EL1=0x43 SPSR_EL1=0x3c4 ESR_EL1=0x44 \
          FAR_EL1=0x45 CNTV_CVAL_EL0=0x46"
     );
