@@ -55,6 +55,7 @@ dependencies = [
  "carrick-arch",
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
+ "carrick-elf",
  "carrick-hvf",
  "carrick-kvm",
  "carrick-machine",
@@ -83,10 +84,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-elf"
+version = "0.0.0"
+dependencies = [
+ "carrick-wire",
+ "libc",
+]
+
+[[package]]
 name = "carrick-hvf"
 version = "0.0.0"
 dependencies = [
  "applevisor-sys",
+ "carrick-elf",
  "carrick-machine",
  "carrick-wire",
  "libc",
@@ -141,6 +151,7 @@ dependencies = [
 name = "carrick-machine"
 version = "0.0.0"
 dependencies = [
+ "carrick-elf",
  "carrick-wire",
  "libc",
 ]

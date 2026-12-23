@@ -63,9 +63,6 @@ fn every_number_is_linuxs() {
         assert_eq!(i32::from(Signal::SIGKILL.get()), libc::SIGKILL);
         assert_eq!(i32::from(Signal::SIGSEGV.get()), libc::SIGSEGV);
 
-        assert_eq!(x86_64::ELF_MACHINE, u32::from(libc::EM_X86_64));
-        assert_eq!(aarch64::ELF_MACHINE, u32::from(libc::EM_AARCH64));
-
         assert_eq!(Fd::STDIN.get(), u32::try_from(libc::STDIN_FILENO).unwrap());
         assert_eq!(
             Fd::STDOUT.get(),

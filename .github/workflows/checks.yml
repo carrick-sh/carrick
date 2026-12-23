@@ -13,7 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GUEST_CRATES: -p carrick-wire -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
+  GUEST_CRATES: -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
 
 jobs:
   checks:
@@ -28,6 +28,10 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          # If KVM ever refuses to enter a guest, the kernel's log says which field was wrong (#4436).
+          for dump in /sys/module/kvm_intel/parameters/dump_invalid_vmcs /sys/module/kvm_amd/parameters/dump_invalid_vmcb; do
+            if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
+          done
       # `rust-toolchain.toml` names the version and the bare targets.
       - run: rustup toolchain install --no-self-update && rustup target add aarch64-apple-darwin aarch64-unknown-linux-gnu
       - run: cargo fmt --all --check
@@ -48,6 +52,12 @@ jobs:
       - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
       # The bare guest has to link, not only type-check.
       - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
+      # What machine this was, and what its KVM had to say.
+      - if: failure()
+        run: |
+          uname -a
+          lscpu
+          sudo dmesg | tail -300
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
