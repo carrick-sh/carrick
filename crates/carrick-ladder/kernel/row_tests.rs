@@ -408,28 +408,37 @@ impl Row<'_, '_, '_> {
         // It keeps the other CPU, and wakes us only when ours has long been asleep.
         AIM.store(20_000, Relaxed);
         let other = self.launch(Does::PassAwake(1, rounds()));
-        let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
-        let mut in_time = 0;
+        let ms = record().counter_hz / 1_000;
+        let (mut far, mut in_time) = (10 * ms, 0);
         for _ in 0..rounds() {
-            let (half, later) = (after(5_000), after(10_000));
+            let now = Cpu::now().0;
+            let (half, later) = (Ticks(now + far / 2), Ticks(now + far));
             // This CPU's. In the first round we may change ours.
             let clock = Machine::clock();
             clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
-            self.sleep_until(after(100));
-            in_time += u32::from(Cpu::now() < half);
+            self.sleep_until(Ticks(Cpu::now().0 + ms / 10));
+            let is_in_time = Cpu::now() < half;
+            in_time += u32::from(is_in_time);
             // Or its alarm could still be set in the next round, and wake us there.
             self.sleep_until(later);
             clock.withdraw(self.at, &bell.node);
+            // The host may hold a CPU up, and nobody knows for how long. So after a round in which we came too late the
+            // later time is twice as far away, and a bit less after each other one. If nobody moves the alarm, we come
+            // too late each time.
+            far = if is_in_time {
+                (far - far / 8).max(10 * ms)
+            } else {
+                far * 2
+            };
+            assert!(
+                far < 1_000 * ms,
+                "an earlier time waited for the later alarm: only {in_time} were in time"
+            );
         }
         self.end_of(&other);
         shared().out[1].store(in_time.into(), Relaxed);
-        // The host may hold a CPU up for that long, but not every other time.
-        assert!(
-            in_time > rounds() / 2,
-            "an earlier time waited for the later alarm: only {in_time} were in time"
-        );
     }
     /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
     ///
