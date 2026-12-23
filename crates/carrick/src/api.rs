@@ -352,6 +352,10 @@ impl Running {
     }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
     /// let go of it, and all that it has started, or with the machine.
+    ///
+    /// Expect many small reads, however large your buffer is. What a program writes comes at once, and not when there is
+    /// enough of it. So one that prints short lines without a pause can take hundreds of thousands of reads for a few
+    /// million lines. If you do something costly with each of them, such as to draw or to send, collect some first.
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         let [stdout, _] = &mut self.output;
         stdout.take()

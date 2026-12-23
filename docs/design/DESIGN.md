@@ -564,6 +564,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 - **Only our own pipes are looked at again.** A write to what the embedder lent may hang, and nobody knows before. So that is one write for each answer.
 - **The word is no authority.** If it says that more has come than the ring holds, or less than the host has taken, the machine ends, at the first look and at every later one. The kernel accepts an answer only for bytes that it has.
 - **Nothing is lost between the last look and the answer.** Whatever comes then waits in the ring, and the kernel asks for it when it has the answer.
+- **What it costs: the embedder reads more often, and less each time.** For 4 million short lines, that was 1.5 times as often on an M4, 3 to 4 times on bare-metal x86-64 with 2 CPUs, and 20 times on a VM inside a VM. On the M4, the time fell from 1.45 to 0.53 s all the same, and the CPU time by half, the reader's included. To look again only from 4 KiB on kept the reads few, and gained nothing (#4570).
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 
