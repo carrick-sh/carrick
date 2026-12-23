@@ -4,7 +4,7 @@
 //! [`alone`](crate::alone::alone). What belongs to a CPU is in the machine's record of that CPU, or in
 //! [`Fake`]'s. A host thread knows only which CPU it has now.
 //!
-//! [`Fake::run`] starts a machine with one thread for each CPU.
+//! [`Fake::run`] starts a machine with one thread for each CPU, and [`FakeCpu::boot`] one with a kernel.
 //!
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
 //! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
@@ -43,7 +43,7 @@ pub struct Setup {
     pub cpus: u32,
     /// In whole blocks of 2 MiB.
     pub ram: u64,
-    /// What a CPU does at a drain point.
+    /// What a CPU of [`Fake`] does at a drain point. A kernel has its own.
     pub drain: Errands,
 }
 
@@ -60,11 +60,12 @@ pub struct Machine {
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
     power: Mutex<Power>,
-    /// All have finished, and nobody has anything left to do.
+    /// All have finished, and nobody has anything left to do. Or one has halted.
     over: Condvar,
     /// [`Fake::run`] has seen that.
     #[cfg(carrick_planted)]
     returned: AtomicBool,
+    threads: threads::Threads,
 }
 struct One {
     head: CpuHead,
@@ -85,9 +86,11 @@ impl One {
         self.alarm.lock().expect("a panic ends the process")
     }
 }
-/// Who sleeps. Nobody touches it under Miri.
+/// Who sleeps. Under Miri no CPU touches it until it halts.
 struct Power {
     idle: [bool; MAX_CPUS],
+    /// What the first one that halted said.
+    halted: Option<HaltCode>,
 }
 
 static MACHINE: OnceLock<Machine> = OnceLock::new();
@@ -129,10 +132,12 @@ impl Machine {
             finished: AtomicUsize::new(0),
             power: Mutex::new(Power {
                 idle: [false; MAX_CPUS],
+                halted: None,
             }),
             over: Condvar::new(),
             #[cfg(carrick_planted)]
             returned: AtomicBool::new(false),
+            threads: threads::Threads::new(setup.cpus),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");

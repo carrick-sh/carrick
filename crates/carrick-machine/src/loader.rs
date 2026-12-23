@@ -2,8 +2,8 @@
 use crate::{CpuCount, GuestRam, HostFacts, Machine, OutsideRam, RegisterValue};
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
-    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, SlotTable, TraceRing, bytes_of,
-    planted, wrong,
+    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, PersonalityName, SlotTable,
+    TraceRing, bytes_of, planted, wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -79,6 +79,24 @@ impl KernelFile {
                 .collect::<Option<_>>()
                 .ok_or(BadKernel::BadSegment)?,
         })
+    }
+    /// No kernel, for a test whose kernel is code of its own. It gets what a kernel finds around it in RAM.
+    pub fn none() -> KernelFile {
+        let nothing = RegisterValue {
+            register: 0,
+            _pad: 0,
+            value: 0,
+        };
+        KernelFile {
+            note: KernelNote {
+                protocol: PROTOCOL,
+                machine: 0,
+                personalities: [PersonalityName::of(b""); 4],
+                registers: [nothing; 12],
+            },
+            entry: 0,
+            segments: Vec::new(),
+        }
     }
     pub fn note(&self) -> &KernelNote {
         &self.note
