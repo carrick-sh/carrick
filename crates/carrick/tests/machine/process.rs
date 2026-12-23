@@ -309,17 +309,16 @@ fn no_signal_comes_to_our_threads() {
             program.as_ref().unwrap().loaded().unwrap();
             assert_eq!(mask(libc::SIG_BLOCK, &[SIGNAL]), before, "the caller's");
             // SAFETY: to this process, which handles it.
-            unsafe { libc::kill(libc::getpid(), SIGNAL) };
+            let send = || assert_eq!(unsafe { libc::kill(libc::getpid(), SIGNAL) }, 0);
+            send();
+            // Whoever took it has handled it before it ends.
             drop(machine);
-            let mut pending = MaybeUninit::uninit();
-            // SAFETY: the first call fills it in.
-            let waits = unsafe {
-                libc::sigpending(pending.as_mut_ptr());
-                libc::sigismember(pending.as_ptr(), SIGNAL)
-            };
-            let now = (waits, HANDLED.load(Relaxed));
-            assert_eq!(now, (1, 0), "a thread of ours took it");
+            assert_eq!(HANDLED.load(Relaxed), 0, "a thread of ours took it");
             mask(libc::SIG_UNBLOCK, &[SIGNAL]);
+            if cfg!(target_os = "macos") {
+                // There the first one waits for a thread that isn't this one, in a process without us too.
+                send();
+            }
             assert_eq!(HANDLED.load(Relaxed), 1, "it was for us");
         })
     };
@@ -428,6 +427,13 @@ fn descriptors() -> BTreeMap<RawFd, ((libc::dev_t, libc::ino_t), i32, bool)> {
                 libc::fcntl(fd, flags),
                 libc::fcntl(fd, own),
             )
+        };
+        // A Mac sets this one itself when somebody writes, in a process without us too.
+        const WAS_WRITTEN: i32 = 0x1_0000;
+        let flags = if cfg!(target_os = "macos") {
+            flags & !WAS_WRITTEN
+        } else {
+            flags
         };
         let which = (it.st_dev, it.st_ino);
         Some((fd, (which, flags, own & libc::FD_CLOEXEC != 0)))

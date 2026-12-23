@@ -293,8 +293,8 @@ pub enum Stdio {
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of
     /// its own: `SIGPIPE` goes to the whole process there, and ends it unless you ignore the signal or handle it. A
-    /// program in Rust ignores it from the start. Only a flag on the open file would prevent that, and everybody
-    /// who shares the file would have it.
+    /// program in Rust ignores it from the start, and one in C has to ask for that. Or take [`Stdio::Piped`] and
+    /// write the bytes yourself: our own pipes never send it.
     Inherit,
 }
 

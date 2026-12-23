@@ -624,7 +624,8 @@ mod on_carrick {
         });
         // The harness says something before and after that.
         let there = said.windows(wanted.len()).any(|part| part == wanted);
-        let said = String::from_utf8_lossy(&said);
+        // Indented, or whoever counts tests would take the one in there for another.
+        let said = String::from_utf8_lossy(&said).replace('\n', "\n    ");
         assert!(there, "it came in another order: {said}");
     }
     /// It would end with 1 if a write failed. The host hears that it has loaded and that it has ended, after a
