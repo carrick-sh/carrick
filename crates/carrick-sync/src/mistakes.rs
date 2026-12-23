@@ -214,6 +214,19 @@ carrick_wire::mistakes! {
     /// Of those in line, the first to see the lock left takes it.
     AnybodyInLineGoesFirst => ["carrick-sync whoever_has_waited_longest_goes_first"
         says "whoever came later has gone first"];
+    /// Whoever is next leaves the lock to somebody who isn't there. So each time it costs 50 looks, and then the
+    /// first to see it takes it.
+    WhoeverIsNextHoldsBack => ["carrick-sync the_line_keeps_its_order"
+        says "it's next, and holds back"];
+    /// Whoever is in line takes a new number at each look. So whoever has waited longest isn't first any more.
+    ANewNumberAtEachLook => ["carrick-sync the_line_keeps_its_order"
+        says "a higher number has stayed there"];
+    /// Whoever has a lower number than the one at the lock doesn't say it. So whoever is quicker to speak goes first.
+    AHigherNumberStays => ["carrick-sync the_line_keeps_its_order"
+        says "a higher number has stayed there"];
+    /// Looks at a lock that was left count for the next time that it's left.
+    LooksFromBeforeCount => ["carrick-sync the_line_keeps_its_order"
+        says "it has counted looks from before"];
     /// Whoever has seen the lock open, and was too late, doesn't get in line.
     InLineOnlyIfItIsHeld => ["carrick-sync whoever_is_too_late_gets_in_line"
         says "too late each time, and it never gets in line"];

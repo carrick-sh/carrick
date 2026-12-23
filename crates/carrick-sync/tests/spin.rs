@@ -232,6 +232,60 @@ fn whoever_still_waits_says_it_again() {
     })
 }
 
+/// Somebody who is stopped at each look once it is in line, until we let it look again.
+struct Steps {
+    go: Sender<()>,
+    news: Receiver<bool>,
+}
+impl Steps {
+    /// While the caller holds the lock.
+    fn new<'a>(s: &'a thread::Scope<'a, '_>, lock: &'a SpinLock<Os>) -> Steps {
+        let (go, goes) = channel::<()>();
+        let (tells, news) = channel();
+        s.spawn(move || {
+            let look = |n| {
+                if n >= PATIENCE {
+                    _ = tells.send(false);
+                    _ = goes.recv()
+                }
+            };
+            hold(lock, look, || ());
+            _ = tells.send(true)
+        });
+        assert!(!news.recv().unwrap(), "it got in, and the lock was held");
+        Steps { go, news }
+    }
+    /// One look more. Says whether it has got in.
+    fn gets_in(&self) -> bool {
+        self.go.send(()).unwrap();
+        self.news.recv().unwrap()
+    }
+}
+/// Two are in line. Whatever comes between, and whoever says a number first, the lock is left to the first of them.
+#[test]
+fn the_line_keeps_its_order() {
+    let lock = &SpinLock::<Os>::new();
+    thread::scope(|s| {
+        let mut both = None;
+        let wait = || both = Some([Steps::new(s, lock), Steps::new(s, lock)]);
+        hold(lock, |_| (), wait);
+        let [first, second] = both.unwrap();
+        // The first one is stopped, so we get in after 50 looks, and take its number back. The second one is quicker
+        // to say its number.
+        let says_it_first = || assert!(!second.gets_in() && !first.gets_in());
+        assert_eq!(hold(lock, |_| (), says_it_first), PATIENCE);
+        for _ in 1..PATIENCE {
+            assert!(!second.gets_in(), "a higher number has stayed there")
+        }
+        assert_eq!(hold(lock, |_| (), says_it_first), PATIENCE);
+        for _ in 1..PATIENCE {
+            assert!(!second.gets_in(), "it has counted looks from before")
+        }
+        assert!(first.gets_in(), "it's next, and holds back");
+        assert!(second.gets_in(), "nobody else is there")
+    })
+}
+
 thread_local! {
     /// Somebody who comes, and has said a number, just before this thread opens a lock. It has looked for one already.
     static SAYS_IT_TOO_LATE: Cell<Option<(Sender<()>, Receiver<()>)>> = const { Cell::new(None) };

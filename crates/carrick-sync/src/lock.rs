@@ -400,19 +400,31 @@ impl<P: Platform> SpinLock<P> {
         let takes_back = loop {
             let next = self.next.load(Relaxed);
             let now = self.state.load(Relaxed);
+            let last_to_go = if wrong!(WhoeverIsNextHoldsBack) {
+                next.saturating_sub(1)
+            } else {
+                next
+            };
             let is_first = if wrong!(AnybodyInLineGoesFirst) {
                 number != NO_NUMBER
             } else {
-                number <= next
+                number <= last_to_go
             };
             let goes = is_first || left >= Self::PATIENCE || wrong!(NobodyHoldsBack);
             let may_take = now == OPEN || now == LEFT && goes;
             if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
                 break now == LEFT || number != NO_NUMBER || wrong!(TakesBackAnothersNumber);
             }
-            left = if now == LEFT { left + 1 } else { 0 };
+            left = if now == LEFT {
+                left + 1
+            } else if wrong!(LooksFromBeforeCount) {
+                left
+            } else {
+                0
+            };
             // It doesn't matter what this look has found.
-            let gets_in_line = looks >= Self::PATIENCE && number == NO_NUMBER;
+            let has_none = number == NO_NUMBER || wrong!(ANewNumberAtEachLook);
+            let gets_in_line = looks >= Self::PATIENCE && has_none;
             if gets_in_line && (now == HELD || !wrong!(InLineOnlyIfItIsHeld)) {
                 let last = self.taken.load(Relaxed);
                 // If somebody else has just taken that one, we try again after the next look.
@@ -421,7 +433,8 @@ impl<P: Platform> SpinLock<P> {
                 }
             }
             // Again and again, because whoever gets in from the line takes back what was said, for all of us.
-            let is_next = number != NO_NUMBER && (next == 0 || number < next);
+            let is_lower = number < next && !wrong!(AHigherNumberStays);
+            let is_next = number != NO_NUMBER && (next == 0 || is_lower);
             if is_next && !silent {
                 self.next.store(number, Relaxed);
                 if wrong!(SaysItOnlyOnce) {

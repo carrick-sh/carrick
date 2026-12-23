@@ -481,7 +481,7 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 | In line | each of the other N − 1 at most once, because after that its number is higher |
 | All in all | about 50 looks and N holds. If a hold is longer than 50 looks, that's N turns |
 
-**A few turns more are possible.** Between the moment when somebody in line gets in and the next look of those who wait, the lock knows no number. If it opens just then, it's anybody's, and that may be whoever has just been in. So that takes holds shorter than a look, some 10 to 50 ns.
+**A few turns more are possible.** Between the moment when somebody in line gets in and the next look of those who wait, the lock knows no number. If it opens just then, it's anybody's, and that may be whoever has just been in. And its number has to travel before anybody else sees it. So that takes short holds: up to about 0.3 µs, between cores that are far from each other.
 
 **What doesn't follow:**
 
