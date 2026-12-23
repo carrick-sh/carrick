@@ -3,8 +3,8 @@
 //! Covers:
 //! - `MOV CR0/CR2/CR3/CR4/CR8` and `MOV DR0..DR7`
 //! - `RDMSR` / `WRMSR` over [`crate::msr::MsrFile`]
-//! - `LGDT`, `LIDT`, `LTR`, `LLDT` and unprivileged/UMIP queries `SGDT`, `SIDT`, `SLDT`, `STR`, `SMSW`
-//! - `MOV` to and from a segment register, and what `LAR`, `LSL`, `VERR` and `VERW` say of a segment
+//! - `LGDT`, `LIDT` and unprivileged/UMIP queries `SGDT`, `SIDT`, `SLDT`, `STR`, `SMSW`
+//! - what is in [`crate::segment`]
 //! - `SWAPGS`, `SYSRET` / `SYSRETQ`, `IRET` / `IRETD` / `IRETQ`
 //! - `HLT`, `INVLPG`, `CLI`, `STI`, `CLAC`, `STAC`, `XSETBV`, `XGETBV`
 //! - `CPUID` routed through [`crate::cpuid::CpuidAuthority`]
@@ -13,16 +13,18 @@ use carrick_wire::wrong;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::cflow::compute_effective_va;
-use crate::context::{
-    DescriptorTablePtr, SoftCpuContext, SoftSegment, X86Exception, reg, write_reg_sized,
-};
+use crate::context::{DescriptorTablePtr, SoftCpuContext, SoftSegment, X86Exception, reg};
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{SensitiveOp, gpr_index};
 use crate::mmu::{
-    SoftAccessKind, SoftMmuMemory, check_guest_alignment, check_system_write, is_canonical_va,
-    read_guest_bytes, read_system_bytes, write_guest_bytes, write_system_bytes,
+    SoftAccessKind, SoftMmuMemory, check_guest_alignment, is_canonical_va, read_guest_bytes,
+    write_guest_bytes,
 };
 use crate::msr::{EFER_LMA, EFER_LME, EFER_SCE, MsrCapabilities, MsrIndex};
+use crate::segment::{
+    Selector, emulate_ask_segment, emulate_lldt, emulate_ltr, emulate_mov_segment,
+    load_segment_descriptor, write_selector,
+};
 
 const CR0_PE: u64 = 1 << 0;
 const CR0_ET: u64 = 1 << 4;
@@ -48,15 +50,6 @@ const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 const CR4_UNSUPPORTED_MASK: u64 = (0x7 << 13) | (1 << 19) | (0x3ff << 22) | 0xffff_ffff_0000_0000;
 
-/// What a descriptor of the system can be: a table, a task that nobody runs or that somebody runs, or a gate.
-const LDT: u8 = 2;
-const FREE_TSS: u8 = 0x9;
-const BUSY_TSS: u8 = 0xb;
-const CALL_GATE: u8 = 0xc;
-/// Where the upper half of a descriptor of 16 bytes would have a type, if it were one of 8.
-const UPPER_TYPE: u64 = 0x1f << 40;
-
-const RFLAGS_ZF: u64 = 1 << 6;
 const RFLAGS_IF: u64 = 1 << 9;
 const RFLAGS_NT: u64 = 1 << 14;
 const RFLAGS_RF: u64 = 1 << 16;
@@ -91,102 +84,6 @@ fn dr_index(r: Register) -> Option<usize> {
         Register::DR7 => Some(7),
         _ => None,
     }
-}
-
-/// Decoded GDT or LDT segment descriptor with deferred Accessed-bit (`bit 40`) writeback,
-/// committed only after all instruction/gate checks succeed.
-pub(crate) struct LoadedSegment {
-    pub desc: u64,
-    pub seg: SoftSegment,
-    desc_va: u64,
-    writeback_desc: Option<u64>,
-}
-
-impl LoadedSegment {
-    pub(crate) fn precheck_accessed_write<M: SoftMmuMemory>(
-        &self,
-        ctx: &mut SoftCpuContext,
-        mem: &mut M,
-        va: u64,
-    ) -> Result<(), X86Exception> {
-        if self.writeback_desc.is_some() {
-            check_system_write(ctx, mem, self.desc_va, 8).map_err(|fault| fault.exception(va))?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn commit_accessed_write<M: SoftMmuMemory>(
-        &self,
-        ctx: &mut SoftCpuContext,
-        mem: &mut M,
-        va: u64,
-    ) -> Result<(), X86Exception> {
-        if let Some(accessed) = self.writeback_desc {
-            write_system_bytes(ctx, mem, self.desc_va, &accessed.to_le_bytes())
-                .map_err(|fault| fault.exception(va))?;
-        }
-        Ok(())
-    }
-}
-
-/// Where the descriptor of `sel` begins, if its table has `len` bytes there: the GDT, or the LDT if there is one.
-fn descriptor_at(ctx: &SoftCpuContext, sel: u16, len: u64) -> Option<u64> {
-    let (base, limit) = match sel & 4 {
-        0 => (ctx.gdtr.base, u32::from(ctx.gdtr.limit)),
-        _ if ctx.ldtr.is_unusable() => return None,
-        _ => (ctx.ldtr.base, ctx.ldtr.limit),
-    };
-    let (offset, last) = (u64::from(sel & !7), len - 1);
-    let at = base.wrapping_add(offset);
-    let inside = offset + last <= u64::from(limit);
-    (inside && is_canonical_va(at) && is_canonical_va(at.wrapping_add(last))).then_some(at)
-}
-
-/// The byte that the segment ends with.
-fn descriptor_limit(desc: u64) -> u32 {
-    let limit = ((desc & 0xffff) | ((desc >> 48) & 0xf) << 16) as u32;
-    if desc & 1 << 55 != 0 {
-        limit << 12 | 0xfff
-    } else {
-        limit
-    }
-}
-
-/// What a register keeps of the descriptor `desc`. The base has 32 bits here, and 64 in the longer ones of a system.
-fn segment_of(sel: u16, desc: u64) -> SoftSegment {
-    SoftSegment {
-        selector: sel,
-        base: ((desc >> 16) & 0xff_ffff) | ((desc >> 56) << 24),
-        limit: descriptor_limit(desc),
-        ar: ((desc >> 40) & 0xf0ff) as u32,
-    }
-}
-
-/// Read an 8-byte non-system descriptor from the table that `sel` names, staging its
-/// architectural Accessed bit (`bit 40`) without mutating memory until commit.
-pub(crate) fn load_segment_descriptor<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    sel: u16,
-    sel_err: u32,
-) -> Result<LoadedSegment, X86Exception> {
-    let Some(desc_va) = descriptor_at(ctx, sel, 8) else {
-        return Err(X86Exception::general_protection(va, sel_err));
-    };
-    let mut raw_bytes = [0u8; 8];
-    read_system_bytes(ctx, mem, desc_va, &mut raw_bytes).map_err(|fault| fault.exception(va))?;
-    let desc = u64::from_le_bytes(raw_bytes);
-    let s = ((desc >> 44) & 1) != 0;
-    let p = ((desc >> 47) & 1) != 0;
-    let writeback_desc = (s && p && (desc & (1 << 40)) == 0).then_some(desc | (1 << 40));
-    let final_desc = writeback_desc.unwrap_or(desc);
-    Ok(LoadedSegment {
-        desc: final_desc,
-        seg: segment_of(sel, final_desc),
-        desc_va,
-        writeback_desc,
-    })
 }
 
 /// Emulate CPL0 privileged and system instructions on `ctx` before falling back to host exit.
@@ -624,210 +521,7 @@ fn emulate_sldt_str<M: SoftMmuMemory>(
     } else {
         ctx.tr.selector
     };
-    write_selector(ctx, mem, va, raw, sel)?;
-    ctx.rip = resume;
-    Ok(resume)
-}
-
-/// Writes a selector to the first operand: 16 bits in memory, or a register of any size, which has zeros above them.
-fn write_selector<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    raw: &Instruction,
-    sel: u16,
-) -> Result<(), X86Exception> {
-    if raw.op0_kind() == OpKind::Register {
-        let r = raw.op0_register();
-        let idx = gpr_index(r).ok_or_else(|| X86Exception::invalid_opcode(va))?;
-        let above = if r.size() == 2 {
-            ctx.gpr[idx] & !0xffff
-        } else {
-            0
-        };
-        ctx.gpr[idx] = above | u64::from(sel);
-        return Ok(());
-    }
-    let ea = selector_in_memory(ctx, mem, va, raw, SoftAccessKind::Write)?;
-    write_guest_bytes(ctx, mem, ea, &sel.to_le_bytes()).map_err(|fault| fault.exception(va))
-}
-
-/// Reads a selector from this operand: 16 bits, wherever it is.
-fn read_selector<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    raw: &Instruction,
-    operand: u32,
-) -> Result<u16, X86Exception> {
-    if raw.op_kind(operand) == OpKind::Register {
-        let r = raw.op_register(operand);
-        let idx = gpr_index(r).ok_or_else(|| X86Exception::invalid_opcode(va))?;
-        return Ok(ctx.gpr[idx] as u16);
-    }
-    let ea = selector_in_memory(ctx, mem, va, raw, SoftAccessKind::Read)?;
-    let mut bytes = [0u8; 2];
-    read_guest_bytes(ctx, mem, ea, &mut bytes, SoftAccessKind::Read)
-        .map_err(|fault| fault.exception(va))?;
-    Ok(u16::from_le_bytes(bytes))
-}
-
-fn selector_in_memory<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    raw: &Instruction,
-    access: SoftAccessKind,
-) -> Result<u64, X86Exception> {
-    let ea = compute_effective_va(raw, ctx);
-    if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(1)) {
-        return Err(X86Exception::general_protection(va, 0));
-    }
-    check_guest_alignment(ctx, mem, ea, 2, 2, access, va)?;
-    Ok(ea)
-}
-
-/// May somebody at `cpl` use a segment through a selector with this `rpl`? Everybody may run conforming code.
-fn is_visible(desc: u64, cpl: u8, rpl: u8) -> bool {
-    let is_conforming_code = (desc >> 42) & 7 == 7;
-    is_conforming_code || (desc >> 45) as u8 & 3 >= cpl.max(rpl)
-}
-/// Not one that the system keeps for itself: a table, a task or a gate.
-fn is_code_or_data(desc: u64) -> bool {
-    desc & 1 << 44 != 0
-}
-fn is_writable_data(desc: u64) -> bool {
-    is_code_or_data(desc) && (desc >> 40) & 0b1010 == 0b0010
-}
-/// Data always is.
-fn is_readable(desc: u64) -> bool {
-    is_code_or_data(desc) && (desc >> 40) & 0b1010 != 0b1000
-}
-
-/// Intel's Software Developer's Manual, volume 2B, `MOV`. In 64-bit mode a stack segment may be null outside of ring 3.
-fn emulate_mov_segment<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    resume: u64,
-    raw: &Instruction,
-) -> Result<u64, X86Exception> {
-    let from = raw.op1_register();
-    if from.is_segment_register() {
-        let sel = match from {
-            Register::ES => ctx.es,
-            Register::CS => ctx.cs,
-            Register::SS => ctx.ss,
-            Register::DS => ctx.ds,
-            Register::FS => ctx.fs,
-            _ => ctx.gs,
-        }
-        .selector;
-        write_selector(ctx, mem, va, raw, sel)?;
-        ctx.rip = resume;
-        return Ok(resume);
-    }
-    let to = raw.op0_register();
-    if to == Register::CS {
-        return Err(X86Exception::invalid_opcode(va));
-    }
-    let sel = read_selector(ctx, mem, va, raw, 1)?;
-    let (err, rpl) = (u32::from(sel & !3), (sel & 3) as u8);
-    let seg = if err == 0 {
-        if to == Register::SS && (ctx.cpl == 3 || rpl != ctx.cpl) {
-            return Err(X86Exception::general_protection(va, 0));
-        }
-        SoftSegment {
-            selector: sel,
-            ..SoftSegment::null_stack(rpl)
-        }
-    } else {
-        let loaded = load_segment_descriptor(ctx, mem, va, sel, err)?;
-        let desc = loaded.desc;
-        let fits = if to == Register::SS {
-            rpl == ctx.cpl && (desc >> 45) as u8 & 3 == ctx.cpl && is_writable_data(desc)
-        } else {
-            is_readable(desc) && is_visible(desc, ctx.cpl, rpl)
-        };
-        if !fits {
-            return Err(X86Exception::general_protection(va, err));
-        }
-        if desc & 1 << 47 == 0 {
-            return Err(match to {
-                Register::SS => X86Exception::stack_segment_fault(va, err),
-                _ => X86Exception::segment_not_present(va, err),
-            });
-        }
-        loaded.commit_accessed_write(ctx, mem, va)?;
-        loaded.seg
-    };
-    // A base from a descriptor has 32 bits, so there is always such an address.
-    let no_such_address = |_| X86Exception::general_protection(va, 0);
-    match to {
-        Register::ES => ctx.es = seg,
-        Register::SS => {
-            ctx.ss = seg;
-            // The next instruction loads RSP, and nothing comes between the two.
-            ctx.interrupt_shadow = true;
-        }
-        Register::DS => ctx.ds = seg,
-        Register::FS => {
-            ctx.set_fs_base(seg.base).map_err(no_such_address)?;
-            ctx.fs = seg;
-        }
-        _ => {
-            ctx.set_gs_base(seg.base).map_err(no_such_address)?;
-            ctx.gs = seg;
-        }
-    }
-    ctx.rip = resume;
-    Ok(resume)
-}
-
-/// `LAR`, `LSL`, `VERR` and `VERW`. ZF says whether there was an answer. A selector that names nothing is no fault.
-fn emulate_ask_segment<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    resume: u64,
-    op: SensitiveOp,
-    raw: &Instruction,
-) -> Result<u64, X86Exception> {
-    let has_result = matches!(op, SensitiveOp::Lar | SensitiveOp::Lsl);
-    let sel = read_selector(ctx, mem, va, raw, u32::from(has_result))?;
-    let mut half = |ctx: &mut SoftCpuContext, at: Option<u64>| {
-        let mut bytes = [0u8; 8];
-        if let Some(at) = at {
-            read_system_bytes(ctx, mem, at, &mut bytes).map_err(|fault| fault.exception(va))?;
-        }
-        Ok(u64::from_le_bytes(bytes))
-    };
-    // Where there is none it's 0, and that has no type.
-    let at = descriptor_at(ctx, sel, 8).filter(|_| sel & !3 != 0);
-    let desc = half(ctx, at)?;
-    let kind = (desc >> 40) as u8 & 0xf;
-    let answer = match op {
-        _ if !is_visible(desc, ctx.cpl, (sel & 3) as u8) => None,
-        SensitiveOp::Lar => {
-            let known = matches!(kind, LDT | FREE_TSS | BUSY_TSS | CALL_GATE);
-            // The manual leaves bits 16 to 19 open. Real CPUs show those of the limit.
-            (known || is_code_or_data(desc)).then_some((desc >> 32) as u32 & 0xff_ff00)
-        }
-        SensitiveOp::Lsl if is_code_or_data(desc) => Some(descriptor_limit(desc)),
-        SensitiveOp::Lsl if matches!(kind, LDT | FREE_TSS | BUSY_TSS) => {
-            // It has 16 bytes, and a type in its upper half must be 0.
-            let above = descriptor_at(ctx, sel, 16).map(|at| at.wrapping_add(8));
-            let whole = above.is_some() && half(ctx, above)? & UPPER_TYPE == 0;
-            whole.then_some(descriptor_limit(desc))
-        }
-        SensitiveOp::Verr => is_readable(desc).then_some(0),
-        SensitiveOp::Verw => is_writable_data(desc).then_some(0),
-        _ => None,
-    };
-    if let Some(answer) = answer.filter(|_| has_result) {
-        write_reg_sized(ctx, raw.op0_register(), u64::from(answer));
-    }
-    ctx.rflags = ctx.rflags & !RFLAGS_ZF | u64::from(answer.is_some()) << 6;
+    write_selector(ctx, mem, va, raw, Selector::new(sel))?;
     ctx.rip = resume;
     Ok(resume)
 }
@@ -863,94 +557,6 @@ fn emulate_smsw<M: SoftMmuMemory>(
         }
         _ => return Err(X86Exception::invalid_opcode(va)),
     }
-    ctx.rip = resume;
-    Ok(resume)
-}
-
-/// What `sel` names in the GDT, if it's a present table or task of this `kind`, and where that lies. It has 16 bytes, and
-/// its limit must be at `least` this.
-fn load_system_descriptor<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    sel: u16,
-    kind: u8,
-    least: u32,
-) -> Result<(u64, u64, SoftSegment), X86Exception> {
-    let wrong = X86Exception::general_protection(va, u32::from(sel & !3));
-    let desc_va = match sel & 4 {
-        0 => descriptor_at(ctx, sel, 16).ok_or(wrong)?,
-        _ => return Err(wrong),
-    };
-    let mut desc_bytes = [0u8; 16];
-    read_system_bytes(ctx, mem, desc_va, &mut desc_bytes).map_err(|fault| fault.exception(va))?;
-    let [l0, l1, l2, l3, l4, l5, l6, l7, h @ ..] = desc_bytes;
-    let low = u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]);
-    let high = u64::from_le_bytes(h);
-    let mut seg = segment_of(sel, low);
-    seg.base |= high << 32;
-    if is_code_or_data(low)
-        || (low >> 40) as u8 & 0xf != kind
-        || high & UPPER_TYPE != 0
-        || seg.limit < least
-        || !is_canonical_va(seg.base)
-    {
-        return Err(wrong);
-    }
-    if low & 1 << 47 == 0 {
-        return Err(X86Exception::segment_not_present(va, u32::from(sel & !3)));
-    }
-    Ok((desc_va, low, seg))
-}
-
-/// Intel's Software Developer's Manual, volume 2A, `LLDT`. A null selector says that there is no LDT.
-fn emulate_lldt<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    resume: u64,
-    raw: &Instruction,
-) -> Result<u64, X86Exception> {
-    if ctx.cpl != 0 {
-        return Err(X86Exception::general_protection(va, 0));
-    }
-    let sel = read_selector(ctx, mem, va, raw, 0)?;
-    ctx.ldtr = if sel & !3 == 0 {
-        SoftSegment {
-            selector: sel,
-            ..SoftSegment::unusable()
-        }
-    } else {
-        load_system_descriptor(ctx, mem, va, sel, LDT, 0)?.2
-    };
-    ctx.rip = resume;
-    Ok(resume)
-}
-
-fn emulate_ltr<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    resume: u64,
-    raw: &Instruction,
-) -> Result<u64, X86Exception> {
-    if ctx.cpl != 0 {
-        return Err(X86Exception::general_protection(va, 0));
-    }
-    let sel = read_selector(ctx, mem, va, raw, 0)?;
-    // SDM Vol. 2A `LTR`: only Index=0 && TI=0 (`0x0000..=0x0003`) is a null selector (#GP(0));
-    // TI=1 (LDT, including `0x0004`) raises #GP(selector & 0xfffc).
-    if sel & !3 == 0 {
-        return Err(X86Exception::general_protection(va, 0));
-    }
-    // SDM Vol. 3A §7.2.2/§7.2.3: a 64-bit TSS has at least 104 bytes.
-    let (desc_va, low, mut seg) = load_system_descriptor(ctx, mem, va, sel, FREE_TSS, 0x67)?;
-    // Mark TSS descriptor busy (Type 0x9 -> 0xb) in GDT.
-    let busy = low | 0x2 << 40;
-    write_system_bytes(ctx, mem, desc_va, &busy.to_le_bytes())
-        .map_err(|fault| fault.exception(va))?;
-    seg.ar |= 0x2;
-    ctx.tr = seg;
     ctx.rip = resume;
     Ok(resume)
 }
@@ -1053,44 +659,37 @@ fn emulate_iret<M: SoftMmuMemory>(
     };
 
     let new_rip = read_slot(0);
-    let cs_sel = (read_slot(1) & 0xffff) as u16;
+    let cs_sel = Selector::new(read_slot(1) as u16);
     let new_rflags = read_slot(2);
     let new_rsp = read_slot(3);
-    let ss_sel = (read_slot(4) & 0xffff) as u16;
+    let ss_sel = Selector::new(read_slot(4) as u16);
 
     // 1. Validate return CS selector and descriptor (Intel SDM Vol. 2A `IRET` IA-32e Mode).
-    if (cs_sel & 0xfffc) == 0 {
+    if cs_sel.is_null() {
         return Err(X86Exception::general_protection(va, 0));
     }
-    let rpl = (cs_sel & 3) as u8;
-    let cs_err = u32::from(cs_sel & 0xfffc);
+    let (rpl, cs_err) = (cs_sel.rpl(), cs_sel.error());
     if rpl < ctx.cpl {
         return Err(X86Exception::general_protection(va, cs_err));
     }
 
-    let mut cs_loaded = load_segment_descriptor(ctx, mem, va, cs_sel, cs_err)?;
+    let cs_loaded = load_segment_descriptor(ctx, mem, va, cs_sel, cs_err)?;
     let cs_desc = cs_loaded.desc;
-    let cs_type = ((cs_desc >> 40) & 0xf) as u8;
-    let cs_s = ((cs_desc >> 44) & 1) != 0;
-    let cs_dpl = ((cs_desc >> 45) & 3) as u8;
-    let cs_p = ((cs_desc >> 47) & 1) != 0;
-    let cs_l = ((cs_desc >> 53) & 1) != 0;
-    let cs_db = ((cs_desc >> 54) & 1) != 0;
-    if !cs_s || (cs_type & 0x8) == 0 {
+    let ring_fits = if cs_desc.is_conforming() {
+        cs_desc.dpl() <= rpl
+    } else {
+        cs_desc.dpl() == rpl
+    };
+    if !cs_desc.is_code() || !ring_fits {
         return Err(X86Exception::general_protection(va, cs_err));
     }
-    let conforming = (cs_type & 0x4) != 0;
-    if (!conforming && cs_dpl != rpl) || (conforming && cs_dpl > rpl) {
-        return Err(X86Exception::general_protection(va, cs_err));
-    }
-    if !cs_p {
+    if !cs_desc.is_present() {
         return Err(X86Exception::segment_not_present(va, cs_err));
     }
     // L=1 && D/B=1 is architecturally #GP(cs_err); L=0 compatibility mode is unsupported in 64-bit SoftCpu.
-    if !cs_l || cs_db {
+    if !cs_desc.is_code64() {
         return Err(X86Exception::general_protection(va, cs_err));
     }
-    cs_loaded.seg.selector = cs_sel;
 
     // 2. Validate return RIP canonicality.
     if !is_canonical_va(new_rip) {
@@ -1100,40 +699,28 @@ fn emulate_iret<M: SoftMmuMemory>(
     // 3. Validate return SS selector and descriptor.
     // SDM Vol. 2A `IRET` IA-32e Mode: NULL SS selector is permitted when returning to CPL < 3,
     // and forbidden (#GP(0)) when returning to CPL == 3.
-    let (new_ss, ss_loaded) = if (ss_sel & 0xfffc) == 0 {
-        if rpl == 3 || ((ss_sel & 3) as u8 != rpl && ss_sel != 0) {
+    let (new_ss, ss_loaded) = if ss_sel.is_null() {
+        if rpl == 3 || (ss_sel.rpl() != rpl && ss_sel.bits() != 0) {
             return Err(X86Exception::general_protection(va, 0));
         }
-        (
-            SoftSegment {
-                selector: ss_sel,
-                base: 0,
-                limit: 0,
-                ar: SoftSegment::UNUSABLE_BIT | (u32::from(rpl & 3) << 5),
-            },
-            None,
-        )
+        let null = SoftSegment {
+            selector: ss_sel.bits(),
+            ..SoftSegment::null_stack(rpl)
+        };
+        (null, None)
     } else {
-        let ss_err = u32::from(ss_sel & 0xfffc);
-        if (ss_sel & 3) as u8 != rpl {
+        let ss_err = ss_sel.error();
+        if ss_sel.rpl() != rpl {
             return Err(X86Exception::general_protection(va, ss_err));
         }
-        let mut loaded = load_segment_descriptor(ctx, mem, va, ss_sel, ss_err)?;
-        let ss_desc = loaded.desc;
-        let ss_type = ((ss_desc >> 40) & 0xf) as u8;
-        let ss_s = ((ss_desc >> 44) & 1) != 0;
-        let ss_dpl = ((ss_desc >> 45) & 3) as u8;
-        let ss_p = ((ss_desc >> 47) & 1) != 0;
-        // Must be writable data segment (S=1, code=0, writable=1) with DPL == RPL.
-        if !ss_s || (ss_type & 0xa) != 0x2 || ss_dpl != rpl {
+        let loaded = load_segment_descriptor(ctx, mem, va, ss_sel, ss_err)?;
+        if !loaded.desc.is_writable_data() || loaded.desc.dpl() != rpl {
             return Err(X86Exception::general_protection(va, ss_err));
         }
-        if !ss_p {
+        if !loaded.desc.is_present() {
             return Err(X86Exception::stack_segment_fault(va, ss_err));
         }
-        loaded.seg.selector = ss_sel;
-        let seg = loaded.seg;
-        (seg, Some(loaded))
+        (loaded.seg, Some(loaded))
     };
 
     // 4. RSP may be anything. It belongs to whoever is returned to, who gets the fault when they use it.
