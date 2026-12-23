@@ -463,7 +463,10 @@ fn a_host_that_closes_beside_a_writer() {
                     Request::Close { .. } => closes += 1,
                     Request::Report { news: EXITED, .. } => over += 1,
                     Request::Send { .. } => panic!("the host takes no more, and gets more"),
-                    other => panic!("nobody asks for that: {other:?}"),
+                    Request::Open { .. }
+                    | Request::Report { .. }
+                    | Request::Recv { .. }
+                    | Request::NextCommand { .. } => unreachable!("one program, and it ends"),
                 }
                 host.answer(asked, DONE)
             }
