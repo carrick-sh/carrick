@@ -202,6 +202,7 @@ fn write(to: &File, bytes: &[u8]) -> io::Result<usize> {
     loop {
         match write_some(to, bytes) {
             // Somebody has made it so, and we leave it like that.
+            Err(why) if why.kind() == ErrorKind::WouldBlock && wrong!(LentNeverSleeps) => {}
             Err(why) if why.kind() == ErrorKind::WouldBlock => until_ready([to.as_raw_fd()], []),
             done => return done,
         }
@@ -220,7 +221,7 @@ impl Lender {
         let mut now = lock(&self.desk.now);
         now.over = true;
         self.desk.changed.notify_all();
-        let hangs = now.busy;
+        let hangs = now.busy && !wrong!(TheEndWaitsForAHang);
         drop(now);
         !hangs && self.thread.join().is_ok()
     }

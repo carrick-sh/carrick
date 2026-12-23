@@ -193,6 +193,9 @@ impl Desk {
                 // Every reader finds the end now.
                 return;
             }
+            if wrong!(PipesNeverSleep) && !self.lines.is_empty() {
+                continue;
+            }
             let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
             until_ready(full, [self.woken.0.as_raw_fd()]);
         }

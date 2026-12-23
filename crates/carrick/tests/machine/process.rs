@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsFd, AsRawFd, RawFd},
         unix::process::CommandExt,
     },
     process::{Child, Command, Stdio as To, exit},
@@ -242,6 +242,75 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
     drop(stdout);
 }
 
+/// A write to our standard output hangs, and one to our standard error. However the machine ends, nobody waits for
+/// those two, and nothing is left of it but their threads. These go once the writes are over.
+#[test]
+fn two_writes_that_hang_hold_up_nobody() {
+    let Some(mut child) = again("two_writes_that_hang_hold_up_nobody") else {
+        here(|| {
+            type Ends = fn(Machine);
+            let ends: [(&str, Ends); 3] = [
+                ("shutdown", |machine| {
+                    let why = machine.shutdown(Duration::ZERO).unwrap_err();
+                    let words = "nobody has read our [Stdout, Stderr] in time";
+                    assert!(why.to_string().contains(words), "{why}");
+                }),
+                ("give_up", |machine| drop(machine.give_up())),
+                ("the last drop", drop),
+            ];
+            let before = threads();
+            for (what, end) in ends {
+                // If it hangs, this says which.
+                eprintln!("{what}, beside two writes that hang:");
+                let all = script().loaded(1).open(2, 1).open(3, 2);
+                let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH)).ring();
+                // The command to stop, and the answers to both.
+                let all = all.ask(10, next_command()).ring().wait(3);
+                let all = all.expect(20, 0, CLOSED).expect(21, 0, CLOSED);
+                let all = inherits(all.step(Step::HALT, HaltCode::DONE.0, &[]));
+                let machine = one_cpu();
+                let (program, mut readers) = with_pipes_for_ours(|| machine.run(all));
+                let program = program.unwrap();
+                for reader in &mut readers {
+                    // Each write has begun, and has far more than fits.
+                    reader.read_exact(&mut [0]).unwrap();
+                }
+                let waits = thread::spawn(|| program.wait_with_output());
+                end(machine);
+                waits.join().unwrap().unwrap_err();
+                #[cfg(target_os = "linux")]
+                no_guest_memory_is_left();
+                nothing_is_left(what);
+                assert_ne!(threads(), before, "nothing hangs");
+                drop(readers);
+                while threads() != before {
+                    thread::yield_now();
+                }
+            }
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
+}
+/// Our standard output and error are pipes while this launches something, and then what they were before. So this
+/// process can still say what is wrong.
+fn with_pipes_for_ours<T>(launch: impl FnOnce() -> T) -> (T, [io::PipeReader; 2]) {
+    let put = |files: [&dyn AsRawFd; 2]| {
+        for (file, fd) in files.into_iter().zip([1, 2]) {
+            // SAFETY: these two are nobody's in particular, and nobody else here writes to them.
+            assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), fd) }, fd);
+        }
+    };
+    let own = [
+        io::stdout().as_fd().try_clone_to_owned().unwrap(),
+        io::stderr().as_fd().try_clone_to_owned().unwrap(),
+    ];
+    let [(out, its), (err, other)] = [(); 2].map(|()| io::pipe().unwrap());
+    put([&its, &other]);
+    let done = launch();
+    put([&own[0], &own[1]]);
+    (done, [out, err])
+}
+
 #[cfg(target_os = "linux")]
 fn no_guest_memory_is_left() {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
@@ -256,7 +325,9 @@ fn no_guest_memory_is_left() {
     assert!(left.is_empty(), "guest memory is still there: {left:?}");
 }
 
-/// Our standard output never blocks, and nobody reads it. The program's own pipe is full too.
+/// Our standard output never blocks, and nobody reads it. The program's own pipe is full too. Nobody computes then
+/// but this thread. Whoever doesn't sleep gets about as much of a CPU as it does, however slow or busy this computer
+/// is, and what it took to get here doesn't count.
 #[test]
 fn whoever_waits_for_a_reader_sleeps() {
     let Some(mut child) = again("whoever_waits_for_a_reader_sleeps") else {
@@ -265,24 +336,36 @@ fn whoever_waits_for_a_reader_sleeps() {
             let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH));
             // The pipe has room for some of it, and standard output too.
             let all = all.ring().wait(2).ask(20, send(2, 5)).ask(21, send(3, 5));
+            let all = all.ask(10, next_command()).ring().wait(1);
             let all = all.ask(10, next_command()).ring().wait(3);
             let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
             wait_for_the_other();
             let flags = libc::O_WRONLY | libc::O_NONBLOCK;
             // SAFETY: it sets a flag of a file that is open.
             assert_eq!(unsafe { libc::fcntl(1, libc::F_SETFL, flags) }, 0);
-            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let machine = one_cpu();
             let program = machine.run(LaunchSpec {
                 stdout: Stdio::Inherit,
                 ..piped(all)
             });
-            let (start, before) = (Instant::now(), cpu_time());
-            machine
-                .shutdown(Duration::from_millis(200))
-                .expect_err("nobody reads");
-            let (took, used) = (start.elapsed(), cpu_time() - before);
-            assert!(used < took / 4, "{used:?} of a CPU's time in {took:?}");
-            drop(program);
+            // The kernel asks for this one once both are full, and more is to come.
+            let other = machine.run(second()).unwrap();
+
+            let (mine, all) = (
+                libc::CLOCK_THREAD_CPUTIME_ID,
+                libc::CLOCK_PROCESS_CPUTIME_ID,
+            );
+            let before = (cpu_time(mine), cpu_time(all));
+            while cpu_time(mine) - before.0 < Duration::from_millis(200) {}
+            let (mine, all) = (cpu_time(mine) - before.0, cpu_time(all) - before.1);
+            let others = all - mine;
+            assert!(
+                others < mine / 4,
+                "somebody never sleeps: {others:?} of CPU time beside our {mine:?}"
+            );
+            let end = machine.shutdown(Duration::ZERO);
+            end.expect_err("nobody reads");
+            drop((program, other));
         })
     };
     let mut child = child.spawn().unwrap();
@@ -291,18 +374,15 @@ fn whoever_waits_for_a_reader_sleeps() {
     went_well(child);
     drop(stdout);
 }
-/// Of this process, the machine's CPUs included.
-fn cpu_time() -> Duration {
-    let mut now = MaybeUninit::<libc::rusage>::uninit();
+/// Of this thread, or of this process with the machine's CPUs.
+fn cpu_time(whose: libc::clockid_t) -> Duration {
+    let mut now = MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: it fills it in.
     let now = unsafe {
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, now.as_mut_ptr()), 0);
+        assert_eq!(libc::clock_gettime(whose, now.as_mut_ptr()), 0);
         now.assume_init()
     };
-    let one = |time: libc::timeval| {
-        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
-    };
-    one(now.ru_utime) + one(now.ru_stime)
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 /// Nobody reads until the machine should stop. What has been written still goes, because there is time.
@@ -321,7 +401,9 @@ fn a_late_reader_gets_all_of_it() {
             let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
             let program = machine.run(inherits(all)).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
-            machine.shutdown(LIMIT).unwrap();
+            // What the kernel says if it was cut depends on how far it had come.
+            let end = machine.shutdown(LIMIT);
+            end.expect("nobody had time to read the rest");
         })
     };
     let mut child = child.spawn().unwrap();
