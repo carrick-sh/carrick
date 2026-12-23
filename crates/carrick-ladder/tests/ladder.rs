@@ -12,6 +12,7 @@ use carrick_ladder::{
     programs::{self, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
 };
+use carrick_linux::{Feature, Features};
 use carrick_wire::{Count, How};
 use std::{
     env,
@@ -67,10 +68,19 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Each has a machine of its own, so that one that breaks it takes nobody else along.
 #[test]
 fn every_listed_program_ran() {
-    alone(|| {
+    all_run(Features::default())
+}
+/// None of them needs a feature that can be switched off. One that does comes with a list of those that it needs.
+#[test]
+fn every_listed_program_ran_without_features() {
+    let all = Feature::ALL.iter().copied();
+    all_run(Features::without(all).expect("nothing is left that needs one"))
+}
+/// Each has a machine of its own, so that one that breaks it takes nobody else along.
+fn all_run(features: Features) {
+    alone(move || {
         let mut wrong = Vec::new();
         let mut ran = 0;
         for spec in LINUX {
@@ -80,7 +90,7 @@ fn every_listed_program_ran() {
             let linux = on_linux(spec);
             // `touches` has 100 MiB of its own.
             let machine = with_memory(2, 256 << 20);
-            let counts = match on_carrick(&machine, spec) {
+            let counts = match on_carrick(&machine, features, spec) {
                 Ok(carrick) => {
                     if let Err(why) = compare_run(&linux, &linux.kernel, &carrick) {
                         wrong.push(format!("{}: {why:?}", spec.name))
@@ -106,7 +116,7 @@ fn every_listed_program_ran() {
 fn a_program_that_must_fail_fails() {
     alone(|| {
         let machine = machine(2);
-        let hello = on_carrick(&machine, listed("hello")).expect("it runs");
+        let hello = on_carrick(&machine, Features::default(), listed("hello")).expect("it runs");
         let right = on_linux(listed("hello"));
         let agrees = |record: &_| compare_run(record, &right.kernel, &hello).is_ok();
         assert!(agrees(&right));
@@ -249,7 +259,7 @@ fn nothing_is_left_after_two_thousand_programs() {
         let after = |programs| {
             let machine = with_memory(2, SMALL);
             for n in 0..programs {
-                let ran = on_carrick(&machine, listed("hello"));
+                let ran = on_carrick(&machine, Features::default(), listed("hello"));
                 assert!(ran.is_ok(), "number {n}: {ran:?}");
             }
             left(&stop(machine))

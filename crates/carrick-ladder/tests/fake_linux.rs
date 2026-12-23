@@ -1,23 +1,24 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
 use carrick_arch::Arch;
-use carrick_elf::{
-    Address, FileHeader, FileKind, FileOffset, Ident, Machine, Segment, SegmentFlags, SegmentKind,
-};
+use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
     AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Step, with_a_third},
+    fake_cpu::{FakeCpu, Step},
     hoard::{Free, Hoard},
-    hosted::{EXITED, PAGE, Slow, THERE, boot_with, code, launch, launch_as, stop},
+    hosted::{
+        EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program, stop,
+        with_a_third,
+    },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{LINUX, Payload};
+use carrick_linux_abi::{Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, How, PersonalityName, StartError, bytes_of};
+use carrick_wire::{End, How, PersonalityName, StartError};
 use std::sync::Mutex;
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
@@ -98,50 +99,22 @@ const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
 fn program(steps: &[Step], begins: u64) -> Vec<u8> {
-    let parts = [
-        (AT, SegmentFlags::EXECUTE, PAGE),
-        (OWN, SegmentFlags::WRITE, 0),
-        (FAR, SegmentFlags::WRITE, PAGE),
-    ];
-    let header = FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: Machine::X86_64,
-        version: 1,
-        entry: Address(AT + begins * Step::LEN),
-        segments: FileOffset(size_of::<FileHeader>() as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: size_of::<FileHeader>() as u16,
-        segment_len: size_of::<Segment>() as u16,
-        segment_count: parts.len() as u16,
-        section_len: 0,
-        section_count: 0,
-        section_names: 0,
+    let code = code(steps);
+    let part = |at, may, bytes| {
+        let len = PAGE;
+        Part {
+            at,
+            may,
+            bytes,
+            len,
+        }
     };
-    let mut file = bytes_of(&header).to_vec();
-    for (n, (at, right, file_len)) in (1..).zip(parts) {
-        file.extend(bytes_of(&Segment {
-            kind: SegmentKind::LOAD,
-            flags: SegmentFlags(SegmentFlags::READ.0 | right.0),
-            offset: FileOffset(n * PAGE as u64),
-            address: Address(at),
-            physical: Address(at),
-            file_len: file_len as u64,
-            memory_len: PAGE as u64,
-            align: PAGE as u64,
-        }));
-    }
-    file.resize(PAGE, 0);
-    file.extend(code(steps));
-    file.resize((1 + parts.len()) * PAGE, 0);
-    file
-}
-fn payload(file: &[u8]) -> Vec<u8> {
-    let args = [c"a program"];
-    let mut all = vec![0; Payload::len(&args, &[], file).expect("a short one")];
-    Payload::write(&args, &[], file, &mut all).expect("there is room");
-    all
+    let parts = [
+        part(AT, SegmentFlags::EXECUTE, &code[..]),
+        part(OWN, SegmentFlags::WRITE, &[]),
+        part(FAR, SegmentFlags::WRITE, &[7; PAGE]),
+    ];
+    linux_program(Features::default(), &parts, AT + begins * Step::LEN)
 }
 const WRITE: u64 = 1;
 const CLONE: u64 = 56;
@@ -187,13 +160,7 @@ fn no_memory_for_a_childs_write() {
         [FIRST, SECOND, THERE]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(
-            &mut host,
-            LINUX,
-            1,
-            [0, 1, 0],
-            &payload(&program(&steps, 4)),
-        );
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 4));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held().len(), 1, "the child has begun");
 

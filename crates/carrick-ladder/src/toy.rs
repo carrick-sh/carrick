@@ -294,7 +294,7 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
     let mut copy = [0; MAX_CODE];
     let copy = copy.get_mut(..code.len()).ok_or(StartError::BadProgram)?;
     copy.copy_from_slice(code);
-    let to = UserRange::new(start.get(), copy.len()).ok_or(StartError::BadProgram)?;
+    let to = range_of(start.get(), copy.len()).ok_or(StartError::BadProgram)?;
     Transfer::new(space, to)
         .put(&mut cx.at, &cx.me, &Racy::of(copy))
         .or(Err(StartError::Killed))?;
@@ -441,13 +441,18 @@ impl<S: Sys> ToyThread<S> {
         }
     }
 }
+/// The toy's calls have numbers, and no declaration.
+#[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]
+fn range_of(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
+}
 impl<S: Sys> ThreadRole<S> for ToyThread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
-        let range = UserRange::new(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
+        let range = range_of(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
         let [_, out, error] = &self.process.stdio;
         let answer = match call {
             WRITE_LINE => range.and_then(|line| self.write_line(cx, out, line, 1)),

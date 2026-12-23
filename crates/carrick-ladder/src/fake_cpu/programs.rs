@@ -1,12 +1,7 @@
 //! What a program is to a fake CPU: a list of [`Step`]s in its memory.
 use super::{FakeCpu, here, machine, memory::reach};
 use carrick_arch::*;
-use carrick_cpu_x86::Regs;
-use carrick_elf::Machine;
-use carrick_guest_linux::{Arg, LinuxRegs};
-use carrick_linux_abi::{Answer, Call, ChildStack, Errno, X86_64};
 use carrick_wire::wrong;
-use core::ffi::CStr;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -94,37 +89,6 @@ impl UserRegs for FakeRegs {
     fn pc(&self) -> u64 {
         self.pc
     }
-}
-/// To Linux it's an x86-64 CPU. A step has room for two arguments only, so the first half of a call's first one is its
-/// third: see [`with_a_third`].
-impl LinuxRegs for FakeRegs {
-    type Cpu = X86_64;
-    const MACHINE: Machine = Machine::X86_64;
-    const PLATFORM: &'static CStr = c"fake";
-    fn call(&self) -> (Call, [Arg; 6]) {
-        let [n, first, second] = self.call;
-        let regs = Regs {
-            rax: n,
-            rdi: first & u64::from(u32::MAX),
-            rsi: second,
-            rdx: first >> 32,
-            ..Regs::default()
-        };
-        LinuxRegs::call(&regs)
-    }
-    fn answer(&mut self, answer: Answer) {
-        self.call[0] = answer.register()
-    }
-    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
-        if let Some(top) = stack.top() {
-            self.sp = top
-        }
-        Ok(())
-    }
-}
-/// The first argument of a Linux call that has three. Both are short.
-pub const fn with_a_third(first: u32, third: u32) -> u64 {
-    (third as u64) << 32 | first as u64
 }
 
 /// The one register that a trap leaves as it is, as a real CPU leaves its vector registers and thread pointers.
