@@ -10,17 +10,40 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
-    use carrick_ladder::plant::{Ran, Signer, Took, build_tests, check, forgotten, run_built};
+    use carrick_ladder::plant::{
+        Ran, Schedule, Signer, Took, build_tests, check_scheduled, forgotten, run_built,
+        test_uses_vm,
+    };
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs,
         path::Path,
+        thread,
         time::{Duration, Instant},
     };
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: Duration = Duration::from_secs(300);
     const LIST_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Planted VM runs that genuinely wait until their test's timeout and cannot detect the mistake
+    /// sooner without weakening the test, paired with the host CPU cores measured while waiting.
+    /// They wait together after all healthy and non-waiting VM runs finish alone.
+    const VM_WAITS: &[(&str, usize)] = &[
+        // Measured on x86_64 KVM: 0.00 cores (blocked / halted).
+        ("carrick_kernel::LooksThenClears", 0),
+        ("carrick_kernel::NobodyRings", 0),
+        ("carrick::ReplyDoesntInterrupt", 0),
+        ("carrick::StartHasNoEnd", 0),
+        ("carrick::CopiesUnderTheLock", 0),
+        // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
+        ("carrick_kernel::QueueDoesntWake", 1),
+        ("carrick_kernel::NudgeWakesNobody", 1),
+        ("carrick_kernel::OnlyItsFirstCpuIsKnown", 1),
+        ("carrick_kernel::HostErrorForgotten", 1),
+        // Measured on x86_64 KVM: 2.00 cores (peer flood + host drain).
+        ("carrick::RingNeverEnds", 2),
+    ];
 
     let all = [
         carrick::mistakes::MISTAKES,
@@ -84,8 +107,9 @@ fn main() -> ExitCode {
         }
     };
     println!(
-        "built {} test binaries for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
+        "built {} test binaries ({} link a hypervisor) for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
         prep.binaries,
+        prep.vm_binaries,
         packages.len(),
         prep.build.as_secs_f64(),
         prep.sign.as_secs_f64(),
@@ -93,11 +117,35 @@ fn main() -> ExitCode {
         prep.list.as_secs_f64(),
     );
 
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
+    let wait_cores = |name: &'static str| {
+        VM_WAITS
+            .iter()
+            .find_map(|&(known, cores)| (known == name).then_some(cores))
+    };
     let run = |test: &str, plant: Option<&str>| -> Ran {
         run_built(&binaries, test, plant, &cargo, &[], LIMIT)
     };
-    let mut report = check(&all, cpu, &run);
+    let mut report = check_scheduled(
+        &all,
+        &Schedule {
+            cpu,
+            workers,
+            is_vm: &is_vm,
+            wait_cores: &wait_cores,
+        },
+        &run,
+    );
     let wall = started.elapsed();
+
+    for &(name, _) in VM_WAITS {
+        if !all.iter().any(|m| m.name == name) {
+            report
+                .errors
+                .push(format!("VM_WAITS lists unknown mistake {name}"));
+        }
+    }
 
     let have_a_list: BTreeSet<String> = ["crates", "third_party"]
         .iter()
@@ -166,7 +214,17 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nTotals ({} runs): wall {:.2}s  sum {:.2}s  healthy {:.2}s  planted {:.2}s  test {:.2}s  outside {:.2}s  cargo {:.2}s  build {:.2}s",
+        "\nPhases ({workers} workers): prep {:.2}s  non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
+        (prep.build + prep.sign + prep.list).as_secs_f64(),
+        report.phases.non_vm_parallel.as_secs_f64(),
+        report.phases.non_vm_runs,
+        report.phases.vm_serial.as_secs_f64(),
+        report.phases.vm_serial_runs,
+        report.phases.vm_waits.as_secs_f64(),
+        report.phases.vm_wait_runs,
+    );
+    println!(
+        "Totals ({} runs): wall {:.2}s  sum {:.2}s  healthy {:.2}s  planted {:.2}s  test {:.2}s  outside {:.2}s  cargo {:.2}s  build {:.2}s",
         total.runs,
         wall.as_secs_f64(),
         total.wall.as_secs_f64(),

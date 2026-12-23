@@ -6,13 +6,13 @@
 use carrick_wire::{Planted, Witness};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
-    io::{Read, pipe},
+    io::{Read, Write, pipe},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::channel,
+    sync::{Condvar, Mutex, mpsc::channel},
     thread,
     time::{Duration, Instant},
 };
@@ -161,6 +161,39 @@ pub struct TestBinary {
     pub manifest_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub tests: BTreeSet<String>,
+    /// Whether this binary links a real hypervisor backend (`carrick-kvm` / `kvm-ioctls` / `carrick-hvf` / `hv_vm_create`).
+    pub uses_vm: bool,
+}
+
+/// Whether `nm` symbol output indicates that a binary links a real hypervisor backend.
+pub fn symbol_links_vm(nm_output: &str) -> bool {
+    nm_output.lines().any(|line| {
+        let Some(sym) = line.split_whitespace().next_back() else {
+            return false;
+        };
+        matches!(sym, "hv_vm_create" | "_hv_vm_create")
+            || sym.contains("11carrick_kvm")
+            || sym.contains("10kvm_ioctls")
+            || sym.contains("11carrick_hvf")
+    })
+}
+
+/// Runs `nm` on `exe` and reports whether it links a real hypervisor backend.
+pub fn uses_vm(exe: &Path) -> Result<bool, String> {
+    let out = Command::new("nm")
+        .arg(exe)
+        .output()
+        .map_err(|why| format!("run nm on {}: {why}", exe.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nm {} failed with {}:\n{}",
+            exe.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(symbol_links_vm(&stdout))
 }
 
 /// Timing for building, signing, and indexing the test binaries before any mistake runs.
@@ -170,6 +203,7 @@ pub struct PrepTiming {
     pub sign: Duration,
     pub list: Duration,
     pub binaries: usize,
+    pub vm_binaries: usize,
     pub tests: usize,
 }
 
@@ -251,6 +285,7 @@ pub fn parse_artifacts(
             manifest_dir,
             manifest_path,
             tests: BTreeSet::new(),
+            uses_vm: false,
         });
     }
     Ok(binaries)
@@ -356,8 +391,13 @@ pub fn build_tests(
 
     let list_started = Instant::now();
     let mut tests = 0usize;
+    let mut vm_binaries = 0usize;
     for bin in &mut binaries {
         bin.tests = list_tests(&bin.exe, list_limit)?;
+        bin.uses_vm = uses_vm(&bin.exe)?;
+        if bin.uses_vm {
+            vm_binaries += 1;
+        }
         tests += bin.tests.len();
     }
     let list = list_started.elapsed();
@@ -367,9 +407,20 @@ pub fn build_tests(
         sign: sign_took,
         list,
         binaries: binaries.len(),
+        vm_binaries,
         tests,
     };
     Ok((binaries, timing))
+}
+
+/// Returns whether running `test` (`package test::path`) would execute any binary that links a hypervisor.
+pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
+    let Some((package, path)) = test.split_once(' ') else {
+        return false;
+    };
+    binaries
+        .iter()
+        .any(|bin| bin.package == package && bin.tests.contains(path) && bin.uses_vm)
 }
 
 /// Runs a single witness directly against its built test binary (or binaries, if more than one matches).
@@ -489,6 +540,17 @@ impl Took {
     }
 }
 
+/// Wall time spent in each phase of [`check_scheduled`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseTiming {
+    pub non_vm_parallel: Duration,
+    pub vm_serial: Duration,
+    pub vm_waits: Duration,
+    pub non_vm_runs: usize,
+    pub vm_serial_runs: usize,
+    pub vm_wait_runs: usize,
+}
+
 /// What came of it.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -499,12 +561,151 @@ pub struct Report {
     pub errors: Vec<String>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
+    /// Wall time for each execution phase.
+    pub phases: PhaseTiming,
 }
 
-/// Tries every mistake that can show on `cpu`. Its tests must pass with nothing planted, and with it they
-/// must fail and say so.
+/// How [`check_scheduled`] partitions runs across non-VM parallel workers, the serial VM lane,
+/// and the concurrent batch of known waiting VM mistakes.
+pub struct Schedule<'a> {
+    pub cpu: &'a str,
+    pub workers: usize,
+    pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
+    /// Returns `Some(busy_cores)` if a mistake's planted run is known to wait until a limit
+    /// and may wait beside other such mistakes within the core budget.
+    pub wait_cores: &'a (dyn Fn(&'static str) -> Option<usize> + Sync),
+}
+
+struct MistakeState {
+    name: &'static str,
+    tests: &'static [Witness],
+    outcomes: Vec<Option<Result<String, String>>>,
+    took: Took,
+    printed: bool,
+}
+impl MistakeState {
+    fn maybe_print(&mut self) {
+        if self.printed || self.outcomes.iter().any(Option::is_none) {
+            return;
+        }
+        self.printed = true;
+        let mut errors = Vec::new();
+        let mut words = Vec::new();
+        for outcome in self.outcomes.iter().flatten() {
+            match outcome {
+                Ok(line) => words.push(line.as_str()),
+                Err(why) => errors.push(why),
+            }
+        }
+        let summary = format_took(&self.took);
+        if errors.is_empty() {
+            println!(
+                "noticed   {}  {summary}\n    {}",
+                self.name,
+                words.join("\n    ")
+            );
+        } else {
+            println!("ERROR     {}  {summary}", self.name);
+        }
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn format_took(took: &Took) -> String {
+    let tag = if took.compiled { " [built]" } else { "" };
+    format!(
+        "({:.2}s: healthy {:.2}s, planted {:.2}s, test {:.2}s, outside {:.2}s, cargo {:.2}s, build {:.2}s){tag}",
+        took.wall.as_secs_f64(),
+        took.healthy.as_secs_f64(),
+        took.planted.as_secs_f64(),
+        took.test.as_secs_f64(),
+        took.outside_test().as_secs_f64(),
+        took.cargo_warm.as_secs_f64(),
+        took.build.as_secs_f64(),
+    )
+}
+
+fn judge_healthy(witness: &Witness, before: &Ran) -> Option<Result<String, String>> {
+    let wrong = |what: String| {
+        let said: String = before.said.lines().map(|l| format!("    {l}\n")).collect();
+        Err(format!("{what}\n{said}"))
+    };
+    if before.how != How::Passed {
+        let what = format!("with nothing planted, `{}` {}", witness.test, before.how);
+        return Some(wrong(what));
+    }
+    if before.said.lines().any(|line| line.contains(witness.says)) {
+        let what = format!(
+            "with nothing planted, `{}` says {:?} too",
+            witness.test, witness.says
+        );
+        return Some(wrong(what));
+    }
+    None
+}
+
+fn judge_planted(witness: &Witness, with: &Ran) -> Result<String, String> {
+    let wrong = |what: String| {
+        let said: String = with.said.lines().map(|l| format!("    {l}\n")).collect();
+        Err(format!("{what}\n{said}"))
+    };
+    if with.how != How::Failed {
+        let what = format!("with it planted, `{}` {}", witness.test, with.how);
+        return wrong(what);
+    }
+    match with.said.lines().find(|line| line.contains(witness.says)) {
+        Some(line) => Ok(line.trim().to_owned()),
+        None => {
+            let what = format!(
+                "with it planted, `{}` fails, but doesn't say {:?}",
+                witness.test, witness.says
+            );
+            wrong(what)
+        }
+    }
+}
+
+/// Tries every mistake that can show on `cpu`, serially.
 /// `run` gets a test, as `package test::path`, and the name of what to plant.
-pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran) -> Report {
+pub fn check(
+    all: &[Planted],
+    cpu: &str,
+    run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
+) -> Report {
+    check_scheduled(
+        all,
+        &Schedule {
+            cpu,
+            workers: 1,
+            is_vm: &|_| true,
+            wait_cores: &|_| None,
+        },
+        run,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum NonVmJob {
+    Healthy(&'static str),
+    Planted { m: usize, w: usize },
+}
+
+#[derive(Clone, Copy)]
+struct WaitJob {
+    m: usize,
+    w: usize,
+    cores: usize,
+}
+
+/// Tries every mistake that can show on `schedule.cpu`:
+/// 1. Non-VM witnesses run in parallel across `schedule.workers` threads.
+/// 2. Healthy VM witnesses and non-waiting planted VM witnesses run strictly one at a time.
+/// 3. Planted VM witnesses listed by `schedule.wait_cores` wait together within the core budget.
+pub fn check_scheduled(
+    all: &[Planted],
+    schedule: &Schedule<'_>,
+    run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
+) -> Report {
     let mut report = Report::default();
     let mut numbers = BTreeMap::new();
     for mistake in all {
@@ -513,91 +714,304 @@ pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran
             report.errors.push(both);
         }
     }
-    let mut healthy = BTreeMap::new();
+
+    let mut states: Vec<MistakeState> = Vec::new();
+    let mut healthy_owner: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut users_of_test: BTreeMap<&'static str, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut non_vm_tests: Vec<&'static str> = Vec::new();
+    let mut vm_tests: Vec<&'static str> = Vec::new();
+
     for mistake in all {
         let name = mistake.name;
-        if mistake.only_on.is_some_and(|only| only != cpu) {
+        if mistake.only_on.is_some_and(|only| only != schedule.cpu) {
             println!("left out  {name}");
             report.left_out.push(name);
             continue;
         }
-        let mut errors = Vec::new();
-        let mut words = Vec::new();
-        let mut took = Took {
+        let m = states.len();
+        states.push(MistakeState {
             name,
-            ..Took::default()
-        };
-        for witness in mistake.tests {
-            match notices(witness, name, &mut healthy, &mut took, run) {
-                Ok(line) => words.push(line),
-                Err(why) => errors.push(format!("{name}: {why}")),
+            tests: mistake.tests,
+            outcomes: vec![None; mistake.tests.len()],
+            took: Took {
+                name,
+                ..Took::default()
+            },
+            printed: false,
+        });
+        for (w, witness) in mistake.tests.iter().enumerate() {
+            users_of_test.entry(witness.test).or_default().push((m, w));
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                healthy_owner.entry(witness.test)
+            {
+                slot.insert(m);
+                if (schedule.is_vm)(witness.test) {
+                    vm_tests.push(witness.test);
+                } else {
+                    non_vm_tests.push(witness.test);
+                }
             }
         }
-        let tag = if took.compiled { " [built]" } else { "" };
-        let summary = format!(
-            "({:.2}s: healthy {:.2}s, planted {:.2}s, test {:.2}s, outside {:.2}s, cargo {:.2}s, build {:.2}s){tag}",
-            took.wall.as_secs_f64(),
-            took.healthy.as_secs_f64(),
-            took.planted.as_secs_f64(),
-            took.test.as_secs_f64(),
-            took.outside_test().as_secs_f64(),
-            took.cargo_warm.as_secs_f64(),
-            took.build.as_secs_f64(),
-        );
-        if errors.is_empty() {
-            println!("noticed   {name}  {summary}\n    {}", words.join("\n    "));
-            report.noticed.push(name);
-        } else {
-            println!("ERROR     {name}  {summary}");
-            report.errors.append(&mut errors);
+    }
+
+    let states = Mutex::new(states);
+    let mut non_vm_runs = 0usize;
+    let phase1_started = Instant::now();
+    if !non_vm_tests.is_empty() {
+        let workers = schedule.workers.max(1);
+        struct NonVmQueue {
+            queue: VecDeque<NonVmJob>,
+            in_flight: usize,
+            runs: usize,
         }
-        report.took.push(took);
+        let initial: VecDeque<NonVmJob> = non_vm_tests.into_iter().map(NonVmJob::Healthy).collect();
+        let queue = Mutex::new(NonVmQueue {
+            queue: initial,
+            in_flight: 0,
+            runs: 0,
+        });
+        let wake = Condvar::new();
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let job = {
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = q.queue.pop_front() {
+                                    q.in_flight += 1;
+                                    q.runs += 1;
+                                    break job;
+                                }
+                                if q.in_flight == 0 {
+                                    return;
+                                }
+                                q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        match job {
+                            NonVmJob::Healthy(test) => {
+                                let ran = run(test, None);
+                                let mut follow_up = Vec::new();
+                                {
+                                    let mut st = states.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(&owner) = healthy_owner.get(test)
+                                        && let Some(state) = st.get_mut(owner)
+                                    {
+                                        state.took.add_run(&ran, true);
+                                    }
+                                    if let Some(users) = users_of_test.get(test) {
+                                        for &(m, w) in users {
+                                            if let Some(state) = st.get_mut(m)
+                                                && let Some(witness) = state.tests.get(w)
+                                            {
+                                                if let Some(err) = judge_healthy(witness, &ran) {
+                                                    if let Some(slot) = state.outcomes.get_mut(w) {
+                                                        *slot = Some(err);
+                                                    }
+                                                    state.maybe_print();
+                                                } else {
+                                                    follow_up.push(NonVmJob::Planted { m, w });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                q.in_flight -= 1;
+                                for next in follow_up {
+                                    q.queue.push_back(next);
+                                }
+                                wake.notify_all();
+                            }
+                            NonVmJob::Planted { m, w } => {
+                                let (name, test) = {
+                                    let st = states.lock().unwrap_or_else(|e| e.into_inner());
+                                    let Some(state) = st.get(m) else {
+                                        continue;
+                                    };
+                                    let Some(witness) = state.tests.get(w) else {
+                                        continue;
+                                    };
+                                    (state.name, witness.test)
+                                };
+                                let ran = run(test, Some(name));
+                                {
+                                    let mut st = states.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(state) = st.get_mut(m)
+                                        && let Some(witness) = state.tests.get(w)
+                                    {
+                                        state.took.add_run(&ran, false);
+                                        if let Some(slot) = state.outcomes.get_mut(w) {
+                                            *slot = Some(judge_planted(witness, &ran));
+                                        }
+                                        state.maybe_print();
+                                    }
+                                }
+                                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                q.in_flight -= 1;
+                                wake.notify_all();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        non_vm_runs = queue.lock().unwrap_or_else(|e| e.into_inner()).runs;
+    }
+    report.phases.non_vm_parallel = phase1_started.elapsed();
+    report.phases.non_vm_runs = non_vm_runs;
+
+    let mut vm_serial_runs = 0usize;
+    let mut wait_jobs: Vec<WaitJob> = Vec::new();
+    let phase2_started = Instant::now();
+    for test in vm_tests {
+        let ran = run(test, None);
+        vm_serial_runs += 1;
+        let mut immediate = Vec::new();
+        {
+            let mut st = states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&owner) = healthy_owner.get(test)
+                && let Some(state) = st.get_mut(owner)
+            {
+                state.took.add_run(&ran, true);
+            }
+            if let Some(users) = users_of_test.get(test) {
+                for &(m, w) in users {
+                    if let Some(state) = st.get_mut(m)
+                        && let Some(witness) = state.tests.get(w)
+                    {
+                        if let Some(err) = judge_healthy(witness, &ran) {
+                            if let Some(slot) = state.outcomes.get_mut(w) {
+                                *slot = Some(err);
+                            }
+                            state.maybe_print();
+                        } else if let Some(cores) = (schedule.wait_cores)(state.name) {
+                            wait_jobs.push(WaitJob { m, w, cores });
+                        } else {
+                            immediate.push((m, w, state.name));
+                        }
+                    }
+                }
+            }
+        }
+        for (m, w, name) in immediate {
+            let ran = run(test, Some(name));
+            vm_serial_runs += 1;
+            let mut st = states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = st.get_mut(m)
+                && let Some(witness) = state.tests.get(w)
+            {
+                state.took.add_run(&ran, false);
+                if let Some(slot) = state.outcomes.get_mut(w) {
+                    *slot = Some(judge_planted(witness, &ran));
+                }
+                state.maybe_print();
+            }
+        }
+    }
+    report.phases.vm_serial = phase2_started.elapsed();
+    report.phases.vm_serial_runs = vm_serial_runs;
+
+    let vm_wait_runs = wait_jobs.len();
+    let phase3_started = Instant::now();
+    if !wait_jobs.is_empty() {
+        wait_jobs.sort_by_key(|job| job.cores);
+        let cores_budget = schedule.workers.saturating_sub(1).max(1);
+        struct WaitPool {
+            pending: Vec<WaitJob>,
+            used_cores: usize,
+        }
+        let pool = Mutex::new(WaitPool {
+            pending: wait_jobs,
+            used_cores: 0,
+        });
+        let wake = Condvar::new();
+        thread::scope(|scope| {
+            loop {
+                let job = {
+                    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if p.pending.is_empty() {
+                            break None;
+                        }
+                        let pos = p.pending.iter().position(|j| {
+                            p.used_cores == 0 || p.used_cores + j.cores <= cores_budget
+                        });
+                        if let Some(idx) = pos {
+                            let job = p.pending.remove(idx);
+                            p.used_cores += job.cores;
+                            break Some(job);
+                        }
+                        p = wake.wait(p).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let (name, test) = {
+                    let st = states.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(state) = st.get(job.m) else {
+                        continue;
+                    };
+                    let Some(witness) = state.tests.get(job.w) else {
+                        continue;
+                    };
+                    (state.name, witness.test)
+                };
+                let states = &states;
+                let pool = &pool;
+                let wake = &wake;
+                scope.spawn(move || {
+                    let ran = run(test, Some(name));
+                    {
+                        let mut st = states.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = st.get_mut(job.m)
+                            && let Some(witness) = state.tests.get(job.w)
+                        {
+                            state.took.add_run(&ran, false);
+                            if let Some(slot) = state.outcomes.get_mut(job.w) {
+                                *slot = Some(judge_planted(witness, &ran));
+                            }
+                            state.maybe_print();
+                        }
+                    }
+                    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    p.used_cores -= job.cores;
+                    wake.notify_all();
+                });
+            }
+        });
+    }
+    report.phases.vm_waits = phase3_started.elapsed();
+    report.phases.vm_wait_runs = vm_wait_runs;
+
+    let mut states = states.into_inner().unwrap_or_else(|e| e.into_inner());
+    for state in &mut states {
+        state.maybe_print();
+        let mut had_error = false;
+        for outcome in &state.outcomes {
+            match outcome {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => {
+                    had_error = true;
+                    report.errors.push(format!("{}: {why}", state.name));
+                }
+                None => {
+                    had_error = true;
+                    report.errors.push(format!(
+                        "{}: internal error: witness did not run",
+                        state.name
+                    ));
+                }
+            }
+        }
+        if !had_error {
+            report.noticed.push(state.name);
+        }
+        report.took.push(state.took);
     }
     report
-}
-
-/// The line in which the test says that it has noticed the mistake `name`, or what is wrong instead.
-fn notices(
-    &Witness { test, says }: &Witness,
-    name: &str,
-    healthy: &mut BTreeMap<&'static str, Ran>,
-    took: &mut Took,
-    run: &dyn Fn(&str, Option<&str>) -> Ran,
-) -> Result<String, String> {
-    let line = |ran: &Ran| {
-        let line = ran.said.lines().find(|line| line.contains(says));
-        line.map(|line| line.trim().to_owned())
-    };
-    let wrong = |what: String, ran: &Ran| {
-        let said: String = ran.said.lines().map(|l| format!("    {l}\n")).collect();
-        Err(format!("{what}\n{said}"))
-    };
-    let before = healthy.entry(test).or_insert_with(|| {
-        let ran = run(test, None);
-        took.add_run(&ran, true);
-        ran
-    });
-    if before.how != How::Passed {
-        let what = format!("with nothing planted, `{test}` {}", before.how);
-        return wrong(what, before);
-    }
-    if line(before).is_some() {
-        let what = format!("with nothing planted, `{test}` says {says:?} too");
-        return wrong(what, before);
-    }
-    let with = run(test, Some(name));
-    took.add_run(&with, false);
-    if with.how != How::Failed {
-        let what = format!("with it planted, `{test}` {}", with.how);
-        return wrong(what, &with);
-    }
-    line(&with).map_or_else(
-        || {
-            let what = format!("with it planted, `{test}` fails, but doesn't say {says:?}");
-            wrong(what, &with)
-        },
-        Ok,
-    )
 }
 
 /// The crates that have a list which isn't among `all`, so that nobody would try their mistakes.

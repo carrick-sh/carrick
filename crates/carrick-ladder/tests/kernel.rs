@@ -15,6 +15,15 @@ fn passes(test: &str, rounds: u32) -> End {
 }
 
 #[test]
+fn this_binary_links_a_hypervisor() {
+    let exe = std::env::current_exe().expect("this program");
+    assert!(
+        carrick_ladder::plant::uses_vm(&exe).expect("nm succeeds"),
+        "{} must be recognized as linking a hypervisor",
+        exe.display()
+    );
+}
+#[test]
 fn each_cpu_ran_a_thread() {
     passes("each_cpu_ran_a_thread", 1_000);
 }
