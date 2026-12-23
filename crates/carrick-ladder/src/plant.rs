@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc::channel,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How a test ended.
@@ -44,6 +44,46 @@ impl fmt::Display for How {
 pub struct Ran {
     pub how: How,
     pub said: String,
+    /// Wall-clock time of this run.
+    pub took: Duration,
+}
+
+/// Time spent inside test binaries, summed from their `test result: ...; finished in Xs` lines.
+pub fn test_time(said: &str) -> Duration {
+    said.lines()
+        .filter(|line| line.starts_with("test result: "))
+        .filter_map(|line| line.rsplit_once("finished in "))
+        .filter_map(|(_, rest)| rest.trim().strip_suffix('s')?.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .map(Duration::from_secs_f64)
+        .sum()
+}
+
+/// Whether `cargo` compiled anything during this run.
+pub fn compiled(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.trim_start().starts_with("Compiling "))
+}
+
+/// Time Cargo reported on its `Finished ... target(s) in Xs` line, if any.
+pub fn cargo_finished(said: &str) -> Option<Duration> {
+    said.lines()
+        .filter(|line| line.trim_start().starts_with("Finished "))
+        .filter_map(|line| line.rsplit_once("target(s) in "))
+        .filter_map(|(_, rest)| parse_cargo_duration(rest.trim()))
+        .next_back()
+}
+
+fn parse_cargo_duration(s: &str) -> Option<Duration> {
+    if let Some((mins, rest)) = s.split_once("m ") {
+        let m: f64 = mins.parse().ok()?;
+        let secs: f64 = rest.strip_suffix('s')?.parse().ok()?;
+        let total = m * 60.0 + secs;
+        (total.is_finite() && total >= 0.0).then(|| Duration::from_secs_f64(total))
+    } else {
+        let secs: f64 = s.strip_suffix('s')?.parse().ok()?;
+        (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    }
 }
 
 /// Runs what runs a single test, and kills it with all that it has started if it takes too long.
@@ -51,6 +91,7 @@ pub struct Ran {
 /// # Panics
 /// If it can't be started or killed.
 pub fn watch(mut command: Command, limit: Duration) -> Ran {
+    let started = Instant::now();
     let (mut from, to) = pipe().expect("a pipe");
     let too = to.try_clone().expect("its other end again");
     command.stdin(Stdio::null()).stdout(to).stderr(too);
@@ -79,12 +120,13 @@ pub fn watch(mut command: Command, limit: Duration) -> Ran {
     }
     let status = child.wait().expect("our own child");
     let said = reader.join().expect("a reader that doesn't panic");
+    let took = started.elapsed();
     let how = if ended {
         verdict(&said, status.success())
     } else {
         How::NeverEnded(limit)
     };
-    Ran { how, said }
+    Ran { how, said, took }
 }
 /// From the line in which each test program sums up. A package has several, and all but one find no test
 /// of that name.
@@ -108,6 +150,43 @@ fn verdict(said: &str, well: bool) -> How {
     }
 }
 
+/// Timing for one mistake across the runs executed specifically for it (excluding reused healthy runs).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Took {
+    pub name: &'static str,
+    pub wall: Duration,
+    pub healthy: Duration,
+    pub planted: Duration,
+    pub test: Duration,
+    pub build: Duration,
+    pub cargo_warm: Duration,
+    pub compiled: bool,
+    pub runs: u32,
+}
+impl Took {
+    pub fn outside_test(self) -> Duration {
+        self.wall.saturating_sub(self.test)
+    }
+    fn add_run(&mut self, ran: &Ran, is_healthy: bool) {
+        let test = test_time(&ran.said);
+        let outside = ran.took.saturating_sub(test);
+        self.runs += 1;
+        self.wall += ran.took;
+        self.test += test;
+        if compiled(&ran.said) {
+            self.compiled = true;
+            self.build += cargo_finished(&ran.said).unwrap_or(outside);
+        } else {
+            self.cargo_warm += cargo_finished(&ran.said).unwrap_or(Duration::ZERO);
+        }
+        if is_healthy {
+            self.healthy += ran.took;
+        } else {
+            self.planted += ran.took;
+        }
+    }
+}
+
 /// What came of it.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -116,6 +195,8 @@ pub struct Report {
     /// Those that show only on another CPU.
     pub left_out: Vec<&'static str>,
     pub errors: Vec<String>,
+    /// Per-mistake timing for every mistake that ran on this CPU.
+    pub took: Vec<Took>,
 }
 
 /// Tries every mistake that can show on `cpu`. Its tests must pass with nothing planted, and with it they
@@ -140,19 +221,35 @@ pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran
         }
         let mut errors = Vec::new();
         let mut words = Vec::new();
+        let mut took = Took {
+            name,
+            ..Took::default()
+        };
         for witness in mistake.tests {
-            match notices(witness, name, &mut healthy, run) {
+            match notices(witness, name, &mut healthy, &mut took, run) {
                 Ok(line) => words.push(line),
                 Err(why) => errors.push(format!("{name}: {why}")),
             }
         }
+        let tag = if took.compiled { " [built]" } else { "" };
+        let summary = format!(
+            "({:.2}s: healthy {:.2}s, planted {:.2}s, test {:.2}s, outside {:.2}s, cargo {:.2}s, build {:.2}s){tag}",
+            took.wall.as_secs_f64(),
+            took.healthy.as_secs_f64(),
+            took.planted.as_secs_f64(),
+            took.test.as_secs_f64(),
+            took.outside_test().as_secs_f64(),
+            took.cargo_warm.as_secs_f64(),
+            took.build.as_secs_f64(),
+        );
         if errors.is_empty() {
-            println!("noticed   {name}\n    {}", words.join("\n    "));
+            println!("noticed   {name}  {summary}\n    {}", words.join("\n    "));
             report.noticed.push(name);
         } else {
-            println!("ERROR     {name}");
+            println!("ERROR     {name}  {summary}");
             report.errors.append(&mut errors);
         }
+        report.took.push(took);
     }
     report
 }
@@ -162,6 +259,7 @@ fn notices(
     &Witness { test, says }: &Witness,
     name: &str,
     healthy: &mut BTreeMap<&'static str, Ran>,
+    took: &mut Took,
     run: &dyn Fn(&str, Option<&str>) -> Ran,
 ) -> Result<String, String> {
     let line = |ran: &Ran| {
@@ -172,7 +270,11 @@ fn notices(
         let said: String = ran.said.lines().map(|l| format!("    {l}\n")).collect();
         Err(format!("{what}\n{said}"))
     };
-    let before = healthy.entry(test).or_insert_with(|| run(test, None));
+    let before = healthy.entry(test).or_insert_with(|| {
+        let ran = run(test, None);
+        took.add_run(&ran, true);
+        ran
+    });
     if before.how != How::Passed {
         let what = format!("with nothing planted, `{test}` {}", before.how);
         return wrong(what, before);
@@ -182,6 +284,7 @@ fn notices(
         return wrong(what, before);
     }
     let with = run(test, Some(name));
+    took.add_run(&with, false);
     if with.how != How::Failed {
         let what = format!("with it planted, `{test}` {}", with.how);
         return wrong(what, &with);

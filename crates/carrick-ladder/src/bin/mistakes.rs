@@ -10,8 +10,14 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
-    use carrick_ladder::plant::{Ran, check, forgotten, watch};
-    use std::{collections::BTreeSet, env, fs, path::Path, process::Command, time::Duration};
+    use carrick_ladder::plant::{Ran, Took, check, forgotten, watch};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        env, fs,
+        path::Path,
+        process::Command,
+        time::{Duration, Instant},
+    };
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: Duration = Duration::from_secs(300);
@@ -34,6 +40,7 @@ fn main() -> ExitCode {
     .concat();
 
     // As CI runs it, but for its name.
+    let started = Instant::now();
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let (package, path) = test.split_once(' ').expect("`package test::path`");
         let mut cargo = Command::new(env!("CARGO"));
@@ -46,6 +53,7 @@ fn main() -> ExitCode {
         watch(cargo, LIMIT)
     };
     let mut report = check(&all, env::consts::ARCH, &run);
+    let wall = started.elapsed();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let have_a_list: BTreeSet<String> = ["crates", "third_party"]
@@ -56,6 +64,76 @@ fn main() -> ExitCode {
         .map(|krate| krate.file_name().into_string().expect("a crate's name"))
         .collect();
     report.errors.append(&mut forgotten(&have_a_list, &all));
+
+    let mut slowest = report.took.clone();
+    slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
+    println!("\nTen slowest mistakes:");
+    for took in slowest.iter().take(10) {
+        let tag = if took.compiled { " [built]" } else { "" };
+        println!(
+            "  {:>7.2}s  {:<52} healthy {:>6.2}s  planted {:>6.2}s  test {:>6.2}s  outside {:>6.2}s  cargo {:>6.2}s  build {:>6.2}s{tag}",
+            took.wall.as_secs_f64(),
+            took.name,
+            took.healthy.as_secs_f64(),
+            took.planted.as_secs_f64(),
+            took.test.as_secs_f64(),
+            took.outside_test().as_secs_f64(),
+            took.cargo_warm.as_secs_f64(),
+            took.build.as_secs_f64(),
+        );
+    }
+
+    let mut by_crate: BTreeMap<&str, (usize, Took)> = BTreeMap::new();
+    let mut total = Took::default();
+    for took in &report.took {
+        let krate = took.name.split_once("::").map_or(took.name, |(k, _)| k);
+        let entry = by_crate.entry(krate).or_default();
+        entry.0 += 1;
+        entry.1.runs += took.runs;
+        entry.1.wall += took.wall;
+        entry.1.healthy += took.healthy;
+        entry.1.planted += took.planted;
+        entry.1.test += took.test;
+        entry.1.build += took.build;
+        entry.1.cargo_warm += took.cargo_warm;
+        total.runs += took.runs;
+        total.wall += took.wall;
+        total.healthy += took.healthy;
+        total.planted += took.planted;
+        total.test += took.test;
+        total.build += took.build;
+        total.cargo_warm += took.cargo_warm;
+    }
+    let mut crates: Vec<_> = by_crate.into_iter().collect();
+    crates.sort_by(|a, b| b.1.1.wall.cmp(&a.1.1.wall).then_with(|| a.0.cmp(b.0)));
+    println!("\nSum by crate:");
+    for (krate, (count, took)) in crates {
+        println!(
+            "  {:>7.2}s  {:<22} ({:>3}, {:>3} runs)  healthy {:>6.2}s  planted {:>6.2}s  test {:>6.2}s  outside {:>6.2}s  cargo {:>6.2}s  build {:>6.2}s",
+            took.wall.as_secs_f64(),
+            krate,
+            count,
+            took.runs,
+            took.healthy.as_secs_f64(),
+            took.planted.as_secs_f64(),
+            took.test.as_secs_f64(),
+            took.outside_test().as_secs_f64(),
+            took.cargo_warm.as_secs_f64(),
+            took.build.as_secs_f64(),
+        );
+    }
+    println!(
+        "\nTotals ({} runs): wall {:.2}s  sum {:.2}s  healthy {:.2}s  planted {:.2}s  test {:.2}s  outside {:.2}s  cargo {:.2}s  build {:.2}s",
+        total.runs,
+        wall.as_secs_f64(),
+        total.wall.as_secs_f64(),
+        total.healthy.as_secs_f64(),
+        total.planted.as_secs_f64(),
+        total.test.as_secs_f64(),
+        total.outside_test().as_secs_f64(),
+        total.cargo_warm.as_secs_f64(),
+        total.build.as_secs_f64(),
+    );
 
     for error in &report.errors {
         eprintln!("\n{error}");
