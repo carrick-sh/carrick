@@ -54,6 +54,14 @@ carrick_wire::mistakes! {
     /// A program is killed, and what it wrote to our standard output before that is lost in silence.
     AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
         says "the kill has cut its last bytes"];
+    /// One program is killed, and all others hear that nobody reads their pipes any more.
+    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the other one goes on"];
+    /// The machine stops, and only the first of its programs is killed before that.
+    AStopKillsOne => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each"
+        says "each is killed before the stop"];
+    /// The host can't write to a pipe, and because its reader is still there, nobody says that something is missing.
+    OnlyAReaderThatGoesIsALoss => ["carrick reactor::tests::a_write_that_fails_is_a_loss"
+        says "nobody says that it is lost"];
     /// The machine stops, and its programs hear that nobody reads their pipes, perhaps before the kernel ends them. So
     /// they go by themselves.
     StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"

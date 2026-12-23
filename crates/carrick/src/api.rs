@@ -86,6 +86,9 @@ impl Machine {
     /// [`Stdio::Inherit`] has the same time again to go out. When this returns, nothing is left of the machine but the
     /// memory that other clones keep. They answer [`Error::Stopped`] from now on.
     ///
+    /// What doesn't go out in that time is lost, and with no `grace` that may be nearly all of it. Nobody hears of that,
+    /// not from [`Kept::cut`] either: this process has lent that output, and doesn't look at it.
+    ///
     /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] ends that.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
         self.shutdown_counted(grace).map(drop)
@@ -364,6 +367,9 @@ impl Running {
     ///
     /// It returns once the program is over, or the machine. If something that the program has started still has its
     /// output, nobody waits for that, and what it writes from then on is refused.
+    ///
+    /// For pipes this needs two descriptors of its own. If the host has none, that's [`Error::Host`], and the output is
+    /// lost: this has gone then, as if you had dropped it. Whoever may run out of them takes the pipes and reads them.
     pub fn wait_with_output(mut self) -> Result<Output, Error> {
         if wrong!(NobodyReadsAndNobodyKnows) {
             self.wait()?;
@@ -411,7 +417,8 @@ pub struct Kept {
     pub bytes: Vec<u8>,
     /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this process had
     /// no memory left, or a [`Stdio::Piped`] was full when the program was killed or the machine stopped. If you have
-    /// taken that pipe, `bytes` is empty, and this is about what came through the pipe.
+    /// taken that pipe, `bytes` is empty, and this is about what came through the pipe. It says nothing about
+    /// [`Stdio::Inherit`].
     pub cut: bool,
 }
 /// What happened in a machine's life. Exact, because it has stopped.

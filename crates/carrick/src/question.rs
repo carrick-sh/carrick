@@ -73,10 +73,14 @@ impl Killing {
         done.then_some(Ended(Some(self.job)))
     }
 }
-/// These programs never run again, whatever they hear. None is all of them.
+/// The kernel has ended this program, or it is about to end whatever still runs. None is all of them.
+///
+/// After a kill that has been done, or once every CPU has left, they never run again. After [`Question::stop`] that
+/// goes only for those that were killed before, which are all that the host knows. What such a program has started may
+/// go on for a moment, and hear that nobody reads any more. Nobody is told how that one ends.
 pub(crate) struct Ended(Option<JobId>);
 impl Ended {
-    /// For whoever has seen every CPU leave.
+    /// Only for whoever has seen every CPU leave, or stands on the last one's thread. No type checks that.
     pub fn with_the_machine() -> Ended {
         Ended(None)
     }

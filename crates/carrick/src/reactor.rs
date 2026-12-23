@@ -109,7 +109,7 @@ struct Errand {
 }
 impl Errand {
     fn answer(mut self, done: Reply) {
-        if done.error.is_some() {
+        if done.error.is_some_and(is_loss) {
             self.is_lost();
         }
         if let Some(reply) = self.reply.take() {
@@ -122,6 +122,10 @@ impl Errand {
             self.known.lost.store(true, Relaxed);
         }
     }
+}
+/// Whatever the reason is.
+fn is_loss(why: HostError) -> bool {
+    why == HostError::Closed || !wrong!(OnlyAReaderThatGoesIsALoss)
 }
 /// Nobody will do it any more, because the thread has gone. The kernel hears of that from the [`ReplyTo`].
 impl Drop for Errand {
@@ -154,7 +158,8 @@ impl Reactor {
         let (reply, known) = (Some(reply), to.known.clone());
         self.ask(Ask::Do(to, Errand { from, reply, known }));
     }
-    /// From now on, this pipe takes what fits, and refuses the rest.
+    /// From now on, this pipe takes what fits, and refuses the rest. There are two reasons for it: its program has been
+    /// ended, and then the board wants an `Ended` first, or its reader has gone for good.
     pub fn let_go(&self, of: &Known) {
         of.let_go.store(true, Relaxed);
         self.ask(Ask::Look);
@@ -482,6 +487,21 @@ mod tests {
         drop(other);
         pipes.send(&quiet, 2, b"it doesn't");
         assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
+    }
+    /// It isn't the reader's fault, and what came is missing something all the same.
+    #[test]
+    fn a_write_that_fails_is_a_loss() {
+        let pipes = pipes();
+        let only_to_read = std::fs::File::open("/dev/null").unwrap();
+        let file = PipeWriter::from(std::os::fd::OwnedFd::from(only_to_read));
+        let known = Arc::<Known>::default();
+        let near = Near {
+            file,
+            known: known.clone(),
+        };
+        pipes.send(&Arc::new(near), 1, b"it fails");
+        assert_eq!(pipes.kernel.hears(), (1, 0, Some(HostError::Failed)));
+        assert!(known.has_lost(), "nobody says that it is lost");
     }
     /// What fits still goes, before and after that. For the others, nothing changes.
     #[test]

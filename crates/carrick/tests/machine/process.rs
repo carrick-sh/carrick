@@ -410,7 +410,8 @@ fn whoever_waits_for_a_reader_sleeps() {
             let before = (cpu_time(mine), cpu_time(all));
             while cpu_time(mine) - before.0 < Duration::from_millis(200) {}
             let (mine, all) = (cpu_time(mine) - before.0, cpu_time(all) - before.1);
-            let others = all - mine;
+            // The second clock was read a little later, and each has steps of its own.
+            let others = all.saturating_sub(mine);
             assert!(
                 others < mine / 4,
                 "somebody never sleeps: {others:?} of CPU time beside our {mine:?}"

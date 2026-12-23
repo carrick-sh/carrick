@@ -400,7 +400,10 @@ impl Board {
         self.wait(|now| {
             let ended = killing.done(now.asked)?;
             if !wrong!(TheDeadWaitForAReader) {
-                now.let_go(&ended);
+                now.let_go(&match wrong!(AKillLetsGoOfAll) {
+                    true => Ended::with_the_machine(),
+                    false => ended,
+                });
             }
             Some(())
         })?;
@@ -482,7 +485,10 @@ impl Board {
             let all = now.jobs.iter().filter(|(_, it)| !it.state.is_over());
             all.map(|(&job, _)| JobId(job)).collect()
         };
-        let all = running(&self.now());
+        let mut all = running(&self.now());
+        if wrong!(AStopKillsOne) {
+            all.truncate(1);
+        }
         all.into_iter().try_for_each(|job| self.kill(job))
     }
     /// The kernel hears that nobody takes what is still on its way to what we were lent.
@@ -892,13 +898,16 @@ mod tests {
     /// With one program in it, that has been launched.
     fn board() -> Arc<Board> {
         let board = Board::new(1, crate::threads::no_alarm());
-        let job = Job {
+        launched(&board, JOB);
+        Arc::new(board)
+    }
+    fn launched(board: &Board, job: JobId) {
+        let new = Job {
             state: State::Launched,
             wanted: true,
             reader: None,
         };
-        board.now().jobs.insert(JOB.0, job);
-        Arc::new(board)
+        board.now().jobs.insert(job.0, new);
     }
     /// What somebody waits for, on a thread of its own.
     struct Waits<T>(mpsc::Receiver<T>);
@@ -1020,23 +1029,26 @@ mod tests {
         }
     }
 
-    /// The program waits for whoever reads its pipe, and nobody does.
-    fn full(board: &Board, kernel: &Kernel) -> (Arc<Known>, PipeReader) {
+    /// The program waits for whoever reads its pipe, and nobody does. The answer that it waits for goes to slot 2 for the
+    /// first one, and to slot 4 for the second.
+    fn full(board: &Board, kernel: &Kernel, job: JobId) -> (Arc<Known>, PipeReader) {
+        let (first, second) = (2 * job.0 - 1, 2 * job.0);
+        let at = |slot: u32| u64::from(slot) << 20;
         let (near, reader) = Near::new().unwrap();
         let known = near.known.clone();
         let way = Way::Pipe(board.now().reactor(&board.alarm).unwrap(), Arc::new(near));
-        let much = kernel.bytes(1 << 20, &[b'x'; 1 << 20]);
-        way.clone().send(much, kernel.reply_to(1));
-        assert!(matches!(kernel.hears(), (1, 1.., None)));
-        let more = kernel.bytes(2 << 20, b"it waits");
-        way.clone().send(more, kernel.reply_to(2));
+        let much = kernel.bytes(at(first), &[b'x'; 1 << 20]);
+        way.clone().send(much, kernel.reply_to(first));
+        assert!(matches!(kernel.hears(), (slot, 1.., None) if slot == first));
+        let more = kernel.bytes(at(second), b"it waits");
+        way.clone().send(more, kernel.reply_to(second));
         let sink = Sink {
-            job: JOB,
+            job,
             to: To::Thread(way),
             sending: 0,
             closing: false,
         };
-        board.now().streams.insert(7, sink);
+        board.now().streams.insert(6 + job.0, sink);
         (known, reader)
     }
     const LOST: (u32, u64, Option<HostError>) = (2, 0, Some(HostError::Closed));
@@ -1046,7 +1058,7 @@ mod tests {
     fn the_kernel_ends_a_program_before_its_pipe_goes() {
         for stops in [false, true] {
             let (board, kernel) = (board(), Kernel::new());
-            let (known, _reader) = full(&board, &kernel);
+            let (known, _reader) = full(&board, &kernel, JOB);
             let asks = || {
                 let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
                 assert!(board.wants_command(into, reply).is_ok());
@@ -1077,11 +1089,50 @@ mod tests {
             ends.hears().unwrap();
         }
     }
+    /// Two programs wait for whoever reads their pipes. One is killed, and the other goes on waiting. Then the machine
+    /// stops, and the kernel hears of each of them before it hears that.
+    #[test]
+    fn a_kill_is_for_one_and_a_stop_for_each() {
+        const OTHER: JobId = JobId(2);
+        let (board, kernel) = (board(), Kernel::new());
+        launched(&board, OTHER);
+        let _readers = [JOB, OTHER].map(|job| full(&board, &kernel, job));
+        let asks = || {
+            let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+            assert!(board.wants_command(into, reply).is_ok());
+        };
+        asks();
+        let kills = Waits::new(&board, |board| board.kill(JOB));
+        assert_eq!(kernel.hears().0, 0);
+        asks();
+        kills.hears().unwrap();
+        assert_eq!(kernel.hears(), LOST);
+        let early = kernel.hears_within(Duration::from_millis(200));
+        assert_eq!(early, None, "the other one goes on");
+
+        // Nobody has reported their ends.
+        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO));
+        let mut killed = Vec::new();
+        loop {
+            // The answer to the other one's bytes may come in between.
+            while kernel.hears().0 != 0 {}
+            let command = kernel.command();
+            if command.verb == Verb::Stop as u32 {
+                break;
+            }
+            assert_eq!(command.verb, Verb::Kill as u32);
+            killed.push(command.job);
+            asks();
+        }
+        assert_eq!(killed, [JOB, OTHER], "each is killed before the stop");
+        board.end(None, Vec::new());
+        stops.hears().unwrap();
+    }
     /// Nobody has asked the kernel, or it hasn't done what it was told. Its programs are over all the same.
     #[test]
     fn the_end_of_the_machine_lets_go_of_every_pipe() {
         let (board, kernel) = (board(), Kernel::new());
-        let (known, _reader) = full(&board, &kernel);
+        let (known, _reader) = full(&board, &kernel, JOB);
         let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
         assert!(board.wants_command(into, reply).is_ok());
         let kills = Waits::new(&board, |board| board.kill(JOB));
