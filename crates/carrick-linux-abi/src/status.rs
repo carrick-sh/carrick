@@ -1,6 +1,7 @@
-//! Linux exit codes, signals, and conversion between [`Status`] and the neutral [`End`].
+//! Linux exit codes, how a process ended, and conversion between [`Status`] and the neutral [`End`].
 
-use carrick_wire::{End, How};
+use crate::Signal;
+use carrick_wire::{End, How, record, wrong};
 
 /// A Linux exit code (`0..=255`).
 #[repr(transparent)]
@@ -31,38 +32,28 @@ impl ExitCode {
     }
 }
 
-/// A Linux signal number (`1..=64`).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Signal(u8);
-
-impl Signal {
-    pub const SIGILL: Signal = Signal(4);
-    pub const SIGTRAP: Signal = Signal(5);
-    pub const SIGBUS: Signal = Signal(7);
-    pub const SIGFPE: Signal = Signal(8);
-    pub const SIGKILL: Signal = Signal(9);
-    pub const SIGSEGV: Signal = Signal(11);
-
-    pub const fn new(number: u32) -> Option<Signal> {
-        if number >= 1 && number <= 64 {
-            #[expect(clippy::cast_possible_truncation, reason = "bounded to 1..=64 above")]
-            Some(Signal(number as u8))
-        } else {
-            None
-        }
-    }
-
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-}
-
 /// A Linux process's final status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Exited(ExitCode),
     Signalled(Signal),
+}
+
+record! {
+    /// How a child ended, as `wait4` writes it. The macros in wait(2) take it apart: a code is in the second byte,
+    /// and a signal in the first, which is 0 after a code.
+    ///
+    /// Linux adds 128 to the signal if there is a core file. We never write one.
+    pub struct WaitStatus(u32);
+}
+impl From<Status> for WaitStatus {
+    fn from(status: Status) -> WaitStatus {
+        WaitStatus(match status {
+            Status::Exited(code) if wrong!(ACodeLooksLikeASignal) => u32::from(code.get()),
+            Status::Exited(code) => u32::from(code.get()) << 8,
+            Status::Signalled(signal) => u32::from(signal.get()),
+        })
+    }
 }
 
 /// Why an [`End`] could not become a Linux [`Status`].

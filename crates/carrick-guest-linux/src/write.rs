@@ -8,7 +8,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Stream, StreamEnd};
-use carrick_linux_abi::{Errno, Fd, WriteCount};
+use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
 use carrick_wire::{HostError, Racy, must, stop, wrong};
@@ -25,17 +25,17 @@ pub(crate) fn write<S: Sys>(
     fd: Arg,
     from: Arg,
     len: Arg,
-) -> Result<WriteCount, Early> {
+) -> Result<ByteCount, Early> {
     if wrong!(AddressBeforeDescriptor) {
-        from.buffer(len)?;
+        from.buffer_of_read_or_write(len)?;
     }
     let to = match fd.fd()? {
         Fd::STDOUT => &process.out[0],
         Fd::STDERR => &process.out[1],
         _ => return Err(Errno::EBADF.into()),
     };
-    let all = from.buffer(len)?;
-    let most = WriteCount::capped(all.len());
+    let all = from.buffer_of_read_or_write(len)?;
+    let most = ByteCount::capped(all.len());
     let Some(to) = to else {
         // As into `/dev/null`, which takes everything and looks at nothing.
         return Ok(most);
@@ -54,7 +54,7 @@ pub(crate) fn write<S: Sys>(
             Err(why) => return Err(why),
         }
     }
-    Ok(WriteCount::capped(done))
+    Ok(ByteCount::capped(done))
 }
 /// Returns how much of a piece the stream has taken, and why that isn't all of it.
 fn send<S: Sys>(
