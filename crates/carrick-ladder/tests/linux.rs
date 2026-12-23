@@ -74,6 +74,7 @@ static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
+const GETRANDOM: u64 = if X86 { 318 } else { 278 };
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
 /// whoever writes all of it waits for the host in between.
 const LEN: u64 = 20 * PAGE as u64;
@@ -117,6 +118,15 @@ fn write(fd: u64, at: u64, len: u64) -> Call {
         len,
     }
 }
+/// Asks for `len` random bytes.
+fn getrandom(at: u64, len: u64, flags: u64) -> Call {
+    Call {
+        n: GETRANDOM,
+        fd: at,
+        at: len,
+        len: flags,
+    }
+}
 impl Call {
     /// What comes out if it has this answer.
     fn bytes(&self, answer: i64) -> Vec<u8> {
@@ -129,6 +139,7 @@ impl Call {
 }
 const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -454,6 +465,76 @@ fn a_write_to_nowhere_looks_at_nothing() {
     ])]);
 }
 
+/// Up to a hole, the program gets every single byte, and hears how many that were. `write` isn't like that.
+#[test]
+fn random_bytes_stop_at_a_hole() {
+    const P: u64 = PAGE as u64;
+    let holes = [1, 8, 33, 511, 512, 513, P - 1, P, P + 1, 5000, LEN];
+    let holes = holes
+        .into_iter()
+        .flat_map(|there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len)));
+    let holes = holes.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64));
+    let others = [
+        (getrandom(*END, 1, 0), EFAULT),
+        (getrandom(0, 1, 0), EFAULT),
+        (getrandom(KERNELS, 1, 0), EFAULT),
+        // Nothing to look at, but the place has to be the program's.
+        (getrandom(*END, 0, 0), 0),
+        (getrandom(0, 0, 0), 0),
+        (getrandom(KERNELS, 0, 0), EFAULT),
+        (getrandom(*END - LEN, LEN, 0), LEN as i64),
+    ];
+    let all: Vec<_> = holes.chain(others).collect();
+    everywhere([Case::into_nothing(&all)]);
+}
+/// Any flag that Linux has, but not all of them together. The flags come before the place, and only their low half counts.
+#[test]
+fn random_bytes_of_any_kind() {
+    let good = (0..6).chain([1 << 32, 1 << 32 | 1]).map(|flags| (flags, 8));
+    let bad = [6, 7, 8, 0x10, 0x8000_0000, 1 << 32 | 8, u64::MAX].map(|flags| (flags, EINVAL));
+    let all = good.chain(bad).flat_map(|(flags, answer)| {
+        let nowhere = if answer == EINVAL { EINVAL } else { EFAULT };
+        [
+            (getrandom(*END - 8, 8, flags), answer),
+            (getrandom(KERNELS, 8, flags), nowhere),
+        ]
+    });
+    everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
+}
+/// It asks for so many random bytes in front of others, and then writes all of them out.
+const RANDOM: usize = 5000;
+fn random_and_others() -> Case {
+    let (at, len) = (*END - LEN, RANDOM as u64);
+    let all = [
+        (getrandom(at, len, 0), len as i64),
+        (write(1, at, 2 * len), 2 * len as i64),
+    ];
+    Case {
+        out: Out::Any(2 * RANDOM),
+        ..Case::into_nothing(&all)
+    }
+}
+/// Every byte that was asked for has changed, and none behind them.
+fn are_random(who: &str, out: &[u8]) {
+    let before = write(1, *END - LEN, 0).bytes(out.len() as i64);
+    let (random, others) = out.split_at(RANDOM);
+    assert!(others == &before[RANDOM..], "{who} wrote behind the end");
+    // One in 256 is as it was, so about 20.
+    let same = random.iter().zip(&before).filter(|(a, b)| a == b).count();
+    assert!(same < 100, "{who} left {same} bytes as they were");
+    let mut parts: Vec<_> = random.chunks_exact(16).collect();
+    let all = parts.len();
+    parts.sort();
+    parts.dedup();
+    assert_eq!(parts.len(), all, "{who} gave the same 16 bytes twice");
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_fills_a_buffer_with_random_bytes() {
+    let got = natively::command(&random_and_others()).output();
+    are_random("Linux", &got.expect("Linux runs it").stdout);
+}
+
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
     let numbered = |n| Call { n, ..good(5, 5) };
@@ -573,7 +654,7 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 2] = [Named::Write, Named::ExitGroup];
+    const WRITTEN: [Named; 3] = [Named::Write, Named::ExitGroup, Named::Getrandom];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -879,6 +960,15 @@ mod on_carrick {
                 gone(&two, own, "the first program's key");
                 gone(&two, next, "the key before this one");
             }
+        })
+    }
+    #[test]
+    fn a_buffer_full_of_random_bytes() {
+        alone(|| {
+            let machine = machine();
+            let got = run(&machine, spec(&FILE, &random_and_others())).expect("it runs");
+            stop(machine);
+            are_random("carrick", &got.stdout.bytes);
         })
     }
     /// All of a machine's chance comes from its seed, and a program never sees the seed.

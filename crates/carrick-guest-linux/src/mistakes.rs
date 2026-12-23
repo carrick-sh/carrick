@@ -39,6 +39,11 @@ carrick_wire::mistakes! {
     /// Each piece of `writev`'s stays within the limit, and together they don't. So its answer isn't what it wrote.
     PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
         says "together"];
+    /// A long `getrandom` gives the same bytes again and again.
+    EveryPieceIsTheSame => ["carrick-ladder on_carrick::a_buffer_full_of_random_bytes"
+        says "the same 16 bytes twice"];
+    /// `getrandom` runs into a hole and says EFAULT, although the program has got the bytes before it.
+    AHoleLosesTheCount => ["carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to"];
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];

@@ -112,6 +112,15 @@ fn a_call_knows_its_own_flags() {
     for raw in [1, 3, 0x800, CLOEXEC | 0x800, 0x8000_0000] {
         assert_eq!(dup3(raw), None, "dup3, {raw:#x}");
     }
+
+    // All of the low half's bits, one by one, and what they are with the ones that Linux has.
+    let known = |raw| GetrandomFlags::from_arg(raw).is_some();
+    for bits in (0..8).chain((3..32).map(|bit| 1 << bit)) {
+        let good = [0, 1, 2, 3, 4, 5].contains(&bits);
+        for raw in [bits, bits | 1 << 32] {
+            assert_eq!(known(raw), good, "getrandom, {raw:#x}");
+        }
+    }
 }
 
 fn read<T: Record>(bits: &impl Record) -> T {

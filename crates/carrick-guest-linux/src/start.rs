@@ -1,13 +1,15 @@
 //! What a C library asks for before `main`, and what a program can ask about the system.
 //!
-//! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
+//! Only `getrandom` is written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, GetrandomBuffer, Place, PlaceOrNull, Undecided, arguments,
     linux::{Early, LinuxThread},
+    write::split,
 };
-use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, Rlimit, Tid, Utsname, Word};
-use carrick_mem::Sys;
+use carrick_kernel::{Cx, Kill};
+use carrick_linux_abi::{ByteCount, Errno, GetrandomFlags, Rlimit, Tid, Utsname, Word};
+use carrick_mem::{AccessError, Sys, Transfer};
+use carrick_wire::{Racy, must, wrong};
 
 #[derive(Default)]
 pub(crate) struct OfProcess {}
@@ -108,18 +110,57 @@ pub(crate) fn prlimit64<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct GetrandomArgs {
+    pub(crate) struct GetrandomArgs {
         to(at, len): GetrandomBuffer,
-        flags: Undecided,
+        flags: GetrandomFlags | EINVAL,
     }
 }
+/// So many random bytes cross the kernel's own stack at once. That is small.
+const PIECE: usize = 512;
 /// getrandom(2). The flags (EINVAL) come before the buffer (EFAULT), which is a `buffer_of_getrandom`.
+///
+/// If there is a hole in the buffer, the program gets every byte before it, and hears how many. It's EFAULT only if that
+/// is none. `write` isn't like that: it takes a page whole or not at all.
 pub(crate) fn getrandom<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: GetrandomArgs,
+    args: GetrandomArgs,
 ) -> Result<ByteCount, Early> {
-    Err(Early::Unwritten)
+    let GetrandomArgs { to, flags } = args;
+    flags.read()?;
+    let mut rest = to.read()?;
+    let mut done = 0usize;
+    let mut bytes = [0; PIECE];
+    while !rest.is_empty() {
+        let (piece, later) = split(rest, PIECE);
+        rest = later;
+        let ours = must(bytes.get_mut(..piece.len()), "a piece is no longer");
+        if done == 0 || !wrong!(EveryPieceIsTheSame) {
+            cx.kernel().random(&mut cx.at, ours)
+        }
+        let mut to = Transfer::new(&cx.space, piece);
+        match to.put(&mut cx.at, &cx.me, &Racy::of(ours)) {
+            Ok(()) => done = done.saturating_add(piece.len()),
+            Err(AccessError::Fault { done: some }) => {
+                done = done.saturating_add(some);
+                if done == 0 || wrong!(AHoleLosesTheCount) {
+                    return Err(Errno::EFAULT.into());
+                }
+                break;
+            }
+            Err(AccessError::Killed(_)) => return Err(Early::Dying),
+            // A page of the program itself has no memory, so it ends.
+            Err(AccessError::NoMemory) => {
+                cx.process().end(&mut cx.at, Kill::OutOfMemory);
+                return Err(Early::Dying);
+            }
+        }
+        // It can go on for 2 GiB, and nothing in it waits.
+        if !rest.is_empty() {
+            cx.breathe().map_err(|_| Early::Dying)?
+        }
+    }
+    Ok(ByteCount::capped(done))
 }
 arguments! {
     pub(crate) unwritten struct UnameArgs {

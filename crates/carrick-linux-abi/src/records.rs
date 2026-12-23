@@ -122,6 +122,21 @@ impl FromArg for Many {
     }
 }
 
+/// What getrandom(2) may be asked for: `GRND_NONBLOCK` (1), `GRND_RANDOM` (2), and `GRND_INSECURE` (4), which the man page
+/// doesn't have yet. Anything else is EINVAL, and so are the last two together.
+///
+/// They say what to do while the kernel has no random bytes, and how good those have to be. Ours has good ones from the
+/// start, so which flags they were makes no difference, and nobody can ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetrandomFlags(());
+impl OnlyHere for GetrandomFlags {}
+impl FromArg for GetrandomFlags {
+    fn from_arg(raw: u64) -> Option<Self> {
+        let good = low_half(raw) < 6 || wrong!(GetrandomTakesAnyFlag);
+        good.then_some(GetrandomFlags(()))
+    }
+}
+
 // Files.
 record! {
     /// One piece of what writev(2) writes. There are 16 bytes to each. `pieces_of_writev`, beside the door, reads them.
