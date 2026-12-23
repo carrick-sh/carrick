@@ -36,7 +36,10 @@ pub(super) fn on_interrupt(cause: u64, at: [u64; 3]) {
         HOST => CpuHead::HOST,
         WAKE => 0, // whoever sent it has set the bit
         FLUSH => {
-            spaces::answer();
+            // An experiment, never to land: nobody answers a flush.
+            if false {
+                spaces::answer()
+            }
             0
         }
         ALARM => CpuHead::ALARM,
