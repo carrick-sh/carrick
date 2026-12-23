@@ -7,13 +7,17 @@
 
 mod kick;
 mod loader;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod ram;
 mod roster;
+mod wreck;
 
 pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
 pub use ram::*;
 pub use roster::*;
+pub use wreck::*;
 
 pub use carrick_elf::Machine;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue};

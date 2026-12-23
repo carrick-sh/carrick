@@ -285,7 +285,8 @@ impl Machine {
             thread::spawn(move || {
                 let _done = done;
                 let vm_kick = vm.clone();
-                run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                run_cpu(vm, roster, seat, &entry, &|cpu, stop| {
+                    let id = cpu.seat().id();
                     if !matches!(stop, Stop::Kicked) {
                         failed
                             .lock()

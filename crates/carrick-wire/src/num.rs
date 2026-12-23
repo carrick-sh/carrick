@@ -1,8 +1,10 @@
 //! From a 64-bit number to a shorter one, where the rest is meant to go or can't be there.
-const _: () = assert!(usize::BITS == 64, "both sides are 64-bit");
+use crate::check;
+
+const _: () = check(usize::BITS == 64, "both sides are 64-bit");
 
 /// A length or a place, to use as an index. Nothing is lost.
-#[expect(clippy::cast_possible_truncation, reason = "the assertion above")]
+#[expect(clippy::cast_possible_truncation, reason = "the check above")]
 pub const fn index(n: u64) -> usize {
     n as usize
 }

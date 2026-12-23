@@ -50,7 +50,7 @@ impl Roster {
     /// them did.
     pub fn all_bound(&self) -> Result<Sealed, StartAborted> {
         let mut now = self.now();
-        now.bound += 1;
+        now.bound = now.bound.saturating_add(1);
         self.changed.notify_all();
         let all = self.cpus.get();
         match self.wait(now, |now| now.bound < all && !now.aborted) {
@@ -91,7 +91,9 @@ impl Roster {
         self.now().panicked
     }
     fn leave(&self) {
-        self.now().left += 1;
+        let mut now = self.now();
+        now.left = now.left.saturating_add(1);
+        drop(now);
         self.changed.notify_all();
     }
 }
@@ -140,10 +142,11 @@ pub enum Next {
     Leave,
 }
 
-/// A CPU thread's whole life. `on_stop` decides everything. A panic while binding aborts the
-/// start; a panic while running records the CPU in [`Roster::failure`], sets the panicked flag,
-/// kicks every other CPU, waits until all CPUs have left before destroying any CPU (so no backend
-/// destroys a vCPU while peers run), and then resumes the panic on this thread.
+/// A CPU thread's whole life. `on_stop` decides everything, and may ask the CPU for its registers. A
+/// panic while binding aborts the start; a panic while running records the CPU in
+/// [`Roster::failure`], sets the panicked flag, kicks every other CPU, waits until all CPUs have left
+/// before destroying any CPU (so no backend destroys a vCPU while peers run), and then resumes the
+/// panic on this thread.
 ///
 /// Once another CPU has panicked, `Stop::Kicked` leaves without calling `on_stop`; every other
 /// stop is passed to `on_stop` once before leaving. Do not hold a CPU inside `on_stop` without
@@ -153,7 +156,7 @@ pub fn run_cpu<B: Backend>(
     roster: Arc<Roster>,
     seat: Seat,
     entry: &EntryState,
-    on_stop: &dyn Fn(CpuId, Stop) -> Next,
+    on_stop: &dyn Fn(&mut B::Cpu, Stop) -> Next,
 ) {
     let id = seat.id();
     let mut place = Place {
@@ -176,7 +179,7 @@ pub fn run_cpu<B: Backend>(
             if panicked && matches!(stop, Stop::Kicked) {
                 break;
             }
-            if on_stop(id, stop) != Next::Again || panicked {
+            if on_stop(&mut cpu, stop) != Next::Again || panicked {
                 break;
             }
         }

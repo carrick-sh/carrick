@@ -120,14 +120,22 @@ fn file(len: usize) -> File {
     file
 }
 
+/// What lies `at` bytes into an image.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`Racy` is only for memory that can be written"
+)]
+fn byte(host: NonNull<u8>, at: usize) -> u8 {
+    // SAFETY: inside the mapping, which nothing writes.
+    unsafe { host.add(at).read_volatile() }
+}
+
 #[test]
 fn an_image_is_mapped_whole() {
     let image = ImageFile::open(file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     assert_eq!(len, BLOCK);
-    // SAFETY: inside the mapping, which nothing writes.
-    let last = unsafe { host.as_ptr().add(len as usize - 1).read_volatile() };
-    assert_eq!(last, 7);
+    assert_eq!(byte(host, len as usize - 1), 7);
     for len in [0, 4096] {
         assert!(matches!(ImageFile::open(file(len)), Err(MapError::Host(_))));
     }
@@ -154,8 +162,7 @@ fn reading_an_image_copies_nothing() {
     let image = ImageFile::open(file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     for at in (0..len as usize).step_by(4096) {
-        // SAFETY: inside the mapping, which nothing writes.
-        assert_eq!(unsafe { host.as_ptr().add(at).read_volatile() }, 7);
+        assert_eq!(byte(host, at), 7);
     }
     let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let start = format!("{:x}-", host.as_ptr() as usize);

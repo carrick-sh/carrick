@@ -19,7 +19,7 @@ pub struct Alert(u8);
 impl Alert {
     /// 1 to 7. The eighth is the kill, which only [`Word::kill`] posts.
     pub const fn new(n: u8) -> Alert {
-        assert!(n >= 1 && n <= 7);
+        check(n >= 1 && n <= 7, "an alert is 1 to 7");
         Alert(1 << n)
     }
 }

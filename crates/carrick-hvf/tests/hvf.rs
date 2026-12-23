@@ -6,9 +6,7 @@ use carrick_elf::{
 };
 use carrick_hvf::{Hvf, HvfCpu};
 use carrick_machine::*;
-use carrick_wire::{
-    BootRecord, Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of,
-};
+use carrick_wire::{Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
 use std::{
     arch::global_asm,
     fs::File,
@@ -23,7 +21,8 @@ use std::{
 };
 
 const BLOCK: u64 = 2 << 20;
-const RAM: u64 = 2 * BLOCK;
+/// With room for what the loader puts behind a kernel.
+const RAM: u64 = 8 * BLOCK;
 /// Nothing here takes this long unless it is stuck.
 const STUCK: Duration = Duration::from_secs(20);
 
@@ -316,7 +315,8 @@ impl Machine {
             let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
             thread::spawn(move || {
                 let _done = done;
-                run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                run_cpu(vm, roster, seat, &entry, &|cpu, stop| {
+                    let id = cpu.seat().id();
                     assert!(matches!(stop, Stop::Kicked), "{stop:?}");
                     stops[id.0 as usize].fetch_add(1, SeqCst);
                     if over.load(SeqCst) {
@@ -575,12 +575,17 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
 #[test]
 fn a_freshly_loaded_kernel_runs() {
     let m = Machine::new(1);
-    let zero = [0; size_of::<BootRecord>()];
-    let record: BootRecord = Cursor::new(&zero).take().unwrap();
+    let start = Start {
+        cpus: m.cpus,
+        facts: &m.facts,
+        seed: [0; 32],
+        own: 0,
+    };
     let load = |n: u32| {
         // mov x2, #n; str x2, [x0]; hvc #1; and back to the start.
         let text = code(&[0xd280_0002 | n << 5, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]);
-        kernel(KERNEL, &text).load(m.hvf.ram(), record).unwrap()
+        let loaded = kernel(KERNEL, &text).load(m.hvf.ram(), &start);
+        loaded.unwrap().entry
     };
     let (mut cpu, all) = m.bind(load(1).pc);
     for n in 1..=1000 {
