@@ -5,7 +5,7 @@ mod crash;
 use crate::{Extra, Pte, Regs, pte, trap};
 use arm::{read, write};
 use carrick_arch::*;
-use carrick_wire::{BootRecord, MAX_CPUS, arm64};
+use carrick_wire::{BootRecord, MAX_CPUS, arm64, must, stop};
 use core::{
     arch::{asm, global_asm},
     mem::offset_of,
@@ -21,7 +21,10 @@ const DIRECT: u64 = 0xffff_0000_0000_0000;
 const WINDOW_LEN: u64 = 512 << 30;
 fn window(at: Gpa) -> NonNull<u8> {
     debug_assert!(at.0 < WINDOW_LEN, "outside the window");
-    NonNull::new((DIRECT + at.0) as *mut u8).expect("the window isn't at zero")
+    must(
+        NonNull::new((DIRECT + at.0) as *mut u8),
+        "the window is at zero",
+    )
 }
 
 /// What this CPU's exception handlers and other CPUs need to find.
@@ -247,8 +250,10 @@ fn die(frame: u64, sp: u64) -> ! {
 
 /// The lowest byte of a stack. The CPUs' own come first.
 fn lowest(place: usize) -> NonNull<u8> {
-    NonNull::new((STACKS + place * SLOT + (SLOT - STACK)) as *mut u8)
-        .expect("the area isn't at zero")
+    must(
+        NonNull::new((STACKS + place * SLOT + (SLOT - STACK)) as *mut u8),
+        "the stacks are at zero",
+    )
 }
 
 impl Arm64 {
@@ -296,8 +301,8 @@ unsafe impl Arch for Arm64 {
             Ok(_) => (table, None),
             Err(existing) => match Pte::decode(existing) {
                 Entry::Table(there) => (there, Some(table)),
-                other @ (Entry::Absent | Entry::Page(..)) => {
-                    unreachable!("stacks_2 held {other:?}")
+                Entry::Absent | Entry::Page(..) => {
+                    stop("the stacks' second level holds more than tables")
                 }
             },
         };

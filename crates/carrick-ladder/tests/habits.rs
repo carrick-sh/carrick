@@ -27,7 +27,13 @@ const TESTS_MAY: &[&str] = &[
     "cast_sign_loss",
     "fn_params_excessive_bools",
 ];
-const GUEST_ONLY: &[&str] = &["large_stack_frames"];
+const GUEST_ONLY: &[&str] = &[
+    "large_stack_frames",
+    "panic",
+    "expect_used",
+    "unreachable",
+    "unimplemented",
+];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];
 
 /// Lines, and what was found there.

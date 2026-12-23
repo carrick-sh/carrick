@@ -110,7 +110,7 @@ impl<'a> Racy<'a> {
         Some(unsafe { there.as_ref() })
     }
     fn byte(&self, at: usize) -> &'a AtomicU8 {
-        self.view(at).expect("inside, and a byte is always aligned")
+        crate::must(self.view(at), "a byte lies outside the memory it is in")
     }
 }
 

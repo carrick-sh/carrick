@@ -1,6 +1,6 @@
 //! The CPU's interrupt controller (x2APIC), its timer and its clock.
-use super::{here, read_msr, spaces, write_msr};
-use carrick_arch::{CpuHead, CpuId};
+use super::{X86, crash, here, read_msr, spaces, write_msr};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode};
 use carrick_wire::x86::HOST_VECTOR;
 use core::{arch::asm, sync::atomic::Ordering::*};
 
@@ -41,7 +41,14 @@ pub(super) fn on_interrupt(cause: u64) {
         }
         ALARM => CpuHead::ALARM,
         SPURIOUS => return,
-        _ => panic!("nobody sends interrupt {cause:#x}"),
+        _ => {
+            crash::write(
+                here().head.id,
+                [0, 0, 0, cause, 0],
+                "nobody sends this interrupt",
+            );
+            X86::halt(HaltCode::FATAL)
+        }
     };
     if what != 0 {
         here().head.pending.fetch_or(what, SeqCst);

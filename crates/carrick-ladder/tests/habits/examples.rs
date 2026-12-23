@@ -52,6 +52,18 @@ pub fn index(bytes: &[u8], at: usize) -> u8 {
 pub fn stops(n: Option<u32>) -> u32 {
     n.unwrap() //~ unwrap_used
 }
+pub fn stops_with_a_word(n: Option<u32>) -> u32 {
+    n.expect("there is one") //~ expect_used
+}
+pub fn stops_by_hand() {
+    panic!("a law is broken") //~ panic
+}
+pub fn says_it_cannot_be() {
+    unreachable!("somebody was wrong") //~ unreachable
+}
+pub fn says_it_is_not_there() {
+    unimplemented!("and never will be") //~ unimplemented
+}
 pub fn swallows_a_case(shape: &Shape) -> u32 {
     match shape {
         Shape::Line(length) => *length,

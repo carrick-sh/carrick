@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS,
+    BootRecord, MAX_CPUS, must,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -28,7 +28,10 @@ pub struct X86;
 const DIRECT: u64 = 0xffff_8000_0000_0000;
 fn window(at: Gpa) -> NonNull<u8> {
     debug_assert!(at.0 < 512 << 30, "outside the window");
-    NonNull::new((DIRECT + at.0) as *mut u8).expect("the window isn't at zero")
+    must(
+        NonNull::new((DIRECT + at.0) as *mut u8),
+        "the window is at zero",
+    )
 }
 
 /// What this CPU's entry code and other CPUs need to find. GS is its address.
@@ -279,8 +282,10 @@ fn fault_address() -> u64 {
 
 /// The lowest byte of a stack. The CPUs' own come first.
 fn lowest(place: usize) -> NonNull<u8> {
-    NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8)
-        .expect("the area isn't at zero")
+    must(
+        NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8),
+        "the stacks are at zero",
+    )
 }
 
 // SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the

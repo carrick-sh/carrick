@@ -8,8 +8,9 @@ all="-D warnings -A clippy::todo"
 tests="$all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy::mem_forget
     -A clippy::indexing_slicing -A clippy::cast_possible_truncation -A clippy::cast_possible_wrap
     -A clippy::cast_sign_loss -A clippy::fn_params_excessive_bools"
-# Kernel stacks are small.
-guest="$all -W clippy::large_stack_frames"
+# In guest code, `carrick_wire::stop` is the only way to stop. And kernel stacks are small.
+guest="$all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W clippy::unimplemented
+    -W clippy::large_stack_frames"
 # Here every number may have come from a program or from the guest.
 door="-W clippy::arithmetic_side_effects"
 
