@@ -8,12 +8,13 @@ use crate::{
     ThisCpu, Thread, ThreadId,
     control::control,
     job::Job,
+    random::Random,
     sched::{Desk, Real, RunQueue, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
-use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, wrong};
+use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, Seed, SlotTable, check, index, must, wrong};
 use core::{
     ptr::NonNull,
     sync::atomic::{
@@ -74,8 +75,10 @@ pub fn run_with<A: Arch>(
     // SAFETY: this stack holds no lock, and has no other token.
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
+        // SAFETY: the loader made it, and all its uses are atomic.
+        let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(
-            Kernel::<Real<A>>::new(&mut at, kinds).ok(),
+            Kernel::<Real<A>>::new(&mut at, kinds, seed).ok(),
             "no memory for the kernel",
         );
         // SAFETY: nobody reads it before `ready`.
@@ -98,6 +101,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) channels: Pool<Channel<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
+    random: Random<S>,
     /// These three are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
@@ -111,7 +115,11 @@ impl Law for LastId {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<A: Arch> Kernel<Real<A>> {
-    fn new(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<&'static Self, NoMemory> {
+    fn new(
+        at: &mut At<'_, Top>,
+        kinds: Add<Real<A>>,
+        seed: &Seed,
+    ) -> Result<&'static Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
         let kernel = Kernel {
@@ -122,14 +130,21 @@ impl<A: Arch> Kernel<Real<A>> {
             channels: Pool::listed::<Real<A>, _>(at)?,
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(0)),
+            random: Random::new(),
             seat: Seat::new,
             start: start::<A>,
             has_stack: Seat::has_stack,
         };
-        Real::<A>::memory().keep(at, kernel)
+        let kernel = Real::<A>::memory().keep(at, kernel)?;
+        kernel.random.begin(at, seed);
+        Ok(kernel)
     }
 }
 impl<S: Sys> Kernel<S> {
+    /// Fills it with random bytes that nobody else gets.
+    pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
+        self.random.fill(at, into)
+    }
     /// A new thread, which any CPU may run from now on. All that can fail comes first.
     pub(crate) fn start(
         &'static self,
