@@ -1,6 +1,7 @@
 //! Looks at every waiter while all CPUs are idle, and names what should have run.
 #![deny(clippy::todo)]
 use crate::{AllIdle, Channel, job::Job};
+use carrick_arch::{Arch, CpuId, StackUse};
 use carrick_mem::Sys;
 use carrick_sync::Waits;
 use core::fmt::{self, Display, Write};
@@ -64,8 +65,12 @@ impl Display for StallReport {
     }
 }
 
-/// Should anybody have gone on, and does the memory add up? The first thing that it finds is in the report.
-pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+/// Should anybody have gone on, does the memory add up, and is any stack nearly full? The first thing that it
+/// finds is in the report.
+pub(crate) fn audit<S: Sys>(
+    idle: &mut AllIdle<'_, S>,
+    mut cpus: impl Iterator<Item = CpuId>,
+) -> Result<(), Finding> {
     let kernel = idle.kernel;
     idle.each(&kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
@@ -98,6 +103,16 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
             "somebody shows an object twice"
         }));
     }
+    cpus.try_for_each(|cpu| {
+        let used = S::A::own_stack_use(cpu);
+        if used.leaves_a_quarter() {
+            return Ok(());
+        }
+        let StackUse { deepest, len } = used;
+        let what = format_args!("CPU {} has used {deepest} of {len} bytes", cpu.0);
+        idle.report.about(what);
+        Err(Finding("STACK: a CPU's own stack is nearly full"))
+    })?;
     idle.report.clear();
     // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list, and none makes
     // a stack now.

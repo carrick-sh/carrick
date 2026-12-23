@@ -324,6 +324,10 @@ enum Wakes {
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
 }
+fn each(cpus: u64) -> impl Iterator<Item = CpuId> {
+    let all = (0..u64::BITS).map(CpuId);
+    all.filter(move |cpu| cpus & bit(*cpu) != 0)
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Life {
     Goes,
@@ -653,8 +657,8 @@ impl<A: Arch> Desk<A> {
         });
         // Now the others may go on, and halt.
         self.checker.end();
-        let others = (0..u64::BITS).map(CpuId).filter(|cpu| all & bit(*cpu) != 0);
-        others.filter(|cpu| *cpu != self.cpu.id()).for_each(A::wake);
+        let others = each(all).filter(|cpu| *cpu != self.cpu.id());
+        others.for_each(A::wake);
         A::halt(HaltCode::DONE)
     }
     /// Returns once there is a thread to run: `again`, or the first in the queue. If there will never be one, it
@@ -746,8 +750,9 @@ impl<A: Arch> Desk<A> {
         if !cfg!(debug_assertions) {
             return;
         }
+        let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
-        if let Err(Finding(what)) = audit(&mut idle) {
+        if let Err(Finding(what)) = audit(&mut idle, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
         }

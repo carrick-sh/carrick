@@ -166,6 +166,9 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "the_idle_check_counts_no_object_twice" => row.the_idle_check_counts_no_object_twice(),
         "the_idle_check_asks_each_process" => row.the_idle_check_asks_each_process(),
         "the_idle_check_looks_at_the_memory" => row.the_idle_check_looks_at_the_memory(),
+        "the_idle_check_measures_each_cpus_own_stack" => {
+            row.the_idle_check_measures_each_cpus_own_stack()
+        }
         "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
         "a_late_nudge_waits_for_the_check" => row.a_late_nudge_waits_for_the_check(),
         other => panic!("{other} isn't in this kernel file"),
@@ -197,13 +200,13 @@ fn left(made: Count, gone: Count) -> u64 {
 }
 /// Over all CPUs.
 fn total(what: Count) -> u64 {
-    let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
-    let one = |cpu| {
-        // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
-        let ring = unsafe { rings.add(cpu as usize).as_ref() };
-        ring.counts[what as usize].load(Relaxed)
-    };
+    let one = |cpu| ring(CpuId(cpu)).counts[what as usize].load(Relaxed);
     (0..record().cpus).map(one).sum()
+}
+fn ring(cpu: CpuId) -> &'static TraceRing {
+    let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
+    // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
+    unsafe { rings.add(cpu.0 as usize).as_ref() }
 }
 
 struct Row<'a, 'b, 'c> {
@@ -565,6 +568,17 @@ impl Row<'_, '_, '_> {
         stacks.give(&mut self.at.lend(), stack);
         self.wait_for_turn(NOBODYS)
     }
+    /// The same for a CPU's own stack. An object that waits for a time hears of it there, while the CPU has nothing
+    /// to do. The other CPU goes to sleep after that, so it's the one that looks.
+    fn the_idle_check_measures_each_cpus_own_stack(&mut self) {
+        GOES_DEEP.store(true, Relaxed);
+        let _awake = self.launch(Does::OutlastsTheBell);
+        spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
+        let bell = self.bell(false);
+        let soon = Ticks(Cpu::now().0 + record().counter_hz / 100);
+        ring_at(self.at, &bell, Machine::clock(), soon);
+        self.wait_for_turn(NOBODYS)
+    }
     /// Somebody tells a thread something, and the interrupt is late: the thread has heard it by itself, and its CPU
     /// sleeps. So that CPU wakes, though nobody has taken it off the list of those that sleep. And just then
     /// another one looks at everything. The check itself sends the interrupt, so they meet each time.
@@ -857,6 +871,10 @@ impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
         RANG.store(true, Relaxed);
+        if GOES_DEEP.load(Relaxed) {
+            go_down(11);
+            WENT_DEEP.store(ring(Cpu::cpu().id).next.load(Relaxed), Release)
+        }
         if let Some(process) = turn().with(at, |turn, _| turn.2.take()) {
             process.end(at, Kill::Asked)
         }
@@ -971,6 +989,8 @@ enum Does {
     TellsNobody,
     /// Sleeps until [`WAKES`] that many times, as the first thread does.
     SleepsAsLong(u32),
+    /// Keeps its CPU until the other one has rung a bell, and sleeps again.
+    OutlastsTheBell,
     /// Takes [`BUSY`] again and again, until it's gone.
     KeepsALockBusy,
 }
@@ -993,6 +1013,7 @@ impl Does {
             Does::TellsNobody => [13, 0, 0],
             Does::SleepsAsLong(times) => [14, times, 0],
             Does::KeepsALockBusy => [15, 0, 0],
+            Does::OutlastsTheBell => [16, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -1018,6 +1039,7 @@ impl Does {
             Some([13, ..]) => Does::TellsNobody,
             Some([14, times, _]) => Does::SleepsAsLong(times),
             Some([15, ..]) => Does::KeepsALockBusy,
+            Some([16, ..]) => Does::OutlastsTheBell,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -1057,6 +1079,18 @@ static LOST: AtomicPtr<Gate<Lost, ObjectL, Machine>> = AtomicPtr::new(null_mut()
 /// What the rows' personality tells the idle check: every bell twice, and that a process has broken a law.
 static SHOWN_TWICE: AtomicBool = AtomicBool::new(false);
 static BREAKS_ITS_LAW: AtomicBool = AtomicBool::new(false);
+/// A bell uses more than 12 KiB of the stack that it rings on.
+static GOES_DEEP: AtomicBool = AtomicBool::new(false);
+/// How much its CPU had traced by then. That CPU has nothing to do, so the next event says that it sleeps.
+static WENT_DEEP: AtomicU64 = AtomicU64::new(u64::MAX);
+#[inline(never)]
+fn go_down(more: u32) {
+    let kilobyte = black_box([0_u64; 128]);
+    if more > 0 {
+        go_down(more - 1)
+    }
+    black_box(&kilobyte);
+}
 
 /// When both CPUs wake. And whether one of them looks at everything just then, and how often it did.
 static WAKES: AtomicU64 = AtomicU64::new(0);
@@ -1243,6 +1277,12 @@ impl Personality<Machine> for Rows {
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
             Does::Meet => meet(),
+            Does::OutlastsTheBell => {
+                let here = Cpu::cpu().id;
+                RUNS_ON.store(here.0, Release);
+                let other = ring(CpuId(1 - here.0));
+                spin_until(|| other.next.load(Acquire) > WENT_DEEP.load(Acquire))
+            }
             Does::KeepsALockBusy => {
                 BUSY_CPUS.fetch_add(1, Relaxed);
                 // SAFETY: the first thread has made it, and it stays.
