@@ -80,7 +80,8 @@ impl<S: Sys> Stream<S> {
 /// thread, and never the whole of it. A file's position may be locked meanwhile.
 impl<S: Sys> Stream<S> {
     /// Waits for room, and returns once some bytes are in the stream's own buffer. The host may
-    /// not have them yet.
+    /// not have them yet. A stream that is closed says so before anybody looks at the bytes, so wrong ones
+    /// don't matter there. No bytes at all are allowed: they wait for room like others, and nothing is sent.
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,

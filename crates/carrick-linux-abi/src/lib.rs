@@ -37,3 +37,6 @@ pub use payload::Payload;
 pub use program::{BadProgram, Part, Program};
 pub use stack::{Aux, AuxKey, FirstStack};
 pub use status::{BadEnd, ExitCode, Signal, Status};
+
+/// What a launch asks for, and what a kernel file says it has.
+pub const LINUX: carrick_wire::PersonalityName = carrick_wire::PersonalityName::of(b"linux");

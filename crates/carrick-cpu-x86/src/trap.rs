@@ -22,8 +22,10 @@ pub(crate) fn from_user(cause: u64, error: u64, address: u64) -> Option<Trap> {
         1 => UserFault::Step,
         3 => UserFault::Breakpoint,
         6 => UserFault::Undefined,
-        // A stack address that isn't canonical, and everything else that has no fault of its own.
-        12 | 13 => UserFault::GeneralProtection,
+        // An address that isn't canonical, by way of the stack pointer.
+        12 => UserFault::Stack,
+        // Any other, and everything else that has no fault of its own.
+        13 => UserFault::GeneralProtection,
         16 | 19 => UserFault::Float,
         // The rest need something that programs don't get: a task, a debug register, an alignment
         // check, a protection key.
@@ -95,7 +97,7 @@ mod tests {
             (1, UserFault::Step),
             (3, UserFault::Breakpoint),
             (6, UserFault::Undefined),
-            (12, UserFault::GeneralProtection),
+            (12, UserFault::Stack),
             (13, UserFault::GeneralProtection),
             (16, UserFault::Float),
             (19, UserFault::Float),
