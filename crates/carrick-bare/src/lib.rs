@@ -53,7 +53,7 @@ pub enum CountRule {
     /// CPU 0 completes at least `rounds` in `done[0]`; helpers count at least once in `done[cpu]`.
     FirstCpu,
     /// All CPUs share one pot whose total is in `out[0]` (`>= rounds`); every CPU counts at least
-    /// once in `done[cpu]`.
+    /// once in `done[cpu]`. Then one may have nothing to do, as long as the pot rises.
     TotalInOut0,
 }
 

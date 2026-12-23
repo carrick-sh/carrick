@@ -67,6 +67,8 @@ pub struct End {
     /// What the test reports, each in its own way.
     pub out: [u64; 8],
     pub rings: u64,
+    /// How many times the host refused to enter a guest and the backend entered again.
+    pub entry_refusals: u64,
 }
 impl End {
     fn details(&self) -> Details<'_> {
@@ -86,6 +88,9 @@ impl fmt::Display for Details<'_> {
         }
         if end.out.iter().any(|&v| v != 0) {
             write!(f, "; out={:x?}", end.out)?;
+        }
+        if end.entry_refusals > 0 {
+            write!(f, "; entry_refusals={}", end.entry_refusals)?;
         }
         Ok(())
     }
@@ -184,17 +189,40 @@ struct Progress {
     rule: CountRule,
     rounds: u32,
     cpus: Vec<Pace>,
+    /// What all count together, if the rule has a pot. A CPU may have no part in it for a long time.
+    pot: Pace,
 }
 #[derive(Clone)]
 struct Pace {
-    /// What it has counted, or `None` once it has nothing left to count.
-    count: Option<u32>,
+    /// What has been counted, or `None` once nothing is left to count.
+    count: Option<u64>,
     /// For how many looks that hasn't changed.
     looks: u32,
 }
+impl Pace {
+    fn look(&mut self, count: u64, over: bool) {
+        let count = (!over).then_some(count);
+        let looks = if count == self.count {
+            self.looks + 1
+        } else {
+            0
+        };
+        *self = Pace { count, looks };
+    }
+    fn still(&self) -> bool {
+        self.looks >= LOOKS
+    }
+    fn stuck(&self, who: &str) -> Option<String> {
+        let count = self.count.filter(|_| self.still())?;
+        Some(format!("{who} after {count} rounds"))
+    }
+}
 impl Progress {
     fn new(rule: TestRule, cpus: CpuCount, rounds: u32) -> Progress {
-        let count = Some(0);
+        let start = Pace {
+            count: Some(0),
+            looks: 0,
+        };
         Progress {
             rule: match rule {
                 TestRule::Done(rule) => rule,
@@ -202,31 +230,27 @@ impl Progress {
                 TestRule::Fatal => CountRule::EachCpu,
             },
             rounds,
-            cpus: vec![Pace { count, looks: 0 }; cpus.get() as usize],
+            cpus: vec![start.clone(); cpus.get() as usize],
+            pot: start,
         }
     }
     /// Says who is stuck, if anybody is. Each CPU is judged by its own count, or one that is stuck could
     /// hide behind the others.
     fn look(&mut self, done: impl Iterator<Item = u32>, pot: u64) -> Option<String> {
-        let full = self.rule.pot_is_full(pot, self.rounds);
         for ((id, cpu), count) in self.cpus.iter_mut().enumerate().zip(done) {
-            let over = full && count >= self.rule.own(id, self.rounds);
-            let count = (!over).then_some(count);
-            let looks = if count == cpu.count { cpu.looks + 1 } else { 0 };
-            *cpu = Pace { count, looks };
+            cpu.look(count.into(), count >= self.rule.own(id, self.rounds));
         }
+        self.pot.look(pot, self.rule.pot_is_full(pot, self.rounds));
         if wrong!(AnyCpuWillDo) && self.cpus.iter().any(|cpu| cpu.looks == 0) {
             self.cpus.iter_mut().for_each(|cpu| cpu.looks = 0);
         }
-        let still = |cpu: &Pace| cpu.looks >= LOOKS;
-        let cpus = self.cpus.iter().enumerate().filter(|(_, cpu)| still(cpu));
-        let stuck: Vec<String> = cpus
-            .filter_map(|(id, cpu)| Some(format!("cpu {id} after {} rounds", cpu.count?)))
-            .collect();
+        let cpus = self.cpus.iter().enumerate();
+        let cpus = cpus.filter_map(|(id, cpu)| cpu.stuck(&format!("cpu {id}")));
+        let stuck: Vec<String> = cpus.chain(self.pot.stuck("the pot")).collect();
         if !stuck.is_empty() {
             return Some(format!("stuck: {}", stuck.join(", ")));
         }
-        let nobody_halts = self.cpus.iter().all(still);
+        let nobody_halts = self.pot.still() && self.cpus.iter().all(Pace::still);
         nobody_halts.then(|| "stuck: every CPU has done its rounds, and nobody halts".to_owned())
     }
 }
@@ -475,7 +499,20 @@ fn run_inner<B: Backend>(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let end = read_end(ram, &record, shared, rings.0.load(Relaxed));
+    let end = read_end(
+        ram,
+        &record,
+        shared,
+        rings.0.load(Relaxed),
+        vm.entry_refusals(),
+    );
+    if end.entry_refusals > 0 {
+        println!(
+            "{test} on {} CPUs: host refused entry {} time(s)",
+            cpus.get(),
+            end.entry_refusals
+        );
+    }
     let details = end.details();
     let stuck: Vec<String> = exited
         .iter()
@@ -556,7 +593,13 @@ fn run_inner<B: Backend>(
     }
 }
 
-fn read_end(ram: &GuestRam, record: &BootRecord, shared: &Shared, rings: u64) -> End {
+fn read_end(
+    ram: &GuestRam,
+    record: &BootRecord,
+    shared: &Shared,
+    rings: u64,
+    entry_refusals: u64,
+) -> End {
     End {
         halt: HaltCode::FATAL,
         platform: record.platform,
@@ -568,6 +611,7 @@ fn read_end(ram: &GuestRam, record: &BootRecord, shared: &Shared, rings: u64) ->
         crashes: crashes(ram, record),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
+        entry_refusals,
     }
 }
 
@@ -660,6 +704,9 @@ mod tests {
         fn interrupt(&self, _: CpuId) {}
         fn kick(&self, _: CpuId) {
             self.told.kicked.store(true, SeqCst);
+        }
+        fn entry_refusals(&self) -> u64 {
+            0
         }
     }
     impl Cpu for ToyCpu {
@@ -815,7 +862,7 @@ mod tests {
     /// It is judged by what it counts for itself.
     #[test]
     fn a_stuck_cpu_cannot_hide_behind_another() {
-        for rule in [EACH, FIRST, POT, TestRule::Fatal] {
+        for rule in [EACH, FIRST, TestRule::Fatal] {
             // The first stops after three rounds, and the second goes on.
             let said = looks(rule, 1_000, (1..=100).map(|look| ([look.min(3), look], 0)));
             let first = said.iter().position(Option::is_some);
@@ -824,11 +871,11 @@ mod tests {
             let why = said[first.unwrap()].as_deref();
             assert_eq!(why, Some("stuck: cpu 0 after 3 rounds"), "{rule:?}");
         }
-        // The same in a run, which would end by itself after far too long.
-        let end = Instant::now() + Duration::from_secs(20);
+        // The same in a run, which would end by itself after ten limits.
+        let end = Instant::now() + Duration::from_secs(10);
         let msg = fails(
             u32::MAX,
-            Duration::from_millis(200),
+            Duration::from_secs(1),
             move |cpu, shared, told| {
                 while !told.kicked.load(SeqCst) {
                     if Instant::now() > end {
@@ -856,6 +903,55 @@ mod tests {
         for said in [looks(EACH, rounds, each), looks(FIRST, rounds, first)] {
             assert_eq!(said.into_iter().flatten().next(), None);
         }
+    }
+
+    /// Who counts is a matter of who gets the work, so the pot itself has to rise.
+    #[test]
+    fn a_pot_is_judged_as_a_whole() {
+        let last = |counts: &mut dyn Iterator<Item = ([u32; 2], u64)>| {
+            let said = looks(POT, 1_000, counts);
+            said.into_iter().flatten().next()
+        };
+        // The second has counted once, and there's no work for it.
+        let idle = &mut (0..200).map(|look| ([1 + look, 1], u64::from(look / 2)));
+        assert_eq!(last(idle), None);
+        // Both are busy, and nothing comes of it.
+        let busy = &mut (0..200).map(|look| ([1 + look; 2], 3));
+        assert_eq!(last(busy).as_deref(), Some("stuck: the pot after 3 rounds"));
+        // The second never ran.
+        let alone = &mut (0..200).map(|look| ([1 + look, 0], u64::from(look)));
+        assert_eq!(last(alone).as_deref(), Some("stuck: cpu 1 after 0 rounds"));
+    }
+
+    /// It takes twice the limit, and the second CPU has nothing to do.
+    #[test]
+    fn a_run_may_take_longer_than_the_limit() {
+        let limit = Duration::from_secs(1);
+        let end = Instant::now() + 2 * limit;
+        let act = move |cpu: CpuId, shared: &Shared, told: &Told| {
+            shared.done[cpu.0 as usize].store(1, Relaxed);
+            while !told.kicked.load(SeqCst) {
+                if cpu == CpuId(0) {
+                    shared.out[0].fetch_add(1, Relaxed);
+                    if Instant::now() > end {
+                        return Stop::Halted(HaltCode::DONE);
+                    }
+                }
+                thread::yield_now();
+            }
+            Stop::Kicked
+        };
+        let ended = run_inner::<ToyVm>(
+            &tiny_kernel(),
+            (Arc::new(act), Arc::default()),
+            "kernel_switch_keeps_registers",
+            2,
+            u32::MAX,
+            Arc::new(|_| {}),
+            limit,
+            Duration::from_secs(5),
+        );
+        assert_eq!((ended.halt, ended.done), (HaltCode::DONE, vec![1, 1]));
     }
 
     #[test]

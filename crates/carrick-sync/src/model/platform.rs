@@ -182,8 +182,10 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         }
         CPU.with(|c| c.set(seat.moves_to.get()));
     }
-    unsafe fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
+        // SAFETY: here a word lives as long as its `World`.
+        let seat = unsafe { &*seat };
         seat.run_queue.fetch_add(1, AcqRel);
         assert!(!seat.queued.swap(true, SeqCst), "I5: queued twice");
         // SAFETY: loom checks it.

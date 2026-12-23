@@ -11,18 +11,24 @@ use core::{
 /// # Safety
 /// Everything here trusts it: `Lock` keeps others out, a parked thread's `queue` runs it once,
 /// `drain_list` lends a list that no other CPU touches, and a clock is never freed.
+///
+/// A thread or an object may be gone while we still have a reference to its `U64`, its `Cell` or its `Lock`.
+/// So these three hold nothing but atomics and cells: no plain field, and no padding.
 pub unsafe trait Platform: Sized + 'static {
     type U64: AtomU64;
     type Ptr<T>: AtomPtr<T>;
     type Cell<T>: Slot<T>;
     type Lock: RawLock;
-    /// What a CPU needs to run a thread again: its saved stack, and its place in a run queue.
-    /// A thread may be gone before [`Platform::queue`] returns while it still has `&Seat`, so
-    /// every field must be atomic or in an `UnsafeCell`.
+    /// What a CPU needs to run a thread again: its saved stack, and its place in a run queue. And whatever
+    /// `nudge` needs, which is atomic.
     type Seat: Send + Sync;
 
     /// Leaves the thread's stack, and only then calls `park`. If that says yes, the thread sleeps
     /// until `queue`. If it says no, the wait is already over. A drain point.
+    ///
+    /// Whoever calls `park` is no longer on this stack. After a yes the thread may be gone, and `seat`
+    /// and all that was on its stack with it, even before `park` has returned. So move `park` off that
+    /// stack first, and hand nothing on as a reference.
     ///
     /// # Safety
     /// `seat` is the running thread's. If `park` says yes, somebody will call `queue`.
@@ -32,12 +38,17 @@ pub unsafe trait Platform: Sized + 'static {
         park: impl FnOnce() -> bool,
     );
     /// Puts a parked thread on a run queue. Once another CPU can run the thread it may end, and take
-    /// `seat` with it — even before this returns, while it still holds `&Seat`.
+    /// `seat` with it, even before this returns. That's why `seat` isn't a reference. Don't make one that
+    /// lives longer than that, and don't give one to a function that lets the thread run.
     ///
     /// # Safety
-    /// Called exactly once for each `park` that said yes. No other call may use `seat` meanwhile.
-    unsafe fn queue(seat: &Self::Seat, at: &mut At<'_, Drain>);
+    /// Called exactly once for each `park` that said yes. `seat` is valid until the thread runs, and nobody
+    /// else uses it meanwhile but a late `nudge`.
+    unsafe fn queue(seat: *const Self::Seat, at: &mut At<'_, Drain>);
     /// The thread was told something, and may be in user mode. Interrupts its CPU.
+    ///
+    /// It may come late, when the thread already sleeps, is being queued or runs elsewhere. So what this
+    /// reads in `seat` is atomic.
     fn nudge(seat: &Self::Seat);
     /// Lends this CPU's own list.
     ///

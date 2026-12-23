@@ -82,6 +82,9 @@ impl Backend for Toy {
     fn kick(&self, cpu: CpuId) {
         self.kicked[cpu.0 as usize].store(true, SeqCst);
     }
+    fn entry_refusals(&self) -> u64 {
+        0
+    }
 }
 impl Cpu for ToyCpu {
     fn seat(&self) -> &Seated {
