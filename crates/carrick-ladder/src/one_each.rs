@@ -130,10 +130,14 @@ unsafe impl Platform for OneEach {
             }
         }
     }
-    unsafe fn queue(seat: &OwnSeat, _: &mut At<'_, Drain>) {
-        // Read first: once `queued` is set, the thread may be gone, and its seat with it.
-        let cpu = CpuId(seat.cpu.load(Relaxed));
-        seat.queued.store(true, Release);
+    unsafe fn queue(seat: *const OwnSeat, _: &mut At<'_, Drain>) {
+        // SAFETY: the seat is there until `queued` is set. After that the thread may be gone, and its
+        // seat with it. So the CPU is read first, and no reference to more than the word itself is left.
+        let cpu = unsafe {
+            let cpu = CpuId((*seat).cpu.load(Relaxed));
+            (*seat).queued.store(true, Release);
+            cpu
+        };
         Cpu::wake(cpu)
     }
     fn nudge(seat: &OwnSeat) {
@@ -163,7 +167,7 @@ impl RawLock for OwnLock {
         unsafe { self.0.hold_with(|_| spin_loop(), f) }
     }
 }
-/// Every field is atomic, because the thread may be gone while `queue` still has the reference.
+/// Every field is atomic, because a late `nudge` may read it while `queue` is at work.
 #[derive(Default)]
 pub struct OwnSeat {
     cpu: AtomicU32,

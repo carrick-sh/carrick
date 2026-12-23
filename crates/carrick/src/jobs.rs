@@ -256,31 +256,23 @@ impl Now {
             Ok(*last)
         };
         let job = JobId(next(&mut self.last_job)?);
-        let mut captured = |which, how: &Stdio| -> Result<Offer, Error> {
-            match how {
-                Stdio::Null => Ok(Offer::NONE),
-                Stdio::Captured => {
-                    let offer = Offer(next(&mut self.last_offer)?);
-                    self.offers.insert(offer.0, Sink { job, which });
-                    Ok(offer)
-                }
-            }
+        let mut offer = |how: &Stdio| -> Result<Offer, Error> {
+            Ok(match how {
+                Stdio::Null => Offer::NONE,
+                Stdio::Captured => Offer(next(&mut self.last_offer)?),
+            })
         };
+        let offers = [offer(&spec.stdout)?, offer(&spec.stderr)?];
         let command = Command {
             verb: Verb::Launch as u32,
             job,
             personality: spec.personality,
             // Nobody can lend a standard input yet.
-            stdio: [
-                Offer::NONE,
-                captured(0, &spec.stdout)?,
-                captured(1, &spec.stderr)?,
-            ],
+            stdio: [Offer::NONE, offers[0], offers[1]],
             // One that is longer than this doesn't fit anyway.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
         };
         let Some(len) = into.fill([bytes_of(&command), &spec.payload]) else {
-            self.offers.retain(|_, sink| sink.job != job);
             let most = (into.len() as usize).saturating_sub(size_of::<Command>());
             return Err(Error::TooBig { most });
         };
@@ -290,6 +282,11 @@ impl Now {
             wanted: true,
         };
         self.jobs.insert(job.0, new);
+        for (which, offer) in offers.into_iter().enumerate() {
+            if offer != Offer::NONE {
+                self.offers.insert(offer.0, Sink { job, which });
+            }
+        }
         Ok((job, len))
     }
     /// Lets go of whatever nobody needs of a program that is over.
@@ -385,6 +382,21 @@ impl Board {
 }
 fn not_open(stream: StreamId) -> String {
     format!("uses stream {}, which isn't open", stream.0)
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+impl Board {
+    /// Programs, offers and streams that it still knows.
+    pub fn sizes(&self) -> [usize; 3] {
+        let now = self.now();
+        [now.jobs.len(), now.offers.len(), now.streams.len()]
+    }
 }
 
 /// What the CPUs' threads say.

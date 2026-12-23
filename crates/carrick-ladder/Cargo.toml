@@ -8,6 +8,9 @@ publish.workspace = true
 # Links a kernel file the way its CPU leaf says.
 build = "../../build/kernel-file.rs"
 
+[package.metadata.carrick]
+linted = ["guest-tests"]
+
 [lints]
 workspace = true
 
@@ -28,6 +31,7 @@ carrick-wire.workspace = true
 carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
 carrick-kernel.workspace = true
+carrick.workspace = true
 carrick-machine.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

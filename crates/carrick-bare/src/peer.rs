@@ -36,6 +36,13 @@ impl Step {
     pub const HALT: u32 = 9;
     /// This CPU panics, with the bytes for a text.
     pub const PANIC: u32 = 10;
+    /// The bytes go into every slot, and this CPU sends them all.
+    pub const ALL: u32 = 11;
+    /// The machine's seed goes to [`data`], `n` bytes in.
+    pub const SEED: u32 = 12;
+    /// This CPU sends slot `n` in the name of CPU 0, over and over, and does nothing else any more. CPU 0
+    /// goes on.
+    pub const FLOOD: u32 = 13;
 }
 
 pub const PERSONALITY: PersonalityName = PersonalityName::new("peer");

@@ -129,9 +129,12 @@ mod guest {
                         A::wake(CpuId(step.n));
                     }
                 }
-                if step.what == Step::ON {
-                    turn = CpuId(step.n);
-                }
+                turn = match step.what {
+                    Step::ON => CpuId(step.n),
+                    Step::FLOOD if turn == self.cpu => self.flood(step.n),
+                    Step::FLOOD => CpuId(0),
+                    _ => turn,
+                };
             }
         }
         fn act(self, step: &Step) {
@@ -161,6 +164,19 @@ mod guest {
                     let got = (reply.count, reply.error.map_or(0, |why| why as u32));
                     assert_eq!(got, (count, error), "the reply to slot {n}");
                 }
+                Step::ALL => {
+                    let all = self.ram(Gpa(self.record.slots), SLOTS * 128);
+                    for n in 0..SLOTS {
+                        all.part(n * 128, 128).expect("a slot").copy_from(&bytes);
+                        self.push(n as u32);
+                    }
+                }
+                Step::SEED => {
+                    let ram_end = self.record.ram_base + self.record.ram_len;
+                    let at = Gpa(data(ram_end).0 + u64::from(n));
+                    self.ram(at, 32).copy_from(&self.record.seed);
+                }
+                Step::FLOOD => assert_ne!(self.cpu, CpuId(0), "nobody would ring"),
                 Step::HALT => A::halt(HaltCode(n)),
                 Step::PANIC => {
                     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -176,11 +192,28 @@ mod guest {
             if let Some(out) = OUT.get(n as usize) {
                 out.store(true, Relaxed);
             }
+            self.send(n);
+        }
+        fn send(self, n: u32) {
             let tail = self.outbox_tail();
             let sent = tail.load(Relaxed);
             let place = u64::from(sent) % SLOTS as u64;
             self.number(256 + place * 4).store(n, Relaxed);
             tail.store(sent.wrapping_add(1), Release);
+        }
+        /// The outbox of CPU 0 always has some left, so it never comes to an end.
+        fn flood(self, n: u32) -> ! {
+            A::wake(CpuId(0));
+            let first = Cx {
+                cpu: CpuId(0),
+                ..self
+            };
+            let (tail, head) = (first.outbox_tail(), first.number(128));
+            loop {
+                if tail.load(Relaxed).wrapping_sub(head.load(Relaxed)) < SLOTS as u32 / 2 {
+                    first.send(n);
+                }
+            }
         }
         /// `Ring::tail` of this CPU's outbox.
         fn outbox_tail(self) -> &'static AtomicU32 {

@@ -143,6 +143,7 @@ dependencies = [
 name = "carrick-ladder"
 version = "0.0.0"
 dependencies = [
+ "carrick",
  "carrick-arch",
  "carrick-bare",
  "carrick-cpu-arm64",

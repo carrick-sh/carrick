@@ -357,40 +357,90 @@ mod tests {
     use super::*;
     use carrick_machine::CpuId;
 
-    /// Rings once, and then falls off.
-    struct Loose(Arc<Link>, Mutex<bool>);
+    fn builder() -> Builder {
+        let kernel = carrick_bare::build_kernel("carrick-bare", "peer");
+        Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20)
+    }
+    /// It has nothing to do, so it never ends.
+    fn nothing() -> LaunchSpec {
+        LaunchSpec {
+            personality: carrick_bare::peer::PERSONALITY,
+            payload: Vec::new(),
+            stdout: Stdio::Captured,
+            stderr: Stdio::Captured,
+        }
+    }
+    /// A Mac's process has one machine at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// Rings so many times, and then falls off.
+    struct Loose(Arc<Link>, Mutex<u32>);
     impl Bell for Loose {
         fn ring(&self, cpu: CpuId) {
-            let rang = std::mem::replace(&mut *lock(&self.1), true);
-            assert!(!rang, "the bell fell off");
+            let left = lock(&self.1).checked_sub(1);
+            *lock(&self.1) = left.expect("the bell fell off");
             self.0.ring(cpu);
         }
+    }
+    fn fell_off(why: Error) {
+        let Error::Kernel(wreck) = why else {
+            panic!("{why}")
+        };
+        let words = "the thread of CPU 0 panicked: the bell fell off";
+        assert_eq!(wreck.why, words);
     }
 
     /// It panics on a CPU's own thread, inside `Cpu::run`, so no stop ever tells of it.
     #[test]
     fn a_panic_in_the_bell_is_an_error() {
-        let kernel = System::from_kernel_file(carrick_bare::build_kernel("carrick-bare", "peer"));
-        let builder = Machine::builder(kernel).memory(64 << 20);
-        let machine = builder
-            .start_with(|link| Arc::new(Loose(link, Mutex::new(false))))
-            .expect("the first ring is a good one");
-        // It has nothing to do, so the kernel rings for the next command.
-        let program = machine.run(LaunchSpec {
-            personality: carrick_bare::peer::PERSONALITY,
-            payload: Vec::new(),
-            stdout: Stdio::Null,
-            stderr: Stdio::Null,
+        let _one = lock(&ONE);
+        let start = |rings| builder().start_with(|link| Arc::new(Loose(link, Mutex::new(rings))));
+        // Before the kernel is up.
+        fell_off(start(0).err().expect("nobody has rung"));
+        // And with a program in it. Once that has begun, the kernel rings for the next command.
+        let machine = start(1).expect("one ring is enough");
+        let program = machine.run(nothing()).expect("it was launched");
+        fell_off(program.wait().expect_err("nobody has rung"));
+        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).expect_err("it broke");
+        fell_off(why);
+    }
+
+    /// Else a machine that runs for months would keep a little of every program.
+    #[test]
+    fn a_program_that_is_over_is_forgotten() {
+        use carrick_wire::{News, Offer, StreamId};
+        let _one = lock(&ONE);
+        let machine = builder().start().expect("a machine");
+        // The kernel's side of it, without the kernel.
+        let board = &machine.0.board;
+        let over = News::Ended(End {
+            how: carrick_wire::How::Exited,
+            code: 0,
         });
-        let why = program
-            .expect("it was launched")
-            .wait()
-            .expect_err("no bell");
-        let Error::Kernel(wreck) = why else {
-            panic!("{why}")
-        };
-        assert_eq!(wreck.why, "the thread of CPU 0 panicked: the bell fell off");
-        let stopped = machine.shutdown(Duration::ZERO);
-        assert!(stopped.is_err(), "it was broken before");
+        for _ in 0..3 {
+            // Whoever started it goes last, and then first.
+            let program = machine.run(nothing()).expect("it was launched");
+            let job = program.job;
+            assert_eq!(board.sizes(), [1, 2, 0]);
+            board.report(job, News::Loaded).expect("it was launched");
+            board.report(job, over).expect("it was loaded");
+            assert_eq!(board.sizes(), [1, 0, 0]);
+            program.wait().expect("it has ended");
+            drop(program);
+            assert_eq!(board.sizes(), [0, 0, 0]);
+
+            let program = machine.run(nothing()).expect("it was launched");
+            let job = program.job;
+            let offer = Offer(job.0 * 2);
+            board.open(StreamId(9), offer).expect("it was offered");
+            drop(program);
+            assert_eq!(board.sizes(), [1, 1, 1]);
+            board.report(job, News::Loaded).expect("it was launched");
+            board.report(job, over).expect("it was loaded");
+            assert_eq!(board.sizes(), [0, 0, 1]);
+            board.close(StreamId(9)).expect("it is open");
+            assert_eq!(board.sizes(), [0, 0, 0]);
+        }
+        machine.shutdown(Duration::ZERO).expect("it stops");
     }
 }

@@ -372,6 +372,81 @@ fn an_error_of_a_program_is_only_its_own() {
     });
 }
 
+/// Each slot that there is, sent by one CPU with one ring.
+#[test]
+fn a_ring_that_is_full() {
+    alone(|| {
+        let machine = machine();
+        let send = Request::Send {
+            stream: StreamId(2),
+            from: span(0, 1),
+        };
+        let all = script().loaded(1).open(2, 1).put(0, b"x");
+        let all = all.step(Step::ALL, 0, &slot(send)).ring();
+        let all = all.wait(SLOTS as u32).close(2).ended(1);
+        let output = machine.run(all.end()).unwrap().wait_with_output().unwrap();
+        assert_eq!(output.stdout, [b'x'; SLOTS]);
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+/// One doorbell can't keep a CPU's thread for ever.
+#[test]
+fn a_kernel_that_never_stops_sending() {
+    alone(|| {
+        let machine = machine();
+        // The answer comes at once, so the slot may be sent again.
+        let recv = slot(Request::Recv {
+            stream: StreamId(2),
+            into: span(0, 1),
+        });
+        let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
+        let all = all
+            .on(1)
+            .step(Step::FLOOD, 5, &[])
+            .ring()
+            .loaded(1)
+            .ended(1);
+        let over = machine.run(all.end()).unwrap().wait();
+        let Err(Error::Kernel(wreck)) = over else {
+            panic!("the machine went on: {over:?}")
+        };
+        assert_eq!(wreck.why, "the kernel on CPU 0 never stops sending");
+    });
+}
+
+#[test]
+fn what_a_machine_starts_with() {
+    alone(|| {
+        let seed_of = |builder: Builder| {
+            let machine = builder.start().unwrap();
+            let send = Request::Send {
+                stream: StreamId(2),
+                from: span(0, 32),
+            };
+            let all = script().step(Step::SEED, 0, &[]).loaded(1).open(2, 1);
+            let all = all.call(send, 32, None).close(2).ended(1);
+            let output = machine.run(all.end()).unwrap().wait_with_output();
+            machine.shutdown(Duration::ZERO).unwrap();
+            output.unwrap().stdout
+        };
+        let new = || builder(KERNEL.clone());
+        assert_eq!(seed_of(new().seed([7; 32])), [7; 32]);
+        let (one, other) = (seed_of(new()), seed_of(new()));
+        assert_ne!(one, other);
+        assert_ne!(one, [0; 32]);
+
+        // Without a builder, there are two CPUs. A third one's step would stop the kernel.
+        let machine = Machine::new(System::from_kernel_file(KERNEL.clone())).unwrap();
+        let program = machine.run(script().on(1).loaded(1).on(0).ended(1).end());
+        assert_eq!(program.unwrap().wait().unwrap(), DONE);
+        let program = machine.run(script().on(2).end()).unwrap();
+        let Err(Error::Kernel(wreck)) = program.wait() else {
+            panic!("it has a third CPU")
+        };
+        assert!(wreck.to_string().contains("there is no CPU 2"), "{wreck}");
+    });
+}
+
 /// It goes on, and nobody will ever read its output.
 #[test]
 fn a_program_that_nobody_waits_for() {

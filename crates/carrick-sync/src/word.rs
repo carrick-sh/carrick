@@ -223,7 +223,8 @@ impl<P: Platform> Word<P> {
     /// Clears the alerts and returns them. Do it before looking at what they mean.
     pub fn take_attention(&self) -> Alerts {
         let order = order!(Acquire, AttentionRelaxed);
-        let (Ok(old) | Err(old)) = self.update(order, |b| Some(Bits(b.0 & !(0xfe << 8))));
+        let (Ok(old) | Err(old)) =
+            Self::update(&self.word, order, |b| Some(Bits(b.0 & !(0xfe << 8))));
         Alerts(old.alerts().0 & !Alerts::KILL.0)
     }
     /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
@@ -264,13 +265,13 @@ impl<P: Platform> Word<P> {
     }
 
     /// The old bits, as `Err` if `f` refuses them.
-    fn update(&self, ok: Ordering, f: impl Fn(Bits) -> Option<Bits>) -> Result<Bits, Bits> {
-        let mut old = self.word.load(Relaxed);
+    fn update(word: &P::U64, ok: Ordering, f: impl Fn(Bits) -> Option<Bits>) -> Result<Bits, Bits> {
+        let mut old = word.load(Relaxed);
         loop {
             let Some(new) = f(Bits(old)) else {
                 return Err(Bits(old));
             };
-            match self.word.cas(old, new.0, ok, Relaxed) {
+            match word.cas(old, new.0, ok, Relaxed) {
                 Ok(_) => return Ok(Bits(old)),
                 Err(now) => old = now,
             }
@@ -286,7 +287,7 @@ impl<P: Platform> Word<P> {
                 return Err(due);
             }
         }
-        let armed = self.update(Relaxed, |b| {
+        let armed = Self::update(&self.word, Relaxed, |b| {
             check(
                 b.phase() == Phase::Running,
                 "I6: a thread began a wait inside another",
@@ -306,16 +307,25 @@ impl<P: Platform> Word<P> {
     }
 
     /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.
-    fn park(&self) -> bool {
+    ///
+    /// Another CPU may then run the thread to its end, and free this word, before we have returned. So
+    /// this gets a pointer. What a reference argument points at has to stay until the call returns, all
+    /// but the bytes in cells, and not even the padding between two of them is in a cell.
+    ///
+    /// # Safety
+    /// `this` is the word of a thread that is Arming, and its registers are saved.
+    unsafe fn park(this: *const Self) -> bool {
+        // SAFETY: the thread is there until it is Parked. After that, nobody uses this again.
+        let word = unsafe { &(*this).word };
         #[cfg(test)]
         if wrong!(ParkStores) {
-            let b = Bits(self.word.load(Relaxed));
-            self.word.store(b.to(Phase::Parked).0, Release);
+            let b = Bits(word.load(Relaxed));
+            word.store(b.to(Phase::Parked).0, Release);
             return true;
         }
         // Release: whoever claims the thread, and so the CPU that runs it next, must see its saved
         // registers.
-        let parked = self.update(order!(Release, ParkRelaxed), |b| {
+        let parked = Self::update(word, order!(Release, ParkRelaxed), |b| {
             if b.phase() == Phase::Woken {
                 return None;
             }
@@ -346,7 +356,7 @@ impl<P: Platform> Word<P> {
             return true;
         }
         // Acquire: `park`'s saved registers.
-        match self.update(order!(Acquire, ClaimRelaxed), |b| {
+        match Self::update(&self.word, order!(Acquire, ClaimRelaxed), |b| {
             b.waiting().then(|| b.woken(by))
         }) {
             Ok(old) => {
@@ -378,7 +388,7 @@ impl<P: Platform> Word<P> {
         } else {
             order!(AcqRel, PostWithoutRelease)
         };
-        let (Ok(old) | Err(old)) = self.update(order, |b| {
+        let (Ok(old) | Err(old)) = Self::update(&self.word, order, |b| {
             let told = Bits(b.0 | (alert.0 as u64) << 8);
             Some(if hits(b) {
                 told.woken(Source::Alert)
@@ -414,7 +424,7 @@ impl<P: Platform> Word<P> {
         note!("queues a thread");
         // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs. The
         // claim that won pushed it once, after a `park` that said yes.
-        unsafe { P::queue(&(*errand.cast::<Self>().as_ptr()).seat, at) }
+        unsafe { P::queue(&raw const (*errand.cast::<Self>().as_ptr()).seat, at) }
     }
 
     /// This thread is about to wait in this place too.
@@ -429,9 +439,10 @@ impl<P: Platform> Word<P> {
 
     pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
         nothing_woken::<P>();
+        let this: *const Self = self;
         // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after
-        // `park` queues it.
-        unsafe { P::switch_away(&self.seat, at, || self.park()) };
+        // `park` queues it. `move`: the closure must not point at this stack.
+        unsafe { P::switch_away(&self.seat, at, move || Self::park(this)) };
     }
 
     /// Woken -> Running. Says who won, and the alerts that were due.
@@ -439,7 +450,7 @@ impl<P: Platform> Word<P> {
         // SAFETY: only this thread changes it.
         self.places.with(|p| unsafe { *p = None });
         // Acquire: what the poster of the alerts did before.
-        let (Ok(old) | Err(old)) = self.update(order!(Acquire, DisarmRelaxed), |b| {
+        let (Ok(old) | Err(old)) = Self::update(&self.word, order!(Acquire, DisarmRelaxed), |b| {
             check(
                 b.phase() == Phase::Woken,
                 "I1: a wait ended that nothing claimed",

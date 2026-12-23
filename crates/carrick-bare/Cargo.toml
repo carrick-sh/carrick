@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 build = "../../build/kernel-file.rs"
 
+[package.metadata.carrick]
+linted = ["guest-tests"]
+
 [lints]
 workspace = true
 

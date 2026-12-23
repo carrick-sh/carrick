@@ -102,11 +102,12 @@ unsafe impl<const ONE: bool> Platform for Os<ONE> {
         let (clocks, cpu) = CLOCKS.get();
         CLOCKS.set((clocks, 1 - cpu));
     }
-    unsafe fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
         // SAFETY: the thread sleeps, and nobody else queues it.
-        let thread = unsafe { (*seat.saved.get()).clone() };
-        let was = seat.queued.swap(true, AcqRel);
+        let thread = unsafe { (*(*seat).saved.get()).clone() };
+        // SAFETY: the thread is there until this has let it run.
+        let was = unsafe { &(*seat).queued }.swap(true, AcqRel);
         // From here on, the seat may be gone.
         assert!(!was, "I5: queued twice");
         thread
