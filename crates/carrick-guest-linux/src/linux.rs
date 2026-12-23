@@ -4,7 +4,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
@@ -37,7 +37,14 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let features = if wrong!(TheSetGetsLost) {
+            Features::default()
+        } else {
+            payload.features
+        };
         let process = LinuxProcess {
+            features,
             family: Default::default(),
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
@@ -142,6 +149,8 @@ fn signal(t: Trouble) -> Signal {
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 #[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxProcess<S: Sys> {
+    /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
+    pub(crate) features: Features,
     pub(crate) family: family::OfProcess,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,

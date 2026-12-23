@@ -11,7 +11,9 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{ROOM, Slow, boot_with, code, launch_as, only_one_is_at, refused, stop},
 };
-use carrick_linux_abi::{Answer, Call, Errno, Iovec, LINUX, Payload, Word, X86_64, x86_64::*};
+use carrick_linux_abi::{
+    Answer, Call, Errno, Feature, Features, Iovec, LINUX, Payload, Word, X86_64, x86_64::*,
+};
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
@@ -38,6 +40,10 @@ impl LinuxRegs for FakeRegs {
         let args = [half(one), one >> 32, half(two), two >> 32, 8, 0];
         carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
     }
+    fn feature(&self) -> Option<Feature> {
+        let [n, ..] = self.call;
+        carrick_linux_abi::x86_64::feature(n)
+    }
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
@@ -55,6 +61,9 @@ const DATA: u32 = 0x50_0000;
 const PAGE: usize = 4096;
 /// A file with these steps, and with a page of data. Then it ends with 0.
 fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
+    program_with(Features::default(), steps, data)
+}
+fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
     let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
     assert!(code.len() <= PAGE && data.len() <= PAGE);
     let segment = |at: u32, flags, offset, len: usize| Segment {
@@ -94,7 +103,7 @@ fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
     file[PAGE..][..code.len()].copy_from_slice(&code);
     file[2 * PAGE..][..data.len()].copy_from_slice(data);
     let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).unwrap()];
-    Payload::write(&[c"it"], &[], &file, &mut payload).unwrap();
+    Payload::write(features, &[c"it"], &[], &file, &mut payload).unwrap();
     payload
 }
 fn boot() -> Host {
@@ -396,6 +405,36 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        stop(host)
+    })
+}
+
+/// Without them, `fcntl` doesn't know the command, and that is no gap in carrick. A lease is no lock.
+#[test]
+fn locks_go_with_their_feature() {
+    alone("calls::locks_go_with_their_feature", || {
+        let mut host = boot();
+        const LOCKS: [u32; 6] = [5, 6, 7, 36, 37, 38];
+        const F_GETLEASE: u32 = 1025;
+        let on = |fd, command| call(SYS_FCNTL, [fd, command, DATA]);
+        let steps: Vec<_> = LOCKS.map(|lock| on(0, lock)).into();
+        let steps = [steps, vec![on(99, LOCKS[0]), on(0, F_GETLEASE)]].concat();
+        let without = Features::without([Feature::FileLocks]).unwrap();
+        for (job, features, why, gaps) in [
+            (1, Features::default(), Errno::ENOSYS, 7),
+            (2, without, Errno::EINVAL, 1),
+        ] {
+            let before = host.counts()[Count::UnknownCall as usize];
+            let (_, answers) = runs(&mut host, job, &program_with(features, &steps, &[]));
+            let mut want = vec![no(why); LOCKS.len()];
+            want.extend([no(Errno::EBADF), no(Errno::ENOSYS)]);
+            assert_eq!(answers, want, "with file locks, and without file locks");
+            let counted = host.counts()[Count::UnknownCall as usize];
+            assert_eq!(counted - before, gaps, "gaps in job {job}");
+        }
+        let table = Feature::FileLocks.entry().flags;
+        assert_eq!(table.len(), LOCKS.len());
+        assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
         stop(host)
     })
 }

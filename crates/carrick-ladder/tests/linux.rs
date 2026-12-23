@@ -210,7 +210,7 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{build_kernel, build_kernel_as};
-    use carrick_linux::Program;
+    use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
@@ -251,6 +251,9 @@ mod carrick {
         stopped.expect("both CPUs halt")
     }
     pub fn spec(file: &[u8], case: &Case) -> LaunchSpec {
+        spec_with(Features::default(), file, case)
+    }
+    pub fn spec_with(features: Features, file: &[u8], case: &Case) -> LaunchSpec {
         let text = |all: &[String]| -> Vec<CString> {
             let all = all.iter().map(|one| CString::new(one.as_str()));
             all.collect::<Result<_, _>>().expect("no zeros")
@@ -265,6 +268,7 @@ mod carrick {
                 file: file.to_vec(),
                 args: text(&case.args),
                 env: text(&case.env),
+                features,
             }
             .into()
         }
@@ -560,6 +564,7 @@ mod on_carrick {
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
     use carrick_elf::*;
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
+    use carrick_linux::{Feature, Features};
     #[cfg(target_arch = "aarch64")]
     use carrick_linux_abi::aarch64::CALLS;
     #[cfg(target_arch = "x86_64")]
@@ -724,6 +729,55 @@ mod on_carrick {
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
+            }
+        })
+    }
+    /// Every call that belongs to a feature, by its number here.
+    fn calls_of(feature: Feature) -> impl Iterator<Item = (Call, i64)> {
+        let calls = feature.entry().calls.iter();
+        let numbers = calls.filter_map(|call| if X86 { Some(call.x86_64) } else { call.aarch64 });
+        numbers.map(|n| {
+            let (fd, at, len) = (0, 0, 0);
+            let n = n.into();
+            (Call { n, fd, at, len }, ENOSYS)
+        })
+    }
+    /// Nobody has written any of these calls. So each is a gap in carrick while its feature is on, and none if it's off. The
+    /// program hears the same, writes between them, and ends well.
+    ///
+    /// `tests/features.rs` has it on the fake CPU.
+    #[test]
+    fn a_program_without_a_feature() {
+        alone(|| {
+            let calls = || Feature::ALL.iter().flat_map(|one| calls_of(*one));
+            let every = calls().count() as u64;
+            let words = calls().flat_map(|call| [call, (good(5, 5), 5)]);
+            let case = Case::calls(words);
+            let gaps = |kernel: &[u8], off: &[Feature]| {
+                let features = Features::without(off.iter().copied()).expect("a good set");
+                let machine = start(kernel, None);
+                let got = run(&machine, spec_with(features, &FILE, &case)).expect("it runs");
+                let (out, err) = (&got.stdout.bytes, &got.stderr.bytes);
+                is(
+                    "carrick",
+                    &case,
+                    out,
+                    err,
+                    Status::try_from(got.end).expect("one of Linux's"),
+                );
+                stop(machine).kernel[Count::UnknownCall as usize]
+            };
+            for kernel in [&SHIPS, &BOTH] {
+                assert_eq!(gaps(kernel, &[]), every, "gaps with everything");
+                assert_eq!(gaps(kernel, Feature::ALL), 0, "gaps without everything");
+            }
+            for &feature in Feature::ALL {
+                // Whatever needs it goes with it.
+                let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
+                let mut off = vec![feature];
+                off.extend(Feature::ALL.iter().filter(needs_it));
+                let left = every - calls_of(feature).count() as u64;
+                assert_eq!(gaps(&BOTH, &off), left, "gaps without {feature:?}");
             }
         })
     }

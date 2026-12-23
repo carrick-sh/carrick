@@ -316,7 +316,10 @@ fn what_fcntl_is_asked() {
         (2, Some(FileCommand::SetCloseOnExec)),
         (HIGH | 3, Some(FileCommand::Flags)),
         (4, Some(FileCommand::SetFlags)),
-        (5, Some(FileCommand::Another)),
+        (5, Some(FileCommand::Lock)),
+        (7, Some(FileCommand::Lock)),
+        (8, Some(FileCommand::Another)),
+        (38, Some(FileCommand::Lock)),
         (999, None),
         (1030, Some(FileCommand::Dup(CloseOnExec(true)))),
         (1032, Some(FileCommand::Another)),
@@ -347,7 +350,8 @@ fn linux_knows_no_other_commands() {
         if !unknown {
             known += 1;
             let ours = FileCommand::from_arg(command);
-            assert_eq!(ours, Some(FileCommand::Another), "command {command}");
+            let known = matches!(ours, Some(FileCommand::Another | FileCommand::Lock));
+            assert!(known, "command {command}: {ours:?}");
         }
     }
     assert!(known > 10, "it knows only {known}");

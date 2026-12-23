@@ -48,4 +48,8 @@ carrick_wire::mistakes! {
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
+    /// Sockets go, and the internet stays without them.
+    ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
+    /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
+    AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
 }

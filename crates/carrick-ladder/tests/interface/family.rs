@@ -342,6 +342,10 @@ fn stop_by_number<S: Sys>(at: &mut At<'_, Top>, family: &Family<S>, number: u32)
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]
+fn range_of(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
+}
 /// `execve`, with what it puts into the new space cut down to one page. `NoMemory` means two things here. If the
 /// new space has none, the call fails and the old program goes on. If a page of the old one has none, it ends.
 fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
@@ -366,7 +370,7 @@ fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
         AccessError::NoMemory => Early::OutOfMemory,
         AccessError::Fault { .. } => Early::Refused(Refusal::BadAddress),
     })?;
-    let to = UserRange::new(stack.get(), words.len()).ok_or(NoMemory)?;
+    let to = range_of(stack.get(), words.len()).ok_or(NoMemory)?;
     let to = Transfer::new(&new, to).put(&mut cx.at, &cx.me, &copy);
     to.map_err(|why| match why {
         AccessError::Killed(_) => Early::Dying,
@@ -408,7 +412,7 @@ where
             1 => sys_wait(cx, &self.process, Whom::Any).map(|(number, _)| number.into()),
             2 => sys_wait(cx, &self.process, Whom::One(a as u32)).map(|(_, end)| end.code.into()),
             3 => sys_kill(cx, self.process.family, a as u32).map(|()| 0),
-            4 => UserRange::new(a, b as usize)
+            4 => range_of(a, b as usize)
                 .ok_or(Early::Refused(Refusal::BadAddress))
                 .and_then(|words| sys_exec(cx, words))
                 .map(|()| 0),

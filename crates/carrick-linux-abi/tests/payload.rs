@@ -1,5 +1,5 @@
 //! What is written is what is read, and nothing else is ever read.
-use carrick_linux_abi::Payload;
+use carrick_linux_abi::{Feature, Features, Payload};
 use carrick_wire::{Writer, record};
 use std::ffi::{CStr, CString};
 
@@ -8,15 +8,21 @@ record! {
     struct Head {
         args: u32,
         env: u32,
+        /// A bit for each that is off.
+        features: u64,
         program_len: u64,
     }
 }
 fn raw(args: u32, env: u32, program_len: u64, rest: &[u8]) -> Vec<u8> {
+    raw_with(0, args, env, program_len, rest)
+}
+fn raw_with(features: u64, args: u32, env: u32, program_len: u64, rest: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; size_of::<Head>() + rest.len()];
     let mut to = Writer::new(&mut bytes);
     let head = Head {
         args,
         env,
+        features,
         program_len,
     };
     to.put(&head).unwrap();
@@ -24,8 +30,11 @@ fn raw(args: u32, env: u32, program_len: u64, rest: &[u8]) -> Vec<u8> {
     bytes
 }
 fn written(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Vec<u8> {
+    written_with(Features::default(), args, env, program)
+}
+fn written_with(features: Features, args: &[&CStr], env: &[&CStr], program: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0xaa; Payload::len(args, env, program).unwrap()];
-    let len = Payload::write(args, env, program, &mut bytes);
+    let len = Payload::write(features, args, env, program, &mut bytes);
     assert_eq!(len, Some(bytes.len()), "`len` and `write` don't agree");
     bytes
 }
@@ -33,7 +42,8 @@ fn written(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Vec<u8> {
 fn again(bytes: &[u8]) -> Option<Vec<u8>> {
     let payload = Payload::read(bytes)?;
     let (args, env): (Vec<_>, Vec<_>) = (payload.args().collect(), payload.env().collect());
-    Some(written(&args, &env, payload.program))
+    let program = payload.program;
+    Some(written_with(payload.features, &args, &env, program))
 }
 
 #[test]
@@ -60,10 +70,13 @@ fn a_payload_comes_out_as_it_went_in() {
                 assert_eq!(payload.program, program);
 
                 let mut short = vec![0; bytes.len() - 1];
-                assert_eq!(Payload::write(args, env, program, &mut short), None);
+                assert_eq!(
+                    Payload::write(Features::default(), args, env, program, &mut short),
+                    None
+                );
                 // The rest of a larger buffer isn't touched.
                 let mut large = [&bytes[..], &[0xaa; 9]].concat();
-                let len = Payload::write(args, env, program, &mut large);
+                let len = Payload::write(Features::default(), args, env, program, &mut large);
                 assert_eq!(len, Some(bytes.len()));
                 assert_eq!(large[bytes.len()..], [0xaa; 9]);
             }
@@ -142,4 +155,36 @@ fn a_number_that_is_too_large_is_refused() {
     for len in 0..size_of::<Head>() {
         assert!(Payload::read(&zeros[..len]).is_none(), "no whole head");
     }
+}
+
+#[test]
+fn a_payload_says_which_features_are_off() {
+    let without = |off: &[Feature]| Features::without(off.iter().copied()).expect("a good set");
+    let each = Feature::ALL.iter().filter(|one| **one != Feature::Sockets);
+    let sets = each.map(|one| without(&[*one]));
+    for set in sets.chain([Features::default(), without(Feature::ALL)]) {
+        let bytes = written_with(set, &[c"a"], &[c"B=1"], b"program");
+        let payload = Payload::read(&bytes).expect("what we wrote");
+        assert_eq!(payload.features, set);
+        assert!(payload.args().eq([c"a"]) && payload.env().eq([c"B=1"]));
+    }
+}
+/// A bit for something that isn't in the list, or for a set that nobody can make.
+#[test]
+fn a_payload_with_senseless_features_is_refused() {
+    let bits = Feature::ALL.len();
+    let mut taken = 0;
+    for off in (0..64).map(|n| 1 << n).chain([1 << bits | 2, u64::MAX, 0]) {
+        let good = match off {
+            0 => true,
+            // Sockets alone, and the internet needs them.
+            1 => false,
+            _ => off >> bits == 0,
+        };
+        let bytes = raw_with(off, 0, 0, 0, b"");
+        let got = Payload::read(&bytes);
+        assert_eq!(got.is_some(), good, "{off:#x} is off");
+        taken += usize::from(good);
+    }
+    assert_eq!(taken, bits);
 }

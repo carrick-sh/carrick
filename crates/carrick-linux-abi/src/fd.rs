@@ -285,7 +285,10 @@ pub enum FileCommand {
     Flags,
     /// `F_SETFL`
     SetFlags,
-    /// Linux knows it, and we don't yet: locks, leases, whom to signal, how long a pipe is, and more.
+    /// `F_GETLK`, `F_SETLK`, `F_SETLKW`, and the same three with `F_OFD_`. They belong to
+    /// [`FileLocks`](crate::Feature::FileLocks). We don't have them yet.
+    Lock,
+    /// Linux knows it, and we don't yet: leases, whom to signal, how long a pipe is, and more.
     Another,
 }
 impl OnlyHere for FileCommand {}
@@ -298,7 +301,8 @@ impl FromArg for FileCommand {
             2 => FileCommand::SetCloseOnExec,
             3 => FileCommand::Flags,
             4 => FileCommand::SetFlags,
-            5..=17 | 36..=38 | 1024..=1040 => FileCommand::Another,
+            5..=7 | 36..=38 => FileCommand::Lock,
+            8..=17 | 1024..=1040 => FileCommand::Another,
             _ => return None,
         })
     }

@@ -12,8 +12,8 @@ use carrick_arch::Arch;
 use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
-    FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd, ReadyCount,
-    Rlimit, SignalSet, TimeSpec, Umask,
+    Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
+    ReadyCount, Rlimit, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, Top};
@@ -232,7 +232,13 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::Another => return Err(Early::Unwritten),
+        // Linux says that of any command that it doesn't know.
+        FileCommand::Lock
+            if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        FileCommand::Lock | FileCommand::Another => return Err(Early::Unwritten),
     })
 }
 /// `F_GETFL`
