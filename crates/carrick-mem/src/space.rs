@@ -2,7 +2,7 @@
 use crate::{
     About, Array, Counted, Map, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
-    tables::{Shootdown, Spare, Tables},
+    tables::{Missing, Shootdown, Spare, Tables},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -160,7 +160,7 @@ impl<S: Sys> Layout<S> {
         front: &'l Front<S>,
         sets: &mut Sets<'l, S>,
     ) -> Result<Ref<Front<S>>, NoMemory> {
-        let key = from_ref(front).addr();
+        let key = from_ref(front);
         if let Some((_, new)) = sets.get(&key).filter(|_| !wrong!(ForkCopiesASetTwice)) {
             return Ok(new.clone());
         }
@@ -262,7 +262,7 @@ impl<S: Sys> Layout<S> {
     }
 }
 /// Our sets of pages by their addresses, each with the one that another space gets for it.
-type Sets<'l, S> = Map<usize, (&'l Front<S>, Ref<Front<S>>), S>;
+type Sets<'l, S> = Map<*const Front<S>, (&'l Front<S>, Ref<Front<S>>), S>;
 /// Places in the list, taken before anything in it changes.
 struct Rooms<S: Sys>([Option<Room<S>>; 3]);
 impl<S: Sys> Rooms<S> {
@@ -333,7 +333,7 @@ impl<S: Sys> Front<S> {
         let mut slots = Slots::empty(at, pages.0.div_ceil(SLOTS))?;
         for n in 0..pages.0 {
             let frame = S::memory().frames.take(at)?;
-            slots.put(n, PageSlot::new(PageRef::Ram(frame)))
+            slots.put(Nth(n), PageSlot::new(PageRef::Ram(frame)))
         }
         Front::new(at, slots)
     }
@@ -346,22 +346,22 @@ impl<S: Sys> Front<S> {
             let mut pages = [const { PageSlot::empty() }; AT_ONCE];
             self.slots.with(at, |slots, _| {
                 for (n, page) in (first..).zip(&mut pages) {
-                    *page = slots.slot(n).share()
+                    *page = slots.slot(Nth(n)).share()
                 }
             });
             new.slots.with(at, |slots, _| {
                 for (n, page) in (first..).zip(pages) {
-                    slots.put(n, page)
+                    slots.put(Nth(n), page)
                 }
             })
         }
     }
-    /// If others have page number `n` too, a new one with the same bytes. Nobody can write to the old one
+    /// If others have this page too, a new one with the same bytes. Nobody can write to the old one
     /// meanwhile, because they all have it.
     fn copy_if_shared(
         &self,
         at: &mut At<'_, LayoutL>,
-        n: usize,
+        n: Nth,
         rights: Rights,
     ) -> Result<Option<Counted<S>>, NoMemory> {
         let (shared, frame) = self.slots.with(at, |slots, _| {
@@ -403,11 +403,14 @@ impl<S: Sys> Front<S> {
             first.0
         };
         for n in first..first + pages.0 {
-            let frame = self.slots.with(at, |slots, _| slots.slot(n).frame());
+            let frame = self.slots.with(at, |slots, _| slots.slot(Nth(n)).frame());
             frame.map_or((), S::A::publish_code)
         }
     }
 }
+/// Which page of a set, counted from the first that `map` made.
+#[derive(Clone, Copy)]
+struct Nth(usize);
 impl<S: Sys> Slots<S> {
     fn empty<H: MaySleep>(at: &mut At<'_, H>, blocks: usize) -> Result<Slots<S>, NoMemory> {
         let mut all = Array::new();
@@ -418,30 +421,29 @@ impl<S: Sys> Slots<S> {
         }
         Ok(Slots { blocks: all })
     }
-    /// Page number `n`, counted from the first that `map` made.
-    fn slot(&self, n: usize) -> &PageSlot<S> {
+    fn slot(&self, Nth(n): Nth) -> &PageSlot<S> {
         let block = self.blocks.get(n / SLOTS);
         let slot = block.and_then(|block| block.slots().get(n % SLOTS));
         must(slot, NO_SLOT)
     }
-    /// Page number `n` is another one from now on. No entry has it any more, but a CPU may still use it, so `out`
-    /// keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
-    fn replace(&mut self, n: usize, new: PageSlot<S>, out: &mut Shootdown<'_, S>) {
+    /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
+    /// `out` keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
+    fn replace(&mut self, n: Nth, new: PageSlot<S>, out: &mut Shootdown<'_, S>) {
         let old = mem::replace(self.slot_mut(n), new);
         if wrong!(CountGoesBeforeTheFlush) {
             return;
         }
         check(out.add(old).is_ok(), "there is room for this part")
     }
-    /// Page number `n`, which wasn't there.
-    fn put(&mut self, n: usize, new: PageSlot<S>) {
+    /// Where none was.
+    fn put(&mut self, n: Nth, new: PageSlot<S>) {
         let old = mem::replace(self.slot_mut(n), new);
         check(
             old.frame().is_none(),
             "PAGE: a page takes the place of another",
         )
     }
-    fn slot_mut(&mut self, n: usize) -> &mut PageSlot<S> {
+    fn slot_mut(&mut self, Nth(n): Nth) -> &mut PageSlot<S> {
         let block = self.blocks.get_mut(n / SLOTS);
         let slot = block.and_then(|block| block.slots_mut().get_mut(n % SLOTS));
         must(slot, NO_SLOT)
@@ -571,7 +573,7 @@ impl<S: Sys> Space<S> {
             front.slots.with(at, |slots, at| {
                 self.tables.with(at, |tables, _| {
                     for i in 0..part.pages.0 {
-                        let page = slots.slot(first.0 + n + i);
+                        let page = slots.slot(Nth(first.0 + n + i));
                         tables.fill(page_of(part, i), page, rights, spare.as_deref_mut())
                     }
                     tables.publish()
@@ -615,7 +617,7 @@ impl<S: Sys> Space<S> {
                 front.slots.with(at, |slots, at| {
                     self.tables.with(at, |tables, _| {
                         for i in 0..part.pages.0 {
-                            let page = first.0 + n + i;
+                            let page = Nth(first.0 + n + i);
                             tables.change(page_of(part, i), slots.slot(page), None, &mut old);
                             slots.replace(page, PageSlot::empty(), &mut old)
                         }
@@ -688,7 +690,7 @@ impl<S: Sys> Space<S> {
                     front.slots.with(at, |slots, at| {
                         self.tables.with(at, |tables, _| {
                             for i in 0..part.pages.0 {
-                                let page = slots.slot(first.0 + n + i);
+                                let page = slots.slot(Nth(first.0 + n + i));
                                 tables.change(page_of(part, i), page, to, out)
                             }
                         })
@@ -719,12 +721,12 @@ impl<S: Sys> Space<S> {
             } else {
                 old.release(at)
             }
-            let mut last = None;
-            while let Some((key, (ours, new))) = sets.starting_at(&last.map_or(0, |key| key + 1)) {
+            let mut next = null();
+            while let Some((set, (ours, new))) = sets.starting_at(&next) {
                 if !wrong!(ChildGetsEmptyPages) {
                     ours.share(at, new)
                 }
-                last = Some(*key)
+                next = set.wrapping_byte_add(1)
             }
             if cfg!(debug_assertions) {
                 self.audit(at, layout)
@@ -748,7 +750,7 @@ impl<S: Sys> Space<S> {
                         for i in 0..part.pages.0 {
                             let now = tables.look(page_of(part, i)).ok().flatten();
                             let writes = now.is_some_and(|now| now.write);
-                            let shared = slots.slot(first.0 + n + i).is_shared();
+                            let shared = slots.slot(Nth(first.0 + n + i)).is_shared();
                             check(
                                 !(writes && shared),
                                 "PAGE: a shared page may still be written",
@@ -820,7 +822,7 @@ impl<S: Sys> Space<S> {
         };
         let n = index((va.get() - start.get()) / PAGE as u64);
         let pages = mapping.pages;
-        let (va, n) = (page_of(VaRange { start, pages }, n), first.0 + n);
+        let (va, n) = (page_of(VaRange { start, pages }, n), Nth(first.0 + n));
 
         let there = self.tables.with(at, |tables, _| tables.look(va));
         if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
@@ -834,7 +836,7 @@ impl<S: Sys> Space<S> {
         if wrong!(BreakTakesOutFirst) {
             self.take_entry(at, front, n, va, None).release(at)
         }
-        let mut spare = Spare::new(at, there.err().unwrap_or(0))?;
+        let mut spare = Spare::new(at, there.err().unwrap_or(Missing(0)))?;
         let own = match access {
             Access::Write => front.copy_if_shared(at, n, rights)?,
             Access::Read | Access::Execute => None,
@@ -857,12 +859,12 @@ impl<S: Sys> Space<S> {
         });
         Ok(())
     }
-    /// Page number `n` of the set has no entry any more. If there is a `new` one, it is that from now on.
+    /// The page at `va` has no entry any more. If there is a `new` one, that takes its place in the set.
     fn take_entry(
         &self,
         at: &mut At<'_, LayoutL>,
         front: &Front<S>,
-        n: usize,
+        n: Nth,
         va: UserVa,
         new: Option<Counted<S>>,
     ) -> Shootdown<'_, S> {

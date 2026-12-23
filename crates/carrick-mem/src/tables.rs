@@ -65,13 +65,12 @@ impl<S: Sys> Tables<S> {
             unpublished: false,
         }
     }
-    /// The entry for the page at `va`. A table that is missing on the way comes from `spare`. Without that, it
-    /// says how many are missing.
+    /// The entry for the page at `va`. A table that is missing on the way comes from `spare`.
     fn entry(
         &self,
         va: UserVa,
         mut spare: Option<&mut Spare<S>>,
-    ) -> Result<&'static AtomicU64, usize> {
+    ) -> Result<&'static AtomicU64, Missing> {
         let entry_in = |table: Frame, level| {
             let n = index(number(va.get(), level)) % ENTRIES;
             must(entries::<S>(table).get(n), "a table has that many entries")
@@ -79,7 +78,7 @@ impl<S: Sys> Tables<S> {
         let mut table = self.first.frame();
         for level in [3, 2, 1] {
             let entry = entry_in(table, level);
-            let missing = level as usize;
+            let missing = Missing(level as usize);
             table = match Pte::<S>::decode(entry.load(Relaxed)) {
                 Entry::Table(next) => next,
                 Entry::Absent => {
@@ -97,8 +96,8 @@ impl<S: Sys> Tables<S> {
         }
         Ok(entry_in(table, 0))
     }
-    /// What a program may do at `va` as things are, if the page is there. Or else how many tables are missing.
-    pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, usize> {
+    /// What a program may do at `va` as things are, if the page is there.
+    pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
         let entry = self.entry(va, None)?.load(Relaxed);
         Ok(match Pte::<S>::decode(entry) {
             Entry::Page(_, rights) => Some(rights),
@@ -200,6 +199,9 @@ impl<S: Sys> Drop for Tables<S> {
     }
 }
 
+/// So many tables are missing on the way to a page.
+#[derive(Clone, Copy)]
+pub(crate) struct Missing(pub(crate) usize);
 /// Frames for page tables, taken before the lock on them. What is left over goes back.
 pub(crate) struct Spare<S: Sys>(Array<Counted<S>, S>);
 impl<S: Sys> Spare<S> {
@@ -210,9 +212,12 @@ impl<S: Sys> Spare<S> {
     ) -> Result<Spare<S>, NoMemory> {
         let last = range.start.get() + (range.pages.0.max(1) * PAGE) as u64 - 1;
         let tables = |level| number(last, level) - number(range.start.get(), level) + 1;
-        Spare::new(at, index(tables(1) + tables(2) + tables(3)))
+        Spare::new(at, Missing(index(tables(1) + tables(2) + tables(3))))
     }
-    pub(crate) fn new<H: MaySleep>(at: &mut At<'_, H>, n: usize) -> Result<Spare<S>, NoMemory> {
+    pub(crate) fn new<H: MaySleep>(
+        at: &mut At<'_, H>,
+        Missing(n): Missing,
+    ) -> Result<Spare<S>, NoMemory> {
         let mut all = Array::new();
         all.reserve(at, n)?;
         for _ in 0..n {

@@ -9,7 +9,7 @@ use crate::{
     write::write,
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, Kill};
+use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Answer, ByteCount, Call, Errno, ExitCode, Fd, FromArg, Iovec, Many, PollFd, Rlimit, Status,
     Word,
@@ -87,7 +87,6 @@ where
             }
             Errno::ENOSYS.into()
         }
-        Err(Early::OutOfMemory) => return cx.process().end(&mut cx.at, Kill::OutOfMemory),
         Err(Early::Dying) => return,
     };
     cx.regs().answer(answer)

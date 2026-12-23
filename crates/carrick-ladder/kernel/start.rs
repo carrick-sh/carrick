@@ -23,7 +23,7 @@ use core::{
 };
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
-fn record() -> &'static BootRecord {
+pub fn record() -> &'static BootRecord {
     // SAFETY: `kernel_main` stored it first of all, and nobody writes to it.
     unsafe { &*RECORD.load(Relaxed) }
 }

@@ -210,6 +210,15 @@ fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }
 #[test]
+fn a_big_space_is_written_again() {
+    let end = passes("a_big_space_is_written_again", 20);
+    let [own, fork, shared, last, ..] = end.out;
+    println!(
+        "nanoseconds for each page, the best of 20: its own {own}, a fork {fork}, shared {shared}, \
+         and shared with nobody any more {last}"
+    );
+}
+#[test]
 fn code_runs_once_it_may() {
     passes("code_runs_once_it_may", 5_000);
 }

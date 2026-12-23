@@ -102,6 +102,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("a_fork_beside_a_copy"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
+    each_cpu("a_big_space_is_written_again"),
     each_cpu("a_segment_that_starts_inside_a_page"),
     each_cpu("a_stack_ends_at_a_hole"),
     each_cpu("a_program_too_big_for_memory_is_not_started"),

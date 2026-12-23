@@ -82,8 +82,6 @@ pub(crate) enum Early {
     /// Nobody has written this call yet, or this case of it, such as a flag. The door counts it as an unknown call,
     /// and answers ENOSYS.
     Unwritten,
-    /// A page of the program itself has no memory. So the program ends.
-    OutOfMemory,
     /// The thread gets no answer, because nobody will read it.
     Dying,
 }
