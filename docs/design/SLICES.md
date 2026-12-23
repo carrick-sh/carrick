@@ -1211,7 +1211,7 @@ A job is an object, not a thread. Every step is a grant:
 
 **What the first version got wrong:** a CPU took an interrupt, and then went on with a program that never gave way. The control thread stayed in the queue, and a `Kill` or a `Stop` was lost for good. The review found that with two CPUs, by chance and step by step. The same could happen on one CPU without any interrupt, though far less often. `ThisCpu::came` closes both (D4.6).
 
-*Under Miri,* as in 1.3b: `a_killed_writer_leaves_its_room`, `two_programs_that_end_at_once_are_both_reported`, `stop_ends_everything_and_halts`, `a_stop_beside_a_launch` and `kills_at_any_time`, that one with 4 programs.
+*Under Miri,* as in 1.3b: `a_killed_writer_leaves_its_room`, `two_programs_that_end_at_once_are_both_reported`, `stop_ends_everything_and_halts`, `a_stop_beside_a_launch`, `a_command_comes_as_a_wait_ends` and `kills_at_any_time`, that one with 4 programs.
 
 *On real CPUs,* in `line.rs`: `a_kill_ends_any_program` and `a_stop_ends_every_program`, with one that sleeps, one that prints for ever and one on each CPU that computes; `a_kill_for_a_program_that_is_over` (`KillsWhatIsOver`); `a_kill_ends_the_grace` (`NoKillInTheGrace`). *In `carrick`,* without a machine: `a_kill_returns_once_it_is_done` (`KillReturnsTooEarly`).
 
