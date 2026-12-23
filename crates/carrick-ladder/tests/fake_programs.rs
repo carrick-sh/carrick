@@ -159,7 +159,8 @@ fn a_stale_translation_is_used_until_the_flush() {
 fn nobody_is_left_in_an_old_page() {
     alone("nobody_is_left_in_an_old_page", || {
         const HERE: u64 = 0x1000;
-        const ROUNDS: u32 = if cfg!(miri) { 20 } else { 20_000 };
+        const ROUNDS: usize = if cfg!(miri) { 20 } else { 20_000 };
+        const LEN: usize = if cfg!(miri) { 64 } else { PAGE };
         static SPACE: OnceLock<Space> = OnceLock::new();
         static DONE: AtomicU32 = AtomicU32::new(0);
         let both = Barrier::new(2);
@@ -169,7 +170,7 @@ fn nobody_is_left_in_an_old_page() {
                 let space = SPACE.get_or_init(|| Space::new(at));
                 space.map(at, va(HERE), Entry::Page(pages[0], READ));
                 both.wait();
-                for round in 0..ROUNDS as usize {
+                for round in 0..ROUNDS {
                     let (old, new) = (pages[round % 2], pages[(round + 1) % 2]);
                     page(new).copy_from(&[0; PAGE]);
                     space.map(at, va(HERE), Entry::Page(new, READ));
@@ -180,10 +181,10 @@ fn nobody_is_left_in_an_old_page() {
             } else {
                 both.wait();
                 SPACE.get().expect("CPU 0 made it").activate();
-                let mut bytes = [0; PAGE];
+                let mut bytes = [0; LEN];
                 while DONE.load(SeqCst) == 0 {
                     // SAFETY: a page of ours, and in the user half.
-                    let left = unsafe { FakeCpu::read_user(bytes.as_mut_ptr(), va(HERE), PAGE) };
+                    let left = unsafe { FakeCpu::read_user(bytes.as_mut_ptr(), va(HERE), LEN) };
                     assert_eq!(left, 0);
                     let old = bytes.iter().any(|byte| *byte != 0);
                     assert!(!old, "a copy went on in a page that was gone")
@@ -211,7 +212,7 @@ fn a_copy_stops_at_a_hole() {
             page(last).copy_from(&[0xee; PAGE]);
             space.activate();
 
-            let text: Vec<u8> = (0..4 * PAGE).map(|n| (n % 251) as u8 | 1).collect();
+            let mut text: Vec<u8> = (0..4 * PAGE).map(|n| (n % 251) as u8 | 1).collect();
             for (skip, len) in [
                 (0, LEN),
                 (5, 3),
@@ -222,7 +223,7 @@ fn a_copy_stops_at_a_hole() {
                 let (start, fits) = (va(START + skip as u64), len.min(LEN - skip));
                 pages.iter().for_each(|n| page(*n).copy_from(&[0; PAGE]));
                 // SAFETY: `text` is long enough, and all of it is in the user half.
-                let left = unsafe { FakeCpu::write_user(start, text.as_ptr(), len) };
+                let left = unsafe { FakeCpu::write_user(start, text.as_mut_ptr(), len) };
                 assert_eq!(left, len - fits, "{skip} {len}: went on behind the hole");
                 let mut there = [0; LEN];
                 for (n, part) in pages.into_iter().zip(there.chunks_mut(PAGE)) {
@@ -264,8 +265,9 @@ fn a_write_needs_the_right_to_write() {
                 let swap = UserOp::CompareAndSwap { old, new };
                 FakeCpu::user_u32(here, swap)
             };
+            let mut sevens = [7; 4];
             // SAFETY: four bytes of ours, and in the user half.
-            let write = || unsafe { FakeCpu::write_user(here, [7_u8; 4].as_ptr(), 4) };
+            let mut write = || unsafe { FakeCpu::write_user(here, sevens.as_mut_ptr(), 4) };
             let mut regs = FakeRegs::start(code, va(0));
             let fault = Trap::PageFault {
                 va: here,

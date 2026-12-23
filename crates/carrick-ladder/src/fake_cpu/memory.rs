@@ -195,13 +195,13 @@ pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
 /// As [`Arch::write_user`].
 pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
     let write = |program: &Racy<'_>, ours: &Racy<'_>| ours.move_to(program);
-    // SAFETY: the caller's. Nobody writes to `from`.
+    // SAFETY: the caller's.
     unsafe { copy(to, from.cast_mut(), len, Access::Write, write) }
 }
 /// Page by page. How many bytes are left.
 ///
 /// # Safety
-/// `ours` is valid for `len` bytes, for what `piece` does with them.
+/// `ours` has `len` bytes, as [`Racy::new`] wants them.
 unsafe fn copy(
     program: UserVa,
     ours: *mut u8,

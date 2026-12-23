@@ -92,12 +92,13 @@ pub unsafe trait Arch: Sized + 'static {
     /// how many were *not* copied. It never sleeps and never repairs a page.
     ///
     /// # Safety
-    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory, valid for as many.
+    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory of that length, as
+    /// [`Racy::new`](carrick_wire::Racy::new) wants it.
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;
     /// The same, to the program.
     ///
     /// # Safety
-    /// All `len` bytes from `to` on are in the user half. `from` is kernel memory, valid for as many.
+    /// The same, with the two sides the other way round.
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
