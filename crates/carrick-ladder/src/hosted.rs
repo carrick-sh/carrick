@@ -5,12 +5,14 @@ use crate::{
     toy::{EXIT, START_BESIDE, TOY, Toy, WRITE_LINE},
 };
 use carrick_arch::CpuId;
-use carrick_kernel::run;
+use carrick_kernel::{Kinds, Real, drain_here, run};
+use carrick_mem::{Array, NoMemory, Sys};
+use carrick_sync::{At, Top};
 use carrick_wire::{
-    BootRecord, Command, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request,
-    Span, StreamId, Verb, bytes_of,
+    BootRecord, Command, Count, End, HostError, How, JobId, News, Offer, PersonalityName, Reply,
+    Request, StreamId, Verb, bytes_of,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -41,9 +43,9 @@ pub fn took(bytes: usize) -> Reply {
 }
 
 /// What a host answers that does as it's told.
-pub fn right(request: &Request) -> Reply {
-    if let Request::Send { from, .. } = request {
-        took(from.len as usize)
+pub fn right(host: &Host, asked: &Asked) -> Reply {
+    if let Request::Send { .. } = asked.request {
+        took(host.waiting(asked, 0).len())
     } else {
         DONE
     }
@@ -63,6 +65,38 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
     };
     Host::boot(setup, main)
 }
+/// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
+/// which is a power of two, because nobody ever gets the next `RUN` of them. So a stream has as many pages. The only
+/// longer run is where the list of all frames was: 64 KiB, and as much for each 32 MiB of RAM beyond the first. The
+/// control thread needs 64 KiB in one piece, before it asks for a command.
+pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
+    type S = Real<FakeCpu>;
+    fn all_in_pieces<const RAM: usize, const RUN: usize>(
+        kinds: &mut Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<(), NoMemory> {
+        let frames = &S::memory().frames;
+        let mut all = Array::<_, S>::new();
+        all.reserve(at, (RAM / PAGE).max(8192))?;
+        while let Ok(frame) = frames.take(at) {
+            all.push(frame).ok().expect("no more than there are")
+        }
+        while let Some(frame) = all.pop() {
+            if (frame.frame().0 as usize / RUN).is_multiple_of(2) {
+                mem::forget(frame);
+                // In the end the host wants all that are out to have come back, and these never do.
+                S::count(Count::FrameBack)
+            }
+        }
+        // The list too, or it goes back when this CPU drains next, and another one may have begun by then.
+        drop(all);
+        drain_here::<S>(&mut at.lend());
+        kinds.add(at, Toy::new(|| ()))
+    }
+    boot_with(cpus, RAM as u64, |record, cpu| {
+        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM, RUN>)
+    })
+}
 /// Which CPU is held there.
 pub fn only_one_is_at(host: &Host, at: u64) -> CpuId {
     match host.held()[..] {
@@ -72,6 +106,19 @@ pub fn only_one_is_at(host: &Host, at: u64) -> CpuId {
 }
 pub fn write(at: u64, len: usize) -> Step {
     Step::Call([WRITE_LINE, at, len as u64])
+}
+/// How much a stream holds, unless the memory is in pieces. As much as a pipe of Linux does: pipe(7).
+pub const ROOM: usize = 16 * PAGE;
+/// Writes two pages more than that. So the program waits until the host has taken some.
+pub fn fill() -> [Step; 2] {
+    let more = (ROOM / PAGE + 1) as u64;
+    [
+        write(CODE, PAGE),
+        Step::Repeat {
+            back: 1,
+            times: more,
+        },
+    ]
 }
 pub const LEAVE: Step = Step::Call([EXIT, 0, 0]);
 pub fn code(steps: &[Step]) -> Vec<u8> {
@@ -196,9 +243,11 @@ pub struct Slow {
     /// Of which job.
     pub news: Vec<(u32, News)>,
     /// What it hasn't answered.
-    sends: Vec<(StreamId, Span, Asked)>,
+    sends: Vec<(StreamId, Asked)>,
     /// How many there ever were.
     pub sent: usize,
+    /// The most that it found for one of them.
+    pub longest: usize,
 }
 impl Slow {
     pub fn new(most: usize) -> Slow {
@@ -209,6 +258,7 @@ impl Slow {
             news: Vec::new(),
             sends: Vec::new(),
             sent: 0,
+            longest: 0,
         }
     }
     /// Until the kernel sleeps and wants nothing more. `see` sees each request before it is answered.
@@ -267,9 +317,9 @@ impl Slow {
                 self.open.insert(stream.0, Vec::new());
             }
             Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
-            Request::Send { stream, from } => {
+            Request::Send { stream, .. } => {
                 self.sent += 1;
-                return self.sends.push((stream, from, asked));
+                return self.sends.push((stream, asked));
             }
             Request::Report { job, news } => self.news.push((job.0, news)),
             Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
@@ -278,8 +328,9 @@ impl Slow {
     }
     /// The oldest one's.
     pub fn take_bytes(&mut self, host: &mut Host) {
-        let (stream, from, asked) = self.sends.remove(0);
-        let bytes = host.bytes(from);
+        let (stream, asked) = self.sends.remove(0);
+        let bytes = host.waiting(&asked, 0);
+        self.longest = self.longest.max(bytes.len());
         let some = &bytes[..bytes.len().min(self.most)];
         let to = self.open.get_mut(&stream.0);
         to.expect("sends to what isn't open").extend(some);

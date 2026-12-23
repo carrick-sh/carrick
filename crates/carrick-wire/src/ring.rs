@@ -11,34 +11,41 @@ use crate::{BadSlot, SLOTS, SlotId, check, index, laid_out, must, order, wrong};
 use core::{
     mem::offset_of,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{self, Acquire, Relaxed, Release, SeqCst},
         fence,
     },
 };
 
-/// What a ring needs of a number that both sides see. It is an [`AtomicU32`], or a model's.
-pub trait Shared {
-    fn load(&self, order: Ordering) -> u32;
-    fn store(&self, value: u32, order: Ordering);
+/// What a ring needs of a number that both sides see. It is an [`AtomicU32`], or a model's. For a count of bytes it is
+/// an [`AtomicU64`].
+pub trait Shared<N = u32> {
+    fn load(&self, order: Ordering) -> N;
+    fn store(&self, value: N, order: Ordering);
     /// A full fence. What comes before it is seen before what comes after it.
     fn fence();
 }
-impl Shared for AtomicU32 {
-    #[inline]
-    fn load(&self, order: Ordering) -> u32 {
-        let relaxed = wrong!(RealLoadsAreRelaxed);
-        AtomicU32::load(self, if relaxed { Relaxed } else { order })
+macro_rules! shared { ($($atomic:ident is $number:ident;)*) => { $(
+    impl Shared<$number> for $atomic {
+        #[inline]
+        fn load(&self, order: Ordering) -> $number {
+            let relaxed = wrong!(RealLoadsAreRelaxed);
+            $atomic::load(self, if relaxed { Relaxed } else { order })
+        }
+        #[inline]
+        fn store(&self, value: $number, order: Ordering) {
+            let relaxed = wrong!(RealStoresAreRelaxed);
+            $atomic::store(self, value, if relaxed { Relaxed } else { order });
+        }
+        #[inline]
+        fn fence() {
+            fence(SeqCst);
+        }
     }
-    #[inline]
-    fn store(&self, value: u32, order: Ordering) {
-        let relaxed = wrong!(RealStoresAreRelaxed);
-        AtomicU32::store(self, value, if relaxed { Relaxed } else { order });
-    }
-    #[inline]
-    fn fence() {
-        fence(SeqCst);
-    }
+)* } }
+shared! {
+    AtomicU32 is u32;
+    AtomicU64 is u64;
 }
 
 /// A ring, wherever its parts lie. Both numbers only grow, and wrap. The number of places is a power of

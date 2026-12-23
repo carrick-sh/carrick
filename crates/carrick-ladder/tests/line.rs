@@ -9,7 +9,7 @@ use carrick_bare::build_kernel;
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    toy::TOY,
+    toy::{AGAIN, TOY},
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
@@ -224,15 +224,24 @@ fn pages() -> Vec<u8> {
     one.resize(4096, 0);
     one.extend((0..512_u64).flat_map(|n| bytes_of(&n).to_vec()));
     one.truncate(8177);
-    one.repeat(100)
+    one.repeat(8 * AGAIN)
 }
-/// Each call writes twice as much as the stream holds, so the writer has to wait for the host in between.
+/// Each of its 8 calls writes twice as much as the stream holds, so the program has to wait for the host in between,
+/// however fast that is.
 #[test]
 fn a_full_stream_makes_the_writer_wait() {
     alone(|| {
-        let machine = machine();
-        says(&machine, "toy_pages", &pages());
-        assert_eq!(left(&stop(machine)), NOTHING);
+        let switches = |program: &str, wanted: &[u8]| {
+            let machine = machine();
+            says(&machine, program, wanted);
+            let counts = stop(machine);
+            assert_eq!(left(&counts), NOTHING);
+            counts.kernel[Count::Switch as usize]
+        };
+        let waits = switches("toy_pages", &pages());
+        let none = switches("toy_hello", b"hello from toy\n");
+        // Away from the program, and back to it.
+        assert!(waits >= none + 2 * 8, "it hardly waited: {waits}, {none}");
     })
 }
 /// Much more than any pipe holds, and it comes out whole.
@@ -510,7 +519,7 @@ fn a_kill_ends_the_grace() {
         assert_eq!(running.wait().expect("it has loaded"), KILLED);
     })
 }
-/// Nobody wants the program's output, and it writes 100 times as much as a stream holds. It never hears of that,
+/// Nobody wants the program's output, and it writes 16 times as much as a stream holds. It never hears of that,
 /// and neither does the host.
 #[test]
 fn an_output_that_nobody_wants() {
