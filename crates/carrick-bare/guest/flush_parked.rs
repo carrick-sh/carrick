@@ -242,6 +242,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
             // for `old` sees `0xaa` instead of `0x55`.
             fill_frame(old, POISON_WORD);
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            A::publish_entries();
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
         }
         WAIT_STOP.store(1, Release);

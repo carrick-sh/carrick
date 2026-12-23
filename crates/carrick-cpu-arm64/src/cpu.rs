@@ -339,8 +339,6 @@ unsafe impl Arch for Arm64 {
             arm::unmask();
             return Trap::Pending;
         }
-        // SAFETY: what the kernel wrote to a page table is there before the program looks.
-        unsafe { asm!("dsb ishst") };
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
         if cause == INTERRUPTED.cast_unsigned() {

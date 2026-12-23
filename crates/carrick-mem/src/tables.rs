@@ -5,7 +5,7 @@
 )]
 use crate::{Array, Counted, NoMemory, Space, Sys, frames::PageSlot, space::page_of};
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, Drain, Law, Level, MaySleep};
+use carrick_sync::{At, Law, Level, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::ManuallyDrop,
@@ -200,10 +200,8 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let pages = Pages(index((end - start.get()) / PAGE as u64));
         self.range = Some(VaRange { start, pages });
     }
-    /// Flushes, and waits for every CPU. Nobody waits for that while holding a spinlock: it doesn't
-    /// build there.
-    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        let _: At<'_, Drain> = at.lend();
+    /// Flushes, and waits for every CPU. Nobody waits for that while holding a spinlock.
+    pub fn release<H: MaySleep>(self, _: &mut At<'_, H>) {
         if let Some(range) = self.range {
             S::count(Count::Flush);
             if !wrong!(ProtectDoesntFlush) {

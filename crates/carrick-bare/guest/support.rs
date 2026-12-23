@@ -199,6 +199,7 @@ impl Space {
     pub fn map(&self, at: u64, frame: Frame, rights: Rights) {
         let page = Entry::Page(frame, rights);
         self.entry(user(at)).store(Pte::encode(page), Release);
+        A::publish_entries();
     }
     pub fn unmap(&self, at: u64) {
         self.entry(user(at))
