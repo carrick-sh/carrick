@@ -253,7 +253,9 @@ fn control_code_without_publish() {
 
 #[test]
 fn flush_waits_for_readers() {
-    for (cpus, rounds) in [(2, 1000), (4, 1000)] {
+    // Ten machines and not one with more rounds: without the barrier, most show it within 100 rounds,
+    // but now and then one never does (#4457).
+    for (cpus, rounds) in [(2, 1000), (4, 1000)].repeat(10) {
         let end = run("flush_waits_for_readers", cpus, rounds);
         assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
         assert_eq!(
