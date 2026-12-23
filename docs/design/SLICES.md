@@ -1153,7 +1153,7 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `writes_share_a_send` | it opens the stream only when the kernel sleeps |
 | `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
-| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream. The second one comes while the first one copies |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies |
 | `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
 | `an_open_that_the_host_refuses` | it wants nothing |
