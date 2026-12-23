@@ -1,0 +1,275 @@
+//! Kernel threads on the fake CPU, and how a kernel starts and ends there. The kernel is the test's own.
+use carrick_arch::*;
+use carrick_ladder::{
+    alone::{alone, stops},
+    fake_cpu::{FakeCpu, Setup},
+};
+use carrick_wire::{BootRecord, PROTOCOL};
+use std::{
+    cell::UnsafeCell,
+    ptr::NonNull,
+    sync::atomic::{
+        AtomicBool, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
+    },
+    thread,
+};
+
+/// The table of slots, with its rings, is most of what the loader puts there.
+const RAM: u64 = 16 << 20;
+const fn setup(cpus: u32) -> Setup {
+    Setup {
+        cpus,
+        ram: RAM,
+        // Only `Fake` has one.
+        drain: |_| unreachable!("this kernel has no errands"),
+    }
+}
+/// The stack at that place, filled as `carrick-mem` fills it.
+///
+/// # Safety
+/// Nobody else asks for the same place, unless its last thread has left it.
+unsafe fn stack(place: usize) -> KernelStack {
+    let at = FakeCpu::stack_at(place).cast::<[u64; KernelStack::LEN / 8]>();
+    // SAFETY: the caller's.
+    unsafe {
+        at.write([KernelStack::UNUSED; KernelStack::LEN / 8]);
+        KernelStack::new(at.cast())
+    }
+}
+
+/// What a CPU keeps while it has a thread: where its own loop was left, and then where the thread was.
+struct Own([UnsafeCell<SavedSp>; 2]);
+// SAFETY: each CPU uses its own.
+unsafe impl Sync for Own {}
+static OWN: [Own; 2] = [const { Own([const { UnsafeCell::new(SavedSp(0)) }; 2]) }; 2];
+fn own() -> &'static Own {
+    &OWN[FakeCpu::cpu().id.0 as usize]
+}
+/// Runs a thread until it comes back, and says where it was left.
+///
+/// # Safety
+/// As [`Arch::switch`].
+unsafe fn run(thread: SavedSp) -> SavedSp {
+    let own = own();
+    // SAFETY: the caller's, and the thread fills in the second before it gives the CPU back.
+    unsafe {
+        FakeCpu::switch(own.0[0].get(), thread);
+        *own.0[1].get()
+    }
+}
+/// Back to the loop of the CPU that this thread has now.
+fn back() {
+    let own = own();
+    // SAFETY: the loop waits in `run`, and nobody else goes there.
+    unsafe { FakeCpu::switch(own.0[1].get(), *own.0[0].get()) }
+}
+
+/// Threads go from CPU to CPU, and each finds its own things there, on the CPU that switched to it.
+#[test]
+fn two_cpus_switch_threads() {
+    const THREADS: usize = 5;
+    const SWITCHES: usize = if cfg!(miri) { 50 } else { 5_000 };
+    /// Where each thread was left, or 0 if a CPU has it.
+    static LEFT: [AtomicUsize; THREADS] = [const { AtomicUsize::new(0) }; THREADS];
+    /// Which CPUs each has been on, a bit for each.
+    static BEEN_ON: [AtomicUsize; THREADS] = [const { AtomicUsize::new(0) }; THREADS];
+    static SWITCHED: AtomicUsize = AtomicUsize::new(0);
+    static CAME_FROM: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    extern "C" fn lives(id: usize) -> ! {
+        let mut mine = id;
+        loop {
+            let cpu = FakeCpu::cpu().id.0 as usize;
+            assert_eq!(
+                CAME_FROM[cpu].swap(0, SeqCst),
+                id + 1,
+                "a thread has another CPU than the one that switched to it"
+            );
+            BEEN_ON[id].fetch_or(1 << cpu, SeqCst);
+            mine += THREADS;
+            back();
+            assert_eq!(mine % THREADS, id, "a thread has another one's things")
+        }
+    }
+    fn main(_: &'static BootRecord, cpu: CpuId) -> ! {
+        if cpu == CpuId(0) {
+            for (id, left) in LEFT.iter().enumerate() {
+                // SAFETY: each place is asked for once.
+                let saved = FakeCpu::prepare_stack(&mut unsafe { stack(id) }, lives, id);
+                left.store(saved.0, Release)
+            }
+        }
+        let mut next = cpu.0 as usize;
+        loop {
+            let everywhere = BEEN_ON.iter().all(|cpus| cpus.load(SeqCst) == 0b11);
+            if everywhere && SWITCHED.load(SeqCst) >= SWITCHES {
+                FakeCpu::halt(HaltCode::DONE)
+            }
+            next = (next + 1) % THREADS;
+            let saved = LEFT[next].swap(0, Acquire);
+            if saved == 0 {
+                thread::yield_now();
+                continue;
+            }
+            CAME_FROM[cpu.0 as usize].store(next + 1, SeqCst);
+            // SAFETY: the swap gave it to us alone.
+            let saved = unsafe { run(SavedSp(saved)) };
+            assert_eq!(FakeCpu::cpu().id, cpu, "the loop is on another CPU");
+            SWITCHED.fetch_add(1, SeqCst);
+            // Nobody is on its stack any more.
+            LEFT[next].store(saved.0, Release)
+        }
+    }
+    alone("two_cpus_switch_threads", || {
+        assert_eq!(FakeCpu::boot(setup(2), main).0, HaltCode::DONE)
+    })
+}
+
+/// And many more times, for the host thread's stack isn't used up by it.
+#[test]
+fn a_stack_lives_twice() {
+    const LIVES: usize = if cfg!(miri) { 5 } else { 10_000 };
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn once(life: usize) -> ! {
+        STEPS.store(2 * life, Relaxed);
+        back();
+        assert_eq!(STEPS.load(Relaxed), 2 * life);
+        STEPS.store(2 * life + 1, Relaxed);
+        back();
+        unreachable!("somebody came back from the dead")
+    }
+    fn main(_: &'static BootRecord, _: CpuId) -> ! {
+        for life in 1..=LIVES {
+            // SAFETY: whoever had it has left for good.
+            let mut stack = unsafe { stack(3) };
+            let new = FakeCpu::prepare_stack(&mut stack, once, life);
+            // SAFETY: nobody else knows these threads.
+            let left = unsafe { run(new) };
+            assert_eq!(STEPS.load(Relaxed), 2 * life);
+            // SAFETY: as above.
+            unsafe { run(left) };
+            assert_eq!(STEPS.load(Relaxed), 2 * life + 1);
+            let end = stack.lowest().cast::<[u64; KernelStack::LEN / 8]>();
+            // SAFETY: nobody is on it.
+            let unused = unsafe { end.as_ref() }
+                .iter()
+                .all(|word| *word == KernelStack::UNUSED);
+            assert!(unused, "a host thread uses the stack's own memory");
+        }
+        FakeCpu::halt(HaltCode(4))
+    }
+    alone("a_stack_lives_twice", || {
+        assert_eq!(FakeCpu::boot(setup(1), main).0, HaltCode(4))
+    })
+}
+
+/// What a kernel finds in RAM when it starts is what the loader puts there for a real one.
+#[test]
+fn a_kernel_starts_as_on_a_real_cpu() {
+    static STARTED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    fn main(record: &'static BootRecord, cpu: CpuId) -> ! {
+        assert_eq!(FakeCpu::cpu().id, cpu);
+        let slots = FakeCpu::window(Frame(record.slots / PAGE as u64)).cast::<u8>();
+        assert!(
+            NonNull::from(record).cast::<u8>() < slots,
+            "not in the loader's order"
+        );
+        STARTED[cpu.0 as usize].fetch_add(1, SeqCst);
+        while STARTED.iter().any(|cpu| cpu.load(SeqCst) == 0) {
+            thread::yield_now()
+        }
+        FakeCpu::halt(HaltCode(5))
+    }
+    alone("a_kernel_starts_as_on_a_real_cpu", || {
+        let (code, record) = FakeCpu::boot(setup(2), main);
+        assert_eq!(code, HaltCode(5));
+        assert_eq!(STARTED.each_ref().map(|cpu| cpu.load(SeqCst)), [1, 1]);
+        assert_eq!((record.protocol, record.cpus), (PROTOCOL, 2));
+        assert_eq!(record.ram_len, RAM);
+        assert_eq!(record.counter_hz, 1_000_000_000);
+        let places = [
+            record.ram_base,
+            record.crash,
+            record.slots,
+            record.trace,
+            record.free_base,
+        ];
+        assert!(places.is_sorted(), "{places:x?}");
+    })
+}
+
+// ---- what a real CPU would run into nonsense with -------------------------------------------------
+
+extern "C" fn comes_back_once(_: usize) -> ! {
+    back();
+    back();
+    unreachable!("nobody goes on with it")
+}
+#[test]
+fn a_place_on_a_stack_is_good_for_one_return() {
+    fn main(_: &'static BootRecord, _: CpuId) -> ! {
+        // SAFETY: nobody else asks for it.
+        let new = FakeCpu::prepare_stack(&mut unsafe { stack(0) }, comes_back_once, 0);
+        // SAFETY: none for the last one. That's the mistake.
+        unsafe {
+            let left = run(new);
+            run(left);
+            run(left);
+        }
+        unreachable!("it went on from where it was before")
+    }
+    let why = "a CPU switches to where a thread was before";
+    stops("a_place_on_a_stack_is_good_for_one_return", why, || {
+        FakeCpu::boot(setup(1), main);
+    })
+}
+/// CPU 0 has a thread for ever, and CPU 1 does `wrong` with its stack.
+fn beside_a_thread(wrong: impl FnOnce(SavedSp)) -> ! {
+    static WHERE: AtomicUsize = AtomicUsize::new(0);
+    static RUNS: AtomicBool = AtomicBool::new(false);
+    extern "C" fn stays(_: usize) -> ! {
+        RUNS.store(true, SeqCst);
+        loop {
+            thread::yield_now()
+        }
+    }
+    if FakeCpu::cpu().id == CpuId(0) {
+        // SAFETY: nobody else asks for it.
+        let new = FakeCpu::prepare_stack(&mut unsafe { stack(0) }, stays, 0);
+        WHERE.store(new.0, SeqCst);
+        // SAFETY: nobody else should.
+        unsafe { run(new) };
+    }
+    while !RUNS.load(SeqCst) {
+        thread::yield_now()
+    }
+    wrong(SavedSp(WHERE.load(SeqCst)));
+    unreachable!("two threads are on one stack")
+}
+#[test]
+fn a_stack_has_one_cpu() {
+    fn main(_: &'static BootRecord, _: CpuId) -> ! {
+        beside_a_thread(|its| {
+            // SAFETY: none. That's the mistake.
+            unsafe { run(its) };
+        })
+    }
+    let why = "a CPU switches to a stack that another one is on";
+    stops("a_stack_has_one_cpu", why, || {
+        FakeCpu::boot(setup(2), main);
+    })
+}
+#[test]
+fn a_stack_has_one_thread() {
+    fn main(_: &'static BootRecord, _: CpuId) -> ! {
+        beside_a_thread(|_| {
+            // SAFETY: none. That's the mistake.
+            FakeCpu::prepare_stack(&mut unsafe { stack(0) }, comes_back_once, 0);
+        })
+    }
+    let why = "somebody is still on the stack that a new thread gets";
+    stops("a_stack_has_one_thread", why, || {
+        FakeCpu::boot(setup(2), main);
+    })
+}

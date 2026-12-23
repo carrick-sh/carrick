@@ -4,7 +4,7 @@
 //! [`alone`](crate::alone::alone). What belongs to a CPU is in the machine's record of that CPU, or in
 //! [`Fake`]'s. A host thread knows only which CPU it has now.
 //!
-//! [`Fake::run`] starts a machine with one thread for each CPU.
+//! [`Fake::run`] starts a machine with one thread for each CPU, and [`FakeCpu::boot`] one with a kernel.
 mod memory;
 mod programs;
 mod threads;
@@ -33,7 +33,7 @@ pub struct Setup {
     pub cpus: u32,
     /// In whole blocks of 2 MiB.
     pub ram: u64,
-    /// What a CPU does at a drain point.
+    /// What a CPU of [`Fake`] does at a drain point. A kernel has its own.
     pub drain: Errands,
 }
 
@@ -46,8 +46,9 @@ pub struct Machine {
     power: Mutex<Power>,
     /// Somebody has set an alarm.
     clock: Condvar,
-    /// A CPU has finished.
+    /// A CPU has finished, or halted.
     finished: Condvar,
+    threads: threads::Threads,
 }
 struct One {
     head: CpuHead,
@@ -59,6 +60,8 @@ struct Power {
     alarms: [Option<Ticks>; MAX_CPUS],
     /// How many have done what [`Fake::run`] gave them.
     finished: usize,
+    /// What the first one that halted said.
+    halted: Option<HaltCode>,
 }
 
 static MACHINE: OnceLock<Machine> = OnceLock::new();
@@ -93,9 +96,11 @@ impl Machine {
                 idle: [false; MAX_CPUS],
                 alarms: [None; MAX_CPUS],
                 finished: 0,
+                halted: None,
             }),
             clock: Condvar::new(),
             finished: Condvar::new(),
+            threads: threads::Threads::default(),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
