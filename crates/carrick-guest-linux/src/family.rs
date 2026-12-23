@@ -90,19 +90,20 @@ enum Person<S: Sys> {
 }
 /// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
 const AT_ONCE: usize = 16;
-/// The highest number, and so also how many there are: proc_sys_kernel(5), `pid_max`.
-const NUMBERS: u32 = 32_767;
+/// The highest number: proc_sys_kernel(5), `pid_max`.
+const HIGHEST: u32 = 4_194_303;
+/// The one that comes after it, as on real Linux (#4694). So the numbers below are given out only once.
+const AND_THEN: u32 = 300;
 
 impl<S: Sys> Known<S> {
     /// The next one that is free. `None` if all are taken.
     fn takes_a_number(&mut self, place: Vacant<Pid, Person<S>, S>) -> Option<Pid> {
         let mut next = self.last;
-        for _ in 0..NUMBERS {
-            // The first process has 1 for as long as anybody can fork.
+        for _ in 0..HIGHEST {
             let after = next.get().saturating_add(1);
-            let after = if after > NUMBERS { 2 } else { after };
+            let after = if after > HIGHEST { AND_THEN } else { after };
             next = must(Pid::new(after), "a number is from 2 to the highest");
-            if self.people.get(&next).is_none() {
+            if self.people.get(&next).is_none() || wrong!(TwoHaveOneNumber) {
                 self.people.insert(place, next, Person::Comes);
                 self.last = next;
                 return Some(next);
@@ -241,7 +242,9 @@ impl<S: Sys> Member<S> {
         match self.all.member(at, self.family.clone(), pid) {
             Ok(member) => Ok(Unborn { member, place }),
             Err(why) => {
-                self.forgets(at, pid);
+                if !wrong!(NoMemoryKeepsTheNumber) {
+                    self.forgets(at, pid)
+                }
                 Err(why.into())
             }
         }
@@ -383,3 +386,6 @@ impl<S: Sys> State for Children<S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

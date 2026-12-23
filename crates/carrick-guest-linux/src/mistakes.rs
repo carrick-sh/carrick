@@ -60,6 +60,12 @@ carrick_wire::mistakes! {
     /// A parent ends before its child, and nobody ever waits for that one. Process 1 should.
     OrphansAreNobodys => ["carrick-ladder programs_that_only_need_children"
         says "subshell: not as on Linux"];
+    /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
+    NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
+        says "a child that never was has a number"];
+    /// After the highest number they begin again, and nobody looks whether a number is still taken.
+    TwoHaveOneNumber => ["carrick-guest-linux family::tests::after_the_highest_number"
+        says "the next ones that are free"];
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
         says "what two processes hear"];
