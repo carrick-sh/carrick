@@ -10,8 +10,11 @@ carrick_wire::mistakes! {
     ParksOnItsOwnStack => ["carrick-ladder two_threads_pass_a_token"
         says "a thread parks while it stands on its stack"];
     /// A thread that ends keeps its stack.
-    StackNotGivenBack => ["carrick-ladder nothing_is_left_after_a_program"
-        says "kernel stacks never came back"];
+    StackNotGivenBack => [
+        "carrick-ladder nothing_is_left_after_a_program"
+            says "kernel stacks never came back",
+        "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "kernel stacks never came back"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
@@ -96,6 +99,8 @@ carrick_wire::mistakes! {
         "carrick-ladder nobody_leaves_idle_during_the_check"
             says "a CPU goes on while another one looks at everything",
         "carrick-ladder a_late_nudge_waits_for_the_check"
+            says "a CPU goes on while another one looks at everything",
+        "carrick-ladder a_cpu_that_wakes_waits_for_the_one_that_looks"
             says "a CPU goes on while another one looks at everything"];
     /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
