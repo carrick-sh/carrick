@@ -18,7 +18,7 @@ use std::{
     ptr::{NonNull, null},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -52,6 +52,10 @@ const FEATURES: u32 = 0x4000_0001;
 const STEAL_TIME: u32 = 1 << 5;
 const PV_TLB_FLUSH: u32 = 1 << 9;
 
+/// EXPERIMENT (#4498): the guest leaves a parked CPU to KVM, and interrupts it all the same.
+pub static BOTH: AtomicBool = AtomicBool::new(false);
+/// EXPERIMENT (#4498): the guest has to interrupt every CPU, as if KVM couldn't flush a parked one.
+pub static NO_PARKED: AtomicBool = AtomicBool::new(false);
 /// Knowing who is parked helps only if KVM also does the flush.
 fn supports_parked_flush(features_eax: u32) -> bool {
     let both = STEAL_TIME | PV_TLB_FLUSH;
@@ -107,7 +111,8 @@ impl Backend for Kvm {
             })
         };
         let model = CpuModel::new(get, khz).map_err(|Lacks(what)| CreateError::Lacks(what))?;
-        let flushes = get(FEATURES, 0).is_some_and(|l| supports_parked_flush(l.eax));
+        let flushes = get(FEATURES, 0).is_some_and(|l| supports_parked_flush(l.eax))
+            && !NO_PARKED.load(Relaxed);
         let features = if flushes {
             STEAL_TIME | PV_TLB_FLUSH
         } else {
@@ -123,7 +128,16 @@ impl Backend for Kvm {
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
-            platform: [if flushes { x86::FLUSHES_PARKED } else { 0 }, 0, 0, 0],
+            platform: [
+                if flushes {
+                    x86::FLUSHES_PARKED | u64::from(BOTH.load(Relaxed)) << 1
+                } else {
+                    0
+                },
+                0,
+                0,
+                0,
+            ],
         };
         let kicks = (0..cfg.cpus.get()).map(|_| Kick::new(own.kick_signal));
         let kvm = Kvm {

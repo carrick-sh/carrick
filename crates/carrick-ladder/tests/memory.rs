@@ -170,3 +170,127 @@ fn code_runs_whichever_way_it_comes() {
 fn code_runs_once_it_may() {
     passes("code_runs_once_it_may", 5_000);
 }
+
+/// EXPERIMENT (#4498), not for landing. The same rounds in four ways, in turns, on one host.
+/// `ONLY` picks one of them by its number.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "an experiment"]
+fn how_often_a_right_stays() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicI32, Ordering::Relaxed},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    const WAYS: [&str; 4] = [
+        "a parked CPU is left to KVM",
+        "the same, and no thread moves to another core",
+        "every CPU is interrupted, and KVM isn't asked",
+        "KVM is asked, and every CPU is interrupted as well",
+    ];
+    let number =
+        |name: &str| -> Option<u64> { std::env::var(name).ok().and_then(|n| n.parse().ok()) };
+    let seconds = number("SECONDS_LONG").unwrap_or(60);
+    let at_once = number("AT_ONCE").unwrap_or(4);
+    let only = number("ONLY").map(|n| n as usize);
+    let cores = thread::available_parallelism().expect("a number").get();
+    let model = fs::read_to_string("/proc/cpuinfo").expect("a file");
+    let model = model.lines().find(|l| l.starts_with("model name"));
+    let model = model.expect("a name").to_owned();
+    println!("{model}, {cores} cores");
+    LazyLock::force(&KERNEL);
+    let began = Instant::now();
+    let mut all = [[0u64; 18]; 4];
+    let mut machine = 0;
+    while began.elapsed() < Duration::from_secs(seconds) {
+        for way in (0..4).filter(|way| only.is_none_or(|only| only == *way)) {
+            carrick_kvm::NO_PARKED.store(way == 2, Relaxed);
+            carrick_kvm::BOTH.store(way == 3, Relaxed);
+            machine += at_once;
+            let (machine, model) = (machine, &model);
+            let ends: Vec<End> = thread::scope(|s| {
+                let start = |n: u64| {
+                    let threads = Arc::new([0, 0].map(AtomicI32::new));
+                    let model = model.clone();
+                    let prepare = move |id: carrick_machine::CpuId| {
+                        let me = id.0 as usize;
+                        if way == 1 {
+                            let core = (n as usize * 2 + me) % cores;
+                            // SAFETY: a plain set of bits, for this thread.
+                            unsafe {
+                                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                                libc::CPU_SET(core, &mut set);
+                                libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
+                            }
+                        }
+                        // SAFETY: asks for a number.
+                        threads[me].store(unsafe { libc::gettid() }, Relaxed);
+                        let (threads, model) = (threads.clone(), model.clone());
+                        carrick_bare::ON_RING.set(Some(Box::new(move || {
+                            let on = threads.each_ref().map(|t| {
+                                let stat = format!("/proc/self/task/{}/stat", t.load(Relaxed));
+                                let stat = fs::read_to_string(stat).expect("it runs");
+                                // `proc_pid_stat(5)`: (39) processor. The name may hold spaces.
+                                let after = stat.rsplit(')').next().expect("a name");
+                                after.split_whitespace().nth(36).expect("a number").to_owned()
+                            });
+                            let at = began.elapsed().as_millis();
+                            println!(
+                                "STILL THERE at {at} ms, machine {}, {}: CPU 1 found it on core {}, and CPU 0 is on core {}; {model}",
+                                machine + n, WAYS[way], on[1], on[0]
+                            )
+                        })));
+                    };
+                    s.spawn(move || {
+                        let test = "a_right_goes_everywhere";
+                        carrick_bare::run_with::<Machine>(
+                            &KERNEL, OPTIONS, test, 2, 20_000, prepare,
+                        )
+                    })
+                };
+                let all: Vec<_> = (0..at_once).map(start).collect();
+                all.into_iter().map(|t| t.join().expect("it ran")).collect()
+            });
+            for (n, end) in ends.iter().enumerate() {
+                let mine = &mut all[way];
+                mine[16] += 1;
+                if end.halt != HaltCode::DONE {
+                    mine[17] += 1;
+                    println!("FAILED, {}: {end}", WAYS[way]);
+                }
+                for (word, (sum, new)) in mine.iter_mut().zip(end.out).enumerate() {
+                    *sum = if matches!(word, 6 | 10) {
+                        new.max(*sum)
+                    } else {
+                        *sum + new
+                    };
+                }
+                if end.out[3..6] != [0; 3] {
+                    println!(
+                        "machine {}, {}: {}",
+                        machine + n as u64,
+                        WAYS[way],
+                        words(&end.out)
+                    );
+                }
+            }
+        }
+    }
+    for (way, sums) in WAYS.iter().zip(all) {
+        println!(
+            "RESULT {way}: {} machines, {} failed; {}",
+            sums[16],
+            sums[17],
+            words(&sums)
+        );
+    }
+    fn words(o: &[u64]) -> String {
+        format!(
+            "flushes: {} answered, {} parked at once, {} parked while we waited; the right stayed after {}, {}, {} of them; on the second try in {}; after leaving the guest in {}; at most {} ticks before leaving, {} in all (it stops looking at 1,000,000,000); after a fresh table in {}",
+            o[0], o[1], o[2], o[3], o[4], o[5], o[8], o[9], o[10], o[6], o[7]
+        )
+    }
+}

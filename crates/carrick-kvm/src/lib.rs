@@ -13,7 +13,7 @@ mod kick;
 mod vm;
 
 pub use cpu::KvmCpu;
-pub use vm::{Kvm, KvmOptions};
+pub use vm::{BOTH, Kvm, KvmOptions, NO_PARKED};
 
 /// Three calls that `kvm-ioctls` 0.25.1 doesn't offer on x86-64, or not on this kind of descriptor:
 /// - `GET_TSC_KHZ` (`0xaea3`): `kvm-ioctls` 0.25.1 `src/kvm_ioctls.rs:226`

@@ -38,8 +38,11 @@ impl Active {
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Whether the hypervisor says which CPUs it has parked, and drops their translations when asked.
 static HOST_HELPS: AtomicBool = AtomicBool::new(false);
+/// EXPERIMENT (#4498): a parked CPU is left to the host, and interrupted all the same.
+static BOTH: AtomicBool = AtomicBool::new(false);
 pub(super) fn init(record: &BootRecord) {
     CPU_COUNT.store(record.cpus as usize, Relaxed);
+    BOTH.store(record.platform[0] & 2 != 0, Relaxed);
     if record.platform[0] & FLUSHES_PARKED != 0 {
         let steal = &raw const here().steal as u64 - DIRECT;
         super::write_msr(StealTime::REGISTER, steal | 1);
@@ -143,7 +146,7 @@ impl FlushOps for HardwareOps {
     }
     #[inline(always)]
     fn flush_if_parked(&self, cpu: usize) -> Result<bool, Infallible> {
-        Ok(left_to_host(&CPUS[cpu]))
+        Ok(left_to_host(&CPUS[cpu]) && !BOTH.load(Relaxed))
     }
     #[inline(always)]
     fn send_flush_ipi(&self, mask: u64) -> Result<(), Infallible> {
@@ -237,8 +240,32 @@ fn drop_here(range: VaRange) {
         load_table(here().active.active.load(Relaxed));
     }
 }
+/// EXPERIMENT (#4498). Which way the last flush reached the second CPU, and how often each way was taken.
+/// 1: it was interrupted, and answered. 2: it was parked at once, and left to the host. 3: it was
+/// interrupted, and left to the host while we waited.
+pub static WAY: AtomicU64 = AtomicU64::new(0);
+pub static WAYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+impl Flushing {
+    fn note(asked: u64, number: u64) {
+        let answered = CPUS[1].active.seen.load(SeqCst) >= number;
+        let way = match (asked, answered) {
+            (0, _) => 2,
+            (_, true) => 1,
+            (_, false) => 3,
+        };
+        WAY.store(way, SeqCst);
+        WAYS[way as usize].fetch_add(1, SeqCst);
+    }
+}
 impl Flush for Flushing {
     fn wait(self) {
+        let (asked, number) = (self.asked, self.number);
+        self.wait_for_all();
+        Self::note(asked, number)
+    }
+}
+impl Flushing {
+    fn wait_for_all(self) {
         if wrong!(FlushReturnsEarly) {
             return;
         }

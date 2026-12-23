@@ -19,7 +19,7 @@ use core::{
 use interrupts::{mask, unmask};
 use segments::{TaskState, USER_CODE, USER_DATA};
 use spaces::Active;
-pub use spaces::{Flushing, Root};
+pub use spaces::{Flushing, Root, WAY, WAYS};
 
 /// This CPU, as [`Arch`] sees it.
 pub struct X86;

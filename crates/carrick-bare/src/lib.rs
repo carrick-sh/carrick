@@ -24,14 +24,14 @@ pub struct Shared {
     /// How often to repeat it. Each test's rule says what counts as once.
     pub rounds: AtomicU32,
     /// What it wants to report.
-    pub out: [AtomicU64; 8],
+    pub out: [AtomicU64; 16],
     /// How many rounds each CPU completed, indexed by `CpuId`.
     pub done: [AtomicU32; MAX_CPUS],
     /// Why it failed, if it halts with anything else.
     pub words_len: AtomicU32,
     pub words: [AtomicU8; 500],
 }
-const _: () = assert!(size_of::<Shared>() == 8 + 64 + 4 * MAX_CPUS + 4 + 500);
+const _: () = assert!(size_of::<Shared>() == 8 + 128 + 4 * MAX_CPUS + 4 + 500);
 // SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
 impl Shared {

@@ -65,7 +65,7 @@ pub struct End {
     /// What each CPU whose kernel gave up says about it.
     pub crashes: Vec<Crash>,
     /// What the test reports, each in its own way.
-    pub out: [u64; 8],
+    pub out: [u64; 16],
     pub rings: u64,
     /// How many times the host refused to enter a guest and the backend entered again.
     pub entry_refusals: u64,
@@ -626,8 +626,13 @@ fn panic_message(err: Box<dyn Any + Send>) -> String {
 }
 
 struct Rings(AtomicU64);
+thread_local! {
+    /// EXPERIMENT (#4498): called when this thread's CPU rings.
+    pub static ON_RING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
 impl Bell for Rings {
     fn ring(&self, _: CpuId) {
+        ON_RING.with_borrow(|f| f.iter().for_each(|f| f()));
         self.0.fetch_add(1, Relaxed);
     }
 }

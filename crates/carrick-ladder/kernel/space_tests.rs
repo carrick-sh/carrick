@@ -4,6 +4,7 @@ use crate::{
     start::Cx,
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
+use carrick_cpu_x86::{WAY, WAYS, X86};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
     AccessError, MapError, Mapped, NewMapping, Ref, Space as AnySpace, Transfer, UserRange,
@@ -174,6 +175,9 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
         cx.round_done();
     }
     everybody_sees(cx);
+    for (out, way) in cx.shared.out.iter().zip(&WAYS[1..]) {
+        out.store(way.load(SeqCst), Relaxed);
+    }
     STEP.store(u32::MAX, SeqCst);
 }
 fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) {
@@ -213,14 +217,39 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
                 "a CPU refused what is allowed, in round {}",
                 step / 4
             ),
-            GONE => assert!(!wrote, "a right was still there, in round {}", step / 4),
+            GONE if wrote && told != step => {
+                // EXPERIMENT (#4498). The first CPU waits for us, so nothing changes meanwhile.
+                let out = &cx.shared.out;
+                let start = X86::now().0;
+                const LOOK: u64 = 5_000_000;
+                out[2 + WAY.load(SeqCst) as usize].fetch_add(1, Relaxed);
+                let mut there = |cx: &mut Cx| put(cx, space, at, &mut [1; 8]).is_ok();
+                // Some ten million ticks at first, without any reason to leave the guest.
+                let mut again = 0;
+                while X86::now().0 - start < LOOK && there(cx) {
+                    again += 1
+                }
+                out[8].fetch_add(u64::from(again > 0), Relaxed);
+                out[10].fetch_max(X86::now().0 - start, Relaxed);
+                static FOUND: AtomicU32 = AtomicU32::new(0);
+                if FOUND.fetch_add(1, Relaxed) < 20 {
+                    // The host says where both CPUs are.
+                    X86::doorbell();
+                    out[9].fetch_add(u64::from(there(cx)), Relaxed);
+                    while X86::now().0 - start < 1_000_000_000 && there(cx) {}
+                }
+                out[6].fetch_max(X86::now().0 - start, Relaxed);
+                // SAFETY: it's the space that this CPU has already.
+                unsafe { space.activate() };
+                out[7].fetch_add(u64::from(there(cx)), Relaxed);
+            }
+            GONE => {}
             _ => continue,
         }
         if told != step {
             told = step;
             SEEN.fetch_add(1, SeqCst);
         }
-        cx.shared.out[2].store(u64::from(step / 4), Relaxed);
     }
     for _ in 0..cx.rounds() {
         cx.round_done()

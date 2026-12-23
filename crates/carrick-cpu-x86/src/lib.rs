@@ -21,7 +21,7 @@ mod regs;
 mod trap;
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-pub use cpu::{Flushing, Root, X86};
+pub use cpu::{Flushing, Root, WAY, WAYS, X86};
 pub use note::note;
 pub use pte::Pte;
 pub use regs::{Extra, Regs, StReg, XSave};
