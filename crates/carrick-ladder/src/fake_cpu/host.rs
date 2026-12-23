@@ -9,7 +9,8 @@ use super::{FakeCpu, Machine, Power, Setup, here, machine, threads};
 use carrick_arch::*;
 use carrick_machine::counts;
 use carrick_wire::{
-    BootRecord, Command, Count, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
+    BootRecord, Command, Count, CpuRings, HostError, Reply, Request, Slot, SlotId, SlotTable, Span,
+    bytes_of,
 };
 use std::{
     collections::VecDeque,
@@ -121,6 +122,12 @@ impl Host {
         let count = len as u64;
         self.answer(asked, Reply { count, error: None });
         true
+    }
+    /// Nobody will ever answer the kernel's question for a command, and it hears that.
+    pub fn drop_the_question(&mut self) {
+        let asked = self.take(|request| matches!(request, Request::NextCommand { .. }));
+        let error = Some(HostError::Unanswered);
+        self.answer(asked.expect("it hasn't asked"), Reply { count: 0, error })
     }
     pub fn bytes(&self, from: Span) -> Vec<u8> {
         let from = self.machine.ram.bytes(from.at, from.len.into());

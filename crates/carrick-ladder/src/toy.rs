@@ -63,6 +63,7 @@ pub enum Refusal {
     BadAddress = u64::MAX - 1,
     NoOutput = u64::MAX - 2,
     NoMemory = u64::MAX - 3,
+    /// The program never started, or it didn't end by itself. So there is no exit code.
     NoStart = u64::MAX - 4,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
@@ -281,6 +282,9 @@ impl<S: Sys> ToyThread<S> {
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
         let child = self.start_beside(cx, program)?;
         let end = child.closed(&mut cx.at, &cx.me, Until::default())?;
+        if end.how != How::Exited {
+            return Err(Refusal::NoStart.into());
+        }
         Ok(end.code.into())
     }
     fn start_beside(

@@ -1123,7 +1123,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
 | `an_open_that_the_host_refuses` | it wants nothing |
 | `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
-| `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
+| `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel`, `a_question_for_a_command_that_is_dropped_stops_the_kernel` | it breaks the rules |
 | `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. T6's reviewer wrote the first one |
 | `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
 
@@ -1180,6 +1180,7 @@ A job is an object, not a thread. Every step is a grant:
 | `two_programs_that_end_at_once_are_both_reported` | `SecondReportIsLost` |
 | `the_same_offer_twice_is_one_stream` | `SameOfferOpensTwice` |
 | `a_child_that_keeps_stdout_doesnt_hold_the_report` | `WaitsForTheLastEnd` |
+| `a_child_that_faults_is_no_success`, for the toy that has started it | – |
 | `a_failed_launch_holds_up_nobody` | `WaitsForTheOpens` |
 | `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
 | `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |

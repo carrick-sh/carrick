@@ -14,7 +14,7 @@ use carrick_ladder::{
         kill, launch, launch_as, only_one_is_at, page, sorted, stop, stop_beside, took, write,
         writers,
     },
-    toy::{PASS, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Top};
@@ -398,6 +398,42 @@ fn the_same_offer_twice_is_one_stream() {
         stop(host)
     })
 }
+/// The toy's `START` answers with the exit code of the child. This one has none, because it made a mistake.
+#[test]
+fn a_child_that_faults_is_no_success() {
+    alone("a_child_that_faults_is_no_success", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        const NOWHERE: u64 = 1 << 40;
+        let own = [
+            write(CODE, 10),
+            Step::Call([START, CHILD, Step::LEN]),
+            // As long as it takes that for a success, it writes one more line and starts another child.
+            Step::Until {
+                back: 2,
+                n: Refusal::NoStart as u64,
+            },
+            LEAVE,
+        ];
+        let child = Step::Load(NOWHERE);
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        launch(
+            &mut host,
+            1,
+            [0, 1, 0],
+            &code(&[&own, &[child][..]].concat()),
+        );
+        // It is over, or it waits for room.
+        let sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+        kill(&mut host, 1);
+        for send in sends {
+            slow.take(&mut host, send)
+        }
+        serve(&mut host, &mut slow);
+        let ended = [(1, News::Loaded), (1, EXITED)];
+        assert_eq!(slow.news, ended, "it takes a child's fault for a success");
+        stop(host)
+    })
+}
 /// The host hears that the program is over when it has the program's bytes. Its child may still write more.
 #[test]
 fn a_child_that_keeps_stdout_doesnt_hold_the_report() {
@@ -720,10 +756,13 @@ where
 }
 /// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
 /// Each time a kill frees all the memory again.
+///
+/// One CPU, or the control thread would give memory back while the program loads, and nobody could say where that
+/// fails.
 #[test]
 fn no_memory_for_a_launch_is_reported() {
     alone("no_memory_for_a_launch_is_reported", || {
-        let mut host = boot_with(2, LITTLE, |record, cpu| {
+        let mut host = boot_with(1, LITTLE, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Hoarder(Toy::new(|| ())))?;
                 kinds.add(at, Toy::new(|| ()))

@@ -333,7 +333,8 @@ impl<S: Sys> HostPort<S> {
                 Channel::answered(&channel, at, half, slot, reply)
             }
             InFlight::Command => {
-                check(reply.error.is_none(), "the host has no more commands");
+                let why = "SLOT: the host dropped the question for a command";
+                check(reply.error.is_none(), why);
                 let commands = &self.requests.commands;
                 commands.with(at, |it, _| *it = Commands::Come(slot, reply.count))
             }
