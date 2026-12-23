@@ -131,11 +131,8 @@ impl<S: Sys> Console<S> {
         self.out.enrol(at, me, |c: &Self| &c.sending, Want::ToSend);
     }
     /// Every CPU is idle. Has anybody forgotten us?
-    fn audit(&self, idle: &mut AllIdle<'_, S>, out: &mut StallReport) -> Result<(), Finding> {
-        match self.out.check(&mut idle.at(), &self.sending, out) {
-            Waits::No | Waits::Rightly => Ok(()),
-            Waits::Overlooked => Err(Finding("a console that nobody told")),
-        }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        idle.look(&self.out, &self.sending)
     }
     /// The reply came. Room is back, which grants a writer, and so is the slot.
     fn sent(&self, at: &mut At<'_, Drain>, slot: OwnedSlot, reply: Reply) {
@@ -237,7 +234,7 @@ fn trace_1_builds_in_full() {
     let _: fn(&Console<Fake>, &mut At<'_, Drain>, OwnedSlot, Reply) = Console::<Fake>::sent;
     let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
     let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new(|| {}));
-    let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>, &mut StallReport) -> _ = Console::audit;
+    let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>) -> _ = Console::audit;
     let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
     let _: fn(&mut WriteEnd<Fake>, &mut At<'_, Drain>) = WriteEnd::last;
     let _: fn(&mut At<'_, Drain>) = set_alarm::<Fake>;

@@ -114,6 +114,26 @@ fn a_time_on_another_cpus_clock() {
         "{crash:?}"
     );
 }
+#[test]
+fn nobody_leaves_idle_during_the_check() {
+    let end = passes("nobody_leaves_idle_during_the_check", 500);
+    println!(
+        "both alarms rang during the check {} times of 500",
+        end.out[1]
+    );
+}
+#[test]
+fn the_idle_check_names_a_lost_wake() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_names_a_lost_wake", 2);
+    let says = "a thread sleeps that should have gone on: thread 1 waits for what nobody tells it of (()), which is there";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_counts_every_object() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_counts_every_object", 2);
+    let says = "objects wait that nobody looks after: 1 wait, and 0 were found";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

@@ -23,7 +23,7 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     fn ask(&self, at: &mut At<'_, Top>, what: Ask);
     /// How good a victim it is when memory runs out. 0 is the last to go.
     fn oom_weight(&self) -> u8;
-    /// Checks the personality's own laws while every CPU is idle.
+    /// Checks the process's own laws while every CPU is idle.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
 }
@@ -35,6 +35,9 @@ pub trait Personality<S: Sys>: Send + Sync {
     -> Result<Roles<S>, StartError>;
     /// Runs on the new process's first thread, which then enters user mode.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
+    /// Checks whatever isn't one process's alone, while every CPU is idle. That goes for every object that waits:
+    /// see [`AllIdle::look`].
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
 
 /// The personalities in one kernel file.
@@ -49,6 +52,9 @@ impl<S: Sys> Kinds<S> {
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         self.kinds.iter().find(|kind| kind.name() == name).copied()
+    }
+    pub(crate) fn each(&self) -> impl Iterator<Item = &'static dyn Personality<S>> {
+        self.kinds.iter().copied()
     }
     /// Keeps it for ever.
     pub fn add<P: Personality<S> + 'static>(

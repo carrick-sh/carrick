@@ -60,6 +60,9 @@ impl<S: Sys> Process<S> {
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
         self.members.with(at, |members, at| members.end(at, end))
     }
+    pub(crate) fn role(&self) -> &dyn ProcessRole<S> {
+        &*self.role
+    }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
         must(space, "a process whose thread runs has a space")

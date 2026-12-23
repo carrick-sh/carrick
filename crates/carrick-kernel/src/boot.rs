@@ -4,7 +4,8 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, Thread, ThreadId,
+    AllIdle, Begin, Checker, Ground, Kinds, Owners, Process, Program, Requests, Seat, Thread,
+    ThreadId,
     control::control,
     sched::{Desk, Real, RunQueue, start},
 };
@@ -80,7 +81,7 @@ pub fn run_with<A: Arch>(
 pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
     pub(crate) processes: Pool<Process<S>>,
-    threads: Pool<Thread<S>>,
+    pub(crate) threads: Pool<Thread<S>>,
     last: Locked<LastId, ObjectL, S>,
     /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
@@ -98,8 +99,8 @@ impl<A: Arch> Kernel<Real<A>> {
         kinds(&mut all, at)?;
         let kernel = Kernel {
             kinds: all,
-            processes: Pool::new::<Real<A>>(),
-            threads: Pool::new::<Real<A>>(),
+            processes: Pool::listed::<Real<A>, _>(at)?,
+            threads: Pool::listed::<Real<A>, _>(at)?,
             last: Locked::new(LastId(0)),
             seat: Seat::new,
             start: start::<A>,
@@ -152,6 +153,8 @@ struct Home<A: Arch> {
     owners: Owners,
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
+    /// Never written before the first check: zeros will do.
+    checker: Checker,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
@@ -205,7 +208,8 @@ impl<A: Arch> Home<A> {
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
-            Desk::install(desk, ground, &(*home).queue, crash.as_ref())
+            let (queue, checker) = (&(*home).queue, &(*home).checker);
+            Desk::install(desk, ground, queue, checker, crash.as_ref())
         }
     }
 }

@@ -79,4 +79,7 @@ carrick_wire::mistakes! {
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
         says "LEAVE: the last thread left a process that hadn't ended"];
+    /// A CPU that wakes goes on, and doesn't ask whether another one is looking at everything.
+    LeavesDuringTheCheck => ["carrick-ladder nobody_leaves_idle_during_the_check"
+        says "a CPU goes on while another one looks at everything"];
 }
