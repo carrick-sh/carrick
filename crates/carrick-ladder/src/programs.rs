@@ -130,9 +130,15 @@ pub const TOY: &[Spec] = &[
     },
 ];
 
-/// Every committed program (`LINUX` followed by `TOY`).
+/// For Linux too, but what it does is for its arguments to say. So there is no record of it.
+pub const ASKS: Spec = Spec {
+    name: "asks",
+    kind: ProgramKind::Linux,
+};
+
+/// Every committed program.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    LINUX.iter().chain(TOY)
+    LINUX.iter().chain(TOY).chain([&ASKS])
 }
 
 #[derive(Debug)]

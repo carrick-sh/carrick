@@ -256,8 +256,9 @@ impl<P: Platform> Word<P> {
         while let Some(place) = next {
             // SAFETY: as above, and the caller's.
             unsafe {
-                if place.as_ref().look(at, out) == Waits::Overlooked {
-                    all = Waits::Overlooked
+                let here = place.as_ref().look(at, out);
+                if here == Waits::Overlooked || wrong!(TheLastPlaceDecides) {
+                    all = here
                 }
                 next = place.as_ref().also();
             }
@@ -451,8 +452,10 @@ impl<P: Platform> Word<P> {
 
     /// Woken -> Running. Says who won, and the alerts that were due.
     pub(crate) fn disarm(&self) -> (Source, Alerts) {
-        // SAFETY: only this thread changes it.
-        self.places.with(|p| unsafe { *p = None });
+        if !wrong!(OldPlacesStay) {
+            // SAFETY: only this thread changes it.
+            self.places.with(|p| unsafe { *p = None });
+        }
         // Acquire: what the poster of the alerts did before.
         let (Ok(old) | Err(old)) = Self::update(&self.word, order!(Acquire, DisarmRelaxed), |b| {
             check(

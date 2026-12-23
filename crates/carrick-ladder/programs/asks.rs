@@ -1,0 +1,239 @@
+#![no_std]
+#![no_main]
+
+//! Does what its arguments ask for, one after the other, and then ends with 0. So a test can make any call and
+//! any mistake, on real Linux and on carrick. Numbers are hexadecimal.
+//!
+//! | Argument | What it does |
+//! |---|---|
+//! | `call:N,A,B,C` | makes call number N, and writes the answer to standard error, as a decimal number and a newline |
+//! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
+//! | `int80:N` | makes a 32-bit call, on x86-64 |
+//! | `args`, `env` | writes each argument or each string of the environment, and a newline |
+//! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
+//! | `read:X`, `write:X`, `jump:X` | does that with address X |
+//! | `stack:X` | makes X its stack pointer, and pushes something |
+//! | `undefined`, `breakpoint`, `privileged`, and on x86-64 `divide`, `float`, `step`, `gate` | that fault |
+//!
+//! `BUFFER` is the end of the program: right behind it there is a hole.
+
+use core::{arch::asm, ffi::CStr, panic::PanicInfo, slice};
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    exit(99)
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mov rdi, rsp",
+    "call {main}",
+    main = sym main,
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mov x0, sp",
+    "bl {main}",
+    main = sym main,
+);
+
+#[cfg(target_arch = "x86_64")]
+const WRITE: u64 = 1;
+#[cfg(target_arch = "x86_64")]
+const EXIT_GROUP: u64 = 231;
+#[cfg(target_arch = "aarch64")]
+const WRITE: u64 = 64;
+#[cfg(target_arch = "aarch64")]
+const EXIT_GROUP: u64 = 94;
+
+const AT_RANDOM: u64 = 25;
+const PAGE: usize = 4096;
+const LEN: usize = 6 * PAGE;
+#[repr(C, align(4096))]
+struct Buffer([u8; LEN]);
+static mut BUFFER: Buffer = Buffer([0; LEN]);
+
+#[cfg(target_arch = "x86_64")]
+fn call([n, a, b, c]: [u64; 4]) -> u64 {
+    let answer;
+    // SAFETY: whoever asks for a call that changes this program's memory has it coming.
+    unsafe {
+        asm!("syscall", inlateout("rax") n => answer, in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rcx") _, lateout("r11") _)
+    }
+    answer
+}
+#[cfg(target_arch = "aarch64")]
+fn call([n, a, b, c]: [u64; 4]) -> u64 {
+    let answer;
+    // SAFETY: whoever asks for a call that changes this program's memory has it coming.
+    unsafe { asm!("svc #0", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c) }
+    answer
+}
+#[cfg(target_arch = "aarch64")]
+fn svc1([n, a, b, c]: [u64; 4]) -> u64 {
+    let answer;
+    // SAFETY: as above.
+    unsafe { asm!("svc #1", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c) }
+    answer
+}
+
+fn exit(code: u64) -> ! {
+    call([EXIT_GROUP, code, 0, 0]);
+    loop {}
+}
+/// All of it, or the program ends with 1.
+fn write(fd: u64, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let done = call([WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64]);
+        match bytes.get(done as usize..) {
+            Some(rest) if done > 0 => bytes = rest,
+            _ => exit(1),
+        }
+    }
+}
+fn say(answer: u64) {
+    let mut text = [0; 24];
+    let mut at = text.len();
+    let mut put = |byte| {
+        at -= 1;
+        text[at] = byte;
+    };
+    put(b'\n');
+    let negative = (answer as i64) < 0;
+    let mut left = (answer as i64).unsigned_abs();
+    loop {
+        put(b'0' + (left % 10) as u8);
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    if negative {
+        put(b'-')
+    }
+    write(2, &text[at..])
+}
+/// Up to four numbers with commas between them. One that is missing is 0.
+fn numbers(text: &[u8]) -> [u64; 4] {
+    let mut all = [0; 4];
+    let mut which = 0;
+    for byte in text {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b',' if which < 3 => {
+                which += 1;
+                continue;
+            }
+            _ => exit(2),
+        };
+        all[which] = all[which] << 4 | digit as u64;
+    }
+    all
+}
+
+/// Strings, up to a null pointer. Returns what is behind that.
+unsafe fn strings(mut at: *const u64, mut each: impl FnMut(&'static CStr)) -> *const u64 {
+    // SAFETY: that's how a program's first stack is.
+    unsafe {
+        while *at != 0 {
+            each(CStr::from_ptr(*at as *const _));
+            at = at.add(1);
+        }
+        at.add(1)
+    }
+}
+fn line(text: &CStr) {
+    write(1, text.to_bytes());
+    write(1, b"\n")
+}
+
+extern "C" fn main(stack: *const u64) -> ! {
+    let buffer = (&raw mut BUFFER).cast::<u8>();
+    for n in 0..LEN {
+        // SAFETY: inside it, and nobody else is here. Volatile, or the compiler wants a `memset` that we
+        // haven't got.
+        unsafe { buffer.add(n).write_volatile(b'a' + (n % 23) as u8) }
+    }
+    // SAFETY: that's how a program's first stack is. The first word says how many arguments there are.
+    unsafe {
+        let args = stack.add(1);
+        let env = strings(args, |_| ());
+        strings(args.add(1), |arg| ask(arg.to_bytes(), args, env));
+    }
+    exit(0)
+}
+unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
+    let colon = what.iter().position(|&byte| byte == b':');
+    let (word, rest) = match colon {
+        Some(at) => (&what[..at], &what[at + 1..]),
+        None => (what, &[][..]),
+    };
+    let numbers = numbers(rest);
+    let x = numbers[0];
+    // SAFETY: what is asked for here is meant to end the program, except for the first few.
+    unsafe {
+        match word {
+            b"call" => say(call(numbers)),
+            #[cfg(target_arch = "aarch64")]
+            b"svc1" => say(svc1(numbers)),
+            b"args" => _ = strings(args, line),
+            b"env" => _ = strings(env, line),
+            b"random" => {
+                let mut at = strings(env, |_| ());
+                while *at != AT_RANDOM {
+                    at = at.add(2)
+                }
+                write(1, slice::from_raw_parts(*at.add(1) as *const u8, 16))
+            }
+            #[cfg(target_arch = "x86_64")]
+            b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
+            #[cfg(target_arch = "x86_64")]
+            b"write" => asm!("mov byte ptr [{}], 1", in(reg) x),
+            #[cfg(target_arch = "x86_64")]
+            b"jump" => asm!("jmp {}", in(reg) x),
+            #[cfg(target_arch = "x86_64")]
+            b"stack" => asm!("mov rsp, {}", "push rax", "ud2", in(reg) x),
+            #[cfg(target_arch = "x86_64")]
+            b"undefined" => asm!("ud2"),
+            #[cfg(target_arch = "x86_64")]
+            b"breakpoint" => asm!("int3"),
+            #[cfg(target_arch = "x86_64")]
+            b"privileged" => asm!("hlt"),
+            #[cfg(target_arch = "x86_64")]
+            b"divide" => asm!("div ecx", in("ecx") 0, inout("eax") 1 => _, inout("edx") 0 => _),
+            // A division by zero again, on the x87 this time, which only says so if it's asked to.
+            #[cfg(target_arch = "x86_64")]
+            b"float" => {
+                let control: u16 = 0x37b;
+                asm!("fninit", "fldcw [{}]", "fld1", "fldz", "fdivp", "fwait", in(reg) &control)
+            }
+            #[cfg(target_arch = "x86_64")]
+            b"step" => asm!("pushfq", "or dword ptr [rsp], 0x100", "popfq", "nop", "nop"),
+            #[cfg(target_arch = "x86_64")]
+            b"int80" => asm!("int 0x80", inout("eax") x as u32 => _),
+            #[cfg(target_arch = "x86_64")]
+            b"gate" => asm!("int 0x81"),
+            #[cfg(target_arch = "aarch64")]
+            b"read" => asm!("ldrb {0:w}, [{0}]", inout(reg) x => _),
+            #[cfg(target_arch = "aarch64")]
+            b"write" => asm!("strb wzr, [{}]", in(reg) x),
+            #[cfg(target_arch = "aarch64")]
+            b"jump" => asm!("br {}", in(reg) x),
+            #[cfg(target_arch = "aarch64")]
+            b"stack" => asm!("mov sp, {}", "str xzr, [sp, #-16]!", "udf #0", in(reg) x),
+            #[cfg(target_arch = "aarch64")]
+            b"undefined" => asm!("udf #0"),
+            #[cfg(target_arch = "aarch64")]
+            b"breakpoint" => asm!("brk #0"),
+            #[cfg(target_arch = "aarch64")]
+            b"privileged" => asm!("msr daifset, #15"),
+            _ => exit(2),
+        }
+    }
+}
