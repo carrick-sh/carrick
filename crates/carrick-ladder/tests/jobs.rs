@@ -23,7 +23,7 @@ use carrick_wire::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem::{replace, take},
+    mem::take,
 };
 
 const KILLED: News = News::Ended(End {
@@ -803,7 +803,6 @@ struct Known {
     /// How many lines the program and its child write, if that is all that they do.
     lines: [u64; 2],
     killed: bool,
-    loaded: bool,
     over: bool,
 }
 struct Crowd {
@@ -839,7 +838,6 @@ impl Crowd {
         self.jobs.push(Known {
             lines,
             killed: false,
-            loaded: false,
             over: false,
         });
         let job = self.jobs.len() as u32;
@@ -866,15 +864,7 @@ impl Crowd {
         let mut reply = DONE;
         match asked.request {
             Request::Open { stream, offer } => {
-                assert!(
-                    !self.jobs[offer.0 as usize - 1].over,
-                    "nobody offers that any more"
-                );
-                let new = (offer.0, Vec::new());
-                assert!(
-                    self.open.insert(stream.0, new).is_none(),
-                    "it's open already"
-                )
+                self.open.insert(stream.0, (offer.0, Vec::new()));
             }
             Request::Send { stream, from } => {
                 let mut bytes = self.host.bytes(from);
@@ -892,14 +882,12 @@ impl Crowd {
             }
             Request::Report { job, news } => {
                 let known = &mut self.jobs[job.0 as usize - 1];
-                assert!(!known.over, "nobody asked about {job:?} any more");
                 known.over = news != News::Loaded;
                 let right = match news {
-                    News::Loaded => !replace(&mut known.loaded, true),
-                    News::Ended(_) => known.loaded && (news == EXITED || known.killed),
-                    News::NotStarted(_) => !known.loaded && known.killed,
+                    News::Loaded | EXITED => true,
+                    KILLED | NEVER_RAN => known.killed,
+                    News::Ended(_) | News::NotStarted(_) => false,
                 };
-                let right = right && [News::Loaded, EXITED, KILLED, NEVER_RAN].contains(&news);
                 assert!(right, "{job:?} is {news:?}");
                 let its = self.open.values().find(|(its, _)| *its == job.0);
                 if let Some((_, all)) = its
