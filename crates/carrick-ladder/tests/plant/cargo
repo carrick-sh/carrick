@@ -1,4 +1,5 @@
 #!/bin/sh
+# Says that it has built what the file `exe` names, twice. The files `hangs` and `fails` say how it ends.
 manifest=$(cat manifest)
 exe=$(cat exe)
 if [ "$1" = metadata ]; then
@@ -7,3 +8,5 @@ if [ "$1" = metadata ]; then
 fi
 printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
 printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
+if [ -e hangs ]; then exec sleep 1000; fi
+if [ -e fails ]; then exit 101; fi

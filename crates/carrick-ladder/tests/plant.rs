@@ -1,19 +1,25 @@
 //! The runner that plants mistakes must notice what is wrong with a mistake, or with its test.
+#[path = "plant/stub.rs"]
+mod stub;
+
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, TestBinary, build_tests, check, check_scheduled, forgotten,
+    How, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of, forgotten,
     left_to_nobody, list_tests, parse_artifacts, parse_package_ids, parse_test_list, run_built,
-    symbol_links_vm, uses_vm, watch,
+    symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::Command,
+    slice,
     sync::{
-        Barrier, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc::channel,
     },
     thread,
     time::Duration,
@@ -68,6 +74,13 @@ mod stand_in {
     }
     #[test]
     #[ignore = "a stand-in, for the tests below"]
+    fn starts_a_healthy_run() {
+        let test = "carrick-ladder stand_in::fails_if_planted";
+        let ran = run_ours(&[ours()], test, None);
+        assert_eq!(ran.how, How::Passed, "{}", ran.said);
+    }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
     fn is_stopped_by_miri_if_planted() {
         if env::var_os("CARRICK_PLANTED").is_some() {
             // As Miri does, past what keeps the words of a test that passes.
@@ -84,6 +97,23 @@ const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
         only_on: None,
     }
 }
+/// Two runs meet here. If the runner never has both going at once, the first says so.
+#[derive(Default)]
+struct Meeting {
+    came: Mutex<usize>,
+    news: Condvar,
+}
+impl Meeting {
+    fn two(&self) {
+        let mut came = self.came.lock().expect("nobody panics here");
+        *came += 1;
+        self.news.notify_all();
+        let waits = |came: &mut usize| *came < 2;
+        let (came, _) = (self.news.wait_timeout_while(came, LONG, waits)).expect("as above");
+        let came = *came;
+        assert!(came >= 2, "the runner doesn't run two of them side by side");
+    }
+}
 fn run_with(limit: Duration) -> impl Fn(&str, Option<&str>) -> Ran {
     move |test, plant| {
         let path = test.strip_prefix("carrick-ladder ").expect("one of ours");
@@ -97,7 +127,7 @@ fn run_with(limit: Duration) -> impl Fn(&str, Option<&str>) -> Ran {
     }
 }
 /// Far longer than a stand-in takes.
-const LONG: Duration = Duration::from_secs(60);
+const LONG: Duration = Duration::from_secs(4);
 fn one(tests: &'static [Witness]) -> Report {
     check(&[planted("a::B", tests)], "x86_64", &run_with(LONG))
 }
@@ -328,33 +358,35 @@ fn a_name_that_two_tests_have_is_reported() {
     assert_eq!(ran.how, How::NotOne(2), "{}", ran.said);
 }
 
-fn self_binary(package: &str, manifest_dir: &Path) -> TestBinary {
+/// This program, as if the runner had built it.
+fn ours() -> TestBinary {
     let exe = env::current_exe().expect("this program");
-    let tests = list_tests(&exe, LONG).expect("list stand-ins");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     TestBinary {
-        package: package.to_owned(),
+        package: "carrick-ladder".to_owned(),
         target: "plant".to_owned(),
+        tests: list_tests(&exe, LONG).expect("the stand-ins"),
         exe,
         manifest_dir: manifest_dir.to_path_buf(),
         manifest_path: manifest_dir.join("Cargo.toml"),
-        tests,
         uses_vm: false,
     }
+}
+fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
+    let hangs = test.ends_with("hangs_if_planted") && plant.is_some();
+    let limit = if hangs {
+        Duration::from_millis(200)
+    } else {
+        LONG
+    };
+    let cargo = env!("CARGO");
+    run_built(binaries, test, plant, cargo, &["--include-ignored"], limit)
 }
 
 #[test]
 fn run_built_reports_every_failure_mode() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let binaries = [self_binary("carrick-ladder", manifest_dir)];
-    let cargo = env!("CARGO");
-    let run_one = |test: &str, plant: Option<&str>| {
-        let limit = if test.ends_with("hangs_if_planted") && plant.is_some() {
-            Duration::from_millis(200)
-        } else {
-            LONG
-        };
-        run_built(&binaries, test, plant, cargo, &["--include-ignored"], limit)
-    };
+    let binaries = [ours()];
+    let run_one = |test: &str, plant: Option<&str>| run_ours(&binaries, test, plant);
     let all = [
         planted(
             "m::Noticed",
@@ -420,48 +452,174 @@ fn run_built_reports_every_failure_mode() {
             }],
         ),
     ];
-    let report = check_scheduled(
-        &all,
-        &Schedule {
+    // Side by side with others, alone, and among those that wait.
+    for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
+        let schedule = Schedule {
             cpu: "x86_64",
             workers: 4,
-            is_vm: &|test| test.ends_with("hangs_if_planted"),
-            wait_cores: &|_| None,
-        },
-        &run_one,
-    );
-    assert_eq!(report.noticed, ["m::Noticed", "m::EnvOk"]);
-    let first_lines: Vec<&str> = report
-        .errors
-        .iter()
-        .map(|err| err.lines().next().expect("a line"))
-        .collect();
+            is_vm: &|_| machine,
+            wait_cores: &|_| waits,
+        };
+        let report = check_scheduled(&all, &schedule, &run_one);
+        assert_eq!(report.noticed, ["m::Noticed", "m::EnvOk"]);
+        let first_lines: Vec<&str> = report
+            .errors
+            .iter()
+            .map(|err| err.lines().next().expect("a line"))
+            .collect();
+        assert_eq!(
+            first_lines,
+            [
+                "m::Unnoticed: with it planted, `carrick-ladder stand_in::always_passes` passes",
+                "m::OtherWords: with it planted, `carrick-ladder stand_in::fails_if_planted` fails, but doesn't say \"something else\"",
+                "m::Missing: with nothing planted, `carrick-ladder stand_in::was_renamed` isn't there, or is ignored",
+                "m::Hangs: with it planted, `carrick-ladder stand_in::hangs_if_planted` is still running after 200ms",
+                "m::Crashes: with it planted, `carrick-ladder stand_in::dies_if_planted` ends without a verdict",
+                "m::BrokenHealthy: with nothing planted, `carrick-ladder stand_in::always_fails` fails",
+                "m::HealthySaysToo: with nothing planted, `carrick-ladder stand_in::fails_if_planted` says \"if_planted\" too",
+            ],
+            "with a machine: {machine}, waits: {waits:?}"
+        );
+    }
+}
+
+/// Such as one that the runner has lost. Nothing else would find that.
+#[test]
+fn a_test_that_nobody_ran_has_noticed_nothing() {
+    let noticed = || Some(Ok(SAYS.to_owned()));
+    assert_eq!(errors_of("a::B", &[noticed(), noticed()]), [""; 0]);
     assert_eq!(
-        first_lines,
-        [
-            "m::Unnoticed: with it planted, `carrick-ladder stand_in::always_passes` passes",
-            "m::OtherWords: with it planted, `carrick-ladder stand_in::fails_if_planted` fails, but doesn't say \"something else\"",
-            "m::Missing: with nothing planted, `carrick-ladder stand_in::was_renamed` isn't there, or is ignored",
-            "m::Hangs: with it planted, `carrick-ladder stand_in::hangs_if_planted` is still running after 200ms",
-            "m::Crashes: with it planted, `carrick-ladder stand_in::dies_if_planted` ends without a verdict",
-            "m::BrokenHealthy: with nothing planted, `carrick-ladder stand_in::always_fails` fails",
-            "m::HealthySaysToo: with nothing planted, `carrick-ladder stand_in::fails_if_planted` says \"if_planted\" too",
-        ]
+        errors_of("a::B", &[noticed(), None]),
+        ["a::B: internal error: witness did not run"]
     );
+    let failed = Some(Err("it passes".to_owned()));
+    assert_eq!(errors_of("a::B", &[failed, noticed()]), ["a::B: it passes"]);
+}
+
+/// Somebody may have set the variable by hand, to try one.
+#[test]
+fn a_healthy_run_has_nothing_planted_from_outside() {
+    let test = "carrick-ladder stand_in::starts_a_healthy_run";
+    let ran = run_with(LONG)(test, Some("from::Outside"));
+    assert_eq!(ran.how, How::Passed, "{}", ran.said);
+}
+
+/// Two packages may have a test of the same name.
+#[test]
+fn only_the_named_package_is_run() {
+    let other = TestBinary {
+        package: "carrick-other".to_owned(),
+        ..ours()
+    };
+    let both = [other, ours()];
+    let ran = |test| run_ours(&both, test, None);
+    let one = ran("carrick-ladder stand_in::always_passes");
+    assert_eq!(one.how, How::Passed, "{}", one.said);
+    let none = ran("carrick-third stand_in::always_passes");
+    assert_eq!(none.how, How::NotOne(0), "{}", none.said);
+}
+
+#[test]
+fn a_test_has_a_machine_if_its_program_has_one() {
+    let made_up = |package: &str, test: &str, uses_vm| TestBinary {
+        package: package.to_owned(),
+        tests: BTreeSet::from([test.to_owned()]),
+        uses_vm,
+        ..ours()
+    };
+    let both = [made_up("one", "a::b", true), made_up("two", "c", false)];
+    let ask = |test| test_uses_vm(&both, test);
+    let asked = ["one a::b", "two c", "two a::b", "one c", "three a::b"].map(ask);
+    assert_eq!(asked, [true, false, false, false, false]);
+}
+
+/// Then `nm` or whoever reads it is wrong, and all machines would run side by side with everything else.
+#[test]
+fn a_waiter_without_a_machine_is_reported() {
+    let test: &[Witness] = &[Witness {
+        test: "carrick-ladder stand_in::fails_if_planted",
+        says: SAYS,
+    }];
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 2,
+        is_vm: &|_| false,
+        wait_cores: &|_| Some(0),
+    };
+    let report = check_scheduled(&[planted("a::B", test)], &schedule, &run_with(LONG));
+    let machine = "should wait beside other machines, and has none";
+    let error = format!("a::B: `{}` {machine}", test[0].test);
+    assert_eq!(report.errors, [error]);
+}
+
+/// If the runner itself breaks, it ends, wherever that happens. Whoever had to start the program is gone then, and
+/// nobody may wait for them.
+#[test]
+fn a_program_that_cant_be_started_ends_the_runner() {
+    let all = [
+        planted(
+            "a::First",
+            &[Witness {
+                test: "carrick-ladder stand_in::fails_if_planted",
+                says: SAYS,
+            }],
+        ),
+        planted(
+            "a::Second",
+            &[Witness {
+                test: "carrick-ladder stand_in::checks_cargo_env",
+                says: SAYS,
+            }],
+        ),
+    ];
+    let there = ours();
+    let gone = TestBinary {
+        exe: PathBuf::from("/nobody/has/this"),
+        ..ours()
+    };
+    // With one worker, one comes after the other. So these are the runs until the first that can't be started.
+    for (machine, waits, plant, runs) in [
+        (false, None, false, 1),
+        (false, None, true, 3),
+        (true, None, false, 1),
+        (true, None, true, 2),
+        (true, Some(1), false, 1),
+        (true, Some(1), true, 3),
+    ] {
+        let started = Arc::new(AtomicUsize::new(0));
+        let (there, gone, counts) = (there.clone(), gone.clone(), started.clone());
+        let (tell, news) = channel();
+        thread::spawn(move || {
+            let run = |test: &str, planted: Option<&str>| {
+                counts.fetch_add(1, SeqCst);
+                let wrong = planted.is_some() == plant;
+                run_ours(
+                    slice::from_ref(if wrong { &gone } else { &there }),
+                    test,
+                    planted,
+                )
+            };
+            let schedule = Schedule {
+                cpu: "x86_64",
+                workers: 1,
+                is_vm: &|_| machine,
+                wait_cores: &|_| waits,
+            };
+            let ends = catch_unwind(AssertUnwindSafe(|| check_scheduled(&all, &schedule, &run)));
+            tell.send(ends.map(|report| report.errors))
+        });
+        let what = format!("with a machine: {machine}, waits: {waits:?}, planted: {plant}");
+        let ends = news.recv_timeout(LONG);
+        let ends = ends.unwrap_or_else(|_| panic!("the runner waits for nobody, {what}"));
+        assert!(ends.is_err(), "it goes on, {what}: {ends:?}");
+        assert_eq!(started.load(SeqCst), runs, "{what}");
+    }
 }
 
 #[test]
 fn run_built_reports_duplicate_binaries() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let one = self_binary("carrick-ladder", manifest_dir);
-    let ran = run_built(
-        &[one.clone(), one],
-        "carrick-ladder stand_in::always_passes",
-        None,
-        env!("CARGO"),
-        &["--include-ignored"],
-        LONG,
-    );
+    let test = "carrick-ladder stand_in::always_passes";
+    let ran = run_ours(&[ours(), ours()], test, None);
     assert_eq!(ran.how, How::NotOne(2), "{}", ran.said);
 }
 
@@ -499,32 +657,55 @@ fn parse_helpers_keep_only_test_executables() {
 
 #[test]
 fn build_tests_signs_each_executable_once() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("plant-build-tests");
-    fs::create_dir_all(&dir).expect("tmp dir");
     let exe = env::current_exe().expect("this program");
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    fs::write(dir.join("manifest"), manifest_path.to_str().expect("utf8")).expect("manifest");
-    fs::write(dir.join("exe"), exe.to_str().expect("utf8")).expect("exe");
-    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plant/cargo");
-
     let signed = Mutex::new(Vec::<PathBuf>::new());
     let sign = |path: &Path| {
         signed.lock().expect("lock").push(path.to_path_buf());
         Ok(())
     };
-    let packages = BTreeSet::from(["carrick-ladder"]);
-    let (bins, timing) = build_tests(
-        &dir,
-        &packages,
-        stub.to_str().expect("utf8 path"),
-        LONG,
-        Some(&sign),
-    )
-    .expect("build_tests succeeds");
+    let (bins, timing) =
+        stub::built("plant-signs", &exe, None, LONG, Some(&sign)).expect("build_tests succeeds");
     assert_eq!(bins.len(), 2);
     assert_eq!(signed.lock().expect("lock").as_slice(), &[exe]);
     assert_eq!(timing.vm_binaries, 0);
     assert!(bins[0].tests.contains("stand_in::fails_if_planted"));
+}
+
+/// Cargo names the programs that it has built before it comes to the one that it can't build.
+#[test]
+fn a_build_or_a_list_that_fails_is_an_error() {
+    let exe = env::current_exe().expect("this program");
+    let stubs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plant");
+    let soon = Duration::from_millis(200);
+    let (lists, says_so) = (stubs.join("lists_and_fails"), "failed:\na_test: test");
+    for (name, exe, ends, limit, says) in [
+        (
+            "build-fails",
+            &exe,
+            Some("fails"),
+            LONG,
+            "cargo test --no-run failed",
+        ),
+        (
+            "build-hangs",
+            &exe,
+            Some("hangs"),
+            soon,
+            "cargo test --no-run is still running after 200ms",
+        ),
+        ("list-fails", &lists, None, LONG, says_so),
+        (
+            "list-hangs",
+            &stubs.join("lists_and_hangs"),
+            None,
+            soon,
+            "timed out after 200ms",
+        ),
+    ] {
+        let built = stub::built(&format!("plant-{name}"), exe, ends, limit, None);
+        let error = built.expect_err(name);
+        assert!(error.contains(says), "{name}: {error}");
+    }
 }
 
 #[test]
@@ -577,25 +758,43 @@ fn run_signed_sign_only_signs_without_running() {
 
 #[test]
 fn symbol_links_vm_distinguishes_hypervisor_binaries() {
-    assert!(symbol_links_vm(
-        "0000000000198730 t _ZN10kvm_ioctls10kvm_ioctls12KVM_GET_REGS17h92872b19cbcd5612E\n"
-    ));
-    assert!(symbol_links_vm(
-        "0000000000123456 T _RNvMs_11carrick_kvm3Kvm6create\n"
-    ));
-    assert!(symbol_links_vm("                 U _hv_vm_create\n"));
-    assert!(symbol_links_vm(
-        "0000000100001234 T _ZN11carrick_hvf3Hvf6createE\n"
-    ));
-    assert!(!symbol_links_vm(
-        "0000000000001000 t _ZN5plant15checks_kvm_name17h1234E\n"
-    ));
+    for (nm, machine) in [
+        (
+            "0000000000198730 t _ZN10kvm_ioctls10kvm_ioctls12KVM_GET_REGS17h92872b19cbcd5612E\n",
+            Some(true),
+        ),
+        (
+            "0000000000123456 T _RNvMs_11carrick_kvm3Kvm6create\n",
+            Some(true),
+        ),
+        ("                 U _hv_vm_create\n", Some(true)),
+        (
+            "0000000100001234 T _ZN11carrick_hvf3Hvf6createE\n",
+            Some(true),
+        ),
+        (
+            "0000000000001000 t _ZN5plant15checks_kvm_name17h1234E\n",
+            Some(false),
+        ),
+        ("", None),
+        ("\n", None),
+    ] {
+        assert_eq!(symbol_links_vm(nm), machine, "{nm:?}");
+    }
     let exe = env::current_exe().expect("this program");
-    assert!(
-        !uses_vm(&exe).expect("nm succeeds"),
-        "{} must not be classified as linking a hypervisor",
-        exe.display()
-    );
+    assert_eq!(uses_vm(&exe), Ok(false), "{}", exe.display());
+}
+
+/// Only here, because a Mac's `strip` leaves the names of what comes from a library.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_without_symbols_is_an_error() {
+    let exe = env::current_exe().expect("this program");
+    let bare = Path::new(env!("CARGO_TARGET_TMPDIR")).join("plant-without-symbols");
+    let strip = Command::new("strip").arg("-o").args([&bare, &exe]).status();
+    assert!(strip.expect("start strip").success());
+    let error = uses_vm(&bare).expect_err("nobody can tell");
+    assert!(error.contains("nm finds no symbols in"), "{error}");
 }
 
 #[test]
@@ -658,8 +857,9 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             }],
         ),
     ];
-    let non_vm_barrier = Barrier::new(2);
-    let wait_barrier = Barrier::new(2);
+    let non_vm = Meeting::default();
+    let (healthy, waiters) = (Meeting::default(), Meeting::default());
+    let healthy_waiters = AtomicUsize::new(0);
     let vm_in_flight = AtomicUsize::new(0);
     let vm_max = AtomicUsize::new(0);
     let wait_cores_used = AtomicUsize::new(0);
@@ -684,9 +884,19 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
         took: Duration::from_millis(5),
     };
     let run = |test: &str, plant: Option<&str>| -> Ran {
-        if plant.is_some() {
+        if test.starts_with("p wait_") {
+            if plant.is_none() {
+                healthy_waiters.fetch_add(1, SeqCst);
+            } else {
+                let before = healthy_waiters.load(SeqCst);
+                assert_eq!(before, 4, "{test} is planted before all have run healthy");
+            }
+        }
+        if let ("p wait_0a" | "p wait_0b", None) = (test, plant) {
+            healthy.two()
+        } else if plant.is_some() || test.starts_with("p wait_") {
             if matches!(test, "p non_vm_a" | "p non_vm_b") {
-                non_vm_barrier.wait();
+                non_vm.two()
             } else if matches!(test, "p vm_a" | "p vm_b") {
                 let now = vm_in_flight.fetch_add(1, SeqCst) + 1;
                 vm_max.fetch_max(now, SeqCst);
@@ -695,7 +905,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 }
                 vm_in_flight.fetch_sub(1, SeqCst);
             } else if matches!(test, "p wait_0a" | "p wait_0b") {
-                wait_barrier.wait();
+                waiters.two()
             } else if matches!(test, "p wait_1" | "p wait_2") {
                 let w = if test == "p wait_1" { 1 } else { 2 };
                 let now = wait_cores_used.fetch_add(w, SeqCst) + w;
@@ -726,4 +936,107 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
         "wait batch exceeded core budget: {}",
         wait_cores_max.load(SeqCst)
     );
+}
+
+/// Its neighbours slow it down until it misses its limit. With the mistake planted, that would look as if the test
+/// had noticed.
+#[test]
+fn a_test_that_is_too_slow_in_company_is_reported() {
+    let all = [
+        planted(
+            "w::A",
+            &[Witness {
+                test: "p a",
+                says: SAYS,
+            }],
+        ),
+        planted(
+            "w::B",
+            &[Witness {
+                test: "p b",
+                says: SAYS,
+            }],
+        ),
+    ];
+    let company = Meeting::default();
+    let run = |test: &str, plant: Option<&str>| {
+        assert_eq!(plant, None, "{test} doesn't pass, and is planted");
+        company.two();
+        Ran {
+            how: How::Failed,
+            said: SAYS.to_owned(),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 2,
+        is_vm: &|_| true,
+        wait_cores: &|_| Some(0),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.noticed, [""; 0]);
+    let errors = [("w::A", "p a"), ("w::B", "p b")]
+        .map(|(name, test)| format!("{name}: with nothing planted, `{test}` fails\n    {SAYS}\n"));
+    assert_eq!(report.errors, errors);
+}
+
+/// Alone for the mistake that is planted alone, and with the others that wait for the one that waits.
+#[test]
+fn a_test_runs_healthy_in_each_company() {
+    let test: &[Witness] = &[Witness {
+        test: "p a",
+        says: SAYS,
+    }];
+    let all = [planted("w::Waits", test), planted("v::Doesnt", test)];
+    let seen = Mutex::new(Vec::new());
+    let run = |_: &str, plant: Option<&str>| {
+        let mut seen = seen.lock().expect("lock");
+        seen.push(plant.unwrap_or("healthy").to_owned());
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or("", |_| SAYS).to_owned(),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 8,
+        is_vm: &|_| true,
+        wait_cores: &|name| (name == "w::Waits").then_some(0),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.errors, [""; 0]);
+    let seen = seen.into_inner().expect("lock");
+    assert_eq!(seen, ["healthy", "v::Doesnt", "healthy", "w::Waits"]);
+}
+
+/// Who waits is a list of names. So a new one that isn't there gets one, and so does one that has no business there.
+#[test]
+fn a_mistake_in_the_wrong_lane_is_named() {
+    let test: &[Witness] = &[Witness {
+        test: "p a",
+        says: SAYS,
+    }];
+    let names = ["v::Quick", "v::Slow", "w::Quick", "w::Slow"];
+    let all = names.map(|name| planted(name, test));
+    let (quick, slow) = (WAITS - Duration::from_millis(1), WAITS * 2);
+    let run = |_: &str, plant: Option<&str>| Ran {
+        how: plant.map_or(How::Passed, |_| How::Failed),
+        said: plant.map_or("", |_| SAYS).to_owned(),
+        took: plant.map_or(
+            quick,
+            |name| if name.ends_with("Slow") { slow } else { quick },
+        ),
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 2,
+        is_vm: &|_| true,
+        wait_cores: &|name| name.starts_with("w::").then_some(1),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.noticed, names);
+    assert_eq!(report.slow_alone, [("v::Slow", slow)]);
+    assert_eq!(report.hardly_waited, [("w::Quick", quick)]);
 }

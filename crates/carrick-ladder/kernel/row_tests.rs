@@ -33,6 +33,7 @@ use core::{
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
+        fence,
     },
 };
 
@@ -79,7 +80,6 @@ const OURS: u64 = 1;
 /// The first thread's own number there. Programs are 0 and 1.
 const FIRST: u32 = 2;
 const NOBODYS: u32 = 3;
-const DEADLINE_DONE: u32 = 4;
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     panicked::<Cpu>(record(), info)
@@ -117,13 +117,14 @@ static PASSES_COUNT: AtomicBool = AtomicBool::new(false);
 /// At most this many page faults may have happened. `u64::MAX` disables the check.
 static FAULT_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 fn check_fault_limit() {
-    let limit = FAULT_LIMIT.load(Acquire);
-    if limit != u64::MAX {
-        assert!(
-            total(Count::Fault) <= limit,
-            "a program faulted again without ending"
-        );
-    }
+    // The faults first. The limit only rises, and always before the fault that it allows. The other way round, a new
+    // round could begin in between, and its fault would count against the old limit.
+    let faults = total(Count::Fault);
+    fence(Acquire);
+    assert!(
+        faults <= FAULT_LIMIT.load(Relaxed),
+        "a program faulted again without ending"
+    );
 }
 
 /// The row has done all that it wanted.
@@ -511,9 +512,12 @@ impl Row<'_, '_, '_> {
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
     /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
+    ///
+    /// A bell waits for the same time. Until it rings, the program counts the calls that it makes past that time. So
+    /// if nobody hears the alarm, the program itself says so, and soon.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
-        let bell = self.bell(false);
-        self.give_turn_to(FIRST);
+        let bell = self.bell(true);
+        self.give_turn_to(NOBODYS);
         let mut latest = 0;
         for _ in 0..rounds() {
             loop {
@@ -523,18 +527,17 @@ impl Row<'_, '_, '_> {
                 let here = Cpu::cpu().id.0;
                 let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
                 CALLS_PAST_DEADLINE.store(0, Relaxed);
-                DEADLINE_AT.store(deadline.0, Release);
-                DEADLINE_ACTIVE.store(true, Release);
+                DEADLINE_AT.store(deadline.0, Relaxed);
                 DEADLINE_CPU.store(here, Release);
                 Machine::clock().enrol(self.at, &bell, |bell: &Bell| &bell.node, deadline);
-                self.wait_for_turn(DEADLINE_DONE);
-                DEADLINE_ACTIVE.store(false, Release);
-                DEADLINE_CPU.store(NOWHERE, Release);
+                self.sleep_until(deadline);
                 let late = late(deadline);
                 let there = RUNS_ON.load(Relaxed);
-                turn().with(self.at, |turn, _| turn.0 = 0);
+                // The bell rings on the CPU where we slept, and we may be on the other one by now.
+                self.wait_for_turn(FIRST);
+                self.give_turn_to(0);
                 assert_eq!(self.end_of(&process), SEVEN);
-                turn().with(self.at, |turn, _| turn.0 = FIRST);
+                self.give_turn_to(NOBODYS);
                 // Otherwise the other CPU has taken it, and ours was idle.
                 if there == here {
                     latest = latest.max(late);
@@ -743,10 +746,7 @@ impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
         RANG.store(true, Relaxed);
-        if DEADLINE_ACTIVE.swap(false, Release) {
-            DEADLINE_CPU.store(NOWHERE, Release);
-            turn().with(at, |turn, _| turn.0 = DEADLINE_DONE);
-        }
+        DEADLINE_CPU.store(NOWHERE, Relaxed);
         if let Some(process) = turn().with(at, |turn, _| turn.2.take()) {
             process.end(at, Kill::Asked)
         }
@@ -951,10 +951,9 @@ static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
-/// The CPU currently waiting for `DEADLINE_AT` while `Does::Calls` runs on it.
+/// The CPU on whose clock somebody waits for `DEADLINE_AT`, until a [`Bell`] has rung.
 static DEADLINE_CPU: AtomicU32 = AtomicU32::new(NOWHERE);
 static DEADLINE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
-static DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CALLS_PAST_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
 /// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
