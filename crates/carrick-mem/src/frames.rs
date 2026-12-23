@@ -64,6 +64,14 @@ impl<S: Sys> Memory<S> {
             objects: Pool::new::<S>(),
         }
     }
+    /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor
+    /// in use, a free one that somebody wrote to, or a thread that has nearly filled its stack. For whoever
+    /// looks while every CPU is idle. It reads the frame table and every link, and no other free memory.
+    pub fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
+        self.frames.check(at)?;
+        self.heap.check(at)?;
+        self.stacks.check(at)
+    }
     /// For what lives as long as the machine, such as a personality. It is never freed, and no test
     /// counts it as a leak.
     pub fn keep<T: Send + Sync + 'static, H: MaySleep>(
@@ -142,6 +150,8 @@ struct FreeFrames {
     /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
     untouched: u64,
     end: u64,
+    /// How many somebody has.
+    out: u64,
 }
 impl Law for FreeFrames {
     /// Nothing waits for this lock's state.
@@ -178,6 +188,7 @@ impl<S: Sys> Frames<S> {
                 runs: array::from_fn(|_| FreeList::new()),
                 untouched: first,
                 end,
+                out: 0,
             }),
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
@@ -203,7 +214,12 @@ impl<S: Sys> Frames<S> {
         if n > LARGEST {
             return Err(NoMemory);
         }
-        let found = self.free.with(at, |free, _| self.find(free, n));
+        let found = self.free.with(at, |free, _| {
+            // All memory comes from here, so this is the one place where it runs out.
+            let found = S::may_allocate().then(|| self.find(free, n)).flatten()?;
+            free.out += 1 << n;
+            Some(found)
+        });
         let (first, used) = found.ok_or(NoMemory)?;
         let run = Run {
             first,
@@ -231,7 +247,9 @@ impl<S: Sys> Frames<S> {
                 let first = self.frame_at(run);
                 while m > n {
                     m -= 1;
-                    self.link(free, Frame(first.0 + (1 << m)), m);
+                    if !wrong!(SplitLosesAHalf) {
+                        self.link(free, Frame(first.0 + (1 << m)), m)
+                    }
                 }
                 self.set(first, Now::Out(1));
                 return Some((first, true));
@@ -278,6 +296,43 @@ impl<S: Sys> Frames<S> {
         self.set(first, Now::Free(n));
         // SAFETY: a frame has room for a link, and nobody has this one.
         unsafe { free.runs(n).push(S::A::window(first)) }
+    }
+    /// Every frame is free or out, and the table and the lists agree on which are free.
+    fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
+        const LOST: &str = "PAGE: a frame got lost";
+        self.free.with(at, |free, _| {
+            // How many free runs of each length the table knows, and how many frames that makes.
+            let (mut runs, mut spare) = ([0; LARGEST as usize + 1], 0);
+            let mut next = self.first.0;
+            while next < free.untouched {
+                let now = self.now(Frame(next)).ok_or(LOST)?;
+                next += 1;
+                let Now::Free(n) = now else {
+                    // It is out, or belongs to a run that is, or it got lost. The sum below tells.
+                    continue;
+                };
+                *runs.get_mut(usize::from(n)).ok_or(LOST)? += 1;
+                let end = next - 1 + (1 << n);
+                spare += 1 << n;
+                while next < end {
+                    if self.now(Frame(next)) != Some(Now::Nothing) {
+                        return Err("PAGE: a free run has a frame that isn't");
+                    }
+                    next += 1
+                }
+            }
+            for (n, (list, runs)) in (0..).zip(free.runs.iter().zip(runs)) {
+                let listed = list.walk(|run| {
+                    let there = self.now(self.frame_at(run)) == Some(Now::Free(n));
+                    there.then_some(()).ok_or(LOST)
+                });
+                if listed? != runs {
+                    return Err(LOST);
+                }
+            }
+            let all = free.untouched - self.first.0;
+            (spare + free.out == all).then_some(()).ok_or(LOST)
+        })
     }
     /// All of RAM is in one window, so a place in it says which frame it is.
     fn frame_at(&self, place: NonNull<u8>) -> Frame {
@@ -369,7 +424,11 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         // SAFETY: nobody uses the run.
         unsafe { poison(dead.cast(), PAGE << n) };
         let frames = &S::memory().frames;
-        frames.free.with(at, |free, _| frames.give(free, first, n))
+        frames.free.with(at, |free, _| {
+            frames.give(free, first, n);
+            let out = free.out.checked_sub(1 << n);
+            free.out = must(out, "PAGE: more frames came back than were out")
+        })
     }
     let errand = Errand {
         next: Cell::new(None),

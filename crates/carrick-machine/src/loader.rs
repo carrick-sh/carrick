@@ -91,7 +91,7 @@ impl KernelFile {
             note: KernelNote {
                 protocol: PROTOCOL,
                 machine: 0,
-                personalities: [PersonalityName::new(""); 4],
+                personalities: [PersonalityName::of(b""); 4],
                 registers: [nothing; 12],
             },
             entry: 0,

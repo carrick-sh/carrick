@@ -1,10 +1,8 @@
-//! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
-use crate::{space_tests::*, start::Cx};
+//! The tests of `kernel/memory.rs`. Each runs on every CPU at once. `tests/fake_memory.rs` runs them on
+//! the fake CPU too.
+use crate::cx::Cx;
 use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
-use carrick_ladder::{
-    kernels::MEMORY,
-    one_each::{Cpu, OneEach},
-};
+use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
     Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
 };
@@ -19,8 +17,8 @@ use core::{
     },
 };
 
-pub fn run(cx: &mut Cx) {
-    let test = MEMORY[cx.shared.test.load(Relaxed) as usize].name;
+/// False if `test` isn't in this file.
+pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "freed_frames_are_never_read" => freed_frames_are_never_read(cx),
         "control_written_after_it_was_freed" => control_written_after_it_was_freed(cx),
@@ -34,18 +32,18 @@ pub fn run(cx: &mut Cx) {
         "a_pool_knows_who_is_live" => a_pool_knows_who_is_live(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
-        "a_right_goes_everywhere" => a_right_goes_everywhere(cx),
-        "a_change_costs_one_flush" => a_change_costs_one_flush(cx),
-        "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
-        "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
-        "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
-        "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
-        "control_copy_into_another_space" => control_copy_into_another_space(cx),
-        "what_a_space_refuses" => what_a_space_refuses(cx),
-        "code_runs_once_it_may" => code_runs_once_it_may(cx),
-        "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
-        other => panic!("{other} isn't in this kernel file"),
+        _ => return false,
     }
+    true
+}
+/// After any test, once every CPU has come here.
+pub fn check(cx: &mut Cx) {
+    cx.drain();
+    cx.meet();
+    if cx.cpu.0 == 0 {
+        assert_eq!(memory().check(&mut cx.at.lend()), Ok(()));
+    }
+    cx.meet()
 }
 fn memory() -> &'static Memory<OneEach> {
     OneEach::memory()
@@ -90,6 +88,10 @@ fn words(frame: &mut Counted<OneEach>) -> &mut [u64; PAGE / 8] {
 fn stack_words(stack: &mut KernelStack) -> &mut [u64; KernelStack::LEN / 8] {
     // SAFETY: the stack is the caller's, and nothing runs on it.
     unsafe { stack.lowest().cast().as_mut() }
+}
+/// As much of it as a thread may use.
+fn stack_in_use(stack: &mut KernelStack) -> &mut [u64] {
+    &mut stack_words(stack)[(4 << 10) / 8..]
 }
 /// Every frame comes as zeros, though many had something else before. And while a CPU has one, nobody
 /// else writes there.
@@ -267,7 +269,7 @@ fn stacks_are_reused(cx: &mut Cx) {
         let slot = cx.below(HELD);
         if let Some((mut stack, mark)) = held[slot].take() {
             assert!(
-                stack_words(&mut stack).iter().all(|&w| w == mark),
+                stack_in_use(&mut stack).iter().all(|&w| w == mark),
                 "two have this stack"
             );
             memory().stacks.give(&mut cx.at.lend(), stack);
@@ -279,7 +281,7 @@ fn stacks_are_reused(cx: &mut Cx) {
             "a new stack was made, though one was spare"
         );
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
-        stack_words(&mut stack).fill(mark);
+        stack_in_use(&mut stack).fill(mark);
         held[slot] = Some((stack, mark));
         cx.round_done();
     }
@@ -340,7 +342,8 @@ fn half_new(cx: &mut Cx) {
     let mut singles = Array::<Counted<OneEach>, OneEach>::new();
     singles.reserve(&mut cx.at, 1024).expect("room");
     // Up to the last place that has no room for a long one.
-    let end = Cpu::window(cx.free.end).cast::<u64>().as_ptr().cast_const();
+    let last_page = Cpu::window(Frame(cx.free.end.0 - 1)).cast::<u64>();
+    let end = last_page.as_ptr().cast_const().wrapping_add(PAGE / 8);
     let last = loop {
         let run = long(cx, LONGEST).expect("room");
         let last = run.as_ptr().wrapping_add(LONGEST * PAGE / 8);
@@ -684,7 +687,7 @@ fn hold_things(cx: &mut Cx) {
     }
     assert!(array.iter().map(|t| t.0).eq(0..600));
     assert_eq!(array.pop().map(|t| t.0), Some(599));
-    assert_eq!(all.load(Relaxed), (0..599).sum());
+    assert_eq!(all.load(Relaxed), (0..599).sum::<u64>());
     assert!(array.reserve(&mut cx.at, usize::MAX).is_err());
     assert_eq!(array.len(), 599, "it keeps what it has");
     drop(array);
@@ -724,7 +727,7 @@ fn hold_things(cx: &mut Cx) {
         // So the same memory is used again, however often a key goes and comes.
         cx.drain();
     }
-    let sum = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
+    let sum: u64 = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
     assert_eq!(all.load(Relaxed), sum);
     for key in 0..KEYS {
         let want = value(key, there[key]);
