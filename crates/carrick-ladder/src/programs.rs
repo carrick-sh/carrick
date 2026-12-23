@@ -175,6 +175,10 @@ pub const CHILDREN: &[Spec] = &[
     linux("storm"),
     linux("forks"),
     linux("pingpong"),
+    linux("maps"),
+    linux("waits"),
+    linux("clones"),
+    linux("null"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -316,6 +320,11 @@ pub const SLICE_2: &[Case] = &[
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
+    // What the manuals leave open.
+    Case::plain("maps"),
+    Case::plain("waits"),
+    Case::plain("clones"),
+    Case::plain("null"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

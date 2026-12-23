@@ -36,6 +36,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
         arm
     }
 }
+const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
 const RT_SIGACTION: u64 = number(13, 134);
@@ -53,6 +54,7 @@ const GETSID: u64 = number(124, 156);
 const CAPGET: u64 = number(125, 90);
 const PRCTL: u64 = number(157, 167);
 const EXIT_GROUP: u64 = number(231, 94);
+const OPENAT: u64 = number(257, 56);
 const MKDIRAT: u64 = number(258, 34);
 const PRLIMIT64: u64 = number(302, 261);
 
@@ -135,8 +137,25 @@ fn say(words: &[u8], number: i64) {
     }
 }
 
+/// The first number that no process gets: proc(5).
+fn pid_max() -> i64 {
+    let file = must(call(
+        OPENAT,
+        [0, c"/proc/sys/kernel/pid_max".as_ptr() as u64],
+    ));
+    let mut digits = [0u8; 20];
+    let count = must(call(
+        READ,
+        [file, digits.as_mut_ptr() as u64, digits.len() as u64],
+    ));
+    must(call(CLOSE, [file]));
+    let digits = digits[..count as usize].iter();
+    let digits = digits.take_while(|digit| digit.is_ascii_digit());
+    digits.fold(0, |number, digit| number * 10 + i64::from(digit - b'0'))
+}
 fn numbers() {
     say(b"pid ", call(GETPID, []));
+    say(b"every pid is below ", pid_max());
     say(b"parent ", call(GETPPID, []));
     say(b"group ", call(GETPGID, [0]));
     say(b"session ", call(GETSID, [0]));
