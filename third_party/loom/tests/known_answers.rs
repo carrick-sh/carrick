@@ -388,25 +388,26 @@ fn a_store_beside_a_read_modify_write_is_not_lost() {
     );
 }
 
-/// One that fails is only a load.
+/// One that fails is only a load. So it may even see what another has taken.
 #[test]
 fn a_compare_exchange_that_fails_may_see_an_old_value() {
-    check(
-        "compare_exchange",
-        None,
-        [
-            |s| {
-                s.x.store(1, Relaxed);
-                s.y.store(1, Relaxed);
-                0
-            },
-            |s| {
-                let y = s.y.load(Relaxed);
-                both(y, s.x.compare_exchange(7, 8, SeqCst, Relaxed).unwrap_err())
-            },
-        ],
-        [[0, 0, 1], [0, 1, 1], [0, 10, 1], [0, 11, 1]],
-    );
+    let fails: Body = |s| {
+        let y = s.y.load(Relaxed);
+        both(y, s.x.compare_exchange(7, 8, SeqCst, Relaxed).unwrap_err())
+    };
+    let stores: Body = |s| {
+        s.x.store(1, Relaxed);
+        s.y.store(1, Relaxed);
+        0
+    };
+    let adds: Body = |s| {
+        s.x.fetch_add(1, Relaxed);
+        s.y.store(1, Relaxed);
+        0
+    };
+    let want = [[0, 0, 1], [0, 1, 1], [0, 10, 1], [0, 11, 1]];
+    check("beside a store", None, [stores, fails], want);
+    check("beside a fetch_add", None, [adds, fails], want);
 }
 
 /// Where a full fence stands among the others matters, even if its own thread does nothing after it.

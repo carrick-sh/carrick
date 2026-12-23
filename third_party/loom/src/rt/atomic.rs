@@ -266,7 +266,7 @@ impl<T: Numeric> Atomic<T> {
                 let all = state.match_load_to_stores(&execution.threads, &mut loads);
                 for &i in &loads[..all] {
                     let fails = f(T::from_u64(state.stores[i as usize].value)).is_err();
-                    let fails = fails && !wrong!(FailureSeesTheNewest);
+                    let fails = fails && !wrong!(FailureSeesNoTakenValue);
                     if fails && !seed[..n].contains(&i) {
                         seed[n] = i;
                         n += 1;
