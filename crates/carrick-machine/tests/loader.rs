@@ -1,9 +1,11 @@
 //! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
 use carrick_elf::*;
-use carrick_machine::{BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, Loaded, Start};
+use carrick_machine::{
+    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, most_ram,
+};
 use carrick_wire::{
-    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, PersonalityName, RegisterValue,
-    SlotTable, TraceRing, Writer, bytes_of,
+    BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
+    REACH, RegisterValue, SlotTable, TraceRing, Writer, bytes_of,
 };
 use std::num::NonZeroU64;
 
@@ -11,6 +13,7 @@ const RAM: u64 = 4 << 30;
 /// Enough for the tables.
 const LEN: u64 = 32 << 20;
 const PAGE: u64 = 4096;
+const BLOCK: u64 = 2 << 20;
 const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
     Machine::X86_64
 } else {
@@ -233,21 +236,43 @@ fn another_machine_is_refused_with_both_numbers() {
     assert_eq!(parse_error(&elf(theirs, &[notes(bytes_of(&note()))])), want);
 }
 
+/// It is the file's fault only if no machine could have that place. And nothing is written before it's known.
 #[test]
 fn a_kernel_that_does_not_fit_is_refused() {
-    let ram = ram();
+    let load = |at, len, ram: &GuestRam| {
+        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)]), MACHINE).unwrap();
+        file.load(ram, &start(1, 0))
+    };
+    let all = ram();
+    for (at, len) in [
+        (RAM - 1, 1),
+        (RAM, u64::MAX),
+        (u64::MAX, 1),
+        (REACH - 1, 1),
+        (REACH - 1, 2),
+        (RAM, most_ram(REACH)),
+    ] {
+        let loaded = load(at, len, &all);
+        let why = Some(LoadError::BadKernel(BadKernel::TooBig));
+        assert_eq!(loaded.err(), why, "{at:#x}+{len:#x}");
+    }
     for (at, len) in [
         (RAM, LEN),
         (RAM, LEN + 1),
-        (RAM - 1, 1),
+        (RAM + LEN - 1, 1),
         (RAM + LEN, 1),
-        (RAM, u64::MAX),
-        (u64::MAX, 1),
     ] {
-        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)]), MACHINE).unwrap();
-        let loaded = file.load(&ram, &start(1, 0));
-        assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{at:#x}+{len:#x}");
+        let Some(LoadError::TooLittleMemory { least }) = load(at, len, &all).err() else {
+            panic!("{at:#x}+{len:#x}")
+        };
+        for (ram, fits) in [(least, true), (least - BLOCK, false)] {
+            let ram = GuestRam::new(Gpa(RAM), ram).unwrap();
+            assert_eq!(load(at, len, &ram).is_ok(), fits, "{at:#x}+{len:#x}");
+        }
     }
+    // Each of them has its only byte at one of these.
+    let bytes = [RAM, RAM + LEN - 1].map(|at| read(&all, at, 1));
+    assert_eq!(bytes, [[0], [0]]);
 }
 
 /// Each on a page of its own, one after the other, and all of them in front of the free part.
@@ -277,22 +302,30 @@ fn ram_too_small_for_the_tables_is_refused() {
     let (cpus, own) = (2, PAGE);
     let small = kernel_of(PAGE).load(&ram, &start(cpus, own)).unwrap();
     // What is left if the kernel has only a page. With a kernel so much larger, all of RAM is in use.
-    let left = RAM + LEN - small.record.free_base;
+    let left = RAM + LEN - small.record.free_base - KERNEL_NEEDS;
     let load = |len, own| kernel_of(len).load(&ram, &start(cpus, own));
     let full = load(PAGE + left, own).unwrap();
-    assert_eq!(full.record.free_base, RAM + LEN);
+    assert_eq!(full.record.free_base + KERNEL_NEEDS, RAM + LEN);
+    let too_little = |more: u64| {
+        let least = LEN + more.next_multiple_of(BLOCK);
+        Some(LoadError::TooLittleMemory { least })
+    };
+    assert_eq!(load(PAGE + left + 1, own).err(), too_little(1));
 
     // Now each of them is the one that doesn't fit, from the last to the first.
     for (at, len) in places(&small, own).into_iter().rev() {
         let short = RAM + LEN - at - len;
         for more in [1, len.max(1)] {
             let loaded = load(PAGE + short + more, own);
-            assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{at:#x}+{len:#x}");
+            let over = (short + more).next_multiple_of(PAGE) - left;
+            assert_eq!(loaded.err(), too_little(over), "{at:#x}+{len:#x}");
         }
     }
-    for own in [left + own + 1, u64::MAX - PAGE, u64::MAX] {
-        let loaded = load(PAGE, own);
-        assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{own:#x} of our own");
+    assert_eq!(load(PAGE, left + own).err(), None);
+    assert_eq!(load(PAGE, left + own + 1).err(), too_little(1));
+    for own in [u64::MAX - PAGE, u64::MAX] {
+        let why = Some(LoadError::BadKernel(BadKernel::TooBig));
+        assert_eq!(load(PAGE, own).err(), why, "{own:#x} of our own");
     }
 }
 

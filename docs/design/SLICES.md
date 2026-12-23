@@ -964,7 +964,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **Where the kernel lives.** `Home` is at `free_base`, and every CPU computes that address. `Memory` starts behind it. No writable static, and nothing to pass from CPU to CPU.
 - **The order at boot matters,** because an allocation finds memory and the lock through this CPU's record. CPU 0 makes, without allocating: the memory, the lock, `Requests`, and from those the `Ground`. Then `ThisCpu::install`. *Now* it can allocate: the personalities, the `Kernel`, the first thread. Then it sets `ready` and wakes the others, who install their own records.
 - **`S::memory()`, the lock and `count`** find the `Ground` through `CpuHead::kernel`, with no token. It's the same on every CPU, so it doesn't matter if the thread moves meanwhile.
-- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record. The leaf's own `crash.rs` stays private: it is for faults.
+- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record, and `kernel_main` has that. The leaf's own `crash.rs` stays private: it is for faults.
 - **The scheduler writes the thread's number into the crash record at every switch.**
 - **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert. **Both halves are one small type in `carrick-sync`, `OnCpu`,** so that the model runs them with the real `Word`. Our own CPU needs no interrupt: no program runs there just now, and whoever goes on to one looks at its word first.
 - **There is one way out of `Open`,** for a kill, a program's own exit and a load that failed: `Members::end`, in one hold of the lock. The first one wins, and it kills the thread, also if that is the caller. So the loop around user mode has one question, whether its thread is still alive.
@@ -1022,12 +1022,14 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 ```rust
 // carrick-wire
 pub const REACH: u64 = 512 << 30;                                    // boot.rs. The first guest address that no kernel sees
+pub const KERNEL_NEEDS: u64 = 1 << 20;                               // boot.rs. So much is free from `free_base` on, or the kernel can't start
 pub trait Shared { fn load(&self, o: Ordering) -> u32;  fn store(&self, v: u32, o: Ordering);  fn fence(); }   // ring.rs. `AtomicU32`, or loom's
 pub struct Ends<'a, A> { pub tail: &'a A, pub head: &'a A, pub places: &'a [A] }                              // `push` and `pop`, written once
 // carrick-machine/src/loader.rs
 pub struct Start<'a> { pub cpus: CpuCount, pub facts: &'a HostFacts, pub seed: [u8; 32], pub own: u64 }        // what the kernel file can't know
 pub struct Loaded { pub entry: EntryState, pub record: BootRecord, pub own: Gpa }                              // the record as the kernel will read it
-impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel>; }        // `TooBig` if it all doesn't fit
+impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError>; }
+pub enum LoadError { BadKernel(BadKernel), TooLittleMemory { least: u64 } }                                    // `BadKernel::TooBig` if no RAM would do
 // wreck.rs. `Crash` comes from carrick-bare/src/host.rs, which then uses it
 pub struct Crash { pub cpu: CpuId, pub thread: u64, pub why: String, pub site: [u64; 5] }
 pub struct RegisterFile(pub Vec<(&'static str, u64)>);               // the adapter knows the names
@@ -1056,6 +1058,8 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
 - **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay.
 - **`most_ram` and `Images::after` stop at `REACH`.** KVM would promise up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`, and `most` is a size that starts.
+- **Too little RAM isn't the kernel file's fault.** The loader adds up what it needs before it writes anything, and `KERNEL_NEEDS` on top. If the machine has less, `least` is a size that starts. The kernel makes sure when it is built that its own place and its first buffer fit into that number, and each CPU looks at it again before it reads `ready`. The kernel needs about 260 KiB of it to start, and a toy about 60 more. (Measured on x86-64, the same with 1 and with 64 CPUs.)
+- **The CPU layers' own laws** are about the boot record, and come before `kernel_main`. The kernel file's panic handler doesn't know yet where its words go. So the layers write that crash record themselves (`crash::holds`), and don't use `check` there.
 - **`Ground::rings`** is the first CPU's trace ring. The others' follow it, one for each CPU, as the loader made them. `Real::count` and `trace` add this CPU's number to it. If the thread moves in between, the count goes to the other CPU's ring, and every sum is still right.
 - **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once.
 
@@ -1087,7 +1091,7 @@ Four more were in code of the model's own until somebody used the ring. T6 has t
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
-*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM). *And through the library:* `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
+*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM); `a_law_that_breaks_before_the_kernel` and `a_kernel_without_room`, with a boot record that can't be true. *And through the library:* `a_machine_has_enough_memory_or_is_refused`, to the page; `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
 ### 1.3b Requests and streams (B)
 
@@ -1192,7 +1196,7 @@ impl Running {
 pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          // empty unless captured
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
-pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 },
+pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
                  HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
 pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }

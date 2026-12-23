@@ -18,7 +18,7 @@ use carrick_wire::{
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
 /// For a command and its payload.
-const ROOM: usize = 64 << 10;
+pub(crate) const ROOM: usize = 64 << 10;
 
 /// It never waits for a file or a program, so a stuck load can still be killed. It ends when the embedder
 /// wants the machine to stop.

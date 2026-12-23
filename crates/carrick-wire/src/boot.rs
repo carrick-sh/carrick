@@ -8,6 +8,10 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_CPUS: usize = 64;
 /// The first guest address that no kernel sees, whatever the hardware could do. RAM and images end below it.
 pub const REACH: u64 = 512 << 30;
+/// So much RAM has to be free from [`BootRecord::free_base`] on, or the kernel can't start. The loader gives it no
+/// less, and the kernel looks when it is built whether its own place fits in. With exactly this much, a small
+/// program runs too.
+pub const KERNEL_NEEDS: u64 = 1 << 20;
 
 /// One of the machine's CPUs, counted from 0.
 #[repr(transparent)]

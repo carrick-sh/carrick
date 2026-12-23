@@ -7,7 +7,7 @@ mod machine;
 
 use carrick_bare::{End, TestKernel};
 use carrick_ladder::kernels::ROWS;
-use carrick_wire::{BootRecord, MAX_CPUS, REACH};
+use carrick_wire::{BootRecord, KERNEL_NEEDS, MAX_CPUS, REACH};
 use std::sync::LazyLock;
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
@@ -165,6 +165,19 @@ fn a_law_that_breaks_before_the_kernel() {
             for said in machine::refuses(&KERNEL, cpus, change) {
                 assert_eq!(said, why, "{cpus} CPUs");
             }
+        }
+    }
+}
+/// Every CPU looks at the first free byte, and only CPU 0 lays out the rest. So each has to know by itself that
+/// it's RAM.
+#[test]
+fn a_kernel_without_room() {
+    for cpus in [1, 4] {
+        let short = |record: &mut BootRecord| {
+            record.ram_len = record.free_base - record.ram_base + KERNEL_NEEDS - 4096;
+        };
+        for said in machine::refuses(&KERNEL, cpus, short) {
+            assert!(said.contains("too little memory for the kernel"), "{said}");
         }
     }
 }

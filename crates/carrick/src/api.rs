@@ -6,8 +6,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, Roster, Start, VmConfig,
-    Wreck,
+    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
+    Start, VmConfig, Wreck,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError};
 use std::{
@@ -164,7 +164,7 @@ impl Builder {
             seed,
             own: 0,
         };
-        let loaded = kernel.load(vm.ram(), &first).map_err(Error::BadKernel)?;
+        let loaded = kernel.load(vm.ram(), &first)?;
         let vm = Arc::new(vm);
         link.connect(vm.clone(), loaded.record);
 
@@ -317,6 +317,8 @@ pub enum Error {
     SignalInUse(i32),
     /// No machine can have so much memory here. This is the most.
     TooMuchMemory { most: u64 },
+    /// This kernel can't start in so little memory, with so many CPUs. This is the least.
+    TooLittleMemory { least: u64 },
     /// Its hypervisor can't do something that we need.
     HostLacks(&'static str),
     /// This isn't a kernel file, or not one for us.
@@ -331,6 +333,14 @@ pub enum Error {
     Stopped,
     /// The host refused something.
     Host(io::Error),
+}
+impl From<LoadError> for Error {
+    fn from(why: LoadError) -> Error {
+        match why {
+            LoadError::BadKernel(why) => Error::BadKernel(why),
+            LoadError::TooLittleMemory { least } => Error::TooLittleMemory { least },
+        }
+    }
 }
 impl From<CreateError> for Error {
     fn from(why: CreateError) -> Error {
@@ -362,6 +372,9 @@ impl fmt::Display for Error {
             Error::TooMuchMemory { most } => {
                 write!(f, "a machine can have at most {most} bytes of memory here")
             }
+            Error::TooLittleMemory { least } => {
+                write!(f, "this machine needs at least {least} bytes of memory")
+            }
             Error::HostLacks(what) => write!(f, "this host's hypervisor lacks {what}"),
             Error::BadKernel(why) => write!(f, "the kernel file is no good: {why:?}"),
             Error::TooBig { most } => write!(f, "the payload has more than {most} bytes"),
@@ -382,6 +395,7 @@ impl std::error::Error for Error {
             | Error::TooManyMachines
             | Error::SignalInUse(_)
             | Error::TooMuchMemory { .. }
+            | Error::TooLittleMemory { .. }
             | Error::HostLacks(_)
             | Error::BadKernel(_)
             | Error::TooBig { .. }

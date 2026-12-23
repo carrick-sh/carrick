@@ -634,9 +634,14 @@ fn what_no_machine_can_be() {
             }
         }
         let small = start(|b| b.memory(2 << 20)).err();
-        assert!(
-            matches!(small, Some(Error::BadKernel(BadKernel::TooBig))),
-            "{small:?}"
+        let small = small.expect("no kernel fits in there");
+        let words = small.to_string();
+        let Error::TooLittleMemory { least } = small else {
+            panic!("{words}")
+        };
+        assert_eq!(
+            words,
+            format!("this machine needs at least {least} bytes of memory")
         );
         let text = builder(b"not a kernel".to_vec()).start(LIMIT).err();
         assert!(matches!(text, Some(Error::BadKernel(_))), "{text:?}");

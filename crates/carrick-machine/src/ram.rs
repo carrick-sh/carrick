@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
-const BLOCK: usize = 2 << 20;
+pub(crate) const BLOCK: usize = 2 << 20;
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
