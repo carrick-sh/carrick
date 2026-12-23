@@ -11,7 +11,7 @@ use std::{env, process::Command, time::Duration};
 /// Tells the child which test it is.
 const ALONE: &str = "CARRICK_ALONE";
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const LIMIT: Duration = Duration::from_secs(120);
 
 /// Runs `test` in a child of this process, and passes if the child does. `name` is the whole name of the
 /// `#[test]` that calls this, which does nothing else.
