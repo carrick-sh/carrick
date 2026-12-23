@@ -602,7 +602,7 @@ fn a_storm_on_more_cpus_than_the_host_has() {
     })
 }
 /// Six threads start programs of four kinds: 60 each, and then more until one of each kind has run. Without memory, a
-/// launch may say so at any time, and that alone would be no storm. `run` says whether the program has run.
+/// launch may say so at any time, and a program may end of it, and those alone would be no storm. `run` says whether the program has run.
 fn storm(run: impl Fn(usize, usize) -> bool + Sync) {
     let ended = [const { AtomicU32::new(0) }; 4];
     let all_have_run = || ended.iter().all(|kind| kind.load(Relaxed) > 0);
@@ -651,6 +651,10 @@ fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
         output => output.expect("it ends"),
     };
     let (end, bytes) = (output.end, output.stdout.bytes);
+    // Or it began, and there was nothing left at the first touch of a page. Then it hasn't run either.
+    if end.how == How::OutOfMemory {
+        return false;
+    }
     match which {
         0 => assert_eq!((end, &bytes[..]), (EXITED, &b"hello from toy\n"[..])),
         1 => assert!(output.stdout.cut && bytes.len() == 3000, "{end:?}"),
