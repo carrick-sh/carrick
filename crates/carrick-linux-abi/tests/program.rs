@@ -446,7 +446,8 @@ mod linux {
             file
         };
 
-        // What Linux does, whether we take it, and the file. `Varies` is for what depends on Linux's version.
+        // What Linux does, whether we take it, and the file. `Varies` is for what depends on Linux's version,
+        // or on how many bits of an address the CPU has.
         let table: Vec<(&str, Linux, bool, Vec<u8>)> = vec![
             ("one part", Runs, true, one(good, AT)),
             ("starts further in", Runs, true, one(good, AT + 0x7f0)),
@@ -519,6 +520,12 @@ mod linux {
                 Runs,
                 true,
                 with(load(RW, 0, UserVa::END - 1, 0, 0)),
+            ),
+            (
+                "an empty part where our user half ends",
+                Varies,
+                false,
+                with(load(RW, 0, UserVa::END, 0, 0)),
             ),
             (
                 "an empty part in the kernel's half",
@@ -746,7 +753,7 @@ mod linux {
                 Err(BadProgram::OutOfReach(s)) => {
                     // Some CPUs have more than 47 bits of them, for both architectures.
                     let end = s.address.0.saturating_add(s.memory_len);
-                    s.address.0 < 1 << 16 || (UserVa::END + 1..1 << 56).contains(&end)
+                    s.address.0 < 1 << 16 || (UserVa::END..1 << 56).contains(&end)
                 }
                 Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
                     true

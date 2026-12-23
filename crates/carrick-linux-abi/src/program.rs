@@ -17,8 +17,8 @@
 //!
 //! And we map a part as if it were alone: whatever isn't among its bytes in the file is zero, in all of its
 //! pages. Linux shows what the file has there. The specification leaves that open for what is around the part.
-//! Where a part has more in memory than in the file, it wants zeros, and Linux has them only if the part can
-//! be written.
+//! Where a part has more in memory than in the file, it wants zeros. In the last page that has bytes of the
+//! file, Linux has them only if the part can be written.
 //!
 //! We also take a program that Linux begins to start and then kills, because its parts leave no room for a
 //! stack. Whether there is room, for that and in memory, is for whoever loads it.
