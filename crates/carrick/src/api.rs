@@ -9,7 +9,7 @@ use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, Roster, Start, VmConfig,
     Wreck,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError};
+use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
     fmt, io,
     mem::take,
@@ -208,8 +208,9 @@ impl Builder {
 }
 fn chance() -> io::Result<[u8; 32]> {
     let mut seed = [0; 32];
+    let all = if wrong!(HalfASeed) { 16 } else { seed.len() };
     // SAFETY: it fills in this many bytes, or fails.
-    match unsafe { libc::getentropy(seed.as_mut_ptr().cast(), seed.len()) } {
+    match unsafe { libc::getentropy(seed.as_mut_ptr().cast(), all) } {
         0 => Ok(seed),
         _ => Err(io::Error::last_os_error()),
     }
@@ -416,6 +417,16 @@ mod tests {
     }
     fn machine() -> Machine {
         builder().start(LIMIT).expect("a machine")
+    }
+    /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
+    /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
+    #[test]
+    fn every_byte_of_a_seed_is_random() {
+        let [first, others @ ..] = [(); 10].map(|()| chance().expect("the host has some"));
+        for (place, byte) in first.iter().enumerate() {
+            let changes = others.iter().any(|other| other[place] != *byte);
+            assert!(changes, "byte {place} of a seed is always {byte}");
+        }
     }
     /// It has nothing to do, so it never ends.
     fn nothing() -> LaunchSpec {
