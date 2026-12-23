@@ -194,7 +194,10 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
             let n = match left {
                 16.. if aligned && wrong!(StoreInHalves) => {
                     one(from, to, 8);
-                    crate::linger();
+                    // If a load waited as well, it would see the halves at the same distance, and find that they match.
+                    if now == Now::Store {
+                        crate::linger();
+                    }
                     one(from.add(8), to.add(8), 8);
                     done += 16;
                     continue;

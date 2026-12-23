@@ -545,6 +545,10 @@ impl SoftVcpuSeat {
         since: u64,
     ) -> Result<(), InventoryTerminal> {
         let domain = self.domain.clone();
+        if wrong!(OnlyTheFirstWaits) {
+            // Others may still store there. Long enough for a second CPU to come, translate the page, and run it.
+            (0..4).for_each(|_| crate::linger());
+        }
         tlb.flush_write_plane();
         let own = SoftRequester {
             seat: &mut *self,
@@ -564,9 +568,6 @@ impl SoftVcpuSeat {
             pending = still.try_complete().err();
             pending.is_none()
         });
-        if wrong!(OnlyTheFirstWaits) {
-            crate::linger();
-        }
         domain.code().became(frame, since);
         domain.everyone().wake();
         self.enter(tlb);

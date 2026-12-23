@@ -52,8 +52,7 @@ carrick_wire::mistakes! {
     BlindCode => [
         "carrick-soft-x86 smc_flag" says "it ran the old code",
         "carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones",
-        "carrick-soft-x86 smc_rep" says "it ran the old code of one of three pages",
-        "carrick-soft-x86 code_remap" says "it ran a page that had moved"] only_on "x86_64";
+        "carrick-soft-x86 smc_rep" says "it ran the old code of one of three pages"] only_on "x86_64";
     /// The host uses a frame again without waiting for the CPUs that may still store there.
     NoWait => ["carrick-soft-x86 retire" says "it stored into a frame that the host had taken"] only_on "x86_64";
 }

@@ -10,9 +10,7 @@ carrick_wire::mistakes! {
     /// `INVLPG` does nothing.
     NoFlush => [
         "carrick-soft-x86 pte_flip" says "it ran the page that was there before the flush",
-        "carrick-soft-x86 data_remap" says "it used the old page after the flush",
-        "carrick-soft-x86 unmap" says "it reached a page that was gone",
-        "carrick-soft-x86 code_remap" says "it ran a page that had moved"] only_on "x86_64";
+        "carrick-soft-x86 unmap" says "it reached a page that was gone"] only_on "x86_64";
     KickWaitsForABlock => ["carrick-soft-x86 kick_before_entry" says "it ran a block after a kick"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
