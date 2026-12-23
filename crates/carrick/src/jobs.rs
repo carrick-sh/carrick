@@ -33,6 +33,8 @@ pub(crate) struct Board {
 struct Now {
     /// The kernel's [`NextCommand`](carrick_wire::Request::NextCommand). It keeps one out all the time.
     asking: Option<(GuestBuf, ReplyTo)>,
+    /// How often it has asked.
+    asked: u64,
     /// By their number. A program stays until it is over and its [`Running`](crate::Running) has gone.
     jobs: BTreeMap<u32, Job>,
     last_job: u32,
@@ -267,6 +269,7 @@ impl Board {
         Board {
             now: Mutex::new(Now {
                 asking: None,
+                asked: 0,
                 jobs: BTreeMap::new(),
                 last_job: 0,
                 offers: BTreeMap::new(),
@@ -372,6 +375,26 @@ impl Board {
             State::Ended(end) => Some(Ok(end)),
         })?
     }
+    /// Has the kernel end this program, unless it's over. As for a launch, it waits for the kernel to ask. And
+    /// then until it asks again, because by then it has done it.
+    pub fn kill(&self, job: JobId) -> Result<(), Error> {
+        let question = self.wait(|now| {
+            if now.stopping && wrong!(NoKillInTheGrace) {
+                return Some(Err(Error::Stopped));
+            }
+            // First of all: there may be no kernel any more that could ask.
+            if now.jobs.get(&job.0)?.state.is_over() && !wrong!(KillsWhatIsOver) {
+                return Some(Ok(None));
+            }
+            let question = now.asking.take()?;
+            Some(Ok(Some((question, now.asked))))
+        })??;
+        let Some((question, before)) = question else {
+            return Ok(());
+        };
+        tell(question, Verb::Kill, job);
+        self.wait(|now| (now.asked != before || wrong!(KillReturnsTooEarly)).then_some(()))
+    }
     /// For whoever reads the program's pipes, and so can't wait here. It is woken when the program is over, or the
     /// machine. All that the program wrote is in its pipes by then.
     pub fn when_over(&self, job: JobId) -> io::Result<Woken> {
@@ -415,7 +438,7 @@ impl Board {
         drop(self.changed.wait_timeout_while(now, grace, |now| {
             now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
         }));
-        let (into, reply) = self.wait(|now| {
+        let asked = self.wait(|now| {
             let asked = now.asking.take()?;
             // From the moment on in which the kernel hears of it, nobody waits for whoever reads a pipe.
             if let Some((reactor, _)) = &now.reactor {
@@ -423,20 +446,10 @@ impl Board {
             }
             Some(asked)
         })?;
-        let stop = Command {
-            verb: Verb::Stop as u32,
-            job: JobId(0),
-            personality: PersonalityName::of(b""),
-            stdio: [Offer::NONE; 3],
-            payload: 0,
-        };
         if wrong!(NoSecondGrace) {
             self.cut_lent();
         }
-        // `wants_command` has made sure that there is room.
-        if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
-            reply.send(Reply { count, error: None });
-        }
+        tell(asked, Verb::Stop, JobId(0));
         let goes_on = |now: &mut Now| now.over.is_none();
         drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
         // If the kernel has halted by now, nothing is left to cut.
@@ -469,6 +482,20 @@ impl Board {
     pub fn doorbells_and_stops(&self) -> (u64, u64) {
         let now = self.now();
         (now.doorbells, now.stops)
+    }
+}
+/// A command that is only about a job, or about none.
+fn tell((into, reply): (GuestBuf, ReplyTo), verb: Verb, job: JobId) {
+    let command = Command {
+        verb: verb as u32,
+        job,
+        personality: PersonalityName::of(b""),
+        stdio: [Offer::NONE; 3],
+        payload: 0,
+    };
+    // `wants_command` has made sure that there is room.
+    if let Some(count) = into.fill([bytes_of(&command), &[]]) {
+        reply.send(Reply { count, error: None });
     }
 }
 /// A program, and where its standard output and error go.
@@ -577,6 +604,7 @@ impl Board {
             "asks for a command, and has no room for one"
         } else {
             now.asking = Some((into, reply));
+            now.asked = now.asked.wrapping_add(1);
             self.changed.notify_all();
             return Ok(());
         };
@@ -908,6 +936,30 @@ mod tests {
             // It hears of the end too, and not only of the program's.
             board.end(None, Vec::new());
             assert!(matches!(stop.hears(), Err(Error::Stopped)));
+        }
+    }
+
+    /// The kernel has carried out a kill once it asks for the next command.
+    #[test]
+    fn a_kill_returns_once_it_is_done() {
+        for round in 0..ROUNDS {
+            let (board, kernel) = (board(), Kernel::new());
+            let asks = || {
+                let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+                assert!(board.wants_command(into, reply).is_ok());
+            };
+            asks();
+            let done = Arc::new(AtomicBool::new(false));
+            let its = done.clone();
+            let kills = Waits::new(&board, move |board| {
+                board.kill(JOB).unwrap();
+                its.load(Relaxed)
+            });
+            kernel.hears();
+            later(round);
+            done.store(true, Relaxed);
+            asks();
+            assert!(kills.hears(), "the kernel hasn't carried it out yet");
         }
     }
 

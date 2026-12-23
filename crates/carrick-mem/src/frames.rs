@@ -12,7 +12,7 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, wrong,
+    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -89,7 +89,7 @@ impl<S: Sys> Memory<S> {
         at: &mut At<'_, H>,
         v: T,
     ) -> Result<&'static T, NoMemory> {
-        let place = ManuallyDrop::new(Room::<S>::new(at, Layout::new::<T>())?).at();
+        let place = Room::<S>::new(at, Layout::new::<T>())?.keep();
         let place = place.cast::<T>();
         // SAFETY: new memory of the right size, which nobody ever gives back.
         unsafe {
@@ -108,7 +108,7 @@ impl<S: Sys> Memory<S> {
         n: usize,
     ) -> Result<&'static [T], NoMemory> {
         let what = Layout::array::<T>(n).map_err(|_| NoMemory)?;
-        let place = ManuallyDrop::new(Room::<S>::new(at, what)?).at();
+        let place = Room::<S>::new(at, what)?.keep();
         // SAFETY: as above. Whatever bytes an `Atomics` has are a value, and so are zeros.
         unsafe {
             place.write_bytes(0, what.size());
@@ -382,7 +382,7 @@ impl<S: Sys> Frames<S> {
         Ok(table)
     }
     /// All of RAM is in one window, so a place in it says which frame it is.
-    fn frame_at(&self, place: NonNull<u8>) -> Frame {
+    pub fn frame_at(&self, place: NonNull<u8>) -> Frame {
         let from = S::A::window(self.first).addr().get();
         Frame(self.first.0 + ((place.addr().get() - from) / PAGE) as u64)
     }
@@ -401,12 +401,14 @@ impl<S: Sys> Frames<S> {
     }
     /// One less has it. True if that was the last one.
     fn let_go(&self, frame: Frame) -> bool {
-        let old = self.count_of(frame).fetch_sub(1, Release);
+        // As for a `Ref`: the next owner's writes come after all of ours.
+        let order = order!(Release, AFrameGoesInSilence);
+        let old = self.count_of(frame).fetch_sub(1, order);
         check(
             matches!(Now::read(old), Now::Out(_)),
             "PAGE: a frame came back that wasn't out",
         );
-        if old == 1 {
+        if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
         old == 1

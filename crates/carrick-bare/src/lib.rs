@@ -182,6 +182,10 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "x86_a_flush_reaches_every_cpu",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
         name: "x86_unknown_interrupt",
         rule: TestRule::Fatal,
     },

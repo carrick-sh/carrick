@@ -3,6 +3,12 @@ carrick_wire::mistakes! {
     /// The loader keeps a trace ring for the first CPU only, so the second writes into whatever comes
     /// after it.
     RingsForOneCpu => ["carrick-machine the_loader_keeps_its_places_apart" says "place 4 for"];
+    /// A kick interrupts the CPU, and only then says why. The CPU looks in between and goes on.
+    KickBeforeItsReason => ["carrick-machine kick_before_listen_is_kept_and_stop_clears_target"
+        says "the CPU is out, and nobody had asked for that"];
+    /// A CPU can't be made, and the others go on waiting for it.
+    AbortTellsNobody => ["carrick-machine roster::tests::one_failed_bind_stops_all"
+        says "nobody told it"];
     /// The loader forgets what the kernel needs behind its places. So a machine starts with too little memory, and its
     /// kernel breaks down.
     KernelNeedsForgotten => ["carrick-machine ram_too_small_for_the_tables_is_refused"

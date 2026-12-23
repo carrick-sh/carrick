@@ -182,6 +182,11 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
 /// Interrupts the CPU that has this address.
 pub(super) fn interrupt(affinity: u64) {
     let [target, one, two, three] = [0, 8, 16, 24].map(|shift| affinity >> shift & 0xff);
+    let one = if wrong!(AWakeStaysInTheFirst16) {
+        0
+    } else {
+        one
+    };
     let cluster = three << 48 | two << 32 | one << 16 | (target / 16) << 44;
     barrier(); // what we want it to see comes first
     write!("s3_0_c12_c11_5", cluster | WAKE << 24 | 1 << (target % 16)); // ICC_SGI1R_EL1

@@ -1,0 +1,81 @@
+//! Memory that a test has taken, so that nobody else gets it. So whoever allocates fails exactly where the test
+//! wants that.
+use carrick_arch::{KernelStack, PAGE};
+use carrick_kernel::drain_here;
+use carrick_mem::{Array, Bytes, Counted, Sys};
+use carrick_sync::{At, Top};
+
+pub struct Hoard<S: Sys> {
+    frames: Array<Counted<S>, S>,
+    stacks: Array<KernelStack, S>,
+    /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
+    pieces: [Array<Bytes<S>, S>; SIZES],
+}
+/// How many sizes a piece of the heap can have.
+pub const SIZES: usize = 7;
+/// More pieces than a launch needs of any size.
+pub const ENOUGH: usize = 16;
+impl<S: Sys> Hoard<S> {
+    /// Of a machine that has so many bytes.
+    pub fn new(at: &mut At<'_, Top>, ram: u64) -> Hoard<S> {
+        let mut all = Hoard {
+            frames: Array::new(),
+            stacks: Array::new(),
+            pieces: [const { Array::new() }; SIZES],
+        };
+        let frames = (ram / PAGE as u64) as usize;
+        all.frames.reserve(at, frames).expect("room for the frames");
+        all.stacks.reserve(at, 64).expect("room for the stacks");
+        for pieces in &mut all.pieces {
+            pieces.reserve(at, 8_192).expect("room for the pieces")
+        }
+        all
+    }
+    /// Takes all that there is, and then leaves just so much: these frames, these spare stacks, and enough pieces of
+    /// all sizes but one. Without a number, the spare stacks stay where they are. Only a test in which some CPU is
+    /// busy until [`give_back`](Hoard::give_back) may take them: the idle check wants a thread for each stack that
+    /// is out (STACK).
+    pub fn leave(
+        &mut self,
+        at: &mut At<'_, Top>,
+        frames: usize,
+        stacks: Option<usize>,
+        short: Option<(usize, usize)>,
+    ) {
+        static ZEROS: [u8; PAGE] = [0; PAGE];
+        let memory = S::memory();
+        drain_here::<S>(&mut at.lend());
+        while let Ok(frame) = memory.frames.take(at) {
+            self.frames
+                .push(frame)
+                .ok()
+                .expect("no more than there are")
+        }
+        // Without a frame, nobody can make a new stack or a new piece.
+        while stacks.is_some()
+            && let Ok(stack) = memory.stacks.take(at)
+        {
+            self.stacks.push(stack).expect("room")
+        }
+        for (size, pieces) in self.pieces.iter_mut().enumerate() {
+            while let Ok(piece) = Bytes::new(at, &ZEROS[..64 << size]) {
+                pieces.push(piece).ok().expect("room")
+            }
+            let few = short.filter(|short| short.0 == size);
+            (0..few.map_or(ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
+        }
+        (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
+        for _ in 0..stacks.unwrap_or(0) {
+            memory
+                .stacks
+                .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
+        }
+        drain_here::<S>(&mut at.lend())
+    }
+    /// A stack doesn't go back by itself.
+    pub fn give_back(mut self, at: &mut At<'_, Top>) {
+        while let Some(stack) = self.stacks.pop() {
+            S::memory().stacks.give(&mut at.lend(), stack)
+        }
+    }
+}

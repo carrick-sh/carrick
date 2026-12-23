@@ -64,7 +64,6 @@ pub struct Requests<S: Sys> {
     pub(crate) commands: Gate<Commands, ObjectL, S>,
     pub(crate) reports: Gate<Reports, ObjectL, S>,
     pub(crate) streams: Pool<Stream<S>>,
-    pub(crate) channels: Pool<Channel<S>>,
 }
 impl<S: Sys> Requests<S> {
     /// It can't allocate: there is no memory yet.
@@ -76,7 +75,6 @@ impl<S: Sys> Requests<S> {
             commands: Gate::new(Commands::Unasked(COMMANDS)),
             reports: Gate::new(Reports(Some(REPORTS))),
             streams: Pool::new::<S>(),
-            channels: Pool::new::<S>(),
         }
     }
     /// A number for a new stream. It says which slots the stream has: for receiving, sending and control.
@@ -96,7 +94,7 @@ impl<S: Sys> Requests<S> {
         let commands = self
             .commands
             .with(at, |commands, _| matches!(commands, Commands::Unasked(_)));
-        let reports = self.reports.with(at, |reports, _| reports.0.is_some());
+        let reports = self.reports.with(at, |reports, _| reports.is_here());
         let none = |ids: &mut Ids| ids.0.iter().all(|word| *word == 0);
         commands && reports && self.ids.with(at, |ids, _| none(ids))
     }
@@ -171,13 +169,18 @@ impl State for Commands {
 }
 /// The one slot for reports. Whoever gets it sends the news that they asked for it with.
 pub(crate) struct Reports(Option<OwnedSlot>);
+impl Reports {
+    pub(crate) fn is_here(&self) -> bool {
+        self.0.is_some()
+    }
+}
 impl State for Reports {
     type Want = News;
     type Got = (OwnedSlot, News);
     const NAME: &'static str = "the slot for reports";
     const FIFO: bool = true;
     fn ready(&self, _: &News) -> bool {
-        self.0.is_some()
+        self.is_here()
     }
     fn take(&mut self, news: &News) -> (OwnedSlot, News) {
         (must(self.0.take(), "`ready` said so"), *news)
@@ -328,7 +331,8 @@ impl<S: Sys> HostPort<S> {
                 Channel::answered(&channel, at, half, slot, reply)
             }
             InFlight::Command => {
-                check(reply.error.is_none(), "the host has no more commands");
+                let why = "SLOT: the host dropped the question for a command";
+                check(reply.error.is_none(), why);
                 let commands = &self.requests.commands;
                 commands.with(at, |it, _| *it = Commands::Come(slot, reply.count))
             }
@@ -344,7 +348,7 @@ const NOT_OUT: &str = "SLOT: the host answered a request that isn't out";
 /// The host is held to its rules, as it holds us to ours.
 pub(crate) fn moved_nothing(reply: &Reply) {
     check(
-        reply.count == 0,
+        reply.count == 0 || wrong!(BytesForNothingPass),
         "SLOT: the host moved bytes that nobody asked for",
     )
 }
@@ -353,7 +357,7 @@ pub(crate) fn moved_nothing(reply: &Reply) {
 pub(crate) fn only_done(reply: &Reply) {
     moved_nothing(reply);
     check(
-        reply.error.is_none(),
+        reply.error.is_none() || wrong!(RefusedReportPasses),
         "SLOT: the host refused what it can't refuse",
     )
 }

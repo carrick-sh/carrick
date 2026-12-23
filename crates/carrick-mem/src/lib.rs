@@ -7,6 +7,7 @@ mod collections;
 mod frames;
 mod free_list;
 mod heap;
+mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod ref_;

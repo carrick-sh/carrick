@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Error, Kept, LaunchSpec, Machine, StartError, Stdio, System};
+use carrick::{Counts, Error, Kept, LaunchSpec, Machine, Running, StartError, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
@@ -13,7 +13,16 @@ use carrick_ladder::{
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
-use std::{io::Read, num::NonZeroU64, sync::LazyLock, thread, time::Duration};
+use std::{
+    io::Read,
+    num::NonZeroU64,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    thread,
+    time::Duration,
+};
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 
@@ -74,17 +83,21 @@ const EXITED: End = End {
     how: How::Exited,
     code: 0,
 };
+const KILLED: End = End {
+    how: How::Killed,
+    code: 0,
+};
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
     machine
         .shutdown_counted(Duration::ZERO)
         .expect("both CPUs halt")
 }
-/// How many frames, objects and kernel stacks are still out in the end.
+/// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
     [
         (Count::FrameOut, Count::FrameBack),
-        (Count::ObjectMade, Count::ObjectEnded),
+        (Count::PieceOut, Count::PieceBack),
         (Count::StackOut, Count::StackBack),
     ]
     .map(|(out, back)| counts.kernel[out as usize] - counts.kernel[back as usize])
@@ -130,7 +143,11 @@ fn a_second_program_leaves_no_more_than_the_first() {
             (0..programs).for_each(|_| says_hello(&machine));
             left(&stop(machine))
         };
-        assert_eq!(after(1), after(2), "frames, objects and kernel stacks");
+        assert_eq!(
+            after(1),
+            after(2),
+            "frames, pieces of the heap and kernel stacks"
+        );
     })
 }
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.
@@ -287,17 +304,90 @@ fn a_program_that_prints_for_ever() {
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
-/// It waits for another program that never comes. 1.3c will end it. Until then the kernel says what is wrong.
+/// One that waits for another program for ever, one that prints for ever, and one on each CPU that computes and
+/// never calls the kernel. And one that was started when no CPU was left for it.
 #[test]
-fn a_stop_beside_a_program_that_sleeps() {
+fn a_kill_ends_any_program() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let all = busy(&machine);
+            let late = machine.run(program("toy_hello")).expect("a launch");
+            for running in all.iter().chain([&late]) {
+                running.kill().expect("the kernel hears it");
+            }
+            for running in all {
+                let output = running.wait_with_output().expect("it was running");
+                assert_eq!(output.end, KILLED);
+            }
+            // The CPUs had something else to do, or perhaps one of the others was gone already.
+            let late = late.wait_with_output();
+            let never_ran = matches!(late, Err(Error::NotStarted(StartError::Killed)));
+            let ran = matches!(&late, Ok(output) if [KILLED, EXITED].contains(&output.end));
+            assert!(never_ran || ran, "{late:?}");
+            says_hello(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+        }
+    })
+}
+/// The same programs, and nobody kills them. The machine is to stop at once.
+#[test]
+fn a_stop_ends_every_program() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let all = busy(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+            for running in all {
+                assert_eq!(running.wait().expect("it was running"), KILLED);
+            }
+        }
+    })
+}
+/// Both CPUs compute from now on, and two more programs are there.
+fn busy(machine: &Machine) -> [Running; 4] {
+    ["toy_token", "toy_endless", "toy_spins", "toy_spins"].map(|name| {
+        let running = machine.run(LaunchSpec {
+            // More than it can print meanwhile.
+            stdout: Stdio::Captured { most: 1 << 30 },
+            ..program(name)
+        });
+        let running = running.expect("a launch");
+        running.loaded().expect("it runs");
+        running
+    })
+}
+#[test]
+fn a_kill_for_a_program_that_is_over() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(program("toy_hello")).expect("a launch");
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        running.kill().expect("it's over already");
+        assert_eq!(left(&stop(machine)), NOTHING);
+        running.kill().expect("it's over already");
+        assert_eq!(running.wait().expect("it has ended"), EXITED);
+    })
+}
+/// The machine is to stop once its program has ended, and that never does.
+#[test]
+fn a_kill_ends_the_grace() {
     alone(|| {
         let machine = machine();
         let running = machine.run(program("toy_token")).expect("a launch");
-        running.loaded().expect("it runs");
-        drop(running);
-        let end = machine.shutdown_counted(Duration::ZERO);
-        let why = format!("{:?}", end.expect_err("it should have crashed"));
-        assert!(why.contains("`Stop` while programs run"), "{why}");
+        // Or the kill may come first on a busy machine, and then it never started.
+        running.loaded().expect("it has loaded");
+        let other = machine.clone();
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT * 100));
+        // The kernel never sees this one, but the machine says when it takes no more.
+        let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
+        while !matches!(other.run(too_long()), Err(Error::Stopped)) {
+            thread::yield_now()
+        }
+        running.kill().expect("it can still be killed");
+        let counts = stops.join().expect("no panic").expect("both CPUs halt");
+        assert_eq!(left(&counts), NOTHING);
+        assert_eq!(running.wait().expect("it has loaded"), KILLED);
     })
 }
 /// Nobody wants the program's output, and it writes 100 times as much as a stream holds. It never hears of that,
@@ -341,6 +431,109 @@ fn many_programs_side_by_side() {
     })
 }
 
+/// Starts one more like itself, waits for it, and ends with its code. So a chain of them grows until there is no
+/// memory for the next.
+#[cfg(target_arch = "x86_64")]
+const CHAIN: [u8; 30] = [
+    0x48, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff, // lea rdi, [rip - 7]
+    0xbe, 30, 0, 0, 0, // mov esi, 30
+    0xb8, 3, 0, 0, 0, // mov eax, 3
+    0x0f, 0x05, // syscall
+    0x89, 0xc7, // mov edi, eax
+    0xb8, 2, 0, 0, 0, // mov eax, 2
+    0x0f, 0x05, // syscall
+    0x0f, 0x0b, // ud2
+];
+#[cfg(target_arch = "aarch64")]
+const CHAIN: [u8; 28] = [
+    0x00, 0x00, 0x00, 0x10, // adr x0, .
+    0x81, 0x03, 0x80, 0xd2, // mov x1, #28
+    0x68, 0x00, 0x80, 0xd2, // mov x8, #3
+    0x01, 0x00, 0x00, 0xd4, // svc #0
+    0x48, 0x00, 0x80, 0xd2, // mov x8, #2
+    0x01, 0x00, 0x00, 0xd4, // svc #0
+    0x00, 0x00, 0x20, 0xd4, // brk #0
+];
+/// This thread, and all that it starts, have to share this many of the host's CPUs. A Mac has nothing for that.
+fn share_cpus(most: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain sets of bits, for this thread only.
+    unsafe {
+        let size = size_of::<libc::cpu_set_t>();
+        let [mut may, mut some]: [libc::cpu_set_t; 2] = std::mem::zeroed();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut may), 0);
+        let all = 0..libc::CPU_SETSIZE as usize;
+        for cpu in all.filter(|&cpu| libc::CPU_ISSET(cpu, &may)).take(most) {
+            libc::CPU_SET(cpu, &mut some)
+        }
+        assert_eq!(libc::sched_setaffinity(0, size, &some), 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = most;
+}
+/// Programs that print, fault, start others and lose their reader, from six threads at once, and the host has
+/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long. And there are more
+/// than 16, because both of our CPUs are told to wake in groups of that many.
+#[test]
+fn a_storm_on_more_cpus_than_the_host_has() {
+    alone(|| {
+        share_cpus(4);
+        let host = thread::available_parallelism().expect("a number").get() as u32;
+        let machine = with_cpus(20.max(host + 1));
+        let ended = [const { AtomicU32::new(0) }; 4];
+        thread::scope(|all| {
+            for thread in 0..6 {
+                let (machine, ended) = (&machine, &ended);
+                all.spawn(move || {
+                    for n in 0..60 {
+                        let which = (n * 7 + thread) % 4;
+                        if in_a_storm(machine, which, n) {
+                            ended[which].fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // Without memory, a launch may say so at any time, and that alone would be no storm.
+        let ended = ended.map(AtomicU32::into_inner);
+        assert!(!ended.contains(&0), "none of one kind has run: {ended:?}");
+        // Whoever has lost its reader may still run.
+        let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
+        assert_eq!(left(&counts), NOTHING);
+    })
+}
+/// Whether it has run, and somebody has seen how it ended.
+fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
+    let program = match which {
+        0 => program("toy_hello"),
+        1 => program("toy_pages"),
+        2 => LaunchSpec::new(TOY, CHAIN.to_vec()),
+        _ => program("toy_undefined"),
+    };
+    let running = machine.run(LaunchSpec {
+        stdout: Stdio::Captured { most: 3000 },
+        stderr: Stdio::Captured { most: 1 },
+        ..program
+    });
+    let running = running.expect("a launch");
+    if n.is_multiple_of(5) {
+        drop(running);
+        return false;
+    }
+    let output = match running.wait_with_output() {
+        // The chains take all there is.
+        Err(Error::NotStarted(StartError::NoMemory)) => return false,
+        output => output.expect("it ends"),
+    };
+    let (end, bytes) = (output.end, output.stdout.bytes);
+    match which {
+        0 => assert_eq!((end, &bytes[..]), (EXITED, &b"hello from toy\n"[..])),
+        1 => assert!(output.stdout.cut && bytes.len() == 3000, "{end:?}"),
+        2 => assert_eq!((end.how, bytes.len()), (How::Exited, 0)),
+        _ => assert_eq!((end.how, bytes.len()), (How::Faulted, 0)),
+    }
+    true
+}
 /// This kernel, but it takes `more` bytes of RAM behind everything else that it has.
 fn longer(more: u64) -> Vec<u8> {
     let mut kernel = KERNEL.clone();

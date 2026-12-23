@@ -6,6 +6,14 @@ carrick_wire::mistakes! {
     /// A CPU that has an alarm keeps it, whatever it is told.
     TheOldAlarmStays => ["carrick-ladder an_alarm_comes_in_time_and_once"
         says "the old alarm came"];
+    /// An alarm that is set just as the old one rings is never lost.
+    ANewAlarmAlwaysStays => ["carrick-ladder an_alarm_that_rings_takes_the_next_one_along"
+        says "passes, and should stop"];
+    /// A CPU gives back every page table that it gets for a stack.
+    NoStackKeepsATable => ["carrick-ladder one_table_is_for_64_stacks" says "nobody needed a table"];
+    /// A kernel that frees the frames of a stack, and gives them to another one, never finds out.
+    AFrameIsInTwoStacks => ["carrick-ladder a_frame_is_in_one_stack"
+        says "passes, and should stop"];
     /// A thread that another CPU runs next still has the last one's data.
     AThreadKeepsItsCpu => ["carrick-ladder two_cpus_switch_threads"
         says "a thread has another CPU than the one that switched to it"];
@@ -14,6 +22,9 @@ carrick_wire::mistakes! {
         says "somebody came back from the dead"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.
+    AFindingWaitsForTheOthers => ["carrick-ladder a_finding_waits_for_nobody"
+        says "the machine goes on, and a CPU has failed"];
     /// What a CPU was told before it began is wiped out when it begins. That takes a quick waker, so the mistake
     /// waits there until one has come.
     AnEarlyWakeIsLost => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];

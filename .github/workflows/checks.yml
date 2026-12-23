@@ -62,7 +62,7 @@ jobs:
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,21 +74,28 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - run: rustup toolchain install --no-self-update
       - run: scripts/mistakes.sh
+      # The product doesn't check whether a Shootdown was dropped. It flushes then. The test is ignored in any
+      # other build, so look that it ran.
+      - run: >-
+          cargo test --locked --release -p carrick-ladder --test fake_memory a_dropped_shootdown_still_flushes
+          | tee /dev/stderr | grep 'test result: ok. 1 passed'
+        env:
+          RUSTFLAGS: --cfg carrick_planted
 
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
-      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm
+      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm --test spin
         env:
           STORM_SECS: 2
           MIRIFLAGS: -Zmiri-env-forward=STORM_SECS
-      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm
+      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm --test spin
         env:
           STORM_SECS: 2
           MIRIFLAGS: -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
@@ -144,6 +151,51 @@ jobs:
           whatever_isnt_done_is_the_result
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+      # Whoever drops the last reference has to see what the others did, and no x86-64 CPU shows it if not.
+      - run: >-
+          scripts/miri-each.sh last_count
+          the_last_ref_sees_what_the_others_did
+          the_last_count_on_a_frame_sees_what_the_others_did
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+      # The planted mistakes that show only here. The job `mistakes` leaves them out.
+      - run: scripts/mistakes.sh miri
+
+  # The kernel that ships, whole, with a host, on CPUs that promise no more than a real one. The borrow rules would
+  # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
+  miri-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
+      - run: >-
+          scripts/miri-each.sh streams
+          two_writers_keep_their_lines_whole
+          the_last_end_closes_after_the_bytes
+          a_host_that_closes_beside_a_writer
+          a_host_that_answers_in_any_order
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+      - run: >-
+          scripts/miri-each.sh fake_kernel
+          a_thread_is_whole_on_the_next_cpu
+          a_cpu_that_wakes_waits_for_the_one_that_looks
+          a_kill_meets_a_programs_own_end
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+      - run: >-
+          scripts/miri-each.sh jobs
+          a_killed_writer_leaves_its_room
+          two_programs_that_end_at_once_are_both_reported
+          stop_ends_everything_and_halts
+          a_stop_beside_a_launch
+          kills_at_any_time
+          a_command_comes_as_a_wait_ends
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
@@ -157,3 +209,4 @@ jobs:
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
+      - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture

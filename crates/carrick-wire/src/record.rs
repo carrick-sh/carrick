@@ -37,11 +37,12 @@ pub enum Count {
     Reply,
     Flush,
     /// Held by a `Counted` or an `Array`. The heap's own pages and what is kept for ever aren't
-    /// counted.
+    /// counted, here and below.
     FrameOut,
     FrameBack,
-    ObjectMade,
-    ObjectEnded,
+    /// Of the kernel's heap. Each object is one, and so is an entry of a map.
+    PieceOut,
+    PieceBack,
     StackOut,
     StackBack,
 }

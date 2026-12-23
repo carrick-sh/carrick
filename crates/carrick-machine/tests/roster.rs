@@ -1,7 +1,6 @@
 //! The start sequence, with threads and no CPUs.
-use carrick_machine::{CpuCount, CpuError, CpuId, Roster, StartAborted};
+use carrick_machine::{CpuCount, CpuId, Roster};
 use std::{
-    io,
     sync::mpsc::{RecvTimeoutError, channel},
     thread,
     time::Duration,
@@ -60,26 +59,4 @@ fn nobody_leaves_before_the_last_cpu_stops() {
     });
     assert_eq!(early, Err(RecvTimeoutError::Timeout), "left while one ran");
     assert_eq!(news.try_iter().count(), CPUS as usize - 1);
-}
-
-#[test]
-fn one_failed_bind_stops_all() {
-    let (roster, seats) = Roster::new(CpuCount::new(CPUS).unwrap());
-    let why = |text: &str| CpuError(io::Error::other(text.to_owned()));
-    thread::scope(|s| {
-        let (bad, good) = seats.split_first().unwrap();
-        let waiting: Vec<_> = good
-            .iter()
-            .map(|_| s.spawn(|| roster.all_bound().map(drop)))
-            .collect();
-        roster.abort(bad.id(), why("no room"));
-        for thread in waiting {
-            assert_eq!(thread.join().unwrap(), Err(StartAborted));
-        }
-    });
-    // One that comes late learns it too, and the first reason stays.
-    assert_eq!(roster.all_bound().map(drop), Err(StartAborted));
-    roster.abort(CpuId(2), why("no room either"));
-    let (id, CpuError(first)) = roster.failure().expect("a reason");
-    assert_eq!((id, first.to_string().as_str()), (CpuId(0), "no room"));
 }

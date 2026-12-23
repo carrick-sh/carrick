@@ -3,7 +3,7 @@
 use crate::ThisCpu;
 use carrick_arch::Arch;
 use carrick_mem::Sys;
-use carrick_wire::{Count, Event, TraceRing, index, low_half, must};
+use carrick_wire::{Count, Event, TraceRing, index, low_half, must, wrong};
 use core::sync::atomic::Ordering::{Relaxed, Release};
 
 /// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
@@ -27,6 +27,16 @@ pub(crate) fn count<S: Sys>(what: Count) {
     must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
 }
 fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
+    let mine = if wrong!(AllTraceIntoOneRing) {
+        0
+    } else {
+        cpu.id().0 as usize
+    };
+    let mine = if wrong!(TraceIntoTheNextRing) {
+        mine ^ 1
+    } else {
+        mine
+    };
     // SAFETY: the loader made one for each CPU, one after the other, and all their uses are atomic.
-    unsafe { cpu.ground.rings.add(cpu.id().0 as usize).as_ref() }
+    unsafe { cpu.ground.rings.add(mine).as_ref() }
 }

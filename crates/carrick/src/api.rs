@@ -253,8 +253,9 @@ impl Builder {
 }
 fn chance() -> io::Result<[u8; 32]> {
     let mut seed = [0; 32];
+    let all = if wrong!(HalfASeed) { 16 } else { seed.len() };
     // SAFETY: it fills in this many bytes, or fails.
-    match unsafe { libc::getentropy(seed.as_mut_ptr().cast(), seed.len()) } {
+    match unsafe { libc::getentropy(seed.as_mut_ptr().cast(), all) } {
         0 => Ok(seed),
         _ => Err(io::Error::last_os_error()),
     }
@@ -329,6 +330,13 @@ impl Running {
     /// or where this process's own goes. What it has started may go on, and still write.
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
+    }
+    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    ///
+    /// Returns once the kernel has done it, and [`wait`](Running::wait) says what became of the program: it may
+    /// have ended by itself just before that. Its output up to then still comes.
+    pub fn kill(&self) -> Result<(), Error> {
+        self.board.kill(self.job)
     }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
     /// let go of it, and all that it has started, or with the machine.
@@ -571,6 +579,16 @@ mod tests {
     }
     fn machine() -> Machine {
         builder().start(LIMIT).expect("a machine")
+    }
+    /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
+    /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
+    #[test]
+    fn every_byte_of_a_seed_is_random() {
+        let [first, others @ ..] = [(); 10].map(|()| chance().expect("the host has some"));
+        for (place, byte) in first.iter().enumerate() {
+            let changes = others.iter().any(|other| other[place] != *byte);
+            assert!(changes, "byte {place} of a seed is always {byte}");
+        }
     }
     /// It has nothing to do, so it never ends.
     fn nothing() -> LaunchSpec {

@@ -62,6 +62,18 @@ fn the_last_ref_ends_at_a_drain_point() {
     passes("the_last_ref_ends_at_a_drain_point", 5_000);
 }
 #[test]
+fn a_pool_knows_who_is_live() {
+    let end = passes("a_pool_knows_who_is_live", 20_000);
+    println!("they saw {} of each other's", end.out[0]);
+}
+#[test]
+fn control_a_walk_after_a_stranger() {
+    stops(
+        "control_a_walk_after_a_stranger",
+        "a walk goes on after an object of another pool",
+    );
+}
+#[test]
 fn collections_keep_what_they_hold() {
     passes("collections_keep_what_they_hold", 20);
 }

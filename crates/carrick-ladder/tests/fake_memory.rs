@@ -129,6 +129,7 @@ mod rows {
         control_link_written_after_it_was_freed: WRITTEN;
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
+        control_a_walk_after_a_stranger: "a walk goes on after an object of another pool";
         control_copy_into_another_space: "slice 2: another program's memory";
     }
 }
@@ -214,11 +215,11 @@ const MAKERS: [(&str, Make); 5] = [
         Bytes::<Fake>::new(at, &[1; 5 * PAGE]).map(drop)
     }),
 ];
-/// What is out: frames, objects and stacks.
+/// What is out: frames, pieces of the heap and stacks.
 fn left() -> [u64; 3] {
     [
         out(Count::FrameOut, Count::FrameBack),
-        out(Count::ObjectMade, Count::ObjectEnded),
+        out(Count::PieceOut, Count::PieceBack),
         out(Count::StackOut, Count::StackBack),
     ]
 }
@@ -296,9 +297,14 @@ fn memory_runs_out_at_each_allocation() {
             for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
                 let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
-                // A stack stays for the next one, so from now on none is new.
+                // A stack stays for the next one, so from now on none is new. It is the machine's first, so its
+                // page table stays too.
                 let frames = refuse_each(cx, &mut hoard, None, (what, make));
-                let stays = if new > frames { KernelStack::PAGES } else { 0 };
+                let stays = if new > frames {
+                    KernelStack::PAGES + 1
+                } else {
+                    0
+                };
                 let mut pieces = 0;
                 for size in 0..hoard.0.len() {
                     // Until it needs no more of them than there are.
