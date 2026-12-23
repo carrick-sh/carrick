@@ -210,7 +210,10 @@ impl<S: Sys> Kernel<S> {
         let mut last = None;
         while let Some(process) = self.processes.after(&mut at.lend(), last.as_ref()) {
             process.end(at, Kill::Asked);
-            last = Some(process)
+            last = Some(process);
+            if wrong!(StopEndsOneProgram) {
+                break;
+            }
         }
     }
 }

@@ -455,6 +455,7 @@ unsafe impl Arch for FakeCpu {
         _: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        machine().stop_if_held(Host::NEW_STACK, 1);
         static MAPPED: [AtomicBool; FakeCpu::STACKS] =
             [const { AtomicBool::new(false) }; FakeCpu::STACKS];
         let lowest = Self::stack_at(place);

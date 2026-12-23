@@ -272,6 +272,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::Pending => {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
                 cpu.catch_up(&mut at);
+                // That may have made a thread ready, and each CPU may have a program that never calls. So the
+                // control thread gets a CPU for every command.
+                (self.kernel().give_way)(&mut self.at)
             }
         }
     }

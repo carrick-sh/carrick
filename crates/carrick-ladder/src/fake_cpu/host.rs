@@ -7,8 +7,9 @@
 //! Not for Miri, where nobody knows who sleeps.
 use super::{FakeCpu, Machine, Power, Setup, here, machine, threads};
 use carrick_arch::*;
+use carrick_machine::counts;
 use carrick_wire::{
-    BootRecord, Command, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
+    BootRecord, Command, Count, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
 };
 use std::{
     collections::VecDeque,
@@ -41,6 +42,9 @@ impl Host {
         let (machine, _) = threads::start(setup, main, true);
         Host { machine }
     }
+    /// Where a CPU is that is about to map a new kernel stack, for [`hold`](Host::hold). It has no locks there.
+    /// No program has such an address.
+    pub const NEW_STACK: u64 = 1 << 63;
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
     pub fn hold(&mut self, at: u64) {
@@ -129,7 +133,17 @@ impl Host {
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
     }
-    /// Waits until every CPU has halted, and wants each to be content.
+    /// How many frames, objects and kernel stacks the kernel has now. Exact while it sleeps.
+    pub fn out(&self) -> [u64; 3] {
+        let counts = counts(&self.machine.ram, self.machine.record());
+        [
+            (Count::FrameOut, Count::FrameBack),
+            (Count::ObjectMade, Count::ObjectEnded),
+            (Count::StackOut, Count::StackBack),
+        ]
+        .map(|(out, back)| counts[out as usize] - counts[back as usize])
+    }
+    /// Waits until every CPU has halted, and wants each to be content, and nothing to be left of any program.
     pub fn wait_for_the_end(self) {
         let cpus = self.machine.cpus.len();
         let goes_on =
@@ -141,7 +155,13 @@ impl Host {
             vec![HaltCode::DONE; cpus],
             "how the CPUs halted"
         );
-        assert!(power.inbox.asked.is_empty(), "requests that nobody took")
+        assert!(power.inbox.asked.is_empty(), "requests that nobody took");
+        drop(power);
+        let left = self.out();
+        assert_eq!(
+            left, [0; 3],
+            "frames, objects and kernel stacks never came back"
+        )
     }
 }
 
@@ -185,9 +205,11 @@ impl Machine {
         let power = one.woken.wait_while(power, held);
         drop(power.expect("a panic ends the process"))
     }
+    fn record(&self) -> &'static BootRecord {
+        self.hosted.get().expect("this kernel has no host")
+    }
     fn table(&self) -> &'static SlotTable {
-        let record = self.hosted.get().expect("this kernel has no host");
-        let table = FakeCpu::window(Frame(record.slots / PAGE as u64));
+        let table = FakeCpu::window(Frame(self.record().slots / PAGE as u64));
         // SAFETY: the loader put it at the start of a page, for ever, and all its uses are atomic.
         unsafe { table.cast().as_ref() }
     }

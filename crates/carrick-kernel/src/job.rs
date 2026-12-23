@@ -18,7 +18,7 @@ use crate::{
 };
 use carrick_mem::{NoMemory, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top};
-use carrick_wire::{JobId, News, Request, StartError, must, stop, wrong};
+use carrick_wire::{JobId, News, Request, StartError, check, must, stop, wrong};
 use core::hint::spin_loop;
 
 pub(crate) struct Job<S: Sys> {
@@ -106,6 +106,10 @@ impl<S: Sys> Job<S> {
             }
             last = Some(job)
         }
+        check(
+            !wrong!(FinishedJobIsAMistake),
+            "a kill for a job that isn't there",
+        )
     }
     /// The program has ended, or there will never be one.
     fn over(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
@@ -134,7 +138,11 @@ impl<S: Sys> Job<S> {
         });
         match next {
             Some(stream) => {
-                let all = stream.out.with(at, |out, _| out.written());
+                let all = if wrong!(WaitsForTheLastEnd) {
+                    u64::MAX
+                } else {
+                    stream.out.with(at, |out, _| out.written())
+                };
                 let bytes = &stream.out;
                 bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
             }
@@ -143,6 +151,9 @@ impl<S: Sys> Job<S> {
     }
     fn report(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
         let reports = &this.requests.reports;
+        if wrong!(SecondReportIsLost) && !reports.with(at, |reports, _| reports.is_here()) {
+            return;
+        }
         reports.enrol(at, this, |job: &Self| &job.report, news)
     }
 }

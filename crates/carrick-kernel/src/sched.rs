@@ -11,7 +11,7 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu,
-    Platform, RawLock, SpinLock, Timers,
+    Platform, RawLock, SpinLock, Timers, Top,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -159,13 +159,6 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
-        // SAFETY: the running thread's own seat.
-        let thread = unsafe { seat.thread::<A>().as_ref() };
-        // The kernel itself never uses these registers. So only a program can miss them.
-        let mut extra = None;
-        if !thread.space.load(Relaxed).is_null() {
-            A::save_extra(extra.insert(A::Extra::default()))
-        }
         // Another CPU may run the thread as soon as that has said that it sleeps.
         let park = || {
             let here = Desk::<A>::here().seat.get();
@@ -178,15 +171,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
             // SAFETY: none. That's the mistake.
-            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
+            unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
         } else {
-            // SAFETY: as above. `park` stays on this stack until it has been called.
-            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
-        }
-        if let Some(extra) = extra
-            && !wrong!(ExtraStaysBehind)
-        {
-            A::load_extra(&extra)
+            // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
+            unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
         }
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
@@ -422,6 +410,8 @@ enum Left {
         park: unsafe fn(*mut ()) -> bool,
         what: *mut (),
     },
+    /// It could go on, but others are ready too. So it goes behind them.
+    GivesWay,
     /// For good.
     Gone,
 }
@@ -437,6 +427,38 @@ impl Left {
             park: call::<F>,
             what: (&raw mut *park).cast(),
         }
+    }
+}
+
+/// If other threads wait for a CPU, the running one lets them go first.
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
+    let desk = Desk::<A>::here();
+    let alone = desk.queue.with(at, |queue, _| queue.first.is_none());
+    if alone || wrong!(ProgramKeepsItsCpu) {
+        return;
+    }
+    let seat = must(desk.seat.get(), "nobody runs here");
+    // SAFETY: it's the running thread's, which has its own token and no lock.
+    unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+}
+/// [`leave`], for a thread that comes back. It finds its program's registers as they were.
+///
+/// # Safety
+/// As for [`leave`].
+unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
+    // SAFETY: the caller's.
+    let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    // The kernel itself never uses these registers. So only a program can miss them.
+    let mut extra = None;
+    if !thread.space.load(Relaxed).is_null() {
+        A::save_extra(extra.insert(A::Extra::default()))
+    }
+    // SAFETY: the caller's.
+    unsafe { leave::<A>(seat, left) }
+    if let Some(extra) = extra
+        && !wrong!(ExtraStaysBehind)
+    {
+        A::load_extra(&extra)
     }
 }
 
@@ -576,6 +598,14 @@ impl<A: Arch> Desk<A> {
                     // SAFETY: `switch_away` left it there, and nobody has called it.
                     let sleeps = unsafe { park(what) };
                     (!sleeps).then_some(seat)
+                }
+                Left::GivesWay => {
+                    // SAFETY: we're off its stack now, and nobody else runs it: it isn't in the queue.
+                    unsafe {
+                        seat.as_ref().state.set(SeatState::Saved);
+                        ready::<A>(seat, &mut at.lend())
+                    }
+                    None
                 }
                 Left::Gone => {
                     // SAFETY: we're off its stack, and nobody will run it again.

@@ -5,9 +5,8 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    Kernel, Launch, Process, Requests,
+    Kernel, Launch, OutWant, Process, Requests, Stream,
     job::{Job, Stdio, report},
-    stream::Stream,
 };
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
@@ -39,11 +38,17 @@ pub(crate) fn control<S: Sys>(
             return kernel.end_all(at);
         }
         // We have a copy of all that this one says, so the next one may come.
-        requests.ask_for_command(at, into);
+        let late = verb == Verb::Launch && wrong!(AsksOnlyAfter);
+        if !late {
+            requests.ask_for_command(at, into)
+        }
         if verb == Verb::Kill {
             Job::kill(at, kernel, command.job)
         } else {
             launch(at, me, kernel, &command, payload)
+        }
+        if late {
+            requests.ask_for_command(at, into)
         }
     }
 }
@@ -119,6 +124,17 @@ fn launch<S: Sys>(
     };
     let mut stdio = [None, None, None];
     let started = try_to_launch(at, kernel, command, payload, &mut stdio);
+    if let Ok(process) = &started
+        && wrong!(AsksOnlyAfter)
+    {
+        let loaded = process.loaded(at, me, Until::default());
+        check(loaded.is_ok(), "nobody kills the control thread");
+    }
+    if wrong!(WaitsForTheOpens) {
+        for stream in stdio.iter().flatten() {
+            wait(at, me, &stream.channel().out, OutWant::Taken(0));
+        }
+    }
     Job::follow(&job, at, &stdio, started)
 }
 /// What it has opened, it leaves in `stdio`.
@@ -151,6 +167,7 @@ fn open<S: Sys>(
         }
         let same = offers.iter().position(|other| *other == offer);
         let same = same.and_then(|n| stdio.get(n)?.clone());
+        let same = same.filter(|_| !wrong!(SameOfferOpensTwice));
         let stream = match same {
             Some(stream) => stream,
             None => Stream::open(at, requests, offer)?,

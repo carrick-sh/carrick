@@ -102,6 +102,7 @@ pub struct Toy<S: Sys> {
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
+    never: Gate<Never, ObjectL, S>,
     passed: fn(),
 }
 impl<S: Sys> Toy<S> {
@@ -111,6 +112,7 @@ impl<S: Sys> Toy<S> {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
+            never: Gate::new(Never),
             passed,
         }
     }
@@ -139,6 +141,17 @@ impl State for Token {
         self.passes += 1;
         self.passes
     }
+}
+/// What a load waits for that is stuck.
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a toy program's code";
+    fn ready(&self, (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, (): &()) {}
 }
 impl<S: Sys> Personality<S> for Toy<S>
 where
@@ -177,7 +190,13 @@ where
             thread: as_dyn!(thread, dyn ThreadRole<S>),
         })
     }
+    /// Without any code it waits for ever, as a load does whose file never comes.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            // Somebody has killed it. This isn't what the host should hear of that.
+            let never = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
+            return never.or(Err(StartError::BadProgram));
+        }
         load_code(cx, &what.payload)
     }
 }
