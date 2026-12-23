@@ -3,7 +3,7 @@
 //! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
 //! whose outcomes a second program works out.
 //!
-//! loom 0.7.3 fails 19 of these 26.
+//! loom 0.7.3 fails 21 of these 28.
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
@@ -90,7 +90,8 @@ fn a_read_modify_write_may_take_an_old_value() {
 /// comes before the store that it missed.
 #[test]
 fn whoever_has_it_alone_finds_the_newest_value() {
-    fn at_the_end(look: fn(&mut AtomicU32) -> u32) -> BTreeSet<(u32, u32)> {
+    type Look = fn(&mut AtomicU32) -> u32;
+    fn at_the_end(look: Look) -> BTreeSet<(u32, u32)> {
         let all = Arc::new(StdMutex::new(BTreeSet::new()));
         let seen = all.clone();
         loom::model(move || {
@@ -109,7 +110,7 @@ fn whoever_has_it_alone_finds_the_newest_value() {
         let all = all.lock().unwrap().clone();
         all
     }
-    let looks: [(&str, fn(&mut AtomicU32) -> u32); 2] = [
+    let looks: [(&str, Look); 2] = [
         ("with_mut", |x| x.with_mut(|x| *x)),
         // SAFETY: nobody else has it.
         ("unsync_load", |x| unsafe { x.unsync_load() }),
@@ -573,6 +574,22 @@ fn a_thread_may_yield_four_times_while_another_does_nothing() {
     );
 }
 
+/// Each `swap` that finds the lock shut leaves a value of its own, just after the one that it took, and so
+/// before the other thread's unlock. After a yield it has to go on from there, or it would never end.
+#[test]
+fn a_spin_lock_with_swap_ends() {
+    let locks: Body = |s| {
+        while s.x.swap(1, Acquire) == 1 {
+            thread::yield_now();
+        }
+        let seen = s.y.load(Relaxed);
+        s.y.store(seen + 1, Relaxed);
+        s.x.store(0, Release);
+        seen
+    };
+    check("swap", None, [locks, locks], [[0, 1, 0], [1, 0, 0]]);
+}
+
 /// The one that has to wait does so only until the other has made one step. All of its yields can come
 /// before that step.
 #[test]
@@ -689,6 +706,30 @@ fn a_count_can_come_before_or_after_a_drop() {
             "strong_count: only {seen:?}"
         );
     }
+}
+
+/// Whoever sees that the other has let go doesn't yet see what it did before. `strong_count` is a relaxed
+/// load.
+#[test]
+fn a_count_brings_nothing_with_it() {
+    use loom::sync::Arc as Counted;
+    let race = std::panic::catch_unwind(|| {
+        loom::model(|| {
+            let one = Counted::new(UnsafeCell::new(0));
+            let two = one.clone();
+            let other = thread::spawn(move || {
+                // SAFETY: it isn't. That is the point.
+                two.with_mut(|p| unsafe { *p = 1 });
+                drop(two);
+            });
+            if Counted::strong_count(&one) == 1 {
+                // SAFETY: as above.
+                let _ = one.with(|p| unsafe { *p });
+            }
+            other.join().unwrap();
+        });
+    });
+    assert!(race.is_err(), "nobody saw the race behind the count");
 }
 
 /// Whoever lets go last drops the value, and that may be either of them.

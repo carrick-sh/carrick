@@ -64,7 +64,7 @@ Some answers are false alarms. They cost time, and never hide a mistake:
 
 `cargo test -p loom` runs loom's own tests, and two of ours:
 
-- `known_answers`: 26 tests with small programs whose outcomes we know by hand. 0.7.3 fails 19 of them.
+- `known_answers`: 28 tests with small programs whose outcomes we know by hand. 0.7.3 fails 21 of them.
 - `random_programs`: always the same few hundred. Their outcomes are compared with what the C++ standard
   allows, which `standard.rs` works out without loom, and with really trying every order.
   `RANDOM_PROGRAMS=5000` tries more.
