@@ -71,6 +71,12 @@ pub fn free_frames(cx: &mut Cx) -> usize {
     n
 }
 
+/// What `free_frames` finds if no frame is missing: every one, but for the frame table and that list.
+fn all_frames(cx: &Cx) -> usize {
+    let given = (cx.free.end.0 - cx.free.start.0) as usize;
+    given - given.div_ceil(1 + PAGE / 4) - 64
+}
+
 /// The words of a frame that this CPU has to itself.
 fn words(frame: &mut Counted<OneEach>) -> &mut [u64; PAGE / 8] {
     // SAFETY: its only count is the caller's, and nothing maps it.
@@ -85,10 +91,8 @@ fn stack_words(stack: &mut KernelStack) -> &mut [u64; KernelStack::LEN / 8] {
 /// else writes there.
 fn freed_frames_are_never_read(cx: &mut Cx) {
     if cx.cpu.0 == 0 {
-        // From here on, no frame is new. And none is missing, but for the table's.
-        let given = (cx.free.end.0 - cx.free.start.0) as usize;
-        let table = given.div_ceil(1 + PAGE / 4);
-        assert_eq!(free_frames(cx) + 64, given - table);
+        // From here on, no frame is new.
+        assert_eq!(free_frames(cx), all_frames(cx));
     }
     cx.meet();
     let mut held: [Option<(Counted<OneEach>, u64)>; 8] = [const { None }; 8];
@@ -305,26 +309,25 @@ fn how_many(cx: &mut Cx) -> usize {
     cx.drain();
     n
 }
-/// The longest runs that can be had once every CPU has given back what it had, and then single frames.
-/// Only the first CPU knows.
-fn what_is_there(cx: &mut Cx) -> (usize, usize) {
+/// Once every CPU has given back what it had, no frame is missing, and they have joined up. Only the
+/// first CPU looks, and says how many of the longest runs there are.
+fn all_is_there(cx: &mut Cx) -> usize {
     cx.drain();
     cx.meet();
-    let mut there = (0, 0);
+    let mut runs = 0;
     if cx.cpu.0 == 0 {
         assert_eq!(out(Count::FrameOut, Count::FrameBack), 0);
-        there = (how_many(cx), free_frames(cx));
-        // A loss that has taken all of them can't take more, and then two counts are the same. The
-        // frame table and the first few pages may lie in one of them.
+        runs = how_many(cx);
+        // Exactly, so it doesn't matter when one got lost. The heap keeps a page for `how_many`.
+        assert_eq!(free_frames(cx) + 1, all_frames(cx), "memory got lost");
+        // The frame table and the first few pages may lie in one of the longest.
         let long = LONGEST as u64;
         let whole = cx.free.end.0 / long - cx.free.start.0.div_ceil(long);
-        assert!(
-            there.0 as u64 + 1 >= whole,
-            "memory got lost: {there:?} of {whole}"
-        );
+        let joined = runs as u64 + 1 >= whole;
+        assert!(joined, "what came back didn't join up: {runs} of {whole}");
     }
     cx.meet();
-    there
+    runs
 }
 /// Near the end of RAM, a run is free, but only its first frame was ever used. It counts as one run.
 fn half_new(cx: &mut Cx) {
@@ -369,13 +372,8 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
     }
     cx.meet();
     let mut held: [Option<(Long, u64)>; 6] = [const { None }; 6];
-    let mut before = (0, 0);
+    let runs = all_is_there(cx);
     for round in 0..cx.rounds() {
-        if round == cx.rounds() / 2 {
-            // Not sooner, because counting uses them all, and nobody would compete for new ones.
-            held.fill_with(|| None);
-            before = what_is_there(cx);
-        }
         let slot = cx.below(held.len());
         if let Some((run, mark)) = held[slot].take() {
             assert!(run.iter().all(|&w| w == mark), "two have this memory");
@@ -401,20 +399,19 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
         cx.round_done();
     }
     drop(held);
-    let after = what_is_there(cx);
-    assert_eq!(after, before, "memory got lost");
+    let joined = all_is_there(cx);
+    assert_eq!(joined, runs, "what came back didn't join up");
     if cx.cpu.0 == 0 {
         assert!(
             long(cx, LONGEST + 1).is_err(),
             "nothing is longer than 2 MiB"
         );
-        let (first, _) = after;
-        cx.shared.out[3].store(first as u64, Relaxed);
+        cx.shared.out[3].store(runs as u64, Relaxed);
         for _ in 0..4 {
             // Every single frame, and then all of them back, in another order.
             let singles = free_frames(cx);
             cx.shared.out[4].store(singles as u64, Relaxed);
-            assert_eq!(how_many(cx), first, "what came back didn't join up again");
+            assert_eq!(how_many(cx), runs, "what came back didn't join up again");
         }
     }
 }
