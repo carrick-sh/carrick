@@ -281,6 +281,36 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
         }
         None
     }
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let way = self.way_to(key);
+        Some(&mut way.follow(&mut self.top).as_mut()?.value)
+    }
+    /// The entry with the highest key that is `key` or lower.
+    pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            place = if entry.key <= *key {
+                best = Some((&entry.key, &entry.value));
+                &entry.right
+            } else {
+                &entry.left
+            }
+        }
+        best
+    }
+    /// The entry with the lowest key that is `key` or higher.
+    pub fn starting_at(&self, key: &K) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            place = if entry.key >= *key {
+                best = Some((&entry.key, &entry.value));
+                &entry.left
+            } else {
+                &entry.right
+            }
+        }
+        best
+    }
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let mut way = self.way_to(key);
         let place = way.follow(&mut self.top);

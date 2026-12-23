@@ -77,6 +77,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// No user mappings at all, so nobody needs to interrupt this CPU for a flush. Only
     /// `carrick-mem` calls it, as above.
     fn activate_kernel();
+    /// After writing entries that were absent. Every CPU's next look at a page table finds what this
+    /// CPU wrote there before. A flush does this too.
+    fn publish_entries();
     /// Starts to drop every CPU's cached translations of `range`.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.

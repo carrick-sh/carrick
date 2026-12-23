@@ -246,6 +246,11 @@ pub(super) fn finish_flush() {
     // SAFETY: only waits.
     unsafe { asm!("dsb ish; isb") }
 }
+pub(super) fn publish_entries() {
+    // SAFETY: only waits. The first makes the entries visible to every CPU's walks, and the second
+    // makes this CPU's next instructions look after that.
+    unsafe { asm!("dsb ishst; isb") }
+}
 /// Makes `table` the program's half of the address space, on this CPU.
 ///
 /// # Safety
