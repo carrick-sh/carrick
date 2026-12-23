@@ -80,6 +80,10 @@ fn a_deadline_passes_while_a_program_runs() {
         end.out[1], end.out[4]
     );
 }
+#[test]
+fn a_call_sets_a_time() {
+    passes("a_call_sets_a_time", 20);
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

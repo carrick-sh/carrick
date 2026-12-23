@@ -80,12 +80,13 @@ impl<S: Sys> ThisCpu<S> {
     }
     /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody
     /// here waits for, and has set the alarm to it. So whatever comes from now on is in
-    /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep.
+    /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep. That goes for an earlier
+    /// time too, which a call may set, or an errand.
     pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
         loop {
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
-            if came & CpuHead::ALARM != 0 {
+            if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
             drain_here::<S>(at);
@@ -194,6 +195,15 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
+    }
+    fn earlier(clock: &Timers<Self>) {
+        check(
+            ptr::eq(clock, Self::clock()),
+            "TIME: somebody waits for a time on another CPU's clock",
+        );
+        if !wrong!(EarlierTimeForgotten) {
+            A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
+        }
     }
     fn try_again(tries: u32) -> bool {
         spin_loop();

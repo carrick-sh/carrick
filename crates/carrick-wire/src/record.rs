@@ -28,6 +28,7 @@ pub enum Event {
 pub enum Count {
     Call = 0,
     UnknownCall,
+    /// Page faults only, and none of the CPU's other complaints about a program.
     Fault,
     Switch,
     Wake,

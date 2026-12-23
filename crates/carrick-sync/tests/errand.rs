@@ -87,6 +87,9 @@ unsafe impl Platform for Os {
     fn clock() -> &'static Timers<Self> {
         unreachable!("nobody has a deadline")
     }
+    fn earlier(_: &Timers<Self>) {
+        unreachable!("nobody has a deadline")
+    }
     fn try_again(_: u32) -> bool {
         unreachable!("nobody wants a sleeping lock")
     }
