@@ -264,9 +264,7 @@ fn memory_runs_out_at_each_allocation() {
         once(8 << 20, |cx| {
             let mut hoard = Hoard(Default::default());
             for (what, make) in MAKERS {
-                // Miri would take minutes for that.
-                let count = !cfg!(miri);
-                let before = count.then(|| hoard.frames(cx));
+                let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
                 // A stack stays for the next one, so from now on none is new.
                 let frames = refuse_each(cx, &mut hoard, None, (what, make));
@@ -283,7 +281,7 @@ fn memory_runs_out_at_each_allocation() {
                 }
                 println!("{what}: {new} frames and {pieces} pieces of the heap, each refused");
                 assert!(new as usize + pieces > 0, "{what} takes no memory");
-                let after = count.then(|| hoard.frames(cx) + stays);
+                let after = hoard.frames(cx) + stays;
                 assert_eq!(after, before, "{what}: frames got lost");
             }
             drop(hoard);
