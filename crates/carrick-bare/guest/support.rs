@@ -1,6 +1,7 @@
 //! What the tests share: memory, address spaces, chance, and how a test ends.
 pub use crate::leaf::{Extra, Regs, programs};
 use carrick_arch::*;
+pub use carrick_bare::Meeting;
 use carrick_bare::Shared;
 use carrick_wire::{BootRecord, CrashRecord};
 pub use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};

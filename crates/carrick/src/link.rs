@@ -435,12 +435,9 @@ impl GuestBuf {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use carrick_bare::Meeting;
     use carrick_machine::RAM_BASE;
-    use std::{
-        array,
-        sync::{Barrier, atomic::Ordering::SeqCst},
-        thread,
-    };
+    use std::{sync::atomic::Ordering::SeqCst, thread};
 
     /// Its machine has gone already, so nobody is interrupted.
     fn wire() -> Arc<Wire> {
@@ -491,36 +488,41 @@ pub(crate) mod tests {
         (into, reply)
     }
 
+    /// Two threads answer one CPU, each time at the same moment, and it looks all the while.
     #[test]
     fn each_answer_comes_once_and_whole() {
-        // On a busy machine the threads may take turns, and then nobody gets in anybody's way.
+        // Whether they are both in the middle of it is up to the host.
         for _ in 0..40 {
-            several_threads_answer_one_cpu()
+            two_threads_answer_one_cpu()
         }
     }
-    /// And it looks all the while.
-    fn several_threads_answer_one_cpu() {
-        const THREADS: usize = 8;
-        let (wire, cpu) = (wire(), CpuId(0));
+    fn two_threads_answer_one_cpu() {
+        const EACH: u32 = SLOTS as u32 / 2;
+        let (wire, cpu) = (&wire(), CpuId(0));
         let answer = |slot: SlotId| Reply {
             count: 1 + u64::from(slot.0),
             error: None,
         };
         let mut missing: Vec<_> = (0..SLOTS).map(Some).collect();
         let mut odd = Vec::new();
-        // Each has so little to do that it would be over before the next one begins.
-        let together = Barrier::new(THREADS);
+        let both = &Meeting::new("two threads answer one CPU at the same moment");
         thread::scope(|all| {
-            let threads: [_; THREADS] = array::from_fn(|n| {
-                let (wire, together) = (&wire, &together);
+            let threads = [
                 all.spawn(move || {
-                    together.wait();
-                    for slot in (n..SLOTS).step_by(THREADS) {
-                        let slot = SlotId(slot as u32);
+                    let mut both = both.stays(EACH);
+                    for slot in (0..).step_by(2).map(SlotId).take(EACH as usize) {
+                        both.stay();
                         wire.answer(slot, cpu, answer(slot));
                     }
-                })
-            });
+                }),
+                all.spawn(move || {
+                    let mut both = both.comes(EACH);
+                    for slot in (1..).step_by(2).map(SlotId).take(EACH as usize) {
+                        both.come();
+                        wire.answer(slot, cpu, answer(slot));
+                    }
+                }),
+            ];
             loop {
                 let over = threads.iter().all(|thread| thread.is_finished());
                 while let Some(slot) = wire.rings(cpu).replies.pop().unwrap_or_else(|_| {
