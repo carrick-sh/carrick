@@ -1650,6 +1650,12 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 
 *Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs, each on a host thread of its own.
 
+**What our table promises and the engine still lacks.** Such an instruction ends as `#UD`, and `SoftCpu::lacking` names it. `softcpu_level0` has the list, and fails if it isn't exact. 142 of the 2,478 kinds that the test tries are missing:
+
+- **99 kinds of MMX** (#4591).
+- **43 others:** string I/O; far calls, jumps and returns; `PUSH`, `POP`, `LFS` and `LGS` for FS and GS; `LSS`; `ENTER` with 16 bits; `PREFETCHW` with a register, which AMD's CPUs refuse too; and four leftovers of the first coprocessors.
+- **String instructions with FS or GS, or with addresses of 32 bits** (N14 in #4561). The list doesn't count these, because the same kinds work without that.
+
 ### 1.7c Clean (needs 1.7b, and comes before a kernel runs on it in slice 2)
 
 The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction's arithmetic wraps and truncates by definition. By reading a sample, **four types take nearly all the byte handling:** `XSave`, by field; records for descriptors, gates and interrupt frames; `store` and `load`; and one writer for machine code, `Code::put<T: Record>`, for what `emit.rs` appends today. What's public shrinks to `Soft` and its options, and to what the arm64 engine needs of `carrick-soft`.
