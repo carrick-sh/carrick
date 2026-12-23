@@ -366,7 +366,8 @@ impl<P: Platform> SpinLock<P> {
                 _ => {
                     // Each time, because whoever gets in takes it back, for all of us.
                     if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
-                        has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
+                        self.asked.store(1, Relaxed);
+                        has_asked = true
                     }
                     false
                 }
@@ -378,7 +379,7 @@ impl<P: Platform> SpinLock<P> {
             n = n.saturating_add(1);
         }
         if self.asked.load(Relaxed) != 0 {
-            _ = self.asked.cas(1, 0, Relaxed, Relaxed)
+            self.asked.store(0, Relaxed)
         }
     }
 }
