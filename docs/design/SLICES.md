@@ -1232,17 +1232,22 @@ pub struct Payload<'a> { strings: Cursor<'a>, args: u32, env: u32, pub program: 
 impl<'a> Payload<'a> {                                                      // one definition for both sides
     pub fn read(from: &'a [u8]) -> Option<Payload<'a>>;                     // `None` if anything is missing or left over
     pub fn args(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;         pub fn env(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;
+    pub fn len(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Option<usize>;       // what `write` needs
     pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize>;
 }
 pub struct Program<'a> { pub entry: UserVa, elf: Elf<'a> }
-pub struct Part<'a> { pub at: UserVa, pub bytes: &'a [u8], pub len: u64, pub rights: Rights }
+pub struct Part<'a> { pub at: UserVa, pub bytes: &'a [u8], pub pages: VaRange, pub rights: Option<Rights> }
 impl<'a> Program<'a> {
-    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram>;   // fixed and static, no part outside the user half, none that overlap
-    pub fn parts(&self) -> impl Iterator<Item = Part<'a>>;
+    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram>;   // fixed and static, no part outside the user half
+    pub fn parts(&self) -> impl Iterator<Item = Part<'a>> + use<'a>;
 }
 ```
 
-#4427's own checks and tests move here as they are. Only the reading changes. A part may begin in the middle of a page, as in both of our `hello`s.
+- **A part says which pages it lies in,** and everything there that isn't in `bytes` is zero. It may begin in the middle of a page, as in both of our `hello`s. `rights` is `None` where the file asks for none, as in `Space::protect`.
+- **No two parts share a page,** because a page has one set of rights. Linux runs such a file, and so far we don't.
+- **At most 73 segments,** a page of them. Each part is compared with all those before it.
+- **#4427's cases are here,** in a table with what Linux does with each. On Linux, on both CPUs, the test runs the files. Beside the table there are random files: we may take none that Linux refuses, and may refuse one that it runs only for a reason that is written down.
+- **Whether there is room is for 1.5d.** So we do take a program that is too big for any memory, or whose parts leave no room for a stack. Linux kills that one as it starts.
 
 *Tests:* `a_damaged_program_is_refused_and_never_panics`, `a_payload_comes_out_as_it_went_in`, `a_payload_with_something_left_over_is_refused`.
 
