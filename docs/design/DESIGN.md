@@ -528,7 +528,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
     Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, from: Span },
+    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
@@ -555,6 +555,15 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 **Slots have fixed owners.** The control thread has slots 0 and 1. Stream *n* has 2+3n, 3+3n and 4+3n, for receiving, sending and control. So nothing ever waits for a slot, nobody hands them out, and a machine can have 5,460 streams. Slice 9 takes its slots from the top, 64 for each folder, so that one dead folder can't stop another.
 
 **A stream holds 64 KiB,** as a pipe of Linux does (pipe(7)). With one page, a program that writes short lines is asleep far more often than it need be (#4570). The bytes lie in neighbouring frames, so one `Send` can carry all of them. If the memory is in pieces, the stream gets the longest run there is, down to one page, and its size is the length of that run. So a launch fails only when there is no memory, and not for want of neighbours.
+
+**The host looks again before it answers what goes into a pipe.** An answer costs the kernel an interrupt, and then a trip to ask for what the program has written meanwhile. On bare metal and on an M4 there nearly always was something (#4570). So a `Send` names the stream's whole ring and the number of its first byte, and one word of the slot says how many bytes the stream has had in all. The kernel raises that word as the program writes, and the host reads it again after each write.
+
+- **It answers as soon as nothing more is there.** So a single line is answered as early as before.
+- **It never waits for a reader while the kernel hasn't heard of what has gone.** That may have been a program's last line. If something else fills the pipe behind it, for example a child, the program's end would never be reported. So the host answers when a pipe is full, and only a request of which nothing has gone waits.
+- **It answers after half a ring at the latest.** Or a program that never stops would take all the turns, and whoever waits for room gets that only with an answer.
+- **Only our own pipes are looked at again.** A write to what the embedder lent may hang, and nobody knows before. So that is one write for each answer.
+- **The word is no authority.** If it says that more has come than the ring holds, or less than the host has taken, the machine ends, at the first look and at every later one. The kernel accepts an answer only for bytes that it has.
+- **Nothing is lost between the last look and the answer.** Whatever comes then waits in the ring, and the kernel asks for it when it has the answer.
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 

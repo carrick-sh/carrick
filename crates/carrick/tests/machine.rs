@@ -47,11 +47,11 @@ fn builder(kernel: Vec<u8>) -> Builder {
 struct Bytes([u8; 128]);
 /// The request, as it lies in its slot. What it sends fills its ring.
 fn slot(request: Request) -> [u8; 128] {
-    let written = match request {
-        Request::Send { ring, first, .. } => first + u64::from(ring.len),
-        _ => 0,
-    };
-    slot_after(written, request)
+    if let Request::Send { ring, first, .. } = request {
+        slot_after(first + u64::from(ring.len), request)
+    } else {
+        slot_after(0, request)
+    }
 }
 /// Its stream has had so many bytes in all.
 fn slot_after(written: u64, request: Request) -> [u8; 128] {
