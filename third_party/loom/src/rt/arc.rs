@@ -2,7 +2,7 @@ use crate::rt::object;
 use crate::rt::{self, thread, Access, Accesses, Location, Synchronize, VersionVec};
 use carrick_wire::wrong;
 
-use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Release};
 
 use tracing::trace;
 #[derive(Debug)]
@@ -135,9 +135,7 @@ impl Arc {
             let state = self.state.get_mut(&mut execution.objects);
             assert!(state.ref_cnt > 0, "Arc is already released");
 
-            // Synchronize the threads.
-            state.synchronize.sync_load(&mut execution.threads, SeqCst);
-
+            // std's is a relaxed load.
             state.ref_cnt
         })
     }
@@ -172,6 +170,7 @@ impl State {
     pub(super) fn dependent_accesses(&self, action: Action) -> impl Iterator<Item = &Access> {
         let (some, others) = match action {
             Action::RefInc => (&self.inspections, None),
+            Action::RefDec if wrong!(DropsIgnoreDrops) => (&self.inspections, None),
             Action::RefDec => (&self.decs, Some(&self.inspections)),
             Action::Inspect if wrong!(CountIgnoresDrops) => (&self.incs, None),
             Action::Inspect => (&self.decs, Some(&self.incs)),

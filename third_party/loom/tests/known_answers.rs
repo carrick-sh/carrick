@@ -3,11 +3,11 @@
 //! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
 //! whose outcomes a second program works out.
 //!
-//! loom 0.7.3 fails all of these but three, which say so.
+//! loom 0.7.3 fails 19 of these 26.
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
-use loom::sync::{mpsc, Mutex, RwLock};
+use loom::sync::{mpsc, Condvar, Mutex, RwLock};
 use loom::thread;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -72,6 +72,96 @@ fn check<const N: usize, const M: usize, const K: usize>(
     );
 }
 
+/// A read-modify-write may take a value that isn't the newest, and then comes before every later one.
+/// Nothing orders the two stores here, and arm64 may make them visible in the other order.
+#[test]
+fn a_read_modify_write_may_take_an_old_value() {
+    let sends: Body = |s| {
+        s.x.store(1, Relaxed);
+        s.y.store(1, Relaxed);
+        0
+    };
+    let takes: Body = |s| 10 * s.y.load(Relaxed) + s.x.swap(2, Relaxed);
+    let want = [[0, 0, 1], [0, 1, 2], [0, 10, 1], [0, 11, 2]];
+    check("load, swap", None, [sends, takes], want);
+}
+
+/// The newest value isn't always the one that was stored last. A read-modify-write that took an old one
+/// comes before the store that it missed.
+#[test]
+fn whoever_has_it_alone_finds_the_newest_value() {
+    fn at_the_end(look: fn(&mut AtomicU32) -> u32) -> BTreeSet<(u32, u32)> {
+        let all = Arc::new(StdMutex::new(BTreeSet::new()));
+        let seen = all.clone();
+        loom::model(move || {
+            let shared = loom::sync::Arc::new(AtomicU32::new(0));
+            let other = {
+                let shared = shared.clone();
+                thread::spawn(move || shared.store(1, Relaxed))
+            };
+            let took = shared.swap(2, Relaxed);
+            other.join().unwrap();
+            let mut alone = loom::sync::Arc::try_unwrap(shared).unwrap();
+            let last = look(&mut alone);
+            assert_eq!(alone.load(Relaxed), last, "it changes afterwards");
+            seen.lock().unwrap().insert((took, last));
+        });
+        let all = all.lock().unwrap().clone();
+        all
+    }
+    let looks: [(&str, fn(&mut AtomicU32) -> u32); 2] = [
+        ("with_mut", |x| x.with_mut(|x| *x)),
+        // SAFETY: nobody else has it.
+        ("unsync_load", |x| unsafe { x.unsync_load() }),
+    ];
+    for (what, look) in looks {
+        let got = at_the_end(look);
+        assert_eq!(got, BTreeSet::from([(0, 1), (1, 2)]), "{what}");
+    }
+}
+
+/// An acquire fence takes over what was before the stores that its own thread has read, and no others.
+#[test]
+fn an_acquire_fence_knows_only_what_its_thread_has_read() {
+    let writes: Body = |s| {
+        s.y.store(1, Relaxed);
+        s.x.store(1, Release);
+        0
+    };
+    let hands_on: Body = |s| {
+        let old = s.x.load(Relaxed);
+        s.x.store(2, Release);
+        old
+    };
+    let reads: Body = |s| {
+        let new = s.x.load(Acquire);
+        fence(Acquire);
+        10 * new + s.y.load(Relaxed)
+    };
+    let got = outcomes(None, [writes, hands_on, reads]);
+    let old = got.contains(&vec![0, 1, 20, 2]);
+    assert!(old, "it doesn't reach [0, 1, 20, 2], only {got:?}");
+}
+
+/// Whoever reads what a read-modify-write has made of a `Release` store also knows what came before that
+/// store, whatever the ordering of the read-modify-write.
+#[test]
+fn a_read_modify_write_goes_on_with_a_release() {
+    let sends: Body = |s| {
+        s.y.store(1, Relaxed);
+        s.x.store(1, Release);
+        0
+    };
+    let adds: Body = |s| s.x.fetch_add(1, Relaxed);
+    let reads: Body = |s| both(s.x.load(Acquire), s.y.load(Relaxed));
+    let got = outcomes(None, [sends, adds, reads]);
+    assert!(got.contains(&vec![0, 1, 21, 2]), "{got:?}");
+    assert!(
+        !got.contains(&vec![0, 1, 20, 2]),
+        "it sees 2 without the message: {got:?}"
+    );
+}
+
 /// The table of carrick#4444, and three more of the kind.
 #[test]
 fn a_thread_that_reads_before_it_writes_hides_nobody() {
@@ -132,7 +222,6 @@ fn a_thread_that_reads_before_it_writes_hides_nobody() {
     }
 }
 
-/// loom 0.7.3 gets this right.
 #[test]
 fn of_two_readers_each_can_come_first() {
     let load: Body = |s| s.x.load(SeqCst);
@@ -152,7 +241,7 @@ const fn both(a: u32, b: u32) -> u32 {
     10 * a + b
 }
 
-/// Coherence, store buffering, message passing, and a chain of three. loom 0.7.3 gets them right.
+/// Coherence, store buffering, message passing, and a chain of three.
 #[test]
 fn loads_and_stores_are_seen_in_the_usual_ways() {
     check(
@@ -416,6 +505,99 @@ fn a_thread_that_has_yielded_can_still_come_before_a_later_step() {
     );
 }
 
+/// Two things that C++ allows and nobody tries, because of `yield_now`. A loop that waits would
+/// otherwise go round far more often.
+#[test]
+fn what_a_yield_leaves_out() {
+    // Whoever yields lets somebody else make a step first, even if that is the step that would have to
+    // come later.
+    check(
+        "the first load comes before what follows a yield",
+        None,
+        [
+            |s| s.x.load(Relaxed),
+            |s| {
+                thread::yield_now();
+                s.x.store(1, Relaxed);
+                0
+            },
+        ],
+        [[0, 0, 1]], // Not [1, 0, 1].
+    );
+
+    // Whoever has seen a value and yielded doesn't see it again, once there is a newer one.
+    let sends: Body = |s| {
+        s.x.store(1, Relaxed);
+        s.y.store(1, Relaxed);
+        0
+    };
+    let old = |got: &BTreeSet<Vec<u32>>| got.contains(&vec![0, 10, 1]);
+    let looks_twice: Body = |s| {
+        let first = s.x.load(Relaxed);
+        100 * first + both(s.y.load(Relaxed), s.x.load(Relaxed))
+    };
+    let yields_between: Body = |s| {
+        let first = s.x.load(Relaxed);
+        thread::yield_now();
+        100 * first + both(s.y.load(Relaxed), s.x.load(Relaxed))
+    };
+    assert!(old(&outcomes(None, [sends, looks_twice])));
+    assert!(!old(&outcomes(None, [sends, yields_between])));
+}
+
+/// The others go on, and a third one has made no step, while a thread yields four times. At the fifth
+/// time that one goes first.
+#[test]
+fn a_thread_may_yield_four_times_while_another_does_nothing() {
+    fn yields(times: u32, s: &Shared) -> u32 {
+        (0..times).for_each(|_| thread::yield_now());
+        s.x.store(1, Relaxed);
+        0
+    }
+    let looks: Body = |s| s.x.load(Relaxed);
+    let goes_on: Body = |s| {
+        (0..6).for_each(|i| s.y.store(i, Relaxed));
+        0
+    };
+    check(
+        "four yields",
+        None,
+        [looks, |s| yields(4, s), goes_on],
+        [[0, 0, 0, 1], [1, 0, 0, 1]],
+    );
+    check(
+        "five yields",
+        None,
+        [looks, |s| yields(5, s), goes_on],
+        [[0, 0, 0, 1]],
+    );
+}
+
+/// The one that has to wait does so only until the other has made one step. All of its yields can come
+/// before that step.
+#[test]
+fn whoever_has_waited_can_still_come_before_a_later_step() {
+    check(
+        "five yields, fetch_add",
+        None,
+        [
+            |s| {
+                s.y.load(Relaxed);
+                s.x.fetch_add(1, Relaxed)
+            },
+            |s| {
+                (0..5).for_each(|_| thread::yield_now());
+                s.x.fetch_add(4, Relaxed)
+            },
+            |s| {
+                (0..6).for_each(|_| drop(s.rw.read().unwrap()));
+                0
+            },
+        ],
+        [[0, 1, 0, 5], [4, 0, 0, 5]],
+    );
+}
+
 #[test]
 fn whoever_only_tries_a_lock_can_fail() {
     let hold: Body = |s| {
@@ -507,6 +689,51 @@ fn a_count_can_come_before_or_after_a_drop() {
             "strong_count: only {seen:?}"
         );
     }
+}
+
+/// Whoever lets go last drops the value, and that may be either of them.
+#[test]
+fn either_of_two_can_be_the_last_to_drop() {
+    use loom::sync::Arc as Counted;
+    struct Value(thread::ThreadId, Arc<StdMutex<BTreeSet<bool>>>);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            let by_main = thread::current().id() == self.0;
+            self.1.lock().unwrap().insert(by_main);
+        }
+    }
+    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+    let all = seen.clone();
+    loom::model(move || {
+        let one = Counted::new(Value(thread::current().id(), all.clone()));
+        let two = one.clone();
+        let other = thread::spawn(move || drop(two));
+        drop(one);
+        other.join().unwrap();
+    });
+    let seen = seen.lock().unwrap();
+    assert!(
+        *seen == BTreeSet::from([false, true]),
+        "the last to drop is main: only {seen:?}"
+    );
+}
+
+/// Nobody waits yet, so it wakes nobody. Then the other one waits for ever.
+#[test]
+fn a_notification_can_come_too_early() {
+    let stuck = std::panic::catch_unwind(|| {
+        loom::model(|| {
+            let shared = Arc::new((Mutex::new(()), Condvar::new()));
+            let other = {
+                let shared = shared.clone();
+                thread::spawn(move || shared.1.notify_one())
+            };
+            let held = shared.0.lock().unwrap();
+            drop(shared.1.wait(held).unwrap());
+            other.join().unwrap();
+        });
+    });
+    assert!(stuck.is_err(), "nobody missed the notification");
 }
 
 /// The token brings with it what came before it. And a token doesn't end a `join`.

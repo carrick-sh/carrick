@@ -13,7 +13,7 @@ pub struct UserRange {
 impl UserRange {
     /// `None` if any of it is outside the user half.
     pub fn new(start: u64, len: usize) -> Option<UserRange> {
-        todo!()
+        todo!("T3b: copies")
     }
 }
 
@@ -46,7 +46,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        todo!("T3b: copies")
     }
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
@@ -55,6 +55,6 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        todo!("T3b: copies")
     }
 }
