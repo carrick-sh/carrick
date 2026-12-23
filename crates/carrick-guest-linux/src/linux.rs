@@ -1,14 +1,14 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
-use crate::{LinuxRegs, place, write::write};
+use crate::{LinuxRegs, door, family, files, memory, pipe, place, signal, start};
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Call, Errno, LINUX, Payload, Signal, Status, WriteCount};
+use carrick_linux_abi::{Errno, LINUX, Payload, Signal, Status};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, PersonalityName, StartError, stop, wrong};
+use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. It has two calls so far, `write` and `exit_group`.
+/// For one kernel. Two of its calls do something so far, `write` and `exit_group`.
 pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
@@ -34,9 +34,24 @@ where
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
         let [_, out, err] = what.stdio.clone();
-        let process = Ref::new(at, &self.processes, LinuxProcess { out: [out, err] })?;
+        let process = LinuxProcess {
+            out: [out, err],
+            family: Default::default(),
+            files: Default::default(),
+            pipe: Default::default(),
+            memory: Default::default(),
+            signal: Default::default(),
+            start: Default::default(),
+        };
+        let process = Ref::new(at, &self.processes, process)?;
         let thread = LinuxThread {
             process: process.clone(),
+            family: Default::default(),
+            files: Default::default(),
+            pipe: Default::default(),
+            memory: Default::default(),
+            signal: Default::default(),
+            start: Default::default(),
         };
         let thread = Ref::new(at, &self.threads, thread)?;
         Ok(Roles {
@@ -61,9 +76,13 @@ where
     }
 }
 
-/// Why a call returned early. A dying thread gets no answer, because nobody will read it.
+/// Why a call returned early.
 pub(crate) enum Early {
     Refused(Errno),
+    /// Nobody has written this call yet, or this case of it, such as a flag. The door counts it as an unknown call,
+    /// and answers ENOSYS.
+    Unwritten,
+    /// The thread gets no answer, because nobody will read it.
     Dying,
 }
 impl From<Errno> for Early {
@@ -72,8 +91,16 @@ impl From<Errno> for Early {
     }
 }
 
-struct LinuxThread<S: Sys> {
-    process: Ref<LinuxProcess<S>>,
+/// Each family of calls has a part of its own, and `OfThread` in its file says what that is.
+#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
+pub(crate) struct LinuxThread<S: Sys> {
+    pub(crate) process: Ref<LinuxProcess<S>>,
+    pub(crate) family: family::OfThread,
+    pub(crate) files: files::OfThread,
+    pub(crate) pipe: pipe::OfThread,
+    pub(crate) memory: memory::OfThread,
+    pub(crate) signal: signal::OfThread,
+    pub(crate) start: start::OfThread,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -84,24 +111,7 @@ where
 {
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
-        let (call, [a, b, c, ..]) = cx.regs().call();
-        let answer: Result<WriteCount, Early> = match call {
-            Call::Write => write(cx, &self.process, a, b, c),
-            Call::ExitGroup => {
-                return cx.end_process(Status::Exited(a.exit_code()).into());
-            }
-            Call::Unknown(_) => {
-                if !wrong!(UnknownCallNotCounted) {
-                    S::count(Count::UnknownCall)
-                }
-                Err(Errno::ENOSYS.into())
-            }
-        };
-        match answer {
-            Ok(n) => cx.regs().answer(n.into()),
-            Err(Early::Refused(why)) => cx.regs().answer(why.into()),
-            Err(Early::Dying) => {}
-        }
+        door::enter(cx, self)
     }
     /// The program can't handle a signal before slice 5. So each does what it does to a program that has said
     /// nothing about it, and all of these end it: signal(7).
@@ -127,9 +137,17 @@ fn signal(t: Trouble) -> Signal {
     }
 }
 
+/// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
+#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxProcess<S: Sys> {
     /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
     pub(crate) out: [Option<Ref<Stream<S>>>; 2],
+    pub(crate) family: family::OfProcess,
+    pub(crate) files: files::OfProcess,
+    pub(crate) pipe: pipe::OfProcess,
+    pub(crate) memory: memory::OfProcess,
+    pub(crate) signal: signal::OfProcess,
+    pub(crate) start: start::OfProcess,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

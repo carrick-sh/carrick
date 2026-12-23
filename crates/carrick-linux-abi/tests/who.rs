@@ -1,0 +1,293 @@
+//! Whom a number means, and which signals are in a set.
+use carrick_linux_abi::*;
+use carrick_wire::{Cursor, bytes_of};
+
+fn pid(number: u32) -> Pid {
+    Pid::new(number).expect("a process")
+}
+const LOWEST: u64 = i32::MIN as u32 as u64;
+
+/// What kill(2) and wait(2) say. In registers there are 64 bits, and Linux looks at the low half.
+#[test]
+fn whom_a_number_means() {
+    let group = |maker| Whom::Group(Group::made_by(pid(maker)));
+    for (number, whom) in [
+        (1i64, Some(Whom::One(Pid::FIRST))),
+        (1234, Some(Whom::One(pid(1234)))),
+        (0x7fff_ffff, Some(Whom::One(pid(0x7fff_ffff)))),
+        (0, Some(Whom::OwnGroup)),
+        (-1, Some(Whom::Everybody)),
+        (-2, Some(group(2))),
+        (-0x7fff_ffff, Some(group(0x7fff_ffff))),
+        (i32::MIN.into(), None),
+        // What is above says nothing.
+        (1 << 32, Some(Whom::OwnGroup)),
+        (1 << 32 | 5, Some(Whom::One(pid(5)))),
+        (0xffff_ffff, Some(Whom::Everybody)),
+        (0x8000_0000, None),
+    ] {
+        assert_eq!(Whom::from_arg(number as u64), whom, "{number} is {whom:?}");
+    }
+    assert_eq!(Group::made_by(pid(7)).maker().get(), 7);
+}
+#[test]
+fn a_process_or_a_thread_has_a_positive_number() {
+    for (number, there, or_me) in [
+        (0, None, Some(None)),
+        (1, Some(1), Some(Some(1))),
+        (0x7fff_ffff, Some(0x7fff_ffff), Some(Some(0x7fff_ffff))),
+        (LOWEST, None, None),
+        (u64::MAX, None, None),
+        (1 << 32, None, Some(None)),
+        (1 << 32 | 3, Some(3), Some(Some(3))),
+    ] {
+        assert_eq!(Tid::from_arg(number).map(Tid::get), there, "{number:#x}");
+        let got = Option::<Tid>::from_arg(number);
+        assert_eq!(got.map(|who| who.map(Tid::get)), or_me, "{number:#x}");
+        let low = number as u32;
+        assert_eq!(Pid::new(low).map(Pid::get), there, "{number:#x}");
+        assert_eq!(Tid::new(low).map(Tid::get), there, "{number:#x}");
+        let first = Pid::new(low).map(|process| Tid::first_of(process).get());
+        assert_eq!(first, there, "{number:#x}");
+    }
+}
+#[test]
+fn a_signal_is_1_to_64() {
+    for (number, there, or_none) in [
+        (0, None, Some(None)),
+        (1, Some(1), Some(Some(1))),
+        (64, Some(64), Some(Some(64))),
+        (65, None, None),
+        (u64::MAX, None, None),
+        (1 << 32, None, Some(None)),
+        (1 << 32 | 9, Some(9), Some(Some(9))),
+        (0x8000_0000, None, None),
+    ] {
+        assert_eq!(
+            Signal::from_arg(number).map(Signal::get),
+            there,
+            "{number:#x}"
+        );
+        let got = Option::<Signal>::from_arg(number);
+        assert_eq!(got.map(|one| one.map(Signal::get)), or_none, "{number:#x}");
+    }
+}
+
+/// `poll` gets them so. Linux leaves a negative one out: `tests/records.rs` asks it.
+#[test]
+fn a_descriptor_in_memory_may_be_none() {
+    for (number, there) in [
+        (0u32, Some(0)),
+        (0x7fff_ffff, Some(0x7fff_ffff)),
+        (0x8000_0000, None),
+        (u32::MAX, None),
+    ] {
+        let word: FdWord = Cursor::new(bytes_of(&number)).take().unwrap();
+        assert_eq!(word.fd().map(Fd::get), there, "{number:#x}");
+        if let Some(fd) = word.fd() {
+            assert_eq!(FdWord::from(fd), word);
+        }
+    }
+}
+
+/// Signal 1 is bit 0, and 64 is bit 63. Linux is asked below.
+#[test]
+fn a_set_has_a_bit_for_each_signal() {
+    let all = (1..=64).map(|n| Signal::new(n).unwrap());
+    let mut so_far = SignalSet::EMPTY;
+    for (signal, bit) in all.clone().zip(0..) {
+        let one = SignalSet::from(signal);
+        let (n, want) = (signal.get(), 1u64 << bit);
+        assert_eq!(bytes_of(&one), bytes_of(&want), "signal {n} is bit {bit}");
+        assert!(one.has(signal) && !so_far.has(signal), "signal {n}");
+        so_far = so_far.with(one);
+        assert!(all.clone().take(bit + 1).all(|before| so_far.has(before)));
+        assert!(!so_far.without(one).has(signal));
+    }
+    assert_eq!(bytes_of(&so_far), [0xff; 8]);
+}
+
+/// As `waitid` gets them.
+fn waits_for(kind: u64, id: u64) -> Option<WaitsFor> {
+    WaitKind::from_arg(kind).and_then(|kind| WaitsFor::new(kind, id.into()))
+}
+/// waitid(2). Its rules for a number aren't those of `wait4`. Linux is asked below.
+#[test]
+fn whom_waitid_means() {
+    let one = |number| Some(WaitsFor::Children(Whom::One(pid(number))));
+    let group = |maker| Some(WaitsFor::Children(Whom::Group(Group::made_by(pid(maker)))));
+    let all = Some(WaitsFor::Children(Whom::Everybody));
+    let own = Some(WaitsFor::Children(Whom::OwnGroup));
+    let fd = |number| Fd::new(number).map(WaitsFor::Pidfd);
+    for (id, wants) in [
+        (0, [all, None, own, fd(0)]),
+        (5, [all, one(5), group(5), fd(5)]),
+        (1 << 32, [all, None, own, fd(0)]),
+        (1 << 32 | 5, [all, one(5), group(5), fd(5)]),
+        (u64::MAX, [all, None, None, None]),
+        (LOWEST, [all, None, None, None]),
+    ] {
+        for (kind, want) in (0u64..).zip(wants) {
+            for high in [0, 1 << 32] {
+                let got = waits_for(kind | high, id);
+                assert_eq!(got, want, "{kind} and {id:#x}");
+            }
+        }
+        for kind in [4, u64::MAX, 1 << 31] {
+            assert_eq!(waits_for(kind, id), None);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::aarch64 as host;
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::x86_64 as host;
+
+    /// The error, or 0.
+    fn ask(call: u32, args: [u64; 4]) -> i32 {
+        let [a, b, c, d] = args;
+        // SAFETY: only numbers, or places that are there for as long as the call takes.
+        match unsafe { libc::syscall(call.into(), a, b, c, d) } {
+            -1 => std::io::Error::last_os_error().raw_os_error().unwrap(),
+            _ => 0,
+        }
+    }
+    /// Every signal number that means nothing to us means nothing to Linux, and so on.
+    #[test]
+    fn linux_reads_the_same_numbers() {
+        // SAFETY: neither can fail.
+        let (me, group) = unsafe { (libc::getpid(), libc::getpgrp()) };
+        let me = me as u64;
+        for signal in [0, 65, u64::MAX, 1 << 32, 1 << 32 | 65, 0x8000_0000] {
+            let good = Option::<Signal>::from_arg(signal).is_some();
+            let want = if good { 0 } else { libc::EINVAL };
+            for (call, who) in [(host::SYS_KILL, me), (host::SYS_KILL, 1 << 32 | me)] {
+                assert_eq!(ask(call, [who, signal, 0, 0]), want, "signal {signal:#x}");
+            }
+            // It looks at the thread first, and this one is the first of its process.
+            assert_eq!(ask(host::SYS_TKILL, [me, signal, 0, 0]), want);
+        }
+        for signal in [0, 1, 9, 64, 65, u64::MAX, 1 << 32 | 10] {
+            let good = Signal::from_arg(signal).is_some();
+            let want = if good { 0 } else { libc::EINVAL };
+            let look = ask(host::SYS_RT_SIGACTION, [signal, 0, 0, 8]);
+            assert_eq!(look, want, "signal {signal:#x}");
+        }
+        // Nobody is there in any of these, so each says how it read the number.
+        let nobody = 0x7fff_ffff;
+        for (who, kill, wait) in [
+            (nobody, libc::ESRCH, libc::ECHILD),
+            (-(nobody as i64) as u64, libc::ESRCH, libc::ECHILD),
+            (LOWEST, libc::ESRCH, libc::ESRCH),
+            (-(group as i64) as u64, 0, libc::ECHILD),
+            (0, 0, libc::ECHILD),
+        ] {
+            assert_eq!(ask(host::SYS_KILL, [who, 0, 0, 0]), kill, "{who:#x}");
+            let wnohang = libc::WNOHANG as u64;
+            assert_eq!(ask(host::SYS_WAIT4, [who, 0, wnohang, 0]), wait, "{who:#x}");
+            let means = Whom::from_arg(who);
+            assert_eq!(
+                means.is_none(),
+                wait == libc::ESRCH,
+                "{who:#x} is {means:?}"
+            );
+        }
+        for who in [0, u64::MAX, LOWEST] {
+            assert!(Tid::from_arg(who).is_none());
+            assert_eq!(ask(host::SYS_TKILL, [who, 0, 0, 0]), libc::EINVAL);
+        }
+        let files = libc::RLIMIT_NOFILE as u64;
+        for (who, want) in [
+            (0, 0),
+            (me, 0),
+            (nobody, libc::ESRCH),
+            (u64::MAX, libc::ESRCH),
+        ] {
+            assert_eq!(ask(host::SYS_PRLIMIT64, [who, files, 0, 0]), want);
+            let (mut head, mut len) = (0u64, 0u64);
+            let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
+            let list = ask(host::SYS_GET_ROBUST_LIST, [who, head, len, 0]);
+            assert_eq!(list, want, "{who:#x}");
+        }
+    }
+    /// This process has no children. So whatever means something is ECHILD, or EBADF for a descriptor.
+    #[test]
+    fn linux_waits_for_whom_we_think() {
+        for kind in [0, 1, 2, 3, 4, u64::MAX, 1 << 32, 1 << 32 | 1] {
+            for id in [0, 5, 1 << 32, 1 << 32 | 5, u64::MAX, LOWEST, 0x7fff_ffff] {
+                let want = match waits_for(kind, id) {
+                    Some(WaitsFor::Children(_)) => libc::ECHILD,
+                    Some(WaitsFor::Pidfd(_)) => libc::EBADF,
+                    None => libc::EINVAL,
+                };
+                let options = (libc::WEXITED | libc::WNOHANG) as u64;
+                // SAFETY: only numbers.
+                let says =
+                    unsafe { libc::syscall(host::SYS_WAITID.into(), kind, id, 0, options, 0) };
+                let why = std::io::Error::last_os_error().raw_os_error();
+                assert_eq!((says, why), (-1, Some(want)), "{kind:#x} and {id:#x}");
+            }
+        }
+    }
+    /// Nobody there comes before a signal that is none.
+    #[test]
+    fn linux_looks_for_the_target_first() {
+        let nobody = 0x7fff_ffff;
+        for call in [host::SYS_KILL, host::SYS_TKILL] {
+            assert_eq!(ask(call, [nobody, 999, 0, 0]), libc::ESRCH);
+        }
+    }
+    /// So it has a type of its own. A mix-up would show only once a process has a second thread.
+    #[test]
+    fn a_threads_number_is_no_process() {
+        let me = std::process::id();
+        let other = std::thread::spawn(move || {
+            // SAFETY: it only answers.
+            let raw = unsafe { libc::syscall(host::SYS_GETTID.into()) } as u64;
+            let thread = Tid::from_arg(raw).expect("a thread");
+            assert_ne!(thread, Tid::first_of(pid(me)));
+            // These find it.
+            assert_eq!(ask(host::SYS_TKILL, [raw, 0, 0, 0]), 0);
+            let files = libc::RLIMIT_NOFILE as u64;
+            assert_eq!(ask(host::SYS_PRLIMIT64, [raw, files, 0, 0]), 0);
+            let (mut head, mut len) = (0u64, 0u64);
+            let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
+            assert_eq!(ask(host::SYS_GET_ROBUST_LIST, [raw, head, len, 0]), 0);
+            // It finds the thread's process.
+            assert_eq!(ask(host::SYS_KILL, [raw, 0, 0, 0]), 0);
+            // And this one finds nobody.
+            let wnohang = libc::WNOHANG as u64;
+            assert_eq!(ask(host::SYS_WAIT4, [raw, 0, wnohang, 0]), libc::ECHILD);
+        });
+        other.join().unwrap();
+        // The first thread of a process has its number.
+        assert_eq!(ask(host::SYS_TKILL, [me.into(), 0, 0, 0]), 0);
+    }
+    /// The C library says which signals a thread holds back, after Linux has taken our set.
+    #[test]
+    fn a_thread_holds_back_what_is_in_our_set() {
+        std::thread::spawn(|| {
+            for n in (1..=64).filter(|n| ![9, 19, 32, 33].contains(n)) {
+                let one = SignalSet::from(Signal::new(n).unwrap());
+                let set = (&raw const one).addr() as u64;
+                let how = libc::SIG_SETMASK as u64;
+                assert_eq!(ask(host::SYS_RT_SIGPROCMASK, [how, set, 0, 8]), 0);
+                // SAFETY: Linux fills it in.
+                let held = unsafe {
+                    let mut now: libc::sigset_t = std::mem::zeroed();
+                    libc::pthread_sigmask(0, std::ptr::null(), &mut now);
+                    (1..=64)
+                        .filter(|n| libc::sigismember(&now, *n) == 1)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(held, [n as i32]);
+            }
+        })
+        .join()
+        .unwrap()
+    }
+}

@@ -7,4 +7,37 @@ carrick_wire::mistakes! {
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
+    /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
+    /// the place where its number goes, and the other way round.
+    ArmsArgumentsAsOnX86 => [
+        "carrick-linux-abi each_cpu_has_its_own_order" says "clone on arm64",
+        "carrick-guest-linux every_call_of_the_slice_has_a_place" says "Clone's arguments"
+    ];
+    /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
+    EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
+    /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
+    ASetBeginsWithSignalZero => ["carrick-linux-abi a_set_has_a_bit_for_each_signal" says "signal 1 is"];
+    /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
+    ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
+        says "0 s, 1000000000 ns"];
+    /// Something above the low half of a count says that there are too many records.
+    UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "4294967296 pieces at 0xffffffffffffffff"];
+    /// `writev` and `poll` take more records than Linux does.
+    NoLimitToACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "1001 descriptors at 0x1000"];
+    /// Whoever opens a file with access 3 may read it and write to it.
+    ThreeIsReadAndWrite => ["carrick-linux-abi a_file_is_open_for_reading_or_writing" says "3 is Neither"];
+    /// `F_SETFL` can't take `O_NONBLOCK` away any more.
+    AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
+    /// `O_CLOEXEC` gets lost, and nobody hears of it.
+    HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "got lost"];
+    /// `poll` says that whatever was asked for is ready.
+    OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
+    /// A stack for signals that is disabled and in use at the same time.
+    DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
+    /// `waitid` for child 0 is taken for the caller's own group, as with `wait4`.
+    ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
+    /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
+    ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }

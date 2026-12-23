@@ -768,7 +768,8 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 - *Stop if* the requests of a system call can't be made constant, or a waiter appears that is neither a thread nor an observer.
 
 **Slice 2. Children.**
-- *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
+- *The plan* is `SLICE2.md`.
+- *Built:* faults, copy-on-write, `duplicate`, fork's commit, `execve` of a program that came with the launch (`narrow`, `commit_space`, `reopen`), families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
 - *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140. **A copy's second try has no such entry between:** `Transfer` takes the layout lock and tries again at once, so the CPU may still go by what it saw before. It needs a barrier after the lock. Nobody has seen this. It comes from reading (#4530).
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
@@ -779,7 +780,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 - *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at fork.
 
 **Slice 3. Programs from an image.**
-- *Built:* pack, map, read, names, exec (`narrow`, `commit_space`, `reopen`), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
+- *Built:* pack, map, read, names, exec of a file from the image (slice 2 has the rest of exec), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
 - *Faked:* read-only, everyone is root, `/dev/null` is the only device. `/dev/zero`, `/dev/full` and `/dev/urandom` come with slice 6.
 - *Must pass:* `execpipe`, row 8 without threads, the one-pipeline lines of row 25; different code at a colliding address, 100,000 times.
 - *Parallel:* the host side; `files`; Linux exec; Linux paths.
