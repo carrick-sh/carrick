@@ -3,7 +3,7 @@
 //! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
 //! whose outcomes a second program works out.
 //!
-//! loom 0.7.3 fails 20 of these 27.
+//! loom 0.7.3 fails 21 of these 28.
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
@@ -706,6 +706,30 @@ fn a_count_can_come_before_or_after_a_drop() {
             "strong_count: only {seen:?}"
         );
     }
+}
+
+/// Whoever sees that the other has let go doesn't yet see what it did before. `strong_count` is a relaxed
+/// load.
+#[test]
+fn a_count_brings_nothing_with_it() {
+    use loom::sync::Arc as Counted;
+    let race = std::panic::catch_unwind(|| {
+        loom::model(|| {
+            let one = Counted::new(UnsafeCell::new(0));
+            let two = one.clone();
+            let other = thread::spawn(move || {
+                // SAFETY: it isn't. That is the point.
+                two.with_mut(|p| unsafe { *p = 1 });
+                drop(two);
+            });
+            if Counted::strong_count(&one) == 1 {
+                // SAFETY: as above.
+                let _ = one.with(|p| unsafe { *p });
+            }
+            other.join().unwrap();
+        });
+    });
+    assert!(race.is_err(), "nobody saw the race behind the count");
 }
 
 /// Whoever lets go last drops the value, and that may be either of them.
