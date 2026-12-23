@@ -14,6 +14,7 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     kernels::ROWS,
+    meeting::Meeting,
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
 };
@@ -33,7 +34,7 @@ use core::{
     ptr::{self, null_mut},
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
-        Ordering::{AcqRel, Acquire, Relaxed, Release},
+        Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -507,7 +508,7 @@ impl Row<'_, '_, '_> {
         let other = self.launch(Does::SleepsAsLong(rounds()));
         let (mut ahead, mut met) = (soon(), 0);
         for round in 0..rounds() {
-            meet();
+            meet_or_sleep(self.at, self.me);
             // Both are awake, and have this long to go to sleep. How long they need is up to the host: it may run
             // both CPUs on one of its own, in turns. So after a round in which one came too late they get twice
             // as long, and a bit less after each other one.
@@ -520,7 +521,7 @@ impl Row<'_, '_, '_> {
             assert!(ahead < record().counter_hz, "one is too late each time");
             AHEAD.store(ahead, Relaxed);
             WAKES.store(Cpu::now().0 + ahead, Relaxed);
-            meet();
+            meet_or_sleep(self.at, self.me);
             self.sleep_until(Ticks(WAKES.load(Relaxed)));
             assert!(!LOOKING.load(Acquire), "{STAYS}")
         }
@@ -1142,19 +1143,32 @@ impl Pooled for Mark {
 fn spin_until(mut done: impl FnMut() -> bool) {
     let too_late = too_late();
     while !done() {
-        assert!(
-            Cpu::now() < too_late,
-            "one waits, and no CPU takes the other"
-        );
+        assert!(Cpu::now() < too_late, "{ONE_WAITS}");
         spin_loop()
     }
 }
+const ONE_WAITS: &str = "one waits, and no CPU takes the other";
+static HERE: Meeting = Meeting::new();
+/// Whether another thread comes too before `leaves`. Until then each keeps its CPU.
+fn come_until(leaves: Ticks) -> bool {
+    let stays = || {
+        spin_loop();
+        Cpu::now() < leaves
+    };
+    HERE.come(2, stays)
+}
 /// Two threads wait here for each other, each on a CPU.
 fn meet() {
-    static ARRIVED: AtomicU32 = AtomicU32::new(0);
-    let n = ARRIVED.fetch_add(1, AcqRel);
-    let all = (n / 2 + 1) * 2;
-    spin_until(|| ARRIVED.load(Acquire) >= all);
+    assert!(come_until(too_late()), "{ONE_WAITS}");
+    round_done()
+}
+/// The same where they also sleep until some time. The other one may be waiting for the clock of this CPU.
+fn meet_or_sleep(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
+    let too_late = too_late();
+    while !come_until(Ticks(Cpu::now().0 + soon())) {
+        assert!(Cpu::now() < too_late, "{ONE_WAITS}");
+        sleep_until(at, me, Ticks(Cpu::now().0 + soon()))
+    }
     round_done()
 }
 
@@ -1304,8 +1318,8 @@ impl Personality<Machine> for Rows {
             }
             Does::SleepsAsLong(times) => {
                 for _ in 0..times {
-                    meet();
-                    meet();
+                    meet_or_sleep(&mut cx.at, &cx.me);
+                    meet_or_sleep(&mut cx.at, &cx.me);
                     sleep_until(&mut cx.at, &cx.me, Ticks(WAKES.load(Relaxed)));
                     assert!(!LOOKING.load(Acquire), "{STAYS}")
                 }
