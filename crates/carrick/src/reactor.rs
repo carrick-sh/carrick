@@ -192,7 +192,7 @@ fn new_pipe() -> io::Result<(PipeReader, PipeWriter)> {
     // On Linux the signal is for the thread that writes, and ours are deaf. On a Mac it's for the whole process.
     #[cfg(target_os = "macos")]
     // SAFETY: it sets a flag of a file that is open. Nobody else has this end.
-    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } < 0 {
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETNOSIGPIPE, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((reader, writer))
