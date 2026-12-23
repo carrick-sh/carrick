@@ -12,6 +12,7 @@ use carrick_sync::*;
 use std::{
     env,
     mem::{self, MaybeUninit},
+    panic,
     process::Command,
     sync::{
         LazyLock,
@@ -524,20 +525,27 @@ fn a_process_has_one_machine() {
     })
 }
 
-/// A wake that got lost shows at once.
 /// What it still had to do is never done. A kernel halts, and is started with [`FakeCpu::boot`].
+///
+/// That ends the process. If it unwound, what CPU 0 still uses would be gone.
 #[test]
 fn whoever_halts_hasnt_finished() {
     let why = "a CPU has halted, and what it should do isn't done";
     stops("whoever_halts_hasnt_finished", why, || {
-        Fake::run(setup(2), |cpu, _, _| {
-            if cpu == CpuId(1) {
-                FakeCpu::halt(HaltCode::DONE)
-            }
+        // If it unwinds, this goes on and passes, and `stops` says so.
+        let _ = panic::catch_unwind(|| {
+            Fake::run(setup(2), |cpu, _, _| {
+                if cpu == CpuId(1) {
+                    FakeCpu::halt(HaltCode::DONE)
+                }
+                FakeCpu::alarm(Some(after(Duration::from_secs(3600))));
+                FakeCpu::idle()
+            });
         });
     })
 }
 
+/// A wake that got lost shows at once.
 #[test]
 fn everybody_asleep_for_ever_is_a_stop() {
     stops(

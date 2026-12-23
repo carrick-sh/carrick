@@ -17,7 +17,10 @@ pub use crate::one_each::OneEach as Fake;
 pub use memory::{FakeFlush, FakePte, FakeRoot};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
-use crate::one_each::{Errands, OwnSeat, errands};
+use crate::{
+    alone,
+    one_each::{Errands, OwnSeat, errands},
+};
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
 #[cfg(carrick_planted)]
@@ -117,6 +120,15 @@ fn machine() -> &'static Machine {
 fn here() -> CpuId {
     HERE.get().expect("this host thread has no CPU")
 }
+/// The test itself has found that something is wrong with its machine. The CPUs may still use what the test
+/// lent them, so this must end the process, as if one of them had stopped, and not only the test.
+fn stop(why: &str) -> ! {
+    HERE.set(Some(CpuId(0)));
+    panic!("{why}")
+}
+
+/// A bit less than [`alone`](crate::alone::alone) gives a test, so that the machine can still say why.
+const LIMIT: Duration = Duration::from_secs(alone::LIMIT.as_secs() - 10);
 
 impl Machine {
     /// The machine, with no CPU running yet. From here on, a thread that has a CPU and panics ends the
@@ -317,8 +329,17 @@ impl Machine {
             return;
         }
         let goes_on = |power: &mut Power| !self.is_over(power);
-        let over = self.over.wait_while(self.power(), goes_on);
-        drop(over.expect("a panic ends the process"))
+        let over = self.over.wait_timeout_while(self.power(), LIMIT, goes_on);
+        let (power, late) = over.expect("a panic ends the process");
+        if late.timed_out() {
+            let what = |one: &One| match one.head.id {
+                id if power.has_halted(one) => format!("CPU {} has halted", id.0),
+                id if power.idle[id.0 as usize] => format!("CPU {} sleeps", id.0),
+                id => format!("CPU {} runs", id.0),
+            };
+            let all: Vec<String> = self.cpus.iter().map(what).collect();
+            stop(&format!("after {LIMIT:?}, {}", all.join(", ")))
+        }
     }
     /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
     fn tick(&self, one: &One) -> ! {
@@ -372,7 +393,8 @@ impl Fake {
                 let word = Word::new(OwnSeat::default());
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
-                // SAFETY: `Fake::run` returns only once every CPU has finished, so `cpu` is still there.
+                // SAFETY: `Fake::run` returns only once every CPU has finished, and never unwinds, so `cpu` is
+                // still there.
                 unsafe { body.run(id, &mut at, &me) };
                 errands(&mut at.lend());
                 machine.finished.fetch_add(1, Release);
@@ -385,19 +407,15 @@ impl Fake {
             let name = format!("cpu {}", id.0);
             let new = thread::Builder::new().name(name).spawn(run);
             if let Err(why) = new {
-                // The others use `cpu` already, so this must end the process and not only the test.
-                HERE.set(Some(id));
-                panic!("no host thread for CPU {}: {why}", id.0)
+                stop(&format!("no host thread for CPU {}: {why}", id.0))
             }
         }
         machine.wait_until_over();
         #[cfg(carrick_planted)]
         machine.returned.store(true, SeqCst);
-        let halted = !machine.power().halted.is_empty();
-        assert!(
-            !halted,
-            "a CPU has halted, and what it should do isn't done"
-        );
+        if !machine.power().halted.is_empty() {
+            stop("a CPU has halted, and what it should do isn't done")
+        }
         machine
     }
 }

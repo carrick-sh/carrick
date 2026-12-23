@@ -210,7 +210,7 @@ fn a_kernel_starts_as_on_a_real_cpu() {
 }
 
 /// A machine isn't over before every CPU has halted, or sleeps with nothing left to do. CPU 1 has something left,
-/// because it was woken.
+/// because it was woken. It may not even have begun by then.
 #[test]
 fn a_crash_after_a_halt_counts() {
     fn main(_: &'static BootRecord, cpu: CpuId) -> ! {

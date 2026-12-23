@@ -226,9 +226,16 @@ impl FakeCpu {
         // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
         let record: &'static BootRecord = unsafe { at.cast().as_ref() };
         for one in &machine.cpus {
-            // On x86-64 a CPU looks once before it has been told anything.
-            one.head.pending.store(CpuHead::HOST, Relaxed);
             let id = one.head.id;
+            #[cfg(carrick_planted)]
+            if id != CpuId(0) && wrong!(AnEarlyWakeIsLost) {
+                while one.head.pending.swap(0, Relaxed) == 0 {
+                    thread::yield_now()
+                }
+            }
+            // On x86-64 a CPU looks once before it has been told anything. The CPUs before this one run already,
+            // so one of them may have woken it.
+            one.head.pending.fetch_or(CpuHead::HOST, Relaxed);
             let run = move || {
                 HERE.set(Some(id));
                 main(record, id)

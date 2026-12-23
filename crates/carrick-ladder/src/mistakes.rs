@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
         says "somebody came back from the dead"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// What a CPU was told before it began is wiped out when it begins. That takes a quick waker, so the mistake
+    /// waits there until one has come.
+    AnEarlyWakeIsLost => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// One CPU says that all is well, and nobody looks at what the others said.
     OneDoneIsEnough => ["carrick-ladder whatever_isnt_done_is_the_result"
         says "one CPU hid what another said"];
