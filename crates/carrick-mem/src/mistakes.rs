@@ -20,6 +20,9 @@ carrick_wire::mistakes! {
         says "Data race detected"] only_on "miri";
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
+    /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.
+    ABufferIsAllOrNothing => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
+        says "the kernel opens the stream"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.

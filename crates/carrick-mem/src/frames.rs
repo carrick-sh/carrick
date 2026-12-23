@@ -20,7 +20,7 @@ use core::{
     cell::Cell,
     marker::PhantomData,
     mem::ManuallyDrop,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     ptr::NonNull,
     slice,
     sync::atomic::{
@@ -236,17 +236,27 @@ impl<S: Sys> Frames<S> {
         at: &mut At<'_, H>,
         n: u8,
     ) -> Result<Run<S>, NoMemory> {
-        if n > LARGEST {
+        self.take_longest(at, n..=n)
+    }
+    /// The same, for the greatest of these `n` that there is.
+    fn take_longest<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        lengths: RangeInclusive<u8>,
+    ) -> Result<Run<S>, NoMemory> {
+        if *lengths.end() > LARGEST {
             return Err(NoMemory);
         }
         let found = self.free.with(at, |free, _| {
+            let longest = |n| self.find(free, n).map(|found| (found, n));
             // All memory comes from here, so this is the one place where it runs out.
-            let found = S::may_allocate().then(|| self.find(free, n)).flatten()?;
-            free.out += 1 << n;
+            let may = S::may_allocate();
+            let found = may.then(|| lengths.rev().find_map(longest)).flatten()?;
+            free.out += 1 << found.1;
             free.runs_out += 1;
             Some(found)
         });
-        let (first, used) = found.ok_or(NoMemory)?;
+        let ((first, used), n) = found.ok_or(NoMemory)?;
         let run = Run {
             first,
             n,
@@ -431,6 +441,12 @@ impl<S: Sys> Run<S> {
     fn bytes(&self) -> usize {
         self.frames() * PAGE
     }
+    /// Each of its frames, for whoever counts them.
+    pub(crate) fn count(&self, what: Count) {
+        for _ in 0..self.frames() {
+            S::count(what)
+        }
+    }
     /// Its owner keeps the frames from now on.
     pub(crate) fn into_first(self) -> Frame {
         ManuallyDrop::new(self).first
@@ -451,6 +467,31 @@ impl<S: Sys> Drop for Run<S> {
         check(last, "PAGE: a run has one owner");
         // SAFETY: that was it.
         unsafe { bury::<S>(self.first, self.n) }
+    }
+}
+
+/// Neighbouring frames for bytes on their way between a program and the host.
+pub struct Buffer<S: Sys>(Run<S>);
+impl<S: Sys> Buffer<S> {
+    /// 2ⁿ frames, or fewer if there aren't that many side by side. So this fails only if there is no memory at
+    /// all, however long the machine has run and whatever pieces its memory is in.
+    pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
+        let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
+        let run = S::memory().frames.take_longest(at, least..=n)?;
+        run.count(Count::FrameOut);
+        Ok(Buffer(run))
+    }
+    pub fn start(&self) -> Gpa {
+        self.0.first().start()
+    }
+    /// How many it holds.
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+impl<S: Sys> Drop for Buffer<S> {
+    fn drop(&mut self) {
+        self.0.count(Count::FrameBack)
     }
 }
 

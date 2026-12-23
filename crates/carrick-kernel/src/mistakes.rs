@@ -173,6 +173,9 @@ carrick_wire::mistakes! {
         says "the program's output is wrong"];
     /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
     APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
+    /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
+    ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
+        says "more than its buffer"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];

@@ -10,9 +10,9 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, boot_with, code,
-        kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short,
-        sorted, stop, stop_beside, took, write, writers,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, boot, boot_with,
+        code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as, only_one_is_at,
+        page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
     toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
@@ -80,8 +80,7 @@ fn a_stuck_load_can_be_killed() {
 fn a_kill_doesnt_wait_for_the_host() {
     alone("a_kill_doesnt_wait_for_the_host", || {
         let (mut host, mut slow) = (boot(2), Slow::new(1000));
-        let again = Step::Repeat { back: 1, times: 9 };
-        let code = code(&[write(CODE, PAGE), again, LEAVE]);
+        let code = code(&[&fill()[..], &[LEAVE]].concat());
         launch(&mut host, 1, [0, 1, 0], &code);
         let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
         let [frames, pieces, stacks] = host.out();
@@ -97,11 +96,12 @@ fn a_kill_doesnt_wait_for_the_host() {
         slow.serve(&mut host, |slow, request| {
             if let Request::Report { .. } = request {
                 let has: usize = slow.open.values().chain(&slow.closed).map(Vec::len).sum();
-                assert_eq!(has, PAGE, "the program is over, and its output isn't here")
+                assert_eq!(has, ROOM, "the program is over, and its output isn't here")
             }
         });
         assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
-        assert!(slow.closed == [page(&code)], "the output is wrong");
+        let all = page(&code).repeat(ROOM / PAGE);
+        assert!(slow.closed == [all], "the output is wrong");
         stop(host)
     })
 }
@@ -716,10 +716,9 @@ fn a_command_that_says_too_much_stops_the_kernel() {
 fn two_programs_that_end_at_once_are_both_reported() {
     alone("two_programs_that_end_at_once_are_both_reported", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        let again = Step::Repeat { back: 1, times: 9 };
         let mut sends = Vec::new();
         for job in [1, 2] {
-            let code = code(&[write(CODE, PAGE), again, LEAVE]);
+            let code = code(&[&fill()[..], &[LEAVE]].concat());
             launch(&mut host, job, [0, job, 0], &code);
             sends.extend(slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. })));
         }
@@ -855,7 +854,7 @@ fn a_failed_launch_holds_up_nobody() {
 fn stop_ends_everything_and_halts() {
     alone("stop_ends_everything_and_halts", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        let write = [write(CODE, PAGE), Step::Repeat { back: 1, times: 9 }, LEAVE];
+        let write = [&fill()[..], &[LEAVE]].concat();
         let programs = [
             code(&[SLEEP]),
             code(&write),
@@ -1049,9 +1048,12 @@ impl Crowd {
 #[test]
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
+    // Miri takes long to go through it all.
+    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
-            host: boot(4),
+            // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
+            host: in_pieces::<RAM>(4),
             dice: Dice(4544),
             jobs: Vec::new(),
             open: BTreeMap::new(),
