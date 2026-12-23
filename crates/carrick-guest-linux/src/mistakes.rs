@@ -81,4 +81,30 @@ carrick_wire::mistakes! {
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];
+    /// A short write takes the rest of a pipe's last page, and goes on in the next one.
+    SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
+    /// A short write waits behind a long one, although it fits into the last page.
+    NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
+    /// A page that a sleeping writer has been given still counts as free.
+    APromisedPageIsFree => ["carrick-guest-linux pipe::tests::a_page_that_is_promised_isnt_free" says "PIPE: more pages than a pipe has"];
+    /// A writer is killed when it has just been given a page, and nobody gets that page any more.
+    KilledWriterKeepsThePages => ["carrick-guest-linux pipe::tests::a_writer_killed_with_a_page_loses_none" says "the pipe has lost a page"];
+    /// A writer runs into a hole, and the pages that it hasn't filled are nobody's.
+    FaultKeepsThePages => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "the pipe has lost a page"];
+    /// A write into the last page fails, and the page still says that somebody writes there.
+    FaultLeavesThePageGrowing => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "the pipe has lost a page"];
+    /// A write into the last page fails, and readers get what it should have written.
+    HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
+    /// A reader has read all of a page, and frees it although a writer is copying into it.
+    ReaderFreesAPageThatGrows => ["carrick-guest-linux pipe::tests::a_reader_beside_a_page_that_grows" says "bytes that were written"];
+    /// What a reader couldn't take is gone.
+    BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
+    /// A killed reader keeps its turn, so nobody else ever reads.
+    KilledReaderKeepsItsTurn => ["carrick-guest-linux pipe::tests::a_reader_killed_in_the_middle" says "after a reader was killed"];
+    /// Once the last writer has gone, readers don't get what it has written.
+    EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
+    /// The last writer goes, and no reader hears of it.
+    HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle"];
+    /// The last reader goes, and no writer hears of it.
+    HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
 }

@@ -2,6 +2,7 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
+use crate::pipe::{PipeId, Reading, Writing};
 use carrick_arch::PAGE;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
@@ -21,7 +22,6 @@ pub(crate) struct OpenFile<S: Sys> {
     access: Access,
     flags: Locked<FileFlags, ObjectL, S>,
 }
-/// The two ends of a pipe come here with 2.5.
 pub(crate) enum What<S: Sys> {
     /// null(4)
     Null,
@@ -30,6 +30,9 @@ pub(crate) enum What<S: Sys> {
         expect(dead_code, reason = "a stream needs a host, and these tests have none")
     )]
     Stream(Ref<Stream<S>>),
+    /// pipe(7). Each of its two ends is one open file.
+    Reading(Reading<S>),
+    Writing(Writing<S>),
 }
 /// What `F_SETFL` can change: fcntl(2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,8 +45,14 @@ impl Law for FileFlags {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for OpenFile<S> {
-    /// What it stands for has a last of its own.
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    /// A stream has a last of its own.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        match &self.what {
+            What::Null | What::Stream(_) => {}
+            What::Reading(end) => end.close(at),
+            What::Writing(end) => end.close(at),
+        }
+    }
 }
 impl<S: Sys> OpenFile<S> {
     pub(crate) fn new(what: What<S>, access: Access) -> OpenFile<S> {
@@ -79,6 +88,8 @@ impl<S: Sys> OpenFile<S> {
         match &self.what {
             What::Null => the_null_device(),
             What::Stream(stream) => an_output(stream.id()),
+            What::Reading(end) => a_pipe(end.id()),
+            What::Writing(end) => a_pipe(end.id()),
         }
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -89,6 +100,8 @@ impl<S: Sys> OpenFile<S> {
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
             What::Stream(stream) => found_at(stream.look(at)),
+            What::Reading(end) => end.look(at),
+            What::Writing(end) => end.look(at),
         }
     }
 }
@@ -138,6 +151,15 @@ fn an_output(id: StreamId) -> FileInfo {
         accessed: never,
         modified: never,
         changed: never,
+    }
+}
+
+/// Both of its ends are the same file. It's on the same device as an output, and has a number that no stream has.
+fn a_pipe(id: PipeId) -> FileInfo {
+    const BEHIND_ALL_STREAMS: u64 = 1 << 33;
+    FileInfo {
+        inode: Inode(id.0.saturating_add(BEHIND_ALL_STREAMS)),
+        ..an_output(StreamId(0))
     }
 }
 

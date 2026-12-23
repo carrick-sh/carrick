@@ -1,0 +1,891 @@
+//! On the fake CPU. Where two CPUs meet, the second one acts at a certain place in the first one's call: when it has
+//! joined the line, and hasn't fallen asleep yet, or right before it copies. So each meeting happens in every run.
+//!
+//! What a pipe answers is Linux's: the records `pages` and `sleepers` in `carrick-ladder/native`.
+extern crate std;
+
+use super::*;
+use crate::descriptors::{OpenFile, What};
+use carrick_ladder::{
+    alone::alone,
+    barrier::Barrier,
+    fake_cpu::{Fake, Refuse, Setup},
+    one_each::{self, own_errands},
+};
+use carrick_linux_abi::Access;
+use carrick_mem::{Space, UserRange};
+use carrick_wire::Count;
+use std::{
+    sync::{LazyLock, Mutex as HostMutex},
+    thread::yield_now,
+    vec,
+    vec::Vec,
+};
+
+type File = Ref<OpenFile<Fake>>;
+const FULL: usize = PAGES * PAGE;
+/// More than a pipe holds.
+const PROGRAMS: usize = 24;
+const WAITS: Option<Until> = Some(Until {
+    deadline: None,
+    accept: carrick_sync::Alerts::NONE,
+});
+const NEVER_WAITS: Option<Until> = None;
+
+/// What a call says to its program.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Bytes(usize),
+    No(Errno),
+    /// Nobody hears it.
+    Killed,
+}
+use Said::{Bytes, Killed, No};
+fn said(answer: Result<usize, PipeEnd>) -> Said {
+    match answer {
+        Ok(n) => Bytes(n),
+        Err(PipeEnd::Refused(why)) => No(why),
+        Err(PipeEnd::Ended(StreamEnd::Fault)) => No(Errno::EFAULT),
+        Err(PipeEnd::Ended(StreamEnd::Ended(Ended::Killed(_)))) => Killed,
+        Err(why) => panic!("{why:?}"),
+    }
+}
+
+/// A CPU with a program on it.
+struct Program<'a, 'b> {
+    cpu: u32,
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'a, Fake>,
+    space: &'a Space<Fake>,
+    /// Its pages, and behind them a hole.
+    start: u64,
+}
+impl Program<'_, '_> {
+    fn range(&self, from: usize, len: usize) -> UserRange {
+        UserRange::new(self.start + from as u64, len).unwrap()
+    }
+    fn write(&mut self, to: &File, bytes: &[u8], until: Option<Until>) -> Said {
+        let mut own = bytes.to_vec();
+        let range = self.range(0, bytes.len());
+        let put = Transfer::new(self.space, range).put(self.at, self.me, &Racy::of(&mut own));
+        put.unwrap();
+        self.write_from(to, range, until)
+    }
+    /// Only so many bytes of the buffer are there. They are all `letter`.
+    fn write_into_a_hole(&mut self, to: &File, letter: u8, good: usize, len: usize) -> Said {
+        let start = PROGRAMS * PAGE - good;
+        let mut own = vec![letter; good];
+        let there = self.range(start, good);
+        let put = Transfer::new(self.space, there).put(self.at, self.me, &Racy::of(&mut own));
+        put.unwrap();
+        self.write_from(to, self.range(start, len), NEVER_WAITS)
+    }
+    fn write_from(&mut self, to: &File, range: UserRange, until: Option<Until>) -> Said {
+        let What::Writing(end) = to.what() else {
+            panic!("not a writing end")
+        };
+        let mut from = Transfer::new(self.space, range);
+        said(end.write(self.at, self.me, &mut from, until))
+    }
+    fn read_to(&mut self, from: &File, range: UserRange, until: Option<Until>) -> Said {
+        let What::Reading(end) = from.what() else {
+            panic!("not a reading end")
+        };
+        let mut to = Transfer::new(self.space, range);
+        said(end.read(self.at, self.me, &mut to, until))
+    }
+    fn read(&mut self, from: &File, most: usize, until: Option<Until>) -> Result<Vec<u8>, Said> {
+        let range = self.range(0, most);
+        match self.read_to(from, range, until) {
+            Bytes(n) => {
+                let mut own = vec![0; n];
+                let there = self.range(0, n);
+                let get =
+                    Transfer::new(self.space, there).get(self.at, self.me, &Racy::of(&mut own));
+                get.unwrap();
+                Ok(own)
+            }
+            why @ (No(_) | Killed) => Err(why),
+        }
+    }
+    /// All that is in the pipe now, as runs of one letter.
+    fn drain_pipe(&mut self, from: &File) -> Vec<(u8, usize)> {
+        let mut runs: Vec<(u8, usize)> = vec![];
+        while let Ok(bytes) = self.read(from, FULL, NEVER_WAITS) {
+            if bytes.is_empty() {
+                break;
+            }
+            for byte in bytes {
+                match runs.last_mut() {
+                    Some((last, n)) if *last == byte => *n += 1,
+                    _ => runs.push((byte, 1)),
+                }
+            }
+        }
+        runs
+    }
+    /// None of its pages has got lost: it takes as many as a new one.
+    fn is_whole(&mut self, [reading, writing]: &[File; 2]) {
+        assert_eq!(self.drain_pipe(reading), [], "the pipe should be empty");
+        let all = self.write(writing, &vec![b'.'; FULL + PAGE], NEVER_WAITS);
+        assert_eq!(all, Bytes(FULL), "the pipe has lost a page");
+        assert_eq!(self.drain_pipe(reading), [(b'.', FULL)]);
+    }
+    fn is_whole_after_reading(&mut self, reading: &File, writing: &File) {
+        self.drain_pipe(reading);
+        self.is_whole(&[reading.clone(), writing.clone()])
+    }
+    fn looks(&mut self, file: &File) -> PollEvents {
+        file.found(self.at)
+    }
+    fn pipe(&mut self) -> [File; 2] {
+        static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
+        let (reading, writing) = PIPES.open(self.at).unwrap();
+        let mut file = |what, access| Ref::new(self.at, files(), OpenFile::new(what, access));
+        [
+            file(What::Reading(reading), Access::Read).unwrap(),
+            file(What::Writing(writing), Access::Write).unwrap(),
+        ]
+    }
+    fn drain(&mut self) {
+        own_errands(&mut self.at.lend())
+    }
+    fn come(&self, meeting: &Barrier, all: u32) {
+        let waits = || {
+            yield_now();
+            true
+        };
+        assert!(meeting.come(all, waits))
+    }
+    /// Does `body`. When it gets to `place`, this comes to the meeting, and goes on after the next one.
+    fn stops_at<R>(
+        &mut self,
+        place: one_each::Place,
+        meeting: &Barrier,
+        all: u32,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut met = false;
+        let come = || {
+            let waits = || {
+                yield_now();
+                true
+            };
+            assert!(meeting.come(all, waits));
+            assert!(meeting.come(all, waits));
+            met = true
+        };
+        let done = Fake::during(place, come, || body(self));
+        assert!(met, "nobody met");
+        done
+    }
+}
+const ASLEEP: one_each::Place = one_each::Place::HasToWait;
+const COPIES: one_each::Place = one_each::Place::Counts(Count::Copy);
+
+fn files() -> &'static Pool<OpenFile<Fake>> {
+    static POOL: LazyLock<Pool<OpenFile<Fake>>> = LazyLock::new(Pool::new::<Fake>);
+    &POOL
+}
+/// Every CPU does `test` once, with a program of its own. In the end no memory is left out.
+fn on(cpus: u32, test: impl Fn(&mut Program) + Sync) {
+    let setup = Setup {
+        cpus,
+        ram: 8 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |cpu, at, me| {
+        Fake::with_pages(at, me, PROGRAMS, |at, space, start| {
+            let (cpu, start) = (cpu.0, start.get());
+            test(&mut Program {
+                cpu,
+                at,
+                me,
+                space,
+                start,
+            })
+        })
+    });
+    let counts = Fake::counts();
+    let out = |out: Count, back: Count| counts[out as usize] - counts[back as usize];
+    assert_eq!(files().live(), 0, "open files stayed behind");
+    assert_eq!(
+        out(Count::PieceOut, Count::PieceBack),
+        0,
+        "pieces stayed behind"
+    );
+}
+/// One pipe for all. Whoever is done with an end lets it go.
+#[derive(Default)]
+struct Shared(HostMutex<[Option<File>; 2]>);
+impl Shared {
+    fn put(&self, files: &[File; 2]) {
+        *self.0.lock().unwrap() = files.clone().map(Some)
+    }
+    fn reading(&self) -> File {
+        self.0.lock().unwrap()[0].clone().unwrap()
+    }
+    fn writing(&self) -> File {
+        self.0.lock().unwrap()[1].clone().unwrap()
+    }
+    fn both(&self) -> [File; 2] {
+        [self.reading(), self.writing()]
+    }
+    fn forget(&self) {
+        *self.0.lock().unwrap() = [None, None]
+    }
+}
+fn writable() -> PollEvents {
+    PollEvent::OUT.with(PollEvent::WRNORM)
+}
+fn readable() -> PollEvents {
+    PollEvent::IN.with(PollEvent::RDNORM)
+}
+
+/// As in the record `pages`.
+#[test]
+fn it_holds_pages_and_not_bytes() {
+    alone("pipe::tests::it_holds_pages_and_not_bytes", || {
+        on(1, |program| {
+            let [reading, writing] = &program.pipe();
+            let again = No(Errno::EAGAIN);
+            let write =
+                |program: &mut Program, len| program.write(writing, &vec![b'a'; len], NEVER_WAITS);
+            assert_eq!(write(program, PROGRAMS * PAGE), Bytes(FULL));
+            assert_eq!(program.looks(writing), PollEvents::NONE);
+            // Not one byte before its first page is empty.
+            assert_eq!(
+                program.read(reading, PAGE - 1, WAITS).unwrap().len(),
+                PAGE - 1
+            );
+            assert_eq!(
+                program.looks(writing),
+                PollEvents::NONE,
+                "a page that isn't empty yet"
+            );
+            assert_eq!(write(program, 1), again);
+            assert_eq!(program.read(reading, 1, WAITS).unwrap().len(), 1);
+            assert_eq!(program.looks(writing), writable());
+            assert_eq!(write(program, PAGE + 1), Bytes(PAGE));
+            assert_eq!(program.drain_pipe(reading), [(b'a', FULL)]);
+
+            for n in 0..PAGES {
+                assert_eq!(
+                    program.looks(writing),
+                    writable(),
+                    "after {n} writes of 3000"
+                );
+                assert_eq!(write(program, 3000), Bytes(3000));
+            }
+            assert_eq!(program.looks(writing), PollEvents::NONE);
+            for (len, answer) in [(1097, again), (1096, Bytes(1096)), (1, No(Errno::EAGAIN))] {
+                assert_eq!(write(program, len), answer, "a write of {len}");
+            }
+            program.is_whole_after_reading(reading, writing);
+        })
+    })
+}
+/// Only 5 bytes are free. As in the record `pages`.
+#[test]
+fn a_short_write_goes_in_whole_or_not_at_all() {
+    alone(
+        "pipe::tests::a_short_write_goes_in_whole_or_not_at_all",
+        || {
+            on(1, |program| {
+                for (len, answer) in [
+                    (6, No(Errno::EAGAIN)),
+                    (5, Bytes(5)),
+                    (5000, No(Errno::EAGAIN)),
+                    // Its odd byte goes first.
+                    (4097, Bytes(1)),
+                    (0, Bytes(0)),
+                ] {
+                    let [reading, writing] = &program.pipe();
+                    assert_eq!(
+                        program.write(writing, &[b'a'; FULL - 5], WAITS),
+                        Bytes(FULL - 5)
+                    );
+                    let got = program.write(writing, &vec![b'b'; len], NEVER_WAITS);
+                    assert_eq!(got, answer, "5 bytes are free, and a write of {len}");
+                    program.is_whole_after_reading(reading, writing);
+                }
+            })
+        },
+    )
+}
+/// Bytes in the pipe, how many of the next write are there and how many it wants, and what goes in. As in the record
+/// `pages`.
+#[test]
+fn a_copy_that_faults_loses_nothing() {
+    alone("pipe::tests::a_copy_that_faults_loses_nothing", || {
+        on(1, |program| {
+            let fault = || No(Errno::EFAULT);
+            for (before, good, len, answer) in [
+                (0, 50, 100, fault()),
+                (10, 50, 100, fault()),
+                (10, 4095, 4096, fault()),
+                (0, 4999, 5000, Bytes(4096)),
+                (10, 4999, 5000, Bytes(904)),
+                (10, 903, 5000, fault()),
+                (4000, 4999, 5000, Bytes(4096)),
+                (4000, 9000, 10_000, Bytes(8192)),
+            ] {
+                let [reading, writing] = &program.pipe();
+                program.write(writing, &vec![b'a'; before], WAITS);
+                let got = program.write_into_a_hole(writing, b'b', good, len);
+                let case = std::format!("{good} good bytes of {len}, behind {before}");
+                assert_eq!(got, answer, "{case}");
+                let went = if let Bytes(n) = got { n } else { 0 };
+                let mut want = vec![(b'a', before), (b'b', went)];
+                want.retain(|(_, n)| *n > 0);
+                assert_eq!(
+                    program.drain_pipe(reading),
+                    want,
+                    "in the pipe after {case}"
+                );
+                program.is_whole(&[reading.clone(), writing.clone()]);
+                // And the last page takes more.
+                assert_eq!(program.write(writing, b"x", NEVER_WAITS), Bytes(1));
+                assert_eq!(program.write(writing, b"y", NEVER_WAITS), Bytes(1));
+                assert_eq!(program.drain_pipe(reading), [(b'x', 1), (b'y', 1)]);
+            }
+            for (writes, len, good, answer) in [
+                (1, 100, 50, fault()),
+                (2, 4096, 5000, Bytes(4096)),
+                (3, 3000, 4000, Bytes(3000)),
+                (2, 50, 70, fault()),
+            ] {
+                let [reading, writing] = &program.pipe();
+                for _ in 0..writes {
+                    program.write(writing, &vec![b'a'; len], WAITS);
+                }
+                let range = program.range(PROGRAMS * PAGE - good, FULL);
+                let got = program.read_to(reading, range, WAITS);
+                assert_eq!(got, answer, "{writes} writes of {len}, and room for {good}");
+                let went = if let Bytes(n) = got { n } else { 0 };
+                let left = program.drain_pipe(reading);
+                assert_eq!(left, [(b'a', writes * len - went)], "bytes that nobody got");
+                program.is_whole(&[reading.clone(), writing.clone()]);
+            }
+        })
+    })
+}
+/// And what else its ends answer when the other one has gone.
+#[test]
+fn the_end_comes_after_the_bytes() {
+    alone("pipe::tests::the_end_comes_after_the_bytes", || {
+        on(1, |program| {
+            let [reading, writing] = program.pipe();
+            assert_eq!(program.looks(&reading), PollEvents::NONE);
+            assert_eq!(
+                program.read(&reading, 1, NEVER_WAITS),
+                Err(No(Errno::EAGAIN))
+            );
+            program.write(&writing, &[b'a'; PAGE + 1], WAITS);
+            assert_eq!(program.looks(&reading), readable());
+            drop(writing);
+            program.drain();
+            assert_eq!(program.looks(&reading), readable().with(PollEvent::HUP));
+            let all = program.read(&reading, FULL, WAITS).unwrap();
+            assert_eq!(all, [b'a'; PAGE + 1], "before the end");
+            assert_eq!(program.looks(&reading), PollEvent::HUP.into());
+            for until in [WAITS, NEVER_WAITS] {
+                assert_eq!(program.read(&reading, 9, until), Ok(vec![]), "the end");
+            }
+            for (len, look) in [
+                (1, writable().with(PollEvent::ERR)),
+                (FULL, PollEvent::ERR.into()),
+            ] {
+                let [reading, writing] = program.pipe();
+                program.write(&writing, &vec![b'a'; len], WAITS);
+                drop(reading);
+                program.drain();
+                assert_eq!(
+                    program.looks(&writing),
+                    look,
+                    "nobody reads, and {len} bytes"
+                );
+                assert_eq!(program.write(&writing, b"", WAITS), Bytes(0));
+                assert_eq!(program.write(&writing, b"b", WAITS), No(Errno::EPIPE));
+                // Nobody looks at the bytes any more.
+                assert_eq!(
+                    program.write_into_a_hole(&writing, b'b', 0, 1),
+                    No(Errno::EPIPE)
+                );
+            }
+        })
+    })
+}
+fn frames() -> u64 {
+    let counts = Fake::counts();
+    counts[Count::FrameOut as usize] - counts[Count::FrameBack as usize]
+}
+#[test]
+fn an_empty_pipe_keeps_no_frames() {
+    alone("pipe::tests::an_empty_pipe_keeps_no_frames", || {
+        on(1, |program| {
+            // The program has touched its pages, and so has the kernel's heap.
+            let [reading, writing] = program.pipe();
+            program.write(&writing, &[b'a'; FULL], WAITS);
+            program.drain_pipe(&reading);
+            program.drain();
+            let before = frames();
+            for len in [1, PAGE, FULL] {
+                program.write(&writing, &vec![b'a'; len], WAITS);
+                assert_eq!(
+                    frames() - before,
+                    len.div_ceil(PAGE) as u64,
+                    "for {len} bytes"
+                );
+                program.drain_pipe(&reading);
+                program.drain();
+                assert_eq!(frames(), before, "an empty pipe after {len} bytes");
+            }
+            // Nor does one that nobody can read any more.
+            program.write(&writing, &[b'a'; FULL], WAITS);
+            drop(reading);
+            program.drain();
+            assert_eq!(frames(), before, "without a reader");
+        })
+    })
+}
+#[test]
+fn no_memory_for_a_page() {
+    alone("pipe::tests::no_memory_for_a_page", || {
+        on(1, |program| {
+            let [reading, writing] = &program.pipe();
+            // So that its own pages are there.
+            program.write(writing, &[b'a'; FULL], WAITS);
+            program.drain_pipe(reading);
+            let range = program.range(0, 3 * PAGE);
+            let (none, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
+            assert_eq!(none, No(Errno::ENOMEM));
+            let (some, _) = Refuse::From(2).during(|| program.write_from(writing, range, WAITS));
+            assert_eq!(
+                some,
+                Bytes(2 * PAGE),
+                "whoever asks for the rest hears of it"
+            );
+            // Into a page that is there it needs none.
+            program.read(reading, FULL, WAITS).unwrap();
+            assert_eq!(program.write(writing, b"b", WAITS), Bytes(1));
+            let range = program.range(0, 1);
+            let (one, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
+            assert_eq!(one, Bytes(1));
+            program.is_whole_after_reading(reading, writing);
+        })
+    })
+}
+
+/// CPU 0 writes 4096 bytes behind `before` others, and has to wait. Then CPU 1 does `other`, and CPU 0 goes on.
+fn beside_a_sleeper(
+    before: usize,
+    other: impl Fn(&mut Program, &[File; 2]) + Sync,
+    after: impl Fn(&mut Program, &[File; 2], Said) + Sync,
+) {
+    let (shared, meeting) = (Shared::default(), Barrier::new());
+    on(2, |program| {
+        if program.cpu == 0 {
+            let pipe = program.pipe();
+            shared.put(&pipe);
+            program.write(&pipe[1], &vec![b'-'; before], WAITS);
+            let writes = |program: &mut Program| program.write(&pipe[1], &[b'A'; PAGE], WAITS);
+            let said = program.stops_at(ASLEEP, &meeting, 2, writes);
+            program.come(&meeting, 2);
+            after(program, &pipe, said);
+            shared.forget()
+        } else {
+            program.come(&meeting, 2);
+            other(program, &shared.both());
+            program.come(&meeting, 2);
+            program.come(&meeting, 2)
+        }
+    })
+}
+/// The program of #4662: the only reader writes a short piece before it reads. As in the record `sleepers`.
+#[test]
+fn a_short_write_goes_past_a_sleeper() {
+    alone("pipe::tests::a_short_write_goes_past_a_sleeper", || {
+        beside_a_sleeper(
+            FULL - 5,
+            |program, [reading, writing]| {
+                let six = program.write(writing, b"BBBBBB", NEVER_WAITS);
+                assert_eq!(six, No(Errno::EAGAIN), "it doesn't fit");
+                let five = program.write(writing, b"BBBBB", NEVER_WAITS);
+                assert_eq!(five, Bytes(5), "beside a writer that sleeps");
+                let all = program.read(reading, FULL, NEVER_WAITS).unwrap();
+                assert!(all.ends_with(b"-BBBBB"), "it was there first");
+            },
+            |program, pipe, said| {
+                assert_eq!(said, Bytes(PAGE));
+                assert_eq!(program.drain_pipe(&pipe[0]), [(b'A', PAGE)]);
+                program.is_whole(pipe)
+            },
+        )
+    })
+}
+/// A page comes free. The sleeper has been given it, and hasn't woken up yet.
+#[test]
+fn a_page_that_is_promised_isnt_free() {
+    alone("pipe::tests::a_page_that_is_promised_isnt_free", || {
+        beside_a_sleeper(
+            FULL,
+            |program, [reading, writing]| {
+                program.read(reading, PAGE, WAITS).unwrap();
+                assert_eq!(
+                    program.looks(writing),
+                    PollEvents::NONE,
+                    "it's the sleeper's"
+                );
+                let mine = program.write(writing, b"B", NEVER_WAITS);
+                assert_eq!(mine, No(Errno::EAGAIN), "it's the sleeper's");
+                // The next one is anybody's.
+                program.read(reading, PAGE, WAITS).unwrap();
+                assert_eq!(program.looks(writing), writable());
+                assert_eq!(program.write(writing, b"B", NEVER_WAITS), Bytes(1));
+            },
+            |program, pipe, said| {
+                assert_eq!(said, Bytes(PAGE));
+                let want = [(b'-', FULL - 2 * PAGE), (b'B', 1), (b'A', PAGE)];
+                assert_eq!(program.drain_pipe(&pipe[0]), want);
+                program.is_whole(pipe)
+            },
+        )
+    })
+}
+/// It dies between being given a page and taking it.
+#[test]
+fn a_writer_killed_with_a_page_loses_none() {
+    alone(
+        "pipe::tests::a_writer_killed_with_a_page_loses_none",
+        || {
+            beside_a_sleeper(
+                FULL,
+                |program, [reading, _]| {
+                    program.read(reading, PAGE, WAITS).unwrap();
+                    Fake::kill(program.at, carrick_arch::CpuId(0));
+                },
+                |program, pipe, _| {
+                    program.drain_pipe(&pipe[0]);
+                    program.is_whole(pipe)
+                },
+            )
+        },
+    )
+}
+/// Two sleep, and the first is killed. Then a page comes free.
+#[test]
+fn a_page_goes_to_the_next_one_alive() {
+    alone("pipe::tests::a_page_goes_to_the_next_one_alive", || {
+        let (shared, first, second) = (Shared::default(), Barrier::new(), Barrier::new());
+        let done = Barrier::new();
+        on(3, |program| {
+            match program.cpu {
+                0 => {
+                    let pipe = program.pipe();
+                    shared.put(&pipe);
+                    program.write(&pipe[1], &[b'-'; FULL], WAITS);
+                    let writes =
+                        |program: &mut Program| program.write(&pipe[1], &[b'A'; PAGE], WAITS);
+                    assert_eq!(program.stops_at(ASLEEP, &first, 2, writes), Killed)
+                }
+                1 => {
+                    // It sleeps second.
+                    program.come(&first, 2);
+                    let writing = shared.writing();
+                    let writes =
+                        |program: &mut Program| program.write(&writing, &[b'B'; PAGE], WAITS);
+                    let said = program.stops_at(ASLEEP, &second, 2, writes);
+                    assert_eq!(said, Bytes(PAGE), "the second one gets it")
+                }
+                _ => {
+                    program.come(&second, 2);
+                    Fake::kill(program.at, carrick_arch::CpuId(0));
+                    let page = program.read(&shared.reading(), PAGE, WAITS);
+                    assert_eq!(page.unwrap().len(), PAGE);
+                    program.come(&second, 2);
+                    // Let the first one go too. It is at the meeting with the second.
+                    program.come(&first, 2)
+                }
+            }
+            program.drain();
+            program.come(&done, 3);
+            if program.cpu == 2 {
+                let pipe = shared.both();
+                let want = [(b'-', FULL - PAGE), (b'B', PAGE)];
+                assert_eq!(program.drain_pipe(&pipe[0]), want);
+                program.is_whole(&pipe);
+                shared.forget()
+            }
+        })
+    })
+}
+
+/// CPU 0 is in the middle of a write into the last page. CPU 1 reads all that was there before, and writes a page of
+/// its own.
+#[test]
+fn a_reader_beside_a_page_that_grows() {
+    alone("pipe::tests::a_reader_beside_a_page_that_grows", || {
+        let (shared, meeting) = (Shared::default(), Barrier::new());
+        on(2, |program| {
+            for (good, answer) in [(100, Bytes(100)), (50, No(Errno::EFAULT))] {
+                if program.cpu == 0 {
+                    let pipe = program.pipe();
+                    shared.put(&pipe);
+                    program.write(&pipe[1], &[b'a'; 10], WAITS);
+                    // So that all is there but for the write itself.
+                    let another = program.pipe();
+                    program.write_into_a_hole(&another[1], b'b', good, 100);
+                    let range = program.range(PROGRAMS * PAGE - good, 100);
+                    let writes = |program: &mut Program| program.write_from(&pipe[1], range, WAITS);
+                    let said = program.stops_at(COPIES, &meeting, 2, writes);
+                    assert_eq!(said, answer);
+                    let want = match said {
+                        Bytes(n) => vec![(b'b', n)],
+                        No(_) | Killed => vec![],
+                    };
+                    assert_eq!(
+                        program.drain_pipe(&pipe[0]),
+                        want,
+                        "bytes that were written"
+                    );
+                    program.is_whole(&pipe);
+                    shared.forget()
+                } else {
+                    program.come(&meeting, 2);
+                    let [reading, writing] = &shared.both();
+                    assert_eq!(program.looks(reading), readable());
+                    assert_eq!(program.drain_pipe(reading), [(b'a', 10)], "what is there");
+                    assert_eq!(program.looks(reading), PollEvents::NONE);
+                    // This one is written before the other write is over, so it can be read now.
+                    assert_eq!(
+                        program.write(writing, &[b'p'; PAGE], NEVER_WAITS),
+                        Bytes(PAGE)
+                    );
+                    assert_eq!(program.looks(reading), readable());
+                    assert_eq!(program.drain_pipe(reading), [(b'p', PAGE)]);
+                    program.come(&meeting, 2)
+                }
+                program.drain();
+                program.come(&meeting, 2)
+            }
+        })
+    })
+}
+/// Killed right before it copies. The bytes are gone only if it has got them.
+#[test]
+fn a_reader_killed_in_the_middle() {
+    alone("pipe::tests::a_reader_killed_in_the_middle", || {
+        let (shared, meeting) = (Shared::default(), Barrier::new());
+        on(2, |program| {
+            if program.cpu == 0 {
+                let pipe = program.pipe();
+                shared.put(&pipe);
+                program.write(&pipe[1], &[b'a'; FULL], WAITS);
+                let range = program.range(0, PAGE);
+                let reads = |program: &mut Program| program.read_to(&pipe[0], range, WAITS);
+                let said = program.stops_at(COPIES, &meeting, 2, reads);
+                let got = if let Bytes(n) = said { n } else { 0 };
+                let left = program.drain_pipe(&pipe[0]);
+                assert_eq!(left, [(b'a', FULL - got)], "after a reader was killed");
+                program.is_whole(&pipe);
+                shared.forget()
+            } else {
+                program.come(&meeting, 2);
+                Fake::kill(program.at, carrick_arch::CpuId(0));
+                program.come(&meeting, 2)
+            }
+        })
+    })
+}
+
+/// CPUs 0 and 1 are about to fall asleep, as CPU 2 closes the only other end.
+fn as_they_fall_asleep(
+    gone: usize,
+    before: impl Fn(&mut Program, &[File; 2]) + Sync,
+    sleeps: impl Fn(&mut Program, &File) + Sync,
+) {
+    let (shared, meeting) = (Shared::default(), Barrier::new());
+    on(3, |program| {
+        if program.cpu == 2 {
+            let pipe = program.pipe();
+            before(program, &pipe);
+            shared.put(&pipe);
+            let [reading, writing] = pipe;
+            let last = if gone == 0 {
+                drop(writing);
+                reading
+            } else {
+                drop(reading);
+                writing
+            };
+            program.come(&meeting, 3);
+            program.come(&meeting, 3);
+            shared.forget();
+            program.drain();
+            program.come(&meeting, 3);
+            drop(last);
+            program.drain();
+            program.come(&meeting, 3)
+        } else {
+            program.come(&meeting, 3);
+            let mine = shared.both().into_iter().nth(1 - gone).unwrap();
+            program.come(&meeting, 3);
+            program.stops_at(ASLEEP, &meeting, 3, |program| sleeps(program, &mine))
+        }
+    })
+}
+#[test]
+fn the_last_writer_goes_as_the_readers_fall_asleep() {
+    alone(
+        "pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep",
+        || {
+            as_they_fall_asleep(
+                1,
+                |_, _| (),
+                |program, reading| assert_eq!(program.read(reading, 9, WAITS), Ok(vec![])),
+            )
+        },
+    )
+}
+/// One of them is in the middle of a long write, so it hears how much has gone.
+#[test]
+fn the_last_reader_goes_as_the_writers_fall_asleep() {
+    alone(
+        "pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep",
+        || {
+            as_they_fall_asleep(
+                0,
+                |program, [_, writing]| {
+                    program.write(writing, &[b'-'; FULL - PAGE], WAITS);
+                },
+                |program, writing| {
+                    // Only one of the two finds the page that is free.
+                    let said = program.write(writing, &[b'a'; 2 * PAGE], WAITS);
+                    static FIRST: HostMutex<Vec<Said>> = HostMutex::new(vec![]);
+                    let mut both = FIRST.lock().unwrap();
+                    both.push(said);
+                    if both.len() == 2 {
+                        both.sort_by_key(|said| matches!(said, No(_)));
+                        assert_eq!(*both, [Bytes(PAGE), No(Errno::EPIPE)])
+                    }
+                },
+            )
+        },
+    )
+}
+
+/// Looks random, and is the same in each run. What differs is how the CPUs meet.
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+/// Three CPUs write at once, and the last one reads until the end, in pieces of any size.
+fn three_write(writes: impl Fn(&mut Program, &File) + Sync, look: impl Fn(Vec<u8>) + Sync) {
+    let (shared, meeting) = (Shared::default(), Barrier::new());
+    on(4, |program| {
+        if program.cpu == 3 {
+            let [reading, writing] = program.pipe();
+            shared.put(&[reading.clone(), writing.clone()]);
+            drop(writing);
+            program.come(&meeting, 4);
+            program.come(&meeting, 4);
+            shared.forget();
+            program.drain();
+            let (mut all, mut dice) = (vec![], Dice(9));
+            loop {
+                let most = 1 + dice.below(3 * PAGE);
+                let some = program.read(&reading, most, WAITS).unwrap();
+                // As at the end of a call. Until then its frames are nobody's.
+                program.drain();
+                if some.is_empty() {
+                    break;
+                }
+                all.extend(some)
+            }
+            look(all)
+        } else {
+            program.come(&meeting, 4);
+            let writing = shared.writing();
+            program.come(&meeting, 4);
+            writes(program, &writing)
+        }
+    })
+}
+/// Each says who wrote it, which one it is, and how long. So one that was split, or lost, or came too early shows.
+#[test]
+fn small_writes_stay_whole() {
+    const EACH: usize = if cfg!(miri) { 10 } else { 3000 };
+    alone("pipe::tests::small_writes_stay_whole", || {
+        three_write(
+            |program, writing| {
+                let who = program.cpu as u8 + 1;
+                let mut dice = Dice(who.into());
+                for n in 0..EACH {
+                    let len = 5 + match dice.below(3) {
+                        0 => dice.below(PAGE - 4),
+                        _ => dice.below(100),
+                    };
+                    let mut line = vec![who; len];
+                    line[1..3].copy_from_slice(&[n as u8, (n >> 8) as u8]);
+                    line[3..5].copy_from_slice(&[len as u8, (len >> 8) as u8]);
+                    assert_eq!(program.write(writing, &line, WAITS), Bytes(len));
+                    program.drain()
+                }
+            },
+            |all| {
+                let (mut rest, mut next) = (&all[..], [0usize; 3]);
+                while let [who @ 1..=3, n, n_high, len, len_high, ..] = *rest {
+                    let two = |low: u8, high: u8| usize::from(low) | usize::from(high) << 8;
+                    let (line, more) = rest.split_at(two(len, len_high));
+                    let other = line[5..].iter().find(|&&byte| byte != who);
+                    assert_eq!(other, None, "a line that isn't whole");
+                    let next = &mut next[usize::from(who) - 1];
+                    assert_eq!(two(n, n_high), *next, "the lines of one writer");
+                    *next += 1;
+                    rest = more
+                }
+                assert!(rest.is_empty(), "a line that isn't whole");
+                assert_eq!(next, [EACH; 3])
+            },
+        )
+    })
+}
+/// Each page is of one writer, and each writer's pages are in its order.
+#[test]
+fn long_writes_mix_in_whole_pages() {
+    const EACH: usize = if cfg!(miri) { 2 } else { 50 };
+    const LONG: usize = 20;
+    alone("pipe::tests::long_writes_mix_in_whole_pages", || {
+        three_write(
+            |program, writing| {
+                for n in 0..EACH {
+                    let mut all = vec![program.cpu as u8; LONG * PAGE];
+                    for (page, bytes) in all.chunks_mut(PAGE).enumerate() {
+                        let n = n * LONG + page;
+                        bytes[1..3].copy_from_slice(&[n as u8, (n >> 8) as u8])
+                    }
+                    assert_eq!(program.write(writing, &all, WAITS), Bytes(all.len()));
+                    program.drain()
+                }
+            },
+            |all| {
+                let mut next = [0; 3];
+                for page in all.chunks(PAGE) {
+                    let who = page[0];
+                    assert!(page[3..].iter().all(|&byte| byte == who), "a mixed page");
+                    let next = &mut next[usize::from(who)];
+                    let n = usize::from(page[1]) | usize::from(page[2]) << 8;
+                    assert_eq!(n, *next, "the pages of one writer");
+                    *next += 1
+                }
+                assert_eq!(next, [EACH * LONG; 3])
+            },
+        )
+    })
+}

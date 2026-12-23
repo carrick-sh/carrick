@@ -12,7 +12,7 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, order, wrong,
+    Atomics, Count, Gpa, Racy, StartError, check, index, laid_out, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -598,6 +598,11 @@ pub struct Counted<S: Sys> {
 impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
         self.frame
+    }
+    /// All that is in it. Whoever else has the frame may write there at the same moment.
+    pub fn bytes(&self) -> Racy<'_> {
+        // SAFETY: the count keeps the frame, and whoever has one never makes a reference to what is in it.
+        unsafe { Racy::new(S::A::window(self.frame), PAGE) }
     }
     /// Does somebody else have the frame, too? If not, whatever the others did with it is over, and this sees it.
     pub fn is_shared(&self) -> bool {

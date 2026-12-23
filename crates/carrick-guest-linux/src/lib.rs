@@ -22,6 +22,10 @@ mod load;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the calls that use it come next: #4674")
+)]
 mod pipe;
 mod regs;
 mod signal;
