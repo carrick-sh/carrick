@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn each_answer_comes_once_and_whole() {
         // On a busy machine the threads may take turns, and then nobody gets in anybody's way.
-        for _ in 0..4 {
+        for _ in 0..40 {
             several_threads_answer_one_cpu()
         }
     }
