@@ -13,6 +13,25 @@ carrick_wire::mistakes! {
         says "PAGE: a piece of the heap got lost"];
     /// A long run of frames is split, and nobody has the half that was too much.
     SplitLosesAHalf => ["carrick-ladder as_many_frames_after_2n_rounds" says "PAGE: a frame got lost"];
+    /// The last count on a frame goes, and nobody gives the frame back.
+    TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a frame got lost"];
+    /// A frame is marked as free, but nobody can find it.
+    AFreeFrameIsOnNoList => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: the table and the lists of free frames don't agree"];
+    /// Two halves are joined, and the second is still marked as a free run of its own.
+    AHalfStaysFree => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run has a frame that isn't"];
+    /// Two halves are joined, and the run begins where the second does.
+    AJoinedRunBeginsInTheMiddle => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run is where none can be"];
+    /// A piece goes in front of another on a list, and that one doesn't learn of it.
+    ANewPieceIsUnknownToTheNext => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: somebody wrote to memory after it was given back"];
+    /// A stack that somebody had is filled again for the next one. So nobody sees any more how deep it was used.
+    ASpareStackIsFilledAgain => ["carrick-ladder a_deep_stack_is_named" says "the next one hides it"];
+    /// A thread is gone, and nobody can find its stack.
+    AStackThatCameBackIsLost => ["carrick-ladder a_deep_stack_is_named" says "STACK: a stack got lost"];
     /// Nobody looks how deep a thread went on its stack.
     NobodyMeasuresStacks => [
         "carrick-ladder a_deep_stack_is_named" says "nobody noticed",

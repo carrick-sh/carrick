@@ -1,5 +1,5 @@
 //! Free memory, linked through itself, and the poison in the rest of it.
-use carrick_wire::check;
+use carrick_wire::{check, wrong};
 use core::ptr::NonNull;
 
 /// The first bytes of a free piece.
@@ -39,8 +39,9 @@ impl FreeList {
         unsafe { write(piece, self.first, None) };
         if let Some(second) = self.first.replace(piece) {
             let next = read(second).next;
+            let before = (!wrong!(ANewPieceIsUnknownToTheNext)).then_some(piece);
             // SAFETY: it is on the list.
-            unsafe { write(second, next, Some(piece)) }
+            unsafe { write(second, next, before) }
         }
     }
     pub(crate) fn pop(&mut self) -> Option<NonNull<u8>> {

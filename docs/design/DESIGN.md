@@ -376,7 +376,7 @@ impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two ar
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
     pub fn keep<T: Send + Sync + 'static, H: MaySleep>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
     pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MaySleep>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
-    pub fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check
+    pub unsafe fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check: all other CPUs are idle
 }
 impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
 impl<S: Sys> Stacks<S> {
