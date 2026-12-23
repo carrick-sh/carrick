@@ -398,6 +398,7 @@ The model (1.3a) follows at once, and T6 waits for it. T5 may use the ring befor
 ```rust
 impl Racy<'_> { pub const fn as_ptr(&self) -> NonNull<u8>; }                         // for the CPU's own copy. Whoever uses it says why there's no reference
 struct Spare<S: Sys>(Array<Counted<S>, S>);                                          // frames for page tables, taken before the lock
+fn publish_entries();                                                                 // in `Arch`. arm64: `dsb ishst; isb`. x86-64 and the fake CPU: nothing
 impl<S: Sys> Spare<S> { fn for_all<H: MaySleep>(at: &mut At<'_, H>, range: VaRange) -> Result<Spare<S>, NoMemory>; }
 impl<S: Sys> Tables<S> {
     fn fill(&mut self, va: UserVa, page: &PageSlot<S>, to: Rights, spare: &mut Spare<S>);
@@ -408,11 +409,12 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **`protect` can't wait:** the toy writes its code into a page and then makes it runnable. It calls `publish_code` first if the pages become executable, writes each entry once with its new rights, and flushes once if any entry that was there has changed.
 - **A right that is only added needs that flush, too.** A CPU may still have the weaker entry, and would refuse what the tables allow. Both makers say so: Intel's manual (SDM Vol. 3, 5.10.4.3, "a spurious page-fault exception"), and Arm's guide to memory management (101811, section 8), which names "from read-only to read-write" among the changes that need an invalidate. Only an entry that was absent needs none. In this slice such a fault would end an innocent program.
+- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare`'s own `map` publishes too.
 - **Nothing is allocated under a spinlock.** `map` counts the tables that it can need at most, and takes them first. What is left over goes back.
 - **Private pages in two levels:** a frame of 512 slots for each 2 MiB, and an array that names those frames. In one long array, 64 MiB would need 32 free frames side by side.
 - **A `Transfer` is the CPU's own copy, and nothing else.** Every page is there already, and `protect` has flushed. So what the CPU refuses is the program's mistake. Copying into a space that isn't active on this CPU, and trying again after a repair, stay `todo!("slice 2")`.
 
-*Tests, on both real machines:* `a_right_goes_everywhere` (one CPU has just written there, another takes the right away; exactly one `Flush` each time), `a_right_that_is_added_works_at_once` (a CPU has just read there, and may write as soon as `protect` has returned), `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`. *Planted:* `ProtectDoesntFlush`, `AddedRightDoesntFlush`, `TablesStayOut`, `CodeNotPublished` (arm64). The first two need several CPUs and many rounds. The pull request says how many rounds it took to catch them.
+*Tests, on both real machines:* `a_right_goes_everywhere` (one CPU has just written there, another takes the right away; exactly one `Flush` each time), `a_right_that_is_added_works_at_once` (a CPU has just read there, and may write as soon as `protect` has returned), `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`. *Planted:* `ProtectDoesntFlush`, `AddedRightDoesntFlush`, `EntriesNotPublished` (its own check catches it, on any CPU), `TablesStayOut`, `CodeNotPublished` (arm64). The first two need several CPUs and many rounds. The pull request says how many rounds it took to catch them.
 
 ### T4a Threads and processes (C)
 
@@ -421,6 +423,9 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 **It needs only T3a.** Its programs are a test personality's that never leaves `load`: there it has a thread, a process, a `Cx` and an empty space, waits, and hands on a token. I compiled that for both real CPUs.
 
 *It has* `Home` and the boot in its order, the ground, `panicked`, `count` and `trace`; the scheduler with its run queue, `switch_away`, `queue`, `nudge` and idle; `launch`, `loaded`, `closed` and the phases. *Later, in 1.2a:* the idle check and all it asks, who may leave idle meanwhile, and the hosted tests. A thread that returns from `load` with its program still to run meets `todo!("T4b")`.
+
+- **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert.
+- **x86-64's `wake` needs #4455 first.** Every wake of an idle CPU rests on it.
 
 *Tests, on both real machines, with two CPUs, through `run_with`:* `two_threads_pass_a_token` (a million times), `each_cpu_ran_a_thread`, `a_load_that_fails_ends_the_process`, `a_panic_is_recorded`, `nothing_is_left_after_a_program` (frames, objects and stacks, by their counts). *Planted:* `QueueDoesntWake`, `StackNotGivenBack`. *It checks itself:* a thread is on the run queue once, and has been saved.
 
@@ -441,6 +446,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `Running::{loaded, wait, wait_with_output}` | `kill`, `take_stdout`, `take_stderr` |
 | `shutdown` and `shutdown_counted` when no program is running | with programs running: `grace`, then kills |
 | `Link`, `ReplyTo`, `GuestBuf`, the host's own list of slots, and an `Error` that carries the wreck | the errors of 1.3e |
+
+**Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
 
 **`Captured` needs no thread.** Copying bytes into a `Vec` is no I/O, so the CPU's own thread does it and answers. That stays when the reactor comes.
 
@@ -777,6 +784,7 @@ pub fn plant(id: u32);                        // for the CPU layers' first lines
 
 - **A copy of loom in our tree,** with its MIT licence and a list of what we changed. It remembers the last access of *each thread*. Look for the same mistake in its other objects.
 - **Known answers, in CI:** small programs with the exact set of outcomes, none missing and none too many. #4444's table, the usual litmus tests as far as loom promises them, and three threads. One of them must fail with loom as it was.
+- **A model's platform gives what the contract says, and nothing for free.** `nudge`, and `queue` with it, get their line from D4.3, and the model gives no more than that.
 - **Every model runs again,** with today's planted mistakes. The orders before and after, and the time, go into the pull request. Anything it finds in `carrick-sync` is reported at once, before it's fixed.
 - **No scenario gets smaller so that it finishes.** If it has too many orders, it gets a limit on forced switches, which stands beside it and is printed with its result.
 
@@ -895,7 +903,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **T4a's and T4b's rows** are a kernel file of their own, `kernel/rows.rs`, with the toy from T4b on. Its `first` launches the programs of one row, waits for them and halts. It needs no requests, so `carrick-bare`'s runner starts it. T6's `kernel-test` is an ordinary kernel with a control thread, which `carrick` starts.
 - **A thread must be whole on the next CPU.** Parking releases what `switch` saved, and claiming acquires it. The storm of 0.8 can't see that release go missing, because the host's own park and unpark hide it, and x86-64 hides it too. So one row runs on the m4: a thread keeps numbers of this round on its kernel stack and in its saved registers, sleeps, and checks them on the other CPU. **Its control is a planted mistake** that `carrick-sync` has already, `ParkRelaxed`, with this row as one more test and `only_on "aarch64"`. It must fail on the m4. If it never does, the row proves nothing: say so, and call the architect.
 
-*Tests, on both real machines:* `a_token_aimed_at_the_idle_gap` (T4a's million, now with a delay that sweeps over the moment when a CPU goes idle) and `a_thread_is_whole_on_the_next_cpu`. *Hosted:* the same token, `nobody_leaves_idle_during_the_check` (loom; planted: `ChecksThenSays`, `LeavesThenLooks` without the fence), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`, `the_first_to_end_a_process_wins`, `a_load_that_fails_ends_the_process`, `a_panic_before_the_kernel_exists_is_recorded`, `a_deep_kernel_stack_is_a_finding`, `a_pool_whose_counts_dont_add_up_is_a_finding`.
+*Tests, on both real machines:* `a_token_aimed_at_the_idle_gap` (T4a's million, now with a delay that sweeps over the moment when a CPU goes idle) and `a_thread_is_whole_on_the_next_cpu`. *Hosted:* the same token, `a_thread_that_moves_still_hears_a_kill` (1.2b, loom, over the same small trait; planted: `NudgeWithoutFence`), `nobody_leaves_idle_during_the_check` (loom; planted: `ChecksThenSays`, `LeavesThenLooks` without the fence), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`, `the_first_to_end_a_process_wins`, `a_load_that_fails_ends_the_process`, `a_panic_before_the_kernel_exists_is_recorded`, `a_deep_kernel_stack_is_a_finding`, `a_pool_whose_counts_dont_add_up_is_a_finding`.
 
 *Later:* `narrow`, `commit_space`, `reopen` and `OldSpace`: slice 3, with exec. Alarms that end a slice, `Loan` and `Exiting::put`: slice 4. `breathe`: slice 2.
 
@@ -1384,6 +1392,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | A free run was recognised by its own bytes, which a program can write | The frame table says it: T3a |
 | A large mapping needed many free frames side by side | Two levels of `PageSlot`s: T3b |
 | loom skips orders | 1.0g, and what the documents claimed is corrected |
+| `nudge` didn't say what the other CPU then sees, and the model hid it | D4.3 has the promise of every such call. Two needed code as well: `publish_entries` (T3b), and the fences in `nudge` (T4a) |
 
 **And what compiling it found,** which nobody had seen: `Requests` had to allocate before there was any memory to find, so there is `Ground` now. `on_stop` couldn't ask a dead CPU for its registers. No lint sees a constant index into a fixed array of bytes, so the x86-64 vector state needs a type. And half of all lint findings were `unreachable_pub`, without one mistake among them.
 
