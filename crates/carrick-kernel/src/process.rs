@@ -147,9 +147,10 @@ impl<S: Sys> Process<S> {
     /// The last thread has let go of its space, and touches nothing of the process after this. `number` is what
     /// the container knows it by.
     pub(crate) fn last_out(&self, mut at: At<'_, Top>, number: ThreadId) {
-        // First of all, so that whoever hears of the end can't start anything beside it any more.
-        self.container.ends_with(&mut at, number);
+        // Before the container ends, because that would end this process too, if nobody had.
         let end = self.members.with(&mut at, |members, _| members.ending());
+        // And this before anybody hears of the end, so that nobody can start anything beside it any more.
+        self.container.ends_with(&mut at, number);
         if wrong!(ClosedBeforeItsRoleEnds) {
             drop(self.members.with(&mut at, |members, _| members.close()))
         }
