@@ -99,9 +99,9 @@ pub fn read(cx: &mut Cx, space: &Space, at: UserVa) -> Result<(u8, u64), AccessE
     Ok((byte, faults))
 }
 /// How many faults it took.
-pub fn write(cx: &mut Cx, space: &Space, at: UserVa, byte: u8) -> Result<u64, AccessError> {
+pub fn write(cx: &mut Cx, space: &Space, at: UserVa, mut byte: u8) -> Result<u64, AccessError> {
     // SAFETY: as above.
-    let cpu = || unsafe { Cpu::write_user(at, &raw const byte, 1) };
+    let cpu = || unsafe { Cpu::write_user(at, &raw mut byte, 1) };
     as_program(cx, space, at, Access::Write, cpu)
 }
 /// What each of these pages has at its beginning.
@@ -548,9 +548,9 @@ pub fn a_status_goes_into_a_shared_page(cx: &mut Cx) {
 }
 
 /// The CPU's own try, with no kernel that helps if it refuses.
-pub fn dares(at: UserVa, byte: u8) -> bool {
+pub fn dares(at: UserVa, mut byte: u8) -> bool {
     // SAFETY: one byte of ours, and the caller's space is active.
-    unsafe { Cpu::write_user(at, &raw const byte, 1) == 0 }
+    unsafe { Cpu::write_user(at, &raw mut byte, 1) == 0 }
 }
 pub fn glances(at: UserVa) -> Option<u8> {
     let mut byte = 0;
