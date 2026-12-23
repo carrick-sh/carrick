@@ -1351,7 +1351,7 @@ where
 /// hears why. Nothing is lost, and the next one that does the same goes on, because there is memory again.
 ///
 /// One CPU, or the control thread would give memory back after the other program has taken it all. The program waits
-/// in a call meanwhile: its second line has no room until the host has taken the first.
+/// in a call meanwhile: the stream is full, so its last byte has no room until the host has taken the first page.
 #[test]
 fn no_memory_for_a_page_ends_the_program() {
     alone("no_memory_for_a_page_ends_the_program", || {
@@ -1364,7 +1364,11 @@ fn no_memory_for_a_page_ends_the_program() {
         serve(&mut host, &mut slow);
         let its_stack = CODE + PAGE as u64;
         let stores = Step::Store(its_stack, 1);
-        let code = code(&[write(CODE, PAGE), write(CODE, 1), stores, LEAVE]);
+        let full = Step::Repeat {
+            back: 1,
+            times: (ROOM / PAGE - 1) as u64,
+        };
+        let code = code(&[write(CODE, PAGE), full, write(CODE, 1), stores, LEAVE]);
         for (job, hoards_first, end) in [(1, true, How::OutOfMemory), (3, false, How::Exited)] {
             launch_as(&mut host, SHARER, job, [0, job, 0], &code);
             let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
