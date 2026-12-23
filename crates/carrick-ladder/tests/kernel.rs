@@ -165,6 +165,14 @@ fn the_idle_check_looks_at_the_memory() {
     let says = "STACK: a thread used more than 12 KiB of its stack";
     assert!(crash.why.contains(says), "{crash:?}");
 }
+#[test]
+fn the_idle_check_measures_each_cpus_own_stack() {
+    let name = "the_idle_check_measures_each_cpus_own_stack";
+    let crash = machine::stops(&KERNEL, name, 2);
+    let deep = 1 - crash.cpu.0;
+    let says = format!("STACK: a CPU's own stack is nearly full: CPU {deep} has used ");
+    assert!(crash.why.contains(&says), "{crash:?}");
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]
