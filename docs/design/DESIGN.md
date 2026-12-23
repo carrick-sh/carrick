@@ -214,6 +214,7 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
     fn kick(&self, cpu: CpuId);  // if pending at entry, `run` returns before any guest instruction
     fn entry_refusals(&self) -> u64;  // how often the host refused to enter, and we entered again (#4436)
+    fn exits(&self) -> u64;  // how often a CPU came back from the guest, also when the backend saw to that by itself
 }
 pub trait Cpu {
     fn seat(&self) -> &Seated;  // which can't leave its thread, so neither can the CPU
@@ -242,7 +243,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 - Only for this reason. Any other breaks the CPU at once.
 - After a few refusals the thread gives its host CPU away, so that it can move. A kick between two tries counts.
 - A CPU that can't enter for one second is broken, and says how often it was refused and on which host CPUs. This is the only place where a clock decides that a machine is dead.
-- `entry_refusals` counts them for each machine. `run` doesn't return for one, so the exact counts of stops stay exact. Every test prints the number if it isn't 0.
+- `entry_refusals` counts them for each machine. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 

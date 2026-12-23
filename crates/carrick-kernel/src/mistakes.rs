@@ -52,8 +52,13 @@ carrick_wire::mistakes! {
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
     ClosedBesideErrands => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// A CPU takes a thread, and keeps the space of the one before it.
-    SpaceNotSwitched => ["carrick-ladder two_programs_pass_a_token"
-        says "a CPU runs a program, and has another space than the program's"];
+    SpaceNotSwitched => [
+        "carrick-ladder two_programs_pass_a_token"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder the_toy_beside_hello"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder a_token_beside_hello"
+            says "a CPU runs a program, and has another space than the program's"];
     /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
     /// have left there.
     ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
@@ -143,9 +148,14 @@ carrick_wire::mistakes! {
         "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
-    RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
+    RingsForNothing => [
+        "carrick-ladder the_first_line" says "it rings when there is nothing",
+        "carrick-ladder hello_makes_exactly_these_requests" says "it rings when there is nothing",
+        "carrick-ladder a_write_to_an_idle_stream_is_one_trip" says "a write costs more than one request and one trip"];
     /// Each request rings for itself, though more of them come at once.
-    EachRequestRings => ["carrick-ladder the_trips_of_one_line" says "trips to the host"];
+    EachRequestRings => [
+        "carrick-ladder the_trips_of_one_line" says "trips to the host",
+        "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
     NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
     /// A CPU takes the replies, and only then clears the note that brought it there.

@@ -201,6 +201,9 @@ pub fn compare_run(
             detail: format!("status expected {:?}, got {:?}", record.status, run.status),
         });
     }
+    if carrick_wire::wrong!(OnlyTheEndIsCompared) {
+        return Ok(());
+    }
     if record.stdout_bytes != run.stdout_bytes || record.stdout_sha256 != run.stdout_sha256 {
         return Err(RecordError::OutputMismatch {
             detail: format!(

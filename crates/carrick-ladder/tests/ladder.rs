@@ -272,7 +272,8 @@ fn a_write_to_an_idle_stream_is_one_trip() {
         for writes in [2, 5] {
             // Each `args` writes them all, and the name.
             let more = (2 * writes * (writes + 1) - 4) as u64;
-            assert_eq!(life(writes), one.map(|n| n + more), "{writes}");
+            let each = "a write costs more than one request and one trip";
+            assert_eq!(life(writes), one.map(|n| n + more), "{each}: {writes}");
         }
     })
 }
