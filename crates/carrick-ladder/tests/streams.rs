@@ -161,16 +161,20 @@ fn writes_share_a_send() {
 fn what_comes_meanwhile_needs_no_request() {
     alone("what_comes_meanwhile_needs_no_request", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        host.hold(HERE);
-        host.hold(THERE);
         let code = code(&[
+            Step::Load(WAIT),
             write(CODE, 100),
             Step::Load(HERE),
             write(CODE, 50),
             Step::Load(THERE),
             LEAVE,
         ]);
+        host.hold(WAIT);
         launch(&mut host, 1, [0, 1, 0], &code);
+        slow.serve(&mut host, |_, _| ());
+        // On its way to its first line, the program's CPU hears that the stream is open.
+        [HERE, THERE].map(|at| host.hold(at));
+        host.let_go(WAIT);
         let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
         let mut sends = slow.keep(&mut host, is_send);
         let send = sends.pop().expect("the first line");
