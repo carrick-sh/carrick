@@ -563,22 +563,19 @@ mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
     use carrick_elf::*;
-    use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
+    use carrick_ladder::programs::{LINUX as PROGRAMS, TOY, WRITTEN};
     use carrick_linux::{Feature, Features};
+    use carrick_linux_abi::LINUX;
     #[cfg(target_arch = "aarch64")]
     use carrick_linux_abi::aarch64::CALLS;
     #[cfg(target_arch = "x86_64")]
     use carrick_linux_abi::x86_64::CALLS;
-    use carrick_linux_abi::{Call as Named, LINUX};
     use carrick_wire::{Count, How, Writer, bytes_of};
     use std::{
         env,
         io::{self, Read},
         process::Command,
     };
-
-    /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 2] = [Named::Write, Named::ExitGroup];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);

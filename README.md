@@ -63,6 +63,9 @@ start a thread or use the network. Programs must be static and built for fixed
 addresses. There are no container images, no terminal and no command line. No
 soft CPU runs programs yet either, so you need KVM or a Mac.
 
+[docs/linux.md](docs/linux.md) says which system calls there are, what you can switch
+off, and where carrick differs from Linux on purpose.
+
 ## Try it
 
 There is nothing to install. You can run the tests. You need

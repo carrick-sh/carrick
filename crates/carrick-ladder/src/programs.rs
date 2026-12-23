@@ -5,12 +5,17 @@
 //! `programs/std`.
 
 use crate::toy::MAX_CODE;
+use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` asks a running kernel for all the
+/// others, and `docs/linux.md` has a line for each of these.
+pub const WRITTEN: &[Call] = &[Call::Write, Call::ExitGroup];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {

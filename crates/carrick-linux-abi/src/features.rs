@@ -56,7 +56,9 @@ macro_rules! features {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Feature { $($(#[doc = $what])+ $feature,)+ }
         impl Feature {
+            /// In the order of the table in `docs/linux.md`.
             pub const ALL: &[Feature] = &[$(Feature::$feature,)+];
+            /// Its name, what it is, and what belongs to it.
             pub const fn entry(self) -> &'static Entry {
                 match self {
                     $(Feature::$feature => const { &Entry {
@@ -296,7 +298,9 @@ pub struct Features(
 /// Something would be on without what it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingNeed {
+    /// This one is on.
     pub feature: Feature,
+    /// And this one is off.
     pub needs: Feature,
 }
 impl fmt::Display for MissingNeed {
@@ -314,6 +318,7 @@ impl Features {
         let off = off.into_iter().fold(0, |all, one| all | one.bit());
         Features(off).whole()
     }
+    /// Whether it is on. That doesn't say that carrick has any of it yet: `docs/linux.md` does.
     #[inline]
     pub const fn has(self, feature: Feature) -> bool {
         self.0 & feature.bit() == 0
