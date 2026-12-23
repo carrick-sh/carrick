@@ -23,7 +23,7 @@ fn how_many(usual: u64) -> std::ops::Range<u64> {
 }
 
 fn shows_all_that_the_standard_allows(kind: Kind) {
-    let mut more = 0;
+    let mut more = 0u64;
     for seed in how_many(200) {
         let program = program(kind, seed);
         let want = standard::allowed(&program);
@@ -41,12 +41,12 @@ fn shows_all_that_the_standard_allows(kind: Kind) {
             missing.is_empty(),
             "{kind:?} {seed}: {missing:?} is missing in {program:#?}"
         );
-        more += u32::from(got.len() > want.len());
+        more += u64::from(got.len() > want.len());
     }
     // `rt::order` doesn't know what every load and every fence says about the order of two stores
     // that nobody has compared. So the model may, rarely, show what can't be. It costs a false alarm.
     assert!(
-        more <= 2,
+        more <= how_many(200).end / 100,
         "{more} programs of {kind:?} show more than is allowed"
     );
 }
