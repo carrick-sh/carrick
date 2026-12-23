@@ -618,6 +618,8 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
 
+**A program can be started without some of Linux** (charter, decision 14). `Program::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
+
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
 ### 4.10 Live folders (slice 9)
@@ -772,6 +774,8 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 
 **The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first.
 
+**One place in the door asks,** before it looks which call it is, so it holds for a call that nobody has written, too. What is off isn't counted as a gap. Flags and files have no such place: whoever writes a call or a file that the table names asks `Features::has` there. The set is in `LinuxProcess` from its first moment, and nothing changes it.
+
 | Feature | What it is | Needs | Calls | In other calls | Files |
 |---|---|---|---|---|---|
 | `sockets` | Sockets, between programs and to other machines |  | `socket`, `connect`, `accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `bind`, `listen`, `getsockname`, `getpeername`, `socketpair`, `setsockopt`, `getsockopt`, `accept4`, `recvmmsg`, `sendmmsg` |  | `/proc/sys/net/core/somaxconn` |
@@ -789,6 +793,12 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 | `sysv-ipc` | Shared memory, semaphores and messages of System V |  | `shmget`, `shmat`, `shmctl`, `semget`, `semop`, `semctl`, `shmdt`, `msgget`, `msgsnd`, `msgrcv`, `msgctl`, `semtimedop` | `CLONE_NEWIPC` in `clone`: EINVAL, `CLONE_SYSVSEM` in `clone`: open | `/proc/sysvipc` |
 | `cgroups` | Groups of processes with limits, and their files |  |  | `CLONE_NEWCGROUP` in `clone`: open | `/proc/<pid>/cgroup`, `/proc/cgroups`, `/sys/fs/cgroup` |
 | `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |  |  |
+
+**What can be left out of the build** is a feature with a crate of its own. There is none yet, so there is no switch for it either. The first will probably be the network. It brings all of this:
+
+- one Cargo feature with the name from the list, on the dependency in `carrick-guest-linux`, and one `const` there that says what the build has. No other `cfg(feature)`;
+- the default is then everything that the build has. So the payload also says which features somebody has asked for by name, and `Linux::admit` compares them with the build's. If one is missing, the start fails and names it;
+- the smallest kernel, without any of them, built and run beside the full one.
 
 **The old carrick's Linux test programs,** 564 in `conformance-probes/` on `old`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 

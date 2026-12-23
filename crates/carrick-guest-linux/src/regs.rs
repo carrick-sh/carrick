@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu};
+use carrick_linux_abi::{Answer, Call, Cpu, Feature};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -18,6 +18,8 @@ pub trait LinuxRegs: UserRegs {
     const PLATFORM: &'static CStr;
     /// The arguments are in the same order on both CPUs.
     fn call(&self) -> (Call, [Arg; 6]);
+    /// Whose that call is. `None` if every program has it, or if nobody knows it.
+    fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
 }
 /// The one that a program of this machine runs on.
@@ -33,6 +35,10 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
         let args = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
         carrick_linux_abi::x86_64::call(self.rax, args.map(Arg::new))
     }
+    #[inline]
+    fn feature(&self) -> Option<Feature> {
+        carrick_linux_abi::x86_64::feature(self.rax)
+    }
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
@@ -47,6 +53,11 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
         let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
         let args = [x0, x1, x2, x3, x4, x5];
         carrick_linux_abi::aarch64::call(x8, args.map(Arg::new))
+    }
+    #[inline]
+    fn feature(&self) -> Option<Feature> {
+        let [_, _, _, _, _, _, _, _, x8, ..] = self.general;
+        carrick_linux_abi::aarch64::feature(x8)
     }
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;

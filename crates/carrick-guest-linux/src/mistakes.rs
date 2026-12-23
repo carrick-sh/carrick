@@ -22,6 +22,15 @@ carrick_wire::mistakes! {
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
+    /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
+    /// refused.
+    RseqStaysReachable => [
+        "carrick-ladder a_call_that_is_off_is_no_gap" says "all of them off",
+        "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
+    /// The kernel hears which features are off, and gives the program all of them.
+    TheSetGetsLost => [
+        "carrick-ladder a_call_that_is_off_is_no_gap" says "all of them off",
+        "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says ": 0 pieces at 0x1000"];

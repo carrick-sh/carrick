@@ -1,5 +1,7 @@
 //! Where each call goes (DOOR): to a function in the file of its family. That gets the arguments that are declared above
 //! it, and hasn't read them yet. So whoever writes a call needs nothing from this file.
+//!
+//! A call of a feature that the program hasn't got goes nowhere, whether or not anybody has written it.
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
@@ -9,7 +11,7 @@ use crate::{
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Answer, Call, Errno};
+use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
 use carrick_wire::{Count, wrong};
 
@@ -17,6 +19,10 @@ pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    // As on a Linux that was built without it: unimplemented(2). It's no gap in carrick, so nobody counts it.
+    if cx.regs().feature().is_some_and(|its| is_off(me, its)) {
+        return cx.regs().answer(Errno::ENOSYS.into());
+    }
     let (call, all) = cx.regs().call();
     let passed = Passed::new(all);
     let answer = match call {
@@ -81,6 +87,11 @@ where
         Err(Early::Dying) => return,
     };
     cx.regs().answer(answer)
+}
+#[inline]
+fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
+    let forgotten = wrong!(RseqStaysReachable) && feature == Feature::Rseq;
+    !me.process.features.has(feature) && !forgotten
 }
 impl Passed {
     /// Whatever has to be asked of every call before anybody reads an argument is asked here.

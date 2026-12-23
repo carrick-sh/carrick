@@ -86,7 +86,7 @@ macro_rules! numbers {
 
 pub mod x86_64 {
     use super::Call;
-    use crate::Feature;
+    use crate::{Feature, features};
     use carrick_wire::low_half;
 
     numbers! {
@@ -154,13 +154,13 @@ pub mod x86_64 {
     /// Bare: the register with the call's number, and this makes a [`Feature`] of it.
     #[inline]
     pub fn feature(number: u64) -> Option<Feature> {
-        Feature::on_x86_64(low_half(number))
+        features::X86_64.of(low_half(number))
     }
 }
 
 pub mod aarch64 {
     use super::Call;
-    use crate::Feature;
+    use crate::{Feature, features};
     use carrick_wire::{low_half, wrong};
 
     numbers! {
@@ -234,7 +234,7 @@ pub mod aarch64 {
     /// Bare: the register with the call's number, and this makes a [`Feature`] of it.
     #[inline]
     pub fn feature(number: u64) -> Option<Feature> {
-        Feature::on_aarch64(low_half(number))
+        features::AARCH64.of(low_half(number))
     }
 }
 

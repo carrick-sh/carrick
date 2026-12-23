@@ -4,7 +4,7 @@
 //! `DESIGN.md` all come from it or are compared with it. What every program needs isn't in it: processes, threads, memory,
 //! signals, plain files and pipes.
 use crate::Errno;
-use carrick_wire::wrong;
+use carrick_wire::{index, record, wrong};
 use core::{error::Error, fmt};
 
 /// Everything that belongs to one feature.
@@ -79,19 +79,17 @@ macro_rules! features {
                     } },)+
                 }
             }
-            /// Whose call this is. A number that two features have doesn't build.
-            ///
-            /// Bare: a call's number, and this makes the type of whose it is.
-            #[deny(unreachable_patterns)]
-            pub(crate) const fn on_x86_64(number: u32) -> Option<Feature> {
+            /// Bare: a call's number, on its way into the table.
+            #[deny(unreachable_patterns, reason = "a number that two features have")]
+            const fn on_x86_64(number: usize) -> Option<Feature> {
                 match number {
                     $($($both_x86 => Some(Feature::$feature),)* $($only_x86 => Some(Feature::$feature),)*)+
                     _ => None,
                 }
             }
-            /// Bare: as above.
-            #[deny(unreachable_patterns)]
-            pub(crate) const fn on_aarch64(number: u32) -> Option<Feature> {
+            /// Bare: a call's number, on its way into the table.
+            #[deny(unreachable_patterns, reason = "a number that two features have")]
+            const fn on_aarch64(number: usize) -> Option<Feature> {
                 match number {
                     $($($both_arm => Some(Feature::$feature),)*)+
                     _ => None,
@@ -230,6 +228,35 @@ features! {
     }
 }
 
+/// Whose each call is, by its number on one CPU. The door asks this about every call, so it's one look into a table. As a
+/// `match` it took a second jump beside the door's own.
+pub(crate) struct Owners([Option<Feature>; Owners::LEN]);
+impl Owners {
+    /// Behind the last number that a feature has, on both CPUs. If it's too small, `each_call_is_its_features` says so.
+    const LEN: usize = 442;
+    /// Bare: a call's number, and this makes the type of whose it is.
+    #[inline]
+    pub(crate) fn of(&self, number: u32) -> Option<Feature> {
+        *self.0.get(index(number.into()))?
+    }
+}
+/// A call's number is its place, and `$of` says whose it is.
+macro_rules! owners {
+    ($of:path) => {{
+        let mut all = [None; Owners::LEN];
+        let mut rest: &mut [Option<Feature>] = &mut all;
+        let mut number = 0;
+        while let [first, others @ ..] = rest {
+            *first = $of(number);
+            number = number.wrapping_add(1);
+            rest = others;
+        }
+        Owners(all)
+    }};
+}
+pub(crate) static X86_64: Owners = owners!(Feature::on_x86_64);
+pub(crate) static AARCH64: Owners = owners!(Feature::on_aarch64);
+
 impl Feature {
     /// `None` if there is no such feature.
     pub fn named(name: &str) -> Option<Feature> {
@@ -291,5 +318,24 @@ impl Features {
             }
         }
         Ok(self)
+    }
+}
+
+record! {
+    /// [`Features`] as the host sends them. Any number may be there.
+    pub(crate) struct FeatureWord(u64);
+}
+impl From<Features> for FeatureWord {
+    fn from(features: Features) -> FeatureWord {
+        FeatureWord(features.0)
+    }
+}
+impl FeatureWord {
+    /// `None` if it switches off something that isn't in the list, or leaves something without what it needs.
+    pub(crate) fn features(self) -> Option<Features> {
+        let all = Feature::ALL.iter().fold(0, |all, one| all | one.bit());
+        let known = self.0 & !all == 0 || wrong!(AnUnknownFeatureIsOff);
+        let whole = Features(self.0).whole().ok()?;
+        known.then_some(whole)
     }
 }
