@@ -241,7 +241,7 @@ fn trace_1_builds_in_full() {
     let _: fn(&Ref<Console<Fake>>, &mut At<'_, Drain>, Got) = Console::<Fake>::granted;
     let _: fn(&Console<Fake>, &mut At<'_, Drain>, OwnedSlot, Reply) = Console::<Fake>::sent;
     let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
-    let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new());
+    let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new(|| {}));
     let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>, &mut StallReport) -> _ = Console::audit;
     let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
     let _: fn(&mut WriteEnd<Fake>, &mut At<'_, Drain>) = WriteEnd::last;

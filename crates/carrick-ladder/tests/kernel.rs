@@ -38,6 +38,10 @@ fn a_launch_without_memory() {
     passes("a_launch_without_memory", 1);
 }
 #[test]
+fn a_process_ends_in_order() {
+    passes("a_process_ends_in_order", 1_000);
+}
+#[test]
 fn nothing_is_left_after_a_program() {
     passes("nothing_is_left_after_a_program", 1_000);
 }
@@ -55,6 +59,30 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
 fn an_earlier_time_moves_the_alarm() {
     let end = passes("an_earlier_time_moves_the_alarm", 200);
     println!("{} of 200 times", end.out[1]);
+}
+#[test]
+fn two_programs_pass_a_token() {
+    passes("two_programs_pass_a_token", 1_000_000);
+}
+#[test]
+fn a_fault_ends_only_its_program() {
+    passes("a_fault_ends_only_its_program", 100_000);
+}
+#[test]
+fn a_program_keeps_its_registers() {
+    passes("a_program_keeps_its_registers", 400_000);
+}
+#[test]
+fn a_deadline_passes_while_a_program_runs() {
+    let end = passes("a_deadline_passes_while_a_program_runs", 500);
+    println!(
+        "after {} programs, and at most {} us late",
+        end.out[1], end.out[4]
+    );
+}
+#[test]
+fn a_call_sets_a_time() {
+    passes("a_call_sets_a_time", 20);
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
