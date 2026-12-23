@@ -110,3 +110,27 @@ fn collections_keep_what_they_hold() {
 fn an_empty_space_gives_back_its_root() {
     passes("an_empty_space_gives_back_its_root", 20_000);
 }
+#[test]
+fn a_right_goes_everywhere() {
+    passes("a_right_goes_everywhere", 20_000);
+}
+#[test]
+fn a_right_that_is_added_works_at_once() {
+    passes("a_right_that_is_added_works_at_once", 20_000);
+}
+#[test]
+fn a_space_gives_back_every_frame() {
+    passes("a_space_gives_back_every_frame", 300);
+}
+#[test]
+fn a_transfer_stops_at_a_hole() {
+    passes("a_transfer_stops_at_a_hole", 5_000);
+}
+#[test]
+fn what_a_space_refuses() {
+    passes("what_a_space_refuses", 100);
+}
+#[test]
+fn code_runs_once_it_may() {
+    passes("code_runs_once_it_may", 5_000);
+}

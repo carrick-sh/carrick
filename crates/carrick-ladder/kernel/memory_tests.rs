@@ -1,5 +1,5 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
-use crate::start::Cx;
+use crate::{space_tests::*, start::Cx};
 use carrick_arch::{Arch, Frame, KernelStack, PAGE};
 use carrick_ladder::{
     kernels::MEMORY,
@@ -30,6 +30,12 @@ pub fn run(cx: &mut Cx) {
         "the_last_ref_ends_at_a_drain_point" => the_last_ref_ends_at_a_drain_point(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
+        "a_right_goes_everywhere" => a_right_goes_everywhere(cx),
+        "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
+        "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
+        "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
+        "what_a_space_refuses" => what_a_space_refuses(cx),
+        "code_runs_once_it_may" => code_runs_once_it_may(cx),
         other => panic!("{other} isn't in this kernel file"),
     }
 }
@@ -37,14 +43,14 @@ fn memory() -> &'static Memory<OneEach> {
     OneEach::memory()
 }
 /// How many are out: made, and not given back.
-fn out(what: Count, back: Count) -> u64 {
+pub fn out(what: Count, back: Count) -> u64 {
     let counts = OneEach::counts();
     counts[what as usize] - counts[back as usize]
 }
 
 /// How many frames can still be had, one by one, beside the 64 for this list of them. All are written
 /// to. For one CPU at a time.
-fn free_frames(cx: &mut Cx) -> usize {
+pub fn free_frames(cx: &mut Cx) -> usize {
     cx.drain();
     let mut all = Array::<Counted<OneEach>, OneEach>::new();
     all.reserve(&mut cx.at, 1 << 15)
@@ -582,8 +588,15 @@ fn hold_things(cx: &mut Cx) {
     }
     let sum = |there: &[bool]| (0..).zip(there).filter(|t| *t.1).map(|t| t.0).sum::<u64>();
     assert_eq!(all.load(Relaxed), sum(&there));
-    for (key, &there) in there.iter().enumerate() {
-        assert_eq!(map.get(&key).map(|t| t.0), there.then_some(key as u64));
+    for (key, &is) in there.iter().enumerate() {
+        let is = is.then_some(key as u64);
+        assert_eq!(map.get(&key).map(|t| t.0), is);
+        assert_eq!(map.get_mut(&key).map(|t| t.0), is);
+        // Its neighbours, itself included.
+        let below = there[..=key].iter().rposition(|&is| is);
+        let above = there[key..].iter().position(|&is| is).map(|n| key + n);
+        let keys = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|e| *e.0));
+        assert_eq!(keys, [below, above]);
     }
     drop(map);
     assert_eq!(all.load(Relaxed), 0);
