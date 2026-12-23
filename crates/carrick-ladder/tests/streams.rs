@@ -3,192 +3,17 @@
 //!
 //! The host answers when a test says so. So "the kernel doesn't do that yet" is a kernel that sleeps, and not
 //! some time in which nothing came.
-use carrick_arch::CpuId;
-use carrick_kernel::run;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
-    toy::{EXIT, Refusal, START_BESIDE, TOY, Toy, WRITE_LINE},
+    fake_cpu::{Asked, Host, Step},
+    hosted::{
+        CODE, DONE, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, code, launch,
+        only_one_is_at, page, refused, right, stop, took, write,
+    },
+    toy::{Refusal, START_BESIDE},
 };
-use carrick_wire::{
-    Command, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, Span,
-    StartError, StreamId, Verb, bytes_of,
-};
+use carrick_wire::{HostError, JobId, News, Offer, Reply, Request, StartError, StreamId};
 use std::collections::BTreeMap;
-
-const PAGE: usize = 4096;
-/// Where the toy puts a program. The rest of that page is zeros.
-const CODE: u64 = 0x1_0000;
-/// Three places in those zeros, where a test can hold whoever comes there.
-const HERE: u64 = CODE + 1024;
-const THERE: u64 = CODE + 2048;
-const WAIT: u64 = CODE + 3072;
-const EXITED: News = News::Ended(End {
-    how: How::Exited,
-    code: 0,
-});
-const DONE: Reply = Reply {
-    count: 0,
-    error: None,
-};
-fn refused(why: HostError) -> Reply {
-    Reply {
-        count: 0,
-        error: Some(why),
-    }
-}
-fn took(bytes: usize) -> Reply {
-    Reply {
-        count: bytes as u64,
-        error: None,
-    }
-}
-
-/// What a host answers that does as it's told.
-fn right(request: &Request) -> Reply {
-    if let Request::Send { from, .. } = request {
-        took(from.len as usize)
-    } else {
-        DONE
-    }
-}
-
-fn boot(cpus: u32) -> Host {
-    let setup = Setup {
-        cpus,
-        ram: 64 << 20,
-        drain: |_| unreachable!("the kernel has its own"),
-    };
-    Host::boot(setup, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Toy::new(|| ())))
-    })
-}
-/// Which CPU is held there.
-fn only_one_is_at(host: &Host, at: u64) -> CpuId {
-    match host.held()[..] {
-        [(cpu, there)] if there == at => cpu,
-        ref held => panic!("one CPU should be at {at:#x}, and nobody anywhere else: {held:x?}"),
-    }
-}
-fn write(at: u64, len: usize) -> Step {
-    Step::Call([WRITE_LINE, at, len as u64])
-}
-const LEAVE: Step = Step::Call([EXIT, 0, 0]);
-fn code(steps: &[Step]) -> Vec<u8> {
-    let words = steps.iter().map(|step| step.words());
-    words.flat_map(|words| bytes_of(&words).to_vec()).collect()
-}
-/// The page that a program finds itself in.
-fn page(code: &[u8]) -> Vec<u8> {
-    let mut page = code.to_vec();
-    page.resize(PAGE, 0);
-    page
-}
-/// The numbers of its offers for standard input, output and error. 0 is none.
-fn launch(host: &mut Host, job: u32, stdio: [u32; 3], code: &[u8]) {
-    let command = Command {
-        verb: Verb::Launch as u32,
-        job: JobId(job),
-        personality: TOY,
-        stdio: stdio.map(Offer),
-        payload: code.len() as u32,
-    };
-    let wanted = host.command(&command, code);
-    assert!(wanted, "the kernel sleeps, and wants no command")
-}
-/// The kernel says itself whether every slot and every stream's number is back.
-fn stop(mut host: Host) {
-    let command = Command {
-        verb: Verb::Stop as u32,
-        job: JobId(0),
-        personality: PersonalityName::of(b""),
-        stdio: [Offer::NONE; 3],
-        payload: 0,
-    };
-    let wanted = host.command(&command, &[]);
-    assert!(wanted, "the kernel sleeps, and wants no command");
-    host.wait_for_the_end()
-}
-
-/// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
-/// a time. It answers the rest at once.
-struct Slow {
-    most: usize,
-    /// What it has got from each stream that is open.
-    open: BTreeMap<u32, Vec<u8>>,
-    /// From those that are closed, in the order in which that happened.
-    closed: Vec<Vec<u8>>,
-    news: Vec<News>,
-    /// What it hasn't answered.
-    sends: Vec<(StreamId, Span, Asked)>,
-    /// How many there ever were.
-    sent: usize,
-}
-impl Slow {
-    fn new(most: usize) -> Slow {
-        Slow {
-            most,
-            open: BTreeMap::new(),
-            closed: Vec::new(),
-            news: Vec::new(),
-            sends: Vec::new(),
-            sent: 0,
-        }
-    }
-    /// Until the kernel sleeps and wants nothing more. `see` sees each request before it is answered.
-    fn serve(&mut self, host: &mut Host, mut see: impl FnMut(&Slow, &Request)) {
-        loop {
-            if let Some(asked) = host.next_request() {
-                see(self, &asked.request);
-                self.take(host, asked);
-            } else if !self.sends.is_empty() {
-                self.take_bytes(host)
-            } else {
-                return;
-            }
-        }
-    }
-    /// Without an answer. Another CPU may have sent its report before that.
-    fn keep_the_open(&mut self, host: &mut Host) -> Asked {
-        loop {
-            let asked = host.next_request().expect("the kernel opens the stream");
-            if let Request::Open { .. } = asked.request {
-                return asked;
-            }
-            self.take(host, asked)
-        }
-    }
-    fn take(&mut self, host: &mut Host, asked: Asked) {
-        match asked.request {
-            Request::Open { stream, .. } => {
-                let new = self.open.insert(stream.0, Vec::new()).is_none();
-                assert!(new, "{stream:?} is open already")
-            }
-            Request::Close { stream } => {
-                let bytes = self.open.remove(&stream.0);
-                self.closed.push(bytes.expect("closes what isn't open"));
-                let out = self.sends.iter().any(|(its, ..)| *its == stream);
-                assert!(!out, "it closes a stream while the host takes its bytes")
-            }
-            Request::Send { stream, from } => {
-                self.sent += 1;
-                return self.sends.push((stream, from, asked));
-            }
-            Request::Report { news, .. } => self.news.push(news),
-            Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
-        }
-        host.answer(asked, DONE)
-    }
-    /// The oldest one's.
-    fn take_bytes(&mut self, host: &mut Host) {
-        let (stream, from, asked) = self.sends.remove(0);
-        let bytes = host.bytes(from);
-        let some = &bytes[..bytes.len().min(self.most)];
-        let to = self.open.get_mut(&stream.0);
-        to.expect("sends to what isn't open").extend(some);
-        host.answer(asked, took(some.len()))
-    }
-}
 
 /// Whoever hears that a program is over has all of its output. Its output is its second stream here, so a job
 /// that only looks after its first one shows too.
@@ -210,7 +35,7 @@ fn the_exit_report_follows_the_output() {
                 );
             }
         });
-        assert_eq!(slow.news, [News::Loaded, EXITED]);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         slow.closed.sort_by_key(Vec::len);
         assert!(slow.closed == [vec![], all], "the output is wrong");
         stop(host)
@@ -331,7 +156,7 @@ fn two_writers_keep_their_lines_whole() {
         only_one_is_at(&host, OWN_LINE);
         host.let_go(OWN_LINE);
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news, [News::Loaded, EXITED]);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         let [all] = &*slow.closed else {
             panic!("one stream, closed once: {}", slow.closed.len())
         };
@@ -384,7 +209,7 @@ fn an_open_that_the_host_refuses() {
             let report = matches!(request, Request::Report { .. });
             assert!(report, "the host knows no such stream: {request:?}")
         });
-        assert_eq!(slow.news, [News::Loaded, EXITED]);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         stop(host)
     })
 }
@@ -405,7 +230,7 @@ fn a_write_that_faults_halfway() {
             let more = matches!(request, Request::Send { .. }) && all > 0;
             assert!(!more, "the program didn't hear that its bytes are gone")
         });
-        assert_eq!(slow.news, [News::Loaded, EXITED]);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         assert_eq!(slow.closed, [vec![0; 10]]);
         stop(host)
     })
