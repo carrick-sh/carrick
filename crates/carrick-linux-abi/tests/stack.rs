@@ -90,21 +90,27 @@ fn ours(file: &[u8], args: &[&CStr], env: &[&CStr], random: [u8; 16], sp: u64) -
     Stack { sp, bytes }
 }
 
-/// A program that writes its `sp`, and then everything from there to the end of its stack.
+/// A program that writes its `sp`, and then everything from there on, up to the end of each page, until Linux
+/// finds nothing to write. Asked for more than there can be, Linux writes nothing at all if the stack is close
+/// to the end of the user half, and one in a thousand is.
 fn dumps() -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
-    // mov x1, NOTE; mov x2, sp; str x2, [x1]; mov x0, 1; mov x2, 8; mov x8, 64; svc 0;
-    // mov x1, sp; mov x2, 16 MiB; mov x0, 1; mov x8, 64; svc 0; mov x0, 0; mov x8, 94; svc 0
+    // mov x1, NOTE; mov x2, sp; str x2, [x1]; mov x0, 1; mov x2, 8; mov x8, 64; svc 0; mov x1, sp;
+    // 2: mov x0, 1; orr x2, x1, -4096; neg x2, x2; mov x8, 64; svc 0; add x1, x1, x0; cmp x0, 0; b.gt 2b;
+    // mov x0, 0; mov x8, 94; svc 0
     let code = b"\x01\x0a\xa0\xd2\xe2\x03\x00\x91\x22\x00\x00\xf9\x20\x00\x80\xd2\
-        \x02\x01\x80\xd2\x08\x08\x80\xd2\x01\x00\x00\xd4\
-        \xe1\x03\x00\x91\x02\x20\xa0\xd2\x20\x00\x80\xd2\x08\x08\x80\xd2\x01\x00\x00\xd4\
+        \x02\x01\x80\xd2\x08\x08\x80\xd2\x01\x00\x00\xd4\xe1\x03\x00\x91\
+        \x20\x00\x80\xd2\x22\xcc\x74\xb2\xe2\x03\x02\xcb\x08\x08\x80\xd2\x01\x00\x00\xd4\
+        \x21\x00\x00\x8b\x1f\x00\x00\xf1\x2c\xff\xff\x54\
         \x00\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
     #[cfg(not(target_arch = "aarch64"))]
-    // mov [NOTE], rsp; mov edi, 1; mov esi, NOTE; mov edx, 8; mov eax, 1; syscall;
-    // mov rsi, rsp; mov edi, 1; mov edx, 16 MiB; mov eax, 1; syscall; xor edi, edi; mov eax, 231; syscall
+    // mov [NOTE], rsp; mov edi, 1; mov esi, NOTE; mov edx, 8; mov eax, 1; syscall; mov rsi, rsp;
+    // 2: mov edi, 1; mov edx, esi; or edx, -4096; neg edx; mov eax, 1; syscall; add rsi, rax; test rax, rax;
+    // jg 2b; xor edi, edi; mov eax, 231; syscall
     let code = b"\x48\x89\x24\x25\x00\x00\x50\x00\xbf\x01\x00\x00\x00\xbe\x00\x00\x50\x00\
-        \xba\x08\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05\
-        \x48\x89\xe6\xbf\x01\x00\x00\x00\xba\x00\x00\x00\x01\xb8\x01\x00\x00\x00\x0f\x05\
+        \xba\x08\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05\x48\x89\xe6\
+        \xbf\x01\x00\x00\x00\x89\xf2\x81\xca\x00\xf0\xff\xff\xf7\xda\xb8\x01\x00\x00\x00\x0f\x05\
+        \x48\x01\xc6\x48\x85\xc0\x7f\xe2\
         \x31\xff\xb8\xe7\x00\x00\x00\x0f\x05";
     let mut page = code.to_vec();
     page.resize(PAGE, 0);
