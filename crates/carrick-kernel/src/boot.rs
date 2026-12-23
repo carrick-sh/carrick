@@ -120,9 +120,16 @@ impl<A: Arch> Kernel<Real<A>> {
         kinds: Add<Real<A>>,
         seed: &Seed,
     ) -> Result<&'static Self, NoMemory> {
+        let kernel = Self::parts(at, kinds)?;
+        let kernel = Real::<A>::memory().keep(at, kernel)?;
+        kernel.random.begin(at, seed);
+        Ok(kernel)
+    }
+    /// A function of its own, because both need much of the stack.
+    fn parts(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
-        let kernel = Kernel {
+        Ok(Kernel {
             kinds: all,
             processes: Pool::listed::<Real<A>, _>(at)?,
             threads: Pool::listed::<Real<A>, _>(at)?,
@@ -134,10 +141,7 @@ impl<A: Arch> Kernel<Real<A>> {
             seat: Seat::new,
             start: start::<A>,
             has_stack: Seat::has_stack,
-        };
-        let kernel = Real::<A>::memory().keep(at, kernel)?;
-        kernel.random.begin(at, seed);
-        Ok(kernel)
+        })
     }
 }
 impl<S: Sys> Kernel<S> {
