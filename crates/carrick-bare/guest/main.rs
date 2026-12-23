@@ -116,6 +116,10 @@ const TESTS: &[Test] = &[
     ),
     ("a_leafs_own_stacks_are_measured", stacks::are_measured),
     ("control_a_stack_too_full", stacks::control_too_full),
+    (
+        "a_program_cant_read_the_tables_places",
+        x86_probes::tables_places,
+    ),
 ];
 
 #[cfg(target_os = "none")]
