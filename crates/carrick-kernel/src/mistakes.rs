@@ -48,7 +48,17 @@ carrick_wire::mistakes! {
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program" says "on 2 CPUs: stuck: "];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
-    ProgramHidesTheClock => ["carrick-ladder a_deadline_passes_while_a_program_runs"
+    ProgramHidesTheClock => [
+        "carrick-ladder a_deadline_passes_while_a_program_runs"
+            says "on 2 CPUs: stuck: ",
+        "carrick-ladder a_call_sets_a_time"
+            says "nobody has heard it: 1"];
+    /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
+    EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
+    /// A call has let an object go, and the program runs on before the object has heard it.
+    CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
+    /// The alarm has rung too early, and its CPU thinks that it is still set.
+    RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
         says "on 2 CPUs: stuck: "];
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];

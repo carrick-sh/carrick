@@ -229,6 +229,8 @@ impl CpuHead {
     pub const WAKE: u32 = 2;
     /// The host has answered something.
     pub const HOST: u32 = 4;
+    /// This CPU's own kernel: the alarm is set too late.
+    pub const EARLIER: u32 = 8;
 }
 
 /// A 4 KiB frame of guest memory, by number.

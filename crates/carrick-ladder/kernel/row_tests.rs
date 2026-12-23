@@ -442,7 +442,7 @@ impl Row<'_, '_, '_> {
         }
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
-    /// nobody but that program's own thread could hear the alarm.
+    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
         for _ in 0..rounds() {
@@ -847,7 +847,9 @@ impl ThreadRole<Machine> for Role {
         if let Some((bell, when)) = &self.bell {
             return self.set_a_time(cx, bell, *when);
         }
-        RUNS_ON.store(Cpu::cpu().id.0, Relaxed);
+        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+            Cpu::alarm(Some(Cpu::now()))
+        }
         if turn().try_now(&mut cx.at, &0).is_some() {
             cx.end_process(WELL)
         }
