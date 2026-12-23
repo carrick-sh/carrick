@@ -163,7 +163,7 @@
   "fanotifyondir": {
     "slice": "later",
     "category": "linux",
-    "note": "Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, failing with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
+    "note": "Calls fanotify_init(2), which needs CAP_SYS_ADMIN, which root in a container doesn't have, and fails with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
   },
   "fcntllease": {
     "slice": "later",
@@ -278,11 +278,6 @@
     ],
     "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64."
   },
-  "mqueueworkerprogress": {
-    "slice": "later",
-    "category": "linux",
-    "note": "Uses POSIX message queues (later); returns rc=[0, 1] across 20 runs without a private IPC namespace."
-  },
   "mtidlesleep": {
     "slice": "4",
     "category": "linux",
@@ -390,10 +385,6 @@
     ],
     "note": "Benchmark (leave); TCP echo server that times out waiting for perf_net_xclient."
   },
-  "perf_trap_floor": {
-    "slice": "3",
-    "note": "Benchmark (leave); calls getpid, gettid, clock_gettime, and lseek (slice 3), and strace hit the 20 s limit tracing its tight syscall loop."
-  },
   "pidnsinitreap": {
     "slice": "4",
     "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
@@ -429,11 +420,7 @@
   },
   "ptraceattach": {
     "slice": "later",
-    "needs": [
-      "non-root (no CAP_SYS_PTRACE)"
-    ],
-    "category": "linux",
-    "note": "Uses ptrace (already later); passes as non-root (attach_nondumpable_eperm=true, rc=0), but times out under --user --map-root-user because mapped root holds CAP_SYS_PTRACE and stops the parent."
+    "note": "Uses ptrace, which no slice brings. It passes, because root in a container has no CAP_SYS_PTRACE."
   },
   "ptracepoketext": {
     "slice": "later",
@@ -445,6 +432,10 @@
   "ringclockchild": {
     "slice": "5",
     "note": "Highest calls are setitimer and times (slice 5); gettimeofday pairs with clock_gettime in slice 3."
+  },
+  "rlimitnproc": {
+    "action": "keep",
+    "note": "Linux counts a user's processes on the whole machine, so two runs at the same time disturb each other: four at once gave five different answers in 20 runs. By itself it said the same 20 times out of 20. Never run it beside itself."
   },
   "robustlist": {
     "slice": "2",

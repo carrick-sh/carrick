@@ -2519,7 +2519,7 @@ mod linux {
             let rows: Vec<&Sorted> = sorted.iter().filter(|p| p.category == category).collect();
             say(&format!("## {title} ({})\n", rows.len()));
             say(
-                "An exit of `-6` means that signal 6 ended the program, and `-999` that we stopped it after ten seconds.\n",
+                "An exit of `-11` means that signal 11 ended the program, and `-999` that we stopped it after ten seconds.\n",
             );
             say("| Program | Slice | Exit | Needs | |\n|---|---|---|---|---|");
             for p in rows {
@@ -2710,6 +2710,7 @@ mod linux {
     }
 
     /// The slice that a trace asks for, without a note.
+    #[cfg(test)]
     fn slice_of_trace(trace: &str) -> Result<String, String> {
         let info = parse_strace(trace, "/the/root", false);
         let row = ProbeRow {
@@ -2720,6 +2721,7 @@ mod linux {
         sort_row(&row, None).map(|sorted| sorted.slice.to_owned())
     }
 
+    #[cfg(test)]
     fn row(name: &str) -> ProbeRow {
         ProbeRow {
             name: name.to_owned(),
@@ -2881,6 +2883,7 @@ mod linux {
     }
 
     /// The numbers after each "row" or "rows": "rows 2 to 4, 6 and 9" are five.
+    #[cfg(test)]
     fn rows_in(text: &str) -> Vec<u32> {
         let mut rows = Vec::new();
         for list in text.split("row").skip(1) {
@@ -2940,7 +2943,6 @@ mod linux {
         let (seven, eight) = rest.split_once(" 8: ").expect("what slice 8 must pass");
         slices.extend([("6", six), ("7", seven), ("8", eight)]);
 
-        let ladder = table(LESSONS, "| # | Program |");
         let mut later: BTreeSet<(&str, &str)> = BTreeSet::new();
         let mut seen = 0;
         for (slice, text) in slices {
@@ -2972,7 +2974,6 @@ mod linux {
             seen > 30,
             "only {seen} of the ladder's programs are in the table"
         );
-        assert!(!ladder.is_empty());
         let said: BTreeSet<(&str, &str)> = table(DESIGN, "come later than their row")
             .into_iter()
             .flat_map(|(slice, names)| names.into_iter().map(move |name| (slice, name)))

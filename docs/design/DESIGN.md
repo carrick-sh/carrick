@@ -749,7 +749,10 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | |
 |---|---|
 | **3** | `closedstdio` |
-
+| **4** | `execpipe` |
+| **5** | `blockingpipewrite` `futexforkrequeue` `pipelargewrite` `tlbibroadcast` `waitidspec` |
+| **6** | `futexpingpong` |
+| **7** | `mmapcluster` |
 
 ### Speed
 
