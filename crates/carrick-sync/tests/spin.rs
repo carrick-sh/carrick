@@ -48,7 +48,7 @@ unsafe impl<U: AtomU64 + 'static> Platform for Os<U> {
     fn clock() -> &'static Timers<Self> {
         unreachable!("nobody has a deadline")
     }
-    fn earlier(_: &Timers<Self>) {
+    fn time_was_set(_: &Timers<Self>, _: AlarmIs) {
         unreachable!("nobody has a deadline")
     }
     fn try_again(_: u32) -> bool {

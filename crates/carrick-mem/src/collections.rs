@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, check, must, stop, wrong};
+use carrick_wire::{Count, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -416,7 +416,10 @@ fn turn_right<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     let Some(mut top) = entry.left.take() else {
         return entry;
     };
-    entry.left = top.right.take();
+    let between = top.right.take();
+    if !wrong!(ATurnLosesASide) {
+        entry.left = between
+    }
     entry.height = height(&entry.left).max(height(&entry.right)) + 1;
     top.height = height(&top.left).max(entry.height) + 1;
     top.right = Some(entry);
@@ -469,6 +472,15 @@ impl<S: Sys> Bytes<S> {
                 .first
                 .copy_from_nonoverlapping(NonNull::from(from).cast(), from.len())
         };
+        bytes.len = from.len();
+        Ok(Bytes { bytes })
+    }
+    /// A copy of what somebody else may be changing.
+    pub fn copy<H: MaySleep>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+        let mut bytes = Array::new();
+        bytes.reserve(at, from.len())?;
+        // SAFETY: there is room for them, and nobody has a reference to it.
+        from.move_to(&unsafe { Racy::new(bytes.first, from.len()) });
         bytes.len = from.len();
         Ok(Bytes { bytes })
     }

@@ -26,6 +26,7 @@ use carrick_sync::{At, Current, Top, Word};
 use carrick_wire::{MAX_CPUS, wrong};
 use std::{
     cell::Cell,
+    ops::Range,
     panic, process,
     ptr::NonNull,
     sync::{
@@ -46,6 +47,12 @@ pub struct Setup {
     /// What a CPU does at a drain point.
     pub drain: Errands,
 }
+impl Setup {
+    /// What the kernel gets: all but the last frames, so that the end isn't a round number.
+    pub fn free(&self) -> Range<Gpa> {
+        RAM_BASE..Gpa(RAM_BASE.0 + self.ram - 212 * PAGE as u64)
+    }
+}
 
 pub struct Machine {
     ram: GuestRam,
@@ -58,9 +65,6 @@ pub struct Machine {
     power: Mutex<Power>,
     /// All have finished, and nobody has anything left to do.
     over: Condvar,
-    /// [`Fake::run`] has seen that.
-    #[cfg(carrick_planted)]
-    returned: AtomicBool,
 }
 struct One {
     head: CpuHead,
@@ -123,8 +127,6 @@ impl Machine {
                 idle: [false; MAX_CPUS],
             }),
             over: Condvar::new(),
-            #[cfg(carrick_planted)]
-            returned: AtomicBool::new(false),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -263,6 +265,17 @@ impl Machine {
         let over = self.over.wait_while(self.power(), goes_on);
         drop(over.expect("a panic ends the process"))
     }
+    /// Under a mistake, nobody waits for this thread any more. So it never goes on. If it did, the test could
+    /// still see what it does next before the process has ended, and then the mistake would go unnoticed.
+    #[cfg(carrick_planted)]
+    fn too_late(&self) -> ! {
+        // `run` may not have looked since the last CPU finished.
+        drop(self.power());
+        self.over.notify_one();
+        loop {
+            thread::park()
+        }
+    }
     /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
     fn tick(&self, one: &One) -> ! {
         let mut alarm = one.alarm();
@@ -271,12 +284,8 @@ impl Machine {
             if alarm.is_some_and(|at| at <= now) {
                 #[cfg(carrick_planted)]
                 if wrong!(ADueAlarmIsLost) {
-                    // A clock may be late. This one is so late that nobody waits for it any more.
                     drop(alarm);
-                    while !self.returned.load(SeqCst) {
-                        thread::yield_now()
-                    }
-                    alarm = one.alarm();
+                    self.too_late()
                 }
                 *alarm = None;
                 one.head.pending.fetch_or(CpuHead::ALARM, Release);
@@ -300,13 +309,13 @@ impl Fake {
         cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
     ) -> &'static Machine {
         let machine = Machine::new(&setup);
-        let end = Gpa(RAM_BASE.0 + setup.ram);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
+            let free = setup.free();
             let run = move || {
                 HERE.set(Some(id));
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
-                let mut at = unsafe { Fake::enter(id, RAM_BASE..end, setup.drain) };
+                let mut at = unsafe { Fake::enter(id, free, setup.drain) };
                 let word = Word::new(OwnSeat::default());
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
@@ -316,6 +325,10 @@ impl Fake {
                 machine.finished.fetch_add(1, Release);
                 loop {
                     FakeCpu::idle();
+                    #[cfg(carrick_planted)]
+                    if wrong!(TheLastErrandIsLost) {
+                        machine.too_late()
+                    }
                     FakeCpu::cpu().pending.swap(0, SeqCst);
                     errands(&mut at.lend())
                 }
@@ -329,9 +342,40 @@ impl Fake {
             }
         }
         machine.wait_until_over();
-        #[cfg(carrick_planted)]
-        machine.returned.store(true, SeqCst);
         machine
+    }
+}
+
+/// Which of a thread's next requests for frames find none. The heap asks for one when it has no spare piece.
+#[derive(Clone, Copy, Debug)]
+pub enum Refuse {
+    /// Only this one, counted from 0. So whoever tries again gets it.
+    Only(u32),
+    /// This one and all after it, as when memory has really run out.
+    From(u32),
+}
+std::thread_local! {
+    /// And how many it has asked for since.
+    static REFUSE: Cell<Option<(Refuse, u32)>> = const { Cell::new(None) };
+}
+impl Refuse {
+    /// Does `f` on this thread, and says too whether it came to a request that was refused.
+    pub fn during<R>(self, f: impl FnOnce() -> R) -> (R, bool) {
+        REFUSE.set(Some((self, 0)));
+        let done = f();
+        let asked = REFUSE.take().map_or(0, |(_, asked)| asked);
+        let (Refuse::Only(first) | Refuse::From(first)) = self;
+        (done, asked > first)
+    }
+}
+pub(crate) fn may_allocate() -> bool {
+    let Some((refuse, n)) = REFUSE.get() else {
+        return true;
+    };
+    REFUSE.set(Some((refuse, n + 1)));
+    match refuse {
+        Refuse::Only(which) => n != which,
+        Refuse::From(first) => n < first,
     }
 }
 

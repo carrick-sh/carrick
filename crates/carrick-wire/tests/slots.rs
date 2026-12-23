@@ -1,7 +1,7 @@
 //! What crosses the wire: requests, replies, and the rings that carry their numbers.
 //!
-//! The ring is run here on real CPUs, which try only some of the orders that they may. The model that tries
-//! every one is `SLICES.md` 1.3a.
+//! The ring is run here on real CPUs, which try only some of the orders that they may. `src/model.rs` tries
+//! every one.
 use carrick_wire::{
     BadSlot, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS, SlotId,
     SlotTable, Span, StartError, StreamId, Verb,
