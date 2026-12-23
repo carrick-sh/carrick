@@ -6,7 +6,7 @@
 use crate::{
     AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, ThisCpu, Thread,
     ThreadId,
-    control::control,
+    control::{ROOM, control},
     job::Job,
     random::Random,
     sched::{Desk, Real, RunQueue, give_way, hurry, start},
@@ -17,7 +17,8 @@ use carrick_sync::{
     At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, MAX_CPUS, Seed, SlotTable, StartError, check, index, must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, StartError, check, index,
+    must, wrong,
 };
 use core::{
     ptr::NonNull,
@@ -216,11 +217,21 @@ impl<A: Arch> Home<A> {
             check(
                 align_of::<Self>() <= PAGE,
                 "a page isn't aligned enough for the kernel",
+            );
+            check(
+                (size_of::<Self>() + ROOM) as u64 <= KERNEL_NEEDS,
+                "the kernel and its first buffer need more than the loader leaves free",
             )
         };
         check(
             record.free_base.is_multiple_of(PAGE as u64),
             "free memory doesn't start with a page",
+        );
+        // Every CPU looks there, and only the first one makes sure that it is RAM.
+        let end = record.ram_base + record.ram_len;
+        check(
+            record.free_base + KERNEL_NEEDS <= end || wrong!(NobodyLooksForRoom),
+            "too little memory for the kernel",
         );
         seen::<A>(record.free_base).cast()
     }

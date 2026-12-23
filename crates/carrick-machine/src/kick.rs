@@ -12,6 +12,7 @@
 //! Keeping the target behind an `Arc` and clearing it from a thread-local `Drop` guard ensures
 //! that even if a CPU handle is leaked (`std::mem::forget`), a later kick cannot reach a recycled
 //! thread id or CPU handle.
+use carrick_wire::wrong;
 use std::{
     cell::RefCell,
     sync::{
@@ -73,11 +74,17 @@ impl<T: Copy + Send + 'static> Kick<T> {
     /// Marks this CPU kicked and, if a thread is listening, calls `interrupt` while holding the
     /// entry lock so the target cannot finish exiting mid-call.
     pub fn send(&self, interrupt: impl FnOnce(T)) {
-        self.wanted.swap(true, SeqCst);
+        let late = wrong!(KickBeforeItsReason);
+        if !late {
+            self.wanted.swap(true, SeqCst);
+        }
         if let Some(target) = *self.entry() {
             // The CPU may stop because of this call, so `wanted` has to be there before it.
             fence(SeqCst);
             interrupt(target);
+        }
+        if late {
+            self.wanted.swap(true, SeqCst);
         }
     }
     /// Takes the pending kick flag, if set.

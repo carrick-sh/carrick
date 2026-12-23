@@ -110,6 +110,34 @@ fn what_a_space_refuses() {
     passes("what_a_space_refuses", 100);
 }
 #[test]
+fn an_unmapped_page_is_gone_everywhere() {
+    passes("an_unmapped_page_is_gone_everywhere", 20_000);
+}
+#[test]
+fn a_mapping_is_cut_anywhere() {
+    passes("a_mapping_is_cut_anywhere", 300);
+}
+#[test]
+fn every_cpu_cuts_one_space() {
+    passes("every_cpu_cuts_one_space", 1_800);
+}
+#[test]
+fn unmap_beside_a_copy() {
+    passes("unmap_beside_a_copy", 3_000);
+}
+#[test]
+fn a_mapping_takes_anothers_place() {
+    passes("a_mapping_takes_anothers_place", 5_000);
+}
+#[test]
+fn more_than_64_pages_go_in_turns() {
+    passes("more_than_64_pages_go_in_turns", 20);
+}
+#[test]
+fn ids_are_reused_safely() {
+    passes("ids_are_reused_safely", 20_000);
+}
+#[test]
 fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }

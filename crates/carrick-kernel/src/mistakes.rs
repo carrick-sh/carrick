@@ -2,6 +2,12 @@
 carrick_wire::mistakes! {
     /// A thread is ready and a CPU sleeps, and nobody tells it. Only the runner can notice, by its limit.
     QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token" says "on 2 CPUs: stuck: "];
+    /// All CPUs write into the first one's trace, over each other. The counts still add up.
+    AllTraceIntoOneRing => ["carrick-ladder each_cpu_ran_a_thread"
+        says ", and its trace has nothing of that"];
+    /// Two CPUs write into each other's trace. Each is whole, and a crash report shows the wrong CPU's.
+    TraceIntoTheNextRing => ["carrick-ladder each_cpu_ran_a_thread"
+        says ", and its trace has nothing of that"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
@@ -247,4 +253,7 @@ carrick_wire::mistakes! {
     /// Every 64 random bytes of one request are the same.
     EveryBlockIsTheFirst => ["carrick-kernel random::tests::a_long_request_gets_one_block_after_the_other"
         says "of 65 bytes"];
+    /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
+    /// a boot record that somebody has changed shows it.
+    NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
 }

@@ -10,7 +10,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, Drain, Errand, Keep, LayoutL, Locked, MaySleep};
-use carrick_wire::{Count, check, must, stop, wrong};
+use carrick_wire::{Count, check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
     cell::Cell,
@@ -146,8 +146,12 @@ impl<T: ?Sized> Deref for Ref<T> {
 impl<T: ?Sized> Drop for Ref<T> {
     fn drop(&mut self) {
         let inner = self.inner();
-        if inner.count.fetch_sub(1, Release) == 1 {
-            fence(Acquire);
+        // Whoever ends it sees all that the others did with it before they let go.
+        let order = order!(Release, ARefGoesInSilence);
+        if inner.count.fetch_sub(1, order) == 1 {
+            if !wrong!(TheLastRefLooksAtNothing) {
+                fence(Acquire);
+            }
             // SAFETY: the errand is the first field, and that was the last count.
             unsafe { (inner.pool.bury)(self.0.cast()) }
         }
