@@ -1,0 +1,183 @@
+//! Is carrick at most twice as slow as Docker? The timed programs of the ladder run on both, on this host and by
+//! turns, ten times each. A slice closes only when this ends with 0, on KVM and on a Mac: DESIGN.md, D7.
+//!
+//! ```sh
+//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all of them
+//! cargo run --locked --release -p carrick-ladder --bin against-docker calls      # only these
+//! ```
+//!
+//! It needs Docker, and nothing from the internet. Nothing else may run beside it.
+use carrick::{LaunchSpec, Machine, Running, Stdio, System};
+use carrick_bare::build_kernel_as;
+use carrick_ladder::{
+    native::RecordStatus,
+    programs::{LINUX, Spec, TIMES, TargetArch, committed_path, programs_dir},
+    run::{launch, status},
+    times::{Run, TURNS, Times, judge},
+};
+use std::{
+    env,
+    process::{Command, ExitCode, Stdio as Pipe},
+    time::{Duration, Instant},
+};
+
+/// And how many bytes each writes. A run that does anything else is no measure.
+const TIMED: [(&str, u64); 2] = [("calls", 0), ("lines", 4_000_000 * 23)];
+/// On each side. What carrick's host threads need comes on top, and is in its time.
+const CPUS: u32 = 2;
+/// Far longer than a machine needs to start.
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn main() -> ExitCode {
+    let asked: Vec<String> = env::args().skip(1).collect();
+    let known = |name: &String| TIMED.iter().any(|(timed, _)| timed == name);
+    if let Some(name) = asked.iter().find(|name| !known(name)) {
+        eprintln!("{name} isn't one of the timed programs: {TIMED:?}");
+        return ExitCode::FAILURE;
+    }
+    let others = docker(&["ps", "--quiet"]);
+    if !others.is_empty() {
+        eprintln!("Another container runs here, and takes time from both sides:\n{others}");
+        return ExitCode::FAILURE;
+    }
+    let timed = TIMED.map(|(name, bytes)| (listed(name), bytes));
+    let timed = timed
+        .iter()
+        .filter(|(spec, _)| asked.is_empty() || asked.iter().any(|name| *name == spec.name));
+
+    println!("{}", said(Command::new("uname").arg("-srm")).trim());
+    println!("{}", cpu().trim());
+    println!("{}", said(&mut Command::new("uptime")).trim());
+    let about = "Docker {{.ServerVersion}} on Linux {{.KernelVersion}} with {{.NCPU}} CPUs";
+    println!("{}", docker(&["info", "--format", about]).trim());
+
+    let ships = "carrick-kernel-linux";
+    let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
+    let image = Image::new();
+    let mut good = true;
+    for &(spec, bytes) in timed {
+        println!("\n{}, {TURNS} times each, by turns:", spec.name);
+        let turns = [(); TURNS].map(|()| {
+            let sides = [image.run(spec), on_carrick(&kernel, spec)];
+            let right = (RecordStatus::Exited(0), bytes);
+            for run in sides {
+                assert_eq!((run.status, run.bytes), right, "{} went wrong", spec.name);
+            }
+            let [docker, carrick] = sides.map(|run| run.took);
+            println!("  Docker {docker:.3?}, carrick {carrick:.3?}");
+            (docker, carrick)
+        });
+        let docker = Times::new(turns.map(|(docker, _)| docker));
+        let carrick = Times::new(turns.map(|(_, carrick)| carrick));
+        let (ratio, verdict) = judge(&carrick, &docker);
+        println!("  Docker:  {docker}\n  carrick: {carrick}\n  {ratio:.2} times Docker's median");
+        if let Err(why) = verdict {
+            println!("  NOT GOOD ENOUGH: {why}");
+            good = false
+        }
+    }
+    if good {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn listed(name: &str) -> &'static Spec {
+    let spec = LINUX.iter().find(|spec| spec.name == name);
+    spec.expect("it is on the list")
+}
+
+/// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
+/// isn't in the time, as starting a container isn't.
+fn on_carrick(kernel: &System, spec: &Spec) -> Run {
+    let machine = Machine::builder(kernel.clone()).cpus(CPUS);
+    let machine = machine.start(LIMIT).expect("a machine");
+    let launch = LaunchSpec {
+        stdout: Stdio::Captured { most: 1 << 27 },
+        ..launch(spec, &[])
+    };
+    let start = Instant::now();
+    let output = machine.run(launch).and_then(Running::wait_with_output);
+    let took = start.elapsed();
+    let output = output.expect("it runs");
+    machine.shutdown(Duration::ZERO).expect("every CPU halts");
+    Run {
+        took,
+        status: status(output.end),
+        bytes: output.stdout.bytes.len() as u64,
+    }
+}
+
+/// The timed programs and `times`, as they are committed and with nothing around them. It goes when this does.
+struct Image(String);
+impl Image {
+    fn new() -> Image {
+        let programs = [&TIMES]
+            .into_iter()
+            .chain(TIMED.map(|(name, _)| listed(name)));
+        let mut tar = Command::new("tar")
+            // Or a Mac puts files of its own beside ours.
+            .env("COPYFILE_DISABLE", "1")
+            .current_dir(programs_dir())
+            .arg("-c")
+            .args(programs.map(file))
+            .stdout(Pipe::piped())
+            .spawn()
+            .expect("tar");
+        let files = tar.stdout.take().expect("its output");
+        let id = said(Command::new("docker").args(["import", "-"]).stdin(files));
+        assert!(tar.wait().expect("tar").success(), "tar failed");
+        Image(id.trim().to_owned())
+    }
+    /// `times` starts it and reads what it writes, all inside the container.
+    fn run(&self, spec: &Spec) -> Run {
+        let (cpus, times) = (CPUS.to_string(), format!("/{}", file(&TIMES)));
+        let words = docker(&[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--cpus",
+            &cpus,
+            &self.0,
+            &times,
+            &format!("/{}", file(spec)),
+        ]);
+        Run::read(&words).unwrap_or_else(|| panic!("`times` said {words:?}"))
+    }
+}
+impl Drop for Image {
+    fn drop(&mut self) {
+        docker(&["rmi", &self.0]);
+    }
+}
+/// Its name in the folder and in the image.
+fn file(spec: &Spec) -> String {
+    let path = committed_path(spec, TargetArch::host().expect("one of our two CPUs"));
+    let name = path.file_name().expect("a file");
+    name.to_str().expect("we named it").to_owned()
+}
+
+fn docker(args: &[&str]) -> String {
+    said(Command::new("docker").args(args))
+}
+/// What it writes. What it complains about goes where our own complaints go.
+fn said(command: &mut Command) -> String {
+    let ran = command.stderr(Pipe::inherit()).output();
+    let ran = ran.unwrap_or_else(|why| panic!("{command:?}: {why}"));
+    assert!(ran.status.success(), "{command:?}: {}", ran.status);
+    String::from_utf8(ran.stdout).expect("text")
+}
+/// Its name, as its maker gave it.
+fn cpu() -> String {
+    if cfg!(target_os = "macos") {
+        return said(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]));
+    }
+    let about = std::fs::read_to_string("/proc/cpuinfo").expect("Linux says what its CPUs are");
+    let name = about
+        .lines()
+        .find_map(|line| line.strip_prefix("model name"));
+    let name = name.map(|name| name.trim_start_matches([' ', '\t', ':']));
+    name.unwrap_or("a CPU without a name").to_owned()
+}

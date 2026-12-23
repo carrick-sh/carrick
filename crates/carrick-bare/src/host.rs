@@ -56,11 +56,17 @@ pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
     ours.join(target).join(GUEST_PROFILE).join("guest")
 }
 
+/// Where Cargo built this program: it is in `<that>/<profile>`, and a test in `<that>/<profile>/deps`.
+fn target_dir(program: &Path) -> &Path {
+    let dirs = program.ancestors().skip(1);
+    let mut dirs = dirs.skip_while(|dir| dir.ends_with("deps"));
+    dirs.nth(1).expect("a target directory")
+}
 /// Builds a kernel file as fast as the product, with every check on, and reads it. `program` is one of
 /// `package`'s.
 ///
-/// It goes where Cargo puts everything else that belongs to the test that asks, so no test ever takes the
-/// file of another build.
+/// It goes where Cargo puts everything else that belongs to the program that asks, so none ever takes the file
+/// of another build.
 pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     build_kernel_as("checked", package, program)
 }
@@ -71,9 +77,8 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     } else {
         "aarch64-unknown-none-softfloat"
     };
-    // A test's own program is in `<all of it>/<profile>/deps`.
-    let test = std::env::current_exe().expect("this program");
-    let all = test.ancestors().nth(3).expect("a target directory");
+    let asks = std::env::current_exe().expect("this program");
+    let all = target_dir(&asks);
     let built = Command::new(env!("CARGO"))
         .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
@@ -720,6 +725,20 @@ mod tests {
     } else {
         Machine::AARCH64
     };
+
+    #[test]
+    fn a_kernel_goes_where_the_program_that_asks_was_built() {
+        for (program, all) in [
+            ("/x/target/debug/deps/line-0123", "/x/target"),
+            (
+                "/x/target/planted/debug/deps/line-0123",
+                "/x/target/planted",
+            ),
+            ("/x/target/release/against-docker", "/x/target"),
+        ] {
+            assert_eq!(target_dir(Path::new(program)), Path::new(all));
+        }
+    }
 
     /// What a CPU does until it stops.
     type Act = Arc<dyn Fn(CpuId, &Shared, &Told) -> Stop + Send + Sync>;

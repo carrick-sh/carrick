@@ -1,10 +1,10 @@
-//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
+//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
     native::{self, NativeRecord, RecordStatus, RunDigest},
     programs::{ProgramKind, Spec, TargetArch, committed_bytes},
     toy::TOY,
 };
-use carrick::{Error, LaunchSpec, Machine, Stdio};
+use carrick::{End, Error, LaunchSpec, Machine, Stdio};
 use carrick_linux::Program;
 use carrick_linux_abi::Status;
 use std::ffi::CString;
@@ -46,13 +46,15 @@ fn with_output(launch: LaunchSpec) -> LaunchSpec {
 /// What it did on carrick.
 pub fn on_carrick(machine: &Machine, spec: &Spec) -> Result<RunDigest, Error> {
     let output = machine.run(launch(spec, &[]))?.wait_with_output()?;
-    let status = Status::try_from(output.end).expect("Linux has such an end");
-    let status = match status {
+    let (out, err) = (output.stdout.bytes, output.stderr.bytes);
+    Ok(RunDigest::of(status(output.end), &out, &err))
+}
+/// How it ended, as Linux says it.
+pub fn status(end: End) -> RecordStatus {
+    match Status::try_from(end).expect("Linux has such an end") {
         Status::Exited(code) => RecordStatus::Exited(code.get()),
         Status::Signalled(signal) => RecordStatus::Signalled(signal.get().into()),
-    };
-    let (out, err) = (output.stdout.bytes, output.stderr.bytes);
-    Ok(RunDigest::of(status, &out, &err))
+    }
 }
 /// What it does on real Linux: right now if this is one, else from the record.
 pub fn on_linux(spec: &Spec) -> NativeRecord {

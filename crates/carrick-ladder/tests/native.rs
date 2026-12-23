@@ -252,6 +252,79 @@ fn native_linux_agrees_with_the_record() {
     }
 }
 
+/// `against-docker` believes it. So here it says how a program ended, how much it wrote, and how long all of that
+/// took.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn times_says_what_a_program_did() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            programs::{LINUX, TIMES, TargetArch, committed_path},
+            times::Run,
+        };
+        use std::{
+            io::Write as _,
+            path::Path,
+            process::{Command, Output, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let time = |program: &Path| {
+            let mut times = Command::new(committed_path(&TIMES, arch));
+            times.arg(program);
+            times
+        };
+        let read = |ran: Output| {
+            assert!(ran.status.success(), "{ran:?}");
+            let words = String::from_utf8(ran.stdout).expect("text");
+            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+        };
+        for (program, status, bytes) in [
+            ("hello", RecordStatus::Exited(7), 19),
+            ("fault", RecordStatus::Signalled(11), 0),
+        ] {
+            let spec = LINUX.iter().find(|spec| spec.name == program);
+            let program = committed_path(spec.expect(program), arch);
+            let run = read(time(&program).output().expect("Linux runs it"));
+            assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
+        }
+        let nothing = time(Path::new("/no/such/program")).output();
+        let status = read(nothing.expect("Linux runs it")).status;
+        assert_eq!(status, RecordStatus::Exited(127));
+
+        // `cat` ends when we want it to. So here we know what the time can't be less than, nor more.
+        let start = Instant::now();
+        let mut cat = time(Path::new("/bin/cat"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Linux runs it");
+        let mut to_cat = cat.stdin.take().expect("its input");
+        // Far more than a pipe holds. Once it is written, `cat` runs, and has read some.
+        let all = [b'x'; 1 << 20];
+        to_cat.write_all(&all).expect("it reads");
+        let runs = Instant::now();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nobody waits: it makes the time long"
+        )]
+        thread::sleep(Duration::from_millis(100));
+        let least = runs.elapsed();
+        drop(to_cat);
+        let run = read(cat.wait_with_output().expect("it ends"));
+        let most = start.elapsed();
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        assert_eq!(run.bytes, all.len() as u64);
+        assert!(
+            (least..=most).contains(&run.took),
+            "{run:?} isn't {least:?} to {most:?}"
+        );
+    }
+}
+
 #[test]
 fn a_record_for_another_program_is_refused() {
     use carrick_ladder::native::RunDigest;

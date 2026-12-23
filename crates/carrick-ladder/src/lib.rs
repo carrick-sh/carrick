@@ -18,6 +18,8 @@ pub mod plant;
 pub mod programs;
 #[cfg(not(target_os = "none"))]
 pub mod run;
+#[cfg(not(target_os = "none"))]
+pub mod times;
 pub mod toy;
 
 /// The least that a pool can hold, for tests.
