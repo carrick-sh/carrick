@@ -4,6 +4,7 @@ use crate::{AllIdle, Channel, Container, job::Job};
 use carrick_arch::{Arch, CpuId, StackUse};
 use carrick_mem::Sys;
 use carrick_sync::Waits;
+use carrick_wire::wrong;
 use core::fmt::{self, Display, Write};
 
 /// A law that doesn't hold, in words for the report.
@@ -84,7 +85,11 @@ pub(crate) fn audit<S: Sys>(
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.
         match unsafe { thread.word().check(at, report) } {
             // It is new, or has been woken, and no CPU has it. One that has left its stack for good is only a record.
-            Waits::No if has_stack => {
+            // Or it's a child that its parent hasn't committed yet, and then nobody may queue it.
+            Waits::No
+                if has_stack
+                    && ((kernel.sched.is_started)(thread.seat()) || wrong!(UncommittedIsLost)) =>
+            {
                 report.about(format_args!("thread {}", thread.id().0));
                 Err(Finding("a thread could run, and nobody has queued it"))
             }
