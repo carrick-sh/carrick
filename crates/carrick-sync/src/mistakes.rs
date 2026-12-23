@@ -181,6 +181,12 @@ carrick_wire::mistakes! {
     // Locks.
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
+    /// Whoever finds a lock left to somebody else takes it.
+    NobodyHoldsBack => ["carrick-sync whoever_waits_goes_first"
+        says "somebody new has gone first"];
+    /// Whoever finds a lock held doesn't say that they wait.
+    NobodyAsks => ["carrick-sync whoever_waits_goes_first"
+        says "somebody new has gone first"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
