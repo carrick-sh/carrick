@@ -250,51 +250,64 @@ pub struct Place<T> {
     what: PhantomData<fn() -> T>,
 }
 impl<T: Record> Place<T> {
-    /// Nothing has been copied yet.
-    const NOWHERE: AccessError = AccessError::Fault { done: 0 };
-
-    pub fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<T, AccessError> {
-        let range = self.range.ok_or(Self::NOWHERE)?;
+    pub fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<T, NotCopied> {
+        let range = self.range.ok_or(NotCopied::Fault)?;
         let mut copy = || {
             let mut from = Transfer::new(&cx.space, range);
             received(|to| from.get(&mut cx.at, &cx.me, to))
         };
         if wrong!(ARecordIsFetchedTwice) {
-            copy().map(|_: T| ())?
+            drop(copy().map(|_: T| ()))
         }
         let done = copy();
-        Self::copied(cx, done)
+        done.map_err(|why| not_copied(cx, why))
     }
     /// The record, and where the changed one goes: back to the same place, which nobody can read any more.
     pub fn get_to_change<S: Sys>(
         self,
         cx: &mut Cx<'_, S>,
-    ) -> Result<(T, PlaceToPut<T>), AccessError> {
+    ) -> Result<(T, PlaceToPut<T>), NotCopied> {
         let Place { range, what } = self;
         let back = PlaceToPut(Place { range, what });
         Ok((self.get(cx)?, back))
     }
-    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
-        let range = self.range.ok_or(Self::NOWHERE)?;
+    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied> {
+        let range = self.range.ok_or(NotCopied::Fault)?;
         let mut to = Transfer::new(&cx.space, range);
         let done = sent(record, |from| to.put(&mut cx.at, &cx.me, from));
-        Self::copied(cx, done)
+        done.map_err(|why| not_copied(cx, why))
     }
-    /// A page of the program itself that has no memory ends it, even if the call forgets what this says.
-    fn copied<S: Sys, R>(
-        cx: &mut Cx<'_, S>,
-        done: Result<R, AccessError>,
-    ) -> Result<R, AccessError> {
-        if let Err(AccessError::NoMemory) = done {
-            cx.process().end(&mut cx.at, Kill::OutOfMemory)
+}
+/// Why a program's bytes weren't copied. Whoever has this needn't do anything more: if the program can't go on, it has
+/// been ended.
+///
+/// `not_copied` makes it. A bare [`Transfer`] says [`AccessError`], and that never becomes a call's answer by itself,
+/// because nobody would have ended the program then.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotCopied {
+    /// The program's mistake: EFAULT.
+    Fault,
+    /// It ends, or has been ended just now. There is no answer, because nobody will read it.
+    Dying,
+}
+/// For a copy to or from the running program itself, and not into a space that `execve` is still making: a page that has
+/// no memory ends the program, even if its call forgets what this says.
+pub(crate) fn not_copied<S: Sys>(cx: &mut Cx<'_, S>, why: AccessError) -> NotCopied {
+    match why {
+        AccessError::Fault { .. } => NotCopied::Fault,
+        AccessError::Killed(_) => NotCopied::Dying,
+        AccessError::NoMemory => {
+            if !wrong!(NobodyHearsOfNoMemory) {
+                cx.process().end(&mut cx.at, Kill::OutOfMemory)
+            }
+            NotCopied::Dying
         }
-        done
     }
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);
 impl<T: Record> PlaceToPut<T> {
-    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
+    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied> {
         self.0.put(cx, record)
     }
 }
@@ -366,6 +379,10 @@ impl Arg {
     /// Without any bytes the address still has to be in the user half, or just behind it.
     ///
     /// Bare: a count of bytes.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "here a number that a program passed becomes a range"
+    )]
     fn range(self, len: u64) -> Result<UserRange, Errno> {
         UserRange::new(self.0, index(len)).ok_or(Errno::EFAULT)
     }
@@ -771,6 +788,7 @@ mod a_place {
 
     /// A bad one is no error here. `carrick-ladder/tests/copies.rs` sees that it is one for whoever copies.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "what a place should be")]
     fn is_all_in_the_user_half() {
         const TOP: u64 = UserVa::END;
         let range = |place: Place<Rlimit>| place.range;

@@ -69,6 +69,10 @@ fn put_part<S: Sys>(
     part: &Part<'_>,
 ) -> Result<(), StartError> {
     map(space, at, me, part.pages)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "where a part goes comes from the program's file, and from no call"
+    )]
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
     put(&mut Transfer::new(space, to), at, me, part.bytes)?;
     let mut rights = part.rights;
@@ -103,6 +107,10 @@ where
     map(space, at, me, range)?;
     let sp = range.end().checked_sub(len as u64);
     let sp = sp.ok_or(StartError::NoMemory)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "we have just chosen where the first stack is"
+    )]
     let to = UserRange::new(sp, len).ok_or(StartError::NoMemory)?;
     let sp = UserVa::new(sp).ok_or(StartError::NoMemory)?;
     let mut to = Transfer::new(space, to);

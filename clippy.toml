@@ -32,6 +32,10 @@ disallowed-methods = [
     "core::ptr::NonNull::copy_to", "core::ptr::NonNull::copy_from",
     "core::ptr::copy_nonoverlapping", "const_ptr::copy_to_nonoverlapping", "mut_ptr::copy_to_nonoverlapping", "mut_ptr::copy_from_nonoverlapping",
     "core::ptr::NonNull::copy_to_nonoverlapping", "core::ptr::NonNull::copy_from_nonoverlapping",
+    # What a program passes is said once, in its call's declaration. Each place that needs one of these expects it, so an
+    # entry that found nothing would show there. `carrick-mem` itself doesn't know the second name, hence `allow-invalid`.
+    { path = "carrick_guest_linux::LinuxRegs::call", reason = "the door asks once: a second time would be a second look at each argument" },
+    { path = "carrick_mem::UserRange::new", reason = "say in the call's `arguments!` what the program passes: `args.rs` makes the range", allow-invalid = true },
     { path = "std::thread::sleep", reason = "a pause isn't an order of events: wait for the event itself" },
     { path = "std::env::set_current_dir", reason = "it belongs to the embedder's whole process" },
     { path = "std::env::set_var", reason = "it belongs to the embedder's whole process" },
