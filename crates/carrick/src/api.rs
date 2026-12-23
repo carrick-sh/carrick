@@ -395,16 +395,17 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
-    use carrick_bare::peer::Step;
+    use carrick_bare::peer::{COMMAND_LEN, Step, data};
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
 
+    const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
     const LIMIT: Duration = Duration::from_secs(20);
 
     fn builder() -> Builder {
         let kernel = carrick_bare::build_kernel("carrick-bare", "peer");
-        Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20)
+        Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
     }
     fn machine() -> Machine {
         builder().start(LIMIT).expect("a machine")
@@ -417,29 +418,37 @@ mod tests {
             ..LaunchSpec::new(carrick_bare::peer::PERSONALITY, Vec::new())
         }
     }
-    /// The kernel sends so many times as much as one request can, all with one doorbell.
+    /// The kernel sends so many times as much as one request can, all with one doorbell. It begins when the
+    /// next program is launched.
     fn flood(times: u32) -> LaunchSpec {
         #[repr(align(128))]
         struct Bytes([u8; 128]);
         let (stream, offer) = (StreamId(2), Offer(1));
         let (at, len) = (RAM_BASE, MOST_BYTES);
         let from = Span { at, len };
-        let all = [Request::Open { stream, offer }];
+        let into = Span {
+            at: data(RAM_BASE.0 + RAM),
+            len: COMMAND_LEN,
+        };
+        let all = [
+            Request::NextCommand { into },
+            Request::Open { stream, offer },
+        ];
         let all = (all.into_iter()).chain((0..times).map(|_| Request::Send { stream, from }));
         let mut steps = Vec::new();
+        let mut step = |what, n, bytes| steps.push(Step { what, n, bytes });
         for (request, n) in all.zip(10..) {
             let mut slot = Bytes([0; 128]);
             let place = Racy::of(&mut slot.0);
             place.view::<Slot>(0).expect("aligned").ask(&request);
-            for (what, bytes) in [(Step::WRITE, slot.0), (Step::PUSH, [0; 128])] {
-                steps.push(Step { what, n, bytes });
+            step(Step::WRITE, n, slot.0);
+            step(Step::PUSH, n, [0; 128]);
+            if let Request::NextCommand { .. } = request {
+                step(Step::RING, 0, [0; 128]);
+                step(Step::WAIT, 1, [0; 128]);
             }
         }
-        steps.push(Step {
-            what: Step::RING,
-            n: 0,
-            bytes: [0; 128],
-        });
+        step(Step::RING, 0, [0; 128]);
         LaunchSpec {
             payload: steps.iter().flat_map(bytes_of).copied().collect(),
             ..nothing()
@@ -512,6 +521,7 @@ mod tests {
             let machine = machine();
             let program = machine.run(flood(1)).expect("it was launched");
             let copying = lock(&program.output[0].kept);
+            let _next = machine.run(nothing()).expect("it was launched");
             while Arc::strong_count(&program.output[0]) == 1 {
                 thread::yield_now();
             }
@@ -528,6 +538,7 @@ mod tests {
             let machine = machine();
             let program = machine.run(flood(200)).expect("it was launched");
             let copying = lock(&program.output[0].kept);
+            let _next = machine.run(nothing()).expect("it was launched");
             while Arc::strong_count(&program.output[0]) == 1 {
                 thread::yield_now();
             }
