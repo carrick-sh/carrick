@@ -1,7 +1,7 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
 //! needs. Those of the toy are machine code, from `programs/`. Those of this file's own personality do most
 //! things in `load`, where a program has a thread, a process and an empty space.
-use carrick_arch::{Arch, CpuId, Frame, HaltCode, KernelStack, PAGE};
+use carrick_arch::{Arch, CpuId, Frame, KernelStack, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
 use carrick_cpu_arm64::note;
@@ -131,7 +131,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     OVER.store(true, Release);
 }
 /// No thread will ever run again, so every count is exact. Every row ends here, and wants all of it back.
-fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
+fn quiet(_: &mut AllIdle<'_, Machine>) {
     assert!(
         OVER.load(Acquire),
         "every thread sleeps, and the row isn't over"
@@ -146,7 +146,6 @@ fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);
-    Cpu::halt(HaltCode::DONE)
 }
 /// How many are out. While other CPUs are busy, that may have changed already.
 fn left(made: Count, gone: Count) -> u64 {

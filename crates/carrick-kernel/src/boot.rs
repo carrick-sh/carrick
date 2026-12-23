@@ -4,14 +4,16 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, Thread, ThreadId,
+    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, ThisCpu, Thread,
+    ThreadId,
     control::control,
+    job::Job,
     sched::{Desk, Real, RunQueue, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
-use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, stop, wrong};
+use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, wrong};
 use core::{
     ptr::NonNull,
     sync::atomic::{
@@ -24,15 +26,26 @@ use core::{
 pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), NoMemory>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
-/// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one. So
-/// this is the last thing that the machine does.
-pub type Quiet<S> = fn(&mut AllIdle<'_, S>) -> !;
+/// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
+/// that somebody waits for, and no reply. When it returns, every CPU halts with
+/// [`HaltCode::DONE`](carrick_arch::HaltCode::DONE).
+pub type Quiet<S> = fn(&mut AllIdle<'_, S>);
 
 /// What the CPU leaf calls on every CPU at once.
 pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<Real<A>>) -> ! {
-    run_with::<A>(record, cpu, kinds, control, |_| {
-        stop("every thread sleeps, and nothing is coming that could wake one")
-    })
+    run_with::<A>(record, cpu, kinds, control, all_is_over)
+}
+/// The control thread always has a request out, until it is told to stop the machine. So that has happened.
+fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
+    let kernel = idle.kernel();
+    #[expect(clippy::todo, reason = "1.3c: `Stop` while programs run")]
+    if kernel.processes.live() > 0 {
+        todo!("1.3c: `Stop` while programs run")
+    }
+    check(
+        kernel.requests.all_are_back(&mut idle.at()),
+        "SLOT: the machine is over, and not every slot is back",
+    );
 }
 
 /// [`run`], with another first thread than the control thread. For tests.
@@ -81,6 +94,8 @@ pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
     pub(crate) processes: Pool<Process<S>>,
     threads: Pool<Thread<S>>,
+    pub(crate) jobs: Pool<Job<S>>,
+    pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
@@ -100,6 +115,8 @@ impl<A: Arch> Kernel<Real<A>> {
             kinds: all,
             processes: Pool::new::<Real<A>>(),
             threads: Pool::new::<Real<A>>(),
+            jobs: Pool::new::<Real<A>>(),
+            requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(0)),
             seat: Seat::new,
             start: start::<A>,
