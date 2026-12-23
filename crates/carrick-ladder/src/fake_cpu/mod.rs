@@ -246,11 +246,15 @@ impl Machine {
     fn power(&self) -> MutexGuard<'_, Power> {
         self.power.lock().expect("a panic ends the process")
     }
-    fn now(&self) -> Ticks {
+    /// What time it is, if the [`Host`] has stopped the clock. Then no alarm rings.
+    fn stands(&self) -> Option<Ticks> {
         // Whoever sees the time sees nothing else by that.
         let stands = self.stands.load(Relaxed);
-        if stands != 0 {
-            return Ticks(stands);
+        (stands != 0).then_some(Ticks(stands))
+    }
+    fn now(&self) -> Ticks {
+        if let Some(stands) = self.stands() {
+            return stands;
         }
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
@@ -350,8 +354,7 @@ impl Machine {
     /// Every CPU rests, and only a host can change that. If the clock stands still, that goes for alarms too.
     fn waits_for_a_host(&self, power: &Power) -> bool {
         // The alarms come first, as in `look_around`.
-        let runs = self.stands.load(Relaxed) == 0;
-        let alarm = runs && self.cpus.iter().any(|one| one.alarm().is_some());
+        let alarm = self.stands().is_none() && self.cpus.iter().any(|one| one.alarm().is_some());
         let all_rest = if cfg!(miri) {
             self.all_asleep(power)
         } else {
@@ -438,8 +441,7 @@ impl Machine {
     fn tick(&self, one: &One) {
         let mut alarm = one.alarm();
         loop {
-            if self.stands.load(Relaxed) != 0 {
-                // The host rings.
+            if self.stands().is_some() {
                 return;
             }
             let now = self.now();
@@ -725,7 +727,8 @@ unsafe impl Arch for FakeCpu {
         machine().now()
     }
     /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
-    /// On arm64 that depends on when the interrupt comes, because it turns the timer off.
+    /// On arm64 that depends on when the interrupt comes, because it turns the timer off. If the clock stands still, it
+    /// hasn't come, and then the new alarm stays and the last one never rings.
     fn alarm(at: Option<Ticks>) {
         let cpu = if wrong!(OneAlarmForAll) {
             CpuId(0)
@@ -738,7 +741,8 @@ unsafe impl Arch for FakeCpu {
             return;
         }
         let pending = &one.head.pending;
-        if alarm.is_some_and(|old| old <= Self::now()) {
+        let was_due = alarm.is_some_and(|old| old <= Self::now());
+        if was_due && machine().stands().is_none() {
             pending.fetch_or(CpuHead::ALARM, Relaxed);
         }
         let rings = pending.load(Relaxed) & CpuHead::ALARM != 0 && !wrong!(ANewAlarmAlwaysStays);
