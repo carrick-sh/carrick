@@ -1039,9 +1039,18 @@ pub enum HostWriteError {
 /// Host mutations use [`write_host_bytes`], which authenticates physical
 /// ownership and advances code generations. Raw backing writes are only valid
 /// before publication or while no translations can exist.
+///
+/// # Panics
+///
+/// None of these may panic. A CPU calls them in the middle of a block as well,
+/// and there translated code is on the stack. No unwinder gets past that, so
+/// the whole process ends, whatever wanted to catch the panic.
 pub unsafe trait SoftMmuMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R;
+    /// A running CPU asks for the table in the middle of a block. If there is a lock around it, nobody may hold that
+    /// while waiting for a CPU, as [`PendingRetirement::wait`](crate::PendingRetirement::wait) does.
     fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R;
+    /// `f` may edit the table, but must not wait for its own edit. See [`Self::with_extents`].
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R;
     /// Whether `seat` belongs to this memory's invalidation domain. It is asked before every block, so whoever has
     /// a lock around the table answers with a [`SoftDomainHandle`] of its own.

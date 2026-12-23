@@ -916,6 +916,12 @@ impl PendingRetirement {
     /// ([`RetirementWaitError::SelfWait`]) instead of waiting on itself, and
     /// a `requester` from another inventory is refused with
     /// [`RetirementWaitError::ForeignRequester`].
+    ///
+    /// Don't hold the table's lock while you wait. A running CPU may need the
+    /// table before it gets to its next block, and then each waits for the
+    /// other until `relax` gives up. Take the lock for the edit, let go of it,
+    /// wait, and take it again for
+    /// [`ExtentTable::reclaim`](crate::ExtentTable::reclaim).
     pub fn wait<F, E>(
         self,
         requester: Option<SoftRequester<'_>>,

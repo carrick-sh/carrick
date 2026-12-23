@@ -189,6 +189,12 @@ impl Code {
     }
 
     /// These frames aren't the guest's any more, or belong to somebody else.
+    ///
+    /// The table has let go of them already, but a CPU may have found one just before, and open it only after this. That
+    /// does no harm. The frame is data now, so the CPU must make it code first. For that it goes out, and when it is
+    /// back it asks the table again, which knows nothing of the frame. And whoever finds it to be code after that has
+    /// asked the table later still, because making it code waits for every CPU that is in. All this holds only as long
+    /// as every CPU that plans a block asks the table, and does so again each time that it has been out.
     pub(crate) fn forget(&self, frames: core::ops::Range<u64>) {
         let mut any = false;
         for it in self.frames().range_mut(frames).map(|(_, it)| it) {
