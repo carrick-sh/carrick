@@ -330,3 +330,118 @@ fn an_aio_write() {
         }
     })
 }
+
+/// Says of one thread: is it pending there, and does it come once the thread wants it?
+fn look_for_it(thread: &str) {
+    let mut pending = std::mem::MaybeUninit::uninit();
+    // SAFETY: the first call fills it in.
+    let waits = unsafe {
+        libc::sigpending(pending.as_mut_ptr());
+        libc::sigismember(pending.as_ptr(), SIGNAL)
+    };
+    say(&format!("  {thread}: pending {waits}, before: {}", who()));
+    mask(libc::SIG_UNBLOCK, &[SIGNAL]);
+    a_moment();
+    say(&format!("  {thread}: open, and {}", who()));
+    mask(libc::SIG_BLOCK, &[SIGNAL]);
+}
+fn a_moment() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(300) {
+        thread::yield_now();
+    }
+}
+/// Everybody blocks it when it comes. This runs on the process's first thread.
+fn where_it_waits(what: &str, machine: bool, goes: bool) {
+    handle(SIGNAL, note());
+    KERNEL.len();
+    mask(libc::SIG_UNBLOCK, &[SIGNAL]);
+    let mut there = machine.then(self::machine);
+    mask(libc::SIG_BLOCK, &[SIGNAL]);
+    #[cfg(target_os = "macos")]
+    // SAFETY: it only looks.
+    say(&format!("{what}; on the first thread: {}", unsafe {
+        libc::pthread_main_np()
+    }));
+    #[cfg(not(target_os = "macos"))]
+    say(what);
+    let sends = move || {
+        // SAFETY: to this process, which handles it.
+        unsafe { libc::kill(libc::getpid(), SIGNAL) };
+        a_moment();
+        if goes {
+            drop(there.take());
+        }
+        look_for_it("the one that sent it");
+        drop(there);
+    };
+    let sends = thread::Builder::new().name("sends".into()).spawn(sends);
+    sends.unwrap().join().unwrap();
+    let later = || look_for_it("one that came later");
+    thread::Builder::new()
+        .name("later".into())
+        .spawn(later)
+        .unwrap()
+        .join()
+        .unwrap();
+    look_for_it("the first");
+}
+fn show_on_first(name: &str) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Some(mut child) = again_in("look", name) else {
+        return false;
+    };
+    // SAFETY: it only changes the mask.
+    unsafe { child.args(["--test-threads", "1"]).pre_exec(block_it) };
+    let output = child.stdin(std::process::Stdio::null()).output().unwrap();
+    println!("LOOK === {name}: {}", output.status);
+    print!("{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+#[test]
+fn where_it_waits_without_a_machine() {
+    if !show_on_first("where_it_waits_without_a_machine") {
+        where_it_waits("no machine", false, false);
+    }
+}
+#[test]
+fn where_it_waits_with_a_machine() {
+    if !show_on_first("where_it_waits_with_a_machine") {
+        where_it_waits("a machine", true, false);
+    }
+}
+#[test]
+fn where_it_waits_once_a_machine_has_gone() {
+    if !show_on_first("where_it_waits_once_a_machine_has_gone") {
+        where_it_waits("a machine that goes after the signal", true, true);
+    }
+}
+/// What a write alone does to a descriptor.
+#[test]
+fn flags_after_a_write() {
+    if show("flags_after_a_write") {
+        return;
+    }
+    here(|| {
+        // SAFETY: it only looks.
+        let flags = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let (_reader, to) = pipe().unwrap();
+        let null = File::options().write(true).open("/dev/null").unwrap();
+        for (name, fd) in [("a pipe", to.as_raw_fd()), ("/dev/null", null.as_raw_fd())] {
+            let before = flags(fd);
+            // SAFETY: a byte that is there.
+            let done = unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) };
+            say(&format!(
+                "{name}: before {before:#x}, wrote {done}, after {:#x}",
+                flags(fd)
+            ));
+        }
+        // SAFETY: it takes descriptor 2 a second time.
+        let other = unsafe { libc::dup(2) };
+        say(&format!(
+            "2 is {:#x}, and a copy of it {:#x}",
+            flags(2),
+            flags(other)
+        ));
+    })
+}
