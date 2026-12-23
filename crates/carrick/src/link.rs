@@ -167,8 +167,13 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
-            Request::Send { stream, from } => {
-                match (wire.bytes(from)).and_then(|from| board.send(stream, from)) {
+            Request::Send {
+                stream,
+                ring,
+                first,
+            } => {
+                let from = wire.waiting(slot, ring, first);
+                match from.and_then(|from| board.send(stream, from)) {
                     Ok(Sent::Here(done, _sending)) => {
                         reply.send(done);
                         return Ok(());
@@ -290,6 +295,18 @@ impl Wire {
                 let Span { at, len } = span;
                 Err(format!("names {len} bytes at {:#x}, outside RAM", at.0))
             }
+        }
+    }
+    /// What a `Send` has for us now. No correct kernel sends one before there is something.
+    fn waiting(&self, slot: SlotId, ring: Span, first: u64) -> Result<GuestBuf, String> {
+        self.bytes(ring)?;
+        match self.slot(slot).waiting(ring, first) {
+            Ok(Span { len: 0, .. }) => Err("sends no bytes at all".into()),
+            Ok(piece) => self.bytes(piece),
+            Err(BadSlot) => Err(format!(
+                "has less than nothing in a ring of {} bytes, or more than fits",
+                ring.len
+            )),
         }
     }
     /// Nobody runs code from the slots or the rings, so [`GuestRam::wrote`] needn't hear of these writes.

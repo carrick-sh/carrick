@@ -106,7 +106,14 @@ impl<S: Sys> Stream<S> {
             me.word().alive().map_err(Ended::Killed)?
         }
         let n = before - from.left();
-        out.with(at, |out, _| out.wrote(n));
+        let Channel { requests, id, .. } = &*self.channel;
+        out.with(at, |out, _| {
+            out.wrote(n);
+            // In here, so whoever hears that the host has taken these knows of them.
+            if out.slot.is_some() || !wrong!(WritesInSilence) {
+                requests.wrote(*id, out.written)
+            }
+        });
         match copied {
             // Whoever asks for the rest hears of it.
             Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
@@ -229,10 +236,8 @@ pub(crate) struct Outgoing<S: Sys> {
     buffer: Buffer<S>,
     /// How many bytes were ever written.
     written: u64,
-    /// How many of them the host has, or never will.
+    /// How many of them the host has, or never will. While it has a `Send`, it may have taken more.
     taken: u64,
-    /// How many the request asks it to take that is out.
-    asked: u32,
     /// Somebody copies into what is free.
     copying: bool,
     /// No program has the stream any more.
@@ -262,7 +267,6 @@ impl<S: Sys> Outgoing<S> {
             buffer,
             written: 0,
             taken: 0,
-            asked: 0,
             copying: false,
             hung_up: false,
             over: false,
@@ -280,20 +284,20 @@ impl<S: Sys> Outgoing<S> {
     fn queued(&self) -> u64 {
         self.written - self.taken
     }
-    /// How many bytes the ring holds.
-    fn size(&self) -> u64 {
-        if wrong!(ARingLongerThanItsBuffer) {
-            return (PAGE as u64) << FRAMES;
-        }
-        self.buffer.bytes() as u64
-    }
-    /// Up to `len` bytes that lie in one piece, beginning with number `from`.
-    fn piece(&self, from: u64, len: u64) -> Span {
-        let start = from % self.size();
+    fn ring(&self) -> Span {
+        let len = if wrong!(ARingLongerThanItsBuffer) {
+            PAGE << FRAMES
+        } else {
+            self.buffer.bytes()
+        };
         Span {
-            at: Gpa(self.buffer.start().0 + start),
-            len: low_half(len.min(self.size() - start)),
+            at: Gpa(self.buffer.start().0),
+            len: low_half(len as u64),
         }
+    }
+    /// How many bytes the ring has room for.
+    fn free(&self) -> u64 {
+        u64::from(self.ring().len) - self.queued()
     }
     fn error(&self) -> Option<HostError> {
         match self.host {
@@ -315,7 +319,7 @@ impl<S: Sys> Outgoing<S> {
     }
     fn sent(&mut self, slot: OwnedSlot, reply: Reply) {
         check(
-            reply.count <= self.asked.into(),
+            reply.count <= self.queued(),
             "SLOT: the host took more bytes than there were",
         );
         check(
@@ -324,7 +328,7 @@ impl<S: Sys> Outgoing<S> {
         );
         self.slot = Some(slot);
         self.taken += if wrong!(TakenNotCounted) {
-            self.asked.into()
+            self.queued()
         } else {
             reply.count
         };
@@ -361,7 +365,8 @@ pub(crate) enum OutGot {
     Room(Span),
     /// The host takes no more.
     Broken(HostError),
-    ToSend(OwnedSlot, Span),
+    /// The ring, and the first byte that the host hasn't taken.
+    ToSend(OwnedSlot, Span, u64),
     /// No program has the stream, and every byte has gone. The slot is for telling the host, if it knows
     /// the stream at all.
     Over(Option<OwnedSlot>),
@@ -375,7 +380,7 @@ impl<S: Sys> State for Outgoing<S> {
         let answered = self.host != HostEnd::Asked;
         match want {
             // Once the host takes no more, nothing is queued.
-            OutWant::Room => !self.copying && self.queued() < self.size(),
+            OutWant::Room => !self.copying && self.free() > 0,
             OutWant::ToSend => {
                 // The host takes them too quickly to show that mistake, so they are held back.
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
@@ -393,7 +398,7 @@ impl<S: Sys> State for Outgoing<S> {
                 Some(why) => OutGot::Broken(why),
                 None => {
                     self.copying = !wrong!(NoTurnForWriters);
-                    OutGot::Room(self.piece(self.written, self.size() - self.queued()))
+                    OutGot::Room(self.ring().piece(self.written, self.free()))
                 }
             },
             OutWant::ToSend
@@ -404,9 +409,8 @@ impl<S: Sys> State for Outgoing<S> {
                 } else {
                     self.taken
                 };
-                let bytes = self.piece(from, self.queued());
-                self.asked = bytes.len;
-                OutGot::ToSend(must(self.slot.take(), "`ready` said so"), bytes)
+                let slot = must(self.slot.take(), "`ready` said so");
+                OutGot::ToSend(slot, self.ring(), from)
             }
             OutWant::ToSend => {
                 self.over = true;
@@ -422,8 +426,13 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
         let stream = this.id;
         match got {
-            OutGot::ToSend(slot, from) => {
-                Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
+            OutGot::ToSend(slot, ring, first) => {
+                let send = Request::Send {
+                    stream,
+                    ring,
+                    first,
+                };
+                Channel::start(this, at, Half::Send, slot, send);
                 if !wrong!(StreamSendsOnce) {
                     Channel::wait_to_send(this, at)
                 }

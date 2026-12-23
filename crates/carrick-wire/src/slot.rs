@@ -82,9 +82,16 @@ pub enum Request {
     /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
     /// the end of the stream.
     Recv { stream: StreamId, into: Span },
-    /// `count` is how many bytes the host took. Fewer than all without an error is no end: whoever takes them had no
-    /// more room just then, and the kernel sends the rest again.
-    Send { stream: StreamId, from: Span },
+    /// The stream's bytes from number `first` on lie in this ring, as far as [`Slot::waiting`] says. That may be more
+    /// each time that the host looks, until it answers.
+    ///
+    /// `count` is how many bytes the host took in all. Fewer than there are without an error is no end: whoever takes
+    /// them had no more room just then, and the kernel sends the rest again.
+    Send {
+        stream: StreamId,
+        ring: Span,
+        first: u64,
+    },
     /// Answered when the embedder wants something. The buffer gets a [`Command`](crate::Command) and its
     /// payload, and `count` is the length of both.
     NextCommand { into: Span },
@@ -129,7 +136,11 @@ impl Request {
             }
             Request::Close { stream } => Words::new(CLOSE, stream, [0; 4], None),
             Request::Recv { stream, into } => Words::new(RECV, stream, [0; 4], Some(into)),
-            Request::Send { stream, from } => Words::new(SEND, stream, [0; 4], Some(from)),
+            Request::Send {
+                stream,
+                ring,
+                first,
+            } => Words::new(SEND, stream, [first, 0, 0, 0], Some(ring)),
             Request::NextCommand { into } => Words::new(NEXT_COMMAND, nobody, [0; 4], Some(into)),
             Request::Report { job, news } => {
                 let [kind, why, code] = news.words();
@@ -167,7 +178,8 @@ impl Request {
             },
             SEND => Request::Send {
                 stream,
-                from: span?,
+                ring: span?,
+                first,
             },
             NEXT_COMMAND => Request::NextCommand { into: span? },
             REPORT => Request::Report {

@@ -117,10 +117,7 @@ fn inherited_output_goes_where_ours_goes() {
         here(|| {
             let all = script().put(0, b"to one").put(6, b"to the other");
             let all = all.loaded(1).open(2, 1).open(3, 2);
-            let second = Request::Send {
-                stream: StreamId(3),
-                from: span(6, 12),
-            };
+            let second = send_all(3, span(6, 12));
             let all = all.call(send(2, 6), 6, None).call(second, 12, None);
             let machine = machine();
             let all = inherits(all.close(2).close(3).ended(1));
