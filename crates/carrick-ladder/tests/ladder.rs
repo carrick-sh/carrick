@@ -4,15 +4,25 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Machine, System};
+use carrick::{Counts, Machine, Output, Running, System};
+use carrick_arch::PAGE;
 use carrick_bare::build_kernel;
+use carrick_elf::{FileHeader, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, LINUX, Spec},
-    run::{launch, on_carrick, on_linux},
+    run::{launch, launch_file, on_carrick, on_linux},
 };
-use carrick_wire::{Count, How};
-use std::{sync::LazyLock, time::Duration};
+use carrick_wire::{Count, Cursor, End, How, bytes_of};
+use std::{
+    env,
+    sync::{
+        Barrier, LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// It checks its own laws, and has the toy beside Linux.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
@@ -136,13 +146,26 @@ fn left(counts: &Counts) -> [u64; 3] {
     ]
     .map(|(out, back)| count(counts, out) - count(counts, back))
 }
+fn start(machine: &Machine, program: &str, args: &[&str]) -> Running {
+    let spec = programs::all().find(|spec| spec.name == program);
+    let running = machine.run(launch(spec.expect("one of ours"), args));
+    running.expect("a launch")
+}
+fn ends_well(running: Running) -> Output {
+    let output = running.wait_with_output().expect("it runs");
+    assert_eq!(output.end.how, How::Exited, "{output:?}");
+    output
+}
+fn says_hello(machine: &Machine) {
+    let output = ends_well(start(machine, "hello", &[]));
+    assert_eq!(output.stdout.bytes, b"hello from carrick\n");
+    assert_eq!(output.stderr.bytes, b"hello stderr\n");
+    assert_eq!(output.end.code, 7);
+}
 /// A machine's whole life with this one program in it, which ends well.
 fn life(cpus: u32, program: &str, args: &[&str]) -> Counts {
     let machine = machine(cpus);
-    let spec = programs::all().find(|spec| spec.name == program);
-    let running = machine.run(launch(spec.expect("one of ours"), args));
-    let output = running.expect("a launch").wait_with_output();
-    assert_eq!(output.expect("it runs").end.how, How::Exited);
+    ends_well(start(&machine, program, args));
     stop(machine)
 }
 
@@ -221,4 +244,189 @@ fn a_write_to_an_idle_stream_is_one_trip() {
             assert_eq!(life(writes), one.map(|n| n + more), "{writes}");
         }
     })
+}
+
+/// Two kinds of program in one kernel. The toy waits for a token that nobody hands it, all the time.
+#[test]
+fn the_toy_beside_hello() {
+    alone(|| {
+        let machine = machine(2);
+        let toy = start(&machine, "toy_token", &[]);
+        toy.loaded().expect("it is there");
+        (0..100).for_each(|_| says_hello(&machine));
+        // And now somebody does.
+        let other = start(&machine, "toy_token", &[]);
+        for toy in [toy, other] {
+            assert_eq!(ends_well(toy).end.code, 0)
+        }
+        assert_eq!(left(&stop(machine)), [0; 3]);
+    })
+}
+/// The two hand it on a million times, so each has to wait for the other. Linux's programs come and go meanwhile.
+#[test]
+fn a_token_between_two_cpus() {
+    alone(|| {
+        let machine = machine(2);
+        let toys = [(); 2].map(|()| start(&machine, "toy_token", &[]));
+        toys.iter()
+            .for_each(|toy| toy.loaded().expect("it is there"));
+        let over = &AtomicBool::new(false);
+        let beside = thread::scope(|all| {
+            let hellos = all.spawn(|| {
+                let mut hellos = 0;
+                while !over.load(Relaxed) {
+                    says_hello(&machine);
+                    hellos += 1
+                }
+                hellos
+            });
+            let ends = toys.map(|toy| toy.wait_with_output().expect("it runs").end);
+            over.store(true, Relaxed);
+            let exited = |end: End| (end.how, end.code) == (How::Exited, 0);
+            assert!(ends.into_iter().all(exited), "{ends:?}");
+            hellos.join().expect("each says hello")
+        });
+        let counts = stop(machine);
+        eprintln!("{beside} programs beside a million passes: {counts:?}");
+        assert!(beside > 10, "only {beside} programs were beside them");
+        let wakes = count(&counts, Count::Wake);
+        assert!(wakes > 100, "one CPU did nearly all of it: {wakes} wakes");
+        assert_eq!(left(&counts), [0; 3]);
+    })
+}
+/// They share this process, and nothing else. A Mac lets each process have only one.
+#[test]
+#[cfg(target_os = "linux")]
+fn two_machines_at_once() {
+    alone(|| {
+        let machines = [2, 1].map(machine);
+        let both = &Barrier::new(2);
+        let counts = thread::scope(|all| {
+            let one = |(machine, times): (Machine, u64)| {
+                all.spawn(move || {
+                    for n in 0..times {
+                        // While both still have some to run, they start each at the same time.
+                        if n < 100 {
+                            both.wait();
+                        }
+                        says_hello(&machine)
+                    }
+                    stop(machine)
+                })
+            };
+            let [a, b] = machines;
+            [(a, 100), (b, 150)]
+                .map(one)
+                .map(|one| one.join().expect("its programs run"))
+        });
+        // Eight for each program and one to ask for it, and the last asks for another.
+        let requests = counts.map(|counts| count(&counts, Count::Request));
+        assert_eq!(requests, [100, 150].map(|programs| 9 * programs + 1));
+    })
+}
+
+/// Whatever a program puts into its registers, it hears an answer, and only it. The kernel checks its own laws
+/// here, and would stop.
+#[test]
+fn nothing_a_program_passes_stops_the_kernel() {
+    /// Set it to the seed that a failed run has printed.
+    const AGAIN: &str = "CARRICK_SEED";
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).expect("later");
+    let again = env::var(AGAIN).map(|seed| seed.parse().expect("a number"));
+    let seed = again.unwrap_or_else(|_| now().as_nanos() as u64);
+    eprintln!("{AGAIN}={seed}");
+    alone(move || {
+        let mut chance = Chance(seed);
+        let machine = machine(2);
+        for _ in 0..100 {
+            let calls: Vec<String> = (0..100).map(|_| chance.call()).collect();
+            let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+            let output = ends_well(start(&machine, "asks", &calls));
+            assert_eq!(output.end.code, 0, "{calls:?}");
+        }
+        says_hello(&machine);
+        assert_eq!(left(&stop(machine)), [0; 3]);
+    })
+}
+/// SplitMix64, by Sebastiano Vigna, who gave it to everybody (CC0).
+struct Chance(u64);
+impl Chance {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ z >> 31
+    }
+    fn one<const N: usize>(&mut self, of: [u64; N]) -> u64 {
+        of[(self.next() % N as u64) as usize]
+    }
+    /// Mostly close to where something begins or ends, because that is where mistakes are.
+    fn number(&mut self) -> u64 {
+        let bit = 1 << self.one([0, 11, 12, 16, 22, 23, 31, 32, 46, 47, 48, 55, 63]);
+        let near = self.one([0, 0x40_0000, 0x40_2000, bit, bit, bit.wrapping_neg()]);
+        let off = self.next() % 0x3000;
+        let any = self.next();
+        self.one([near, near.wrapping_add(off), near.wrapping_sub(off), any])
+    }
+    /// Any call but the one that ends the program, and `write` more often than all others.
+    fn call(&mut self) -> String {
+        const WRITE: u64 = if cfg!(target_arch = "x86_64") { 1 } else { 64 };
+        const EXIT_GROUP: u64 = if cfg!(target_arch = "x86_64") {
+            231
+        } else {
+            94
+        };
+        let (high, small, any) = (self.next() << 32, self.next() % 500, self.next());
+        let call = self.one([WRITE, WRITE, WRITE, WRITE | high, small, any]);
+        if call as u32 as u64 == EXIT_GROUP {
+            return self.call();
+        }
+        let (odd, small) = (self.number(), self.next() % 4);
+        let fd = self.one([1, 2, small, 1 | high, odd]);
+        format!(
+            "call:{call:x},{fd:x},{:x},{:x}",
+            self.number(),
+            self.number()
+        )
+    }
+}
+
+/// Memory that nobody has used before is there as soon as somebody touches it, and no CPU leaves the guest for that.
+#[test]
+fn first_touch_makes_no_exit() {
+    alone(|| {
+        let program = programs::ASKS;
+        let host = programs::TargetArch::host().expect("one of our two CPUs");
+        let mut large = programs::committed_bytes(&program, host).expect("its file");
+        let more = 100 << 20;
+        grow(&mut large, more);
+        let life = |launch| {
+            let machine = with_memory(1, 256 << 20);
+            let running = machine.run(launch).expect("a launch");
+            assert_eq!(ends_well(running).end.code, 0);
+            stop(machine)
+        };
+        let small = life(launch(&program, &[]));
+        let large = life(launch_file(large, "asks", &[]));
+        let frames = [&large, &small].map(|counts| count(counts, Count::FrameOut));
+        // The memory. And for each 2 MiB of it a page table, and a page for what the kernel knows of its pages.
+        let more = more / PAGE as u64;
+        assert_eq!(frames[0] - frames[1], more + 2 * (more / 512));
+        assert_eq!(
+            (large.doorbells, large.stops),
+            (small.doorbells, small.stops)
+        );
+    })
+}
+/// The program's last part gets so much more memory than its file has for it.
+fn grow(file: &mut [u8], more: u64) {
+    let header: FileHeader = Cursor::new(file).take().expect("a header");
+    let parts = 0..usize::from(header.segment_count);
+    let mut parts = parts.map(|n| header.segments.0 as usize + n * size_of::<Segment>());
+    let read = |at: usize| Cursor::new(&file[at..]).take::<Segment>().expect("a part");
+    let last = parts.rfind(|at| read(*at).kind == SegmentKind::LOAD);
+    let last = last.expect("a program has a part to load");
+    let mut part = read(last);
+    part.memory_len += more;
+    file[last..][..size_of::<Segment>()].copy_from_slice(bytes_of(&part));
 }

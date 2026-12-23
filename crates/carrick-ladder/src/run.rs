@@ -1,7 +1,8 @@
-//! One of the ladder's Linux programs, on carrick and on real Linux. [`native`](crate::native) compares the two.
+//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
 use crate::{
     native::{self, NativeRecord, RecordStatus, RunDigest},
-    programs::{Spec, TargetArch, committed_bytes},
+    programs::{ProgramKind, Spec, TargetArch, committed_bytes},
+    toy::TOY,
 };
 use carrick::{Error, LaunchSpec, Machine, Stdio};
 use carrick_linux::Program;
@@ -17,19 +18,29 @@ fn host() -> TargetArch {
 fn file(spec: &Spec) -> Vec<u8> {
     committed_bytes(spec, host()).expect("its file is committed")
 }
-/// With these arguments behind its name, and all of its output kept.
+/// With these arguments behind its name, and all of its output kept. The toy's programs have no arguments.
 pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
-    let args = [spec.name].into_iter().chain(args.iter().copied());
+    let file = file(spec);
+    match spec.kind {
+        ProgramKind::Linux => launch_file(file, spec.name, args),
+        ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
+    }
+}
+/// The same for a Linux program that isn't on any list.
+pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
+    let args = [name].into_iter().chain(args.iter().copied());
     let args = args.map(|arg| CString::new(arg).expect("no zeros"));
+    with_output(LaunchSpec::from(Program {
+        file,
+        args: args.collect(),
+        env: Vec::new(),
+    }))
+}
+fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,
-        ..Program {
-            file: file(spec),
-            args: args.collect(),
-            env: Vec::new(),
-        }
-        .into()
+        ..launch
     }
 }
 /// What it did on carrick.
