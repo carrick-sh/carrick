@@ -175,6 +175,24 @@ impl<S: Sys> Stream<S> {
             OutGot::Turn | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
         }
     }
+    /// What a write would find now. It waits for nothing, and a moment later it may be otherwise.
+    pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Look {
+        self.channel.out.with(at, |out, _| {
+            let enough = if wrong!(AByteLooksLikeRoom) {
+                1
+            } else {
+                WHOLE as u64
+            };
+            Look {
+                room: out.free() >= enough,
+                broken: out.error().is_some() && !wrong!(LooksUnbroken),
+            }
+        })
+    }
+    /// No other stream has this number as long as this one is open. A later one may get it.
+    pub fn id(&self) -> StreamId {
+        self.channel.id
+    }
     /// Waits for bytes. 0 is the end of the stream.
     ///
     /// Bare: a count of bytes.
@@ -190,6 +208,15 @@ impl<S: Sys> Stream<S> {
     }
 }
 const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
+
+/// What [`Stream::look`] finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// [`WHOLE`] bytes would go in at once. For fewer there may be room even if this is false.
+    pub room: bool,
+    /// The host takes no more, so every write fails. What was queued is gone, and there is room.
+    pub broken: bool,
+}
 
 /// Why a stream call moved nothing.
 #[derive(Debug)]
@@ -288,7 +315,8 @@ impl<S: Sys> Channel<S> {
 /// wrote a million short lines slept about 20 times as often (#4570).
 const FRAMES: u8 = 4;
 /// Bytes of one write that lie side by side in the stream, whoever else writes. Linux promises that for as many into a
-/// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room.
+/// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room when
+/// it is empty. And from so much on, a pipe is writable for poll(2).
 pub const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.

@@ -1,7 +1,10 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw};
+use carrick_bare::{
+    End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw,
+    switch_cost::{self, SwitchCost},
+};
 use carrick_hvf::Hvf;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
@@ -291,5 +294,15 @@ fn flush_waits_for_readers() {
             end.out[2] > 0,
             "no copy was in the middle of a page as it went, on {cpus} CPUs"
         );
+    }
+}
+
+/// Only a machine that does nothing else gives numbers that mean something. Here it
+/// just has to run. `CARRICK_SWITCH_ROUNDS=1000` with `--nocapture` measures.
+#[test]
+fn what_a_switch_costs() {
+    let end = run("what_a_switch_costs", 1, switch_cost::rounds());
+    for cost in SwitchCost::all(&end) {
+        println!("what_a_switch_costs: {cost}");
     }
 }

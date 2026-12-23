@@ -28,6 +28,8 @@ mod support;
 #[cfg(target_os = "none")]
 mod switch;
 #[cfg(target_os = "none")]
+mod switch_cost;
+#[cfg(target_os = "none")]
 mod x86_probes;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -120,6 +122,7 @@ const TESTS: &[Test] = &[
         "a_program_cant_read_the_tables_places",
         x86_probes::tables_places,
     ),
+    ("what_a_switch_costs", switch_cost::measure),
 ];
 
 #[cfg(target_os = "none")]
