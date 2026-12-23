@@ -942,10 +942,12 @@ impl Crowd {
 #[test]
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
+    // Miri takes long to go through it all.
+    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
             // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
-            host: in_pieces::<{ 64 << 20 }>(4),
+            host: in_pieces::<RAM>(4),
             dice: Dice(4544),
             jobs: Vec::new(),
             open: BTreeMap::new(),
