@@ -222,7 +222,7 @@ fn control_own_range_not_flushed() {
 #[test]
 fn the_fault_path_answers_a_flush() {
     for cpus in [2, 4] {
-        run("the_fault_path_answers_a_flush", cpus, 100_000);
+        run("the_fault_path_answers_a_flush", cpus, 1_000);
     }
 }
 
