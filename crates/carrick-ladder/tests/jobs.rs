@@ -1098,7 +1098,7 @@ impl Crowd {
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
     // Miri takes long to go through it all.
-    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
+    const RAM: usize = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
             // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
@@ -1141,7 +1141,7 @@ fn kills_at_any_time() {
 struct Hoarder<S: Sys>(Toy<S>);
 const HOARDER: PersonalityName = PersonalityName::of(b"hoarder");
 /// Enough for the kernel, and not much for the hoarder to take each time.
-const LITTLE: u64 = 16 << 20;
+const LITTLE: u64 = 18 << 20;
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,

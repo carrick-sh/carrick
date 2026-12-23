@@ -9,11 +9,11 @@ use carrick_cpu_x86::Regs;
 use carrick_guest_linux::{Arg, Base, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{Answer, Call, Feature, SegmentBase, X86_64};
-use carrick_mem::{Array, NoMemory, Sys};
+use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    BootRecord, Command, Count, End, HostError, How, JobId, News, Offer, PersonalityName, Reply,
-    Request, StreamId, Verb, bytes_of,
+    BootRecord, Command, Count, End, HostError, How, JobId, MOST_BYTES, News, Offer,
+    PersonalityName, Reply, Request, StreamId, Verb, bytes_of, index,
 };
 use std::{collections::BTreeMap, ffi::CStr, mem};
 
@@ -104,8 +104,8 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
 }
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
 /// which is a power of two, because nobody ever gets the next `RUN` of them. So a stream has as many pages. The only
-/// longer run is where the list of all frames was: 64 KiB, and as much for each 32 MiB of RAM beyond the first. The
-/// control thread needs 64 KiB in one piece, before it asks for a command.
+/// longer run is where the list of all frames was: 1 MiB. The control thread needs all of that in one piece, before it
+/// asks for a command.
 pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
     type S = Real<FakeCpu>;
     fn all_in_pieces<const RAM: usize, const RUN: usize>(
@@ -114,7 +114,7 @@ pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
     ) -> Result<(), NoMemory> {
         let frames = &S::memory().frames;
         let mut all = Array::<_, S>::new();
-        all.reserve(at, (RAM / PAGE).max(8192))?;
+        all.reserve(at, index(MOST_BYTES.into()) / size_of::<Counted<S>>())?;
         while let Ok(frame) = frames.take(at) {
             all.push(frame).ok().expect("no more than there are")
         }
