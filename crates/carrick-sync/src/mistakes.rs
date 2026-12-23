@@ -113,6 +113,10 @@ carrick_wire::mistakes! {
             says "I13: the alert came without its news",
         "carrick-sync model::threads::many::refused_any_alert_carries"
             says "I13: the alert came without its news"];
+    /// A clock says that there is an earlier time only if nobody waited there before.
+    OnlyTheFirstTimeTells => [
+        "carrick-sync model::objects::many::clock_says_that_there_is_an_earlier_time"
+            says "which times are earlier than all others"];
     /// `Timers::tick` lets the clock move backwards.
     ClockGoesBack => ["carrick-sync model::objects::many::clock_never_goes_back"
         says "the clock went backwards"];

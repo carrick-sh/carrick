@@ -195,7 +195,7 @@ impl<S: Sys> Space<S> {
         unsafe { S::A::cpu().set_space(null()) }
     }
     /// Is it the one that this CPU's user addresses mean?
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         S::A::cpu().space() == (&raw const *self).cast()
     }
     pub(crate) fn root(&self) -> &<S::A as Arch>::Root {
