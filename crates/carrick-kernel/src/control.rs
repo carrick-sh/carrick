@@ -5,7 +5,7 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    Kernel, Launch, OutWant, Process, Requests, Stream,
+    Kernel, Launch, OutWant, Process, Stream,
     job::{Job, Stdio, report},
 };
 use carrick_arch::PAGE;
@@ -159,7 +159,7 @@ fn try_to_launch<S: Sys>(
     stdio: &mut Stdio<S>,
 ) -> Result<Ref<Process<S>>, StartError> {
     let payload = payload?;
-    open(at, kernel.requests, command.stdio, stdio)?;
+    open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
         personality: command.personality,
         payload,
@@ -170,7 +170,7 @@ fn try_to_launch<S: Sys>(
 /// The same offer twice is one stream, so what goes to both keeps its order.
 fn open<S: Sys>(
     at: &mut At<'_, Top>,
-    requests: &'static Requests<S>,
+    kernel: &'static Kernel<S>,
     offers: [Offer; 3],
     stdio: &mut Stdio<S>,
 ) -> Result<(), NoMemory> {
@@ -183,7 +183,7 @@ fn open<S: Sys>(
         let same = same.filter(|_| !wrong!(SameOfferOpensTwice));
         let stream = match same {
             Some(stream) => stream,
-            None => Stream::open(at, requests, offer)?,
+            None => Stream::open(at, kernel, offer)?,
         };
         if let Some(place) = stdio.get_mut(n) {
             *place = Some(stream)

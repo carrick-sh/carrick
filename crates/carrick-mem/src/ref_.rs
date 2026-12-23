@@ -10,14 +10,14 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, Drain, Errand, Keep, LayoutL, Locked, MaySleep};
-use carrick_wire::{Count, check, must, order, stop, wrong};
+use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
     cell::Cell,
     marker::PhantomData,
     mem::{self, ManuallyDrop, offset_of},
     ops::Deref,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::atomic::{
         AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
@@ -88,7 +88,6 @@ impl<T: Pooled> Ref<T> {
             unsafe { live.join(&mut at.lend(), piece.cast()) }
         }
         pool.live.fetch_add(1, Relaxed);
-        (pool.count)(Count::ObjectMade);
         Ok(Ref(place))
     }
 }
@@ -109,7 +108,6 @@ unsafe fn end<T: Pooled>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         inner.as_mut().value.last(at);
         inner.drop_in_place();
         pool.live.fetch_sub(1, Relaxed);
-        (pool.count)(Count::ObjectEnded);
         (pool.give)(at, piece, pool.size)
     }
 }
@@ -199,7 +197,6 @@ struct Common {
     give: unsafe fn(&mut At<'_, Drain>, NonNull<u8>, Size),
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
     bury: unsafe fn(NonNull<Errand>),
-    count: fn(Count),
     live: AtomicUsize,
 }
 impl Common {
@@ -227,7 +224,6 @@ impl Common {
                 // use, and it stays until its errand has run.
                 unsafe { S::drain_list(|list| list.push(errand)) }
             },
-            count: S::count,
             live: AtomicUsize::new(0),
         }
     }
@@ -288,8 +284,15 @@ impl<T: Pooled> Pool<T> {
     /// ended yet.
     pub fn after(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
         let list = must(self.common.list, "this pool doesn't know who is live");
-        // SAFETY: each object here has its links in front, and `last` keeps its own.
-        let last = last.map(|last| unsafe { last.0.cast::<Links>().sub(1) });
+        let last = last.map(|last| {
+            let ours = ptr::eq(last.inner().pool, &raw const self.common);
+            check(
+                ours || wrong!(WalkFollowsAStranger),
+                "a walk goes on after an object of another pool",
+            );
+            // SAFETY: each object of this pool has its links in front, and `last` keeps its own.
+            unsafe { last.0.cast::<Links>().sub(1) }
+        });
         let live = |links: NonNull<Links>| {
             // SAFETY: the object behind these links. It can't end while it is in the list, whose lock is held.
             let count = unsafe { &(*links.add(1).cast::<Inner<T>>().as_ptr()).count };

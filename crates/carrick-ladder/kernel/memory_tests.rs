@@ -30,6 +30,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "neighbouring_frames_or_no_memory" => neighbouring_frames_or_no_memory(cx),
         "the_last_ref_ends_at_a_drain_point" => the_last_ref_ends_at_a_drain_point(cx),
         "a_pool_knows_who_is_live" => a_pool_knows_who_is_live(cx),
+        "control_a_walk_after_a_stranger" => control_a_walk_after_a_stranger(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
         _ => return false,
@@ -540,7 +541,7 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
         cx.meet();
     }
     cx.meet();
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
     if cx.cpu.0 == 0 {
         let before = free_frames(cx);
         for _ in 0..200 {
@@ -618,6 +619,19 @@ fn a_pool_knows_who_is_live(cx: &mut Cx) {
         assert_eq!(pool.live(), 0);
     }
     cx.shared.out[0].fetch_add(others, Relaxed);
+}
+/// An object of one pool isn't in the other's list.
+fn control_a_walk_after_a_stranger(cx: &mut Cx) {
+    let pools = [keep_a_list(cx), keep_a_list(cx)];
+    let [_in_ours, stranger] = pools.map(|pool| {
+        let new = Mine {
+            cpu: cx.cpu.0,
+            n: 0,
+        };
+        Ref::new(&mut cx.at, pool, new).expect("room for one")
+    });
+    let next = pools[0].after(&mut cx.at.lend(), Some(&stranger));
+    panic!("it went on from there, to somebody: {}", next.is_some())
 }
 /// Checks that all of `mine` are found, in the order in which they were made. Says how many more there are.
 fn change_and_look(cx: &mut Cx, pool: Kept, mine: &mut [Option<Ref<Mine>>; 6], n: u32) -> u64 {
@@ -807,5 +821,5 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         0,
         "a table stayed behind"
     );
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
 }

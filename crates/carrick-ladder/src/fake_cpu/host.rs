@@ -7,7 +7,7 @@
 //! It remembers what the kernel has asked for, and a request that breaks a rule of the protocol ends the test.
 use super::{FakeCpu, Machine, Power, Setup, book::Book, here, machine, threads};
 use carrick_arch::*;
-use carrick_machine::counts;
+use carrick_machine::{counts, crashes};
 use carrick_wire::{
     BootRecord, Command, Count, CpuRings, HostError, Reply, Request, Slot, SlotId, SlotTable, Span,
     bytes_of,
@@ -95,8 +95,17 @@ impl Host {
                 && power.halted.is_empty()
                 && !self.machine.waits_for_a_host(power)
         });
+        self.has_not_given_up(&power);
         let first = first(&power)?;
         Some((power, first))
+    }
+    /// If the idle check finds something, the kernel says so in its crash record, and sends nothing more.
+    fn has_not_given_up(&self, power: &Power) {
+        if power.has_failed() {
+            let all = crashes(&self.machine.ram, self.machine.record());
+            let all: Vec<_> = all.iter().map(ToString::to_string).collect();
+            panic!("the kernel has given up: {}", all.join("; "))
+        }
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
         if self.hand_over(&asked, reply) {
@@ -191,12 +200,12 @@ impl Host {
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
     }
-    /// How many frames, objects and kernel stacks the kernel has now. Exact while it sleeps.
+    /// How many frames, pieces of the heap and kernel stacks the kernel has now. Exact while it sleeps.
     pub fn out(&self) -> [u64; 3] {
         let counts = self.counts();
         [
             (Count::FrameOut, Count::FrameBack),
-            (Count::ObjectMade, Count::ObjectEnded),
+            (Count::PieceOut, Count::PieceBack),
             (Count::StackOut, Count::StackBack),
         ]
         .map(|(out, back)| counts[out as usize] - counts[back as usize])
@@ -207,6 +216,7 @@ impl Host {
         let power = self
             .machine
             .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
+        self.has_not_given_up(&power);
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
         assert!(power.inbox.asked.is_empty(), "requests that nobody took");
@@ -218,7 +228,7 @@ impl Host {
         let left = self.out();
         assert_eq!(
             left, [0; 3],
-            "frames, objects and kernel stacks never came back"
+            "frames, pieces of the heap and kernel stacks never came back"
         )
     }
 }

@@ -15,14 +15,18 @@ pub fn panicked<A: Arch>(record: &BootRecord, info: &PanicInfo<'_>) -> ! {
     let all = seen::<A>(record.crash).cast::<CrashRecord>();
     // SAFETY: the loader made one for each CPU, and all their uses are atomic.
     let mine = unsafe { all.add(A::cpu().id.0 as usize).as_ref() };
-    let mut words = Words(mine, 0);
+    last_words::<A>(mine, format_args!("{info}"))
+}
+/// `mine` is this CPU's.
+pub(crate) fn last_words<A: Arch>(mine: &'static CrashRecord, words: fmt::Arguments<'_>) -> ! {
+    let mut place = Words(mine, 0);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "what doesn't fit is left out"
     )]
-    let _ = write!(words, "{info}");
+    let _ = place.write_fmt(words);
     // Last, so that a reader can tell what is whole.
-    mine.text_len.store(words.1, Release);
+    mine.text_len.store(place.1, Release);
     A::halt(HaltCode::FATAL)
 }
 /// The record, and how many bytes there are.

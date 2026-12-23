@@ -44,4 +44,6 @@ carrick_wire::mistakes! {
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
+    /// Half of a machine's seed is always zero.
+    HalfASeed => ["carrick api::tests::every_byte_of_a_seed_is_random" says "of a seed is always 0"];
 }

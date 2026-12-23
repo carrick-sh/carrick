@@ -2,9 +2,9 @@
 //! when a test says so. The programs are the toy's.
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
-//! [`Host::wait_for_the_end`] wants every frame, object and kernel stack.
-use carrick_arch::{Arch, Ticks};
-use carrick_kernel::{Cx, Launch, Personality, Roles, run};
+//! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
+use carrick_arch::{Arch, KernelStack, Ticks};
+use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Roles, run};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
@@ -82,11 +82,11 @@ fn a_kill_doesnt_wait_for_the_host() {
         let code = code(&[write(CODE, PAGE), again, LEAVE]);
         launch(&mut host, 1, [0, 1, 0], &code);
         let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
-        let [frames, objects, stacks] = host.out();
+        let [frames, pieces, stacks] = host.out();
         kill(&mut host, 1);
         assert!(host.next_request().is_none(), "the host hasn't the bytes");
-        let [fewer_frames, fewer_objects, fewer_stacks] = host.out();
-        let gone = fewer_frames < frames && fewer_objects < objects;
+        let [fewer_frames, fewer_pieces, fewer_stacks] = host.out();
+        let gone = fewer_frames < frames && fewer_pieces < pieces;
         assert!(
             gone && fewer_stacks + 1 == stacks,
             "the program is still there"
@@ -463,6 +463,9 @@ where
         let slept = self.1.wait(&mut cx.at, &cx.me, (), until);
         assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
         self.0.load(cx, what)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.0.audit(idle)
     }
 }
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
@@ -998,19 +1001,20 @@ where
     }
     /// Its payload says what it leaves to others.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
-        let numbers = numbers.expect("four numbers");
-        let [frames, stacks, size, few] = numbers.map(|n| n as usize);
+        let numbers = Cursor::new(&what.payload).take::<[u64; 3]>();
+        let numbers = numbers.expect("three numbers");
+        let [frames, size, few] = numbers.map(|n| n as usize);
         let stuck = Launch {
             personality: TOY,
             payload: Bytes::new(&mut cx.at, STUCK)?,
             stdio: [None, None, None],
         };
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
-        all.leave(&mut cx.at, frames, stacks, Some((size, few)));
-        let killed = self.0.load(cx, &stuck);
-        all.give_back(&mut cx.at);
-        killed
+        all.leave(&mut cx.at, frames, None, Some((size, few)));
+        self.0.load(cx, &stuck)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.0.audit(idle)
     }
 }
 /// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
@@ -1031,22 +1035,19 @@ fn no_memory_for_a_launch_is_reported() {
         // Until the control thread is there.
         serve(&mut host, &mut slow);
         let mut job = 0;
-        // How much the launch got, and whether that was enough.
-        let mut launch_with = |frames: usize, stacks: usize, size: usize, few: usize| {
-            let left = [frames, stacks, size, few];
+        // How much the launch got, whether it got a stack, and whether all that was enough.
+        let mut launch_with = |frames: usize, size: usize, few: usize| {
+            let left = [frames, size, few];
             let before = host.out();
             job += 2;
             let words = left.map(|n| n as u64);
             launch_as(&mut host, HOARDER, job, [0; 3], bytes_of(&words));
             serve(&mut host, &mut slow);
-            let made = |host: &Host| {
-                let counts = host.counts();
-                counts[Count::ObjectMade as usize] + counts[Count::FrameOut as usize]
-            };
-            let had = made(&host);
+            let had = host.counts();
             launch(&mut host, job + 1, [0, job, job + 1], &code(&[LEAVE]));
             serve(&mut host, &mut slow);
-            let got = made(&host) - had;
+            let has = host.counts();
+            let got = |what: Count| has[what as usize] - had[what as usize];
             kill(&mut host, job);
             serve(&mut host, &mut slow);
             assert_eq!(slow.news.pop(), Some((job, NEVER_RAN)));
@@ -1054,33 +1055,45 @@ fn no_memory_for_a_launch_is_reported() {
             let ran = news == [News::Loaded, EXITED];
             let failed = news == [News::NotStarted(StartError::NoMemory)];
             assert!(ran || failed, "with {left:?}: {news:?}");
-            let what = "frames, objects and kernel stacks";
+            let what = "frames, pieces of the heap and kernel stacks";
             assert_eq!(host.out(), before, "{what}, with {left:?}");
-            (got, ran)
+            let memory = got(Count::PieceOut) + got(Count::FrameOut);
+            (memory, got(Count::StackOut) != 0, ran)
         };
         let mut places = BTreeSet::new();
-        let mut note = |(got, ran): (u64, bool)| {
+        let mut note = |(got, _, ran): (u64, bool, bool)| {
             if !ran {
                 places.insert(got);
             }
-            ran
         };
-        // Frames for its streams, its space and its stack, and then for its load.
-        let mut frames = 0;
-        while !note(launch_with(frames, 0, 0, ENOUGH)) {
-            frames += 1
+        // Nobody has left a stack yet. So the first launch that gets that far makes one, or hasn't the frames for it.
+        // All later ones take that one again.
+        let mut makes_a_stack = 0;
+        loop {
+            let launch = launch_with(makes_a_stack, 0, ENOUGH);
+            note(launch);
+            if launch.1 {
+                break;
+            }
+            makes_a_stack += 1
         }
+        let mut takes_a_stack = None;
         // Pieces of the heap, of any size. One that is missing isn't missed if there is a frame to cut. So this goes
         // through all of them once for each frame that the launch takes on the way.
         let mut frames = 0;
         let all = loop {
-            let (got, ran) = launch_with(frames, 1, 0, ENOUGH);
+            let enough = launch_with(frames, 0, ENOUGH);
+            note(enough);
+            let (got, has_stack, ran) = enough;
+            if has_stack && takes_a_stack.is_none() {
+                takes_a_stack = Some(frames)
+            }
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    let with_few = launch_with(frames, 1, size, few);
+                    let with_few = launch_with(frames, size, few);
                     note(with_few);
                     // As far as with enough of them.
-                    if with_few == (got, ran) {
+                    if with_few == enough {
                         break;
                     }
                 }
@@ -1090,7 +1103,15 @@ fn no_memory_for_a_launch_is_reported() {
             }
             frames += 1
         };
-        let each = (0..all).collect();
+        let for_a_stack = KernelStack::PAGES + 1;
+        assert_eq!(
+            takes_a_stack.map(|frames| frames + for_a_stack),
+            Some(makes_a_stack),
+            "the frames and the table of the first stack"
+        );
+        // Without room for its payload, a launch still gets its job, or nobody could say so. Without room for its job,
+        // it has its payload. So each time it has got something.
+        let each = (1..all).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
         stop(host)
     })

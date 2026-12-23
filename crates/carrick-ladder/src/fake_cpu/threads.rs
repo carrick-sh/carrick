@@ -204,7 +204,8 @@ impl FakeCpu {
     /// its own, and the record is in RAM with everything that it names.
     ///
     /// Returns when at least one CPU has halted, and each of the others has too, or sleeps and has nothing left
-    /// to do. So a CPU that stops later isn't missed. **Whatever isn't `DONE` is the result,** whoever said it.
+    /// to do. So a CPU that stops later isn't missed. **Whatever isn't `DONE` is the result,** whoever said it,
+    /// and then nobody waits for the others.
     pub fn boot(
         setup: Setup,
         main: fn(&'static BootRecord, CpuId) -> !,

@@ -31,13 +31,15 @@ impl<S: Sys> Hoard<S> {
         }
         all
     }
-    /// Takes all that there is, and then leaves just so much: these frames, these stacks, and enough pieces of
-    /// all sizes but one.
+    /// Takes all that there is, and then leaves just so much: these frames, these spare stacks, and enough pieces of
+    /// all sizes but one. Without a number, the spare stacks stay where they are. Only a test in which some CPU is
+    /// busy until [`give_back`](Hoard::give_back) may take them: the idle check wants a thread for each stack that
+    /// is out (STACK).
     pub fn leave(
         &mut self,
         at: &mut At<'_, Top>,
         frames: usize,
-        stacks: usize,
+        stacks: Option<usize>,
         short: Option<(usize, usize)>,
     ) {
         static ZEROS: [u8; PAGE] = [0; PAGE];
@@ -50,7 +52,9 @@ impl<S: Sys> Hoard<S> {
                 .expect("no more than there are")
         }
         // Without a frame, nobody can make a new stack or a new piece.
-        while let Ok(stack) = memory.stacks.take(at) {
+        while stacks.is_some()
+            && let Ok(stack) = memory.stacks.take(at)
+        {
             self.stacks.push(stack).expect("room")
         }
         for (size, pieces) in self.pieces.iter_mut().enumerate() {
@@ -61,7 +65,7 @@ impl<S: Sys> Hoard<S> {
             (0..few.map_or(ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
         }
         (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
-        for _ in 0..stacks {
+        for _ in 0..stacks.unwrap_or(0) {
             memory
                 .stacks
                 .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
