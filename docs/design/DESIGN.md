@@ -361,7 +361,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 - *A thread tries briefly for a busy sleeping lock before it joins the queue.* Without that, contended locks were 3 to 93 times slower than `std`. It tries only while nothing else is ready on its CPU, and takes the lock only if nobody is queued, so first come, first served still holds.
 - *Parking must release, and claiming and posting must acquire.* A thread's saved registers reach the next CPU through its word, not through the run queue's lock.
 
-**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). It is no queue, because the host may stop the CPU that is next. But whoever has waited for long asks for it, and it is left to them, so nobody is shut out. Among several who have waited for long, anybody may be first.
+**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't.
 
 `At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one. Nor can it be lent from "no spinlock" to a spinlock's level: under one lock, that level says the lock is held already.
 
