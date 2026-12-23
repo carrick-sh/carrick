@@ -7,7 +7,7 @@ use crate::{
     AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
     trace::{count, trace},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu,
@@ -292,10 +292,9 @@ pub(crate) struct RunQueue {
     all: u64,
     /// These found nothing to run and sleep, and nobody has woken them since.
     asleep: u64,
-    /// These of them have set their alarm.
-    alarmed: u64,
-    /// `Quiet` has been called.
-    over: bool,
+    /// These of them will wake by themselves: they have set their alarm, or the host owes them a reply.
+    expecting: u64,
+    life: Life,
     /// How many objects wait, says each CPU: it has enrolled that many more than it has granted or taken back. A
     /// CPU says so as it goes to sleep, so the sum is right when all of them do.
     waiting: [isize; MAX_CPUS],
@@ -306,8 +305,21 @@ impl Law for RunQueue {
     /// Whoever adds a thread wakes a CPU for it, once the lock is open.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wakes {
+    ByItself,
+    IfAnotherWants,
+}
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Life {
+    Goes,
+    /// `Quiet` has been called.
+    Quiet,
+    /// `Quiet` has returned.
+    Over,
 }
 /// What a CPU does that has found nothing to run.
 #[derive(Debug, PartialEq, Eq)]
@@ -317,8 +329,10 @@ enum Rest {
     Sleep,
     /// As the last of all. That many objects wait. Only a checked build wants to know.
     Last(isize),
-    /// The same, and nothing is coming that could wake a CPU.
+    /// The same, and nothing is coming that could wake a CPU. Only one CPU ever hears this.
     ForEver(isize),
+    /// That has been seen to.
+    Halt,
 }
 impl RunQueue {
     pub(crate) fn new(cpus: u32) -> RunQueue {
@@ -327,8 +341,8 @@ impl RunQueue {
             last: None,
             all: u64::MAX >> (u64::BITS - cpus),
             asleep: 0,
-            alarmed: 0,
-            over: false,
+            expecting: 0,
+            life: Life::Goes,
             waiting: [0; MAX_CPUS],
         }
     }
@@ -377,34 +391,36 @@ impl RunQueue {
         this.state.set(SeatState::Saved);
         Some(seat)
     }
-    fn sleep(&mut self, cpu: CpuId, alarm: Option<Ticks>, waiting: isize) -> Rest {
+    fn sleep(&mut self, cpu: CpuId, wakes: Wakes, waiting: isize) -> Rest {
         if self.first.is_some() && !wrong!(SleepsBesideAThread) {
             return Rest::No;
         }
         self.asleep |= bit(cpu);
-        if alarm.is_some() {
-            self.alarmed |= bit(cpu);
+        if wakes == Wakes::ByItself {
+            self.expecting |= bit(cpu);
         }
         if let Some(its) = self.waiting.get_mut(cpu.0 as usize) {
             *its = waiting
         }
-        if self.asleep != self.all || self.over {
-            return Rest::Sleep;
+        match self.life {
+            Life::Goes if self.asleep == self.all => {}
+            Life::Goes | Life::Quiet => return Rest::Sleep,
+            Life::Over => return Rest::Halt,
         }
         let waiting = self.waiting.iter().sum();
-        if self.alarmed != 0 {
+        if self.expecting != 0 {
             return if cfg!(debug_assertions) {
                 Rest::Last(waiting)
             } else {
                 Rest::Sleep
             };
         }
-        self.over = true;
+        self.life = Life::Quiet;
         Rest::ForEver(waiting)
     }
     fn awake(&mut self, cpu: CpuId) {
         self.asleep &= !bit(cpu);
-        self.alarmed &= !bit(cpu);
+        self.expecting &= !bit(cpu);
     }
 }
 
@@ -591,7 +607,11 @@ impl<A: Arch> Desk<A> {
         loop {
             let seat = match self.next(&mut at.lend(), again, kernel) {
                 Ok(seat) => seat,
-                Err(waiting) => quiet(&mut AllIdle::new(at.lend(), kernel, waiting)),
+                Err(waiting) => {
+                    let mut idle = AllIdle::new(at.lend(), kernel, waiting);
+                    quiet(&mut idle);
+                    self.halt_all(&mut idle.at())
+                }
             };
             // SAFETY: it came out of the run queue, or has just been here and doesn't sleep.
             unsafe { self.run(seat) };
@@ -611,6 +631,18 @@ impl<A: Arch> Desk<A> {
                 }
             }
         }
+    }
+    /// Each CPU halts for itself.
+    fn halt_all(&self, at: &mut At<'_, Drain>) -> ! {
+        let all = self.queue.with(at, |queue, _| {
+            queue.life = Life::Over;
+            queue.all
+        });
+        // Now they may go on, and halt.
+        self.checker.end();
+        let others = (0..u64::BITS).map(CpuId).filter(|cpu| all & bit(*cpu) != 0);
+        others.filter(|cpu| *cpu != self.cpu.id()).for_each(A::wake);
+        A::halt(HaltCode::DONE)
     }
     /// Returns once there is a thread to run: `again`, or the first in the queue. If there will never be one, it
     /// says how many objects wait, and no other CPU goes on.
@@ -634,10 +666,16 @@ impl<A: Arch> Desk<A> {
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
-            let alarm = first.filter(|_| !wrong!(IdleForgetsTheAlarm));
+            let alarm = first.is_some() && !wrong!(IdleForgetsTheAlarm);
+            let reply = self.cpu.host.has_requests_out() && !wrong!(IdleForgetsTheHost);
+            let wakes = if alarm || reply {
+                Wakes::ByItself
+            } else {
+                Wakes::IfAnotherWants
+            };
             let waiting = self.cpu.drain_list.enrolled();
             let rest = self.queue.with(at, |queue, _| {
-                let rest = queue.sleep(id, alarm, waiting);
+                let rest = queue.sleep(id, wakes, waiting);
                 if matches!(rest, Rest::Last(_) | Rest::ForEver(_)) {
                     self.checker.begin(id)
                 }
@@ -654,6 +692,7 @@ impl<A: Arch> Desk<A> {
                     self.look_at_everything(at, kernel, waiting);
                     return Err(waiting);
                 }
+                Rest::Halt => A::halt(HaltCode::DONE),
             }
             trace::<Real<A>>(Event::Idle, 0, 0);
             self.rests.set(true);
@@ -769,10 +808,15 @@ mod tests {
         assert_eq!(put(&mut queue, &all[0]), None, "nobody sleeps");
         assert_eq!(queue.take(), Some(NonNull::from(&all[0])));
         for cpu in [2, 0, 1] {
-            // The third sleeps too, and isn't the last word: it has set its alarm.
-            let alarm = (cpu == 1).then_some(Ticks(9));
+            // The third sleeps too, and isn't the last word: it wakes by itself.
+            let wakes = [
+                Wakes::IfAnotherWants,
+                Wakes::ByItself,
+                Wakes::IfAnotherWants,
+            ];
+            let wakes = wakes[cpu as usize];
             let last = if cpu == 1 { Rest::Last(0) } else { Rest::Sleep };
-            assert_eq!(queue.sleep(CpuId(cpu), alarm, 0), last);
+            assert_eq!(queue.sleep(CpuId(cpu), wakes, 0), last);
         }
         // Each is woken once, and the first to come is the first to run.
         let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
@@ -788,24 +832,30 @@ mod tests {
         assert_eq!(queue.take(), None);
         // It comes just before the CPU goes to sleep, and there's nobody to wake.
         assert_eq!(put(&mut queue, &thread), None);
-        let rest = queue.sleep(CpuId(0), None, 0);
+        let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0);
         assert_eq!(rest, Rest::No, "a CPU sleeps beside a thread");
     }
     #[test]
-    fn it_is_over_once_and_only_when_nobody_waits_for_a_time() {
+    fn it_is_over_once_and_only_when_nobody_wakes_by_himself() {
         let mut queue = RunQueue::new(2);
-        assert_eq!(queue.sleep(CpuId(0), Some(Ticks(9)), 0), Rest::Sleep);
-        let last = queue.sleep(CpuId(1), None, 3);
-        assert_eq!(last, Rest::Last(3), "0 has an alarm");
-        queue.awake(CpuId(0));
-        // It has taken back one that 1 had enrolled, and its last word is the one that counts.
-        assert_eq!(queue.sleep(CpuId(0), None, -1), Rest::ForEver(2));
-        queue.awake(CpuId(1));
-        assert_eq!(
-            queue.sleep(CpuId(1), None, 0),
-            Rest::Sleep,
-            "it's said once"
-        );
+        let mut sleep = |cpu, wakes| {
+            queue.awake(CpuId(cpu));
+            queue.sleep(CpuId(cpu), wakes, 0)
+        };
+        assert_eq!(sleep(0, Wakes::ByItself), Rest::Sleep);
+        let rest = sleep(1, Wakes::IfAnotherWants);
+        assert_eq!(rest, Rest::Last(0), "the other will wake by itself");
+        assert_eq!(sleep(0, Wakes::IfAnotherWants), Rest::ForEver(0));
+        // Somebody looks whether all is well, and nobody halts before that.
+        let rest = sleep(1, Wakes::IfAnotherWants);
+        assert_eq!(rest, Rest::Sleep, "it's said once");
+        queue.life = Life::Over;
+        for cpu in [0, 1] {
+            assert_eq!(
+                queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0),
+                Rest::Halt
+            );
+        }
     }
     #[test]
     #[should_panic = "a thread is in the run queue twice"]

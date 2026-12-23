@@ -17,6 +17,9 @@ guest="$all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W cl
     -W clippy::disallowed_macros -W clippy::large_stack_frames"
 # Here every number may have come from a program or from the guest, or the embedder's profile lets a sum wrap.
 door="-W clippy::arithmetic_side_effects"
+# It runs in somebody else's process, so it gives back an error and says nothing.
+library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy::print_stdout
+    -W clippy::print_stderr"
 
 # Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
 # without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
@@ -41,12 +44,13 @@ lint --workspace --all-targets --target aarch64-unknown-linux-gnu -- $tests
 # What an embedder builds with their own profile, where a sum that is too big may wrap without a word.
 for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
     lint --no-deps --target $target $(as embedder) -- $all $door
+    lint --no-deps --target $target $(as library) -- $all $library
 done
 for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
     lint --target $target -p carrick-bare -- $tests
     # Not the ladder's other programs, which are for the host.
-    lint --target $target -p carrick-ladder --lib --bin memory --bin rows -- $tests
+    lint --target $target -p carrick-ladder --lib --bin kernel-test --bin memory --bin rows -- $tests
     lint --no-deps --target $target $(as guest) -- $guest
     # A CPU's own tables are indexed by what the CPU says. For the other CPU, a leaf is empty.
     lint --no-deps --target $target $(as leaf) -- $guest -A clippy::indexing_slicing
@@ -54,5 +58,3 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     lint --no-deps --target $target $(as personality) -- $guest $door -W clippy::disallowed_types
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
-# T5 adds a word for `carrick`:  -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
-#           -W clippy::print_stdout -W clippy::print_stderr

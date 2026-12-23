@@ -20,6 +20,11 @@ path = "kernel/memory.rs"
 test = false
 
 [[bin]]
+name = "kernel-test"
+path = "kernel/main.rs"
+test = false
+
+[[bin]]
 name = "rows"
 path = "kernel/rows.rs"
 test = false
@@ -36,6 +41,7 @@ carrick-wire.workspace = true
 # Of both, for their lists of mistakes.
 carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
+carrick.workspace = true
 carrick-machine.workspace = true
 libc = "0.2"
 loom.workspace = true

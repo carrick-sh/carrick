@@ -117,6 +117,14 @@ pub const TOY: &[Spec] = &[
         kind: ProgramKind::Toy,
     },
     Spec {
+        name: "toy_pages",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_endless",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
         name: "toy_computes",
         kind: ProgramKind::Toy,
     },

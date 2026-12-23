@@ -1,7 +1,7 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
 //! needs. Those of the toy are machine code, from `programs/`. Those of this file's own personality do most
 //! things in `load`, where a program has a thread, a process and an empty space.
-use carrick_arch::{Arch, CpuId, Frame, HaltCode, KernelStack, PAGE};
+use carrick_arch::{Arch, CpuId, Frame, KernelStack, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
 use carrick_cpu_arm64::note;
@@ -94,8 +94,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 #[used]
 #[unsafe(link_section = ".note.carrick")]
 static NOTE: ElfNote = note([ROW, TOY, NOBODY, NOBODY]);
-const ROW: PersonalityName = PersonalityName::new("row");
-const NOBODY: PersonalityName = PersonalityName::new("");
+const ROW: PersonalityName = PersonalityName::of(b"row");
+const NOBODY: PersonalityName = PersonalityName::of(b"");
 
 fn shared() -> &'static Shared {
     let page = Frame(Shared::at(record()).0 / PAGE as u64);
@@ -150,7 +150,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     OVER.store(true, Release);
 }
 /// No thread will ever run again, so every count is exact. Every row ends here, and wants all of it back.
-fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
+fn quiet(_: &mut AllIdle<'_, Machine>) {
     assert!(
         OVER.load(Acquire),
         "every thread sleeps, and the row isn't over"
@@ -165,7 +165,6 @@ fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);
-    Cpu::halt(HaltCode::DONE)
 }
 /// How many are out. While other CPUs are busy, that may have changed already.
 fn left(made: Count, gone: Count) -> u64 {
@@ -402,14 +401,16 @@ impl Row<'_, '_, '_> {
         let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
         let mut in_time = 0;
         for _ in 0..rounds() {
-            let later = after(10_000);
+            let (half, later) = (after(5_000), after(10_000));
             // This CPU's. In the first round we may change ours.
             let clock = Machine::clock();
             ring_at(self.at, &bell, clock, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
             self.sleep_until(after(100));
-            in_time += u32::from(Cpu::now() < later);
+            in_time += u32::from(Cpu::now() < half);
+            // Or its alarm could still be set in the next round, and wake us there.
+            self.sleep_until(later);
             clock.withdraw(self.at, &bell.node);
         }
         self.end_of(&other);

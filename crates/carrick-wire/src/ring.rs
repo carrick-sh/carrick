@@ -76,14 +76,14 @@ impl<A: Shared> Ends<'_, A> {
         if n == 0 {
             return Ok(None);
         }
-        if index(n.into()) > self.places.len() {
+        if index(n.into()) > self.places.len() && !crate::wrong!(TailTooFarPasses) {
             return Err(BadSlot);
         }
         let number = self.place(head).load(Relaxed);
         // It says that we have looked, and not that the place is free. Nobody writes there before this
         // number has come back through the other ring, and that is what orders the two.
         self.head.store(head.wrapping_add(1), Relaxed);
-        if index(number.into()) < self.places.len() {
+        if index(number.into()) < self.places.len() || crate::wrong!(NoSuchSlotPasses) {
             Ok(Some(number))
         } else {
             Err(BadSlot)

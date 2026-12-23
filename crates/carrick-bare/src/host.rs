@@ -8,9 +8,11 @@ use carrick_wire::{BootRecord, wrong};
 use std::{
     any::Any,
     fmt,
+    panic::resume_unwind,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
@@ -50,6 +52,52 @@ pub const GUEST_PROFILE: &str = if cfg!(carrick_planted) {
 pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
     let ours = Path::new(tmpdir).parent().expect("a target directory");
     ours.join(target).join(GUEST_PROFILE).join("guest")
+}
+
+/// Builds a kernel file as fast as the product, with every check on, and reads it. `program` is one of
+/// `package`'s.
+///
+/// It goes where Cargo puts everything else that belongs to the test that asks, so no test ever takes the
+/// file of another build.
+pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
+    let target = if cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-none"
+    } else {
+        "aarch64-unknown-none-softfloat"
+    };
+    let profile = "checked";
+    // A test's own program is in `<all of it>/<profile>/deps`.
+    let test = std::env::current_exe().expect("this program");
+    let all = test.ancestors().nth(3).expect("a target directory");
+    let built = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--profile", profile])
+        .args(["--target", target, "--package", package, "--bin", program])
+        .arg("--target-dir")
+        .arg(all)
+        .output()
+        .expect("run cargo");
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "building {program} failed: {said}");
+    let file = all.join(target).join(profile).join(program);
+    std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
+}
+
+/// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
+/// panics after `limit`.
+pub fn alone(limit: Duration, test: impl FnOnce() + Send + 'static) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (tell, news) = channel();
+    let test = thread::spawn(move || {
+        test();
+        let _ = tell.send(());
+    });
+    if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit) {
+        panic!("after {limit:?} it is still waiting for the kernel")
+    }
+    if let Err(panic) = test.join() {
+        resume_unwind(panic)
+    }
 }
 
 /// How a guest stopped, and what it left behind.
@@ -733,7 +781,7 @@ mod tests {
         let note = ElfNote::new(KernelNote {
             protocol: PROTOCOL,
             machine: MACHINE.0.into(),
-            personalities: [PersonalityName::new("bare"); 4],
+            personalities: [PersonalityName::of(b"bare"); 4],
             registers: [RegisterValue {
                 register: 0,
                 _pad: 0,

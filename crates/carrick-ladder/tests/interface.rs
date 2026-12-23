@@ -16,8 +16,6 @@ struct Console<S: Sys> {
     sending: Node<Outgoing, ObjectL, S>,
     buffer: NonNull<u8>,
     buffer_at: Gpa,
-    /// Owns the request. Only the kernel's own objects can.
-    stream: Ref<Stream<S>>,
     id: StreamId,
 }
 impl<S: Sys> Pooled for Console<S> {
@@ -117,12 +115,9 @@ impl<S: Sys> Observer<Outgoing> for Console<S> {
                 len: len as u32,
             },
         };
-        let owner = InFlight::Stream {
-            stream: this.stream.clone(),
-            half: Half::Send,
-        };
-        let (cpu, mut at) = ThisCpu::here(at);
-        cpu.host.start(slot, request, owner);
+        let (cpu, mut at) = ThisCpu::<S>::here(at);
+        // Only the kernel's own objects can own a request, so the reply wouldn't come here.
+        cpu.host.start(slot, request, InFlight::Report);
         this.wait_to_send(&mut at, this);
     }
 }

@@ -81,6 +81,16 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         }
         last = Some(process)
     }
+    let mut last = None;
+    while let Some(job) = kernel.jobs.after(&mut idle.at(), last.as_ref()) {
+        job.audit(idle)?;
+        last = Some(job)
+    }
+    let mut last = None;
+    while let Some(channel) = kernel.channels.after(&mut idle.at(), last.as_ref()) {
+        channel.audit(idle)?;
+        last = Some(channel)
+    }
     kernel.kinds.each().try_for_each(|kind| kind.audit(idle))?;
     let (all, seen) = (idle.waiting, idle.seen);
     if all != seen {
