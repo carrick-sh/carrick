@@ -1,0 +1,9 @@
+#!/bin/sh
+manifest=$(cat manifest)
+exe=$(cat exe)
+if [ "$1" = metadata ]; then
+    echo '{"packages":[{"id":"p1","name":"carrick-ladder"}]}'
+    exit 0
+fi
+printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
+printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
