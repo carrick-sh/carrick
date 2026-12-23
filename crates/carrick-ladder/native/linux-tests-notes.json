@@ -1,0 +1,543 @@
+{
+  "acceptsock": {
+    "slice": "7",
+    "note": "Calls accept(2) on an O_PATH fd with no socket call; accept enters in slice 7."
+  },
+  "bridge_compose_client": {
+    "slice": "later",
+    "needs": [
+      "peer container (bridge_compose_server)",
+      "compose DNS"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs bridge eth0, compose DNS, and a peer bridge_compose_server container."
+  },
+  "bridge_compose_server": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4",
+      "peer container (bridge_compose_client)"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address and a bridge_compose_client peer."
+  },
+  "bridge_dns_epoll_wake": {
+    "slice": "later",
+    "action": "change",
+    "needs": [
+      "embedded bridge DNS (172.31.0.1:53)"
+    ],
+    "category": "peer",
+    "note": "Exits 0 standalone but reports false on four readiness/reply checks because it needs the embedded DNS gateway at 172.31.0.1:53."
+  },
+  "bridge_loopback_isolation": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to test loopback isolation."
+  },
+  "bridge_net_identity": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4",
+      "rtnetlink"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a bridge eth0 IPv4 address, rtnetlink state, and runtime-managed /etc/hosts and resolv.conf."
+  },
+  "bridge_publish_tcp": {
+    "slice": "later",
+    "needs": [
+      "host harness",
+      "published TCP port (8080)"
+    ],
+    "category": "peer",
+    "note": "Times out waiting on 0.0.0.0:8080 for the host-side harness to connect through a published TCP port."
+  },
+  "bridge_reuse_sockopts": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+  },
+  "bridge_tcp_nonblocking_refused": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+  },
+  "bridge_tcp_peer": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to connect back to itself."
+  },
+  "bridge_udp_connected_unreachable": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+  },
+  "bridge_udp_peer": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to send a datagram back to itself."
+  },
+  "bridge_udp_sendto_unreachable": {
+    "slice": "later",
+    "needs": [
+      "bridge eth0 IPv4"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+  },
+  "brkbeyondbreak": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
+  },
+  "clockcoarsevdso": {
+    "slice": "later",
+    "category": "linux",
+    "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres)."
+  },
+  "clockcoherence": {
+    "slice": "later",
+    "category": "linux",
+    "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime."
+  },
+  "container_gate": {
+    "slice": "later",
+    "needs": [
+      "PID 1",
+      "/gate bind mount",
+      "CLI args (<role> <mode>)",
+      "peer container"
+    ],
+    "category": "peer",
+    "note": "Exits 7 (alpha) repeatably as PID 1 standalone (getpid=1, hostname=carrick), but fails checks because it expects a shared /gate bind mount, distinct hostname, role/mode arguments, and a peer container."
+  },
+  "coredumpbit": {
+    "slice": "6",
+    "note": "Highest calls are mkdir and unlinkat (slice 6); prctl(PR_SET_DUMPABLE) enters with prctl in slice 3."
+  },
+  "cpucount": {
+    "slice": "later",
+    "note": "Asks getcpu, sched_getaffinity and sched_setaffinity (slice 4), and compares them with /proc/cpuinfo and /proc/stat, which no slice brings."
+  },
+  "ctrel0": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: reads CTR_EL0/DCZID_EL0 via mrs, runs DC ZVA/CVAU/IC IVAU, no extra syscalls beyond startup (slice 2); build fails on x86-64."
+  },
+  "dentrycache": {
+    "slice": "6",
+    "category": "linux",
+    "note": "Panics on File::create(\"/usr/lib/carrick_probe_file\") with ReadOnlyFilesystem (errno 30) on the read-only rootfs; as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
+  },
+  "dnotify": {
+    "slice": "later",
+    "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later)."
+  },
+  "dsrconstantpool": {
+    "slice": "2",
+    "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
+  },
+  "fanotifyondir": {
+    "slice": "later",
+    "category": "linux",
+    "note": "Calls fanotify_init(2), which needs CAP_SYS_ADMIN, which root in a container doesn't have, and fails with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
+  },
+  "fcntllease": {
+    "slice": "later",
+    "note": "Requires fcntl(F_SETLEASE/F_GETLEASE) file leases, which are outside slices 2-7's fd/pipe and record-lock scope."
+  },
+  "fcntlowner": {
+    "slice": "later",
+    "note": "Requires fcntl(F_SETOWN/F_GETOWN/F_SETOWN_EX/F_GETOWN_EX/F_SETSIG/F_GETSIG) async signal ownership, outside slices 2-7."
+  },
+  "fcntlpipesz": {
+    "slice": "later",
+    "note": "Tests pipe sizes (slice 2) and setuid (slice 7), but also requires fcntl(F_NOTIFY) directory notification, which is later."
+  },
+  "fdsemantics": {
+    "slice": "7",
+    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6, and opens /proc/self/fd/<n> (slice 7)."
+  },
+  "forkfpregs": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
+  },
+  "getrandomvdso": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
+  },
+  "getrandomvdsofork": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
+  },
+  "getrandomvdsoloop": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
+  },
+  "host_gateway_client": {
+    "slice": "later",
+    "needs": [
+      "host gateway DNS/route",
+      "host harness"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener."
+  },
+  "inzonetcp": {
+    "slice": "8",
+    "note": "AF_INET TCP and epoll probe (slice 8); fails to compile on x86-64 musl due to E0793 unaligned ref into packed epoll_event."
+  },
+  "inzonetcpoob": {
+    "slice": "8",
+    "note": "Uses AF_INET TCP plus ioctl(SIOCATMARK) urgent-data mark, which belongs with AF_INET sockets in slice 8."
+  },
+  "ioctlcluster": {
+    "slice": "later",
+    "note": "Compares RNDGETENTCNT with /proc/sys/kernel/random/entropy_avail, which no slice brings. Without that its highest call is a terminal ioctl (slice 7). FICLONE only checks for EBADF and EXDEV."
+  },
+  "iopriovhangup": {
+    "slice": "later",
+    "note": "Tests ioprio_set/ioprio_get (no I/O scheduler in slices 1-8), so deferred to later."
+  },
+  "kernelidentity": {
+    "slice": "7",
+    "note": "Signals its own process group (child calls kill(0, SIGTERM) and kill(0, SIGTSTP)), so it must run with setsid; runs cleanly as PID 1, PGID 1, SID 1 (64 lines, rc=[0]); highest call is setuid (slice 7) alongside prctl(PR_SET_NAME) (slice 3)."
+  },
+  "killgroup": {
+    "slice": "5",
+    "note": "Signals its own process group (kill(0, SIGUSR1) to reach a forked child in pause()), so it must run in its own session (setsid)."
+  },
+  "killtarget": {
+    "slice": "5",
+    "note": "Calls kill(-pgid, SIGUSR1) and kill(0, SIGUSR1) on its own process group, so it must run with setsid; as PID 1/SID 1, pgid is 1, so kill(-1, SIGUSR1) is broadcast (not -pgid) and returns ESRCH."
+  },
+  "lifecycleflagmatrix": {
+    "slice": "later",
+    "category": "linux",
+    "note": "Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module; as PID 1 it times out (rc=[-999]) after printing pidfd_open_reaped_esrch=true."
+  },
+  "linuxsysinfo": {
+    "slice": "3",
+    "note": "Arm64 code read: aarch64 references are comments only; portable sysinfo(2) layout check (slice 3)."
+  },
+  "mailboxregs": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: no-op on x86-64 (skipped_non_aarch64=true); on arm64 checks x1-x30 and sp across raw getppid svc #0 (slice 2)."
+  },
+  "mapfixed": {
+    "slice": "3",
+    "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
+  },
+  "mapfixedfork": {
+    "slice": "3",
+    "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
+  },
+  "memfdsealmatrix": {
+    "slice": "6",
+    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6."
+  },
+  "mmapcluster": {
+    "slice": "7",
+    "lowers": "Slice 7 is right once the line about /proc/self/pagemap is gone.",
+    "action": "change",
+    "note": "One line asks whether /proc/self/pagemap opens, and no slice brings that file. The rest needs /proc/self/maps (slice 7)."
+  },
+  "mmapv8align": {
+    "slice": "3",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64."
+  },
+  "mtidlesleep": {
+    "slice": "4",
+    "category": "linux",
+    "note": "Uses dual-thread nanosleep (slice 4) for 20 s to witness old-carrick HVF MT VM lease rebuilds, exceeding the 10 s runner timeout."
+  },
+  "multi_network_client": {
+    "slice": "later",
+    "needs": [
+      "peer container (multi_network_server)",
+      "multi-network compose harness"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs multi-network Compose attachments and a peer multi_network_server container."
+  },
+  "multi_network_dns_client": {
+    "slice": "later",
+    "needs": [
+      "embedded bridge DNS (172.31.0.1:53)"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it sends raw UDP queries to the embedded bridge DNS responder."
+  },
+  "multi_network_server": {
+    "slice": "later",
+    "needs": [
+      "peer container (multi_network_client)",
+      "multi-network compose harness"
+    ],
+    "category": "peer",
+    "note": "Times out listening on wildcard TCP waiting for a multi_network_client peer across bridge attachments."
+  },
+  "nativebrk": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGTRAP in a handler and returns (slice 5)."
+  },
+  "nativeetexecfork": {
+    "slice": "2",
+    "action": "leave",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Old carrick internal (biased DSR low-address ET_EXEC across fork, AArch64 adr inline asm); build fails on x86-64."
+  },
+  "nativeprefixwrite": {
+    "category": "linux",
+    "note": "Opens four destination files under /out/ expecting a harness bind mount; without /out, open returns ENOENT (errno 2) and it exits 1."
+  },
+  "nativex18": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: no-op on x86-64 (aarch64_x18_not_applicable=true); on arm64 uses MAP_PRIVATE anonymous mmap and mprotect to check x18 (slice 2)."
+  },
+  "netifmcast": {
+    "slice": "later",
+    "note": "Opens AF_NETLINK (already later) alongside SIOCGIFINDEX and SIOCGIFNAME interface queries."
+  },
+  "nsfsioctl": {
+    "slice": "later",
+    "note": "Uses NS_GET_* ioctls on /proc/self/ns/*; namespace calls (unshare/setns) are in later."
+  },
+  "nxwritableimage": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
+  },
+  "packetv3state": {
+    "slice": "later",
+    "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
+  },
+  "pathflagmatrix": {
+    "slice": "6",
+    "category": "linux",
+    "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1."
+  },
+  "perf_dsr_gateway": {
+    "slice": "3",
+    "note": "Benchmark (leave): getpid in 20,000 batches, and reads the clock around them."
+  },
+  "perf_inotify09_scale": {
+    "slice": "later",
+    "note": "Benchmark (leave); uses inotify_init1/add_watch/rm_watch, which are in later."
+  },
+  "perf_namespace_scale": {
+    "slice": "later",
+    "note": "Benchmark (leave); expects 3 CLI arguments (assert_eq!(args.len(), 4)), panics as PID 1 (-11 after SIGABRT suppression), and loops under strace until the 20 s limit."
+  },
+  "perf_net_xclient": {
+    "slice": "later",
+    "needs": [
+      "peer server (perf_net_xserver)"
+    ],
+    "note": "Benchmark (leave); TCP echo client expecting perf_net_xserver, panics as PID 1 (-11) when no server listens and loops under strace until the 20 s limit."
+  },
+  "perf_net_xserver": {
+    "slice": "later",
+    "needs": [
+      "peer client (perf_net_xclient)"
+    ],
+    "note": "Benchmark (leave); TCP echo server that times out waiting for perf_net_xclient."
+  },
+  "pidnsinitreap": {
+    "slice": "4",
+    "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
+  },
+  "pipemass": {
+    "slice": "8",
+    "note": "Highest call is AF_INET socket (slice 8); strace hit the 20 s limit tracing the bulk pipe and socket run."
+  },
+  "ppollwaitset": {
+    "slice": "8",
+    "category": "linux",
+    "note": "Highest call is AF_INET socket (slice 8); times out under the 10 s limit because case (b) runs 50 x 200 ms sleeps, case (d) waits 4 s, and case (g) joins a 2.5 s watchdog."
+  },
+  "prctldumpable": {
+    "slice": "3",
+    "note": "Only calls prctl(PR_SET_DUMPABLE/PR_GET_DUMPABLE); prctl enters in slice 3."
+  },
+  "prctlerrors": {
+    "slice": "later",
+    "note": "Tests prctl(PR_SET_SECCOMP/PR_CAPBSET_DROP/PR_CAP_AMBIENT), which are already later."
+  },
+  "prctlnnp": {
+    "slice": "later",
+    "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
+  },
+  "procid": {
+    "slice": "7",
+    "note": "Highest calls are getgroups and getpriority (slice 7); prctl(PR_GET_DUMPABLE) enters in slice 3."
+  },
+  "procprctlview": {
+    "slice": "later",
+    "note": "Reads and writes /proc/self/timerslack_ns, which no slice brings. prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3, and /proc/self/comm in slice 7."
+  },
+  "ptraceattach": {
+    "slice": "later",
+    "note": "Uses ptrace, which no slice brings. It passes, because root in a container has no CAP_SYS_PTRACE."
+  },
+  "ptracepoketext": {
+    "slice": "later",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Uses ptrace (later) and fails to link on x86-64 because carrick_ptrace_text_target is only defined under #[cfg(target_arch = \"aarch64\")]."
+  },
+  "ringclockchild": {
+    "slice": "5",
+    "note": "Highest calls are setitimer and times (slice 5); gettimeofday pairs with clock_gettime in slice 3."
+  },
+  "rlimitnproc": {
+    "action": "keep",
+    "note": "Linux counts a user's processes on the whole machine, so two runs at the same time disturb each other: four at once gave five different answers in 20 runs. By itself it said the same 20 times out of 20. Never run it beside itself."
+  },
+  "robustlist": {
+    "slice": "2",
+    "note": "Pairs get_robust_list with set_robust_list, which enters in slice 2."
+  },
+  "seccompexec": {
+    "slice": "later",
+    "note": "Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later."
+  },
+  "sidecar_loopback_client": {
+    "slice": "later",
+    "needs": [
+      "peer container (sidecar_loopback_server)",
+      "shared network namespace"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it expects to share a loopback network namespace with a running sidecar_loopback_server container."
+  },
+  "sidecar_loopback_isolated_client": {
+    "slice": "later",
+    "action": "change",
+    "needs": [
+      "peer container (sidecar_loopback_server)"
+    ],
+    "category": "peer",
+    "note": "Exits 0 standalone only because no peer sidecar_loopback_server exists; it is the negative half of the shared-loopback pair."
+  },
+  "sidecar_loopback_server": {
+    "slice": "later",
+    "needs": [
+      "peer container (sidecar_loopback_client)"
+    ],
+    "category": "peer",
+    "note": "Times out listening on 127.0.0.1:5432 waiting for a sidecar_loopback_client peer."
+  },
+  "socketpartialsend": {
+    "slice": "8",
+    "category": "linux",
+    "note": "Passes on real Linux (rc=0, all three booleans true) in 14.17 s, exceeding the 10 s runner timeout while sending 1 MiB in 16 KiB MSG_MORE chunks over a 4 KiB-SO_SNDBUF loopback socket."
+  },
+  "spawnflagmatrix": {
+    "slice": "later",
+    "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
+  },
+  "syscallregpreserve": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: no-op on x86-64 (aarch64_syscall_reg_probe_skipped=true); on arm64 checks x10/x12/x16/x18/nzcv/d0 across raw getpid svc #0 (slice 2)."
+  },
+  "sysinfo": {
+    "slice": "7",
+    "note": "Highest calls are capget and getpriority (slice 7); prctl(PR_SET_NAME/PR_GET_NAME) is slice 3 and getcpu is slice 4."
+  },
+  "sysvshm": {
+    "slice": "later",
+    "note": "Uses shmget/shmat/shmdt/shmctl (already later) alongside remap_file_pages."
+  },
+  "timeschildren": {
+    "slice": "5",
+    "note": "Highest call is times (slice 5) alongside getrusage (slice 4) and fork/wait4 (slice 2); strace hit the 20 s limit tracing its child CPU loop."
+  },
+  "tlsswitch": {
+    "slice": "4",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "AArch64-only probe spawning threads (slice 4) and reading TPIDR_EL0 via mrs; build fails on x86-64."
+  },
+  "tty0state": {
+    "slice": "later",
+    "note": "Opens /dev/tty0, the console of a machine, which no slice brings. ioctl(-1, 0xbeef1ead, 0) only checks for EBADF."
+  },
+  "udp_published_client": {
+    "slice": "later",
+    "needs": [
+      "peer container (udp_published_server)",
+      "published UDP port"
+    ],
+    "category": "peer",
+    "note": "Aborts (-11 as PID 1) standalone because it needs a udp_published_server peer and a published bridge UDP port."
+  },
+  "udp_published_server": {
+    "slice": "later",
+    "needs": [
+      "peer container (udp_published_client)",
+      "published UDP port"
+    ],
+    "category": "peer",
+    "note": "Times out waiting for UDP datagrams from an external udp_published_client peer."
+  },
+  "vdsogtod": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; without one it reports gettimeofday_resolved=false."
+  },
+  "vdsosymbols": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
+  },
+  "windowcoherence": {
+    "slice": "5",
+    "note": "Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc."
+  }
+}
