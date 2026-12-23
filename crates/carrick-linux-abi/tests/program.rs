@@ -365,11 +365,7 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::{
-        os::fd::AsRawFd,
-        process::{Command, Stdio},
-        ptr,
-    };
+    use std::ptr;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
@@ -389,15 +385,9 @@ mod linux {
     }
 
     fn ask(file: &[u8]) -> Linux {
-        let program = nameless(file);
-        let ended = Command::new(format!("/proc/self/fd/{}", program.as_raw_fd()))
-            .env_clear()
-            .stdin(Stdio::null())
-            .status();
-        if ended.is_ok_and(|status| status.code() == Some(7)) {
-            Runs
-        } else {
-            Fails
+        match run(file, &[c"p"], &[]) {
+            Ok((ended, _)) if ended.code() == Some(7) => Runs,
+            _ => Fails,
         }
     }
     /// Root may use the addresses that a null pointer points to.

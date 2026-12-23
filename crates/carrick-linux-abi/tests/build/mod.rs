@@ -2,6 +2,19 @@
 use carrick_arch::PAGE;
 use carrick_elf::*;
 use carrick_wire::Writer;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io::{self, Read, Seek, Write},
+    iter,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::{CommandExt, ExitStatusExt},
+    },
+    process::{Command, ExitStatus},
+    ptr,
+};
 
 pub const P: u64 = PAGE as u64;
 pub const HEADER: usize = size_of::<FileHeader>();
@@ -56,17 +69,60 @@ pub fn file(header: &FileHeader, segments: &[Segment], code: &[u8]) -> Vec<u8> {
     file
 }
 
-/// A file that has no name. It may be run while it is open for writing. One with a name may not, and then a
+/// Runs a file with exactly these arguments, which may be none at all. Returns how it ended and what it wrote,
+/// or why Linux doesn't start it.
+///
+/// The file has no name. So it may be run while it is open for writing. One with a name may not, and then a
 /// process that another test starts at that moment would be in the way.
+///
+/// Many of these programs crash. Nobody may read the file, and so Linux makes no core dump, core(5). Where it
+/// hands them to a program, a thousand of them take minutes.
 #[cfg(target_os = "linux")]
-pub fn nameless(bytes: &[u8]) -> std::fs::File {
-    use std::{io::Write, os::fd::FromRawFd};
-    // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-        std::fs::File::from_raw_fd(fd)
+pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let nameless = |bytes: &[u8]| {
+        // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
+        let mut file = unsafe {
+            let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            File::from_raw_fd(fd)
+        };
+        file.write_all(bytes).unwrap();
+        file
     };
-    file.write_all(bytes).unwrap();
-    file
+    let (program, mut out) = (nameless(file), nameless(&[]));
+    // SAFETY: it only takes numbers.
+    assert_eq!(unsafe { libc::fchmod(program.as_raw_fd(), 0o111) }, 0);
+    let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
+
+    /// Pointers to strings, and then a null.
+    struct List(Vec<*const libc::c_char>);
+    // SAFETY: the strings live until `run` returns, and nobody writes there.
+    unsafe impl Send for List {}
+    // SAFETY: as above.
+    unsafe impl Sync for List {}
+    let list = |of: &[&CStr]| {
+        let all = of.iter().map(|text| text.as_ptr());
+        List(all.chain(iter::once(ptr::null())).collect())
+    };
+    let lists = [list(args), list(env)];
+    let mut command = Command::new("the file");
+    command.stdout(out.try_clone().unwrap());
+    // SAFETY: both are safe to call between fork and exec, signal-safety(7). The alarm goes on after the exec, so
+    // a program that never ends is noticed. And `Command` itself would give a file that isn't a program to a
+    // shell.
+    unsafe {
+        command.pre_exec(move || {
+            let [args, env] = &lists;
+            libc::alarm(60);
+            libc::execve(path.as_ptr(), args.0.as_ptr(), env.0.as_ptr());
+            Err(io::Error::last_os_error())
+        })
+    };
+    let ended = command.status()?;
+    assert_ne!(ended.signal(), Some(libc::SIGALRM), "it never ends");
+    assert!(!ended.core_dumped(), "each takes a while");
+    let mut wrote = Vec::new();
+    out.rewind().unwrap();
+    out.read_to_end(&mut wrote).unwrap();
+    Ok((ended, wrote))
 }

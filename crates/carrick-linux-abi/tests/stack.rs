@@ -155,56 +155,10 @@ fn a_program_can_read_its_first_stack() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::{
-        fs::File,
-        io::{Read, Seek},
-        iter::once,
-        os::{fd::AsRawFd, unix::process::ExitStatusExt},
-        process::ExitStatus,
-        ptr::{null, null_mut},
-    };
+    use std::os::unix::process::ExitStatusExt;
 
-    /// Runs a file with exactly these arguments, which may be none at all. Returns how it ended, and what it
-    /// wrote.
-    fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> (ExitStatus, Vec<u8>) {
-        let program = nameless(file);
-        let mut out: File = nameless(&[]);
-        let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
-        let list = |of: &[&CStr]| -> Vec<*mut libc::c_char> {
-            of.iter()
-                .map(|t| t.as_ptr().cast_mut())
-                .chain(once(null_mut()))
-                .collect()
-        };
-        let (args, env) = (list(args), list(env));
-        let mut status = 0;
-        // SAFETY: every pointer is to something that lives until the program has ended, and both lists end
-        // with a null.
-        unsafe {
-            let mut actions = std::mem::zeroed();
-            assert_eq!(libc::posix_spawn_file_actions_init(&raw mut actions), 0);
-            let done = libc::posix_spawn_file_actions_adddup2(&raw mut actions, out.as_raw_fd(), 1);
-            assert_eq!(done, 0);
-            let mut pid = 0;
-            let done = libc::posix_spawn(
-                &raw mut pid,
-                path.as_ptr(),
-                &raw const actions,
-                null(),
-                args.as_ptr(),
-                env.as_ptr(),
-            );
-            assert_eq!(done, 0, "Linux doesn't start it");
-            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
-            libc::posix_spawn_file_actions_destroy(&raw mut actions);
-        }
-        let mut wrote = Vec::new();
-        out.rewind().unwrap();
-        out.read_to_end(&mut wrote).unwrap();
-        (ExitStatus::from_raw(status), wrote)
-    }
     fn on_linux(file: &[u8], args: &[&CStr], env: &[&CStr]) -> Stack {
-        let (ended, wrote) = run(file, args, env);
+        let (ended, wrote) = run(file, args, env).expect("Linux starts it");
         assert!(ended.success(), "{ended}");
         let mut at = Cursor::new(&wrote);
         Stack {
@@ -318,7 +272,7 @@ mod linux {
             let mut segments = vec![load(RX, P, AT, P, P)];
             segments.extend(says.iter().map(|&flags| stack(flags)));
             let file = file(&header(AT, segments.len()), &segments, &page);
-            let (ended, _) = run(&file, &[c"p"], &[]);
+            let (ended, _) = run(&file, &[c"p"], &[]).expect("Linux starts it");
             let linux = match ended.signal() {
                 Some(libc::SIGILL) => true,
                 Some(libc::SIGSEGV) => false,
