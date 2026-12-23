@@ -4,15 +4,17 @@
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
 use carrick_wire::{Planted, Witness};
+use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
-    io::{Read, pipe},
+    io::{Read, Write, pipe},
     os::unix::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::channel,
+    sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc::channel},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How a test ended.
@@ -44,6 +46,8 @@ impl fmt::Display for How {
 pub struct Ran {
     pub how: How,
     pub said: String,
+    /// Wall-clock time of this run.
+    pub took: Duration,
 }
 
 impl Ran {
@@ -57,14 +61,65 @@ impl Ran {
     }
 }
 
-/// Runs what runs a single test, and kills it with all that it has started if it takes too long.
-///
-/// # Panics
-/// If it can't be started or killed.
-pub fn watch(mut command: Command, limit: Duration) -> Ran {
+/// Time spent inside test binaries, summed from their `test result: ...; finished in Xs` lines.
+pub fn test_time(said: &str) -> Duration {
+    said.lines()
+        .filter(|line| line.starts_with("test result: "))
+        .filter_map(|line| line.rsplit_once("finished in "))
+        .filter_map(|(_, rest)| rest.trim().strip_suffix('s')?.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .map(Duration::from_secs_f64)
+        .sum()
+}
+
+/// Whether `cargo` compiled anything during this run.
+pub fn compiled(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.trim_start().starts_with("Compiling "))
+}
+
+/// Time Cargo reported on its `Finished ... target(s) in Xs` line, if any.
+pub fn cargo_finished(said: &str) -> Option<Duration> {
+    said.lines()
+        .filter(|line| line.trim_start().starts_with("Finished "))
+        .filter_map(|line| line.rsplit_once("target(s) in "))
+        .filter_map(|(_, rest)| parse_cargo_duration(rest.trim()))
+        .next_back()
+}
+
+fn parse_cargo_duration(s: &str) -> Option<Duration> {
+    if let Some((mins, rest)) = s.split_once("m ") {
+        let m: f64 = mins.parse().ok()?;
+        let secs: f64 = rest.strip_suffix('s')?.parse().ok()?;
+        let total = m * 60.0 + secs;
+        (total.is_finite() && total >= 0.0).then(|| Duration::from_secs_f64(total))
+    } else {
+        let secs: f64 = s.strip_suffix('s')?.parse().ok()?;
+        (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    }
+}
+
+struct RawRun {
+    ended: bool,
+    succeeded: bool,
+    said: String,
+    took: Duration,
+}
+
+/// What to read of all that a command says.
+enum Reads {
+    All,
+    /// Its errors go where ours go, and its progress with them.
+    Output,
+}
+
+fn watch_raw(mut command: Command, read: Reads, limit: Duration) -> RawRun {
+    let started = Instant::now();
     let (mut from, to) = pipe().expect("a pipe");
-    let too = to.try_clone().expect("its other end again");
-    command.stdin(Stdio::null()).stdout(to).stderr(too);
+    if let Reads::All = read {
+        command.stderr(to.try_clone().expect("its other end again"));
+    }
+    command.stdin(Stdio::null()).stdout(to);
     let mut child = command
         .process_group(0)
         .spawn()
@@ -90,12 +145,365 @@ pub fn watch(mut command: Command, limit: Duration) -> Ran {
     }
     let status = child.wait().expect("our own child");
     let said = reader.join().expect("a reader that doesn't panic");
-    let how = if ended {
-        verdict(&said, status.success())
+    let took = started.elapsed();
+    RawRun {
+        ended,
+        succeeded: status.success(),
+        said,
+        took,
+    }
+}
+
+/// Runs what runs a single test, and kills it with all that it has started if it takes too long.
+///
+/// # Panics
+/// If it can't be started or killed.
+pub fn watch(command: Command, limit: Duration) -> Ran {
+    let raw = watch_raw(command, Reads::All, limit);
+    let how = if raw.ended {
+        verdict(&raw.said, raw.succeeded)
     } else {
         How::NeverEnded(limit)
     };
-    Ran { how, said }
+    Ran {
+        how,
+        said: raw.said,
+        took: raw.took,
+    }
+}
+
+/// One built test executable and the tests it contains.
+#[derive(Clone, Debug)]
+pub struct TestBinary {
+    pub package: String,
+    pub target: String,
+    pub exe: PathBuf,
+    pub manifest_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub tests: BTreeSet<String>,
+    /// Whether this binary links a real hypervisor backend (`carrick-kvm` / `kvm-ioctls` / `carrick-hvf` / `hv_vm_create`).
+    pub uses_vm: bool,
+}
+
+/// Whether `nm` symbol output indicates that a binary links a real hypervisor backend. `None` if there are no
+/// symbols: then nobody can tell.
+pub fn symbol_links_vm(nm_output: &str) -> Option<bool> {
+    let mut symbols = nm_output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next_back())
+        .peekable();
+    symbols.peek()?;
+    Some(symbols.any(|sym| {
+        matches!(sym, "hv_vm_create" | "_hv_vm_create")
+            || sym.contains("11carrick_kvm")
+            || sym.contains("10kvm_ioctls")
+            || sym.contains("11carrick_hvf")
+    }))
+}
+
+/// Runs `nm` on `exe` and reports whether it links a real hypervisor backend. A program without symbols is an
+/// error, or its machines would run beside each other, and nobody would know.
+pub fn uses_vm(exe: &Path) -> Result<bool, String> {
+    let out = Command::new("nm")
+        .arg(exe)
+        .output()
+        .map_err(|why| format!("run nm on {}: {why}", exe.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nm {} failed with {}:\n{}",
+            exe.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    symbol_links_vm(&stdout).ok_or_else(|| {
+        format!(
+            "nm finds no symbols in {}, so nobody knows whether it runs a machine",
+            exe.display()
+        )
+    })
+}
+
+/// Timing for building, signing, and indexing the test binaries before any mistake runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepTiming {
+    pub build: Duration,
+    pub sign: Duration,
+    pub list: Duration,
+    pub binaries: usize,
+    pub vm_binaries: usize,
+    pub tests: usize,
+}
+
+/// Parses `cargo metadata --no-deps --format-version=1` JSON into `package_id -> package_name`.
+pub fn parse_package_ids(metadata_json: &str) -> Result<BTreeMap<String, String>, String> {
+    let value: Value = serde_json::from_str(metadata_json)
+        .map_err(|why| format!("parse cargo metadata JSON: {why}"))?;
+    let packages = value
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata JSON has no `packages` array".to_owned())?;
+    let mut ids = BTreeMap::new();
+    for pkg in packages {
+        let id = pkg
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cargo metadata package has no `id`".to_owned())?;
+        let name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cargo metadata package has no `name`".to_owned())?;
+        ids.insert(id.to_owned(), name.to_owned());
+    }
+    Ok(ids)
+}
+
+/// Parses `cargo test --no-run --message-format=json` output into built test binaries (with empty `tests`).
+pub fn parse_artifacts(
+    messages_json: &str,
+    package_ids: &BTreeMap<String, String>,
+) -> Result<Vec<TestBinary>, String> {
+    let mut binaries = Vec::new();
+    for line in messages_json.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(line)
+            .map_err(|why| format!("parse cargo message JSON: {why}\n{line}"))?;
+        if msg.get("reason").and_then(Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if msg
+            .get("profile")
+            .and_then(|p| p.get("test"))
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let Some(exe) = msg.get("executable").and_then(Value::as_str) else {
+            continue;
+        };
+        let package_id = msg
+            .get("package_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `package_id`".to_owned())?;
+        let package = package_ids
+            .get(package_id)
+            .ok_or_else(|| format!("unknown package_id {package_id:?}"))?;
+        let target = msg
+            .get("target")
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `target.name`".to_owned())?;
+        let manifest_path = msg
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `manifest_path`".to_owned())?;
+        let manifest_path = PathBuf::from(manifest_path);
+        let manifest_dir = manifest_path
+            .parent()
+            .ok_or_else(|| format!("manifest path has no parent: {}", manifest_path.display()))?
+            .to_path_buf();
+        binaries.push(TestBinary {
+            package: package.clone(),
+            target: target.to_owned(),
+            exe: PathBuf::from(exe),
+            manifest_dir,
+            manifest_path,
+            tests: BTreeSet::new(),
+            uses_vm: false,
+        });
+    }
+    Ok(binaries)
+}
+
+/// Parses libtest's `--list --format terse` output into test paths.
+pub fn parse_test_list(said: &str) -> BTreeSet<String> {
+    said.lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lists the tests compiled into `exe`.
+pub fn list_tests(exe: &Path, limit: Duration) -> Result<BTreeSet<String>, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--list", "--format", "terse"]);
+    let raw = watch_raw(cmd, Reads::All, limit);
+    if !raw.ended {
+        return Err(format!(
+            "listing tests in {} timed out after {limit:?}",
+            exe.display()
+        ));
+    }
+    if !raw.succeeded {
+        return Err(format!(
+            "listing tests in {} failed:\n{}",
+            exe.display(),
+            raw.said
+        ));
+    }
+    Ok(parse_test_list(&raw.said))
+}
+
+/// Signs one built test executable before it is executed (used once per binary on macOS).
+pub type Signer<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+/// What Cargo prints for a program to read. Its errors go to ours.
+fn ask_cargo(command: Command, what: &str, limit: Duration) -> Result<String, String> {
+    let raw = watch_raw(command, Reads::Output, limit);
+    if !raw.ended {
+        return Err(format!("{what} is still running after {limit:?}"));
+    }
+    if !raw.succeeded {
+        return Err(format!("{what} failed"));
+    }
+    Ok(raw.said)
+}
+
+/// Builds all test binaries for `packages` in one Cargo invocation, signs each once if `sign` is given,
+/// and lists the tests in each binary. Neither may take longer than its limit: `build_limit` is for all packages
+/// together, `list_limit` for each binary.
+///
+/// # Panics
+/// If a program can't be started.
+pub fn build_tests(
+    root: &Path,
+    packages: &BTreeSet<&str>,
+    cargo: &str,
+    build_limit: Duration,
+    list_limit: Duration,
+    sign: Option<Signer<'_>>,
+) -> Result<(Vec<TestBinary>, PrepTiming), String> {
+    let mut cmd = Command::new(cargo);
+    cmd.args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(root);
+    let package_ids = parse_package_ids(&ask_cargo(cmd, "cargo metadata", build_limit)?)?;
+
+    let build_started = Instant::now();
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "--tests",
+        "--no-run",
+        "--message-format=json",
+    ])
+    .current_dir(root);
+    for pkg in packages {
+        cmd.args(["-p", pkg]);
+    }
+    let messages_json = ask_cargo(cmd, "cargo test --no-run", build_limit)?;
+    let build = build_started.elapsed();
+    let mut binaries = parse_artifacts(&messages_json, &package_ids)?;
+
+    let mut sign_took = Duration::ZERO;
+    if let Some(sign_one) = sign {
+        let sign_started = Instant::now();
+        let mut seen = BTreeSet::new();
+        for bin in &binaries {
+            if seen.insert(bin.exe.clone()) {
+                sign_one(&bin.exe)?;
+            }
+        }
+        sign_took = sign_started.elapsed();
+    }
+
+    let list_started = Instant::now();
+    let mut tests = 0usize;
+    let mut vm_binaries = 0usize;
+    for bin in &mut binaries {
+        bin.tests = list_tests(&bin.exe, list_limit)?;
+        bin.uses_vm = uses_vm(&bin.exe)?;
+        if bin.uses_vm {
+            vm_binaries += 1;
+        }
+        tests += bin.tests.len();
+    }
+    let list = list_started.elapsed();
+
+    let timing = PrepTiming {
+        build,
+        sign: sign_took,
+        list,
+        binaries: binaries.len(),
+        vm_binaries,
+        tests,
+    };
+    Ok((binaries, timing))
+}
+
+/// Returns whether running `test` (`package test::path`) would execute any binary that links a hypervisor.
+pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
+    let Some((package, path)) = test.split_once(' ') else {
+        return false;
+    };
+    binaries
+        .iter()
+        .any(|bin| bin.package == package && bin.tests.contains(path) && bin.uses_vm)
+}
+
+/// Runs a single witness directly against its built test binary (or binaries, if more than one matches).
+pub fn run_built(
+    binaries: &[TestBinary],
+    test: &str,
+    plant: Option<&str>,
+    cargo: &str,
+    extra_args: &[&str],
+    limit: Duration,
+) -> Ran {
+    let Some((package, path)) = test.split_once(' ') else {
+        panic!("expected `package test::path`, got {test:?}");
+    };
+    let matches: Vec<&TestBinary> = binaries
+        .iter()
+        .filter(|bin| bin.package == package && bin.tests.contains(path))
+        .collect();
+    if matches.is_empty() {
+        return Ran {
+            how: How::NotOne(0),
+            said: format!("no test `{path}` in package `{package}`\n"),
+            took: Duration::ZERO,
+        };
+    }
+    let run_one = |bin: &TestBinary| {
+        let mut cmd = Command::new(&bin.exe);
+        cmd.args(extra_args)
+            .args(["--exact", path])
+            .current_dir(&bin.manifest_dir)
+            .env("CARGO", cargo)
+            .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
+            .env("CARGO_MANIFEST_PATH", &bin.manifest_path);
+        match plant {
+            Some(name) => cmd.env("CARRICK_PLANTED", name),
+            None => cmd.env_remove("CARRICK_PLANTED"),
+        };
+        watch(cmd, limit)
+    };
+    if let [only] = matches.as_slice() {
+        return run_one(only);
+    }
+    let mut said = String::new();
+    let mut took = Duration::ZERO;
+    let mut all_passed = true;
+    let mut never_ended = None;
+    for bin in matches {
+        let ran = run_one(bin);
+        took += ran.took;
+        said.push_str(&ran.said);
+        if let How::NeverEnded(d) = ran.how {
+            never_ended.get_or_insert(d);
+        }
+        if ran.how != How::Passed {
+            all_passed = false;
+        }
+    }
+    let how = never_ended.map_or_else(|| verdict(&said, all_passed), How::NeverEnded);
+    Ran { how, said, took }
 }
 /// From the line in which each test program sums up. A package has several, and all but one find no test
 /// of that name.
@@ -119,6 +527,60 @@ fn verdict(said: &str, well: bool) -> How {
     }
 }
 
+/// Timing for one mistake across the runs executed specifically for it (excluding reused healthy runs).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Took {
+    pub name: &'static str,
+    pub wall: Duration,
+    pub healthy: Duration,
+    pub planted: Duration,
+    pub test: Duration,
+    pub build: Duration,
+    pub cargo_warm: Duration,
+    pub compiled: bool,
+    pub runs: u32,
+}
+impl Took {
+    pub fn outside_test(self) -> Duration {
+        self.wall.saturating_sub(self.test)
+    }
+    fn add_run(&mut self, ran: &Ran, is_healthy: bool) {
+        let test = test_time(&ran.said);
+        let outside = ran.took.saturating_sub(test);
+        self.runs += 1;
+        self.wall += ran.took;
+        self.test += test;
+        if compiled(&ran.said) {
+            self.compiled = true;
+            self.build += cargo_finished(&ran.said).unwrap_or(outside);
+        } else {
+            self.cargo_warm += cargo_finished(&ran.said).unwrap_or(Duration::ZERO);
+        }
+        if is_healthy {
+            self.healthy += ran.took;
+        } else {
+            self.planted += ran.took;
+        }
+    }
+}
+
+/// Wall time spent in each phase of [`check_scheduled`], and how many runs there were.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseTiming {
+    pub non_vm_parallel: Duration,
+    pub vm_serial: Duration,
+    pub vm_waits_healthy: Duration,
+    pub vm_waits_planted: Duration,
+    pub non_vm_runs: usize,
+    pub vm_serial_runs: usize,
+    pub vm_waits_healthy_runs: usize,
+    pub vm_waits_planted_runs: usize,
+}
+
+/// A planted run that takes this long does nothing but wait, or nearly. So whoever takes longer alone may
+/// belong beside the others that wait, and whoever ends sooner there doesn't.
+pub const WAITS: Duration = Duration::from_secs(10);
+
 /// What came of it.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -127,6 +589,15 @@ pub struct Report {
     /// Those that show only on another CPU, or under Miri, and where that is.
     pub left_out: Vec<(&'static str, &'static str)>,
     pub errors: Vec<String>,
+    /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
+    /// it mustn't go unnoticed.
+    pub slow_alone: Vec<(&'static str, Duration)>,
+    /// Those that `Schedule::wait_cores` knows, and that ended sooner than that.
+    pub hardly_waited: Vec<(&'static str, Duration)>,
+    /// Per-mistake timing for every mistake that ran on this CPU.
+    pub took: Vec<Took>,
+    /// Wall time for each execution phase.
+    pub phases: PhaseTiming,
 }
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -143,10 +614,301 @@ impl fmt::Display for Report {
     }
 }
 
-/// Tries every mistake that can show on `cpu`. Its tests must pass with nothing planted, and with it they
-/// must fail and say so.
+/// How [`check_scheduled`] partitions runs across non-VM parallel workers, the serial VM lane,
+/// and the concurrent batches of known waiting VM mistakes.
+pub struct Schedule<'a> {
+    pub cpu: &'a str,
+    pub workers: usize,
+    pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
+    /// Returns `Some(busy_cores)` if a mistake's planted run is known to wait until a limit
+    /// and may wait beside other such mistakes within the core budget.
+    pub wait_cores: &'a (dyn Fn(&'static str) -> Option<usize> + Sync),
+}
+
+struct MistakeState {
+    name: &'static str,
+    tests: &'static [Witness],
+    outcomes: Vec<Option<Result<String, String>>>,
+    took: Took,
+}
+impl MistakeState {
+    /// What one of its tests has said. After the last one, everybody hears of it.
+    fn settle(&mut self, witness: usize, outcome: Result<String, String>) {
+        self.outcomes[witness] = Some(outcome);
+        if self.outcomes.iter().any(Option::is_none) {
+            return;
+        }
+        let summary = format_took(&self.took);
+        if errors_of(self.name, &self.outcomes).is_empty() {
+            let words: Vec<&str> = self
+                .outcomes
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|w| w.as_str())
+                .collect();
+            println!(
+                "noticed   {}  {summary}\n    {}",
+                self.name,
+                words.join("\n    ")
+            );
+        } else {
+            println!("ERROR     {}  {summary}", self.name);
+        }
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// What is wrong with a mistake, from what each of its tests has said. Without an error, all of them noticed it.
+/// A test that nobody ran has noticed nothing.
+pub fn errors_of(name: &str, outcomes: &[Option<Result<String, String>>]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(format!("{name}: {why}")),
+            None => Some(format!("{name}: internal error: witness did not run")),
+        })
+        .collect()
+}
+
+fn format_took(took: &Took) -> String {
+    let tag = if took.compiled { " [built]" } else { "" };
+    format!(
+        "({:.2}s: healthy {:.2}s, planted {:.2}s, test {:.2}s, outside {:.2}s, cargo {:.2}s, build {:.2}s){tag}",
+        took.wall.as_secs_f64(),
+        took.healthy.as_secs_f64(),
+        took.planted.as_secs_f64(),
+        took.test.as_secs_f64(),
+        took.outside_test().as_secs_f64(),
+        took.cargo_warm.as_secs_f64(),
+        took.build.as_secs_f64(),
+    )
+}
+
+fn judge_healthy(witness: &Witness, before: &Ran) -> Result<(), String> {
+    let wrong = |what: String| {
+        let said: String = before.said.lines().map(|l| format!("    {l}\n")).collect();
+        Err(format!("{what}\n{said}"))
+    };
+    if before.how != How::Passed {
+        let what = format!("with nothing planted, `{}` {}", witness.test, before.how);
+        return wrong(what);
+    }
+    if before.said.lines().any(|line| line.contains(witness.says)) {
+        let what = format!(
+            "with nothing planted, `{}` says {:?} too",
+            witness.test, witness.says
+        );
+        return wrong(what);
+    }
+    Ok(())
+}
+
+fn judge_planted(witness: &Witness, with: &Ran) -> Result<String, String> {
+    let wrong = |what: String| {
+        let said: String = with.said.lines().map(|l| format!("    {l}\n")).collect();
+        Err(format!("{what}\n{said}"))
+    };
+    if with.how != How::Failed {
+        let what = format!("with it planted, `{}` {}", witness.test, with.how);
+        return wrong(what);
+    }
+    match with.said.lines().find(|line| line.contains(witness.says)) {
+        Some(line) => Ok(line.trim().to_owned()),
+        None => {
+            let what = format!(
+                "with it planted, `{}` fails, but doesn't say {:?}",
+                witness.test, witness.says
+            );
+            wrong(what)
+        }
+    }
+}
+
+/// Tries every mistake that can show on `cpu`, serially.
 /// `run` gets a test, as `package test::path`, and the name of what to plant.
-pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran) -> Report {
+pub fn check(
+    all: &[Planted],
+    cpu: &str,
+    run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
+) -> Report {
+    check_scheduled(
+        all,
+        &Schedule {
+            cpu,
+            workers: 1,
+            is_vm: &|_| true,
+            wait_cores: &|_| None,
+        },
+        run,
+    )
+}
+
+/// One mistake with one of its tests, and how many cores that keeps busy.
+#[derive(Clone, Copy)]
+struct Try {
+    mistake: usize,
+    witness: usize,
+    cores: usize,
+}
+/// The tests of a phase, in the order of the list, each with the mistakes that it must notice there.
+type Lane = Vec<(&'static str, Vec<Try>)>;
+fn add_to(lane: &mut Lane, test: &'static str, one: Try) {
+    match lane.iter_mut().find(|(known, _)| *known == test) {
+        Some((_, users)) => users.push(one),
+        None => lane.push((test, vec![one])),
+    }
+}
+
+enum Job {
+    /// A test with nothing planted, once for all who need it.
+    Healthy(&'static str, Vec<Try>),
+    Planted(Try),
+}
+impl Job {
+    fn cores(&self) -> usize {
+        match self {
+            Job::Healthy(_, users) => users.iter().map(|one| one.cores).max().unwrap_or(0),
+            Job::Planted(one) => one.cores,
+        }
+    }
+}
+
+/// Whoever had it may have panicked. Then the runner ends too, but not before all others have come to their end.
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What has come of all mistakes so far.
+struct Board<'a> {
+    states: Mutex<Vec<MistakeState>>,
+    run: &'a (dyn Fn(&str, Option<&str>) -> Ran + Sync),
+}
+impl Board<'_> {
+    /// Runs `test` with nothing planted. Returns those of its `users` that may go on.
+    fn healthy(&self, test: &str, users: &[Try]) -> Vec<Try> {
+        let ran = (self.run)(test, None);
+        let mut states = lock(&self.states);
+        // Its time counts once.
+        if let Some(first) = users.first() {
+            states[first.mistake].took.add_run(&ran, true)
+        }
+        let mut go_on = Vec::new();
+        for one in users {
+            let state = &mut states[one.mistake];
+            match judge_healthy(&state.tests[one.witness], &ran) {
+                Ok(()) => go_on.push(*one),
+                Err(why) => state.settle(one.witness, Err(why)),
+            }
+        }
+        go_on
+    }
+    /// Runs the test with the mistake planted. Returns whose it is, and how long that took.
+    fn planted(&self, one: Try) -> (&'static str, Duration) {
+        let (name, witness) = {
+            let state = &lock(&self.states)[one.mistake];
+            (state.name, &state.tests[one.witness])
+        };
+        let ran = (self.run)(witness.test, Some(name));
+        let state = &mut lock(&self.states)[one.mistake];
+        state.took.add_run(&ran, false);
+        state.settle(one.witness, judge_planted(witness, &ran));
+        (name, ran.took)
+    }
+}
+
+/// What still has to run, and what does.
+struct Jobs<J> {
+    waiting: VecDeque<J>,
+    running: usize,
+    cores: usize,
+    /// One has panicked, so nobody starts another.
+    broken: bool,
+}
+/// The place of one that runs. It gives that back however it ends, or everybody would wait for it for ever.
+struct Place<'a, J> {
+    jobs: &'a Mutex<Jobs<J>>,
+    news: &'a Condvar,
+    cores: usize,
+}
+impl<J> Drop for Place<'_, J> {
+    fn drop(&mut self) {
+        let mut jobs = lock(self.jobs);
+        jobs.running -= 1;
+        jobs.cores -= self.cores;
+        jobs.broken |= thread::panicking();
+        self.news.notify_all();
+    }
+}
+
+/// Runs `first`, and then whatever comes of each, side by side: always the next one for which there are cores
+/// enough. One that needs more than all of `cores` runs once nobody else needs any. Returns how many it ran.
+///
+/// # Panics
+/// If one of them does. Those that run beside it come to their end first, and nobody starts another.
+fn side_by_side<J: Send>(
+    first: impl IntoIterator<Item = J>,
+    cores: usize,
+    needs: impl Fn(&J) -> usize,
+    run: impl Fn(J) -> Vec<J> + Sync,
+) -> usize {
+    let jobs = Mutex::new(Jobs {
+        waiting: first.into_iter().collect(),
+        running: 0,
+        cores: 0,
+        broken: false,
+    });
+    let (news, run) = (Condvar::new(), &run);
+    let mut ran = 0;
+    thread::scope(|scope| {
+        loop {
+            let (job, place) = {
+                let mut now = lock(&jobs);
+                loop {
+                    if now.broken {
+                        return;
+                    }
+                    let fits = |job: &J| now.cores == 0 || now.cores + needs(job) <= cores;
+                    let next = now.waiting.iter().position(fits);
+                    if let Some(job) = next.and_then(|n| now.waiting.remove(n)) {
+                        let cores = needs(&job);
+                        now.running += 1;
+                        now.cores += cores;
+                        let (jobs, news) = (&jobs, &news);
+                        break (job, Place { jobs, news, cores });
+                    }
+                    if now.running == 0 {
+                        return;
+                    }
+                    now = news.wait(now).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            ran += 1;
+            scope.spawn(move || {
+                let more = run(job);
+                lock(place.jobs).waiting.extend(more);
+                drop(place)
+            });
+        }
+    });
+    ran
+}
+
+/// Tries every mistake that can show on `schedule.cpu`. A test runs with nothing planted before anybody plants a
+/// mistake for it, in the same company, and it must pass there:
+/// 1. Tests without a machine run side by side, on `schedule.workers` cores.
+/// 2. Tests with a machine run strictly one at a time.
+/// 3. Mistakes that `schedule.wait_cores` knows only wait for a limit. They do so beside each other, on all cores
+///    but one: first their tests with nothing planted, and once all of those have passed or failed, the mistakes.
+///
+/// # Panics
+/// If `run` does.
+pub fn check_scheduled(
+    all: &[Planted],
+    schedule: &Schedule<'_>,
+    run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
+) -> Report {
     let mut report = Report::default();
     if all.is_empty() {
         report.errors.push("there is nothing to plant".into())
@@ -158,69 +920,136 @@ pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran
             report.errors.push(both);
         }
     }
-    let mut healthy = BTreeMap::new();
+
+    let mut states: Vec<MistakeState> = Vec::new();
+    let (mut without, mut alone, mut waiting) = (Lane::new(), Lane::new(), Lane::new());
     for mistake in all {
         let name = mistake.name;
-        if let Some(only) = mistake.only_on.filter(|only| *only != cpu) {
+        if let Some(only) = mistake.only_on.filter(|only| *only != schedule.cpu) {
             println!("left out  {name}, only for {only}");
             report.left_out.push((name, only));
             continue;
         }
-        let mut errors = Vec::new();
-        let mut words = Vec::new();
-        for witness in mistake.tests {
-            match notices(witness, name, &mut healthy, run) {
-                Ok(line) => words.push(line),
-                Err(why) => errors.push(format!("{name}: {why}")),
+        let waits = (schedule.wait_cores)(name);
+        for (witness, Witness { test, .. }) in mistake.tests.iter().enumerate() {
+            let (lane, cores) = match ((schedule.is_vm)(test), waits) {
+                (false, None) => (&mut without, 1),
+                (true, None) => (&mut alone, 1),
+                (true, Some(cores)) => (&mut waiting, cores),
+                (false, Some(_)) => {
+                    let what = "should wait beside other machines, and has none";
+                    report.errors.push(format!("{name}: `{test}` {what}"));
+                    (&mut without, 1)
+                }
+            };
+            let mistake = states.len();
+            let one = Try {
+                mistake,
+                witness,
+                cores,
+            };
+            add_to(lane, test, one);
+        }
+        states.push(MistakeState {
+            name,
+            tests: mistake.tests,
+            outcomes: vec![None; mistake.tests.len()],
+            took: Took {
+                name,
+                ..Took::default()
+            },
+        });
+    }
+    let board = Board {
+        states: Mutex::new(states),
+        run,
+    };
+    let healthy = |lane: Lane| {
+        lane.into_iter()
+            .map(|(test, users)| Job::Healthy(test, users))
+    };
+
+    let started = Instant::now();
+    let runs = side_by_side(
+        healthy(without),
+        schedule.workers.max(1),
+        Job::cores,
+        |job| match job {
+            Job::Healthy(test, users) => {
+                let go_on = board.healthy(test, &users);
+                go_on.into_iter().map(Job::Planted).collect()
+            }
+            Job::Planted(one) => {
+                board.planted(one);
+                Vec::new()
+            }
+        },
+    );
+    report.phases.non_vm_parallel = started.elapsed();
+    report.phases.non_vm_runs = runs;
+
+    let started = Instant::now();
+    for (test, users) in alone {
+        let go_on = board.healthy(test, &users);
+        report.phases.vm_serial_runs += 1 + go_on.len();
+        for one in go_on {
+            let (name, took) = board.planted(one);
+            if took > WAITS {
+                report.slow_alone.push((name, took))
             }
         }
-        if errors.is_empty() {
-            println!("noticed   {name}\n    {}", words.join("\n    "));
-            report.noticed.push(name);
-        } else {
-            println!("ERROR     {name}");
-            report.errors.append(&mut errors);
+    }
+    report.phases.vm_serial = started.elapsed();
+
+    // One core stays free for whoever has to look at a clock.
+    let cores = schedule.workers.saturating_sub(1).max(1);
+    let started = Instant::now();
+    let go_on = Mutex::new(Vec::new());
+    let runs = side_by_side(healthy(waiting), cores, Job::cores, |job| {
+        if let Job::Healthy(test, users) = job {
+            let mut passed = board.healthy(test, &users);
+            lock(&go_on).append(&mut passed)
         }
+        Vec::new()
+    });
+    report.phases.vm_waits_healthy = started.elapsed();
+    report.phases.vm_waits_healthy_runs = runs;
+
+    let started = Instant::now();
+    let mut go_on = go_on.into_inner().unwrap_or_else(PoisonError::into_inner);
+    go_on.sort_by_key(|one| (one.cores, one.mistake, one.witness));
+    let waited = Mutex::new(Vec::new());
+    let runs = side_by_side(
+        go_on,
+        cores,
+        |one| one.cores,
+        |one| {
+            let ended = board.planted(one);
+            lock(&waited).push(ended);
+            Vec::new()
+        },
+    );
+    report.phases.vm_waits_planted = started.elapsed();
+    report.phases.vm_waits_planted_runs = runs;
+    let waited = waited.into_inner().unwrap_or_else(PoisonError::into_inner);
+    report.hardly_waited = waited
+        .into_iter()
+        .filter(|(_, took)| *took < WAITS)
+        .collect();
+
+    for state in board
+        .states
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        let mut errors = errors_of(state.name, &state.outcomes);
+        if errors.is_empty() {
+            report.noticed.push(state.name)
+        }
+        report.errors.append(&mut errors);
+        report.took.push(state.took);
     }
     report
-}
-
-/// The line in which the test says that it has noticed the mistake `name`, or what is wrong instead.
-fn notices(
-    &Witness { test, says }: &Witness,
-    name: &str,
-    healthy: &mut BTreeMap<&'static str, Ran>,
-    run: &dyn Fn(&str, Option<&str>) -> Ran,
-) -> Result<String, String> {
-    let line = |ran: &Ran| {
-        let line = ran.said.lines().find(|line| line.contains(says));
-        line.map(|line| line.trim().to_owned())
-    };
-    let wrong = |what: String, ran: &Ran| {
-        let said: String = ran.said.lines().map(|l| format!("    {l}\n")).collect();
-        Err(format!("{what}\n{said}"))
-    };
-    let before = healthy.entry(test).or_insert_with(|| run(test, None));
-    if before.how != How::Passed {
-        let what = format!("with nothing planted, `{test}` {}", before.how);
-        return wrong(what, before);
-    }
-    if line(before).is_some() {
-        let what = format!("with nothing planted, `{test}` says {says:?} too");
-        return wrong(what, before);
-    }
-    let with = run(test, Some(name));
-    if with.how != How::Failed {
-        let what = format!("with it planted, `{test}` {}", with.how);
-        return wrong(what, &with);
-    }
-    line(&with).map_or_else(
-        || {
-            let what = format!("with it planted, `{test}` fails, but doesn't say {says:?}");
-            wrong(what, &with)
-        },
-        Ok,
-    )
 }
 
 /// The crates that have a list which isn't among `all`, so that nobody would try their mistakes.
