@@ -1,5 +1,6 @@
 //! What a registry says about an image, read with suspicion.
 use crate::{Digest, Error, Limits, Platform, error::excerpt};
+use carrick_wire::wrong;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -8,6 +9,7 @@ use std::collections::BTreeMap;
 pub enum Packed {
     Plain,
     Gzip,
+    Zstd,
 }
 
 /// A blob that a manifest names. Its size is only what the manifest says.
@@ -132,7 +134,7 @@ impl Manifest {
             settings: settings.blob(),
             layers: layers.collect::<Result<_, Error>>()?,
         };
-        if manifest.size().is_none_or(|all| all > limits.image) {
+        if manifest.size().is_none_or(|all| all > limits.image) && !wrong!(ImageOfAnySize) {
             return Err(Error::TooBig {
                 what: "the image",
                 most: limits.image,
@@ -159,6 +161,12 @@ fn packed(kind: &str) -> Result<Packed, Error> {
         | "application/vnd.docker.image.rootfs.diff.tar" => Ok(Packed::Plain),
         "application/vnd.oci.image.layer.v1.tar+gzip"
         | "application/vnd.docker.image.rootfs.diff.tar.gzip" => Ok(Packed::Gzip),
+        "application/vnd.oci.image.layer.v1.tar+zstd"
+        | "application/vnd.docker.image.rootfs.diff.tar.zstd"
+            if !wrong!(NoZstd) =>
+        {
+            Ok(Packed::Zstd)
+        }
         other => {
             let other = excerpt(other);
             Err(Error::NotAnImage(format!(

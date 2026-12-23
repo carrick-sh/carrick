@@ -3,6 +3,7 @@
 //! Whatever a registry sends may be a lie. So everything has a limit, an address is looked at before anybody goes
 //! there, and nothing here decides that bytes are good: that is up to their digest.
 use crate::{Digest, Error, Limits, Reference, error::excerpt, manifest};
+use carrick_wire::wrong;
 use serde::Deserialize;
 use std::{
     io::{self, Read},
@@ -89,7 +90,10 @@ impl Registry {
         loop {
             let ours = at.scheme() == self.home.scheme() && at.authority() == self.home.authority();
             // Whoever else we are sent to gets no token.
-            let token = self.token.as_ref().filter(|_| ours);
+            let token = self
+                .token
+                .as_ref()
+                .filter(|_| ours || wrong!(TokenGoesAlong));
             let token = token.map(|token| token.0.clone());
             let answer = self.ask(&at, accept, token)?;
             match answer.status() {
@@ -108,7 +112,9 @@ impl Registry {
                     };
                     at = self.beside(&at, to)?;
                 }
-                StatusCode::UNAUTHORIZED if ours && may_ask => {
+                StatusCode::UNAUTHORIZED
+                    if ours && may_ask && !(self.token.is_some() && wrong!(OneTokenForAll)) =>
+                {
                     may_ask = false;
                     self.token = Some(self.log_in(answer.headers())?);
                 }
@@ -164,8 +170,12 @@ impl Registry {
         }
         let answer = self.short(answer, "a token", TOKEN)?;
         // What serde says about bad JSON may have a part of the token in it.
-        let answer: Answer = serde_json::from_slice(&answer)
-            .map_err(|_| no(&server, "its answer makes no sense"))?;
+        let answer: Answer = serde_json::from_slice(&answer).map_err(|why| {
+            if wrong!(SaysWhatTheTokenIs) {
+                return no(&server, &why.to_string());
+            }
+            no(&server, "its answer makes no sense")
+        })?;
         let token = answer.token.or(answer.access_token);
         let token = token.ok_or_else(|| no(&server, "there is none in its answer"))?;
         let mut token = HeaderValue::try_from(format!("Bearer {token}"))
@@ -192,6 +202,11 @@ impl Registry {
         what: &'static str,
         most: u64,
     ) -> Result<Vec<u8>, Error> {
+        let most = if wrong!(AnyLengthWillDo) {
+            u64::MAX
+        } else {
+            most
+        };
         let mut bytes = Vec::new();
         // One more, to see that there is more.
         let mut some = answer
@@ -258,7 +273,7 @@ fn beside(here: &Uri, to: &str) -> Result<Uri, &'static str> {
     if to.scheme() != https && to.scheme() != http {
         return Err("it is neither http nor https");
     }
-    if here.scheme() == https && to.scheme() == http {
+    if here.scheme() == https && to.scheme() == http && !wrong!(LeavesHttps) {
         return Err("it leads from https to http");
     }
     Ok(to)

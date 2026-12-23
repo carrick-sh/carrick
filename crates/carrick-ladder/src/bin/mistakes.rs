@@ -84,6 +84,7 @@ fn main() -> ExitCode {
         carrick_linux_abi::mistakes::MISTAKES,
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
+        carrick_oci::mistakes::MISTAKES,
         carrick_soft::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
         carrick_sync::mistakes::MISTAKES,

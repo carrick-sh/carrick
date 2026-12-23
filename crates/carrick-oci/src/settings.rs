@@ -1,5 +1,6 @@
 //! What an image says about how to run its program.
 use crate::{Digest, Error, Platform, error::excerpt, manifest::ForPlatform};
+use carrick_wire::wrong;
 use serde::Deserialize;
 
 /// How the image's own program is started. Whoever starts a container may say otherwise.
@@ -62,7 +63,7 @@ pub(crate) fn read(
     let raw: Raw = serde_json::from_slice(bytes)
         .map_err(|why| Error::NotAnImage(format!("its settings: {}", excerpt(&why.to_string()))))?;
     // A name without a list of images says only here which CPU it is for.
-    if !platform.takes(&raw.platform) {
+    if !platform.takes(&raw.platform) && !wrong!(AnyCpuWillDo) {
         let ForPlatform {
             os, architecture, ..
         } = raw.platform;

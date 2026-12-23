@@ -22,7 +22,7 @@ fn refused_with(registry: &Registry, folder: &Folder, limits: &Limits) -> Error 
     );
     // Whatever goes wrong, nobody hears a token.
     let words = format!("{why} {why:?}");
-    assert!(!words.contains("secret"), "{words}");
+    assert!(!words.contains("secret"), "a token is in this: {words}");
     why
 }
 fn blob_path(bytes: &[u8]) -> String {

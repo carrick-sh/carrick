@@ -1,6 +1,6 @@
 //! What a pull gets, from a registry that does as it should.
 use super::{registry::*, *};
-use carrick_oci::{Digest, Packed};
+use carrick_oci::{Digest, Layer, Packed};
 
 #[test]
 fn a_pull_brings_the_whole_image() {
@@ -79,7 +79,7 @@ fn an_image_for_another_cpu_is_an_error() {
     registry.add_manifest("a", "list", &index(&[(Platform::Amd64, &other)]));
     let store = Store::open(folder.path()).unwrap();
     for rest in ["a:alone", "a:list"] {
-        let why = pull(&store, &registry, rest).unwrap_err();
+        let why = pull(&store, &registry, rest).expect_err("it should have been refused");
         assert!(
             matches!(why, Error::NotForThisCpu { wanted: CPU, .. }),
             "{why}"
@@ -90,6 +90,38 @@ fn an_image_for_another_cpu_is_an_error() {
     // Nobody needed its layer.
     let layer = Digest::of(b"x86").to_string();
     assert_eq!(Registry::count(&registry.asked(), &layer), 0);
+}
+
+/// The store keeps a layer as it came. Whoever unpacks it has to know how.
+#[test]
+fn a_layer_comes_in_one_of_three_ways() {
+    let kinds = [
+        ("application/vnd.oci.image.layer.v1.tar", Packed::Plain),
+        (
+            "application/vnd.docker.image.rootfs.diff.tar",
+            Packed::Plain,
+        ),
+        ("application/vnd.oci.image.layer.v1.tar+gzip", Packed::Gzip),
+        (
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            Packed::Gzip,
+        ),
+        ("application/vnd.oci.image.layer.v1.tar+zstd", Packed::Zstd),
+        (
+            "application/vnd.docker.image.rootfs.diff.tar.zstd",
+            Packed::Zstd,
+        ),
+    ];
+    let (registry, folder) = (Registry::new(), Folder::new());
+    let mut made = image(CPU, &kinds.map(|(kind, _)| kind));
+    let layers = kinds.map(|(kind, _)| blob(kind, kind.as_bytes()));
+    made.manifest = manifest(&blob(SETTINGS, &made.blobs[0]), &layers);
+    registry.add("a", "1", &made);
+    let store = Store::open(folder.path()).unwrap();
+    let pulled = pull(&store, &registry, "a:1").expect("all of these are layers");
+    assert_eq!(contents(&pulled), kinds.map(|(kind, _)| kind));
+    let packed: Vec<_> = pulled.layers().iter().map(Layer::packed).collect();
+    assert_eq!(packed, kinds.map(|(_, packed)| packed));
 }
 
 #[test]

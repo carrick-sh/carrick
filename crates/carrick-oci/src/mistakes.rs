@@ -36,4 +36,20 @@ carrick_wire::mistakes! {
     ImagesLetGo => ["carrick-oci locks::a_clean_up_waits_for_an_open_image" says "it doesn't wait for an image"];
     /// Between the look at an ID and the removal of its name, a pull can give that name another image.
     RemovesBesideOthers => ["carrick-oci locks::a_removal_by_id_never_takes_what_came_since" says "the new image has gone"];
+    /// A layer that is packed with zstd is no layer.
+    NoZstd => ["carrick-oci pull::a_layer_comes_in_one_of_three_ways" says "all of these are layers"];
+    /// Whoever a registry sends us to gets its token.
+    TokenGoesAlong => ["carrick-oci hostile::a_redirect_gets_no_token" says "somebody else got the token"];
+    /// A pull asks for one token, and ends when that has run out.
+    OneTokenForAll => ["carrick-oci hostile::a_token_may_run_out" says "status: 401"];
+    /// What the token server said is in the error, and a part of the token with it.
+    SaysWhatTheTokenIs => ["carrick-oci hostile::a_registry_that_wants_a_login_is_refused" says "a token is in this"];
+    /// A manifest goes into memory, however long it is.
+    AnyLengthWillDo => ["carrick-oci hostile::a_document_that_is_too_long_is_refused" says "its bytes have another digest"];
+    /// Nobody adds up what the layers have before the first one is asked for.
+    ImageOfAnySize => ["carrick-oci hostile::an_image_that_is_too_large_is_refused" says "it should have been refused"];
+    /// A registry may send us from https to http.
+    LeavesHttps => ["carrick-oci registry::tests::an_address_is_looked_at_first" says "http://ghcr.io/x: Ok("];
+    /// An image that has no list is taken for any CPU.
+    AnyCpuWillDo => ["carrick-oci pull::an_image_for_another_cpu_is_an_error" says "it should have been refused"];
 }
