@@ -126,13 +126,14 @@ macro_rules! mistakes {
         /// What [`wrong!`]($crate::wrong!) may name in this crate.
         #[cfg(carrick_planted)]
         #[derive(Clone, Copy, Debug)]
-        pub enum Mistake { $($(#[$about])* $name),+ }
+        #[repr(u32)]
+        pub enum Mistake {
+            $($(#[$about])* $name = $crate::mistake_number($crate::mistakes!(@name $name))),+
+        }
         #[cfg(carrick_planted)]
         impl Mistake {
             pub const fn number(self) -> u32 {
-                match self {
-                    $(Mistake::$name => const { $crate::mistake_number($crate::mistakes!(@name $name)) },)+
-                }
+                self as u32
             }
         }
         #[cfg(carrick_planted)]
