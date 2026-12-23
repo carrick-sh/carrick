@@ -9,7 +9,7 @@ use carrick_sync::{
     At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
     TablesL, Top,
 };
-use carrick_wire::{check, must, stop};
+use carrick_wire::{check, must, stop, wrong};
 use core::{marker::PhantomData, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -132,6 +132,9 @@ impl<S: Sys> Private<S> {
     }
     /// Before any of them may be run.
     fn publish_code(&self, pages: Pages) {
+        if wrong!(CodeNotPublished) {
+            return;
+        }
         (0..pages.0)
             .filter_map(|n| self.slot(n).frame())
             .for_each(S::A::publish_code)

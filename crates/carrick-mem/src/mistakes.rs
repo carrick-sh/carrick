@@ -1,0 +1,26 @@
+//! What can go wrong in this crate, and who notices.
+carrick_wire::mistakes! {
+    /// A frame that was used before is given out with what somebody wrote there.
+    FrameNotZeroed => ["carrick-ladder freed_frames_are_never_read" says "a frame wasn't zeroed"];
+    /// Neighbouring frames begin anywhere, and not at a multiple of their size.
+    RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
+    /// A space keeps a count on its first page table, so the frame never comes back.
+    RootStaysOut => ["carrick-ladder an_empty_space_gives_back_its_root"
+        says "the tables of old spaces came back"];
+    /// A space loses every page table but its first.
+    TablesStayOut => ["carrick-ladder a_space_gives_back_every_frame" says "a frame stayed behind"];
+    /// New entries are written, but no barrier follows before the lock opens.
+    EntriesNotPublished => ["carrick-ladder a_space_gives_back_every_frame"
+        says "new entries weren't published"];
+    /// A right is taken away in the page tables, and the CPUs aren't told.
+    ProtectDoesntFlush => ["carrick-ladder a_right_goes_everywhere" says "a right was still there"];
+    /// A CPU that remembers the page without the new right goes on refusing.
+    /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
+    /// Upgrades"), so there only the number of flushes shows it. On other CPUs
+    /// `a_right_that_is_added_works_at_once` can fail too.
+    AddedRightDoesntFlush => ["carrick-ladder a_right_goes_everywhere"
+        says "flushes, once the rights are Some(Rights { write: true"];
+    /// A CPU still has the page's old code when the new code may run.
+    CodeNotPublished => ["carrick-ladder code_runs_once_it_may" says "a CPU ran old code"]
+        only_on "aarch64";
+}

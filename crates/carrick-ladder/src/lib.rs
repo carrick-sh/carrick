@@ -14,6 +14,8 @@ pub mod native;
 #[cfg(target_os = "none")]
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
+pub mod plant;
+#[cfg(not(target_os = "none"))]
 pub mod programs;
 #[cfg(not(target_os = "none"))]
 pub mod toy;

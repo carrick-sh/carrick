@@ -96,6 +96,9 @@ fn map(
     };
     space.map(&mut cx.at, &cx.me, new)
 }
+fn protect(cx: &mut Cx, space: &Space, range: VaRange, to: Option<Rights>) -> Result<(), MapError> {
+    space.protect(&mut cx.at, &cx.me, range, to)
+}
 /// Whether all of it was written. If not, how much was.
 fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
     let range = UserRange::new(at, bytes.len()).expect("in the user half");
@@ -124,8 +127,11 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 const MANY: usize = 70;
 
 /// The first CPU takes a right away and gives it back, in one mapping and then in the other. The other
-/// CPUs write there all the time. Whatever `protect` has said is so on every CPU.
-fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads_too: bool) {
+/// CPUs use the pages all the time. Whatever `protect` has said is so on every CPU.
+///
+/// `reads` if they only read while the right is gone. So they remember the page without the right, and a
+/// refused write doesn't make them forget it.
+fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
     let space = Active::shared(cx);
     let lens = [1, MANY];
     let places = lens.map(|pages| (1 << 21) + (pages * PAGE) as u64);
@@ -136,7 +142,7 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads_too: bool) {
     }
     cx.meet();
     if cx.cpu.0 != 0 {
-        return write_until_the_end(cx, &space, places, reads_too);
+        return use_until_the_end(cx, &space, places, reads);
     }
     let mut step = 0;
     let mut next = || {
@@ -150,37 +156,27 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads_too: bool) {
             core::hint::spin_loop()
         }
     };
-    let flushes = || OneEach::counts()[Count::Flush as usize];
     for round in 0..cx.rounds() as usize {
         let which = round % 2;
         let range = range(va(places[which]), lens[which]);
         let to = away[round / 2 % away.len()];
         everybody_sees(cx);
 
-        let before = flushes();
         next();
-        space
-            .protect(&mut cx.at, &cx.me, range, to)
-            .expect("it's mapped");
+        protect(cx, &space, range, to).expect("it's mapped");
         next();
-        assert_eq!(flushes() - before, 1, "one flush, however many pages");
         everybody_sees(cx);
 
-        let before = flushes();
         next();
-        space
-            .protect(&mut cx.at, &cx.me, range, Some(WRITE))
-            .expect("it's mapped");
+        protect(cx, &space, range, Some(WRITE)).expect("it's mapped");
         next();
-        // Nobody can remember what wasn't there.
-        assert_eq!(flushes() - before, u64::from(to.is_some()));
         cx.drain();
         cx.round_done();
     }
     everybody_sees(cx);
     STEP.store(u32::MAX, SeqCst);
 }
-fn write_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads_too: bool) {
+fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) {
     let mut told = u32::MAX;
     loop {
         let step = STEP.load(SeqCst);
@@ -190,11 +186,12 @@ fn write_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads_too: 
         let which = step as usize / 4 % 2;
         let page = [0, [0, 63, 64, MANY - 1][cx.below(4)]][which];
         let at = places[which] + (page * PAGE) as u64 + 8 * u64::from(cx.cpu.0);
-        // So that this CPU remembers what it may do there now.
-        if reads_too {
+        let wrote = if reads && step % 4 != THERE {
             get(cx, space, at, &mut [0; 8]).expect("reading was always allowed");
-        }
-        let wrote = put(cx, space, at, &mut [1; 8]).is_ok();
+            false
+        } else {
+            put(cx, space, at, &mut [1; 8]).is_ok()
+        };
         if STEP.load(SeqCst) != step {
             continue;
         }
@@ -217,9 +214,36 @@ fn write_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads_too: 
         cx.round_done()
     }
 }
-/// Once `protect` returns, no CPU writes there any more. It costs one flush.
+/// Once `protect` returns, no CPU writes there any more.
 pub fn a_right_goes_everywhere(cx: &mut Cx) {
-    change_rights(cx, &[Some(READ), None], false)
+    change_rights(cx, &[Some(READ), None], false);
+    if cx.cpu.0 == 0 {
+        flush_once(cx)
+    }
+}
+/// It costs one flush, however many pages there are, and none if no CPU can remember anything.
+fn flush_once(cx: &mut Cx) {
+    let space = Active::own(cx);
+    let at = map(cx, &space, None, MANY, WRITE).expect("room");
+    for (to, flushes) in [
+        (Some(WRITE), 0),
+        (Some(READ), 1),
+        (Some(READ), 0),
+        (Some(WRITE), 1),
+        (None, 1),
+        (None, 0),
+        (Some(READ), 0),
+        (Some(RUN), 1),
+    ] {
+        let before = OneEach::counts()[Count::Flush as usize];
+        protect(cx, &space, range(at, MANY), to).expect("it's mapped");
+        let after = OneEach::counts()[Count::Flush as usize];
+        assert_eq!(
+            after - before,
+            flushes,
+            "flushes, once the rights are {to:?}"
+        );
+    }
 }
 /// A CPU that has just read there may write as soon as `protect` returns.
 pub fn a_right_that_is_added_works_at_once(cx: &mut Cx) {
@@ -281,6 +305,13 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
 /// `map` takes pages, then room for the list, then page tables. Wherever it runs out, it gives back
 /// everything that it took, and nothing is mapped.
 fn run_out_of_memory(cx: &mut Cx) {
+    // The heap keeps its own pages, so it gets them before anything is counted.
+    let space = Active::own(cx);
+    let most = free_frames(cx) - 200;
+    map(cx, &space, None, most, WRITE).expect("room");
+    drop(space);
+    cx.drain();
+
     let space = Active::own(cx);
     let free = free_frames(cx);
     let mut refused = 0;
@@ -389,14 +420,14 @@ pub fn what_a_space_refuses(cx: &mut Cx) {
         assert_eq!(space.map(&mut cx.at, &cx.me, new), Ok(all.start));
         assert_eq!(map(cx, &space, None, 2, WRITE), Err(MapError::NoRoom));
         assert_eq!(put(cx, &space, 1 << 30, &mut [1]), Err(0));
-        let mut protect = |range, to| space.protect(&mut cx.at, &cx.me, range, to);
-        assert_eq!(protect(all, Some(READ)), Err(MapError::Refused));
-        assert_eq!(protect(all, None), Ok(()));
+        let refused = Err(MapError::Refused);
+        assert_eq!(protect(cx, &space, all, Some(READ)), refused);
+        assert_eq!(protect(cx, &space, all, None), Ok(()));
         // The last page is still free.
         for (start, pages) in [(last, 1), (last, 2), (last, 0), (va(1), 1)] {
             assert_eq!(
-                protect(range(start, pages), Some(READ)),
-                Err(MapError::Refused)
+                protect(cx, &space, range(start, pages), Some(READ)),
+                refused
             );
         }
         assert_eq!(map(cx, &space, Some(last), 1, READ), Ok(last));
@@ -460,13 +491,11 @@ pub fn code_runs_once_it_may(cx: &mut Cx) {
         );
         cx.meet();
         if first {
-            let to = Some(RUN);
-            space
-                .protect(&mut cx.at, &cx.me, range(at, 1), to)
-                .expect("it's mapped");
+            protect(cx, &space, range(at, 1), Some(RUN)).expect("it\'s mapped");
         }
         cx.meet();
-        assert_eq!(run(at), (Trap::Syscall { imm: 0 }, u64::from(n)));
+        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
+        assert_eq!(run(at), says, "a CPU ran old code");
         assert_eq!(
             put(cx, &space, at.get(), &mut [0]),
             Err(0),
@@ -474,10 +503,7 @@ pub fn code_runs_once_it_may(cx: &mut Cx) {
         );
         cx.meet();
         if first {
-            let to = Some(WRITE);
-            space
-                .protect(&mut cx.at, &cx.me, range(at, 1), to)
-                .expect("it's mapped");
+            protect(cx, &space, range(at, 1), Some(WRITE)).expect("it\'s mapped");
         }
         cx.round_done();
     }

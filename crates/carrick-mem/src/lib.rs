@@ -7,6 +7,8 @@ mod collections;
 mod frames;
 mod free_list;
 mod heap;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod ref_;
 mod space;
 mod stacks;

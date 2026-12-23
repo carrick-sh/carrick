@@ -6,10 +6,13 @@
 use crate::{Array, Counted, NoMemory, Space, Sys, frames::PageSlot, space::page_of};
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
 use carrick_sync::{At, Drain, Law, Level, MaySleep};
-use carrick_wire::{Count, check, index, must, stop};
-use core::sync::atomic::{
-    AtomicU64,
-    Ordering::{Relaxed, Release},
+use carrick_wire::{Count, check, index, must, stop, wrong};
+use core::{
+    mem::ManuallyDrop,
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Relaxed, Release},
+    },
 };
 
 /// In a table. There are four levels of them, and those at level 0 name pages.
@@ -54,6 +57,9 @@ fn tables_in<S: Sys>(entries: &[AtomicU64]) -> impl Iterator<Item = Frame> {
 
 impl<S: Sys> Tables<S> {
     pub(crate) fn new(first: Counted<S>) -> Tables<S> {
+        if wrong!(RootStaysOut) {
+            let _once_more = ManuallyDrop::new(first.clone());
+        }
         Tables {
             first,
             unpublished: false,
@@ -102,6 +108,9 @@ impl<S: Sys> Tables<S> {
     }
     /// Before the lock opens after [`fill`](Tables::fill).
     pub(crate) fn publish(&mut self) {
+        if wrong!(EntriesNotPublished) {
+            return;
+        }
         S::A::publish_entries();
         self.unpublished = false;
     }
@@ -114,10 +123,15 @@ impl<S: Sys> Tables<S> {
                 continue;
             };
             let old = Pte::<S>::decode(entry.load(Relaxed));
-            let Entry::Page(page, _) = old else { continue };
+            let Entry::Page(page, had) = old else {
+                continue;
+            };
             let new = to.map_or(Entry::Absent, |to| Entry::Page(page, to));
             if new != old {
                 entry.store(Pte::<S>::encode(new), Release);
+                if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
+                    continue;
+                }
                 out.note(r);
             }
         }
@@ -126,6 +140,9 @@ impl<S: Sys> Tables<S> {
 impl<S: Sys> Drop for Tables<S> {
     /// No CPU has the space any more. The first table goes with its field.
     fn drop(&mut self) {
+        if wrong!(TablesStayOut) {
+            return;
+        }
         // SAFETY: `entry` got it from `into_frame`, and nobody finds it again: whatever names it is
         // given back after it, and never read again.
         let give_back = |table| drop(unsafe { Counted::<S>::from_frame(table) });
@@ -189,7 +206,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let _: At<'_, Drain> = at.lend();
         if let Some(range) = self.range {
             S::count(Count::Flush);
-            S::A::flush(self.space.root(), range).wait();
+            if !wrong!(ProtectDoesntFlush) {
+                S::A::flush(self.space.root(), range).wait()
+            }
         }
     }
 }
