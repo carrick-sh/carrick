@@ -2,7 +2,7 @@
 //! each: which level runs, which stack an exception takes, and where it goes.
 use super::write_msr;
 use crate::trap;
-use carrick_wire::{MAX_CPUS, x86::*};
+use carrick_wire::{MAX_CPUS, check, x86::*};
 use core::{
     arch::asm,
     sync::atomic::{AtomicU64, Ordering::*},
@@ -72,7 +72,7 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
         at: u64,
     }
     const fn last(len: usize) -> u16 {
-        assert!(len <= 1 << 16, "a table has at most 64 KiB");
+        check(len <= 1 << 16, "a table has at most 64 KiB");
         ((len as u64 - 1) & 0xffff) as u16
     }
     let segments = Table {

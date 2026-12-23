@@ -1,11 +1,14 @@
 //! How guest code stops on purpose. Nothing else in the guest may panic.
+//!
+//! In a `const`, the same words stop the build instead.
 
 /// A law of the kernel's own is broken, so nothing that it would do next can be trusted.
 #[cold]
 #[track_caller]
 #[expect(clippy::panic, reason = "this is the one that all others call")]
-pub fn stop(law: &'static str) -> ! {
-    panic!("{law}")
+pub const fn stop(law: &'static str) -> ! {
+    // Not `{law}`, which a `const` can't do.
+    panic!("{}", law)
 }
 
 /// Stops the kernel with `law` if `holds` is false.
@@ -15,10 +18,18 @@ pub fn stop(law: &'static str) -> ! {
     clippy::fn_params_excessive_bools,
     reason = "whether the law holds is one bool, with nothing to change places with"
 )]
-pub fn check(holds: bool, law: &'static str) {
+pub const fn check(holds: bool, law: &'static str) {
     if !holds {
         stop(law);
     }
+}
+
+/// Stops the build if something doesn't lie where whoever shares it looks for it: the other side of the
+/// machine, a file's format, or the CPU.
+#[track_caller]
+#[expect(clippy::fn_params_excessive_bools, reason = "as above")]
+pub const fn laid_out(holds: bool) {
+    check(holds, "this isn't the layout that we share");
 }
 
 /// Unwraps `there`, or stops the kernel with `law`.

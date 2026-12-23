@@ -116,8 +116,8 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 |---|---|
 | **Numbers that wrap unnoticed** | In what *we* build, which is the kernel file and our tests, overflow checks stay on, so a wrap stops with its line. Code that means to wrap says so with `wrapping_add`. **An embedder's build has his profile and not ours,** and in release that has no such checks. So the crates that he builds get `arithmetic_side_effects`: `machine`, `kvm`, `hvf`, `elf`, `cpu-model`, `wire` and `carrick`. A sum that can fail returns an error there. That's better than a stop anyway, because it's his process |
 | **Casts that lose bits or the sign** | `cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`. `carrick_wire::index` turns 64 bits into an index, because both sides are 64-bit and an assertion says so |
-| **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, so `stop` is the only way |
-| **Bytes read by hand** | `disallowed_methods` for `from_le_bytes`, `to_le_bytes` and their like, `from_raw_parts`, `align_to`, `transmute` and `read_unaligned`, which only `bytes.rs` in `carrick-wire` expects. (`little_endian_bytes` and its two sisters don't see a number behind a reference, nor a function that is handed on by name.) `indexing_slicing`, which only `racy.rs` expects. Both let the assembler's own tables and programs through, each with an `#[expect]`. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
+| **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, and `disallowed_macros` for `assert`, `assert_eq` and `assert_ne`, so `stop` is the only way. What the compiler can check uses `check` or `laid_out` too, in a `const`. `debug_assert` has an `assert` in it, so write `if cfg!(debug_assertions) { check(..) }` |
+| **Bytes read by hand** | `disallowed_methods` for `from_le_bytes`, `to_le_bytes` and their like, `from_raw_parts`, `align_to`, `transmute`, an IP address's `octets` and `to_bits`, and whatever reads or copies through a pointer: `read`, `read_volatile`, `read_unaligned`, `copy_to` and the rest. In `carrick-wire` only `bytes.rs` expects it. Elsewhere it's for whoever moves a value, or reads what nobody else has a type for, such as why Apple's hypervisor stopped. `little_endian_bytes` and its two sisters are on as well: they know types that our list doesn't have, such as `f32`, but they don't see a number behind a reference, nor a function that is handed on by name. `indexing_slicing`, which only `racy.rs` expects. Both let the assembler's own tables and programs through, each with an `#[expect]`. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
 | **A program's number that stops the kernel** | `arithmetic_side_effects`, in the crates that take what a program or the guest sent: `linux-abi`, `guest-linux`, `files`, `net`, and `carrick`. And `indexing_slicing`, above |
 | **A match that swallows a new case** | `wildcard_enum_match_arm` |
 | **Results thrown away** | `let_underscore_must_use`, `unused_result_ok`. The compiler already warns about the rest, and CI refuses a warning |
@@ -141,7 +141,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 5. A `clone` of a `Ref` on the path of a system call, a fault or a switch is a finding.
 6. `Deref` only on something that holds one other thing. A macro only where a function can't do it.
 7. No recursion.
-8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and read.
+8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and then followed with `*`, a union, `let [a, b, c, d] = bytes`, and a number that is put together from bytes, or taken apart, with shifts.
 9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
 
 ## 4. The interfaces
@@ -190,7 +190,7 @@ pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Repl
 pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted(StartError), Ended(End) }
 
 // stop.rs and num.rs, slice 1
-pub fn stop(law: &'static str) -> !;  pub fn check(ok: bool, law: &'static str);  pub fn must<T>(there: Option<T>, law: &'static str) -> T;
+pub const fn stop(law: &'static str) -> !;  pub const fn check(ok: bool, law: &'static str);  pub const fn laid_out(ok: bool);  pub fn must<T>(there: Option<T>, law: &'static str) -> T;
 pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its own `Instant` for the same thing
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```

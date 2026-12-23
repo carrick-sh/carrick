@@ -1,5 +1,6 @@
 //! What a program can see of its CPU.
 use carrick_arch::{UserRegs, UserVa};
+use carrick_wire::laid_out;
 
 /// The bits of `RFLAGS` that a program can set for itself: the six conditions, single steps, the
 /// direction of string instructions, a nested task, alignment checks, and the test for CPUID.
@@ -90,16 +91,16 @@ pub struct XSave {
 }
 const _: () = {
     use core::mem::offset_of;
-    assert!(size_of::<StReg>() == 16);
-    assert!(offset_of!(StReg, mantissa) == 0 && offset_of!(StReg, exponent_sign) == 8);
-    assert!(size_of::<XSave>() == 832 && align_of::<XSave>() == 64);
-    assert!(offset_of!(XSave, fcw) == 0 && offset_of!(XSave, fsw) == 2);
-    assert!(offset_of!(XSave, ftw) == 4 && offset_of!(XSave, fop) == 6);
-    assert!(offset_of!(XSave, fip) == 8 && offset_of!(XSave, fdp) == 16);
-    assert!(offset_of!(XSave, mxcsr) == 24 && offset_of!(XSave, mxcsr_mask) == 28);
-    assert!(offset_of!(XSave, st) == 32 && offset_of!(XSave, xmm) == 160);
-    assert!(offset_of!(XSave, xstate_bv) == 512 && offset_of!(XSave, xcomp_bv) == 520);
-    assert!(offset_of!(XSave, ymm_hi) == 576);
+    laid_out(size_of::<StReg>() == 16);
+    laid_out(offset_of!(StReg, mantissa) == 0 && offset_of!(StReg, exponent_sign) == 8);
+    laid_out(size_of::<XSave>() == 832 && align_of::<XSave>() == 64);
+    laid_out(offset_of!(XSave, fcw) == 0 && offset_of!(XSave, fsw) == 2);
+    laid_out(offset_of!(XSave, ftw) == 4 && offset_of!(XSave, fop) == 6);
+    laid_out(offset_of!(XSave, fip) == 8 && offset_of!(XSave, fdp) == 16);
+    laid_out(offset_of!(XSave, mxcsr) == 24 && offset_of!(XSave, mxcsr_mask) == 28);
+    laid_out(offset_of!(XSave, st) == 32 && offset_of!(XSave, xmm) == 160);
+    laid_out(offset_of!(XSave, xstate_bv) == 512 && offset_of!(XSave, xcomp_bv) == 520);
+    laid_out(offset_of!(XSave, ymm_hi) == 576);
 };
 impl Default for XSave {
     fn default() -> XSave {
@@ -140,8 +141,8 @@ pub struct Extra {
     pub gs: u16,
 }
 const _: () = {
-    assert!(core::mem::offset_of!(Extra, vectors) == 0);
-    assert!(align_of::<Extra>() == 64);
+    laid_out(core::mem::offset_of!(Extra, vectors) == 0);
+    laid_out(align_of::<Extra>() == 64);
 };
 impl Extra {
     /// x87, SSE and AVX (`XCR0` bits 0..=2). The CPU model shows a program nothing more.

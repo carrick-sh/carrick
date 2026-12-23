@@ -39,6 +39,7 @@ const GUEST_ONLY: &[&str] = &[
     "expect_used",
     "unreachable",
     "unimplemented",
+    "disallowed_macros",
     "large_stack_frames",
 ];
 const TYPES: &[&str] = &["disallowed_types"];

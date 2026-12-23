@@ -54,11 +54,15 @@ fn copies_move_exactly_their_bytes() {
 fn a_copy_of_another_length_is_refused() {
     let refused = |copy: fn(Racy<'_>)| {
         let copy = || copy(Racy::of(&mut [0; 8]));
-        catch_unwind(copy).is_err()
+        let why = catch_unwind(copy).unwrap_err();
+        assert_eq!(
+            why.downcast_ref::<String>().map(String::as_str),
+            Some("a copy from one length to another")
+        );
     };
-    assert!(refused(|racy| racy.copy_from(&[0; 9])));
-    assert!(refused(|racy| racy.copy_to(&mut [0; 9])));
-    assert!(refused(|racy| racy.move_to(&Racy::of(&mut [0; 9]))));
+    refused(|racy| racy.copy_from(&[0; 9]));
+    refused(|racy| racy.copy_to(&mut [0; 9]));
+    refused(|racy| racy.move_to(&Racy::of(&mut [0; 9])));
 }
 
 #[test]

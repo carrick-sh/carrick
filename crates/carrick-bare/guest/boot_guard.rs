@@ -112,9 +112,13 @@ pub fn concurrent_map_stack(cx: &mut Cx) {
             unsafe {
                 let p = stack.lowest().add(page * PAGE).cast::<u64>().as_ptr();
                 p.write_volatile(word);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the word that it has just written"
+                )]
+                let is = p.read_volatile();
                 assert_eq!(
-                    p.read_volatile(),
-                    word,
+                    is, word,
                     "round {round} cpu {} page {page}: stack lost",
                     cx.cpu.0
                 );
