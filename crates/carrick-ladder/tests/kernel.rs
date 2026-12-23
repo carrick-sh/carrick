@@ -157,12 +157,12 @@ fn a_law_that_breaks_before_the_kernel() {
     ];
     #[cfg(target_arch = "aarch64")]
     laws.push((
-        // The seed looks like the last redistributor, and like that of a CPU that we don't have. The boot record
-        // is on the page before the crash records.
+        // Nobody uses the last of these numbers. Here it looks like the last redistributor, and like that of a CPU
+        // that we don't have. The boot record is on the page before the crash records.
         |record| {
-            record.seed = [0xff; 32];
-            let seed = record.crash - 4096 + std::mem::offset_of!(BootRecord, seed) as u64;
-            record.platform[carrick_wire::arm64::REDISTRIBUTORS] = seed - 8;
+            record.platform[3] = u64::MAX;
+            let platform = record.crash - 4096 + std::mem::offset_of!(BootRecord, platform) as u64;
+            record.platform[carrick_wire::arm64::REDISTRIBUTORS] = platform + 3 * 8 - 8;
         },
         "this CPU has no redistributor",
     ));
