@@ -42,16 +42,25 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = Program::parse(what.program, <S::A as Arch>::Regs::MACHINE);
-    let program = program.map_err(|e| match e {
-        BadProgram::Overlaps(_) => StartError::SharedPage,
-        _ => StartError::BadProgram,
-    })?;
+    let program = program.map_err(refused)?;
     for part in program.parts() {
         put_part(space, at, me, &part)?;
     }
     let sp = put_stack(space, at, me, &program, what, random)?;
     let pc = program.entry;
     Ok(Start { pc, sp })
+}
+fn refused(why: BadProgram) -> StartError {
+    match why {
+        BadProgram::Overlaps(_) => StartError::SharedPage,
+        BadProgram::Elf(_)
+        | BadProgram::NotFixed(_)
+        | BadProgram::NotStatic
+        | BadProgram::TooMany
+        | BadProgram::BadPart(_)
+        | BadProgram::OutOfReach(_)
+        | BadProgram::BadEntry(_) => StartError::BadProgram,
+    }
 }
 fn put_part<S: Sys>(
     space: &Space<S>,
