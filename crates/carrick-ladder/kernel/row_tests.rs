@@ -354,8 +354,9 @@ impl Row<'_, '_, '_> {
                 }
             }
         }
-        // Its payload, both roles, the space's frame and the space, the process and the thread.
-        assert_eq!(places, 0b111_1111, "a launch has failed at these places");
+        // Its payload, both roles, the container, the space's frame and the space, the process, its place in the
+        // container, and the thread.
+        assert_eq!(places, 0b1_1111_1111, "a launch has failed at these places");
         all.give_back(self.at);
         round_done()
     }

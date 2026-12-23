@@ -38,6 +38,9 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread, and the stack that was for it is lost.
     LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
         says "STACK: the threads don't have the stacks that are out"];
+    /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
+    UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "STACK: the threads don't have the stacks that are out"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
         says "a thread could run, and nobody has queued it"];
@@ -283,9 +286,9 @@ carrick_wire::mistakes! {
     /// `Stop` ends every program first, and one that comes just after that still starts.
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
-    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
-    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "a process ends, and its thread hasn't heard of it"];
+    /// A container is ended before anybody is in it, and then its first process comes and never hears of it.
+    StartsInWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "a container has ended, and a process in it hasn't heard of it"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];

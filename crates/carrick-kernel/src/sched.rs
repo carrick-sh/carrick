@@ -255,9 +255,9 @@ impl<A: Arch> RawLock for KernelLock<A> {
 pub struct Seat {
     /// Where its stack was left.
     saved: Cell<SavedSp>,
-    /// Its own, from [`start`] until it has left it for good.
+    /// Its own, from [`prepare`] until it has left it for good.
     stack: Cell<Option<KernelStack>>,
-    /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until [`start`].
+    /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until it [`may_run`].
     thread: Cell<*const ()>,
     state: Cell<SeatState>,
     /// The next one in the run queue.
@@ -290,7 +290,11 @@ impl Seat {
             cpu: OnCpu::new(AtomicU32::new(0)),
         }
     }
-    /// From [`start`] until its thread has left it for good. Exact only when every CPU is idle.
+    /// The thread goes, and nobody ever started it. Whoever has run has left it to its last CPU.
+    pub(crate) fn unused_stack(&self) -> Option<KernelStack> {
+        self.stack.take()
+    }
+    /// From [`prepare`] until its thread has left it for good. Exact only when every CPU is idle.
     pub(crate) fn has_stack(&self) -> bool {
         let stack = self.stack.take();
         let has = stack.is_some();
@@ -631,14 +635,14 @@ pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
     }
 }
 
-/// A new thread's first turn. From here on it has a count on itself, which goes once it has left its
-/// stack for good.
-pub(crate) fn start<A: Arch>(
-    at: &mut At<'_, Drain>,
-    thread: Ref<Thread<Real<A>>>,
-    mut stack: KernelStack,
-) {
-    let saved = A::prepare_stack(&mut stack, begin::<A>, 0);
+/// A new thread will begin on this stack. If nobody ever starts it, the stack goes back with the thread.
+pub(crate) fn prepare<A: Arch>(seat: &Seat, mut stack: KernelStack) {
+    seat.saved.set(A::prepare_stack(&mut stack, begin::<A>, 0));
+    seat.stack.set(Some(stack))
+}
+/// Whoever calls this queues the thread. From here on it has a count on itself, which goes once it has left its stack
+/// for good.
+pub(crate) fn may_run<A: Arch>(thread: Ref<Thread<Real<A>>>) {
     let thread = thread.into_raw();
     // SAFETY: the count that we have just taken over.
     let seat = unsafe { thread.as_ref() }.seat();
@@ -646,13 +650,7 @@ pub(crate) fn start<A: Arch>(
         seat.state.replace(SeatState::Saved) == SeatState::Away && seat.thread.get().is_null(),
         "a thread was started twice",
     );
-    seat.saved.set(saved);
-    seat.stack.set(Some(stack));
-    seat.thread.set(thread.as_ptr().cast());
-    if !wrong!(NewThreadIsntQueued) {
-        // SAFETY: nobody has queued it before.
-        unsafe { ready::<A>(NonNull::from(seat), at) }
-    }
+    seat.thread.set(thread.as_ptr().cast())
 }
 
 /// The first thing on a new stack. The thread finds itself through this CPU.

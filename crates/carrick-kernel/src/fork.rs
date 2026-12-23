@@ -81,6 +81,7 @@ impl<S: Sys> ForkReady<'_, S> {
         let program = must(child.program.as_ref(), "a copy of a program is one");
         let process = program.process.clone();
         process.container().census.with(at, |census, at| {
+            census.tell(at, parent);
             parent.word().alive()?;
             census.add(at, place, &child);
             Ok(())

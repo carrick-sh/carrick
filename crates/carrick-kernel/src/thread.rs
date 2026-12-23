@@ -52,11 +52,16 @@ impl<S: Sys> Law for NotYet<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Thread<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
+        if let Some(stack) = (self.kernel.sched.unused_stack)(self.seat())
+            && !wrong!(UnusedStackIsLost)
+        {
+            S::memory().stacks.give(at, stack)
+        }
     }
 }
 impl<S: Sys> Thread<S> {
@@ -74,6 +79,14 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+        }
+    }
+    /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
+    pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
+        (this.kernel.sched.may_run)(this.clone());
+        if !wrong!(NewThreadIsntQueued) {
+            // SAFETY: `may_run` stops at the second call, and has just left the seat as a CPU wants it.
+            unsafe { this.word.begin(at) }
         }
     }
     pub fn id(&self) -> ThreadId {
@@ -332,7 +345,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
         space.leave(thread, &mut at);
-        program.process.last_out(at);
+        program.process.last_out(at, thread.id());
     }
 }
 

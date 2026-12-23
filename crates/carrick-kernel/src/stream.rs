@@ -56,7 +56,7 @@ impl<S: Sys> Stream<S> {
             sending: Node::new(),
             receiving: Node::new(),
         };
-        let channel = Ref::new(at, &kernel.channels, channel).inspect_err(|_| {
+        let channel = Ref::new(at, kernel.channels, channel).inspect_err(|_| {
             if !wrong!(IdLeaksOnFailure) {
                 requests.give_stream(at, id)
             }
