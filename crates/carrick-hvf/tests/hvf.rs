@@ -6,7 +6,7 @@ use carrick_elf::{
 };
 use carrick_hvf::{Hvf, HvfCpu};
 use carrick_machine::*;
-use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
+use carrick_wire::{Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
 use std::{
     arch::global_asm,
     fs::File,
