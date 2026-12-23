@@ -11,6 +11,8 @@ mod end;
 mod mistake;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg(test)]
+mod model;
 mod num;
 mod racy;
 mod record;

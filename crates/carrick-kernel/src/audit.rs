@@ -1,6 +1,6 @@
 //! Looks at every waiter while all CPUs are idle, and names what should have run.
 #![deny(clippy::todo)]
-use crate::AllIdle;
+use crate::{AllIdle, Channel, job::Job};
 use carrick_mem::Sys;
 use carrick_sync::Waits;
 use core::fmt::{self, Display, Write};
@@ -82,6 +82,8 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
             idle.report.say(format_args!(")"))
         })
     })?;
+    idle.each(&kernel.jobs, Job::audit)?;
+    idle.each(&kernel.channels, Channel::audit)?;
     kernel.kinds.each().try_for_each(|kind| kind.audit(idle))?;
     let (all, shown) = (idle.waiting, idle.shown);
     if all != shown {

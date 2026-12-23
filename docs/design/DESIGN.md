@@ -370,13 +370,13 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 This block is written as the code has it, but for lifetimes: `At<H>` is `At<'_, H>`, and `Current<S>` is `Current<'_, S>`.
 
 ```rust
-pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); }  // `count`: slice 1
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); fn may_allocate() -> bool; }  // the last two: slice 1. `may_allocate` is true. In a hosted test it can say no, and then it's as if no frame were free
 pub struct Memory<S: Sys> { pub frames: Frames<S>, pub stacks: Stacks<S>, /* private: the heap, and the pools of `Space` and `MemObject` */ }
 impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two are new
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
     pub fn keep<T: Send + Sync + 'static, H: MaySleep>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
     pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MaySleep>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
-    pub fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check
+    pub unsafe fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check: all other CPUs are idle
 }
 impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
 impl<S: Sys> Stacks<S> {
@@ -545,7 +545,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 | A stream id in use when it opens, or unknown afterwards | Slice 8: the embedder's `Net` says no: `Denied` |
 | An `Offer` that is 0, was never made, or was opened already | |
 
-An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it.
+An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it. So does one that took none and doesn't say why, because the kernel would ask again for ever. And so does an error for a `Report` or a `Close`, because then somebody would wait for ever.
 
 **How the host stops on a bad slot.** `Bell::ring` returns nothing. The link notes the fault and kicks every CPU, its own too. A kick that is pending at entry runs no guest instruction, so nothing more happens in the guest.
 

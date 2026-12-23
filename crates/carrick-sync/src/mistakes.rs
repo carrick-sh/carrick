@@ -238,20 +238,20 @@ carrick_wire::mistakes! {
     AnErrandFollowsItsGate => ["carrick-sync model::objects::many::gate_dropped_after_the_grant"
         says "a lock was used after it went away"];
     /// The idle check looks for the gate where the node joined it. It may have moved since.
-    ACheckFollowsItsGate => ["carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+    ACheckFollowsItsGate => ["carrick-sync model::objects::stops::many::gate_moved_with_a_node_in_it"
         says "a lock was used after it went away"];
     /// Skips the address-match rule (the queue moves with its gate, so the queue check alone
     /// would still be memory-safe).
     SkipsHomeCheck => [
-        "carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+        "carrick-sync model::objects::stops::many::gate_moved_with_a_node_in_it"
             says "it didn't stop",
-        "carrick-sync model::objects::stops::gate_moved_and_then_withdrawn_from"
+        "carrick-sync model::objects::stops::many::gate_moved_and_then_withdrawn_from"
             says "it didn't stop"];
     /// Trusts the node's saved gate address without looking for it in this gate's queue.
     SkipsQueueCheck => [
-        "carrick-sync model::objects::stops::gate_replaced_with_a_node_in_it"
+        "carrick-sync model::objects::stops::many::gate_replaced_with_a_node_in_it"
             says "it didn't stop",
-        "carrick-sync model::objects::stops::gate_replaced_and_checked"
+        "carrick-sync model::objects::stops::many::gate_replaced_and_checked"
             says "it didn't stop"];
     /// An object that joins a gate that is ready for it isn't noticed.
     ObjectNobodyChecks => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"

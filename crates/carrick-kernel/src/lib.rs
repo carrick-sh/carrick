@@ -10,6 +10,7 @@ mod control;
 mod drain;
 mod host;
 mod idle;
+mod job;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod panic;
