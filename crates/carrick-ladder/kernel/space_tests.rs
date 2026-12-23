@@ -178,6 +178,8 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
 }
 fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) {
     let mut told = u32::MAX;
+    // The page of each mapping that this CPU used last while the right was gone.
+    let mut remembers = [0; 2];
     loop {
         let step = STEP.load(SeqCst);
         if step == u32::MAX {
@@ -185,7 +187,17 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
         }
         let which = step as usize / 4 % 2;
         let page = [0, [0, 63, 64, MANY - 1][cx.below(4)]][which];
-        let at = places[which] + (page * PAGE) as u64 + 8 * u64::from(cx.cpu.0);
+        let own = 8 * u64::from(cx.cpu.0);
+        let place = |which: usize, page: usize| places[which] + (page * PAGE) as u64 + own;
+        let at = place(which, page);
+        // What has just been given back, before another change makes the CPU forget the old entry.
+        let at_once = step % 4 != THERE || step == 0 || {
+            let other = 1 - which;
+            put(cx, space, place(other, remembers[other]), &mut [1; 8]).is_ok()
+        };
+        if step % 4 == GONE {
+            remembers[which] = page
+        }
         let wrote = if reads && step % 4 != THERE {
             get(cx, space, at, &mut [0; 8]).expect("reading was always allowed");
             false
@@ -197,7 +209,7 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
         }
         match step % 4 {
             THERE => assert!(
-                wrote,
+                wrote && at_once,
                 "a CPU refused what is allowed, in round {}",
                 step / 4
             ),
@@ -245,6 +257,7 @@ fn flush_once(cx: &mut Cx, pages: usize) {
         (None, 0),
         (Some(READ), 0),
         (Some(RUN), 1),
+        (Some(READ), 1),
     ] {
         let before = OneEach::counts()[Count::Flush as usize];
         protect(cx, &space, range(at, pages), to).expect("it's mapped");
@@ -258,8 +271,13 @@ fn flush_once(cx: &mut Cx, pages: usize) {
             let at = at.get() + (page * PAGE) as u64;
             let reads = get(cx, &space, at, &mut [0]).is_ok();
             let writes = put(cx, &space, at, &mut [1]).is_ok();
-            let may = (to.is_some(), to.is_some_and(|to| to.write));
-            assert_eq!((reads, writes), may, "page {page}, with {to:?}");
+            // Whatever the bytes there mean, the CPU says if it may not even look at them.
+            let (trap, _) = run(va(at));
+            let access = Access::Execute;
+            let runs = trap != (Trap::PageFault { va: va(at), access });
+            let may = |right: fn(Rights) -> bool| to.is_some_and(right);
+            let may = (to.is_some(), may(|to| to.write), may(|to| to.execute));
+            assert_eq!((reads, writes, runs), may, "page {page}, with {to:?}");
         }
     }
 }
@@ -595,10 +613,11 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
         drop(space);
         cx.drain();
 
-        // It gets the same frames, or most of them.
+        // Enough of them, so that the frame with the old code is among them.
+        const MORE: usize = 16;
         let space = Active::own(cx);
-        let at = map(cx, &space, None, PAGES, RUN).expect("room");
-        for n in 0..PAGES {
+        let at = map(cx, &space, None, MORE, RUN).expect("room");
+        for n in 0..MORE {
             let (trap, _) = run(page(at, n));
             let old = matches!(trap, Trap::Syscall { .. });
             assert!(!old, "a CPU ran old code, and it was another program's");
