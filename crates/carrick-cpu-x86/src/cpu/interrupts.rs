@@ -16,7 +16,6 @@ const BASE: u32 = 0x1b;
 const LOWEST_PRIORITY: u32 = 0x808;
 const END: u32 = 0x80b;
 const SPURIOUS_AND_ON: u32 = 0x80f;
-const SEND: u32 = 0x830;
 const TIMER: u32 = 0x832;
 const DEADLINE: u32 = 0x6e0;
 
@@ -50,13 +49,12 @@ pub(super) fn on_interrupt(cause: u64) {
 }
 
 const NOW: u64 = 1 << 14;
-/// Sends an interrupt via the x2APIC command register (`0x830`).
+/// Sends an interrupt; `SEND` stays private here so every write is fenced.
 ///
-/// Intel SDM Vol. 3A, "MSR Access in x2APIC Mode" (doc. 325384), relaxes `WRMSR` serialization for
-/// x2APIC MSRs and asks for `mfence; lfence` before writing `0x830` so earlier memory stores are
-/// visible to the receiver before it handles the interrupt. On AMD64 (APM Vol. 2, pub. 24593,
-/// x2APIC), `mfence` orders prior stores before the `WRMSR`; `mfence; lfence` satisfies both.
+/// Intel SDM Vol. 3A ("MSR Access in x2APIC Mode", doc. 325384) requires `mfence; lfence` before
+/// `WRMSR` to `0x830` so prior stores are visible first; AMD64 APM Vol. 2 (pub. 24593) requires `mfence`.
 fn send(value: u64) {
+    const SEND: u32 = 0x830;
     // SAFETY: orders prior memory stores ahead of the non-serializing x2APIC ICR `WRMSR`.
     unsafe { asm!("mfence; lfence", options(nostack, preserves_flags)) };
     write_msr(SEND, value);
