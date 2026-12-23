@@ -423,7 +423,9 @@ fn a_kill_loses_nothing_that_goes_to_our_own_output() {
         let machine = one_cpu();
         let program = machine.run(inherits(all)).unwrap();
         program.kill().unwrap();
-        assert_eq!(program.wait().unwrap(), DONE);
+        // What the kernel says if it was cut depends on how far it had come.
+        let end = program.wait();
+        assert_eq!(end.expect("the kill has cut its last bytes"), DONE);
         machine.shutdown(Duration::ZERO).unwrap();
     })
 }

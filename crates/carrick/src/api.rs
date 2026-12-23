@@ -405,10 +405,9 @@ pub struct Output {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Kept {
     pub bytes: Vec<u8>,
-    /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this
-    /// process had no memory left, or a [`Stdio::Piped`] was full when the program was killed, or the machine
-    /// stopped. If you have taken the pipe, this says it of what came out of that, or of what came after you let go
-    /// of it.
+    /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this process had
+    /// no memory left, or a [`Stdio::Piped`] was full when the program was killed or the machine stopped. If you have
+    /// taken that pipe, `bytes` is empty, and this is about what came through the pipe.
     pub cut: bool,
 }
 /// What happened in a machine's life. Exact, because it has stopped.

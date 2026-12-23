@@ -53,7 +53,7 @@ carrick_wire::mistakes! {
     TheDeadWaitForAReader => ["carrick output::a_kill_waits_for_no_reader" says "it is still waiting for the kernel"];
     /// A program is killed, and what it wrote to our standard output before that is lost in silence.
     AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
-        says "the reply to slot 20"];
+        says "the kill has cut its last bytes"];
     /// The machine stops, and its programs hear that nobody reads their pipes, perhaps before the kernel ends them. So
     /// they go by themselves.
     StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"

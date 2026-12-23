@@ -795,7 +795,7 @@ impl Board {
             (None, None, None) if now.stopping => Over::Stopped,
             (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
         };
-        // Without this, nothing starts any more.
+        // Without this, nothing starts any more. Its answer isn't among the last words: nobody waits for that.
         let asking = now.asking.take();
         if !wrong!(TheEndLetsGoOfNobody) {
             now.let_go(&Ended::with_the_machine());
@@ -805,8 +805,6 @@ impl Board {
             (!wrong!(ReadersFindNoEnd)).then(|| [take(&mut now.offers), take(&mut now.streams)]);
         drop(now);
         let last_words = || {
-            // It answers, and there is nobody left to hear it.
-            drop(asking);
             // Nobody else asks the reactor for anything. It writes what fits, closes the pipes, and ends.
             drop(sinks);
             if let Some((reactor, thread)) = reactor {
@@ -828,6 +826,8 @@ impl Board {
         }
         drop(now);
         self.changed.notify_all();
+        // It answers, and there is nobody left to hear it.
+        drop(asking);
     }
 }
 
