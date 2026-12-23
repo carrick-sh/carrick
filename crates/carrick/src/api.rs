@@ -15,7 +15,7 @@ use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
     fmt,
     io::{self, PipeReader},
-    mem::{forget, take},
+    mem::take,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -329,11 +329,7 @@ impl Running {
     /// If nobody has taken a pipe by now, nobody will, so it is closed first.
     pub fn wait_with_output(mut self) -> Result<Output, Error> {
         let nobodys = [self.take_stdout(), self.take_stderr()];
-        if wrong!(NobodyReadsAndNobodyKnows) {
-            forget(nobodys);
-        } else {
-            drop(nobodys);
-        }
+        let _kept = wrong!(NobodyReadsAndNobodyKnows).then_some(nobodys);
         let end = self.wait()?;
         let written = |its: &Theirs| match its {
             Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),

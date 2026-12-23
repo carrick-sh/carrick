@@ -19,7 +19,7 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, PipeReader},
-    mem::{forget, replace, take},
+    mem::{replace, take},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -715,17 +715,14 @@ impl Board {
         });
         let asking = now.asking.take();
         let reactor = now.reactor.take();
-        let sinks = [take(&mut now.offers), take(&mut now.streams)];
+        let sinks =
+            (!wrong!(ReadersFindNoEnd)).then(|| [take(&mut now.offers), take(&mut now.streams)]);
         drop(now);
         self.changed.notify_all();
         // It answers, and there is nobody left to hear it.
         drop(asking);
         // Nobody else asks the reactor for anything. It closes the pipes, waits for nobody, and ends.
-        if wrong!(ReadersFindNoEnd) {
-            forget(sinks);
-        } else {
-            drop(sinks);
-        }
+        drop(sinks);
         if let Some((reactor, thread)) = reactor {
             drop(reactor);
             drop(thread.join());
