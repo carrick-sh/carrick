@@ -185,7 +185,8 @@ mod linux {
             ("in a copy that nobody named", dumper(0, &[late])),
         ]
     }
-    /// What Linux says and we don't: see [`FirstStack`].
+    /// What Linux says and we don't: see [`FirstStack`]. A Linux may leave some of them out too, but if it says
+    /// anything else, the test fails.
     const LEFT_OUT: [(u64, &str); 9] = [
         (16, "AT_HWCAP"),
         (26, "AT_HWCAP2"),
@@ -214,10 +215,12 @@ mod linux {
                 key => assert_eq!(value, theirs, "{name}: {key:?}"),
             }
         }
-        let known = |key: &u64| we.aux.contains_key(key) || LEFT_OUT.iter().any(|(k, _)| k == key);
-        for key in linux.aux.keys().filter(|key| !known(key)) {
-            println!("this Linux has a new key: {key}");
+        for (key, _) in &LEFT_OUT {
+            assert!(!we.aux.contains_key(key), "{key} isn't left out any more");
         }
+        let named = |key: &u64| LEFT_OUT.iter().any(|(left, _)| left == key);
+        let mut missing = linux.aux.keys().filter(|key| !we.aux.contains_key(key));
+        assert_eq!(missing.find(|key| !named(key)), None, "nobody named it");
     }
     #[test]
     fn a_program_finds_what_linux_gives_it() {
