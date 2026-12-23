@@ -236,7 +236,6 @@ impl Registry {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .user_agent("carrick")
             .timeout_resolve(silence)
             .timeout_connect(silence)
             .timeout_per_read(silence)
