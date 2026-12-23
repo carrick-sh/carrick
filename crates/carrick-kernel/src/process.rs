@@ -215,7 +215,11 @@ impl<S: Sys> Kernel<S> {
     /// Somebody may be starting one just now. If its thread has a number already, its process was in the list
     /// before that, so we find it. If not, there is no number for it any more.
     pub(crate) fn end_all(&self, at: &mut At<'_, Top>) {
-        if !wrong!(StartsBesideTheStop) && !wrong!(ClosesAfterTheWalk) {
+        #[cfg(carrick_planted)]
+        if wrong!(ClosesAfterTheWalk) {
+            return self.end_all_and_then_close(at);
+        }
+        if !wrong!(StartsBesideTheStop) {
             self.start_no_more(at)
         }
         let mut last = None;
@@ -226,20 +230,27 @@ impl<S: Sys> Kernel<S> {
                 break;
             }
         }
-        #[cfg(carrick_planted)]
-        if wrong!(ClosesAfterTheWalk) {
-            // Just now somebody starts one more.
-            let new = loop {
-                if let Some(new) = self.processes.after(&mut at.lend(), last.as_ref()) {
-                    break new;
-                }
-                spin_loop()
-            };
-            while new.members.with(at, |new, _| new.thread.is_none()) {
-                spin_loop()
-            }
-            self.start_no_more(at)
+    }
+    /// Under a mistake. Just between the two, somebody starts one more.
+    #[cfg(carrick_planted)]
+    fn end_all_and_then_close(&self, at: &mut At<'_, Top>) {
+        let mut last = None;
+        for _ in 0..self.processes.live() {
+            let next = self.processes.after(&mut at.lend(), last.as_ref());
+            let process = must(next, "somebody holds it there");
+            process.end(at, Kill::Asked);
+            last = Some(process)
         }
+        let new = loop {
+            if let Some(new) = self.processes.after(&mut at.lend(), last.as_ref()) {
+                break new;
+            }
+            spin_loop()
+        };
+        while new.members.with(at, |new, _| new.thread.is_none()) {
+            spin_loop()
+        }
+        self.start_no_more(at)
     }
 }
 
