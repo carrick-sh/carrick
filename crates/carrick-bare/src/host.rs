@@ -8,10 +8,11 @@ use carrick_wire::{BootRecord, wrong};
 use std::{
     any::Any,
     fmt,
+    panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
@@ -77,6 +78,24 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     assert!(built.status.success(), "building {program} failed: {said}");
     let file = all.join(target).join(GUEST_PROFILE).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
+}
+
+/// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
+/// panics after `limit`.
+pub fn alone(limit: Duration, test: impl FnOnce() + Send + 'static) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (tell, news) = channel();
+    let test = thread::spawn(move || {
+        test();
+        let _ = tell.send(());
+    });
+    if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit) {
+        panic!("after {limit:?} it is still waiting for the kernel")
+    }
+    if let Err(panic) = test.join() {
+        resume_unwind(panic)
+    }
 }
 
 /// How a guest stopped, and what it left behind.

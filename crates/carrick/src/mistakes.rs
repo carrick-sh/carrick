@@ -19,7 +19,7 @@ carrick_wire::mistakes! {
     /// The machine is on its way out, and the host still does all that its kernel has sent.
     FloodGoesOn => ["carrick api::tests::a_flood_ends_with_the_machine" says "so many bytes came after the end"];
     /// One long copy holds up everybody who wants something from the machine.
-    CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "everyone waits for one copy"];
+    CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

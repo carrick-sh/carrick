@@ -398,7 +398,6 @@ mod tests {
     use carrick_bare::peer::Step;
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
-    use std::sync::mpsc;
 
     /// Far longer than any test takes.
     const LIMIT: Duration = Duration::from_secs(20);
@@ -446,14 +445,8 @@ mod tests {
             ..nothing()
         }
     }
-    /// A Mac's process has one machine at a time.
-    static ONE: Mutex<()> = Mutex::new(());
-    /// On a thread of its own, so a test can say that it takes for ever.
-    fn soon<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tell, news) = mpsc::channel();
-        thread::spawn(move || tell.send(f()));
-        let news = news.recv_timeout(LIMIT);
-        news.unwrap_or_else(|_| panic!("after {LIMIT:?}, {what}"))
+    fn alone(test: impl FnOnce() + Send + 'static) {
+        carrick_bare::alone(LIMIT, test)
     }
 
     /// Rings so many times, and then falls off.
@@ -476,17 +469,20 @@ mod tests {
     /// It panics on a CPU's own thread, inside `Cpu::run`, so no stop ever tells of it.
     #[test]
     fn a_panic_in_the_bell_is_an_error() {
-        let _one = lock(&ONE);
-        let start =
-            |rings| builder().start_with(LIMIT, |link| Arc::new(Loose(link, Mutex::new(rings))));
-        // Before the kernel is up.
-        fell_off(start(0).err().expect("nobody has rung"));
-        // And with a program in it. Once that has begun, the kernel rings for the next command.
-        let machine = start(1).expect("one ring is enough");
-        let program = machine.run(nothing()).expect("it was launched");
-        fell_off(program.wait().expect_err("nobody has rung"));
-        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).expect_err("it broke");
-        fell_off(why);
+        alone(|| {
+            let start = |rings| {
+                builder().start_with(LIMIT, |link| Arc::new(Loose(link, Mutex::new(rings))))
+            };
+            // Before the kernel is up.
+            fell_off(start(0).err().expect("nobody has rung"));
+            // And with a program in it. Once that has begun, the kernel rings for the next command.
+            let machine = start(1).expect("one ring is enough");
+            let program = machine.run(nothing()).expect("it was launched");
+            fell_off(program.wait().expect_err("nobody has rung"));
+            let ShutdownError::Failed(why) =
+                machine.shutdown(Duration::ZERO).expect_err("it broke");
+            fell_off(why);
+        });
     }
 
     /// As from a kernel that never asks for a program.
@@ -496,130 +492,135 @@ mod tests {
         impl Bell for Deaf {
             fn ring(&self, _: CpuId) {}
         }
-        let _one = lock(&ONE);
-        let within = Duration::from_millis(100);
-        let start = move || builder().start_with(within, |_| Arc::new(Deaf)).err();
-        let why = soon("it is still waiting for the kernel", start);
-        let Some(Error::Kernel(wreck)) = why else {
-            panic!("nobody has heard the kernel: {why:?}")
-        };
-        assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
-        assert_eq!(wreck.registers.len(), 2, "{wreck}");
-        // And it's gone, so the next one can start.
-        machine().shutdown(Duration::ZERO).expect("it stops");
+        alone(|| {
+            let within = Duration::from_millis(100);
+            let why = builder().start_with(within, |_| Arc::new(Deaf)).err();
+            let Some(Error::Kernel(wreck)) = why else {
+                panic!("nobody has heard the kernel: {why:?}")
+            };
+            assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
+            assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            // And it's gone, so the next one can start.
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
     }
 
     /// While a CPU's thread copies, the others and the embedder go on.
     #[test]
     fn a_long_copy_holds_up_nobody() {
-        let _one = lock(&ONE);
-        let machine = machine();
-        let program = machine.run(flood(1)).expect("it was launched");
-        let copying = lock(&program.output[0].kept);
-        while Arc::strong_count(&program.output[0]) == 1 {
-            thread::yield_now();
-        }
-        let board = machine.0.board.clone();
-        soon("everyone waits for one copy", move || board.is_stopping());
-        drop(copying);
+        alone(|| {
+            let machine = machine();
+            let program = machine.run(flood(1)).expect("it was launched");
+            let copying = lock(&program.output[0].kept);
+            while Arc::strong_count(&program.output[0]) == 1 {
+                thread::yield_now();
+            }
+            assert!(!machine.0.board.is_stopping());
+            drop(copying);
+        });
     }
 
     /// The kernel has sent 200 MiB, and the first of them is on its way. When the machine goes, nobody needs
     /// the rest.
     #[test]
     fn a_flood_ends_with_the_machine() {
-        let _one = lock(&ONE);
-        let machine = machine();
-        let program = machine.run(flood(200)).expect("it was launched");
-        let copying = lock(&program.output[0].kept);
-        while Arc::strong_count(&program.output[0]) == 1 {
-            thread::yield_now();
-        }
-        let gone = thread::spawn(move || drop(machine));
-        while !program.board.is_stopping() {
-            thread::yield_now();
-        }
-        drop(copying);
-        gone.join().expect("it stops");
-        let kept = lock(&program.output[0].kept);
-        let more = kept.bytes.len() - MOST_BYTES as usize;
-        assert_eq!(more, 0, "so many bytes came after the end");
-        assert!(!kept.cut);
+        alone(|| {
+            let machine = machine();
+            let program = machine.run(flood(200)).expect("it was launched");
+            let copying = lock(&program.output[0].kept);
+            while Arc::strong_count(&program.output[0]) == 1 {
+                thread::yield_now();
+            }
+            let gone = thread::spawn(move || drop(machine));
+            while !program.board.is_stopping() {
+                thread::yield_now();
+            }
+            drop(copying);
+            gone.join().expect("it stops");
+            let kept = lock(&program.output[0].kept);
+            let more = kept.bytes.len() - MOST_BYTES as usize;
+            assert_eq!(more, 0, "so many bytes came after the end");
+            assert!(!kept.cut);
+        });
     }
 
     #[test]
     fn a_dropped_reply_is_an_error() {
-        let _one = lock(&ONE);
-        let machine = machine();
-        machine.0.board.drop_the_question();
-        let Err(Error::Kernel(wreck)) = machine.run(nothing()) else {
-            panic!("it asks again")
-        };
-        let words = wreck.to_string();
-        assert!(words.contains("left: Some(Unanswered)"), "{words}");
+        alone(|| {
+            let machine = machine();
+            machine.0.board.drop_the_question();
+            let Err(Error::Kernel(wreck)) = machine.run(nothing()) else {
+                panic!("it asks again")
+            };
+            let words = wreck.to_string();
+            assert!(words.contains("left: Some(Unanswered)"), "{words}");
+        });
     }
 
     /// The kernel hasn't heard of it, and goes on.
     #[test]
     fn a_machine_that_has_started_too_much() {
-        let _one = lock(&ONE);
-        let machine = machine();
-        machine.0.board.use_up_the_numbers();
-        for _ in 0..2 {
-            let why = machine.run(nothing()).err().expect("no number is left");
-            assert!(matches!(why, Error::Host(_)), "{why}");
-        }
-        machine.shutdown(Duration::ZERO).expect("it stops");
+        alone(|| {
+            let machine = machine();
+            machine.0.board.use_up_the_numbers();
+            for _ in 0..2 {
+                let why = machine.run(nothing()).err().expect("no number is left");
+                assert!(matches!(why, Error::Host(_)), "{why}");
+            }
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
     }
 
     /// Not only the last clone's drop does.
     #[test]
     fn shutdown_waits_for_every_thread() {
-        let _one = lock(&ONE);
-        let machine = machine();
-        let other = machine.clone();
-        assert_eq!(lock(&other.0.threads).len(), 2);
-        machine.shutdown(Duration::ZERO).expect("it stops");
-        let left = take(&mut *lock(&other.0.threads));
-        assert!(left.is_empty(), "nobody waited for {left:?}");
+        alone(|| {
+            let machine = machine();
+            let other = machine.clone();
+            assert_eq!(lock(&other.0.threads).len(), 2);
+            machine.shutdown(Duration::ZERO).expect("it stops");
+            let left = take(&mut *lock(&other.0.threads));
+            assert!(left.is_empty(), "nobody waited for {left:?}");
+        });
     }
 
     /// Else a machine that runs for months would keep a little of every program.
     #[test]
     fn a_program_that_is_over_is_forgotten() {
         use carrick_wire::News;
-        let _one = lock(&ONE);
-        let machine = machine();
-        // The kernel's side of it, without the kernel.
-        let board = &machine.0.board;
-        let over = News::Ended(End {
-            how: carrick_wire::How::Exited,
-            code: 0,
-        });
-        for _ in 0..3 {
-            // Whoever started it goes last, and then first.
-            let program = machine.run(nothing()).expect("it was launched");
-            let job = program.job;
-            assert_eq!(board.sizes(), [1, 2, 0]);
-            board.report(job, News::Loaded).expect("it was launched");
-            board.report(job, over).expect("it was loaded");
-            assert_eq!(board.sizes(), [1, 0, 0]);
-            program.wait().expect("it has ended");
-            drop(program);
-            assert_eq!(board.sizes(), [0, 0, 0]);
+        alone(|| {
+            let machine = machine();
+            // The kernel's side of it, without the kernel.
+            let board = &machine.0.board;
+            let over = News::Ended(End {
+                how: carrick_wire::How::Exited,
+                code: 0,
+            });
+            for _ in 0..3 {
+                // Whoever started it goes last, and then first.
+                let program = machine.run(nothing()).expect("it was launched");
+                let job = program.job;
+                assert_eq!(board.sizes(), [1, 2, 0]);
+                board.report(job, News::Loaded).expect("it was launched");
+                board.report(job, over).expect("it was loaded");
+                assert_eq!(board.sizes(), [1, 0, 0]);
+                program.wait().expect("it has ended");
+                drop(program);
+                assert_eq!(board.sizes(), [0, 0, 0]);
 
-            let program = machine.run(nothing()).expect("it was launched");
-            let job = program.job;
-            let offer = Offer(job.0 * 2);
-            board.open(StreamId(9), offer).expect("it was offered");
-            drop(program);
-            assert_eq!(board.sizes(), [1, 1, 1]);
-            board.report(job, News::Loaded).expect("it was launched");
-            board.report(job, over).expect("it was loaded");
-            assert_eq!(board.sizes(), [0, 0, 1]);
-            board.close(StreamId(9)).expect("it is open");
-            assert_eq!(board.sizes(), [0, 0, 0]);
-        }
-        machine.shutdown(Duration::ZERO).expect("it stops");
+                let program = machine.run(nothing()).expect("it was launched");
+                let job = program.job;
+                let offer = Offer(job.0 * 2);
+                board.open(StreamId(9), offer).expect("it was offered");
+                drop(program);
+                assert_eq!(board.sizes(), [1, 1, 1]);
+                board.report(job, News::Loaded).expect("it was launched");
+                board.report(job, over).expect("it was loaded");
+                assert_eq!(board.sizes(), [0, 0, 1]);
+                board.close(StreamId(9)).expect("it is open");
+                assert_eq!(board.sizes(), [0, 0, 0]);
+            }
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
     }
 }
