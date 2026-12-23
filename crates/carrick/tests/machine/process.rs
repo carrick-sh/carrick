@@ -19,12 +19,15 @@ use std::{
 
 /// The same test once more, in a process of its own. `None` if this is that one.
 fn again(name: &str) -> Option<Command> {
+    again_in("process", name)
+}
+pub(super) fn again_in(module: &str, name: &str) -> Option<Command> {
     const THERE: &str = "CARRICK_TEST_OF_ITS_OWN";
     if env::var_os(THERE).is_some() {
         return None;
     }
     let mut it = Command::new(env::current_exe().unwrap());
-    let name = format!("process::{name}");
+    let name = format!("{module}::{name}");
     it.args(["--exact", &name, "--nocapture"]).env(THERE, "1");
     it.stdin(To::piped())
         .stdout(To::piped())
@@ -32,7 +35,7 @@ fn again(name: &str) -> Option<Command> {
     Some(it)
 }
 /// In that process. Nobody prints anything after the test, because there may be nobody who reads it.
-fn here(test: impl FnOnce() + Send + 'static) -> ! {
+pub(super) fn here(test: impl FnOnce() + Send + 'static) -> ! {
     let (goes, gone) = mpsc::channel::<()>();
     let test = thread::spawn(move || {
         let _goes = goes;
@@ -77,7 +80,7 @@ fn wait_for_the_other() {
 
 static HANDLED: AtomicU32 = AtomicU32::new(0);
 /// What a process does with a signal.
-fn handle(signal: i32, how: usize) {
+pub(super) fn handle(signal: i32, how: usize) {
     // SAFETY: zeros are a good one, but for what we fill in.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = how;
@@ -92,7 +95,7 @@ fn count() -> usize {
     count as extern "C" fn(i32) as usize
 }
 /// Of the thread that calls it. `how` is what `pthread_sigmask` wants to hear.
-fn mask(how: i32, signals: &[i32]) -> Vec<i32> {
+pub(super) fn mask(how: i32, signals: &[i32]) -> Vec<i32> {
     let mut set = MaybeUninit::uninit();
     let mut before = MaybeUninit::uninit();
     // SAFETY: the first call fills in the set. The last one fills in what there was.

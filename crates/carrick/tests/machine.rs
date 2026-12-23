@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "machine/look.rs"]
+mod look;
 #[path = "machine/output.rs"]
 mod output;
 #[path = "machine/process.rs"]
