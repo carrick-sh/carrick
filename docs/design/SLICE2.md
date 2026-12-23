@@ -510,7 +510,7 @@ impl<S: Sys> Files<S> {
 
 **What pipe(7) promises** (man-pages 6.9.1): "POSIX.1 says that writes of less than `PIPE_BUF` bytes must be atomic: the output data is written to the pipe as a contiguous sequence. Writes of more than `PIPE_BUF` bytes may be nonatomic: the kernel may interleave the data with data written by other processes." And with `O_NONBLOCK` off, a short write "may block if there is not room for *n* bytes to be written immediately". It doesn't say what room is, nor who goes first.
 
-**What Linux does.** I asked 7.0.14 on x86-64. Two programs of the ladder ask again, on GitHub's Linux and on both CPUs: `pages` is one process that never waits, and `sleepers` has writers that do.
+**What Linux does.** Two programs of the ladder ask it: `pages` is one process that never waits, and `sleepers` has writers that do. Linux 7.0.0 says the same on x86-64 and arm64, and so does 7.0.14 on x86-64, 200 times of 200. What is "by hand only" depends on who is faster, so no record can have it. That was 7.0.14.
 
 | Question | Answer | Program |
 |---|---|---|
@@ -550,6 +550,8 @@ impl<S: Sys> Files<S> {
 - `O_DIRECT` is an unwritten case.
 
 *Tests:* `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet: `a_short_write_goes_past_a_sleeper`, `a_page_that_is_promised_isnt_free`, `a_writer_killed_with_a_page_loses_none`, `a_page_goes_to_the_next_one_alive`, `a_reader_beside_a_page_that_grows`, `a_reader_killed_in_the_middle`, `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`. *Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `APromisedPageIsFree`, `KilledWriterKeepsThePages`, `FaultKeepsThePages`, `FaultLeavesThePageGrowing`, `HalfAWriteShows`, `ReaderFreesAPageThatGrows`, `BytesGoBeforeTheCopy`, `KilledReaderKeepsItsTurn`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+
+Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_page_that_grows` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 
 *Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request.
 
