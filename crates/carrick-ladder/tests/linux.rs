@@ -9,16 +9,22 @@ use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
 use carrick_linux_abi::{Program as Parsed, Signal, Status};
 use std::sync::LazyLock;
 
+/// What a program's standard output is, and what comes out there.
+enum Out {
+    /// `/dev/null`.
+    Nowhere,
+    /// A pipe that takes everything. These bytes come.
+    Bytes(Vec<u8>),
+    /// Or so many, and what they are is for the file and its loader to say.
+    Any(usize),
+}
 /// What a program is started with, and what becomes of it.
-#[derive(Default)]
 struct Case {
     args: Vec<String>,
     env: Vec<String>,
-    /// Else its standard output is a pipe that takes everything.
-    nowhere: bool,
-    out: Vec<u8>,
+    out: Out,
     err: String,
-    status: Option<Status>,
+    status: Status,
 }
 impl Case {
     /// Asks for each of these, in this order. The first argument is the program's name.
@@ -26,7 +32,10 @@ impl Case {
         let what = what.into_iter().map(|one| one.to_string());
         Case {
             args: ["asks".to_owned()].into_iter().chain(what).collect(),
-            ..Case::default()
+            env: Vec::new(),
+            out: Out::Bytes(Vec::new()),
+            err: String::new(),
+            status: exited(0),
         }
     }
     /// It makes these calls, and each has this answer. What they write goes nowhere.
@@ -36,7 +45,7 @@ impl Case {
             format!("call:{n:x},{fd:x},{at:x},{len:x}")
         });
         Case {
-            nowhere: true,
+            out: Out::Nowhere,
             err: all
                 .iter()
                 .map(|(_, answer)| format!("{answer}\n"))
@@ -49,13 +58,9 @@ impl Case {
         let all: Vec<_> = all.into_iter().collect();
         let written = all.iter().filter(|(_, answer)| *answer > 0);
         Case {
-            nowhere: false,
-            out: written.flat_map(|(call, n)| call.bytes(*n)).collect(),
+            out: Out::Bytes(written.flat_map(|(call, n)| call.bytes(*n)).collect()),
             ..Case::into_nothing(&all)
         }
-    }
-    fn status(&self) -> Status {
-        self.status.unwrap_or(exited(0))
     }
 }
 fn exited(code: u32) -> Status {
@@ -72,6 +77,11 @@ const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole.
 const LEN: u64 = 6 * PAGE as u64;
 static END: LazyLock<u64> = LazyLock::new(|| {
+    let (_, end) = *parts().last().expect("it has a buffer");
+    end
+});
+/// Where each part of the program begins and ends, in order.
+fn parts() -> Vec<(u64, u64)> {
     use carrick_elf::Machine;
     let machine = if X86 {
         Machine::X86_64
@@ -79,9 +89,13 @@ static END: LazyLock<u64> = LazyLock::new(|| {
         Machine::AARCH64
     };
     let program = Parsed::parse(&FILE, machine).expect("a program");
-    let ends = program.parts().map(|part| part.pages.end());
-    ends.max().expect("it has a buffer")
-});
+    let parts = program.parts();
+    let mut parts: Vec<_> = parts
+        .map(|p| (p.pages.start.get(), p.pages.end()))
+        .collect();
+    parts.sort();
+    parts
+}
 
 #[derive(Clone, Copy)]
 struct Call {
@@ -145,7 +159,7 @@ mod natively {
     }
     pub fn check(case: &Case) {
         let mut command = command(case);
-        if case.nowhere {
+        if let Out::Nowhere = case.out {
             command.stdout(Stdio::null());
         }
         let got = command.output().expect("Linux runs it");
@@ -164,9 +178,16 @@ fn is(who: &str, case: &Case, out: &[u8], err: &[u8], status: Status) {
     let asked = &case.args[1..];
     let err = String::from_utf8_lossy(err);
     assert_eq!(err, case.err, "{who}'s answers to {asked:?}");
-    assert_eq!(status, case.status(), "{who}'s end of {asked:?}");
-    let first = out.iter().zip(&case.out).position(|(a, b)| a != b);
-    let (len, want) = (out.len(), case.out.len());
+    assert_eq!(status, case.status, "{who}'s end of {asked:?}");
+    let (first, want) = match &case.out {
+        Out::Nowhere => (None, 0),
+        Out::Bytes(want) => {
+            let first = out.iter().zip(want).position(|(a, b)| a != b);
+            (first, want.len())
+        }
+        Out::Any(want) => (None, *want),
+    };
+    let len = out.len();
     assert!(
         first.is_none() && len == want,
         "{who} wrote {len} bytes for {want}, and the first wrong one is {first:?}: {asked:?}"
@@ -222,7 +243,10 @@ mod carrick {
             all.collect::<Result<_, _>>().expect("no zeros")
         };
         LaunchSpec {
-            stdout: if case.nowhere { Stdio::Null } else { ALL },
+            stdout: match case.out {
+                Out::Nowhere => Stdio::Null,
+                Out::Bytes(_) | Out::Any(_) => ALL,
+            },
             stderr: ALL,
             ..Program {
                 file: file.to_vec(),
@@ -238,9 +262,9 @@ mod carrick {
     pub fn runs(machine: &Machine, case: &Case) {
         let got = run(machine, spec(&FILE, case)).expect("it runs");
         assert!(!got.stdout.cut && !got.stderr.cut, "it wrote more");
-        assert_eq!(got.end, End::from(case.status()));
+        assert_eq!(got.end, End::from(case.status));
         let (out, err) = (got.stdout.bytes, got.stderr.bytes);
-        is("carrick", case, &out, &err, case.status());
+        is("carrick", case, &out, &err, case.status);
     }
     pub fn check(cases: Vec<Case>) {
         alone(move || {
@@ -257,7 +281,7 @@ fn fault(word: impl Into<String>, signal: Signal) -> Case {
     let before = good(LEN, 5);
     let mut case = Case::calls([(before, 5)]);
     case.args.push(word.into());
-    case.status = Some(Status::Signalled(signal));
+    case.status = Status::Signalled(signal);
     case
 }
 fn faults() -> Vec<Case> {
@@ -338,6 +362,30 @@ fn runs_into_a_hole((there, len, answer): (u64, u64, i64)) -> (Call, i64) {
 fn a_write_stops_at_a_hole() {
     everywhere(HOLES.map(|hole| Case::calls([runs_into_a_hole(hole)])));
 }
+/// The program has something on both sides of a hole. What comes behind it is of no interest any more, nor is
+/// what comes before it if that isn't a page.
+#[test]
+fn a_write_across_a_hole() {
+    const P: u64 = PAGE as u64;
+    let parts = parts();
+    let hole = parts.windows(2).find(|two| two[0].1 < two[1].0);
+    let (from, to) = hole.map(|two| (two[0].1, two[1].0)).expect("a hole");
+    everywhere(
+        [
+            (P, 2 * P, P as i64),
+            (8, P, EFAULT),
+            (8, 8, EFAULT),
+            (0, 8, EFAULT),
+        ]
+        .map(|(before, behind, answer)| Case {
+            out: Out::Any(answer.max(0) as usize),
+            ..Case::into_nothing(&[(
+                write(1, from - before, before + (to - from) + behind),
+                answer,
+            )])
+        }),
+    );
+}
 
 /// The first mistake counts: the descriptor, then the buffer's place, then its bytes.
 #[test]
@@ -410,7 +458,7 @@ fn a_call_that_nobody_knows_is_refused() {
 #[test]
 fn a_program_ends_with_the_low_byte() {
     everywhere([0, 1, 7, 255, 256, 0x1_0000_0107].map(|code: u64| Case {
-        status: Some(exited(code as u32 & 0xff)),
+        status: exited(code as u32 & 0xff),
         ..Case::asks([format!("call:{EXIT_GROUP:x},{code:x}")])
     }));
 }
@@ -436,10 +484,9 @@ fn a_program_gets_its_arguments_and_its_environment() {
     let lines = |all: &[String]| all.iter().map(|one| format!("{one}\n")).collect::<String>();
     let out = [lines(&args), lines(&env), lines(&args)].concat();
     everywhere([Case {
-        out: out.into_bytes(),
-        args: args.to_vec(),
+        out: Out::Bytes(out.into_bytes()),
         env: env.to_vec(),
-        ..Case::default()
+        ..Case::asks(&args[1..])
     }]);
 }
 
@@ -503,7 +550,7 @@ mod on_carrick {
             ] {
                 let machine = start(&build_kernel(package, bin), None);
                 for _ in 0..3 {
-                    let got = run(&machine, spec(&program("hello"), &Case::default()));
+                    let got = run(&machine, spec(&program("hello"), &Case::asks([""; 0])));
                     let got = got.expect("it runs");
                     let says = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
                     assert_eq!(says(&got.stdout.bytes), "hello from carrick\n", "{bin}");
@@ -615,7 +662,7 @@ mod on_carrick {
         };
         let why = |machine: &::carrick::Machine, file: &[u8]| match run(
             machine,
-            spec(file, &Case::default()),
+            spec(file, &Case::asks([""; 0])),
         ) {
             Err(Error::NotStarted(why)) => why,
             other => panic!("it should not have started: {other:?}"),
@@ -626,7 +673,7 @@ mod on_carrick {
             let machine = machine();
             assert_eq!(why(&machine, &two(0x40_0800)), StartError::SharedPage);
             // The next page is another matter. The program runs zeros, but it runs.
-            let apart = run(&machine, spec(&two(0x40_1000), &Case::default()));
+            let apart = run(&machine, spec(&two(0x40_1000), &Case::asks([""; 0])));
             assert_eq!(apart.expect("it runs").end.how, How::Faulted);
             for bad in [&hello[..64], &toy, &[]] {
                 assert_eq!(why(&machine, bad), StartError::BadProgram);

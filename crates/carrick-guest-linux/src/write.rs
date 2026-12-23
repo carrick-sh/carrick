@@ -9,7 +9,7 @@ use crate::{
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Stream, StreamEnd};
 use carrick_linux_abi::{Errno, Fd, WriteCount};
-use carrick_mem::{AccessError, Sys, Transfer, UserRange};
+use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
 use carrick_wire::{HostError, Racy, must, stop, wrong};
 
@@ -62,7 +62,10 @@ fn send<S: Sys>(
     to: &Stream<S>,
     piece: UserRange,
 ) -> (usize, Result<(), StreamEnd>) {
-    if let Err(why) = look(cx, piece)
+    // It lies on two pages at most, and without the first nothing goes at all. So the last byte says it.
+    let (_, last) = split(piece, piece.len().saturating_sub(1));
+    let last = Transfer::new(&cx.space, last).get(&mut cx.at, &cx.me, &Racy::of(&mut [0]));
+    if let Err(why) = last
         && !wrong!(HalfAPieceGoes)
     {
         // If nobody reads, that comes first.
@@ -76,14 +79,6 @@ fn send<S: Sys>(
         sent = to.write(&mut cx.at, &cx.me, &mut from, Until::default());
     }
     (piece.len().saturating_sub(from.left()), sent.map(drop))
-}
-/// Whether the program can read all of a piece. It lies on two pages at most, the first byte's and the last one's.
-fn look<S: Sys>(cx: &mut Cx<'_, S>, piece: UserRange) -> Result<(), AccessError> {
-    for n in [0, piece.len().saturating_sub(1)] {
-        let (byte, _) = split(split(piece, n).1, 1);
-        Transfer::new(&cx.space, byte).get(&mut cx.at, &cx.me, &Racy::of(&mut [0]))?;
-    }
-    Ok(())
 }
 /// The first `n` bytes, or as many as there are, and the rest.
 fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
