@@ -17,7 +17,7 @@ use carrick_wire::{Count, Cursor, End, How, bytes_of};
 use std::{
     env,
     sync::{
-        Barrier, LazyLock,
+        LazyLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
@@ -300,7 +300,7 @@ fn a_token_between_two_cpus() {
 fn two_machines_at_once() {
     alone(|| {
         let machines = [2, 1].map(machine);
-        let both = &Barrier::new(2);
+        let both = &std::sync::Barrier::new(2);
         let counts = thread::scope(|all| {
             let one = |(machine, times): (Machine, u64)| {
                 all.spawn(move || {
