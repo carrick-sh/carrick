@@ -3,7 +3,7 @@ use crate::{
     memory_tests::{free_frames, out},
     start::Cx,
 };
-use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
+use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
 use carrick_cpu_x86::{WAY, WAYS, X86};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
@@ -167,6 +167,10 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
         protect(cx, &space, range, to).expect("it's mapped");
         next();
         everybody_sees(cx);
+        let at = cx.shared.out[13].load(Relaxed);
+        if at != 0 && cx.shared.out[12].load(Relaxed) == 0 {
+            cx.shared.out[12].store(entry_of(at), Relaxed)
+        }
 
         next();
         protect(cx, &space, range, Some(WRITE)).expect("it's mapped");
@@ -179,6 +183,36 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
         out.store(way.load(SeqCst), Relaxed);
     }
     STEP.store(u32::MAX, SeqCst);
+}
+/// EXPERIMENT (#4498). This CPU forgets the page, and every entry on the way to it leaves the cache.
+fn slow_walk(at: u64) {
+    let mut table: u64;
+    // SAFETY: only reads CR3.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) table) };
+    for level in [39, 30, 21, 12] {
+        let frame = Frame((table & 0x000f_ffff_ffff_f000) / PAGE as u64);
+        // SAFETY: a table is a frame of entries, and all its uses are atomic.
+        let entries = unsafe { Cpu::window(frame).cast::<[AtomicU64; 512]>().as_ref() };
+        let entry = &entries[(at >> level) as usize % 512];
+        table = entry.load(SeqCst);
+        // SAFETY: changes no byte.
+        unsafe { core::arch::asm!("clflush [{}]", in(reg) entry) };
+    }
+    // SAFETY: only drops a cached translation.
+    unsafe { core::arch::asm!("mfence", "invlpg [{}]", in(reg) at) };
+}
+/// EXPERIMENT (#4498). What this CPU finds in the page table for `at`, through its window.
+fn entry_of(at: u64) -> u64 {
+    let mut table: u64;
+    // SAFETY: only reads CR3.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) table) };
+    for level in [39, 30, 21, 12] {
+        let frame = Frame((table & 0x000f_ffff_ffff_f000) / PAGE as u64);
+        // SAFETY: a table is a frame of entries, and all its uses are atomic.
+        let entries = unsafe { Cpu::window(frame).cast::<[AtomicU64; 512]>().as_ref() };
+        table = entries[(at >> level) as usize % 512].load(SeqCst);
+    }
+    table
 }
 fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) {
     let mut told = u32::MAX;
@@ -202,14 +236,28 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
         if step % 4 == GONE {
             remembers[which] = page
         }
+        // EXPERIMENT (#4498): the write that follows has to walk through the whole table, slowly.
+        let slow = step / 32 % 2 == 1 && told == step;
+        if step % 4 == GONE && slow {
+            slow_walk(at)
+        }
         let wrote = if reads && step % 4 != THERE {
             get(cx, space, at, &mut [0; 8]).expect("reading was always allowed");
             false
         } else {
             put(cx, space, at, &mut [1; 8]).is_ok()
         };
+        // EXPERIMENT (#4498): may the second look come before the write has its translation?
+        let fenced = step / 16 % 2 == 0;
+        if fenced {
+            core::sync::atomic::fence(SeqCst)
+        }
         if STEP.load(SeqCst) != step {
             continue;
+        }
+        if step % 4 == GONE && wrote && told == step {
+            let what = 14 + usize::from(fenced) + 2 * usize::from(slow);
+            cx.shared.out[what].fetch_add(1, Relaxed);
         }
         match step % 4 {
             THERE => assert!(
@@ -239,6 +287,8 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
                     while X86::now().0 - start < 1_000_000_000 && there(cx) {}
                 }
                 out[6].fetch_max(X86::now().0 - start, Relaxed);
+                out[13].store(at, Relaxed);
+                out[11].store(entry_of(at), Relaxed);
                 // SAFETY: it's the space that this CPU has already.
                 unsafe { space.activate() };
                 out[7].fetch_add(u64::from(there(cx)), Relaxed);

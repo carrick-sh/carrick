@@ -88,8 +88,16 @@ impl GuestRam {
         let _ = (at, len);
     }
 }
+/// EXPERIMENT (#4498): every machine's RAM, for whoever moves it about; and whether to ask for large pages.
+pub static ALL_RAM: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+pub static SMALL_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl Drop for GuestRam {
     fn drop(&mut self) {
+        let mine = self.host.as_ptr() as usize;
+        ALL_RAM
+            .lock()
+            .expect("no panic")
+            .retain(|(at, _)| *at != mine);
         // SAFETY: the mapping made in `new`, and nobody can reach it any more.
         unsafe { unmap(self.host.as_ptr(), self.len) }
     }
@@ -155,7 +163,14 @@ fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
         clippy::let_underscore_must_use,
         reason = "a host that has none refuses, and works all the same"
     )]
-    let _ = advise(libc::MADV_HUGEPAGE);
+    let small = SMALL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let _ = advise(if small {
+        libc::MADV_NOHUGEPAGE
+    } else {
+        libc::MADV_HUGEPAGE
+    });
+    let mine = (ram.host.as_ptr() as usize, ram.len);
+    ALL_RAM.lock().expect("no panic").push(mine);
     advise(libc::MADV_DONTFORK)
 }
 

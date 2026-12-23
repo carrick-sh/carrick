@@ -65,7 +65,7 @@ pub struct End {
     /// What each CPU whose kernel gave up says about it.
     pub crashes: Vec<Crash>,
     /// What the test reports, each in its own way.
-    pub out: [u64; 16],
+    pub out: [u64; 18],
     pub rings: u64,
     /// How many times the host refused to enter a guest and the backend entered again.
     pub entry_refusals: u64,
