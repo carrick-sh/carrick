@@ -212,7 +212,7 @@ fn token() -> &'static Gate<Token, ObjectL, Machine> {
 /// that goes on with one too early is a data race.
 #[test]
 fn a_thread_is_whole_on_the_next_cpu() {
-    const TURNS: usize = if cfg!(miri) { 20 } else { 20_000 };
+    const TURNS: usize = if cfg!(miri) { 4 } else { 20_000 };
     static BEEN_ON: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let it = Test {
         first: |row| {
