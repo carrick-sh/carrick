@@ -69,13 +69,13 @@ fn put_part<S: Sys>(
     map(space, at, me, part.pages)?;
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
     put(&mut Transfer::new(space, to), at, me, part.bytes)?;
-    let rights = if wrong!(EveryPartRuns) {
-        part.rights.map(|r| Rights { execute: true, ..r })
-    } else if wrong!(NoRightsIsForgotten) {
-        part.rights.or(Some(WRITE))
-    } else {
-        part.rights
-    };
+    let mut rights = part.rights;
+    if wrong!(EveryPartRuns) {
+        rights = rights.map(|r| Rights { execute: true, ..r });
+    }
+    if wrong!(NoRightsIsForgotten) {
+        rights = rights.or(Some(WRITE));
+    }
     (space.protect(at, me, part.pages, rights)).map_err(no_map)
 }
 /// Returns the program's `sp`.
@@ -104,16 +104,13 @@ where
     let mut to = Transfer::new(space, to);
     stack.write(sp, |piece| put(&mut to, at, me, piece))?;
     check(to.left() == 0, "a first stack is as long as it says");
-    let rights = if wrong!(StackNeverRuns) {
-        WRITE
-    } else if wrong!(StackAlwaysRuns) {
-        Rights {
-            execute: true,
-            ..WRITE
-        }
-    } else {
-        program.stack()
-    };
+    let mut rights = program.stack();
+    if wrong!(StackNeverRuns) {
+        rights.execute = false;
+    }
+    if wrong!(StackAlwaysRuns) {
+        rights.execute = true;
+    }
     (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
     Ok(sp)
 }
