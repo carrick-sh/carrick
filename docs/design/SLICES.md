@@ -213,7 +213,7 @@ The acceptance test for any backend: a guest that uses only `Arch`, and rows tha
 | `kick_before_entry_runs_nothing` | new | no guest instruction runs |
 | `flush_never_late` | `flush` | no use of a page after its flush, 2 to 16 CPUs |
 | `a_parked_cpu_is_flushed` | `flush-parked`. Start from `520802385a` or later | x86-64: 0 late when KVM is asked. The control, which asks nobody, is late. On nested KVM a pass is not proof (the hypervisor may flush the guest TLB on reschedule), so `control_parked_cpu_not_flushed` stays ignored in hosted CI; the director runs both rows on bare-metal x86-64 KVM for every head that touches `carrick-kvm`, `carrick-cpu-x86`, or the flush |
-| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 1,000 rounds. In each, all CPUs have faulted before the first flush, and an interrupt has reached each of them there. KVM hides the deadlock itself once it takes a waiting CPU off its core |
+| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 1,000 rounds. In each, all CPUs have faulted before the first flush, and an interrupt has reached each of them there. KVM hides the deadlock itself once it takes a waiting CPU off its core. So the row also wants an answer to the flush, and says so if ten in a row get none |
 | `ids_are_reused_safely` | `spaces` | nothing stale |
 | `rewritten_code_runs_new` | `code` | nothing stale, on the same CPU and on another |
 | `first_touch_makes_no_exit` | `memory` | no exits, and new memory is written before it's read |
@@ -394,7 +394,7 @@ The model (1.3a) follows at once, and T6 waits for it. T5 may use the ring befor
 
 *Files:* `carrick-mem/src/{tables,space,transfer}.rs`, `carrick-wire/src/racy.rs` for one function, and more rows in the two files of T3a. *Detail:* 1.1e below.
 
-*It has* `Space::map`, the final list of mappings, `protect` for a whole mapping with its flush, and `Transfer`. *Later, in 1.1e:* `unmap`, `protect` in the middle of a mapping, a new mapping over an old one, a `Shootdown` that gives pages back.
+*It has* `Space::map`, the final list of mappings, `protect` for a whole mapping with its flush, `Transfer`, and a `resolve` that always answers `Fault`, because every page is there from the start. *Later, in 1.1e:* `unmap`, `protect` in the middle of a mapping, a new mapping over an old one, a `Shootdown` that gives pages back.
 
 ```rust
 impl Racy<'_> { pub const fn as_ptr(&self) -> NonNull<u8>; }                         // for the CPU's own copy. Whoever uses it says why there's no reference
@@ -415,7 +415,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 - **Private pages in two levels:** a frame of 512 slots for each 2 MiB, and an array that names those frames. In one long array, 64 MiB would need 32 free frames side by side.
 - **A `Transfer` is the CPU's own copy, and nothing else.** Every page is there already, and `protect` has flushed. So what the CPU refuses is the program's mistake. Copying into a space that isn't active on this CPU, and trying again after a repair, stay `todo!("slice 2")`.
 
-*Tests, on both real machines:* `a_right_goes_everywhere` (one CPU has just written there, another takes the right away; exactly one `Flush` each time), `a_right_that_is_added_works_at_once` (a CPU has just read there, and may write as soon as `protect` has returned), `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`. *Planted:* `ProtectDoesntFlush`, `AddedRightDoesntFlush`, `EntriesNotPublished` (its own check catches it, on any CPU), `TablesStayOut`, `CodeNotPublished` (arm64). The first two need several CPUs and many rounds. The pull request says how many rounds it took to catch them.
+*Tests, on both real machines:* `a_right_goes_everywhere` (one CPU has just written there, another takes the right away), `a_change_costs_one_flush` (exactly one `Flush` for a change, and none for a new page), `a_right_that_is_added_works_at_once` (a CPU has just read there, and may write as soon as `protect` has returned), `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `a_copy_carries_on_where_it_stopped`, `control_copy_into_another_space`, `what_a_space_refuses`, `code_runs_once_it_may`, `code_runs_whichever_way_it_comes`. *Planted:* `ProtectDoesntFlush`, `AddedRightDoesntFlush` (AMD looks at the table again before it refuses, so there only the number of flushes shows it), `EntriesNotPublished` (its own check catches it, on any CPU), `TablesStayOut`, `FlushesOnePage`, `CopiesIntoAnySpace`, `CopyStartsAgain`, `CodeNotPublished` and `ShownCodeNotPublished` (arm64). The first two need several CPUs and many rounds. The pull request says how many rounds it took to catch them.
 
 ### T4a Threads and processes (C)
 
@@ -720,7 +720,7 @@ done
 | Tests, `carrick-ladder`, `carrick-bare`, `carrick-model` | what `tests` lists | A test that stops has said what it had to say |
 | `carrick-machine`, `-kvm`, `-hvf` | the guest's list | `expect` on a lock that a panic has poisoned is right there |
 | `carrick-wire`, `-sync`, `-arch`, the CPU leaves | `disallowed_types` | Their job is atomics |
-| `ref_` and `frames` in `carrick-mem`, `sched` and `host` in `carrick-kernel` | the same, with one `#![expect]` at the top of each file | A count, the word that says the kernel is there, and who owns a slot. The reason names the partner |
+| `ref_`, `frames` and `tables` in `carrick-mem`, `sched` and `host` in `carrick-kernel` | the same, with one `#![expect]` at the top of each file | A count, the word that says the kernel is there, and who owns a slot. The reason names the partner |
 | `bytes` and `racy` in `carrick-wire` | the four lints for bytes, the same way | They are the mechanism |
 | The CPU leaves | `indexing_slicing` | Page tables and vectors are the CPU's own. Their machine code as bytes is an `#[expect]` at each place |
 | `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `main` |
@@ -869,6 +869,8 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level without a spinlock. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
 - **`Memory::check`:** each of the heap's lists adds up, every frame is free or out, and no stack was used past 12 KiB. It asks `Arch::stack_at` for every place below the next unused one, in use or not. A spare stack is linked through its *last* bytes, which every use writes anyway, so the link never hides the mark.
 - **`resolve` returns `Fault`.** Every page is mapped up front.
+- **Finding a gap has to get faster,** in 1.1e. It starts at the bottom and goes past every mapping. T3b's review measured it: beside 32,000 mappings, one more took 5,400 times as long as with its place given. Go, Java and Node make thousands.
+- **A right that comes back needs no memory,** also in 1.1e. After `protect(.., None)` every page and table is still there, but `show` takes new tables first, so it can answer `NoMemory`.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
 *Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
