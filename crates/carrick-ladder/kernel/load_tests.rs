@@ -9,7 +9,7 @@ use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::Cpu;
-use carrick_linux_abi::{Call, Fd, FirstStack, Payload, Program, WriteCount};
+use carrick_linux_abi::{ByteCount, Call, Fd, FirstStack, Payload, Program};
 use carrick_mem::Transfer;
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
@@ -190,25 +190,25 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
         let trap = next(&mut regs);
         assert_eq!(trap, Trap::Syscall { imm: 0 }, "at {:#x}", regs.pc());
         let (call, [a, b, c, ..]) = regs.call();
-        match call {
-            Call::Write => {
-                let fd = a.fd().expect("one that may be open");
-                let to = &mut left[usize::from(fd == Fd::STDERR)];
-                let mut from = Transfer::new(space, b.buffer(c).expect("in the user half"));
-                let n = from.left();
-                let mut text = [0; 64];
-                let text = &mut text[..n];
-                let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
-                assert!(got.is_ok(), "it's there");
-                *to = to.strip_prefix(&*text).expect("it says something else");
-                regs.answer(WriteCount::capped(n).into());
-            }
-            Call::ExitGroup => {
-                assert_eq!(a.exit_code().get(), 7);
-                assert_eq!(left, [b"", b""], "it hasn't said everything");
-                return;
-            }
-            Call::Unknown(n) => panic!("it makes call {n}"),
+        if call == Call::Write {
+            let fd = a.fd().expect("one that may be open");
+            let to = &mut left[usize::from(fd == Fd::STDERR)];
+            let mut from = Transfer::new(
+                space,
+                b.buffer_of_read_or_write(c).expect("in the user half"),
+            );
+            let n = from.left();
+            let mut text = [0; 64];
+            let text = &mut text[..n];
+            let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
+            assert!(got.is_ok(), "it's there");
+            *to = to.strip_prefix(&*text).expect("it says something else");
+            regs.answer(ByteCount::capped(n).into());
+        } else {
+            assert_eq!(call, Call::ExitGroup, "it makes another call");
+            assert_eq!(a.exit_code().get(), 7);
+            assert_eq!(left, [b"", b""], "it hasn't said everything");
+            return;
         }
     }
 }

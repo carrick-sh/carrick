@@ -1,0 +1,64 @@
+//! Which times are none: timespec(3type) wants seconds from 0 on, and less than a second of nanoseconds.
+use carrick_linux_abi::TimeSpec;
+use carrick_wire::{Cursor, bytes_of};
+use std::time::Duration;
+
+const TIMES: [(u64, u64, bool); 9] = [
+    (0, 0, true),
+    (0, 1, true),
+    (0, 999_999_999, true),
+    (0, 1_000_000_000, false),
+    (0, 1 << 32, false),
+    (0, u64::MAX, false),
+    (u64::MAX, 0, false),
+    (1 << 63, 0, false),
+    (i64::MAX as u64, 0, true),
+];
+fn time(secs: u64, nanos: u64) -> TimeSpec {
+    Cursor::new(bytes_of(&[secs, nanos]))
+        .take()
+        .expect("two numbers")
+}
+#[test]
+fn a_time_has_less_than_a_second_of_nanoseconds() {
+    for (secs, nanos, good) in TIMES {
+        let want = good.then(|| Duration::new(secs, nanos as u32));
+        assert_eq!(time(secs, nanos).duration(), want, "{secs} s, {nanos} ns");
+        if let Some(there) = want {
+            assert_eq!(TimeSpec::from(there), time(secs, nanos));
+        }
+    }
+}
+
+/// `ppoll` says EINVAL to the same ones.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_refuses_the_same_times() {
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::aarch64 as host;
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::x86_64 as host;
+    use carrick_linux_abi::{Fd, FdWord, PollEvents, PollFd};
+
+    fn place<T>(there: &mut T) -> u64 {
+        (&raw mut *there).expose_provenance() as u64
+    }
+    for (secs, nanos, good) in TIMES {
+        // It isn't open. That's an answer, so nobody waits.
+        let mut one = PollFd {
+            fd: FdWord::from(Fd::new(i32::MAX as u64).unwrap()),
+            events: PollEvents::NONE,
+            revents: PollEvents::NONE,
+        };
+        let mut time = time(secs, nanos);
+        let (one, time) = (place(&mut one), place(&mut time));
+        // SAFETY: both are there for as long as the call takes.
+        let answer = unsafe { libc::syscall(host::SYS_PPOLL.into(), one, 1u64, time, 0u64, 8u64) };
+        let why = std::io::Error::last_os_error().raw_os_error();
+        let refused = answer == -1 && why == Some(libc::EINVAL);
+        assert!(
+            refused != good && (refused || answer == 1),
+            "{secs} s, {nanos} ns"
+        );
+    }
+}
