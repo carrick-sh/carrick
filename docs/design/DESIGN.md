@@ -441,7 +441,10 @@ impl<A: Arch> Process<A> {
     pub fn reopen(&self, s: Sole, at: &mut At<Top>);
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
 }
-impl<A: Arch> Cx<'_, A> { pub fn end_process(&mut self, end: End); }  // only a process sets its own code
+impl<A: Arch> Cx<'_, A> {
+    pub fn end_process(&mut self, end: End);  // only a process sets its own code
+    pub fn thread(&self) -> &Ref<Thread<A>>;  // for a personality that wants to `post` to it later
+}
 impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
