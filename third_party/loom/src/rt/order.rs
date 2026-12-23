@@ -9,6 +9,9 @@ const _: () = assert!(MAX_ATOMIC_HISTORY <= Stores::BITS as usize);
 /// Everything that follows from what is known is in it too.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Order {
+    /// How many stores there are. The rest of the tables is empty.
+    len: usize,
+
     /// The stores that come later than this one.
     later: [Stores; MAX_ATOMIC_HISTORY],
 
@@ -19,10 +22,11 @@ pub(super) struct Order {
 impl Order {
     /// A new store takes the place of an old one, of which nothing is known any more.
     pub(super) fn replace(&mut self, store: usize) {
+        self.len = self.len.max(store + 1);
         self.later[store] = 0;
         self.next[store] = None;
 
-        for a in 0..MAX_ATOMIC_HISTORY {
+        for a in 0..self.len {
             self.later[a] &= !(1 << store);
             self.next[a] = self.next[a].filter(|next| *next as usize != store);
         }
@@ -59,11 +63,11 @@ impl Order {
         loop {
             let old = self.later;
 
-            for b in 0..MAX_ATOMIC_HISTORY {
+            for b in 0..self.len {
                 if self.later[b] == 0 {
                     continue;
                 }
-                for a in 0..MAX_ATOMIC_HISTORY {
+                for a in 0..self.len {
                     if self.later[a] & 1 << b != 0 {
                         self.later[a] |= self.later[b];
                     }
@@ -71,12 +75,12 @@ impl Order {
             }
 
             // Nothing comes between a store and the read-modify-write that follows it at once.
-            for store in 0..MAX_ATOMIC_HISTORY {
+            for store in 0..self.len {
                 let Some(next) = self.next[store] else {
                     continue;
                 };
                 self.later[next as usize] |= self.later[store] & !(1 << next);
-                for a in (0..MAX_ATOMIC_HISTORY).filter(|a| *a != store) {
+                for a in (0..self.len).filter(|a| *a != store) {
                     if self.later[a] & 1 << next != 0 {
                         self.later[a] |= 1 << store;
                     }
@@ -89,7 +93,7 @@ impl Order {
         }
 
         assert!(
-            (0..MAX_ATOMIC_HISTORY).all(|a| self.later[a] & 1 << a == 0),
+            (0..self.len).all(|a| self.later[a] & 1 << a == 0),
             "[loom internal bug] a store comes before itself"
         );
     }

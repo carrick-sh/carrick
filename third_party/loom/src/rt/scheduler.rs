@@ -9,9 +9,16 @@ use std::collections::VecDeque;
 
 pub(crate) struct Scheduler {
     max_threads: usize,
+
+    /// Threads that have finished what they did in an earlier execution. A new stack for each thread
+    /// of each execution would cost more than everything else.
+    idle: Vec<Thread>,
 }
 
-type Thread = Generator<'static, Option<Box<dyn FnOnce()>>, ()>;
+struct Thread {
+    generator: Generator<'static, Option<Box<dyn FnOnce()>>, ()>,
+    stack_size: Option<usize>,
+}
 
 scoped_thread_local! {
     static STATE: RefCell<State<'_>>
@@ -45,6 +52,7 @@ impl Scheduler {
     pub(crate) fn new(capacity: usize) -> Scheduler {
         Scheduler {
             max_threads: capacity,
+            idle: Vec::new(),
         }
     }
 
@@ -93,15 +101,13 @@ impl Scheduler {
     {
         let mut threads = Threads(Vec::new());
         let threads = &mut threads.0;
-        threads.push(spawn_thread(Box::new(f), None));
-        threads[0].resume();
+        threads.push(self.spawn_thread(Box::new(f), None));
+        threads[0].generator.resume();
 
         loop {
             if execution.threads.is_complete() {
-                for thread in &mut *threads {
-                    thread.resume();
-                    assert!(thread.is_done());
-                }
+                // Each has come back to the top of its loop, and waits for something new to do.
+                self.idle.append(threads);
                 return;
             }
 
@@ -115,10 +121,20 @@ impl Scheduler {
                 let thread_id = threads.len();
                 let QueuedSpawn { f, stack_size } = th;
 
-                threads.push(spawn_thread(f, stack_size));
-                threads[thread_id].resume();
+                threads.push(self.spawn_thread(f, stack_size));
+                threads[thread_id].generator.resume();
             }
         }
+    }
+
+    fn spawn_thread(&mut self, f: Box<dyn FnOnce()>, stack_size: Option<usize>) -> Thread {
+        let like = |idle: &Thread| idle.stack_size == stack_size;
+        let mut thread = match self.idle.iter().position(like) {
+            Some(idle) => self.idle.swap_remove(idle),
+            None => new_thread(stack_size),
+        };
+        thread.generator.set_para(Some(f));
+        thread
     }
 
     fn tick(thread: &mut Thread, execution: &mut Execution) -> VecDeque<QueuedSpawn> {
@@ -129,7 +145,7 @@ impl Scheduler {
         });
 
         STATE.set(unsafe { transmute_lt(&state) }, || {
-            thread.resume();
+            thread.generator.resume();
         });
         queued_spawn
     }
@@ -146,7 +162,8 @@ impl Scheduler {
     }
 }
 
-fn spawn_thread(f: Box<dyn FnOnce()>, stack_size: Option<usize>) -> Thread {
+/// A thread that runs whatever it is given, one after the other.
+fn new_thread(stack_size: Option<usize>) -> Thread {
     let body = move || {
         loop {
             let f: Option<Option<Box<dyn FnOnce()>>> = generator::yield_(());
@@ -161,13 +178,15 @@ fn spawn_thread(f: Box<dyn FnOnce()>, stack_size: Option<usize>) -> Thread {
 
         generator::done!();
     };
-    let mut g = match stack_size {
+    let mut generator = match stack_size {
         Some(stack_size) => Gn::new_opt(stack_size, body),
         None => Gn::new(body),
     };
-    g.resume();
-    g.set_para(Some(f));
-    g
+    generator.resume();
+    Thread {
+        generator,
+        stack_size,
+    }
 }
 
 unsafe fn transmute_lt<'a, 'b>(state: &'a RefCell<State<'b>>) -> &'a RefCell<State<'static>> {

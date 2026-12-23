@@ -502,7 +502,7 @@ impl State {
     }
 
     fn known_to(&self, causality: &VersionVec) -> Stores {
-        (0..self.stores.len())
+        (0..self.stores.len().min(self.cnt.into()))
             .filter(|i| self.stores[*i].first_seen.is_known_to(causality))
             .fold(0, |known, i| known | 1 << i)
     }
