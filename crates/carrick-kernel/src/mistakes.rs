@@ -92,8 +92,11 @@ carrick_wire::mistakes! {
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
     /// A load fails, and its process doesn't end.
-    FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
-        says "LEAVE: the last thread left a process that hadn't ended"];
+    FailedLoadStaysOpen => [
+        "carrick-ladder a_load_that_fails_ends_the_process"
+            says "LEAVE: the last thread left a process that hadn't ended",
+        "carrick-ladder a_kill_meets_a_programs_own_end"
+            says "LEAVE: the last thread left a process that hadn't ended"];
     /// A CPU that wakes goes on, and doesn't ask whether another one is looking at everything.
     LeavesDuringTheCheck => [
         "carrick-ladder nobody_leaves_idle_during_the_check"
