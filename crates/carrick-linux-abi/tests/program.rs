@@ -3,7 +3,6 @@
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{BadProgram, Program};
-use carrick_wire::Writer;
 use std::ops::Range;
 
 mod build;
@@ -383,6 +382,7 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use carrick_wire::Writer;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
