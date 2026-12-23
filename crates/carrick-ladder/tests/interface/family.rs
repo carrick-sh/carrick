@@ -197,12 +197,14 @@ where
         thread: as_dyn!(thread, dyn ThreadRole<S>),
     };
     let ready = cx.fork(roles, |regs| regs.answer(0))?;
-    // One hold, and nothing in it can fail but the two looks. Whoever returns early drops the rest.
+    // One hold, and nothing in it can fail but the commit's two looks. Whoever returns early drops the rest.
     family.known.with(&mut cx.at, |known, at| {
-        if parent.signals.with(at, |signals, _| signals.0) {
-            return Err(Early::Again);
-        }
-        let Forked { process, thread } = ready.commit(at)?;
+        let Forked { process, thread } = ready.commit(at, |at| {
+            match parent.signals.with(at, |signals, _| signals.0) {
+                true => Err(Early::Again),
+                false => Ok(()),
+            }
+        })?;
         parent.children.with(at, |children, _| {
             children.0.insert(place, number, Life::Lives)
         });

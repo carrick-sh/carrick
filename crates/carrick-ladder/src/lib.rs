@@ -510,8 +510,8 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>) {
-    ///     ready.commit(at).is_ok();
-    ///     ready.commit(at).is_ok();
+    ///     ready.commit(at, |_| Ok::<_, Killed>(())).is_ok();
+    ///     ready.commit(at, |_| Ok::<_, Killed>(())).is_ok();
     /// }
     /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>) = f;
     /// ```
@@ -521,12 +521,52 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, other: ForkReady<Fake>) {
-    ///     ready.commit(at).is_ok();
+    ///     ready.commit(at, |_| Ok::<_, Killed>(())).is_ok();
     ///     drop(other);
     /// }
     /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>, ForkReady<Fake>) = f;
     /// ```
     pub mod a_child_committed_twice {}
+
+    /// Has the family heard something that this child would miss? A caller that never looks:
+    /// ```compile_fail,E0061
+    /// use carrick_kernel::{ForkReady, Forked};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>) -> Result<Forked<Fake>, Killed> {
+    ///     ready.commit(at)
+    /// }
+    /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>) -> _ = f;
+    /// ```
+    /// One that looks once the child is there already:
+    /// ```compile_fail,E0061
+    /// use carrick_kernel::{ForkReady, Forked};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock, SignalsL, Fake>) -> Result<Option<Forked<Fake>>, Killed> {
+    ///     let child = ready.commit(at)?;
+    ///     Ok(news.try_now(at, &Ticks(1)).is_none().then_some(child))
+    /// }
+    /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>, &_) -> _ = f;
+    /// ```
+    /// The commit runs the look, and before anything else:
+    /// ```
+    /// use carrick_kernel::{ForkReady, Forked};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// enum Early { Again, Dying }
+    /// impl From<Killed> for Early {
+    ///     fn from(_: Killed) -> Early { Early::Dying }
+    /// }
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock, SignalsL, Fake>) -> Result<Forked<Fake>, Early> {
+    ///     ready.commit(at, |at| match news.try_now(at, &Ticks(1)) {
+    ///         None => Ok(()),
+    ///         Some(_) => Err(Early::Again),
+    ///     })
+    /// }
+    /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>, &_) -> _ = f;
+    /// ```
+    pub mod a_child_committed_without_a_look {}
 
     /// It ends each of them, and so it takes this lock itself.
     /// ```compile_fail,E0080
