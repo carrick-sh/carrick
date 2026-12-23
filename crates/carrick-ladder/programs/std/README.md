@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -13,6 +13,24 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 - What no program here uses is gone: most of `src/lib.rs`, and `flate2`.
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
+
+## Only recorded: slice 3's
+
+**Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that the slice finds its yardstick ready. `../../src/early.rs` has the list. When the slice begins, its programs move from there to the list of what must pass, and their records move too.
+
+They find a few files more than slice 2's: a small `/etc`, `/bin/true`, a name for the machine. All of it is read-only. `src/early.rs` has these too.
+
+Slice 3 has 22 of its 23, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aarch64.tar.xz`, also from `old` at 0dca8939e7. What we changed:
+
+- **`mapfixed`, `mapfixedfork` and `recursionguard` say how their child ended.** The first two asked `wait4` again for as long as it failed, and never looked at the answer. `recursionguard` took a failed `fork` for a success.
+- **`recursionguard` no longer asks how large the C library thinks the stack is.** glibc says 8 MiB. musl measures how far the stack has grown, so the line was always `false`.
+- **`mmapv8align` runs on x86-64 too.** It made its calls with arm64 instructions, and now it uses the C library's `mmap`, `munmap` and `madvise`.
+- **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`.** It took every number that is no error.
+- **`accessx` has the answers of a read-only root in its comments.** Its code is as it was.
+- **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
+- **`probeinit` stays behind.** It was a helper of the old test runner: it starts `/tmp/p`, and without that it only says that there is none.
+
+Linux is asked again only for a record that is missing, or whose program or container has changed: 20 times, half of them at once. The test `native_linux_is_asked_for_every_new_record` prints the new record and fails until it is committed. `CARRICK_RECORD=all` makes it ask for all of them and compare.
 
 ## How the archives are made
 

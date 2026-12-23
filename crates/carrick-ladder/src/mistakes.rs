@@ -109,4 +109,10 @@ carrick_wire::mistakes! {
     ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
     /// A program of slice 2 isn't on our list, so nobody ever runs it.
     ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
+    /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
+    EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
+        says "ours, and the page's"];
+    /// The image or the container has changed, and the old records of the early programs still count.
+    AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
+        says "nobody asks Linux again"];
 }
