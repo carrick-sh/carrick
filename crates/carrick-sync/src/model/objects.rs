@@ -472,8 +472,8 @@ fn clock_says_that_there_is_an_earlier_time<const ONE: bool>() {
     assert_eq!(said, [7, 5, 3], "which times are earlier than all others");
 }
 fn earlier_times() -> usize {
-    let story = mistake::story();
-    let said = story.iter().filter(|(_, d)| *d == "an earlier time");
+    let story = carrick_model::story();
+    let said = story.iter().filter(|(_, did)| *did == "an earlier time");
     said.count()
 }
 /// A clock never goes back: a timer set for a time already passed fires immediately.
@@ -725,7 +725,7 @@ fn object_lets_an_earlier_waiter_go<const ONE: bool>() {
         }),
     );
     let writer = go!([w, g] g.wait(&mut top(), &w.me(0), false, FOREVER).unwrap());
-    while !mistake::story()
+    while !carrick_model::story()
         .iter()
         .any(|(who, did)| *did == "parks" && *who == "ThreadId(1)")
     {
@@ -939,7 +939,7 @@ fn object_enrols_as_a_fifo_gate_becomes_ready<const ONE: bool>() {
 fn object_enrols_behind_a_dead_head<const ONE: bool>() {
     let (w, g, (o, got)) = (World::<ONE>::new(), gate(Tokens::<true>(1)), wants::<ONE>());
     let big = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).is_ok());
-    while !mistake::story().iter().any(|(_, d)| *d == "parks") {
+    while !carrick_model::story().iter().any(|(_, d)| *d == "parks") {
         loom::thread::yield_now()
     }
     let k = go!([w] w.kill(0));
@@ -969,7 +969,7 @@ fn timers_moved_by_hand<const ONE: bool>() {
             Err(Ended::TimedOut)
         )
     });
-    while !mistake::story().iter().any(|(_, d)| *d == "parks") {
+    while !carrick_model::story().iter().any(|(_, d)| *d == "parks") {
         loom::thread::yield_now()
     }
     w.clock(1)
@@ -983,7 +983,7 @@ fn timers_moved_by_hand<const ONE: bool>() {
     };
     let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |d| Some(*d), |_| ());
     let next = to.tick(&mut top(), Ticks(5));
-    let late = mistake::story()
+    let late = carrick_model::story()
         .iter()
         .all(|(_, d)| *d != "the clock claims a thread");
     if late {

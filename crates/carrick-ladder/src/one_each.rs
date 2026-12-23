@@ -1,9 +1,12 @@
 //! A machine with no scheduler: each CPU has one thread for its whole life, and when that sleeps, the
-//! CPU is idle. `carrick-mem` is tested on it, on a real CPU, before there is a kernel.
+//! CPU is idle. `carrick-mem` is tested on it before there is a kernel: on a real CPU in a guest, and on a
+//! fake one in a hosted test, where it is called [`Fake`](crate::fake_cpu::Fake).
+#[cfg(not(target_os = "none"))]
+pub use crate::fake_cpu::FakeCpu as Cpu;
 use carrick_arch::{Arch, CpuId, Gpa};
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use carrick_cpu_arm64::Arm64 as Cpu;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Sys};
 use carrick_sync::{
@@ -31,7 +34,7 @@ struct OneCpu {
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
 }
-/// This machine. There is one in a guest.
+/// This machine. There is one in a guest, and one in a process.
 struct All {
     ready: AtomicBool,
     memory: UnsafeCell<MaybeUninit<Memory<OneEach>>>,
@@ -93,7 +96,7 @@ pub fn own_errands(at: &mut At<'_, Drain>) {
     unsafe { OneEach::drain_list(|list| list.run(at)) };
 }
 /// A drain point.
-fn errands(at: &mut At<'_, Drain>) {
+pub(crate) fn errands(at: &mut At<'_, Drain>) {
     // SAFETY: nobody writes it after `ready`.
     unsafe { (*ALL.drain.get())(at) }
 }
@@ -131,6 +134,12 @@ unsafe impl Platform for OneEach {
         }
     }
     unsafe fn queue(seat: *const OwnSeat, _: &mut At<'_, Drain>) {
+        #[cfg(carrick_planted)]
+        if carrick_wire::wrong!(QueueLooksAtAGoneSeat) {
+            // SAFETY: none. That's the mistake.
+            unsafe { look_too_late(seat) }
+            return;
+        }
         // SAFETY: the seat is there until `queued` is set. After that the thread may be gone, and its
         // seat with it. So the CPU is read first, and no reference to more than the word itself is left.
         let cpu = unsafe {
@@ -144,6 +153,10 @@ unsafe impl Platform for OneEach {
         Cpu::wake(CpuId(seat.cpu.load(Relaxed)))
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        #[cfg(all(carrick_planted, not(target_os = "none")))]
+        if carrick_wire::wrong!(TheListIsTheThreads) {
+            return crate::fake_cpu::OF_THIS_THREAD.with(f);
+        }
         f(&here().list)
     }
     fn clock() -> &'static Timers<OneEach> {
@@ -157,6 +170,20 @@ unsafe impl Platform for OneEach {
         spin_loop();
         tries < 100
     }
+}
+/// Lets the thread run, and only then looks for its CPU. By that time the seat holds something else.
+#[cfg(carrick_planted)]
+unsafe fn look_too_late(seat: *const OwnSeat) {
+    // SAFETY: none. That's the mistake.
+    let (before, cpu) = unsafe { ((*seat).cpu.load(Relaxed), &raw const (*seat).cpu) };
+    // SAFETY: as above.
+    unsafe { (*seat).queued.store(true, Release) };
+    // SAFETY: as above.
+    let now = || unsafe { (*cpu).load(Relaxed) };
+    while now() == before {
+        spin_loop()
+    }
+    Cpu::wake(CpuId(now()))
 }
 /// Every gate has a real lock of its own, so a missing one shows.
 pub struct OwnLock(SpinLock<OneEach>);

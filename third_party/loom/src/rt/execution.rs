@@ -1,5 +1,6 @@
 use crate::rt::alloc::Allocation;
 use crate::rt::{fair::Fair, fence, lazy_static, object, thread, Path};
+use carrick_wire::wrong;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -202,6 +203,8 @@ impl Execution {
 
                 if initial == Some(i) {
                     Thread::Active
+                } else if th.is_runnable() && fair.must_wait(i) && wrong!(WhoeverWaitsIsOut) {
+                    Thread::Disabled
                 } else if th.is_yield() || th.is_runnable() && fair.must_wait(i) {
                     Thread::Yield
                 } else if !th.is_runnable() {

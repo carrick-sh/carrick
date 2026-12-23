@@ -2,7 +2,12 @@
 //! under it are `todo!()`, so it only has to compile.
 use carrick_arch::{Arch, Ticks};
 use carrick_kernel::*;
-use carrick_ladder::{fake_cpu::Fake, toy::Toy};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{Fake, Setup},
+    one_each::own_errands,
+    toy::Toy,
+};
 use carrick_machine::GuestRam;
 use carrick_mem::*;
 use carrick_sync::*;
@@ -277,25 +282,33 @@ fn what_belongs_to_one_thread_stays_there() {
     <carrick_machine::Seated as Neither<_>>::ok();
 }
 
-/// `Locked::with` and `SpinLock` are the only bodies in `carrick-sync` so far.
+/// `Fake` has a real lock for each gate.
 #[test]
 fn a_spinlock_keeps_others_out() {
-    struct Count(u64);
+    struct Count {
+        turns: u64,
+        cpus: u32,
+    }
     impl Law for Count {
         fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
     }
-    let count = Locked::<Count, ObjectL, Fake>::new(Count(0));
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            s.spawn(|| {
-                // SAFETY: a new thread holds nothing.
-                let mut at = unsafe { At::enter() };
-                for _ in 0..100_000 {
-                    count.with(&mut at, |c, _| c.0 += 1)
+    alone("a_spinlock_keeps_others_out", || {
+        let count = Locked::<Count, ObjectL, Fake>::new(Count { turns: 0, cpus: 0 });
+        let setup = Setup {
+            cpus: 4,
+            ram: 2 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, _| {
+            for _ in 0..100_000 {
+                count.with(at, |c, _| c.turns += 1)
+            }
+            count.with(at, |c, _| {
+                c.cpus += 1;
+                if c.cpus == 4 {
+                    assert_eq!(c.turns, 400_000, "two CPUs had the lock at once")
                 }
-            });
-        }
-    });
-    // SAFETY: this thread has no other token.
-    count.with(&mut unsafe { At::enter() }, |c, _| assert_eq!(c.0, 400_000));
+            })
+        });
+    })
 }

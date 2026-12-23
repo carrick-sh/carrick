@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+carrick = { path = "crates/carrick" }
 carrick-arch = { path = "crates/carrick-arch" }
 carrick-bare = { path = "crates/carrick-bare" }
 carrick-cpu-arm64 = { path = "crates/carrick-cpu-arm64" }
@@ -21,6 +22,7 @@ carrick-kvm = { path = "crates/carrick-kvm" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
+carrick-model = { path = "crates/carrick-model" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT
