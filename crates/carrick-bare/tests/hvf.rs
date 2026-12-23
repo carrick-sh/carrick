@@ -1,7 +1,7 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, passes, run as run_raw};
+use carrick_bare::{End, GUEST_PROFILE, passes, run as run_raw};
 use carrick_hvf::Hvf;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
@@ -42,7 +42,8 @@ fn guest() -> &'static [u8] {
                     .args([
                         "build",
                         "--locked",
-                        "--release",
+                        "--profile",
+                        GUEST_PROFILE,
                         "--message-format=json",
                         "--target",
                         "aarch64-unknown-none-softfloat",

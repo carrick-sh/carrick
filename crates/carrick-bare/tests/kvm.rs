@@ -1,6 +1,8 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use carrick_bare::{End, assert_passed, passes, passes_with, run, run_with};
+use carrick_bare::{
+    End, GUEST_PROFILE, assert_passed, guest_file, passes, passes_with, run, run_with,
+};
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
 use std::{
@@ -18,15 +20,12 @@ const SIGNAL: i32 = libc::SIGUSR1;
 
 fn guest() -> Vec<u8> {
     let path = env::var_os("CARRICK_BARE_GUEST").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/x86_64-unknown-none/release/guest")
-        },
+        || guest_file(env!("CARGO_TARGET_TMPDIR"), "x86_64-unknown-none"),
         PathBuf::from,
     );
     fs::read(&path).unwrap_or_else(|why| {
         panic!(
-            "cannot read bare x86-64 guest at {}: {why} (build it with `cargo build --locked --release --target x86_64-unknown-none -p carrick-bare`)",
+            "cannot read bare x86-64 guest at {}: {why} (build it with `cargo build --locked --profile {GUEST_PROFILE} --target x86_64-unknown-none -p carrick-bare`)",
             path.display()
         )
     })
