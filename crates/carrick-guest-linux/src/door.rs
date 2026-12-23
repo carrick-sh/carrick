@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     Word,
 };
 use carrick_mem::{Sys, UserRange};
-use carrick_wire::{Count, Record, index, low_half, must, wrong};
+use carrick_wire::{Count, Cursor, Record, bytes_of, index, low_half, must, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -182,7 +182,7 @@ impl Arg {
         }
         UserVa::new(self.0)
     }
-    /// As it came, all 64 bits. It means nothing yet.
+    /// As it came, all 64 bits. It can be kept and given back to the program, but it isn't a number to work with.
     pub fn word(self) -> Word {
         Word::from(self.0)
     }
@@ -200,7 +200,8 @@ impl Arg {
 /// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
 pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
-    let negative = |piece: &Iovec| piece.len.get().cast_signed() < 0;
+    let len_of = |piece: &Iovec| Arg::from(piece.len).0;
+    let negative = |piece: &Iovec| len_of(piece).cast_signed() < 0;
     if all.iter().any(negative) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);
     }
@@ -208,16 +209,16 @@ pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>
         Arg::from(one.base).buffer_of_getrandom(one.len.into())?;
     } else {
         for piece in all {
-            Arg::from(piece.base).range(piece.len.get())?;
+            Arg::from(piece.base).range(len_of(piece))?;
         }
     }
     let mut left = ByteCount::MAX as u64;
     Ok(all.iter().map(move |piece| {
-        let len = piece.len.get().min(left);
+        let len = len_of(piece).min(left);
         if !wrong!(PiecesHaveNoLimitTogether) {
             left = left.saturating_sub(len)
         }
-        let part = UserRange::new(piece.base.get(), index(len));
+        let part = Arg::from(piece.base).range(len).ok();
         must(part, "the whole piece is in the user half")
     }))
 }
@@ -225,7 +226,8 @@ pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>
 /// there depends on the call too.
 impl From<Word> for Arg {
     fn from(word: Word) -> Arg {
-        Arg(word.get())
+        let number = Cursor::new(bytes_of(&word)).take();
+        Arg(must(number, "both are 8 bytes long"))
     }
 }
 
@@ -236,6 +238,16 @@ impl From<Word> for Arg {
 /// ```compile_fail,E0277
 /// use carrick_linux_abi::Errno;
 /// fn f(arg: carrick_guest_linux::Arg) -> Result<u64, Errno> { arg.read(Errno::EINVAL) }
+/// ```
+/// Not on the way through a [`Word`] either, whether it came in a register or from memory:
+/// ```compile_fail,E0599
+/// fn f(arg: carrick_guest_linux::Arg) -> u64 { arg.word().get() }
+/// ```
+/// ```compile_fail,E0616
+/// fn f(piece: carrick_linux_abi::Iovec) -> u64 { piece.len.0 }
+/// ```
+/// ```compile_fail,E0277
+/// fn f(piece: carrick_linux_abi::Iovec) -> u64 { piece.len.into() }
 /// ```
 /// `poll` goes by the soft limit, so nobody can pass it the hard one:
 /// ```compile_fail,E0308

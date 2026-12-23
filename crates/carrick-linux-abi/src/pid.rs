@@ -116,7 +116,41 @@ impl FromArg for Whom {
         }
     }
 }
-/// Whom waitid(2) means by its first two arguments, `idtype` and `id`.
+/// The first argument of waitid(2), `idtype`: what the second one is the number of. Any other is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// `P_ALL`. Nobody looks at the number.
+    All,
+    /// `P_PID`
+    Child,
+    /// `P_PGID`
+    Group,
+    /// `P_PIDFD`
+    Pidfd,
+}
+impl OnlyHere for WaitKind {}
+impl FromArg for WaitKind {
+    fn from_arg(raw: u64) -> Option<WaitKind> {
+        match low_half(raw) {
+            0 => Some(WaitKind::All),
+            1 => Some(WaitKind::Child),
+            2 => Some(WaitKind::Group),
+            3 => Some(WaitKind::Pidfd),
+            _ => None,
+        }
+    }
+}
+/// Whom waitid(2) means by its first two arguments, a [`WaitKind`] and a number.
+///
+/// The two can't change places on their way here:
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::*;
+/// fn f(kind: WaitKind, id: Word) -> Option<WaitsFor> { WaitsFor::new(id, kind) }
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::*;
+/// fn f(id: Word) -> Option<WaitsFor> { WaitsFor::new(id, id) }
+/// ```
 ///
 /// They aren't read like `wait4`'s one: 0 is the caller's group only with `P_PGID`, and a negative number is never a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,17 +162,16 @@ pub enum WaitsFor {
 }
 impl WaitsFor {
     /// `None` is EINVAL.
-    pub fn new(kind: Word, id: Word) -> Option<WaitsFor> {
-        let number = low_half(id.get());
+    pub fn new(kind: WaitKind, id: Word) -> Option<WaitsFor> {
+        let number = low_half(id.0);
         let group = |maker| Whom::Group(Group::made_by(maker));
-        let children = match low_half(kind.get()) {
-            0 => Some(Whom::Everybody),
-            1 if number == 0 && wrong!(ZeroIsAChild) => Some(Whom::OwnGroup),
-            1 => Pid::new(number).map(Whom::One),
-            2 if number == 0 => Some(Whom::OwnGroup),
-            2 => Pid::new(number).map(group),
-            3 => return Fd::from_arg(id.get()).map(WaitsFor::Pidfd),
-            _ => None,
+        let children = match kind {
+            WaitKind::All => Some(Whom::Everybody),
+            WaitKind::Child if number == 0 && wrong!(ZeroIsAChild) => Some(Whom::OwnGroup),
+            WaitKind::Child => Pid::new(number).map(Whom::One),
+            WaitKind::Group if number == 0 => Some(Whom::OwnGroup),
+            WaitKind::Group => Pid::new(number).map(group),
+            WaitKind::Pidfd => return Fd::from_arg(id.0).map(WaitsFor::Pidfd),
         };
         children.map(WaitsFor::Children)
     }

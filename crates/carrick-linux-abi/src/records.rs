@@ -60,15 +60,13 @@ macro_rules! flags {
 record! {
     /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, as if it
     /// had come in a register. What a length may be is for the call: a piece of `writev`'s isn't read like `write`'s.
-    pub struct Word(u64);
+    ///
+    /// There is no way to ask for the number. A word can be kept, compared with another, and given back to the program in
+    /// a record. Like any record it has bytes, and those are only for the program's memory.
+    pub struct Word(pub(crate) u64);
 }
 impl Word {
     pub const ZERO: Word = Word(0);
-    /// For the door, which has to compare it. Rust can't say that nobody else may, so this is the one place where a
-    /// program's bare number gets out. Go through an `Arg` instead.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
 }
 /// Any number is one.
 impl From<u64> for Word {

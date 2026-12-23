@@ -190,7 +190,7 @@ mod libcs {
             );
         }
         for (name, ours, theirs) in same! { SigAction: DEFAULT SIG_DFL, IGNORE SIG_IGN, } {
-            assert_eq!(ours.get(), theirs as u64, "{name}");
+            assert_eq!(ours, Word::from(theirs as u64), "{name}");
         }
     }
 }

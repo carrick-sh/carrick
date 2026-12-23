@@ -39,7 +39,7 @@ pub(crate) fn wait4<S: Sys>(
     Err(Early::Unwritten)
 }
 /// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". The first two are a
-/// `WaitsFor`, and it writes a `ChildNews`.
+/// `WaitKind` and a word, which make a `WaitsFor`, and it writes a `ChildNews`.
 pub(crate) fn waitid<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

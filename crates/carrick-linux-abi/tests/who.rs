@@ -107,6 +107,10 @@ fn a_set_has_a_bit_for_each_signal() {
     assert_eq!(bytes_of(&so_far), [0xff; 8]);
 }
 
+/// As `waitid` gets them.
+fn waits_for(kind: u64, id: u64) -> Option<WaitsFor> {
+    WaitKind::from_arg(kind).and_then(|kind| WaitsFor::new(kind, id.into()))
+}
 /// waitid(2). Its rules for a number aren't those of `wait4`. Linux is asked below.
 #[test]
 fn whom_waitid_means() {
@@ -125,12 +129,12 @@ fn whom_waitid_means() {
     ] {
         for (kind, want) in (0u64..).zip(wants) {
             for high in [0, 1 << 32] {
-                let got = WaitsFor::new((kind | high).into(), id.into());
+                let got = waits_for(kind | high, id);
                 assert_eq!(got, want, "{kind} and {id:#x}");
             }
         }
         for kind in [4, u64::MAX, 1 << 31] {
-            assert_eq!(WaitsFor::new(kind.into(), id.into()), None);
+            assert_eq!(waits_for(kind, id), None);
         }
     }
 }
@@ -215,7 +219,7 @@ mod linux {
     fn linux_waits_for_whom_we_think() {
         for kind in [0, 1, 2, 3, 4, u64::MAX, 1 << 32, 1 << 32 | 1] {
             for id in [0, 5, 1 << 32, 1 << 32 | 5, u64::MAX, LOWEST, 0x7fff_ffff] {
-                let want = match WaitsFor::new(kind.into(), id.into()) {
+                let want = match waits_for(kind, id) {
                     Some(WaitsFor::Children(_)) => libc::ECHILD,
                     Some(WaitsFor::Pidfd(_)) => libc::EBADF,
                     None => libc::EINVAL,
