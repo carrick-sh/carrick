@@ -180,30 +180,19 @@ pub extern "C" fn _start() -> ! {
             ),
         );
 
-        // Addresses (including arm64 48-bit boundary vs carrick's 47-bit limit).
+        // Addresses that behave identically on 4-level, 5-level and arm64 Linux (user-end limits
+        // live in `limits.rs`).
         line(b"null_zero", sc(SYS_WRITE, 1, 0, 0));
         line(b"null_one", sc(SYS_WRITE, 1, 0, 1));
         line(b"unmapped_zero", sc(SYS_WRITE, 1, 0xdead_beef, 0));
         line(b"unmapped_one", sc(SYS_WRITE, 1, 0xdead_beef, 1));
-        line(b"top47_zero", sc(SYS_WRITE, 1, 0x0000_7fff_ffff_f000, 0));
-        line(b"top47_one", sc(SYS_WRITE, 1, 0x0000_7fff_ffff_f000, 1));
-        line(b"last47_zero", sc(SYS_WRITE, 1, 0x0000_7fff_ffff_ffff, 0));
-        line(b"last47_one", sc(SYS_WRITE, 1, 0x0000_7fff_ffff_ffff, 1));
-        line(b"bit47_zero", sc(SYS_WRITE, 1, 1 << 47, 0));
-        line(b"bit47_one", sc(SYS_WRITE, 1, 1 << 47, 1));
-        line(b"bit48_zero", sc(SYS_WRITE, 1, 1 << 48, 0));
-        line(b"bit48_one", sc(SYS_WRITE, 1, 1 << 48, 1));
-        line(b"bit49_zero", sc(SYS_WRITE, 1, 1 << 49, 0));
-        line(b"bit49_one", sc(SYS_WRITE, 1, 1 << 49, 1));
         line(b"kern_zero", sc(SYS_WRITE, 1, 0xffff_ffff_ffff_f000, 0));
         line(b"kern_one", sc(SYS_WRITE, 1, 0xffff_ffff_ffff_f000, 1));
 
-        // Overflowing and boundary lengths.
+        // Overflowing lengths.
         line(b"len_max", sc(SYS_WRITE, 1, p, u64::MAX));
         line(b"len_i64min", sc(SYS_WRITE, 1, p, 1 << 63));
         line(b"len_i64max", sc(SYS_WRITE, 1, p, i64::MAX as u64));
-        line(b"len_cross47", sc(SYS_WRITE, 1, p, 1 << 47));
-        line(b"len_cross48", sc(SYS_WRITE, 1, p, 1 << 48));
 
         // Syscall numbers and high bits.
         line(b"sys_unknown", sc(0x7fff, 0, 0, 0));
