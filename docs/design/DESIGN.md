@@ -262,7 +262,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     const STACKS: usize;  // how many kernel stacks there is room to map
     unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
-    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use() -> StackUse;  // slice 1, for STACK
+    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use(cpu: CpuId) -> StackUse;  // slice 1, for STACK
     unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
@@ -299,6 +299,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
+| `Arch::flush` | It covers the entries that had changed before the call. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |

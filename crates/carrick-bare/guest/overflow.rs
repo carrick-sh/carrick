@@ -1,5 +1,5 @@
 //! Verifies that running off the bottom of a kernel stack faults into the crash record.
-use crate::support::*;
+use crate::{stacks, support::*};
 use carrick_arch::*;
 
 use core::cell::UnsafeCell;
@@ -23,6 +23,7 @@ pub fn is_caught(cx: &mut Cx) {
     let mut stack = new_stack(STACK_PLACE);
     let lowest = stack.lowest().as_ptr() as usize;
     cx.shared.out[1].store(lowest as u64, Release);
+    cx.shared.trap_stack.store(stacks::trap_stack(cx), Relaxed);
     set_crash_thread(cx.cpu, THREAD_MARK);
     let target = A::prepare_stack(&mut stack, recurse_entry, lowest);
     // SAFETY: only CPU 0 touches `HOME`, and `stack` is freshly mapped and never reused.
