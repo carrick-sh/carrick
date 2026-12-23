@@ -4,12 +4,14 @@ use crate::{
     memory_tests::{free_frames, out},
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
-use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_bare::Meeting;
+use carrick_ladder::one_each::{Cpu, OneEach, Place};
 use carrick_mem::{
     AccessError, MapError, Mapped, NewMapping, Ref, Space as AnySpace, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy, bytes_of};
 use core::{
+    hint::spin_loop,
     ops::Deref,
     ptr::{from_ref, null_mut},
     sync::atomic::{
@@ -198,7 +200,7 @@ fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
     let mut everybody_sees = |cx: &Cx| {
         seen += cx.cpus - 1;
         while SEEN.load(SeqCst) < seen {
-            core::hint::spin_loop()
+            spin_loop()
         }
     };
     for round in 0..cx.rounds() as usize {
@@ -796,7 +798,7 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
         map(cx, &space, Some(here.start), PAGES, WRITE).expect("room");
         let before = COPIED.load(SeqCst);
         while COPIED.load(SeqCst) == before {
-            core::hint::spin_loop()
+            spin_loop()
         }
         unmap(cx, &space, here).expect("it's all of a mapping");
         cx.drain();
@@ -808,10 +810,15 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
 static BEGUN: AtomicU32 = AtomicU32::new(0);
 /// The number of the last one that has its bytes.
 static WRITTEN: AtomicU32 = AtomicU32::new(0);
-/// The number of the last one that another CPU has surely looked at.
+/// The number of the last one that the second CPU has surely looked at.
 static LOOKED: AtomicU32 = AtomicU32::new(0);
+/// The old page is gone, and every CPU has flushed it. The new one isn't there yet.
+static GAP: Meeting = Meeting::new("a copy comes while no page is there");
 /// A copy never finds that a page is missing while another mapping takes its place. It finds what is there now,
 /// and nothing older than what was there when it began.
+///
+/// So in each round the first CPU stops in between, until the second one has looked for the page and found none. The
+/// others look all the time.
 ///
 /// One copy may have some of its bytes from the old page and some from the new one. arm64 reads these four one by
 /// one, and a copy that finds nothing at the second goes on there once the new page has come. An Apple M4 shows it.
@@ -828,40 +835,68 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         put(cx, &space, here.get(), &mut [mark(page); 4]).expect("it may be written");
         WRITTEN.store(page, SeqCst)
     };
+    // Returns the oldest page that it may have found.
+    let look = |cx: &mut Cx| {
+        let first = WRITTEN.load(SeqCst);
+        let mut was = [0; 4];
+        let all = get(cx, &space, here.get(), &mut was);
+        assert_eq!(all, Ok(()), "there was always a page here");
+        // Without it an arm64 CPU may look here before it has all the bytes.
+        fence(SeqCst);
+        let last = BEGUN.load(SeqCst);
+        for byte in was {
+            let new = byte == 0 && first < last;
+            assert!(
+                new || (first..=last).any(|page| mark(page) == byte),
+                "a page of before: {was:?}, and page {first} has {}, and {last} was the last",
+                mark(first)
+            )
+        }
+        first
+    };
     if cx.cpu.0 == 0 {
         replace(cx, 0)
     }
     cx.meet();
-    if cx.cpu.0 != 0 {
-        return until_over(cx, |cx| {
-            let first = WRITTEN.load(SeqCst);
-            let mut was = [0; 4];
-            let all = get(cx, &space, here.get(), &mut was);
-            assert_eq!(all, Ok(()), "there was always a page here");
-            // Without it an arm64 CPU may look here before it has all the bytes.
-            fence(SeqCst);
-            let last = BEGUN.load(SeqCst);
-            for byte in was {
-                let new = byte == 0 && first < last;
-                assert!(
-                    new || (first..=last).any(|page| mark(page) == byte),
-                    "a page of before: {was:?}, and page {first} has {}, and {last} was the last",
-                    mark(first)
-                )
+    match cx.cpu.0 {
+        0 => {
+            let mut gap = GAP.stays(cx.rounds());
+            for page in 1..=cx.rounds() {
+                // The old page's frame comes back in the gap.
+                let there = Place::Counts(Count::FrameBack);
+                OneEach::during(there, &mut || gap.stay(), || replace(cx, page));
+                // So the other CPU remembers this page when the next one takes its place.
+                while LOOKED.load(SeqCst) != page {
+                    spin_loop()
+                }
+                cx.drain();
+                cx.round_done();
             }
-            LOOKED.fetch_max(first, SeqCst);
-        });
-    }
-    for page in 1..=cx.rounds() {
-        replace(cx, page);
-        // So another CPU remembers this page when the next one takes its place.
-        while LOOKED.load(SeqCst) != page {
-            core::hint::spin_loop()
+            OVER.store(1, SeqCst)
         }
-        cx.drain();
-        cx.round_done();
+        1 => {
+            let mut gap = GAP.comes(cx.rounds());
+            for page in 1..=cx.rounds() {
+                gap.wait();
+                // Without it an arm64 CPU may look for the page before it sees that the other is there.
+                fence(Acquire);
+                let mut found_none = false;
+                let mut comes = || {
+                    found_none = true;
+                    gap.come()
+                };
+                OneEach::during(Place::HasToWait, &mut comes, || look(cx));
+                assert!(
+                    found_none,
+                    "a page of before: it's gone, and a copy finds it"
+                );
+                while look(cx) != page {}
+                LOOKED.store(page, SeqCst);
+                cx.round_done()
+            }
+        }
+        _ => until_over(cx, |cx| _ = look(cx)),
     }
-    OVER.store(1, SeqCst)
 }
 /// A shootdown has room for 64 pages. So more go in turns, and fewer go together, whatever mappings they are of.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {

@@ -17,7 +17,7 @@ use core::{
     array,
     cell::UnsafeCell,
     hint::spin_loop,
-    mem::MaybeUninit,
+    mem::{MaybeUninit, transmute},
     ops::Range,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
@@ -26,11 +26,21 @@ use core::{
 };
 
 pub struct OneEach;
+/// A place in the middle of something, where this machine can stop and let a test do something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Where this is counted.
+    Counts(Count),
+    /// Somebody else has what this CPU wants, such as a lock. It looks again, or goes to sleep.
+    HasToWait,
+}
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
 
 struct OneCpu {
     list: DrainList,
+    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here.
+    then: UnsafeCell<Option<(Place, *mut dyn FnMut())>>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
 }
@@ -41,7 +51,7 @@ struct All {
     drain: UnsafeCell<Errands>,
     cpus: [OneCpu; MAX_CPUS],
 }
-// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list and clock are its own.
+// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list, clock and `then` are its own.
 unsafe impl Sync for All {}
 static ALL: All = All {
     ready: AtomicBool::new(false),
@@ -50,6 +60,7 @@ static ALL: All = All {
     cpus: [const {
         OneCpu {
             list: DrainList::new(),
+            then: UnsafeCell::new(None),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
         }
@@ -77,6 +88,33 @@ impl OneEach {
                 spin_loop()
             }
             At::enter()
+        }
+    }
+    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
+    pub fn during<R>(place: Place, then: &mut dyn FnMut(), body: impl FnOnce() -> R) -> R {
+        /// Also when `body` panics.
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                // SAFETY: only this CPU, and it's not in the middle of `here_is`.
+                unsafe { *here().then.get() = None }
+            }
+        }
+        // SAFETY: it's gone from there before this returns, so nobody calls it later.
+        let then = unsafe { transmute::<&mut dyn FnMut(), &'static mut dyn FnMut()>(then) };
+        // SAFETY: only this CPU.
+        let before = unsafe { (*here().then.get()).replace((place, then)) };
+        assert!(before.is_none(), "one inside another");
+        let _over = Over;
+        body()
+    }
+    /// This CPU has come to `place`.
+    fn here_is(place: Place) {
+        // SAFETY: only this CPU. And it's out of there before anything else runs.
+        let then = unsafe { (*here().then.get()).take_if(|(at, _)| *at == place) };
+        if let Some((_, then)) = then {
+            // SAFETY: `during` is still running, and nobody else calls it.
+            unsafe { (*then)() }
         }
     }
     /// Over all CPUs. Exact once they have finished.
@@ -109,6 +147,7 @@ impl Sys for OneEach {
     }
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
+        OneEach::here_is(Place::Counts(what))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
@@ -127,6 +166,7 @@ unsafe impl Platform for OneEach {
         at: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        OneEach::here_is(Place::HasToWait);
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
@@ -171,6 +211,7 @@ unsafe impl Platform for OneEach {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
     fn try_again(tries: u32) -> bool {
+        OneEach::here_is(Place::HasToWait);
         spin_loop();
         tries < 100
     }
