@@ -1,0 +1,16 @@
+{
+  "program": "execpermitchurn",
+  "arch": "x86_64",
+  "program_sha256": "9f18f344fb780bb45f5d6c3e934aeceb5d4d357509d3efe25e52a9fc4b198d12",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 61,
+  "stdout_sha256": "f280b3f02b6c7c326454537737f108a59ca111c829c3264f6afe8803a5b12fd1",
+  "stdout": "mode=exit\nforked_all=true\nreaped_all=true\nall_exit_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

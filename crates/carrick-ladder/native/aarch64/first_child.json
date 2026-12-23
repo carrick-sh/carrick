@@ -1,0 +1,16 @@
+{
+  "program": "first_child",
+  "arch": "aarch64",
+  "program_sha256": "23dcd6d225d3f59bc02df51da5d0042004df7a96b9b6a58a74d18516082b0e11",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "99f3911260fe44bf6070a7108697b3617ae37eab4c512a1dfcacea617993dbad",
+  "stdout": "child: the page has 2\nparent: the page has 1\nparent: the child ended with 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

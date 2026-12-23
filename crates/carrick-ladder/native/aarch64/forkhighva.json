@@ -1,0 +1,16 @@
+{
+  "program": "forkhighva",
+  "arch": "aarch64",
+  "program_sha256": "beefe08046a32ad199caf43b58637c5caa863cf2afbff5e7df74fa6dd7bc8624",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 89,
+  "stdout_sha256": "13d8d766c48d02ce1f7e2ab674056280898e9ab71fbe340f57eb2c42093f504c",
+  "stdout": "parent_highva_map_ok=true\nchild_reaped=true\nchild_highva_map_ok=true\nchild_survived=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

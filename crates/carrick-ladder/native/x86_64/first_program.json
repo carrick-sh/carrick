@@ -1,0 +1,19 @@
+{
+  "program": "first_program",
+  "arch": "x86_64",
+  "program_sha256": "74551bfdf72eb961bd8f08bc15cabeb57e817e0d6b2d9de77d5ad6e92dc85397",
+  "brings": {
+    "second_program": "46e8800bda32890322ae829387db9ee1cbbbe1679ab7df843ce5b81a320bdda4"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 189,
+  "stdout_sha256": "c4e741d10a9b1fc3501576ec59c1d93f9a9fcadcb4fe3898a307962b47915ab6",
+  "stdout": "child: no such program is -2\nsecond: argument second_program\nsecond: argument one\nsecond: argument and two\nsecond: environment A=1\nsecond: its page has zeros\nparent: the child ended with 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

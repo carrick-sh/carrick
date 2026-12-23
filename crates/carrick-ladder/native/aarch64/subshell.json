@@ -1,0 +1,16 @@
+{
+  "program": "subshell",
+  "arch": "aarch64",
+  "program_sha256": "c921d2418f4bd54bff24eca31932010312c4899efeaa1fe7aab4d48df045209a",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 86,
+  "stdout_sha256": "79e5faa90423086d33f9ddd78cfe9a7cf187cc006ee135ee775e1c6576a42cdb",
+  "stdout": "children: 1000\ngrandchildren that process 1 inherited: 1000\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
