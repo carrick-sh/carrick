@@ -154,14 +154,21 @@ pub fn protect(
 ) -> Result<(), MapError> {
     space.protect(&mut cx.at, &cx.me, range, to)
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
+fn range_of(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
+}
 /// Whether all of it was written. If not, how much was.
 pub fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
-    let range = UserRange::new(at, bytes.len()).expect("in the user half");
+    let range = range_of(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).put(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
 pub fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
-    let range = UserRange::new(at, bytes.len()).expect("in the user half");
+    let range = range_of(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).get(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
@@ -605,7 +612,7 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
         let (first, past) = [(before_hole, cx.below(5000)), (top, 0)][round % 2];
         let whole = 1 + cx.below(LEN);
         let start = first + (LEN - whole) as u64;
-        let range = UserRange::new(start, whole + past).expect("in the user half");
+        let range = range_of(start, whole + past).expect("in the user half");
         for writes in [true, false] {
             let mut transfer = Transfer::new(&*space, range);
             let mut done = 0;
@@ -638,7 +645,7 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
         cx.round_done();
     }
     // A range that is used up may end where the user half does.
-    let nothing = UserRange::new(UserVa::END, 0).expect("in the user half");
+    let nothing = range_of(UserVa::END, 0).expect("in the user half");
     let mut transfer = Transfer::new(&*space, nothing);
     let end = transfer.put(&mut cx.at, &cx.me, &Racy::of(&mut []));
     assert_eq!(end.map_err(how_far), Ok(()));
@@ -654,7 +661,7 @@ pub fn a_copy_carries_on_where_it_stopped(cx: &mut Cx) {
         let start = at + (PAGE - before) as u64;
         let mut bytes = [0; 100];
         (bytes.iter_mut().enumerate()).for_each(|(n, byte)| *byte = text(round, n));
-        let user = UserRange::new(start, bytes.len()).expect("in the user half");
+        let user = range_of(start, bytes.len()).expect("in the user half");
         let mut copy = Transfer::new(&*space, user);
         let end = copy.put(&mut cx.at, &cx.me, &Racy::of(&mut bytes));
         assert_eq!(end.map_err(how_far), Err(before));
@@ -741,9 +748,9 @@ pub fn a_copy_into_another_space(cx: &mut Cx) {
 
 /// What a program may ask for by mistake is an answer, and changes nothing.
 pub fn what_a_space_refuses(cx: &mut Cx) {
-    assert!(UserRange::new(UserVa::END, 0).is_some());
+    assert!(range_of(UserVa::END, 0).is_some());
     for (at, len) in [(UserVa::END - 1, 2), (UserVa::END, 1), (u64::MAX, 2)] {
-        assert_eq!(UserRange::new(at, len), None);
+        assert_eq!(range_of(at, len), None);
     }
     a_range_splits_inside_itself();
     for _ in 0..cx.rounds() {
@@ -1211,7 +1218,7 @@ pub fn ids_are_reused_safely(cx: &mut Cx) {
 
 fn a_range_splits_inside_itself() {
     let start = UserVa::END - 8;
-    let range = |at, len| UserRange::new(at, len).expect("in the user half");
+    let range = |at, len| range_of(at, len).expect("in the user half");
     let all = range(start, 8);
     for n in 0..=8 {
         let parts = (range(start, n), range(start + n as u64, 8 - n));

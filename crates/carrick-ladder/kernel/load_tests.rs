@@ -9,7 +9,7 @@ use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs,
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::{Cpu, OneEach};
-use carrick_linux_abi::{ByteCount, Call, Fd, FirstStack, Payload, Program};
+use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Program};
 use carrick_mem::{Array, Counted, Sys, Transfer};
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
@@ -67,7 +67,7 @@ fn start(
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
     let mut buffer = [0; SMALL];
-    let len = Payload::write(args, env, file, &mut buffer).expect("room");
+    let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
     if let Ok(start) = &start {
@@ -189,6 +189,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
     loop {
         let trap = next(&mut regs);
         assert_eq!(trap, Trap::Syscall { imm: 0 }, "at {:#x}", regs.pc());
+        #[expect(clippy::disallowed_methods, reason = "this is the program's door here")]
         let (call, [a, b, c, ..]) = regs.call();
         if call == Call::Write {
             let fd = a.fd().expect("one that may be open");
@@ -394,7 +395,8 @@ fn run_out(cx: &mut Cx) {
     let load = |cx: &mut Cx, space: &Space, pages: usize| {
         let mut buffer = [0; SMALL];
         let made = sized(pages);
-        let len = Payload::write(&[c"p"], &[], made.file(), &mut buffer).expect("room");
+        let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
+            .expect("room");
         let payload = Payload::read(&buffer[..len]).expect("we wrote it");
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
     };
