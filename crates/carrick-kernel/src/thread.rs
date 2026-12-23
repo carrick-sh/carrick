@@ -126,8 +126,7 @@ impl<S: Sys> Thread<S> {
         };
         let loaded = kind.load(&mut cx, &what);
         drop(what);
-        program.process.has_loaded(&mut cx.at, loaded);
-        if loaded.is_ok() {
+        if program.process.has_loaded(&mut cx.at, loaded).is_ok() {
             cx.run()
         }
         cx.leave()

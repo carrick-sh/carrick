@@ -2,18 +2,21 @@
 //!
 //! | It is | It waits for | Then it sends |
 //! |---|---|---|
-//! | loading | `Loaded` at the process's gate | `Loaded`, or why there's no program |
+//! | loading | `Loaded` at the process's gate | `Loaded` |
 //! | running | `Closed` at the same gate | |
 //! | emptying | `Taken` on each of its streams: every byte that was written | |
-//! | reporting | the one slot for reports | `Ended` |
+//! | reporting | the one slot for reports | `Ended`, or why there's no program |
+//!
+//! If there is no program, it's emptying at once. Nothing was written then, but the host has to know each stream
+//! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    Channel, InFlight, Kernel, Launch, OutGot, OutWant, Outgoing, OwnedSlot, Process, Requests,
+    Channel, InFlight, Kernel, Kill, OutGot, OutWant, Outgoing, OwnedSlot, Process, Requests,
     Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
-use carrick_mem::{Pooled, Ref, Sys};
+use carrick_mem::{NoMemory, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top};
 use carrick_wire::{JobId, News, Request, StartError, must, stop, wrong};
 use core::hint::spin_loop;
@@ -21,14 +24,16 @@ use core::hint::spin_loop;
 pub(crate) struct Job<S: Sys> {
     id: JobId,
     requests: &'static Requests<S>,
-    /// Not the streams themselves, or it would keep them open.
-    streams: [Option<Ref<Channel<S>>>; 3],
     now: Locked<Now<S>, ObjectL, S>,
     program: Node<Members<S>, MembersL, S>,
     bytes: Node<Outgoing<S>, ObjectL, S>,
     report: Node<Reports, ObjectL, S>,
 }
+/// A program's standard input, output and error.
+pub(crate) type Stdio<S> = [Option<Ref<Stream<S>>>; 3];
 struct Now<S: Sys> {
+    /// Not the streams themselves, or it would keep them open.
+    streams: [Option<Ref<Channel<S>>>; 3],
     /// Until the program is over.
     process: Option<Ref<Process<S>>>,
     /// How it was, from then on.
@@ -44,19 +49,17 @@ impl<S: Sys> Pooled for Job<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Job<S> {
-    /// If it fails, the host has heard nothing yet.
-    pub(crate) fn launch(
+    /// It has nothing to [`follow`](Job::follow) yet.
+    pub(crate) fn new(
         at: &mut At<'_, Top>,
         kernel: &'static Kernel<S>,
         id: JobId,
-        what: Launch<S>,
-    ) -> Result<(), StartError> {
-        let channel = |end: &Option<Ref<Stream<S>>>| end.as_ref().map(|end| end.channel().clone());
+    ) -> Result<Ref<Job<S>>, NoMemory> {
         let job = Job {
             id,
             requests: kernel.requests,
-            streams: what.stdio.each_ref().map(channel),
             now: Locked::new(Now {
+                streams: [None, None, None],
                 process: None,
                 news: None,
                 empty: 0,
@@ -65,14 +68,44 @@ impl<S: Sys> Job<S> {
             bytes: Node::new(),
             report: Node::new(),
         };
-        // First, or there might be a program that nobody follows.
-        let job = Ref::new(at, &kernel.jobs, job)?;
-        let process = kernel.launch(at, what)?;
-        job.now
-            .with(at, |now, _| now.process = Some(process.clone()));
-        let members = &process.members;
-        members.enrol(at, &job, |job: &Self| &job.program, Want::Loaded);
-        Ok(())
+        Ref::new(at, &kernel.jobs, job)
+    }
+    /// From here on it tells the host what becomes of the program, or why there is none. Nobody waits for that.
+    pub(crate) fn follow(
+        this: &Ref<Self>,
+        at: &mut At<'_, Top>,
+        stdio: &Stdio<S>,
+        started: Result<Ref<Process<S>>, StartError>,
+    ) {
+        let channel = |end: &Option<Ref<Stream<S>>>| end.as_ref().map(|end| end.channel().clone());
+        let streams = stdio.each_ref().map(channel);
+        let process = started.as_ref().ok().cloned();
+        this.now.with(at, |now, _| {
+            now.streams = streams;
+            now.process = process
+        });
+        match started {
+            Ok(process) => {
+                let members = &process.members;
+                members.enrol(at, this, |job: &Self| &job.program, Want::Loaded)
+            }
+            Err(why) => Job::over(this, &mut at.lend(), News::NotStarted(why)),
+        }
+    }
+    /// Ends the program of this job, and not its children. If there is no such job, it is over, and the host
+    /// didn't know that yet.
+    pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
+        let mut last = None;
+        while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
+            if job.id == id {
+                let process = job.now.with(at, |now, _| now.process.clone());
+                if let Some(process) = process {
+                    process.end(at, Kill::Asked)
+                }
+                return;
+            }
+            last = Some(job)
+        }
     }
     /// The program has ended, or there will never be one.
     fn over(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
@@ -82,23 +115,25 @@ impl<S: Sys> Job<S> {
             now.process.take()
         });
         drop(process);
-        if wrong!(ReportBeforeTheBytes) {
+        let too_early = matches!(news, News::NotStarted(_)) && wrong!(FailsBeforeTheOpens);
+        if too_early || wrong!(ReportBeforeTheBytes) {
             return Job::report(this, at, news);
         }
         Job::empty_the_next(this, at)
     }
     fn empty_the_next(this: &Ref<Self>, at: &mut At<'_, Drain>) {
         let (next, news) = this.now.with(at, |now, _| {
-            let mut rest = this.streams.iter().enumerate().skip(now.empty);
+            let mut rest = now.streams.iter().enumerate().skip(now.empty);
             let step = if wrong!(EmptyOneOnly) { 3 } else { 1 };
-            let next = rest.find_map(|(n, stream)| Some((n + step, stream.as_ref()?)));
-            if let Some((empty, _)) = next {
-                now.empty = empty
-            }
+            let next = rest.find_map(|(n, stream)| Some((n + step, stream.clone()?)));
+            let next = next.map(|(empty, stream)| {
+                now.empty = empty;
+                stream
+            });
             (next, now.news)
         });
         match next {
-            Some((_, stream)) => {
+            Some(stream) => {
                 let all = stream.out.with(at, |out, _| out.written());
                 let bytes = &stream.out;
                 bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
