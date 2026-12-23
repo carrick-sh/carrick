@@ -5,7 +5,12 @@
 //! A ring takes only numbers that are below its places. So with two places, 0 and 1 are all there is to
 //! send. What such a number stands for, a request or its reply, is a word or two beside the ring.
 //!
-//! It doesn't try what only a CPU does that finishes a store before an earlier load (load buffering).
+//! What it leaves out:
+//! - What only a CPU does that finishes a store before an earlier load (load buffering).
+//! - What a `yield_now` hides, in the two scenarios that wait: `a_slot_goes_round_twice` and
+//!   `the_counters_wrap`. `third_party/loom/WHAT_WE_CHANGED.md` says what that is.
+//! - `impl Shared for AtomicU32` in `ring.rs`, because loom has numbers of its own. `tests/slots.rs` runs
+//!   that one on real CPUs. But x86-64 orders every load, so there nobody notices one that forgets to.
 extern crate std;
 use crate::{BadSlot, Ends, Shared, wrong};
 use loom::{
@@ -203,8 +208,13 @@ fn two_host_threads_answer_one_cpu() {
     });
     let mut got = all.0.drain();
     let told = threads.map(|t| t.join().unwrap());
+    // Whoever was told of the one that it found has not been told of the other.
+    let missed: Vec<bool> = (0..)
+        .zip(told)
+        .filter_map(|(id, told)| (!got.contains(&id)).then_some(told))
+        .collect();
     assert!(
-        got.len() == 2 || told.contains(&true),
+        missed.is_empty() || missed.contains(&true),
         "neither found nor told"
     );
     got.extend(all.0.drain());
@@ -276,16 +286,18 @@ impl Cpu {
         }
     }
 }
-/// The CPU has just found nothing, and goes to sleep.
+/// The CPU takes the only reply, finds no other, and goes to sleep.
 fn a_cpu_goes_to_sleep_as_a_reply_comes() {
     let cpu = Cpu::new();
+    // Without this one the ring would be empty, and then `push` says true whatever the CPU does.
+    assert!(cpu.replies.push(1), "it was empty");
     let host = beside(&cpu, |cpu| cpu.reply(0));
     let mut got = cpu.replies.drain();
-    if got.is_empty() {
+    if got.len() < 2 {
         cpu.until_interrupted();
-        got = cpu.replies.drain();
+        got.extend(cpu.replies.drain());
     }
-    assert_eq!(got, [0], "it woke for nothing");
+    assert_eq!(got, [1, 0], "it woke for nothing");
     host.join().unwrap();
 }
 /// One reply interrupts it, and the next comes while it deals with that.

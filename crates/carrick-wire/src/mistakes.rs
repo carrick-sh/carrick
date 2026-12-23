@@ -9,10 +9,14 @@ crate::mistakes! {
     /// The sender reads the head before it publishes the tail.
     PushDecidesFirst => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];
-    PushWithoutFence => ["carrick-wire model::holds::a_push_beside_the_last_look"
-        says "neither found nor told"];
-    PopWithoutFence => ["carrick-wire model::holds::a_push_beside_the_last_look"
-        says "neither found nor told"];
+    PushWithoutFence => [
+        "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
+        "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
+        "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    PopWithoutFence => [
+        "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
+        "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
+        "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
     /// It says that there is nothing after a single look.
     PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];
@@ -21,13 +25,15 @@ crate::mistakes! {
         says "nobody sent this"];
     TailRelaxed => ["carrick-wire model::holds::a_request_is_whole" says "a request in pieces"];
     LookRelaxed => ["carrick-wire model::holds::a_request_is_whole" says "a request in pieces"];
-    /// The counts wrap at the number of places, so a full ring looks empty.
+    /// The counts wrap at the number of places. So a full ring looks empty. And the model starts just below
+    /// 2³², where the tail then seems to be further ahead than there are places.
     CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"
         says "nobody sent this"];
     // Whoever uses the ring. That isn't written yet, so the hooks are in the model.
     /// The host says that there is a reply before it has written it.
-    AnswerAfterPush => ["carrick-wire model::holds::a_reply_is_whole"
-        says "a reply that isn't there yet"];
+    AnswerAfterPush => [
+        "carrick-wire model::holds::a_reply_is_whole" says "a reply that isn't there yet",
+        "carrick-wire model::holds::a_slot_goes_round_twice" says "an old reply"];
     /// Two host threads push to one CPU at once.
     TwoSendersNoLock => ["carrick-wire model::holds::two_host_threads_answer_one_cpu"
         says "each arrives once"];
