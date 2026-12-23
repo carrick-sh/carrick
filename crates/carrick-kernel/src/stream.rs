@@ -172,7 +172,7 @@ const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
 /// What [`Stream::look`] finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
-    /// [`WHOLE`] bytes would go in at once. For fewer there may be room even if this is false.
+    /// 4096 bytes would go in at once. For fewer there may be room even if this is false.
     pub room: bool,
     /// The host takes no more, so every write fails. What was queued is gone, and there is room.
     pub broken: bool,
