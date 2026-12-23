@@ -506,6 +506,7 @@ pub fn what_a_space_refuses(cx: &mut Cx) {
     for (at, len) in [(UserVa::END - 1, 2), (UserVa::END, 1), (u64::MAX, 2)] {
         assert_eq!(UserRange::new(at, len), None);
     }
+    a_range_splits_inside_itself();
     for _ in 0..cx.rounds() {
         let space = Active::own(cx);
         let last = va(UserVa::END - PAGE as u64);
@@ -658,4 +659,15 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
         cx.drain();
         cx.round_done();
     }
+}
+
+fn a_range_splits_inside_itself() {
+    let start = UserVa::END - 8;
+    let range = |at, len| UserRange::new(at, len).expect("in the user half");
+    let all = range(start, 8);
+    for n in 0..=8 {
+        let parts = (range(start, n), range(start + n as u64, 8 - n));
+        assert_eq!(all.split_at(n), Some(parts));
+    }
+    assert_eq!((all.split_at(9), all.split_at(usize::MAX)), (None, None));
 }

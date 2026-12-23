@@ -2,8 +2,8 @@
 use crate::{CpuCount, GuestRam, HostFacts, Machine, RegisterValue, most_ram, ram::BLOCK};
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
-    BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, REACH, SlotTable,
-    TraceRing, bytes_of, planted, wrong,
+    BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, REACH, Seed,
+    SlotTable, TraceRing, bytes_of, planted, wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -87,7 +87,7 @@ impl KernelFile {
     /// of it is zero. If it doesn't all fit, it touches nothing.
     ///
     /// In this order: the kernel, the boot record, a crash record for each CPU, the slot table, a trace
-    /// ring for each CPU, [`Start::own`]. What follows is free, and there are at least [`KERNEL_NEEDS`] bytes
+    /// ring for each CPU, the seed, [`Start::own`]. What follows is free, and there are at least [`KERNEL_NEEDS`] bytes
     /// of it.
     pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError> {
         let mut places = Places {
@@ -103,6 +103,7 @@ impl KernelFile {
         let slots = places.next::<SlotTable>(1)?;
         let rings = if wrong!(RingsForOneCpu) { 1 } else { cpus };
         let trace = places.next::<TraceRing>(rings.into())?;
+        let seed = places.next::<Seed>(1)?;
         let own = places.next::<u8>(start.own)?;
         let free = places.next::<u8>(0)?;
         places.next::<u8>(KERNEL_NEEDS)?;
@@ -131,9 +132,10 @@ impl KernelFile {
             trace: trace.0,
             crash: crash.0,
             platform: start.facts.platform,
-            seed: start.seed,
+            seed: seed.0,
         };
         write(ram, at, bytes_of(&record));
+        write(ram, seed, &start.seed);
         let entry = EntryState {
             pc: self.entry,
             record: at.0,
