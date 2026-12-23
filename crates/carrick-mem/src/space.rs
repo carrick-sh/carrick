@@ -776,7 +776,7 @@ impl<S: Sys> Space<S> {
         }
         let (theirs, sets) = layout.like_this(at, me)?;
         let all = self.freeze(at, me, layout, &mut old);
-        if wrong!(ForkDoesntFlush) {
+        if wrong!(ForkDoesntFlush) || all.is_err() && wrong!(AKilledForkDoesntFlush) {
             old.pretend()
         } else {
             old.release(at)

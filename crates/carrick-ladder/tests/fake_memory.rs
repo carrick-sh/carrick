@@ -30,7 +30,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
     iter, mem,
-    ptr::null_mut,
+    ptr::{from_ref, null_mut},
     rc::Rc,
     sync::{
         LazyLock,
@@ -924,6 +924,13 @@ fn a_fork_without_memory_leaves_the_parent() {
         })
     })
 }
+/// From now on this CPU has a new thread, which nobody has killed.
+fn another_thread(cx: &mut Cx) -> *mut Word<Fake> {
+    let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+    // SAFETY: this CPU's own. The one before is never used again.
+    cx.me = unsafe { Current::new(word) };
+    from_ref(word).cast_mut()
+}
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more.
 #[test]
@@ -975,10 +982,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
             let mut most = 0;
             for n in 0..KILLS {
                 let space = parent(cx);
-                let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-                WHO.store(word, Release);
-                // SAFETY: this thread's own. The one before is never used again.
-                cx.me = unsafe { Current::new(word) };
+                WHO.store(another_thread(cx), Release);
                 let (at, kill, then) = (looks / KILLS * n, kill.clone(), by_then.clone());
                 let stay = move || {
                     then.set(pieces());
@@ -1009,6 +1013,61 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
             }
             println!("at most {most} looks of {looks} after a kill")
+        })
+    })
+}
+/// A fork is killed, maybe after it has taken away the right to write to a page. Another CPU remembers that it may. So it
+/// has to hear of it all the same: the next fork finds nothing to change there, and gives the page to a child.
+#[test]
+fn a_killed_fork_flushes() {
+    static KILL: Meeting = Meeting::new("a kill comes in the middle of a fork");
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    const KILLS: u32 = if cfg!(miri) { 3 } else { 12 };
+    alone("a_killed_fork_flushes", || {
+        on(2, SMALL, 0, |cx| {
+            let space = Active::shared(cx);
+            // Two turns, so that a kill in the first one ends the fork.
+            let all = pages(0, 128);
+            if cx.cpu.0 == 1 {
+                let mut kill = KILL.comes(KILLS);
+                cx.meet();
+                for n in 0..KILLS {
+                    // So it remembers that it may.
+                    shared_tests::write(cx, &space, all.start, 1).expect("it may be written");
+                    cx.meet();
+                    kill.wait();
+                    // SAFETY: a leaked one, stored before the other CPU came there.
+                    let who = unsafe { &*WHO.load(Acquire) };
+                    who.kill(&mut cx.at);
+                    kill.come();
+                    cx.meet();
+                    let wrote = shared_tests::dares(all.start, 2);
+                    assert!(!wrote, "after kill {n} a CPU writes to a page of the child");
+                    cx.meet()
+                }
+                return;
+            }
+            map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+            let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+            drop(child);
+            cx.drain();
+            cx.meet();
+            let kill = Rc::new(RefCell::new(KILL.stays(KILLS)));
+            for n in 0..KILLS {
+                cx.meet();
+                WHO.store(another_thread(cx), Release);
+                let (at, kill) = (looks / KILLS * n, kill.clone());
+                let stay = move || kill.borrow_mut().stay();
+                let (new, _) = at_look(at, stay, || space.duplicate(&mut cx.at, &cx.me));
+                assert!(matches!(new, Err(NoFork::Killed(_))), "it was killed");
+                another_thread(cx);
+                let child = shared_tests::fork(cx, &space);
+                cx.meet();
+                // The other CPU has tried.
+                cx.meet();
+                drop(child);
+                cx.drain()
+            }
         })
     })
 }

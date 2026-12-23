@@ -120,6 +120,9 @@ carrick_wire::mistakes! {
         says "the parent lost a right"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
+    /// A killed fork has taken away the right to write to some pages, and no CPU hears of it.
+    AKilledForkDoesntFlush => ["carrick-ladder a_killed_fork_flushes"
+        says "a CPU writes to a page of the child"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
     /// The CPUs still have the old code of the frame that a copied page gets.
