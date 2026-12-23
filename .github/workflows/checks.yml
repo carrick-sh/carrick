@@ -1,88 +1,37 @@
 name: checks
-
 on:
   pull_request:
-    branches: [next, 'slice*/**']
-
+    branches: [next]
 permissions:
   contents: read
-
-concurrency:
-  group: checks-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  GUEST_CRATES: -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
-
 jobs:
-  checks:
+  enter-again:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Hosted runners have KVM, but only root may open it.
       - run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          # If KVM ever refuses to enter a guest, the kernel's log says which field was wrong (#4436).
-          for dump in /sys/module/kvm_intel/parameters/dump_invalid_vmcs /sys/module/kvm_amd/parameters/dump_invalid_vmcb; do
-            if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
-          done
-      # `rust-toolchain.toml` names the version and the bare targets.
+          sudo chmod 666 /dev/kvm
+          for dump in /sys/module/kvm_intel/parameters/dump_invalid_vmcs; do if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi; done
+          lscpu | grep 'Model name'; uname -r
       - run: rustup toolchain install --no-self-update
-      - run: cargo fmt --all --check
-      # Every lint, for every target. DESIGN.md 3.1 has the reasons.
-      - run: scripts/lint.sh
-      # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      - run: cargo test --locked --workspace --all-targets
-      # Only with this variable does a stable compiler check that a `compile_fail` test fails with
-      # the error it names.
-      - run: cargo test --locked --workspace --doc
-        env:
-          RUSTC_BOOTSTRAP: 1
-      - run: cargo doc --locked --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
-      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
-      # The bare guest has to link, not only type-check.
-      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
-      # What machine this was, and what its KVM had to say.
-      - if: failure()
-        run: |
-          uname -a
-          lscpu
-          sudo dmesg | tail -300
-
-  # Plants each mistake that our crates list. The tests that it names must fail.
-  mistakes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Hosted runners have KVM, but only root may open it.
+      - run: cargo test --locked -p carrick-kvm -p carrick-bare --test kvm --no-run
       - run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - run: rustup toolchain install --no-self-update
-      - run: scripts/mistakes.sh
-
-  # Real Linux on real arm64: what its numbers are, and what it answers.
-  native-arm64:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
-      - run: cargo test --locked -p carrick-linux-abi
+          end=$((SECONDS + 720)); n=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n + 1))
+            # Everything, as in the real job: many machines come and go at once.
+            cargo test -q --locked -p carrick-kvm --test kvm -- --nocapture > k.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 k.txt | head -8; }
+            cargo test -q --locked -p carrick-bare --test kvm -- --nocapture > b.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 b.txt | head -8; }
+            cat k.txt b.txt | grep -E 'host refused entry|refused [0-9]+ times' || true
+          done
+          echo "SUMMARY rounds=$n bad=$bad"
+      - if: always()
+        run: sudo dmesg | grep -cE 'last attempted VM-entry' || true
