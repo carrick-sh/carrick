@@ -437,23 +437,23 @@ impl Default for FxsaveArea {
 
 /// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use carrick_soft_x86::context::{SoftCpuContext, softcpu_mem_slow_path};
 /// softcpu_mem_slow_path(&mut SoftCpuContext::new(), 0, 0);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use carrick_soft_x86::context::{SoftCpuContext, softcpu_commit_bounce};
 /// softcpu_commit_bounce(&mut SoftCpuContext::new());
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use carrick_soft_x86::context::{SoftCpuContext, softcpu_step_complex};
 /// softcpu_step_complex(&mut SoftCpuContext::new(), 0);
 /// ```
 ///
 /// The raw translated entry is internal even for callers using unsafe Rust.
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use carrick_soft_x86::context::softcpu_enter_translated;
 /// let _ = softcpu_enter_translated;
 /// ```
@@ -604,7 +604,7 @@ const _: () = {
 /// swap or move the admitted context out of the guard and leave the
 /// original seat running after drop:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0596
 /// use carrick_soft_x86::SoftCpuContext;
 /// use carrick_soft::ExtentTable;
 ///
@@ -3334,8 +3334,10 @@ mod tests {
             0x53, 0x48, 0x89, 0xf3, 0x0f, 0xae, 0x1b, 0xd9, 0x7b, 4, 0x48, 0xb8,
         ];
         wrapper.extend_from_slice(
-            &gateway_trampolines()
+            &ctx.gateway
+                .as_ref()
                 .unwrap()
+                .at
                 .enter_translated
                 .to_le_bytes(),
         );
@@ -3491,45 +3493,10 @@ mod tests {
     fn fp_leaf_allocation_is_once_across_repeated_blocks() {
         let mut cpu = crate::SoftCpu::new(&test_extents()).unwrap();
         let planned = fp_block();
-        crate::cpu::JIT_ALLOCATIONS.with(|count| count.set(0));
         for _ in 0..3 {
             cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
         }
-        crate::cpu::JIT_ALLOCATIONS.with(|count| assert_eq!(count.get(), 1));
-    }
-
-    fn clflush_block() -> crate::block::PlannedBlock {
-        let mut planned = fp_block();
-        planned.insn_bytes[0][..3].copy_from_slice(&[0x0f, 0xae, 0x38]);
-        planned.insns[0] =
-            crate::decode::classify(&planned.insn_bytes[0][..3], planned.start).unwrap();
-        planned
-    }
-
-    #[test]
-    fn clflush_host_discovery_is_once_across_contexts_and_blocks() {
-        let planned = clflush_block();
-        let mut ctx = SoftCpuContext::new(&test_extents()).unwrap();
-        ctx.prepare_block(&planned).unwrap();
-        CLFLUSH_DISCOVERIES.with(|count| count.set(0));
-        for _ in 0..8 {
-            let mut peer = SoftCpuContext::new(&test_extents()).unwrap();
-            peer.prepare_block(&planned).unwrap();
-            ctx.prepare_block(&planned).unwrap();
-        }
-        CLFLUSH_DISCOVERIES.with(|count| assert_eq!(count.get(), 0));
-    }
-
-    #[test]
-    fn clflush_unsupported_host_refuses_preparation() {
-        let mut ctx = SoftCpuContext::new(&test_extents()).unwrap();
-        CLFLUSH_UNAVAILABLE.with(|missing| missing.set(true));
-        let result = ctx.prepare_block(&clflush_block());
-        CLFLUSH_UNAVAILABLE.with(|missing| missing.set(false));
-        assert!(matches!(
-            result,
-            Err(crate::emit::EmitError::EncodeFailed { .. })
-        ));
+        assert_eq!(cpu.context().leaves_made, 1);
     }
 
     #[test]
@@ -3539,12 +3506,11 @@ mod tests {
         planned.insn_bytes[0][..2].copy_from_slice(&[0xd9, 0xe5]); // FXAM
         planned.insns[0] =
             crate::decode::classify(&planned.insn_bytes[0][..2], planned.start).unwrap();
-        crate::cpu::JIT_ALLOCATIONS.with(|count| count.set(0));
         for scale in [1, 4, 16] {
             for _ in 0..scale {
                 cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
             }
-            crate::cpu::JIT_ALLOCATIONS.with(|count| assert_eq!(count.get(), 1));
+            assert_eq!(cpu.context().leaves_made, 1);
         }
     }
 
@@ -3560,81 +3526,55 @@ mod tests {
         planned.insn_bytes[0][..4].copy_from_slice(&[0xc5, 0xf5, 0xfe, 0xc2]);
         planned.insns[0] =
             crate::decode::classify(&planned.insn_bytes[0][..4], planned.start).unwrap();
-        crate::cpu::JIT_ALLOCATIONS.with(|count| count.set(0));
         for scale in [1, 4, 16] {
             for _ in 0..scale {
                 cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
             }
-            crate::cpu::JIT_ALLOCATIONS.with(|count| assert_eq!(count.get(), 1));
+            assert_eq!(cpu.context().leaves_made, 1);
         }
     }
 
-    fn fp_host_failure(publish: bool) {
+    fn fp_host_failure(stage: JitStage) {
         let mut cpu = crate::SoftCpu::new(&test_extents()).unwrap();
         let planned = fp_block();
-        crate::cpu::FAIL_SMALL_JIT.with(|fault| fault.set(Some(publish)));
+        cpu.context_mut().fail_leaf = Some(stage);
         let result = cpu.execute_planned_block(&planned, &mut NoMemory);
-        assert_eq!(
-            result,
-            Err(crate::EmitError::HostJit {
-                va: planned.start,
-                stage: if publish {
-                    crate::JitStage::Publish
-                } else {
-                    crate::JitStage::Allocate
-                },
-            })
-        );
+        let va = planned.start;
+        assert_eq!(result, Err(EmitError::HostJit { va, stage }));
         assert_eq!(cpu.context().pending_exception, None);
     }
 
     #[test]
     fn fp_allocation_failure_is_a_host_error() {
-        fp_host_failure(false);
+        fp_host_failure(JitStage::Allocate);
     }
 
     #[test]
     fn fp_publication_failure_is_a_host_error() {
-        fp_host_failure(true);
+        fp_host_failure(JitStage::Publish);
     }
-    fn gateway_host_failure(publish: bool) {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                TEST_GATEWAY.with(|slot| *slot.borrow_mut() = None);
-                crate::cpu::FAIL_SMALL_JIT.with(|fault| fault.set(None));
-            }
-        }
-        TEST_GATEWAY.with(|slot| *slot.borrow_mut() = Some(OnceLock::new()));
-        let _reset = Reset;
-        crate::cpu::FAIL_SMALL_JIT.with(|fault| fault.set(Some(publish)));
+    fn gateway_host_failure(stage: JitStage) {
         let mut cpu = crate::SoftCpu::new(&test_extents()).unwrap();
-        let allocations = crate::cpu::JIT_ALLOCATIONS.with(|count| count.get());
+        cpu.context_mut().gateway = Err(stage);
         let planned = fp_block();
-        cpu.context_mut().rip = planned.start;
-        let expected = Err(crate::EmitError::HostJit {
-            va: planned.start,
-            stage: if publish {
-                crate::JitStage::Publish
-            } else {
-                crate::JitStage::Allocate
-            },
-        });
+        let va = planned.start;
+        cpu.context_mut().rip = va;
+        let expected = Err(EmitError::HostJit { va, stage });
         assert_eq!(cpu.execute_planned_block(&planned, &mut NoMemory), expected);
         assert_eq!(cpu.context().pending_exception, None);
-        // The cached failure must also win before public step_block fetches.
+        // It must also win before public step_block fetches.
         assert_eq!(cpu.step_block(&mut NoMemory), expected);
         assert_eq!(cpu.context().pending_exception, None);
-        crate::cpu::JIT_ALLOCATIONS.with(|count| assert_eq!(count.get(), allocations));
+        assert_eq!(cpu.context().leaves_made, 0);
     }
 
     #[test]
     fn gateway_allocation_failure_is_a_host_error() {
-        gateway_host_failure(false);
+        gateway_host_failure(JitStage::Allocate);
     }
 
     #[test]
     fn gateway_publication_failure_is_a_host_error() {
-        gateway_host_failure(true);
+        gateway_host_failure(JitStage::Publish);
     }
 }

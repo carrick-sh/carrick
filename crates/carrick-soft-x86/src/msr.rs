@@ -111,11 +111,11 @@ pub struct MsrWriteEffects {
 ///
 /// Fields are private so no direct field write can bypass [`Self::write`] validation:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// use carrick_soft_x86::MsrFile;
 /// fn bypass_msr(msrs: &mut MsrFile) { msrs.efer = 0; }
 /// ```
-/// ```compile_fail
+/// ```compile_fail,E0615
 /// use carrick_soft_x86::SoftCpuContext;
 /// fn bypass_ctx(ctx: &mut SoftCpuContext) { ctx.fs_base = 0; }
 /// ```

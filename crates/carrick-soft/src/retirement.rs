@@ -505,7 +505,7 @@ impl<W: ServedWord> Drop for SoftVcpuSeat<W> {
 /// [`SeatAdmission`] accepts an external [`SoftTlb`] or hands out `&mut SoftTlb`
 /// that could be swapped with another instance.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0061
 /// use carrick_soft::{ExtentTable, SoftTlb};
 ///
 /// let table = ExtentTable::new();

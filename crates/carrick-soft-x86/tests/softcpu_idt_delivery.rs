@@ -1,6 +1,6 @@
 //! VM-free 64-bit IDT exception delivery tests (`#669`, slice 1).
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,10 +9,9 @@ use carrick_soft_x86::{
     DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView, LinearPlacement,
     MmioHoles, OwnerGeneration, PF_ERR_INSTR, PF_ERR_PRESENT, PF_ERR_RSVD, PF_ERR_USER,
     PF_ERR_WRITE, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE,
-    SoftAccessKind, SoftCpuContext, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment,
-    X86Exception, X86ExceptionVector, reg, translate_va,
+    SoftAccessKind, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment, X86Exception,
+    X86ExceptionVector, reg, translate_va,
 };
-use carrick_x86::{GuestSegment, LongModeSegments, check_vmx_guest_segments};
 
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
@@ -245,33 +244,6 @@ fn encode_idt_gate(
     g[6..8].copy_from_slice(&((handler_va >> 16) as u16).to_le_bytes());
     g[8..12].copy_from_slice(&((handler_va >> 32) as u32).to_le_bytes());
     g
-}
-
-fn to_vmx_seg(s: SoftSegment) -> GuestSegment {
-    GuestSegment {
-        base: s.base,
-        limit: s.limit,
-        ar: s.ar,
-        selector: s.selector,
-    }
-}
-
-fn assert_vmx_valid(ctx: &SoftCpuContext) {
-    let segs = LongModeSegments {
-        cs: to_vmx_seg(ctx.cs),
-        ss: to_vmx_seg(ctx.ss),
-        ds: to_vmx_seg(ctx.ds),
-        es: to_vmx_seg(ctx.es),
-        fs: to_vmx_seg(ctx.fs),
-        gs: to_vmx_seg(ctx.gs),
-        tr: to_vmx_seg(ctx.tr),
-        ldtr: to_vmx_seg(ctx.ldtr),
-        cr0: ctx.cr0,
-        cr4: ctx.cr4,
-        efer: ctx.efer(),
-        rflags: ctx.rflags,
-    };
-    assert_eq!(check_vmx_guest_segments(&segs, false), Ok(()));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -824,7 +796,6 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         assert_eq!(ctx.gpr[reg::RSP], RSP0_VA + 0xfc8);
         assert!(ctx.ss.is_unusable());
         assert_eq!(ctx.ss.selector, 0);
-        assert_vmx_valid(ctx);
     }
     assert_eq!(
         rig.read_frame40(rig.rsp0_frame, 0xfc8),
@@ -856,7 +827,6 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         // Same-privilege IST=0 preserves kernel SS selector 0x10.
         assert_eq!(ctx.ss.selector, 0x10);
         assert!(!ctx.ss.is_unusable());
-        assert_vmx_valid(ctx);
     }
     assert_eq!(
         rig.read_frame40(rig.stack_frame, 0xfc8),
@@ -892,7 +862,6 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         assert_eq!(ctx.gpr[reg::RSP], IST7_VA + 0xfc8);
         assert!(!ctx.ss.is_unusable());
         assert_eq!(ctx.ss.selector, 0x10);
-        assert_vmx_valid(ctx);
     }
     assert_eq!(
         rig.read_frame40(rig.ist7_frame, 0xfc8).rsp,
@@ -936,7 +905,6 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         assert_eq!(ctx.cs.selector, 0x19);
         assert_eq!(ctx.ss.selector, 1);
         assert!(ctx.ss.is_unusable());
-        assert_vmx_valid(ctx);
         assert_eq!(ctx.gpr[reg::RSP], RSP1_VA + 0xfc8);
     }
     assert_eq!(

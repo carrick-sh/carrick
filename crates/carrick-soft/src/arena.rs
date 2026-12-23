@@ -367,7 +367,7 @@ impl CodeArena {
 ///
 /// Only [`CodeArena::publish`] makes one, and it cannot be duplicated: a
 /// second owner could free a slot that is still running.
-/// ```compile_fail,E0451
+/// ```compile_fail,E0509
 /// fn forge(code: carrick_soft::arena::ArenaCode, arena: carrick_soft::arena::CodeArena) {
 ///     let _ = carrick_soft::arena::ArenaCode { entry: std::ptr::NonNull::dangling(), ..code };
 /// }

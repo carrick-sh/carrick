@@ -347,8 +347,8 @@ pub struct GenerationLine<W: ServedWord = AtomicU64> {
 ///
 /// A domain cannot be duplicated in safe code because `DomainNonce` is move-only.
 /// Dereferencing `domain()` fails because `DomainNonce` is not `Copy`:
-/// ```compile_fail
-/// use crate::served::{DomainNonce, ServedTable};
+/// ```compile_fail,E0507
+/// use carrick_soft::served::{DomainNonce, ServedTable};
 /// use core::num::NonZeroU64;
 ///
 /// let nonce = unsafe { DomainNonce::from_issued(NonZeroU64::new(1).unwrap()) };
@@ -358,8 +358,8 @@ pub struct GenerationLine<W: ServedWord = AtomicU64> {
 ///
 /// Cloning `domain()` fails to produce an owned `DomainNonce` for a new table
 /// because `DomainNonce` is not `Clone`:
-/// ```compile_fail
-/// use crate::served::{DomainNonce, ServedTable};
+/// ```compile_fail,E0308
+/// use carrick_soft::served::{DomainNonce, ServedTable};
 /// use core::num::NonZeroU64;
 ///
 /// let nonce = unsafe { DomainNonce::from_issued(NonZeroU64::new(1).unwrap()) };

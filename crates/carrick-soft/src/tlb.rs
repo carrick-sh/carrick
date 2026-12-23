@@ -710,7 +710,7 @@ impl Default for InlineReadTlbStorage {
 /// drop. Unleased storage does not expose raw [`SoftTlbEntry`] translations,
 /// so even forgetting a lease cannot leak a host address through the storage:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0624
 /// #![forbid(unsafe_code)]
 /// use carrick_soft::InlineWriteTlbStorage;
 /// let storage = InlineWriteTlbStorage::new();
@@ -1820,10 +1820,7 @@ mod layout_pin_tests {
             None
         );
         assert_eq!(
-            plane.install_page_4k(
-                GuestVa::new(0x1000),
-                HostVa::from_ptr(core::ptr::null::<u8>())
-            ),
+            plane.install_page_4k(GuestVa::new(0x1000), HostVa::new(0)),
             None
         );
         assert!(
@@ -1990,9 +1987,9 @@ mod layout_pin_tests {
         let mode = CpuAccessMode::ring3();
         let va_a = GuestVa::new(0x0000_0000_0040_1000);
         let va_b = GuestVa::new(0x0000_0000_0040_2000);
-        let h1 = HostVa::from_ptr(0x1000_0000usize as *const u8);
-        let h2 = HostVa::from_ptr(0x2000_0000usize as *const u8);
-        let h3 = HostVa::from_ptr(0x3000_0000usize as *const u8);
+        let h1 = HostVa::new(0x1000_0000);
+        let h2 = HostVa::new(0x2000_0000);
+        let h3 = HostVa::new(0x3000_0000);
 
         let r1 = SoftTlbRegimeKey {
             root_gpa: 0x1000,
@@ -2091,10 +2088,10 @@ mod layout_pin_tests {
             GuestVa::new(0x0000_0000_0013_0000),
         ];
         let stale_hosts = [
-            HostVa::from_ptr(0x1100_0000usize as *const u8),
-            HostVa::from_ptr(0x2200_0000usize as *const u8),
-            HostVa::from_ptr(0x3300_0000usize as *const u8),
-            HostVa::from_ptr(0x4400_0000usize as *const u8),
+            HostVa::new(0x1100_0000),
+            HostVa::new(0x2200_0000),
+            HostVa::new(0x3300_0000),
+            HostVa::new(0x4400_0000),
         ];
         let key_for = |pcid: u16| SoftTlbRegimeKey {
             root_gpa: (u64::from(pcid) + 1) * 0x1000,
@@ -2164,7 +2161,7 @@ mod layout_pin_tests {
         }
 
         // Post-wraparound fills under recycled tag 3 work normally.
-        let fresh_host = HostVa::from_ptr(0x9900_0000usize as *const u8);
+        let fresh_host = HostVa::new(0x9900_0000);
         let back63 = tlb.select_regime(key_for(63), true, false);
         assert!(back63.hit);
         assert_eq!(back63.tag, 3);

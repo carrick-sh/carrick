@@ -56,7 +56,7 @@ pub const CHAIN_QUANTUM: u64 = 256;
 /// a stale link (its slot evicted, cleared, or reused by another key) misses.
 /// Only a cache hands one out; there is no way to name a slot directly:
 ///
-/// ```compile_fail,E0423
+/// ```compile_fail,E0603
 /// let link = carrick_soft::block_cache::BlockLink(0);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,7 +482,7 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
 /// Only a table hands one out, so a slot always names a word of the table
 /// that produced it or misses its bounds check:
 ///
-/// ```compile_fail,E0423
+/// ```compile_fail,E0603
 /// let slot = carrick_soft::block_cache::ChainSlot(0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -774,7 +774,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 ///
 /// Wrong seal type on construction:
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0271
 /// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
 ///     TargetTable::new(&())
@@ -786,7 +786,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// ```compile_fail,E0277
 /// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// mod carrier {
-///     use super::*;
+///     use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 ///     pub enum Brand {}
 ///     pub struct Seal(());
 ///     // SAFETY: `Seal` is private to `carrier` and non-`Default`.
@@ -1200,7 +1200,7 @@ pub const MAX_TRACKED_EXEC_LARGE_PAGES: usize = 256;
 ///
 /// External code cannot forge a slot id:
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0423
 /// use carrick_soft::block_cache::RegimeSlotId;
 /// let _ = RegimeSlotId(0);
 /// ```
@@ -1220,7 +1220,7 @@ impl RegimeSlotId {
 ///
 /// External code cannot forge a generation:
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0423
 /// use core::num::NonZeroU64;
 /// use carrick_soft::block_cache::RegimeGeneration;
 /// let _ = RegimeGeneration(NonZeroU64::new(1).unwrap());

@@ -233,6 +233,7 @@ dependencies = [
  "carrick-soft",
  "carrick-wire",
  "iced-x86",
+ "libc",
 ]
 
 [[package]]

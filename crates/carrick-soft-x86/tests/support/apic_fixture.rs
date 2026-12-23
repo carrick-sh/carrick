@@ -293,7 +293,7 @@ pub(super) fn run_two_vcpu_fixture_on_softmachine() -> TwoVcpuFixtureOutcome {
         let cpuid = Box::new(
             GuestCpuidView::default()
                 .with_apic_id(apic_id)
-                .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+                .with_tsc_hz(1_000_000_000),
         );
         let mut machine = SoftMachine::new(mem, cpuid).expect("SoftMachine::new");
         machine.attach_apic_cluster(cluster);

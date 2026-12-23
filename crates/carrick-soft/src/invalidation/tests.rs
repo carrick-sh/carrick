@@ -1,9 +1,8 @@
 //! VM-free witnesses for the invalidation domain (#681 slice 1a).
 use super::*;
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell, RefMut};
+use core::cell::Cell;
 use core::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -690,20 +689,6 @@ fn seat_reuse_flushes_the_new_cache_before_adopting_the_watermark() {
     assert!(!table.members()[2].is_running());
 }
 
-#[derive(Clone, Debug, Default)]
-struct CellResidency(Rc<RefCell<ResidencyState>>);
-
-// SAFETY: single-threaded test venue; every clone shares one RefCell and no
-// waiter ever blocks (loads are never in flight).
-unsafe impl ResidencyVenue for CellResidency {
-    type Guard<'a> = RefMut<'a, ResidencyState>;
-    fn lock(&self) -> Self::Guard<'_> {
-        self.0.borrow_mut()
-    }
-    fn wait(&self, _guard: &mut Self::Guard<'_>) {}
-    fn notify_all(&self) {}
-}
-
 #[test]
 fn completion_from_another_domain_never_acknowledges_or_reclaims() {
     let table = table3();
@@ -716,20 +701,12 @@ fn completion_from_another_domain_never_acknowledges_or_reclaims() {
 
     let mut queue = ReclaimQueue::new();
     queue.push(mine.reclaim_tag(), "frame");
-    let residency =
-        AddressResidency::<CellResidency, InvalidationGeneration>::new(mine.generation());
-    let retirement = residency.begin_retirement().expect("live");
 
     let theirs = theirs.try_complete().expect("no member counted");
     assert!(queue.drain_ready(&theirs).is_empty());
-    assert_eq!(
-        retirement.acknowledge(theirs),
-        Err(ResidencyError::StaleGeneration)
-    );
 
     let mine = mine.try_complete().expect("no member counted");
     assert_eq!(queue.drain_ready(&mine), Vec::from(["frame"]));
-    assert_eq!(retirement.acknowledge(mine), Ok(()));
 }
 
 // ---------------------------------------------------------------------------

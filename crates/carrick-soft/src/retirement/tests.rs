@@ -8,10 +8,6 @@ use crate::invalidation::ResidencyMember;
 use crate::tlb::{SOFT_TLB_ENTRIES, SoftTlbEntry};
 use crate::walker::{ExtentEditError, ExtentRecord, ExtentTable, Reclaimed, Retirement};
 use alloc::vec::Vec;
-use carrick_conformance_contract::{
-    Completeness, ContractId, ContractObservation, ContractRegistry, ExecutionLayer,
-    SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
-};
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::mpsc;
 use std::sync::{Arc as StdArc, Mutex};
@@ -724,33 +720,6 @@ fn steady_state_block_entry(peers: usize) -> Work {
     }
 }
 
-const FIXTURE: &str = "carrick-softmmu::retirement::tests";
-
-fn observation(peers: u64, counted: u64, kicks: u64, steady: Work) -> ContractObservation {
-    let mut work = WorkSnapshot::new();
-    work.insert(WorkMetric::InvalidationMembersCounted, counted)
-        .unwrap();
-    work.insert(WorkMetric::InvalidationKicks, kicks).unwrap();
-    work.insert(
-        WorkMetric::InvalidationSteadyStateSharedWrites,
-        steady.rmws + steady.stores,
-    )
-    .unwrap();
-    ContractObservation {
-        contract_id: ContractId::new("softmmu.x86.physical-retirement").unwrap(),
-        layer: ExecutionLayer::VmFree,
-        implementation_revision: "softmmu-physical-retirement-2".into(),
-        fixture_identity: FIXTURE.into(),
-        scale: peers,
-        semantic_assertions: alloc::vec![SemanticAssertion::pass(
-            "every_seated_peer_owes_the_retirement_and_hits_stay_o1",
-        )],
-        work: Some(work),
-        timing: None,
-        completeness: Completeness::Complete,
-    }
-}
-
 /// One retirement over `peers` running peers plus as many parked ones.
 fn retirement_work(peers: usize) -> (u64, u64) {
     let mut table = table_with_extent();
@@ -809,29 +778,17 @@ fn retirement_work(peers: usize) -> (u64, u64) {
 
 #[test]
 fn retirement_is_linear_in_peers_and_block_entry_is_rmw_free() {
-    let scales: [(u64, Work); 3] = [
+    let scales: [(usize, Work); 3] = [
         (1, steady_state_block_entry(2)),
         (8, steady_state_block_entry(16)),
         (32, steady_state_block_entry(64)),
     ];
-    let mut observations = Vec::new();
     for (peers, steady) in scales {
         assert_eq!(steady.rmws, 0, "no shared RMW per block entry");
         assert_eq!(steady.stores, 0, "no shared store per block entry");
         // `peers` running plus `peers` parked members are seated.
-        let (counted, kicks) = retirement_work(peers as usize);
-        observations.push(observation(2 * peers, counted, kicks, steady));
+        assert_eq!(retirement_work(peers), (2 * peers as u64, peers as u64));
     }
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .unwrap();
-    let registry = ContractRegistry::load(repo_root).unwrap();
-    evaluate(
-        registry.require("softmmu.x86.physical-retirement").unwrap(),
-        &observations,
-    )
-    .expect("structural budgets hold");
 }
 
 #[test]

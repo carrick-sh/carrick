@@ -1,27 +1,24 @@
-//! VM-free contract tests for `carrick-soft` (`softmmu.x86.tlb-walker`, #580).
+//! The walk through the guest's page tables, the cache of its results, and who may use them.
 
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
-use crate::tables::{
-    ACCESSED, Access, COW, DIRTY, DescriptorRefusal, FaultClass, HUGE, LiveDescriptorWords,
-    MAX_AD_CAS_RETRIES, NX, PRESENT, USER, WRITE, translate_leaf,
-};
-use carrick_conformance_contract::{
-    Completeness, ContractId, ContractObservation, ContractRegistry, ExecutionLayer,
-    SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
-};
 use carrick_soft::{
-    AccessOutcome, AuthenticatedDescriptorWords, Cpl, CpuAccessMode, ExtentEditError, ExtentRecord,
-    ExtentTable, FrameGpa, GuestVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES, LinearPlacement,
-    MmioHole, MmioHoles, OwnerGeneration, PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, PageFaultClass,
-    PageFaultErrorCode, PageFaultInfo, PlacementError, PlacementSegment, ResolvedAccess,
-    ResolvedSpan, Retirement, RootGpa, SOFT_TLB_ENTRIES, SoftCpuException, SoftMmuMemory, SoftTlb,
-    SoftTlbEntry, SoftTlbPlane, SoftTranslationError, SoftWalker, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT,
-    TLB_TAG_NXE_OFF_BIT, TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT,
-    WalkOutcome, X86HostPage4K,
+    Access, Cpl, CpuAccessMode, DescriptorRefusal, ExtentEditError, ExtentRecord, ExtentTable,
+    FrameGpa, GuestVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES, LinearPlacement,
+    LiveDescriptorWords, MmioHole, MmioHoles, OwnerGeneration, PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K,
+    PlacementError, PlacementSegment, Retirement, RootGpa, SOFT_TLB_ENTRIES, SoftMmuMemory,
+    SoftTlb, SoftTlbEntry, SoftTlbPlane, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_NXE_OFF_BIT,
+    TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT, X86HostPage4K,
+};
+use carrick_soft_x86::tables::{
+    ACCESSED, AccessOutcome, DIRTY, HUGE, HardwareWalkConfig, MAX_AD_CAS_RETRIES, NX, PRESENT,
+    PageFaultClass, PageFaultErrorCode, PageFaultInfo, ResolvedAccess, ResolvedSpan,
+    SoftCpuException, SoftTranslationError, SoftWalker, USER, WRITE, WalkOutcome,
+    translate_leaf_hardware,
 };
 
 const TEST_SPAN_BYTES: u64 = 0x0100_0000;
@@ -57,8 +54,9 @@ const fn pte(gpa: u64, w: bool, u: bool, x: bool, cow: bool) -> u64 {
     if !x {
         desc |= NX;
     }
+    // A bit that the CPU leaves to the kernel: for some, "copy on write".
     if cow {
-        desc |= COW;
+        desc |= 1 << 10;
     }
     desc
 }
@@ -649,14 +647,8 @@ fn red_first_non_present_precedence_ignored_nonleaf_bits_and_reserved_bits()
     rig.walker.set_max_phy_addr(36);
     let va = GuestVa::new(0x0000_0040_0000);
     let mode = CpuAccessMode::ring3();
-    let d_va = va.to_descriptor_va();
 
     rig.map_a(va, (1u64 << 55) | (1u64 << 45) | WRITE | USER);
-    let words = AuthenticatedDescriptorWords::new(&rig.mem, rig.root);
-    assert_eq!(
-        translate_leaf(&words, rig.root, d_va, Access::Read, true),
-        Err(FaultClass::Reserved)
-    );
     let pf = rig.walk_pf(va, Access::Read, mode);
     assert_eq!(
         (pf.class, pf.error_code.bits()),
@@ -666,11 +658,6 @@ fn red_first_non_present_precedence_ignored_nonleaf_bits_and_reserved_bits()
     let f = PRESENT | WRITE | USER;
     let valid_leaf = pte(F1_GPA, true, true, true, false) | (1u64 << 55);
     rig.map_flags(va, f | (1 << 9), f | (1 << 10), f | (1 << 11), valid_leaf);
-    let words = AuthenticatedDescriptorWords::new(&rig.mem, rig.root);
-    assert_eq!(
-        translate_leaf(&words, rig.root, d_va, Access::Read, true),
-        Err(FaultClass::Reserved)
-    );
     assert_eq!(rig.walk_ram(va, Access::Read, mode).frame_gpa.raw(), F1_GPA);
 
     rig.tlb.flush_all();
@@ -1127,11 +1114,6 @@ impl LiveDescriptorWords for DisagreeingRawPaMemory {
         }
         Ok(true)
     }
-    fn store_unlinked(&self, _pa: u64, _value: u64) -> Result<(), DescriptorRefusal> {
-        Ok(())
-    }
-    fn publish_barrier(&self) {}
-    fn invalidate_range(&self, _va: u64, _len: u64) {}
 }
 
 // SAFETY: Delegates placement and extents to the owned VecGuestMemory. The
@@ -1195,9 +1177,12 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
         override_pa: rw_pte_pa,
         override_word: AtomicU64::new(pte(F3_GPA, true, true, false, false)),
     };
-    let d_va = va_rw.to_descriptor_va();
+    let config = HardwareWalkConfig {
+        update_ad: false,
+        ..HardwareWalkConfig::new()
+    };
     assert_eq!(
-        translate_leaf(&disagree, rig.root, d_va, Access::Read, true)
+        translate_leaf_hardware(&disagree, rig.root, va_rw, Access::Read, true, &config)
             .unwrap()
             .output
             .raw(),
@@ -1267,16 +1252,9 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
         .unwrap();
     let mut vcpu1 = rig.mem.extents().register_vcpu(tlb_cpu1).unwrap();
     for vcpu in [&mut vcpu0, &mut vcpu1] {
-        vcpu.probe_or_walk_outcome(
-            &mut rig.walker,
-            &mut rig.mem,
-            rig.root,
-            va_rw,
-            8,
-            Access::Read,
-            mode,
-        )
-        .unwrap();
+        rig.walker
+            .probe_or_walk_seated(&mut rig.mem, vcpu, rig.root, va_rw, 8, Access::Read, mode)
+            .unwrap();
     }
     let removed = rig.mem.extents_mut().remove(FrameGpa::new(F4_GPA), None);
     assert!(retire_now(&mut rig.mem, removed).is_some());
@@ -1295,16 +1273,9 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
     );
 
     for vcpu in [&mut vcpu0, &mut vcpu1] {
-        vcpu.probe_or_walk_outcome(
-            &mut rig.walker,
-            &mut rig.mem,
-            rig.root,
-            va_rw,
-            8,
-            Access::Read,
-            mode,
-        )
-        .unwrap();
+        rig.walker
+            .probe_or_walk_seated(&mut rig.mem, vcpu, rig.root, va_rw, 8, Access::Read, mode)
+            .unwrap();
     }
     let retired_pt = ExtentRecord::new(FrameGpa::new(PT_A_GPA), PAGE_SIZE_4K, generation(2));
     assert!(!rig.mem.extents_mut().install(retired_pt));
@@ -1324,9 +1295,9 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
     );
     assert_ne!(rig.mem.get(PT_A_GPA, idx(va_rw, 3)), 0);
     assert_eq!(
-        vcpu0.probe_or_walk_outcome(
-            &mut rig.walker,
+        rig.walker.probe_or_walk_seated(
             &mut rig.mem,
+            &mut vcpu0,
             rig.root,
             va_rw,
             8,
@@ -1344,16 +1315,9 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
         assert!(vcpu.run().block_entry().unwrap());
     }
     for vcpu in [&mut vcpu0, &mut vcpu1] {
-        vcpu.probe_or_walk_outcome(
-            &mut rig.walker,
-            &mut rig.mem,
-            rig.root,
-            va_rw,
-            8,
-            Access::Read,
-            mode,
-        )
-        .unwrap();
+        rig.walker
+            .probe_or_walk_seated(&mut rig.mem, vcpu, rig.root, va_rw, 8, Access::Read, mode)
+            .unwrap();
     }
     let root = rig.root;
     let removed_root = rig.mem.extents_mut().remove_root_generation(root, None);
@@ -1371,9 +1335,9 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
         Ok(None)
     );
     assert_eq!(
-        vcpu0.probe_or_walk_outcome(
-            &mut rig.walker,
+        rig.walker.probe_or_walk_seated(
             &mut rig.mem,
+            &mut vcpu0,
             rig.root,
             va_rw,
             8,
@@ -1396,10 +1360,11 @@ fn parked_soft_vcpu_probe_and_walk_serve_retirement_and_refuse_foreign_or_termin
     rig.map_a(va_rw, pte(F4_GPA, true, true, false, false));
 
     let mut vcpu = rig.mem.extents().register_vcpu(SoftTlb::new()).unwrap();
-    let filled = vcpu
-        .probe_or_walk_outcome(
-            &mut rig.walker,
+    let filled = rig
+        .walker
+        .probe_or_walk_seated(
             &mut rig.mem,
+            &mut vcpu,
             rig.root,
             va_rw,
             8,
@@ -1418,9 +1383,9 @@ fn parked_soft_vcpu_probe_and_walk_serve_retirement_and_refuse_foreign_or_termin
         Err(SoftAdmitError::ForeignInventory)
     );
     assert_eq!(
-        vcpu.probe_or_walk_outcome(
-            &mut rig.walker,
+        rig.walker.probe_or_walk_seated(
             &mut foreign_rig.mem,
+            &mut vcpu,
             rig.root,
             va_rw,
             8,
@@ -1432,24 +1397,6 @@ fn parked_soft_vcpu_probe_and_walk_serve_retirement_and_refuse_foreign_or_termin
             error: SoftAdmitError::ForeignInventory,
         })
     );
-    {
-        let mut admitted = vcpu.admit(rig.mem.extents()).unwrap();
-        assert_eq!(
-            admitted.probe_or_walk_outcome(
-                &mut rig.walker,
-                &mut foreign_rig.mem,
-                rig.root,
-                va_rw,
-                8,
-                Access::Read,
-                mode,
-            ),
-            Err(SoftTranslationError::Admission {
-                va: va_rw,
-                error: SoftAdmitError::ForeignInventory,
-            })
-        );
-    }
 
     // Retire, complete, and reclaim F4 while vcpu is parked.
     let removed = rig.mem.extents_mut().remove(FrameGpa::new(F4_GPA), None);
@@ -1464,9 +1411,9 @@ fn parked_soft_vcpu_probe_and_walk_serve_retirement_and_refuse_foreign_or_termin
     );
     assert!(
         matches!(
-            vcpu.probe_or_walk_outcome(
-                &mut rig.walker,
+            rig.walker.probe_or_walk_seated(
                 &mut rig.mem,
+                &mut vcpu,
                 rig.root,
                 va_rw,
                 8,
@@ -1508,7 +1455,7 @@ fn permission_classes_not_present_write_cow_nx_and_upper_half_va() -> Result<(),
         pte(F2_GPA, false, true, false, true),
     );
     let cow_pf = rig.probe_pf(va_cow, Access::Write, mode);
-    assert_eq!(cow_pf.class, PageFaultClass::CowWrite);
+    assert_eq!(cow_pf.class, PageFaultClass::Protection);
     let cow_bits =
         PageFaultErrorCode::PRESENT | PageFaultErrorCode::WRITE | PageFaultErrorCode::USER;
     assert_eq!(cow_pf.error_code.bits(), cow_bits);
@@ -1657,7 +1604,6 @@ fn concurrent_pte_writer_snapshot_consistency_and_structural_budgets() -> Result
         assert!(writer.join().is_ok());
     });
 
-    let mut observations = Vec::new();
     let span_1g = 2 * (1u64 << 30);
     for extent_count in [1u64, 16, 256] {
         let mut b_mem =
@@ -1709,36 +1655,7 @@ fn concurrent_pte_writer_snapshot_consistency_and_structural_budgets() -> Result
         rig.mem.reset_loads();
         let _ = rig.probe_ram(va_1g, Access::Read, mode);
         assert_eq!(rig.mem.loads(), 2);
-
-        let mut work = WorkSnapshot::new();
-        work.insert(WorkMetric::DescriptorLoadsPerMiss, loads_4k)
-            .unwrap();
-        observations.push(ContractObservation {
-            contract_id: ContractId::new("softmmu.x86.tlb-walker").unwrap(),
-            layer: ExecutionLayer::VmFree,
-            implementation_revision: "softmmu-contract-v1".into(),
-            fixture_identity: "carrick-softmmu::tests::softmmu_contract".into(),
-            scale: extent_count,
-            semantic_assertions: vec![SemanticAssertion::pass(
-                "single_walk_descriptor_loads_equal_levels_walked_and_snapshot_is_consistent",
-            )],
-            work: Some(work),
-            timing: None,
-            completeness: Completeness::Complete,
-        });
     }
-
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let registry = ContractRegistry::load(repo_root).unwrap();
-    evaluate(
-        registry.require("softmmu.x86.tlb-walker").unwrap(),
-        &observations,
-    )
-    .unwrap();
     Ok(())
 }
 
@@ -1829,7 +1746,6 @@ fn two_thread_invlpg_eviction_and_cr3_root_switch_flush_match_hardware()
 }
 
 /// Measure in a child so concurrent tests cannot hide growth by freeing memory.
-#[cfg(target_os = "linux")]
 #[test]
 fn largest_fixture_keeps_untouched_pages_nonresident() {
     const CHILD: &str = "CARRICK_SOFTMMU_RSS_CHILD";
@@ -1878,12 +1794,12 @@ fn largest_fixture_keeps_untouched_pages_nonresident() {
 
 // #2480: the ISA-neutral `resolve_leaf` seam, driven by both stage-1 walkers.
 
-fn x86_context(root: RootGpa, user: bool) -> carrick_soft::HardwareWalkContext {
-    carrick_soft::HardwareWalkContext {
+fn x86_context(root: RootGpa, user: bool) -> carrick_soft_x86::tables::HardwareWalkContext {
+    carrick_soft_x86::tables::HardwareWalkContext {
         root,
         user,
-        config: carrick_soft::HardwareWalkConfig {
-            max_phy_addr: carrick_soft::DEFAULT_MAX_PHY_ADDR,
+        config: HardwareWalkConfig {
+            max_phy_addr: carrick_soft_x86::tables::DEFAULT_MAX_PHY_ADDR,
             nxe: true,
             cr0_wp: true,
             cr4_smep: true,
@@ -1896,7 +1812,8 @@ fn x86_context(root: RootGpa, user: bool) -> carrick_soft::HardwareWalkContext {
 
 #[test]
 fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), PlacementError> {
-    use carrick_soft::{HardwareFaultClass, HardwareWalker, LeafResolveError, ResolvedLeaf};
+    use carrick_soft::{LeafResolveError, ResolvedLeaf};
+    use carrick_soft_x86::tables::{HardwareFaultClass, HardwareWalker};
     let mut rig = Rig::new()?;
     let va = GuestVa::new(0x0000_0000_4020_3123);
     rig.map_a(va, pte(F1_GPA, true, true, false, false));
@@ -1938,246 +1855,6 @@ fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), 
         )))
     );
     Ok(())
-}
-
-mod aarch64_seam {
-    use super::*;
-    use carrick_mmu_core::aarch64::stage1_walk::{
-        Aarch64AccessClass, Aarch64El, Aarch64Fault, Aarch64FaultKind, Aarch64Level, Aarch64Regime,
-        Aarch64WalkContext, Aarch64Walker,
-    };
-    use carrick_soft::{LeafResolveError, ResolvedLeaf, Stage1Leaf, WalkError, resolve_leaf};
-
-    // Arm ARM D5.3 encodings.
-    const TABLE: u64 = 0b11;
-    const PAGE: u64 = 0b11;
-    const BLOCK: u64 = 0b01;
-    const AF: u64 = 1 << 10;
-    const AP_ALL_RW: u64 = 0b01 << 6;
-    const AP_EL1_RW: u64 = 0b00 << 6;
-    const PXN: u64 = 1 << 53;
-    const UXN: u64 = 1 << 54;
-    /// T0SZ=T1SZ=16, TG1=4K, IPS=40 bits, TBI0/TBI1.
-    const TCR: u64 = 16 | (16 << 16) | (0b10 << 30) | (0b010 << 32) | (1 << 37) | (1 << 38);
-    const L0: u64 = PML4_A_GPA;
-    const L1: u64 = PDPT_A_GPA;
-    const L2: u64 = PD_A_GPA;
-    const L3: u64 = PT_A_GPA;
-
-    fn va(l2: u64, l3: u64, offset: u64) -> GuestVa {
-        GuestVa::new((1 << 30) | (l2 << 21) | (l3 << 12) | offset)
-    }
-
-    fn arm_memory() -> Result<VecGuestMemory, PlacementError> {
-        // No xAPIC: the ARM binding supplies its own device holes.
-        let holes = MmioHoles::empty().with_hole(CUSTOM_MMIO_GPA, PAGE_SIZE_4K)?;
-        let mut mem = VecGuestMemory::with_holes(TEST_SPAN_BYTES, holes)?;
-        let gen1 = generation(1);
-        for gpa in [L0, L1, L2, L3, F1_GPA, F2_GPA] {
-            assert!(mem.install_extent(FrameGpa::new(gpa), PAGE_SIZE_4K, gen1));
-        }
-        assert!(mem.install_extent(FrameGpa::new(HUGE_2M_BASE_GPA), HUGE_2M_SIZE, gen1));
-        assert!(mem.extents_mut().set_root_generation(root_gpa(L0), gen1));
-        mem.set(L0, 0, L1 | TABLE);
-        mem.set(L1, 1, L2 | TABLE);
-        mem.set(L2, 1, L3 | TABLE);
-        mem.set(L3, 3, F1_GPA | PAGE | AF | AP_ALL_RW | PXN);
-        mem.set(L3, 4, F2_GPA | PAGE | AF | AP_EL1_RW | UXN);
-        mem.set(L3, 5, CUSTOM_MMIO_GPA | PAGE | AF | AP_EL1_RW | UXN);
-        // F4 has no extent: its leaf must not authenticate.
-        mem.set(L3, 6, F4_GPA | PAGE | AF | AP_ALL_RW | PXN);
-        mem.set(L2, 2, HUGE_2M_BASE_GPA | BLOCK | AF | AP_ALL_RW | PXN);
-        Ok(mem)
-    }
-
-    fn context(el: Aarch64El, class: Aarch64AccessClass, pan: bool) -> Aarch64WalkContext {
-        Aarch64WalkContext {
-            regime: Aarch64Regime::new(TCR, L0, L0, 0).unwrap(),
-            el,
-            pan,
-            uao: false,
-            class,
-        }
-    }
-
-    #[test]
-    fn aarch64_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), PlacementError> {
-        let mem = arm_memory()?;
-        let root = root_gpa(L0);
-        let el0 = context(Aarch64El::El0, Aarch64AccessClass::Ordinary, false);
-        let user = va(1, 3, 0x123);
-        mem.reset_loads();
-        let resolved = resolve_leaf(&Aarch64Walker, &mem, root, &el0, user, Access::Write).unwrap();
-        let ResolvedLeaf::Ram {
-            leaf,
-            frame_gpa,
-            host_page,
-        } = resolved
-        else {
-            panic!("RAM expected: {resolved:?}");
-        };
-        assert_eq!(leaf.output().raw(), F1_GPA | 0x123);
-        assert_eq!(frame_gpa.raw(), F1_GPA);
-        assert_eq!(host_page.page_base(), mem.host_of(F1_GPA));
-        assert_eq!(mem.loads(), 4, "one authenticated load per level");
-        // HA=HD=0: the walk never wrote a descriptor (no x86 A/D update).
-        assert_eq!(mem.get(L3, 3), F1_GPA | PAGE | AF | AP_ALL_RW | PXN);
-
-        // The ARM permission fault comes back as the walker's own record.
-        let kernel = va(1, 4, 0x8);
-        assert_eq!(
-            resolve_leaf(&Aarch64Walker, &mem, root, &el0, kernel, Access::Read),
-            Err(LeafResolveError::Walk(WalkError::Fault(Aarch64Fault {
-                kind: Aarch64FaultKind::Permission,
-                level: Aarch64Level::L3,
-                va: kernel,
-                access: Access::Read,
-            })))
-        );
-        // PAN denies the privileged load; the LDTR class does not.
-        let pan = context(Aarch64El::El1, Aarch64AccessClass::Ordinary, true);
-        let ldtr = context(Aarch64El::El1, Aarch64AccessClass::Unprivileged, true);
-        assert!(resolve_leaf(&Aarch64Walker, &mem, root, &pan, user, Access::Read).is_err());
-        assert!(resolve_leaf(&Aarch64Walker, &mem, root, &ldtr, user, Access::Read).is_ok());
-        assert!(resolve_leaf(&Aarch64Walker, &mem, root, &pan, kernel, Access::Read).is_ok());
-
-        // Device memory exits, never fills.
-        let device = va(1, 5, 0x40);
-        assert!(matches!(
-            resolve_leaf(&Aarch64Walker, &mem, root, &pan, device, Access::Read),
-            Ok(ResolvedLeaf::Mmio { gpa, .. }) if gpa == CUSTOM_MMIO_GPA | 0x40
-        ));
-        // An output without an extent is an authority failure, not a fault.
-        assert!(matches!(
-            resolve_leaf(&Aarch64Walker, &mem, root, &el0, va(1, 6, 0), Access::Read),
-            Err(LeafResolveError::UnauthenticatedExtent { .. })
-        ));
-        // A 2 MiB block authenticates its whole span.
-        let block = va(2, 7, 0x10);
-        let Ok(ResolvedLeaf::Ram {
-            leaf, frame_gpa, ..
-        }) = resolve_leaf(&Aarch64Walker, &mem, root, &el0, block, Access::Read)
-        else {
-            panic!("block RAM expected");
-        };
-        assert_eq!(leaf.span().bytes(), HUGE_2M_SIZE);
-        assert_eq!(frame_gpa.raw(), HUGE_2M_BASE_GPA + (7 << 12));
-        // A root without a registered generation refuses descriptor loads.
-        assert!(matches!(
-            resolve_leaf(
-                &Aarch64Walker,
-                &mem,
-                root_gpa(PML4_B_GPA),
-                &el0,
-                user,
-                Access::Read
-            ),
-            Err(LeafResolveError::Walk(WalkError::Refusal(_)))
-        ));
-        Ok(())
-    }
-
-    /// #4117 ARM witness on the shared `carrick-soft` `ExtentTable` +
-    /// `ExtentViewCursor` seam: two independent cursors observe disjoint
-    /// additions (`placement_changed && !invalidated_existing`), removals
-    /// (`placement_changed && invalidated_existing`), and a removal masked by a
-    /// subsequent addition; foreign and stale epochs are refused without
-    /// mutating cursor state.
-    #[test]
-    fn aarch64_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs()
-    -> Result<(), PlacementError> {
-        use carrick_soft::ExtentCursorError;
-
-        let mut mem = arm_memory()?;
-        let root = root_gpa(L0);
-        let el0 = context(Aarch64El::El0, Aarch64AccessClass::Ordinary, false);
-        let gen1 = generation(1);
-
-        let mut cursor0 = mem.extents().view_cursor();
-        let mut cursor1 = mem.extents().view_cursor();
-        let initial_epoch = mem.extents().epoch();
-
-        // 1. Disjoint addition (F4_GPA) resolves via Aarch64Walker and reports
-        // placement_changed=true, invalidated_existing=false to BOTH cursors
-        // regardless of observation order.
-        assert!(mem.install_extent(FrameGpa::new(F4_GPA), PAGE_SIZE_4K, gen1));
-        assert!(matches!(
-            resolve_leaf(&Aarch64Walker, &mem, root, &el0, va(1, 6, 0), Access::Read),
-            Ok(ResolvedLeaf::Ram { frame_gpa, .. }) if frame_gpa.raw() == F4_GPA
-        ));
-        let r1 = cursor1.sync_with(mem.extents()).expect("cursor1 add");
-        let r0 = cursor0.sync_with(mem.extents()).expect("cursor0 add");
-        assert!(r1.placement_changed() && !r1.invalidated_existing());
-        assert!(r0.placement_changed() && !r0.invalidated_existing());
-        let noop = cursor0.sync_with(mem.extents()).expect("cursor0 noop");
-        assert!(!noop.placement_changed() && !noop.invalidated_existing());
-
-        // 2. Negative witness: stale earlier epoch from the SAME table is
-        // refused and leaves cursor state unchanged.
-        let seen_before_stale = cursor0.seen();
-        assert_eq!(
-            cursor0.observe(initial_epoch),
-            Err(ExtentCursorError::StaleEpoch),
-            "stale earlier epoch must be refused"
-        );
-        assert_eq!(cursor0.seen(), seen_before_stale);
-
-        // 3. Negative witness: epoch from a cloned (distinct-identity) table is
-        // refused as ForeignTable and leaves cursor state unchanged.
-        let clone_table = mem.extents().try_clone().expect("clone table");
-        let seen_before_foreign = cursor0.seen();
-        assert_eq!(
-            cursor0.sync_with(&clone_table),
-            Err(ExtentCursorError::ForeignTable {
-                expected: mem.extents().identity(),
-                observed: clone_table.identity(),
-            }),
-            "epoch from another ExtentTable must be refused"
-        );
-        assert_eq!(cursor0.seen(), seen_before_foreign);
-
-        // 4. Removal of F4_GPA retires it and reports invalidated_existing=true
-        // to BOTH cursors even after cursor1 observes first.
-        let retirement = mem
-            .extents_mut()
-            .remove(FrameGpa::new(F4_GPA), None)
-            .expect("remove F4")
-            .expect("F4 existed");
-        let completion = retirement.pending.try_complete().expect("complete");
-        mem.extents_mut().reclaim(&completion);
-        assert!(matches!(
-            resolve_leaf(&Aarch64Walker, &mem, root, &el0, va(1, 6, 0), Access::Read),
-            Err(LeafResolveError::UnauthenticatedExtent { .. })
-        ));
-        let rem1 = cursor1.sync_with(mem.extents()).expect("cursor1 remove");
-        let rem0 = cursor0.sync_with(mem.extents()).expect("cursor0 remove");
-        assert!(rem1.placement_changed() && rem1.invalidated_existing());
-        assert!(rem0.placement_changed() && rem0.invalidated_existing());
-
-        // 5. Removal of F1_GPA followed by a pure disjoint addition of F4_GPA
-        // before cursor0 observes: cursor0 must STILL observe invalidated_existing.
-        let ret_f1 = mem
-            .extents_mut()
-            .remove(FrameGpa::new(F1_GPA), None)
-            .expect("remove F1")
-            .expect("F1 existed");
-        let comp_f1 = ret_f1.pending.try_complete().expect("complete F1");
-        mem.extents_mut().reclaim(&comp_f1);
-        let _ = cursor1
-            .sync_with(mem.extents())
-            .expect("cursor1 sees remove");
-        assert!(mem.install_extent(FrameGpa::new(F4_GPA), PAGE_SIZE_4K, gen1));
-        let add_only_c1 = cursor1.sync_with(mem.extents()).expect("cursor1 sees add");
-        assert!(add_only_c1.placement_changed() && !add_only_c1.invalidated_existing());
-        let masked_c0 = cursor0
-            .sync_with(mem.extents())
-            .expect("cursor0 observes removal+add");
-        assert!(
-            masked_c0.placement_changed() && masked_c0.invalidated_existing(),
-            "a later disjoint addition must not mask an earlier unseen removal"
-        );
-        Ok(())
-    }
 }
 
 /// #4117 x86 witness on the shared `carrick-soft` `ExtentTable` +

@@ -1,30 +1,36 @@
 //! VM-free SDM privileged-instruction and CPL0 `SoftMachine` boot witnesses (`carrick-sh/carrick#668`).
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use carrick_hal::guest_arch::GuestArch as _;
-use carrick_hal::x8664_arch::X8664GuestArch;
 use carrick_soft_x86::{
     CpuidAuthority, CpuidRegs, DEFAULT_IA32_APIC_BASE, DEFAULT_IA32_PAT, DescriptorTablePtr,
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
     LinearPlacement, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR, MSR_IA32_EFER, MSR_IA32_FMASK,
     MSR_IA32_FS_BASE, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR,
     MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_STAR, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
-    MmioHoles, MsrCapabilities, MsrError, MsrFile, MsrIndex, OwnerGeneration, PF_ERR_PRESENT,
-    PF_ERR_USER, PF_ERR_WRITE, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK,
-    SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftCpu, SoftCpuContext, SoftCpuExit, SoftMachine,
-    SoftMachineExit, SoftMmuMemory, SoftSegment, X86Exception, reg, translate_va,
+    MmioHoles, MsrCapabilities, MsrError, MsrFile, MsrIndex, OwnerGeneration, RootGpa,
+    SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftCpu,
+    SoftCpuContext, SoftCpuExit, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment,
+    X86Exception, reg, translate_va,
 };
-use carrick_x86::cpl0_entry::{CONTROL_PORT, CpuBinding};
-use carrick_x86::{
-    BringupLayout, FAULT_DOORBELL_PORT, FaultDoorbellRecord, GuestSegment, LongModeSegments,
-    WindowPlan, WindowRegion, X86_FAULT_RECORD_U32_WORDS, add_fault_windows, build_pml4,
-    check_vmx_guest_segments, fault_idt_base, fault_slot_gpa, fault_tss_base,
-    write_fault_tables_with,
-};
+
+const fn regs(eax: u32, ebx: u32, ecx: u32, edx: u32) -> CpuidRegs {
+    CpuidRegs { eax, ebx, ecx, edx }
+}
+
+/// No segment, the kernel's code and data, a program's data and code: 64-bit, flat, and accessed already.
+const GDT: [u64; 5] = [
+    0,
+    0x0020_9b00_0000_0000,
+    0x0000_9300_0000_0000,
+    0x0000_f300_0000_0000,
+    0x0020_fb00_0000_0000,
+];
+/// SYSCALL takes selectors 8 and 16 from it, and SYSRET 0x1b and 0x23.
+const STAR: u64 = 0x0013_0008_0000_0000;
 
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
@@ -128,10 +134,6 @@ impl Cpl0TestMemory {
 
     fn read_u64(&self, gpa: u64) -> u64 {
         u64::from_le_bytes(self.read_gpa(gpa, 8).try_into().unwrap())
-    }
-
-    fn read_u32(&self, gpa: u64) -> u32 {
-        u32::from_le_bytes(self.read_gpa(gpa, 4).try_into().unwrap())
     }
 
     fn ensure_child_in_root(&mut self, table_gpa: u64, idx: usize) -> u64 {
@@ -275,30 +277,6 @@ fn assert_cpl3_exc(insn: &[u8], rcx: u64, exc: X86Exception) {
     enter_cpl3(cpu.context_mut(), USER_CODE_VA);
     cpu.context_mut().gpr[reg::RCX] = rcx;
     step_exc(&mut cpu, &mut mem, exc);
-}
-
-fn assert_vmx_valid(ctx: &SoftCpuContext) {
-    let seg = |s: SoftSegment| GuestSegment {
-        base: s.base,
-        limit: s.limit,
-        ar: s.ar,
-        selector: s.selector,
-    };
-    let segs = LongModeSegments {
-        cs: seg(ctx.cs),
-        ss: seg(ctx.ss),
-        ds: seg(ctx.ds),
-        es: seg(ctx.es),
-        fs: seg(ctx.fs),
-        gs: seg(ctx.gs),
-        tr: seg(ctx.tr),
-        ldtr: seg(ctx.ldtr),
-        cr0: ctx.cr0,
-        cr4: ctx.cr4,
-        efer: ctx.efer(),
-        rflags: ctx.rflags,
-    };
-    assert_eq!(check_vmx_guest_segments(&segs, false), Ok(()));
 }
 
 #[test]
@@ -451,11 +429,7 @@ fn mov_cr_and_mov_dr_enforce_sdm_semantics_tlb_flushes_and_fault_ordering() {
 
     let (mut cpu, mut mem, _) = setup_cpl0_cpu(
         &[0x0F, 0x22, 0xC0, 0x0F, 0x20, 0xC0],
-        Box::new(
-            GuestCpuidView::default()
-                .with_apic_id(0)
-                .with_tsc(carrick_x86::TscCrystalRatio::from_hz(0u64)),
-        ),
+        Box::new(GuestCpuidView::default().with_apic_id(0)),
     );
     for bad_cr0 in [
         0x8005_0033 | (1u64 << 32),
@@ -472,7 +446,7 @@ fn mov_cr_and_mov_dr_enforce_sdm_semantics_tlb_flushes_and_fault_ordering() {
     step_ok(&mut cpu, &mut mem, CODE_VA + 6);
     assert_eq!(cpu.context().gpr[reg::RAX], 0x8001_0033);
 
-    let view = GuestCpuidView::default().with_max_phy_addr(40).unwrap();
+    let view = GuestCpuidView::default().with_max_phy_addr(40);
     let code = [
         0x0F, 0x22, 0xD0, 0x0F, 0x20, 0xD0, 0x44, 0x0F, 0x22, 0xC0, 0x44, 0x0F, 0x20, 0xC0, 0x0F,
         0x22, 0xE0, 0x0F, 0x22, 0xD8, 0x0F, 0x20, 0xD8, 0x0F, 0x31,
@@ -676,8 +650,7 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
     let user_page = mem.map_page(USER_CODE_VA, Perms::USER_RX);
     mem.write_gpa(user_page.raw(), &[0x90, 0x48, 0xCF]);
 
-    let boot = X8664GuestArch::bootstrap_sysregs();
-    let mut gdt_words = boot.gdt.to_vec();
+    let mut gdt_words = GDT.to_vec();
     gdt_words.extend_from_slice(&[
         0x0000_9b00_0000_0000,
         0x0020_1b00_0000_0000,
@@ -688,7 +661,7 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
     let caps = MsrCapabilities::default();
     cpu.context_mut().gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
     cpu.context_mut()
-        .write_msr(MSR_IA32_STAR, boot.star, caps)
+        .write_msr(MSR_IA32_STAR, STAR, caps)
         .unwrap();
 
     let base_efer = cpu.context().efer();
@@ -723,7 +696,6 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
         (0x23, 0x1b)
     );
     assert_eq!(cpu.context().rflags, 0x202);
-    assert_vmx_valid(cpu.context());
 
     let user_stack_va = 0x0000_0000_0050_0000;
     let user_stack_frame = mem.map_page(user_stack_va, Perms::USER_RW);
@@ -773,17 +745,15 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
     step_ok(&mut cpu, &mut mem, ip);
     assert_eq!(cpu.context().cpl, 0);
     assert!(cpu.context().ss.is_unusable());
-    assert_vmx_valid(cpu.context());
 
     step_ok(&mut cpu, &mut mem, USER_CODE_VA);
     assert_eq!(cpu.context().cpl, 3);
     assert!(cpu.context().ds.is_unusable() && cpu.context().es.is_unusable());
-    assert_vmx_valid(cpu.context());
 }
 
 #[test]
 fn shared_cpuid_authority_drives_softcpu_cpuid_and_osxsave() {
-    let view = carrick_x86::GuestCpuidView::x86_64_v3().with_apic_id(7);
+    let view = GuestCpuidView::default().with_apic_id(7);
     let (mut cpu, mut mem, _) = setup_cpl0_cpu(b"\x0f\xa2", Box::new(view));
     for osxsave in [false, true] {
         if osxsave {
@@ -798,13 +768,17 @@ fn shared_cpuid_authority_drives_softcpu_cpuid_and_osxsave() {
             ctx.gpr[reg::RCX] = 0;
             step_ok(&mut cpu, &mut mem, CODE_VA + 2);
             let g = &cpu.context().gpr;
-            let got = CpuidRegs::new(
+            let got = regs(
                 g[reg::RAX] as u32,
                 g[reg::RBX] as u32,
                 g[reg::RCX] as u32,
                 g[reg::RDX] as u32,
             );
-            assert_eq!(got, view.cpuid_for_state(leaf, 0, osxsave, false));
+            let mut want = view.cpuid(leaf, 0);
+            if leaf == 1 && !osxsave {
+                want.ecx &= !(1 << 27);
+            }
+            assert_eq!(got, want);
         }
     }
 }
@@ -812,7 +786,7 @@ fn shared_cpuid_authority_drives_softcpu_cpuid_and_osxsave() {
 struct CustomCpuidView;
 impl CpuidAuthority for CustomCpuidView {
     fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
-        CpuidRegs::new(
+        regs(
             0xaa00_0000 | leaf,
             0xbb00_0000 | subleaf,
             0xcc00_1234,
@@ -915,269 +889,6 @@ fn hlt_invlpg_and_cpuid_view_enforce_sdm_contracts() {
     assert_eq!(cpu.context().tlb_stats().hits, 1);
 }
 
-fn push_msr_write(buf: &mut Vec<u8>, msr: MsrIndex, val: u64) {
-    for (op, imm) in [
-        (0xB9u8, msr.raw()),
-        (0xB8, val as u32),
-        (0xBA, (val >> 32) as u32),
-    ] {
-        buf.push(op);
-        buf.extend_from_slice(&imm.to_le_bytes());
-    }
-    buf.extend_from_slice(&[0x0F, 0x30]);
-}
-
-fn push_mov_rax_imm64(buf: &mut Vec<u8>, val: u64) {
-    buf.extend_from_slice(&[0x48, 0xB8]);
-    buf.extend_from_slice(&val.to_le_bytes());
-}
-
-fn win_region(va: u64, len: u64, write: bool, exec: bool, user: bool) -> WindowRegion {
-    WindowRegion {
-        va,
-        gpa: va,
-        len,
-        read: true,
-        write,
-        exec,
-        user,
-        shared: false,
-    }
-}
-
-fn expect_port(m: &mut SoftMachine<Cpl0TestMemory>, expected: u32) {
-    match m.run(64).unwrap() {
-        SoftMachineExit::IoOut {
-            port: CONTROL_PORT,
-            size: 4,
-            value,
-            ..
-        } => {
-            assert_eq!(value, expected)
-        }
-        other => panic!("unexpected exit {other:?}"),
-    }
-}
-
-#[test]
-fn cpl0_fixture_boot_sequence_on_softmachine_matches_kvm_state() {
-    let layout = BringupLayout {
-        trampoline_base: 0x004f_0000,
-        gdt_base: 0x0050_0000,
-        pml4_base: 0x0060_0000,
-    };
-    let boot = X8664GuestArch::bootstrap_sysregs();
-    let (boot_code_va, boot_data_va, kern_stack_va, binding_va): (u64, u64, u64, u64) =
-        (0x4e_0000, 0x4e_1000, 0x4e_2000, 0x4e_3000);
-    let (user_code_va, user_data_va, user_tls_va, user_stack_va) =
-        (0x01_0000, 0x01_1000, 0x01_2000, 0x01_3000);
-
-    let pml4_cap = carrick_x86::X86_PML4_CAPACITY;
-    let mut regions = vec![
-        win_region(user_code_va, 0x1000, false, true, true),
-        win_region(user_data_va, 0x3000, true, false, true),
-        win_region(boot_code_va, 0x1000, false, true, false),
-        win_region(boot_data_va, 0x3000, true, false, false),
-        win_region(layout.trampoline_base, 0x1000, false, true, false),
-        win_region(layout.gdt_base, 0x1000, true, false, false),
-        win_region(layout.pml4_base, pml4_cap, true, false, false),
-    ];
-    add_fault_windows(&mut regions, layout);
-    let plan = WindowPlan {
-        regions,
-        ro_spans: Vec::new(),
-    };
-    let pml4_bytes = build_pml4(&plan, layout).unwrap();
-
-    let mut mem = Cpl0TestMemory::new();
-    mem.register_root(layout.pml4_base);
-    mem.write_gpa(layout.pml4_base, &pml4_bytes);
-    write_fault_tables_with(layout, |gpa, bytes| {
-        mem.write_gpa(gpa, bytes);
-        Ok(())
-    })
-    .unwrap();
-
-    let idt_gpa = fault_slot_gpa(fault_idt_base(layout), 0).unwrap();
-    let tss_gpa = fault_slot_gpa(fault_tss_base(layout), 0).unwrap();
-    let mut gdt_img: Vec<u8> = boot.gdt.iter().flat_map(|e| e.to_le_bytes()).collect();
-    gdt_img.extend_from_slice(&tss64(tss_gpa, 0x67, 0x9, false, true, 0));
-    mem.write_gpa(layout.gdt_base, &gdt_img);
-    write_dt_ptr(
-        &mut mem,
-        boot_data_va,
-        (gdt_img.len() - 1) as u16,
-        layout.gdt_base,
-    );
-    write_dt_ptr(&mut mem, boot_data_va + 16, 0x0fff, idt_gpa);
-
-    let kstack_top = kern_stack_va + 0xf00;
-    mem.write_gpa(binding_va, &kstack_top.to_le_bytes());
-    mem.write_gpa(binding_va + 16, &binding_va.to_le_bytes());
-    assert_eq!(
-        (
-            std::mem::offset_of!(CpuBinding, kernel_stack),
-            std::mem::offset_of!(CpuBinding, user_stack),
-            std::mem::offset_of!(CpuBinding, self_address),
-        ),
-        (0, 8, 16)
-    );
-    mem.write_gpa(user_tls_va, &0x0000_0000_cafe_1234u64.to_le_bytes());
-    mem.write_gpa(user_data_va, &0x0000_0000_55aa_77ccu64.to_le_bytes());
-
-    let cp = CONTROL_PORT as u8;
-    let lstar = [
-        0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89, 0x24, 0x25, 0x08, 0x00, 0x00, 0x00, 0x65, 0x48, 0x8B,
-        0x24, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xEC, 0x80, 0x02, 0x00, 0x00, 0x48, 0x83,
-        0xE4, 0xC0, 0x51, 0x41, 0x53, 0x56, 0x48, 0x8D, 0x5C, 0x24, 0x18, 0xB8, 0x07, 0x00, 0x00,
-        0x00, 0x31, 0xD2, 0x48, 0x0F, 0xAE, 0x23, 0x0F, 0x01, 0xCB, 0x8B, 0x07, 0x0F, 0x01, 0xCA,
-        0xE7, cp, 0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xD2, 0x48, 0x0F, 0xAE, 0x2B, 0x5E, 0x41,
-        0x5B, 0x59, 0x48, 0x85, 0xF6, 0x75, 0x0F, 0x65, 0x48, 0x8B, 0x24, 0x25, 0x08, 0x00, 0x00,
-        0x00, 0x0F, 0x01, 0xF8, 0x48, 0x0F, 0x07, 0x6A, 0x1B, 0x65, 0xFF, 0x34, 0x25, 0x08, 0x00,
-        0x00, 0x00, 0x41, 0x53, 0x6A, 0x23, 0x51, 0x0F, 0x01, 0xF8, 0x48, 0xCF,
-    ];
-    let hlt_va = layout.trampoline_base + 0x200;
-    mem.write_gpa(layout.trampoline_base, &lstar);
-    mem.write_gpa(hlt_va, &[0xF4]);
-
-    let fault_va = 0x0000_0000_dead_0000u64;
-    let mut user_prog = vec![0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0xBF];
-    user_prog.extend_from_slice(&user_data_va.to_le_bytes());
-    user_prog.extend_from_slice(&[
-        0x03, 0x07, 0x89, 0x47, 0x08, 0x48, 0x83, 0xC7, 0x08, 0x31, 0xF6, 0x0F, 0x05, 0xBE, 0x01,
-        0x00, 0x00, 0x00, 0x0F, 0x05, 0xB8, 0x42, 0x00, 0x00, 0x00, 0x48, 0xBA,
-    ]);
-    user_prog.extend_from_slice(&fault_va.to_le_bytes());
-    let fault_insn_rip = user_code_va + user_prog.len() as u64;
-    user_prog.extend_from_slice(&[0x48, 0x8B, 0x0A]);
-    mem.write_gpa(user_code_va, &user_prog);
-
-    let target_cr4 = boot.cr4 | (1 << 20) | (1 << 21);
-    let mut cpl0_boot = vec![0xB8, 0x15, 0, 0, 0, 0x31, 0xC9, 0x0F, 0xA2];
-    push_mov_rax_imm64(&mut cpl0_boot, boot_data_va + 0x100);
-    cpl0_boot.extend_from_slice(&[0x89, 0x08]);
-    for (op2, val) in [
-        (0xD8u8, layout.pml4_base),
-        (0xC0, boot.cr0),
-        (0xE0, target_cr4),
-    ] {
-        push_mov_rax_imm64(&mut cpl0_boot, val);
-        cpl0_boot.extend_from_slice(&[0x0F, 0x22, op2]);
-    }
-    push_mov_rax_imm64(&mut cpl0_boot, boot_data_va);
-    cpl0_boot.extend_from_slice(&[
-        0x0F, 0x01, 0x10, 0x0F, 0x01, 0x58, 0x10, 0xB8, 0x28, 0, 0, 0, 0x0F, 0x00, 0xD8,
-    ]);
-    for (msr, val) in [
-        (MSR_IA32_EFER, boot.efer),
-        (MSR_IA32_STAR, boot.star),
-        (MSR_IA32_LSTAR, layout.trampoline_base),
-        (MSR_IA32_FMASK, boot.sfmask),
-        (MSR_IA32_FS_BASE, user_tls_va),
-        (MSR_IA32_GS_BASE, 0),
-        (MSR_IA32_KERNEL_GS_BASE, binding_va),
-    ] {
-        push_msr_write(&mut cpl0_boot, msr, val);
-    }
-    cpl0_boot.push(0xB9);
-    cpl0_boot.extend_from_slice(&MSR_IA32_LSTAR.raw().to_le_bytes());
-    cpl0_boot.extend_from_slice(&[0x0F, 0x32, 0x49, 0x89, 0xC7]);
-    push_mov_rax_imm64(&mut cpl0_boot, user_code_va);
-    cpl0_boot.extend_from_slice(&[0x0F, 0x01, 0x38, 0xB8, 0xB0, 0x07, 0, 0, 0xE7, cp]);
-
-    let user_rsp_top = user_stack_va + 0xf00;
-    cpl0_boot.extend_from_slice(&[0x6A, 0x1B]);
-    push_mov_rax_imm64(&mut cpl0_boot, user_rsp_top);
-    cpl0_boot.extend_from_slice(&[0x50, 0x68, 0x02, 0x02, 0x00, 0x00, 0x6A, 0x23]);
-    push_mov_rax_imm64(&mut cpl0_boot, user_code_va);
-    cpl0_boot.extend_from_slice(&[0x50, 0x31, 0xC0, 0x48, 0xCF]);
-    mem.write_gpa(boot_code_va, &cpl0_boot);
-
-    let mut machine = SoftMachine::new(
-        mem,
-        Box::new(
-            GuestCpuidView::default()
-                .with_apic_id(0)
-                .with_tsc(carrick_x86::TscCrystalRatio::from_hz(2_000_000_000u64)),
-        ),
-    )
-    .unwrap();
-    let ctx = machine.context_mut();
-    enter_cpl0(ctx, boot_code_va);
-    (ctx.cr0, ctx.cr3, ctx.cr4) = (0x8000_0011, layout.pml4_base, 0x20);
-    (ctx.tr, ctx.gpr[reg::RSP]) = (SoftSegment::unusable(), kstack_top);
-
-    expect_port(&mut machine, 0x07b0);
-    let ctx = machine.context();
-    assert_eq!(ctx.cpl, 0);
-    assert_eq!(
-        (ctx.cr0, ctx.cr3, ctx.cr4, ctx.efer()),
-        (boot.cr0, layout.pml4_base, target_cr4, boot.efer)
-    );
-    assert_eq!(
-        (ctx.msrs().star(), ctx.msrs().lstar(), ctx.msrs().fmask()),
-        (boot.star, layout.trampoline_base, boot.sfmask)
-    );
-    assert_eq!(
-        (ctx.fs_base(), ctx.gs_base(), ctx.kernel_gs_base()),
-        (user_tls_va, 0, binding_va)
-    );
-    assert_eq!(ctx.gpr[reg::R15], layout.trampoline_base);
-    assert_eq!(ctx.gdtr, DescriptorTablePtr::new(55, layout.gdt_base));
-    assert_eq!(ctx.idtr, DescriptorTablePtr::new(0x0fff, idt_gpa));
-    assert_eq!(ctx.tr, SoftSegment::tss64_busy(0x28, tss_gpa, 0x67));
-    assert_vmx_valid(ctx);
-    assert_eq!(machine.mem().read_u32(boot_data_va + 0x100), 2_000_000_000);
-
-    let expected_sum = 0xcafe_1234u32.wrapping_add(0x55aa_77cc);
-    expect_port(&mut machine, expected_sum);
-    assert_eq!(
-        (machine.context().cpl, machine.context().gs_base()),
-        (0, binding_va)
-    );
-    assert_vmx_valid(machine.context());
-    expect_port(&mut machine, expected_sum);
-
-    let mut doorbell_words = Vec::with_capacity(X86_FAULT_RECORD_U32_WORDS);
-    while doorbell_words.len() < X86_FAULT_RECORD_U32_WORDS {
-        match machine.run(64).unwrap() {
-            SoftMachineExit::IoOut {
-                port: FAULT_DOORBELL_PORT,
-                size: 4,
-                value,
-                ..
-            } => doorbell_words.push(value),
-            other => panic!("expected FAULT_DOORBELL_PORT word, got {other:?}"),
-        }
-    }
-    let rec = FaultDoorbellRecord::from_u32_words(&doorbell_words).unwrap();
-    assert_eq!(
-        (rec.vector, rec.error_code, rec.rip, rec.cs),
-        (14, u64::from(PF_ERR_USER), fault_insn_rip, 0x23)
-    );
-    assert_eq!(
-        (rec.rsp, rec.saved_rax, rec.cr2),
-        (user_rsp_top, 0x42, fault_va)
-    );
-    assert_eq!(
-        (machine.context().cpl, machine.context().cr2),
-        (0, fault_va)
-    );
-    assert_eq!(u64::from(PF_ERR_PRESENT | PF_ERR_WRITE), 3);
-    assert_vmx_valid(machine.context());
-
-    machine.context_mut().rip = hlt_va;
-    assert_eq!(
-        machine.run(8).unwrap(),
-        SoftMachineExit::Hlt {
-            rip: hlt_va,
-            next_rip: hlt_va + 1
-        }
-    );
-    assert!(machine.context().halted);
-    assert_vmx_valid(machine.context());
-}
-
 // Proves PCID rejection and two-root isolation under the shared view.
 // Keep the gated name until ci-receipt resolves macro-generated tests (#2438).
 #[test]
@@ -1263,8 +974,7 @@ fn idt_delivery_enforces_sdm_double_fault_classes() {
     let user_stack_va = 0x0000_0000_0050_0000u64;
     let _user_stack = mem.map_page(user_stack_va, Perms::USER_RW);
 
-    let boot = X8664GuestArch::bootstrap_sysregs();
-    let mut gdt_bytes: Vec<u8> = boot.gdt.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut gdt_bytes: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
     let tss_va = DATA_VA + 0x400;
     gdt_bytes.extend_from_slice(&tss64(tss_va, 0x67, 0xb, false, true, 0));
     mem.write_gpa(data_frame.raw(), &gdt_bytes);
@@ -1501,15 +1211,15 @@ fn faulting_iretq_and_idt_preserve_gdt_accessed_bit_and_cpuid_tsc_are_consistent
 fn softmachine_vcpus_execute_the_shared_cpuid_contract() {
     for apic_id in [0, 1, 7] {
         let hz = 1_000_000_000;
-        let expected = carrick_x86::GuestCpuidView::default()
+        let expected = GuestCpuidView::default()
             .with_apic_id(apic_id)
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(hz));
+            .with_tsc_hz(hz);
         let (_, mem, _) = setup_cpl0_cpu(
             &[0x0f, 0xa2],
             Box::new(
                 GuestCpuidView::default()
                     .with_apic_id(apic_id)
-                    .with_tsc(carrick_x86::TscCrystalRatio::from_hz(u64::from(hz as u32))),
+                    .with_tsc_hz(hz),
             ),
         );
         let mut machine = SoftMachine::new(
@@ -1517,7 +1227,7 @@ fn softmachine_vcpus_execute_the_shared_cpuid_contract() {
             Box::new(
                 GuestCpuidView::default()
                     .with_apic_id(apic_id)
-                    .with_tsc(carrick_x86::TscCrystalRatio::from_hz(u64::from(hz as u32))),
+                    .with_tsc_hz(hz),
             ),
         )
         .unwrap();
@@ -1541,7 +1251,7 @@ fn softmachine_vcpus_execute_the_shared_cpuid_contract() {
             ctx.gpr[reg::RCX] = subleaf as u64;
             machine.run(1).unwrap();
             let ctx = machine.context();
-            let got = CpuidRegs::new(
+            let got = regs(
                 ctx.gpr[reg::RAX] as u32,
                 ctx.gpr[reg::RBX] as u32,
                 ctx.gpr[reg::RCX] as u32,

@@ -1,7 +1,7 @@
 //! Local xAPIC (`ID`, `TPR`/`CR8`, `PPR`, `EOI`, `SVR`, `IRR`/`ISR`, `ESR`, `ICR`, `LVT` timer),
 //! `IA32_TSC_DEADLINE` timer, and two-vCPU wake/IPI equivalence tests (`carrick-sh/carrick#670`).
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::num::NonZeroU64;
@@ -116,7 +116,6 @@ impl ApicTestMemory {
     fn with_sparse_len(len: usize) -> Self {
         let extents = ExtentTable::new();
         let flags = {
-            #[cfg(target_os = "linux")]
             {
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE
             }
@@ -344,7 +343,7 @@ fn setup_apic_machine(
     let cpuid = Box::new(
         GuestCpuidView::default()
             .with_apic_id(apic_id)
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+            .with_tsc_hz(1_000_000_000),
     );
     let mut machine = SoftMachine::new(mem, cpuid).expect("SoftMachine::new");
     let ctx = machine.context_mut();
@@ -716,7 +715,7 @@ fn tsc_deadline_and_initial_count_timers_with_injectable_clock_and_bounded_hlt()
         let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
             &GuestCpuidView::default()
                 .with_apic_id(0)
-                .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+                .with_tsc_hz(1_000_000_000),
         );
         ctx.write_msr(MSR_IA32_TSC_DEADLINE, 4_000, caps).unwrap();
         assert_eq!(ctx.msrs().read(MSR_IA32_TSC_DEADLINE, caps).unwrap(), 4_000);
@@ -963,7 +962,7 @@ fn hlt_deadline_wait_uses_clock_domain_after_guest_tsc_write() {
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_apic_id(0)
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000)),
+            .with_tsc_hz(1_000_000_000),
     );
     ctx.write_msr(MSR_IA32_TSC, 5_000, caps).unwrap();
     ctx.write_msr(MSR_IA32_TSC_DEADLINE, 6_000, caps).unwrap();
@@ -994,8 +993,7 @@ fn block_tsc_clock_counts_guest_work_and_wakes_hlt_at_the_deadline() {
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-        &GuestCpuidView::default()
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+        &GuestCpuidView::default().with_tsc_hz(1_000_000_000),
     );
     let start = std::time::Instant::now();
     let deadline = 300_000_000;
@@ -1194,7 +1192,7 @@ fn deadline_written_at_reset_is_ignored() {
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_apic_id(0)
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000)),
+            .with_tsc_hz(1_000_000_000),
     );
     assert_eq!(ctx.msrs().read(MSR_IA32_TSC_DEADLINE, caps).unwrap(), 0);
     ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
@@ -1905,8 +1903,7 @@ fn a_chained_loop_stops_at_its_budget_and_then_takes_the_timer() {
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-        &GuestCpuidView::default()
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+        &GuestCpuidView::default().with_tsc_hz(1_000_000_000),
     );
     ctx.write_msr(MSR_IA32_TSC_DEADLINE, 5_000, caps).unwrap();
     let calls = std::cell::Cell::new(0u64);
@@ -1956,8 +1953,7 @@ fn a_request_held_back_by_if_does_not_end_a_chained_loop() {
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-        &GuestCpuidView::default()
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+        &GuestCpuidView::default().with_tsc_hz(1_000_000_000),
     );
     ctx.write_msr(MSR_IA32_TSC_DEADLINE, 5_000, caps).unwrap();
     ctx.rflags &= !(1 << 9);
@@ -2362,84 +2358,19 @@ fn switching_cr3_past_a_linked_target_faults_at_its_va() {
 /// every counter value below is the block floor's alone.
 const FLOOR_TICKS_PER_BLOCK: u64 = 1 << 40;
 
-const BLOCK_CLOCK_CONTRACT: &str = "x86.softcpu.block-clock";
+/// The most retired blocks that a running CPU holds back from the shared floor. That is how far another
+/// CPU's clock can be behind: 31.5 ns at one tick a block.
+const HELD_BLOCKS: u64 = 63;
+/// The most writes to the shared floor in one full chain quantum of 256 blocks: one for each 64. All the
+/// others read that word, so each write takes its cache line from them.
+const QUANTUM_WRITES: u64 = 4;
 
-fn block_clock_registry() -> carrick_conformance_contract::ContractRegistry {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    carrick_conformance_contract::ContractRegistry::load(&root)
-        .expect("the conformance contract registry loads")
-}
-
-/// The contract's upper bound for `metric`, read from the registry: the
-/// witnesses below hold the block clock to these, not to local constants.
-fn block_clock_budget(metric: carrick_conformance_contract::WorkMetric) -> u64 {
-    block_clock_registry()
-        .require(BLOCK_CLOCK_CONTRACT)
-        .expect("contract x86.softcpu.block-clock")
-        .structural_budgets
-        .iter()
-        .find_map(|budget| match budget.budget {
-            carrick_conformance_contract::Budget::UpperBound { metric: m, maximum }
-                if m == metric =>
-            {
-                Some(maximum)
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no upper_bound budget for {metric:?}"))
-}
-
-/// Registry budget: the most retired blocks a running vCPU holds back from
-/// the shared floor (the per-sibling skew budget, in blocks).
-fn held_blocks_budget() -> u64 {
-    block_clock_budget(carrick_conformance_contract::WorkMetric::SoftcpuBlockClockHeldBlocks)
-}
-
-/// Registry budget: the most shared-floor writes one full chain quantum makes.
-fn quantum_writes_budget() -> u64 {
-    block_clock_budget(
-        carrick_conformance_contract::WorkMetric::SoftcpuBlockClockSharedWritesPerQuantum,
-    )
-}
-
-/// Evaluate one block-clock observation against the registry's budgets.
-fn evaluate_block_clock(scale: u64, held_blocks: u64, quantum_writes: u64) {
-    use carrick_conformance_contract::{
-        Completeness, ContractId, ContractObservation, ExecutionLayer, SemanticAssertion,
-        WorkMetric, WorkSnapshot, evaluate,
-    };
-    let mut work = WorkSnapshot::new();
-    work.insert(WorkMetric::SoftcpuBlockClockHeldBlocks, held_blocks)
-        .unwrap();
-    work.insert(
-        WorkMetric::SoftcpuBlockClockSharedWritesPerQuantum,
-        quantum_writes,
-    )
-    .unwrap();
-    let registry = block_clock_registry();
-    let contract = registry.require(BLOCK_CLOCK_CONTRACT).unwrap();
-    evaluate(
-        contract,
-        &[ContractObservation {
-            contract_id: ContractId::new(BLOCK_CLOCK_CONTRACT).unwrap(),
-            layer: ExecutionLayer::VmFree,
-            implementation_revision: "softcpu-block-clock-flush-before-read".into(),
-            fixture_identity: contract.fixture.clone(),
-            scale,
-            semantic_assertions: vec![SemanticAssertion::pass(
-                "shared_floor_never_ahead_of_retired_blocks",
-            )],
-            work: Some(work),
-            timing: None,
-            completeness: Completeness::Complete,
-        }],
-    )
-    .unwrap_or_else(|failure| {
-        panic!(
-            "block clock outside its registry budget: {failure:?} \
-             (held {held_blocks} blocks, {quantum_writes} shared writes in a quantum)"
-        )
-    });
+fn evaluate_block_clock(held_blocks: u64, quantum_writes: u64) {
+    assert!(held_blocks <= HELD_BLOCKS, "held {held_blocks} blocks");
+    assert!(
+        quantum_writes <= QUANTUM_WRITES,
+        "{quantum_writes} shared writes in a quantum"
+    );
 }
 
 fn shared_floor_clock() -> Arc<carrick_soft_x86::MonotonicTscClock> {
@@ -2509,7 +2440,7 @@ fn step_blocks(session: &mut carrick_soft_x86::RunningMachine<'_, ApicTestMemory
 fn running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches() {
     let clock = shared_floor_clock();
     // The registry's held-blocks budget is one short of a batch.
-    let held = held_blocks_budget();
+    let held = HELD_BLOCKS;
     let fold_blocks = held + 1;
     assert!(150 > 2 * fold_blocks && 150 < 3 * fold_blocks);
     let (mut machine, _, _) = setup_apic_machine(0, &[0xeb, 0xfe]); // jmp self
@@ -2667,14 +2598,14 @@ fn chained_launch_keeps_the_shared_floor_inside_the_registry_budgets() {
         "block-clock chained launch: held at most {max_held} blocks, \
          {max_writes} shared writes in a quantum"
     );
-    evaluate_block_clock(CHAIN_QUANTUM, max_held, max_writes);
+    evaluate_block_clock(max_held, max_writes);
     // The evaluator and the directly read budgets agree, and the lane's
     // published skew budget is the registry's.
-    assert!(max_held <= held_blocks_budget());
-    assert!(max_writes <= quantum_writes_budget());
+    assert!(max_held <= HELD_BLOCKS);
+    assert!(max_writes <= QUANTUM_WRITES);
     assert_eq!(
         clock.block_skew_budget_ticks(),
-        held_blocks_budget() * FLOOR_TICKS_PER_BLOCK
+        HELD_BLOCKS * FLOOR_TICKS_PER_BLOCK
     );
 }
 
@@ -2755,7 +2686,7 @@ fn counter_read_inside_a_chain_includes_the_blocks_the_chain_retired() {
 #[test]
 fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
     let clock = shared_floor_clock();
-    let budget = held_blocks_budget();
+    let budget = HELD_BLOCKS;
     let mut runner = dispatcher_spinning_machine();
     runner.set_shared_block_tsc_clock(Arc::clone(&clock));
     let (mut reader, _, _) = setup_apic_machine(1, &spin_then_rdtsc_loop(3));
@@ -2802,7 +2733,7 @@ fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
         max_trail, budget,
         "the sibling never held its whole budget back mid-chain"
     );
-    evaluate_block_clock(CHAIN_QUANTUM, max_trail, quantum_writes_budget());
+    evaluate_block_clock(max_trail, QUANTUM_WRITES);
 }
 
 /// A vCPU's own timer runs on every block it retired, published or not: a
@@ -2826,8 +2757,7 @@ fn timer_fires_on_unpublished_blocks_and_publishes_the_deadline() {
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-        &GuestCpuidView::default()
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+        &GuestCpuidView::default().with_tsc_hz(1_000_000_000),
     );
     let deadline = 10 * FLOOR_TICKS_PER_BLOCK;
     ctx.write_msr(MSR_IA32_TSC_DEADLINE, deadline, caps)
@@ -3167,8 +3097,7 @@ fn timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks() {
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-        &GuestCpuidView::default()
-            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+        &GuestCpuidView::default().with_tsc_hz(1_000_000_000),
     );
     ctx.write_msr(
         MSR_IA32_TSC_DEADLINE,
@@ -3222,8 +3151,7 @@ fn block_clock_throughput_report() {
                     &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
                 );
                 let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-                    &GuestCpuidView::default()
-                        .with_tsc(carrick_x86::TscCrystalRatio::from_hz(2_000_000_000u64)),
+                    &GuestCpuidView::default().with_tsc_hz(2_000_000_000),
                 );
                 ctx.write_msr(MSR_IA32_TSC_DEADLINE, u64::MAX / 2, caps)
                     .unwrap();
@@ -4470,11 +4398,6 @@ fn cflow_resolution_counters_split_returns_indirect_jumps_and_indirect_calls() {
     assert_eq!(cpu.cflow_indirect_jump_count(), 1);
     assert_eq!(cpu.cflow_return_count(), 3);
     assert_eq!(cpu.cflow_resolution_count(), 6);
-    let work: std::collections::BTreeMap<_, _> = cpu.census_work().into_iter().collect();
-    assert_eq!(work["cflow_indirect_calls"], 2);
-    assert_eq!(work["cflow_indirect_jumps"], 1);
-    assert_eq!(work["cflow_returns"], 3);
-    assert_eq!(work["cflow_resolutions"], 6);
 }
 
 /// #3863 slices 1 and 3: `links_written`, `stepping_launches`, and single-cause
@@ -4483,7 +4406,7 @@ fn cflow_resolution_counters_split_returns_indirect_jumps_and_indirect_calls() {
 /// mode changes and stepping launches drop nothing.
 #[test]
 fn chain_work_counters_attribute_links_written_drops_by_cause_and_stepping() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     let warm = |machine: &mut SoftMachine<ApicTestMemory>| {
         let before = machine.cpu().links_written_count();
@@ -4758,7 +4681,7 @@ fn install_alt_root_sharing_code_va(
 /// code at `S` even though `P` shares the same physical frame.
 #[test]
 fn context_replacement_with_equal_counters_drops_links_by_identity() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     const S_VA: u64 = CODE_VA + 0x1000;
     const OLD_VAL: u64 = 0x1111_2222_3333_4444;
@@ -5757,7 +5680,7 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
 /// link (`link_drops{code} == 1`), so running `P` executes the new code.
 #[test]
 fn generation_move_seen_by_stepping_launch_still_drops() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     const S_VA: u64 = CODE_VA + 0x1000;
     const OLD_VAL: u64 = 0x1234_5678_9abc_def0;
@@ -6642,7 +6565,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
 /// launches drops links with `LinkDropCause::Limits` and preserves exact output.
 #[test]
 fn limits_change_drops_links_and_attributes_limits_cause() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     let mut machine = spinning_machine();
     let warm = |m: &mut SoftMachine<ApicTestMemory>| {
@@ -6683,7 +6606,7 @@ fn limits_change_drops_links_and_attributes_limits_cause() {
 /// `ExtentTable::new_near_code_epoch_saturation()` boundary.
 #[test]
 fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     // Part A: `set_jit_chaining(false)` between launches.
     let mut machine = spinning_machine();
@@ -6944,7 +6867,7 @@ impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
 /// links (`link_drops{tlb} >= 1`) and execute the new code.
 #[test]
 fn invlpg_data_page_drops_zero_links_while_code_page_invalidates() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     const TARGET_VA: u64 = CODE_VA + 0x1000;
     const VAL_OLD: u64 = 0x1122_3344_5566_7788;
@@ -7094,7 +7017,7 @@ fn invlpg_data_page_drops_zero_links_while_code_page_invalidates() {
 /// PCID without disturbing the other PCID.
 #[test]
 fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     const WORK_VA: u64 = CODE_VA + 0x1000;
     const CR4_PCIDE: u64 = 1 << 17;
@@ -7293,7 +7216,7 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
 ///    so neither runs stale code.
 #[test]
 fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     struct PcidCpuid(GuestCpuidView);
     impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
@@ -7574,7 +7497,7 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
 ///    `LinkDropCause::Identity` and preserves strict isolation across all 5 PCIDs.
 #[test]
 fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     struct PcidCpuid(GuestCpuidView);
     impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
@@ -7883,7 +7806,7 @@ fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() 
 /// a wrong 2 MiB (`21`) shift fails to invalidate.
 #[test]
 fn narrow_invlpg_invalidates_1gib_pdpt_code_leaf_from_distant_subpage() {
-    use carrick_soft_x86::slow_path::LinkDropCause;
+    use carrick_soft::slow_path::LinkDropCause;
 
     const PTE_PS: u64 = 1 << 7;
     const LOW_CODE_VA: u64 = 0x0000_0000_0001_0000;

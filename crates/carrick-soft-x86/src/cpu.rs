@@ -191,12 +191,12 @@ impl CachedBlock {
 /// Level 0 x86_64 soft vCPU.
 ///
 /// Raw plans contain native bytes and are not an externally callable execution API.
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use carrick_soft_x86::{SoftCpu, SoftMmuMemory};
 /// fn raw_entry<M: SoftMmuMemory>() { let _ = SoftCpu::execute_planned_block::<M>; }
 /// ```
 /// The owned context cannot be replaced by a caller; use the typed borrows.
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// use carrick_soft_x86::SoftCpu;
 /// fn replace_context(cpu: &mut SoftCpu) { cpu.ctx = Default::default(); }
 /// ```
@@ -329,7 +329,7 @@ impl RunningContext<'_> {
 /// running context out of the guard and leave the original seat running
 /// after drop:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0596
 /// use carrick_soft_x86::{SoftCpu, SoftCpuContext};
 /// use carrick_soft::ExtentTable;
 ///
@@ -816,6 +816,11 @@ impl SoftCpu {
     /// What this CPU's code arena holds of the host now (#3710).
     pub fn code_arena(&self) -> carrick_soft::arena::ArenaCensus {
         self.arena.census()
+    }
+
+    /// What this CPU's code arena has asked the host to map and unmap.
+    pub fn code_mapping_calls(&self) -> carrick_soft::arena::MappingCalls {
+        self.arena.mapping_calls()
     }
 
     /// The host address ranges this CPU's translated blocks are mapped at.

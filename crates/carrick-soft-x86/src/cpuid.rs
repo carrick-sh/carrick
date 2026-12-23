@@ -12,66 +12,72 @@ use std::num::NonZeroU32;
 pub const DEFAULT_TSC_HZ: u64 = 2_000_000_000;
 
 /// What `carrick-cpu-model` shows every guest, as one CPU answers it.
+///
+/// It shows all that the model has, whatever this host has. The engine does most of it itself, and asks the
+/// host for the rest when the view is installed.
 #[derive(Clone, Copy, Debug)]
 pub struct GuestCpuidView {
-    model: CpuModel,
+    tsc_khz: NonZeroU32,
+    physical_bits: u32,
     cpu: u8,
     leaves: [Leaf; 11],
 }
 
 impl GuestCpuidView {
-    pub fn new(model: CpuModel, cpu: u8) -> Self {
-        let leaves = model.leaves(cpu);
-        Self { model, cpu, leaves }
-    }
-
-    /// All that the model can show, whatever this host has. The engine asks the host for what it runs
-    /// natively when the view is installed.
-    fn with_rate(tsc_khz: NonZeroU32) -> Self {
+    fn new(tsc_khz: NonZeroU32, physical_bits: u32, cpu: u8) -> Self {
+        let regs = |eax, ebx| CpuidRegs {
+            eax,
+            ebx,
+            ..CpuidRegs::default()
+        };
+        let all = CpuidRegs {
+            eax: !0,
+            ebx: !0,
+            ecx: !0,
+            edx: !0,
+        };
         let host = |function, index| {
             Some(match (function, index) {
-                (0xd, 0) => CpuidRegs {
-                    eax: 7,
-                    ..CpuidRegs::default()
-                },
-                (0xd, 2) => CpuidRegs {
-                    eax: 256,
-                    ebx: 576,
-                    ..CpuidRegs::default()
-                },
-                (0x8000_0008, _) => CpuidRegs {
-                    eax: 48 | 48 << 8,
-                    ..CpuidRegs::default()
-                },
-                _ => CpuidRegs {
-                    eax: !0,
-                    ebx: !0,
-                    ecx: !0,
-                    edx: !0,
-                },
+                (0xd, 0) => regs(7, 0),
+                (0xd, 2) => regs(256, 576),
+                (0x8000_0008, _) => regs(physical_bits | 48 << 8, 0),
+                _ => all,
             })
         };
-        let model = CpuModel::new(host, tsc_khz).expect("a host that has everything");
-        Self::new(model, 0)
+        let model = CpuModel::new(host, tsc_khz).expect("this host has everything");
+        Self {
+            tsc_khz,
+            physical_bits,
+            cpu,
+            leaves: model.leaves(cpu),
+        }
     }
 
     #[must_use]
     pub fn with_apic_id(self, cpu: u8) -> Self {
-        Self::new(self.model, cpu)
+        Self::new(self.tsc_khz, self.physical_bits, cpu)
     }
 
     /// # Panics
-    /// If that isn't a rate that `CPUID` can say: a whole number of kHz, in 32 bits, and not 0.
+    /// If it isn't between 36 and 48.
+    #[must_use]
+    pub fn with_max_phy_addr(self, physical_bits: u32) -> Self {
+        assert!((36..=48).contains(&physical_bits), "no such width");
+        Self::new(self.tsc_khz, physical_bits, self.cpu)
+    }
+
+    /// # Panics
+    /// If `CPUID` can't say this rate: it has whole kHz, in 32 bits, and not 0.
     #[must_use]
     pub fn with_tsc_hz(self, hz: u64) -> Self {
         let khz = u32::try_from(hz / 1000).ok().and_then(NonZeroU32::new);
-        Self::with_rate(khz.expect("a rate in kHz")).with_apic_id(self.cpu)
+        Self::new(khz.expect("a rate in kHz"), self.physical_bits, self.cpu)
     }
 }
 
 impl Default for GuestCpuidView {
     fn default() -> Self {
-        Self::with_rate(const { NonZeroU32::new(2_000_000).expect("not 0") })
+        Self::new(const { NonZeroU32::new(2_000_000).unwrap() }, 48, 0)
     }
 }
 

@@ -1,5 +1,5 @@
 //! x86-64-v3 instruction witnesses through the production block entry (#1439).
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use carrick_soft_x86::{
     ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration, RootGpa,
@@ -139,7 +139,7 @@ fn fixture() -> (SoftCpu, Memory) {
     let mem = Memory::new();
     let mut cpu = SoftCpu::with_cpuid_view(
         &mem.extents,
-        Box::new(carrick_x86::GuestCpuidView::default()),
+        Box::new(carrick_soft_x86::GuestCpuidView::default()),
     )
     .unwrap();
     cpu.context_mut().xcr0 = 7;
