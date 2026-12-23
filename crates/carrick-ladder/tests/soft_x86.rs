@@ -65,7 +65,9 @@ unsafe impl SoftMmuMemory for Memory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Refused {
-    /// The guest hears that there is no such instruction.
+    /// The guest hears that there is no such instruction, and we hear that the engine lacks it.
+    Lacks,
+    /// There is no such instruction.
     Undefined,
     /// The engine gives up, and with it the machine.
     Stops,
@@ -89,7 +91,10 @@ fn refused(bytes: &[u8]) -> Option<Refused> {
     ctx.rip = CODE;
     match cpu.step_block(&mut memory).unwrap() {
         SoftCpuExit::Exception(e) if e.vector == X86ExceptionVector::InvalidOpcode => {
-            Some(Refused::Undefined)
+            Some(match cpu.lacking() {
+                Some(_) => Refused::Lacks,
+                None => Refused::Undefined,
+            })
         }
         SoftCpuExit::Sensitive {
             op:
@@ -172,12 +177,12 @@ fn what_it_refuses_of_our_kernel() {
         ("Mov_Sreg_rm16", Stops),
         ("Mov_r32m16_Sreg", Stops),
         // It finds its own CPU with these (N7).
-        ("Rdfsbase_r64", Undefined),
-        ("Rdgsbase_r64", Undefined),
+        ("Rdfsbase_r64", Lacks),
+        ("Rdgsbase_r64", Lacks),
         // This one is there to be undefined.
         ("Ud2", Undefined),
-        ("Wrfsbase_r64", Undefined),
-        ("Wrgsbase_r64", Undefined),
+        ("Wrfsbase_r64", Lacks),
+        ("Wrgsbase_r64", Lacks),
     ];
     assert_eq!(
         refused, known,

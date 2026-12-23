@@ -23,7 +23,7 @@ use crate::context::{
     EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, SoftCpuContext, X86Exception, X86ExceptionVector, reg,
 };
 use crate::cpuid::CpuidAuthority;
-use crate::decode::SensitiveOp;
+use crate::decode::{Lacking, SensitiveOp};
 use crate::emit::{ChainEmit, EmitError, emit_block_chained};
 use crate::mmu::{
     SoftAccessKind, SoftMmuMemory, is_canonical_va, read_guest_bytes, write_guest_bytes,
@@ -234,6 +234,7 @@ pub struct SoftCpu {
     chained_total: u64,
     dispatches: u64,
     chain_work: ChainWorkCounters,
+    lacking: Option<Lacking>,
     ras_hits: u64,
     ras_misses: u64,
     stepping_launches: u64,
@@ -501,6 +502,7 @@ impl SoftCpu {
             chained_total: 0,
             dispatches: 0,
             chain_work: ChainWorkCounters::default(),
+            lacking: None,
             ras_hits: 0,
             ras_misses: 0,
             stepping_launches: 0,
@@ -598,6 +600,13 @@ impl SoftCpu {
     /// Mutate architectural state between blocks.
     pub fn context_mut(&mut self) -> &mut SoftCpuContext {
         &mut self.ctx
+    }
+
+    /// The last instruction that got `#UD` because the engine doesn't have it yet. If a program was ended by a signal for an
+    /// undefined instruction, look here first.
+    #[must_use]
+    pub fn lacking(&self) -> Option<Lacking> {
+        self.lacking
     }
 
     /// Actual instruction-fetch page-table walks; data walks are excluded.
@@ -1281,6 +1290,15 @@ impl SoftCpu {
             }
         );
         let result = engine.conclude_block(&last.plan, raw_exit, chained != 0, mem)?;
+        if let BlockExit::InvalidOpcode { va, raw } = last_exit
+            && result == SoftCpuExit::Exception(X86Exception::invalid_opcode(*va))
+            && crate::decode::is_promised(raw, &*self.cpuid)
+        {
+            self.lacking = Some(Lacking {
+                rip: *va,
+                kind: raw.code(),
+            });
+        }
         if had_sti_shadow {
             self.ctx.interrupt_shadow = false;
         }

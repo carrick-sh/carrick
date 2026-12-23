@@ -2,8 +2,11 @@
 
 use carrick_wire::wrong;
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+    Code, CpuidFeature, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind,
+    Register,
 };
+
+use crate::cpuid::CpuidAuthority;
 
 /// Sub-classification of control-flow terminators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,6 +467,80 @@ fn classify_insn(insn: &Instruction, next_va: u64) -> InsnClass {
     }
 }
 
+/// An instruction that the guest may use, by what `CPUID` tells it, and that the engine doesn't have yet.
+///
+/// The guest gets `#UD`, as if there were no such instruction. That looks like the program's own mistake, so this names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lacking {
+    pub rip: u64,
+    pub kind: Code,
+}
+
+/// Does the table promise this instruction? `UD2` and its like exist to be undefined, so nobody promises them.
+pub(crate) fn is_promised(insn: &Instruction, cpuid: &dyn CpuidAuthority) -> bool {
+    use CpuidFeature as F;
+    if insn.is_invalid()
+        || matches!(
+            insn.mnemonic(),
+            Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2
+        )
+    {
+        return false;
+    }
+    let (basic, more, extended) = (
+        cpuid.cpuid(1, 0),
+        cpuid.cpuid(7, 0),
+        cpuid.cpuid(0x8000_0001, 0),
+    );
+    insn.cpuid_features().iter().all(|feature| {
+        let (reg, bit) = match feature {
+            // Whatever has 64-bit mode has these.
+            F::INTEL8086
+            | F::INTEL186
+            | F::INTEL286
+            | F::INTEL386
+            | F::INTEL486
+            | F::X64
+            | F::CPUID
+            | F::MULTIBYTENOP
+            | F::PAUSE => return true,
+            F::FPU | F::FPU287 | F::FPU387 => (basic.edx, 0),
+            F::TSC => (basic.edx, 4),
+            F::MSR => (basic.edx, 5),
+            F::CX8 => (basic.edx, 8),
+            F::SEP => (basic.edx, 11),
+            F::CMOV => (basic.edx, 15),
+            F::CLFSH => (basic.edx, 19),
+            F::MMX => (basic.edx, 23),
+            F::FXSR => (basic.edx, 24),
+            F::SSE => (basic.edx, 25),
+            F::SSE2 => (basic.edx, 26),
+            F::SSE3 => (basic.ecx, 0),
+            F::PCLMULQDQ => (basic.ecx, 1),
+            F::SSSE3 => (basic.ecx, 9),
+            F::FMA => (basic.ecx, 12),
+            F::CMPXCHG16B => (basic.ecx, 13),
+            F::SSE4_1 => (basic.ecx, 19),
+            F::SSE4_2 => (basic.ecx, 20),
+            F::MOVBE => (basic.ecx, 22),
+            F::POPCNT => (basic.ecx, 23),
+            F::AES => (basic.ecx, 25),
+            F::XSAVE => (basic.ecx, 26),
+            F::AVX => (basic.ecx, 28),
+            F::F16C => (basic.ecx, 29),
+            F::FSGSBASE => (more.ebx, 0),
+            F::BMI1 => (more.ebx, 3),
+            F::AVX2 => (more.ebx, 5),
+            F::BMI2 => (more.ebx, 8),
+            F::SMAP => (more.ebx, 20),
+            F::LZCNT => (extended.ecx, 5),
+            F::SYSCALL => (extended.edx, 11),
+            _ => return false,
+        };
+        reg & 1 << bit != 0
+    })
+}
+
 /// All iced memory operand kinds, including the implicit string/MASKMOV forms.
 #[must_use]
 pub const fn is_memory_kind(kind: OpKind) -> bool {
@@ -526,6 +603,11 @@ pub(crate) fn supported_body(insn: &Instruction) -> bool {
         return true;
     }
     if insn.mnemonic() == Mnemonic::Cmpsd && !insn.is_string_instruction() { return false; }
+    // `0F 18` to `0F 1F` are reserved for hints, and do nothing where nobody knows the hint. `0F 0D` is `PREFETCHW`'s.
+    if insn.mnemonic() == Mnemonic::Reservednop {
+        return !matches!(insn.code(),
+            Code::Reservednop_rm16_r16_0F0D | Code::Reservednop_rm32_r32_0F0D | Code::Reservednop_rm64_r64_0F0D);
+    }
     matches!(insn.mnemonic(),
         Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Lea
         | Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Pause | Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sub

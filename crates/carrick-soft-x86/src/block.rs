@@ -37,6 +37,7 @@ pub enum BlockExit {
     },
     InvalidOpcode {
         va: u64,
+        raw: Instruction,
     },
 }
 
@@ -47,7 +48,7 @@ impl BlockExit {
             Self::Syscall { va, .. }
             | Self::ControlFlow { va, .. }
             | Self::Sensitive { va, .. }
-            | Self::InvalidOpcode { va } => va,
+            | Self::InvalidOpcode { va, .. } => va,
             Self::Continue { target } => target,
         }
     }
@@ -296,7 +297,7 @@ pub fn plan_block_from_memory<M: SoftMmuMemory>(
                 && ctx.legacy_features & (1 << 13) == 0)
             || (raw.mnemonic() == iced_x86::Mnemonic::Fisttp && ctx.legacy_features & 1 == 0)
         {
-            break BlockExit::InvalidOpcode { va };
+            break BlockExit::InvalidOpcode { va, raw };
         }
         match decoded.class {
             InsnClass::Body => {
@@ -326,7 +327,7 @@ pub fn plan_block_from_memory<M: SoftMmuMemory>(
                     raw,
                 };
             }
-            InsnClass::InvalidOpcode => break BlockExit::InvalidOpcode { va },
+            InsnClass::InvalidOpcode => break BlockExit::InvalidOpcode { va, raw },
         }
     };
 

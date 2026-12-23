@@ -91,7 +91,7 @@ pub use cpu::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use cpuid::{CpuidAuthority, CpuidRegs, DEFAULT_TSC_HZ, GuestCpuidView};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify, gpr_index};
+pub use decode::{CflowKind, DecodedInsn, InsnClass, Lacking, SensitiveOp, classify, gpr_index};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use emit::{EmitError, EmittedBlock, JitStage, emit_block};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

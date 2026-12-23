@@ -4,8 +4,8 @@
 //! choose the same on every host: x86-64-v3, and AES where the host has it. Anything newer stays
 //! hidden, such as AVX-512, whose state the kernel doesn't save.
 //!
-//! MMX is hidden too, though every x86-64 CPU has it: the soft CPU knows only three of its instructions. Once it knows
-//! the rest, MMX goes into the table (#4561).
+//! The table never leaves out what the ABI promises to every x86-64 program, whatever the soft CPU can't do yet. The
+//! loader compares the two, and starts nothing if one bit is missing.
 //!
 //! Sources: Intel's Software Developer's Manual, volume 2A, `CPUID`. AMD's Architecture
 //! Programmer's Manual, volume 3, appendix E. The levels are in the System V ABI for AMD64, 3.1.2.
@@ -63,6 +63,7 @@ const NEEDED: &[(u32, Reg, u32, &str)] = &[
     (1, D, 15, "CMOV"),
     (1, D, 16, "PAT"),
     (1, D, 19, "CLFLUSH"),
+    (1, D, 23, "MMX"),
     (1, D, 24, "FXSR"),
     (1, D, 25, "SSE"),
     (1, D, 26, "SSE2"),

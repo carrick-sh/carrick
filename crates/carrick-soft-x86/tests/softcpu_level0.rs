@@ -8,7 +8,7 @@
     reason = "imported from main at 0dca8939e7: 1.7c"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use carrick_soft_x86::{
@@ -5143,19 +5143,117 @@ fn advertised_sse_census_matches_native() {
     }
 }
 
-/// The usual table, with MMX. That isn't there until the engine has all of it, and these tests are for what it has.
-struct WithMmx;
-impl carrick_soft_x86::CpuidAuthority for WithMmx {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
-        let mut regs = carrick_soft_x86::GuestCpuidView::default().cpuid(leaf, subleaf);
-        if leaf == 1 {
-            regs.edx |= 1 << 23;
+/// One encoding of every kind of instruction that 64-bit code can have, but for the newest (EVEX, XOP and their like).
+fn one_of_every_kind() -> BTreeMap<iced_x86::Code, Vec<u8>> {
+    let mut kinds = BTreeMap::new();
+    let mut add = |bytes: Vec<u8>| {
+        let insn = iced_x86::Decoder::new(64, &bytes, iced_x86::DecoderOptions::NONE).decode();
+        if !insn.is_invalid() {
+            kinds
+                .entry(insn.code())
+                .or_insert_with(|| bytes[..insn.len()].to_vec());
         }
-        regs
+    };
+    for opcode in 0..=255u8 {
+        // Two registers, or memory at [RAX+RCX]. For some opcodes, the last byte is a part of the name.
+        for modrm in (0xc0..=0xff).chain((0..8).map(|n| 4 | n << 3)) {
+            let end = [opcode, modrm, 8, 1, 0, 0, 0, 0, 0, 0];
+            for prefix in [&[][..], &[0x66], &[0xf2], &[0xf3], &[0x67]] {
+                for rex in [&[][..], &[0x48]] {
+                    for map in [&[][..], &[0x0f], &[0x0f, 0x38], &[0x0f, 0x3a]] {
+                        add([prefix, rex, map, &end].concat());
+                    }
+                }
+            }
+            for (map, more) in (1..=3u8).flat_map(|map| (0..16).map(move |more| (map, more))) {
+                // W, L and the prefix in all their values; the third register is XMM7 or RDI.
+                let last = (more & 8) << 4 | (more & 4) | (more & 3);
+                for vvvv in [0x40, 0x78] {
+                    add([&[0xc4, 0xe0 | map, last | vvvv][..], &end].concat());
+                }
+            }
+        }
     }
-    fn mirrors_osxsave(&self) -> bool {
-        true
+    kinds
+}
+
+/// MMX, but for `MOVQ` between memory and two MMX registers, `PADDB` and `EMMS`.
+const LACKING_MMX: &str = "
+    Cvtpi2ps_xmm_mmm64 Cvtpi2pd_xmm_mmm64 Cvttps2pi_mm_xmmm64 Cvttpd2pi_mm_xmmm128 Cvtps2pi_mm_xmmm64
+    Cvtpd2pi_mm_xmmm128 Punpcklbw_mm_mmm32 Punpcklwd_mm_mmm32 Punpckldq_mm_mmm32 Packsswb_mm_mmm64 Pcmpgtb_mm_mmm64
+    Pcmpgtw_mm_mmm64 Pcmpgtd_mm_mmm64 Packuswb_mm_mmm64 Punpckhbw_mm_mmm64 Punpckhwd_mm_mmm64 Punpckhdq_mm_mmm64
+    Packssdw_mm_mmm64 Movd_mm_rm32 Movq_mm_rm64 Pshufw_mm_mmm64_imm8 Psrlw_mm_imm8 Psraw_mm_imm8 Psllw_mm_imm8
+    Psrld_mm_imm8 Psrad_mm_imm8 Pslld_mm_imm8 Psrlq_mm_imm8 Psllq_mm_imm8 Pcmpeqb_mm_mmm64 Pcmpeqw_mm_mmm64
+    Pcmpeqd_mm_mmm64 Movd_rm32_mm Movq_rm64_mm Pinsrw_mm_r32m16_imm8 Pinsrw_mm_r64m16_imm8 Pextrw_r32_mm_imm8
+    Pextrw_r64_mm_imm8 Psrlw_mm_mmm64 Psrld_mm_mmm64 Psrlq_mm_mmm64 Paddq_mm_mmm64 Pmullw_mm_mmm64 Movq2dq_xmm_mm
+    Movdq2q_mm_xmm Pmovmskb_r32_mm Pmovmskb_r64_mm Psubusb_mm_mmm64 Psubusw_mm_mmm64 Pminub_mm_mmm64 Pand_mm_mmm64
+    Paddusb_mm_mmm64 Paddusw_mm_mmm64 Pmaxub_mm_mmm64 Pandn_mm_mmm64 Pavgb_mm_mmm64 Psraw_mm_mmm64 Psrad_mm_mmm64
+    Pavgw_mm_mmm64 Pmulhuw_mm_mmm64 Pmulhw_mm_mmm64 Movntq_m64_mm Psubsb_mm_mmm64 Psubsw_mm_mmm64 Pminsw_mm_mmm64
+    Por_mm_mmm64 Paddsb_mm_mmm64 Paddsw_mm_mmm64 Pmaxsw_mm_mmm64 Pxor_mm_mmm64 Psllw_mm_mmm64 Pslld_mm_mmm64
+    Psllq_mm_mmm64 Pmuludq_mm_mmm64 Pmaddwd_mm_mmm64 Psadbw_mm_mmm64 Maskmovq_rDI_mm_mm Psubb_mm_mmm64
+    Psubw_mm_mmm64 Psubd_mm_mmm64 Psubq_mm_mmm64 Paddw_mm_mmm64 Paddd_mm_mmm64 Pshufb_mm_mmm64 Phaddw_mm_mmm64
+    Phaddd_mm_mmm64 Phaddsw_mm_mmm64 Pmaddubsw_mm_mmm64 Phsubw_mm_mmm64 Phsubd_mm_mmm64 Phsubsw_mm_mmm64
+    Psignb_mm_mmm64 Psignw_mm_mmm64 Psignd_mm_mmm64 Pmulhrsw_mm_mmm64 Pabsb_mm_mmm64 Pabsw_mm_mmm64 Pabsd_mm_mmm64
+    Palignr_mm_mmm64_imm8
+";
+/// String I/O, far calls and returns, everything with FS and GS, `PREFETCHW`'s neighbours, and four leftovers of the
+/// first coprocessors.
+const LACKING: &str = "
+    Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
+    Retfw Retfd Retfq Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
+    Reservednop_rm16_r16_0F0D Reservednop_rm32_r32_0F0D Reservednop_rm64_r64_0F0D Pushw_FS Pushq_FS Popw_FS Popq_FS
+    Pushw_GS Pushq_GS Popw_GS Popq_GS Rdfsbase_r32 Rdfsbase_r64 Rdgsbase_r32 Rdgsbase_r64 Wrfsbase_r32 Wrfsbase_r64
+    Wrgsbase_r32 Wrgsbase_r64 Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
+    Lgs_r16_m1616 Lgs_r32_m1632 Lgs_r64_m1664
+";
+
+/// What the table promises and the engine doesn't have ends as `#UD`, and has a name. Whoever builds one takes it out of
+/// the list.
+#[test]
+fn what_the_engine_lacks_has_a_name() {
+    let kinds = one_of_every_kind();
+    let mut lacking = Vec::new();
+    for (&kind, bytes) in &kinds {
+        let class = carrick_soft_x86::classify(bytes, 0).unwrap().class;
+        if class != carrick_soft_x86::InsnClass::InvalidOpcode {
+            continue;
+        }
+        let (mut cpu, mut mem, va) = setup_snippet(bytes);
+        assert_eq!(cpu.lacking(), None);
+        step_ok(&mut cpu, &mut mem, ud(va));
+        if let Some(what) = cpu.lacking() {
+            assert_eq!(what, carrick_soft_x86::Lacking { rip: va, kind });
+            lacking.push(format!("{kind:?}"));
+        }
     }
+    println!("{} of {} kinds are lacking", lacking.len(), kinds.len());
+    let listed = [LACKING_MMX, LACKING]
+        .into_iter()
+        .flat_map(str::split_whitespace);
+    let (lacking, listed): (BTreeSet<_>, BTreeSet<_>) = (
+        lacking.into_iter().collect(),
+        listed.map(str::to_owned).collect(),
+    );
+    let repaired: Vec<_> = listed.difference(&lacking).collect();
+    let unlisted: Vec<_> = lacking.difference(&listed).collect();
+    assert!(
+        repaired.is_empty() && unlisted.is_empty(),
+        "no longer lacking: {repaired:?}\nlacking, but not in the list: {unlisted:?}"
+    );
+}
+
+/// Nobody promised these, so they are the guest's own mistake and have no name.
+#[test]
+fn what_nobody_promised_has_no_name() {
+    let undefined = [0x0f, 0x0b];
+    let paddw = [0x0f, 0xfd, 0xc1];
+    let (mut cpu, mut mem, va) = setup_snippet(&undefined);
+    step_ok(&mut cpu, &mut mem, ud(va));
+    assert_eq!(cpu.lacking(), None);
+    let (mut cpu, mut mem, va) = setup_snippet(&paddw);
+    cpu.set_cpuid_view(Box::new(RevokedFeatures)).unwrap();
+    step_ok(&mut cpu, &mut mem, ud(va));
+    assert_eq!(cpu.lacking(), None);
 }
 
 #[test]
@@ -5164,7 +5262,8 @@ fn advertised_mmx_uses_virtual_x87_image() {
         0x0f, 0x6f, 0x07, 0x0f, 0xfc, 0xc0, 0x0f, 0x7f, 0x06, 0x0f, 0x77, 0x0f, 0x05,
     ];
     let (mut cpu, mut mem, va) = setup_snippet(&code);
-    cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
+    cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
+        .unwrap();
     cpu.context_mut().gpr[reg::RDI] = 0x800000;
     cpu.context_mut().gpr[reg::RSI] = 0x800010;
     mem.write_direct(0x800000, &[0x81; 8]);
@@ -5178,7 +5277,8 @@ fn advertised_mmx_em_precedes_ts_and_operand_faults() {
     for bytes in [&[0x0f, 0x6f, 0x07][..], &[0x0f, 0xfc, 0xc0], &[0x0f, 0x77]] {
         for (controls, invalid) in [(4, true), (8, false), (12, true)] {
             let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
-            cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
+            cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
+                .unwrap();
             cpu.context_mut().gpr[reg::RDI] = 0xdead0000;
             cpu.context_mut().cr0 |= controls;
             let before = cpu.context().fxsave.0;
@@ -5234,7 +5334,8 @@ fn advertised_baseline_faults_and_feature_revocation() {
     step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, 0xdead0000));
     // MMX cross-page load must retain both virtual register file and RIP.
     let (mut cpu, mut mem, va) = setup_snippet(&[0x0f, 0x6f, 0x07, 0x0f, 0x05]);
-    cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
+    cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
+        .unwrap();
     cpu.context_mut().gpr[reg::RDI] = 0x801ffc;
     let before = cpu.context().fxsave.0;
     step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, 0x802000));
@@ -5242,7 +5343,8 @@ fn advertised_baseline_faults_and_feature_revocation() {
     // Replacing the authority revokes already prepared MMX and CLFLUSH code.
     for bytes in [&[0x0f, 0x6f, 0x07][..], &[0x0f, 0xae, 0x3f], &[0x0f, 0x77]] {
         let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
-        cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
+        cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
+            .unwrap();
         cpu.context_mut().gpr[reg::RDI] = 0x800000;
         step_ok(
             &mut cpu,
@@ -6012,7 +6114,8 @@ fn advertised_mmx_fxsave_image_matches_native() {
     ] {
         for top in [0u16, 3, 7] {
             let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
-            cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
+            cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
+                .unwrap();
             let mut image = Image(cpu.context().fxsave.0);
             image.0[2..4].copy_from_slice(&(top << 11).to_le_bytes());
             image.0[4] = 0xff;

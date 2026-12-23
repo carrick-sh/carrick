@@ -120,7 +120,7 @@ pub(crate) fn emit_block_chained(
             emit_complex_call(&mut code, idx as u32);
         } else if matches!(
             insn.mnemonic(),
-            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32
+            Mnemonic::Nop | Mnemonic::Reservednop | Mnemonic::Endbr64 | Mnemonic::Endbr32
         ) || is_prefetch_mnemonic(insn.mnemonic())
         {
             code.push(0x90);
@@ -183,7 +183,7 @@ pub(crate) fn emit_block_chained(
         },
         BlockExit::Sensitive { va, resume, .. } => (*resume, *va, EXIT_REASON_SENSITIVE, false),
         BlockExit::Continue { target } => (*target, *target, EXIT_REASON_CONTINUE, !ends_in_popf),
-        BlockExit::InvalidOpcode { va } => (*va, *va, EXIT_REASON_EXCEPTION, false),
+        BlockExit::InvalidOpcode { va, .. } => (*va, *va, EXIT_REASON_EXCEPTION, false),
     };
     if chained {
         emit_plain_exit(&mut code, next_rip, insn_va, chain);
