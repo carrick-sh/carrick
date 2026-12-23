@@ -37,9 +37,9 @@ impl<S: Sys> Hoard<S> {
         all
     }
     /// Takes all that there is, and then leaves just so much: these frames, of which no two are side by side, these
-    /// spare stacks, and enough pieces of all sizes but one. Without a number, the spare stacks stay where they are. Only a test in which some CPU is
-    /// busy until [`give_back`](Hoard::give_back) may take them: the idle check wants a thread for each stack that
-    /// is out (STACK).
+    /// spare stacks, and enough pieces of all sizes but one. Without a number, the spare stacks stay where they
+    /// are. Only a test in which some CPU is busy until [`give_back`](Hoard::give_back) may take them: the idle
+    /// check wants a thread for each stack that is out (STACK).
     pub fn leave(
         &mut self,
         at: &mut At<'_, Top>,
