@@ -5128,14 +5128,28 @@ fn advertised_sse_census_matches_native() {
     }
 }
 
+/// The usual table, with MMX. That isn't there until the engine has all of it, and these tests are for what it has.
+struct WithMmx;
+impl carrick_soft_x86::CpuidAuthority for WithMmx {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
+        let mut regs = carrick_soft_x86::GuestCpuidView::default().cpuid(leaf, subleaf);
+        if leaf == 1 {
+            regs.edx |= 1 << 23;
+        }
+        regs
+    }
+    fn mirrors_osxsave(&self) -> bool {
+        true
+    }
+}
+
 #[test]
 fn advertised_mmx_uses_virtual_x87_image() {
     let code = [
         0x0f, 0x6f, 0x07, 0x0f, 0xfc, 0xc0, 0x0f, 0x7f, 0x06, 0x0f, 0x77, 0x0f, 0x05,
     ];
     let (mut cpu, mut mem, va) = setup_snippet(&code);
-    cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
-        .unwrap();
+    cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
     cpu.context_mut().gpr[reg::RDI] = 0x800000;
     cpu.context_mut().gpr[reg::RSI] = 0x800010;
     mem.write_direct(0x800000, &[0x81; 8]);
@@ -5149,8 +5163,7 @@ fn advertised_mmx_em_precedes_ts_and_operand_faults() {
     for bytes in [&[0x0f, 0x6f, 0x07][..], &[0x0f, 0xfc, 0xc0], &[0x0f, 0x77]] {
         for (controls, invalid) in [(4, true), (8, false), (12, true)] {
             let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
-            cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
-                .unwrap();
+            cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
             cpu.context_mut().gpr[reg::RDI] = 0xdead0000;
             cpu.context_mut().cr0 |= controls;
             let before = cpu.context().fxsave.0;
@@ -5206,8 +5219,7 @@ fn advertised_baseline_faults_and_feature_revocation() {
     step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, 0xdead0000));
     // MMX cross-page load must retain both virtual register file and RIP.
     let (mut cpu, mut mem, va) = setup_snippet(&[0x0f, 0x6f, 0x07, 0x0f, 0x05]);
-    cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
-        .unwrap();
+    cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
     cpu.context_mut().gpr[reg::RDI] = 0x801ffc;
     let before = cpu.context().fxsave.0;
     step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, 0x802000));
@@ -5215,8 +5227,7 @@ fn advertised_baseline_faults_and_feature_revocation() {
     // Replacing the authority revokes already prepared MMX and CLFLUSH code.
     for bytes in [&[0x0f, 0x6f, 0x07][..], &[0x0f, 0xae, 0x3f], &[0x0f, 0x77]] {
         let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
-        cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
-            .unwrap();
+        cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
         cpu.context_mut().gpr[reg::RDI] = 0x800000;
         step_ok(
             &mut cpu,
@@ -5983,6 +5994,7 @@ fn advertised_mmx_fxsave_image_matches_native() {
     ] {
         for top in [0u16, 3, 7] {
             let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0x0f, 0x05]].concat());
+            cpu.set_cpuid_view(Box::new(WithMmx)).unwrap();
             let mut image = Image(cpu.context().fxsave.0);
             image.0[2..4].copy_from_slice(&(top << 11).to_le_bytes());
             image.0[4] = 0xff;
