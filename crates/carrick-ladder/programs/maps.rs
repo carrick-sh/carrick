@@ -3,7 +3,7 @@
 
 //! What `mmap`, `munmap`, `mprotect` and `brk` refuse. mmap(2), mprotect(2) and brk(2) have an error for each mistake, but they
 //! don't say which one a program hears that makes two. So `mmap` gets every pair of mistakes that can be made at once. The rest
-//! asks what a refused call has done already, and how close the heap may come to a mapping.
+//! asks what a refused call has done already, who looks at an address's top byte, and how close the heap may come to a mapping.
 
 use core::{arch::asm, panic::PanicInfo};
 
@@ -107,8 +107,10 @@ const READ_WRITE: u64 = 3;
 const PRIVATE: u64 = 2;
 const FIXED: u64 = 0x10;
 const ANONYMOUS: u64 = 0x20;
-/// Longer than any address space, and also a place outside each of them.
-const FAR: u64 = 1 << 62;
+/// Longer than any address space, and also a place outside each of them. On arm64 it has nothing in its top byte.
+const FAR: u64 = number(1 << 62, 1 << 54);
+/// In the top byte, where arm64 lets a program keep a mark of its own. Not every call then looks away.
+const MARK: u64 = 1 << 62;
 
 fn words(some: &[u8]) {
     if call(WRITE, [1, some.as_ptr() as u64, some.len() as u64]) != some.len() as i64 {
@@ -278,6 +280,20 @@ fn mprotect() {
     say(b"  the page behind it ", write_to(place + 2 * PAGE));
 }
 
+fn marked() {
+    let place = pages(1);
+    let marked = place | MARK;
+    let fixed = PRIVATE | ANONYMOUS | FIXED;
+    say(b"marked, uname ", write_to(marked));
+    let again = call(MMAP, [marked, PAGE, READ_WRITE, fixed, u64::MAX, 0]);
+    say(b"marked, mmap ", again.min(0));
+    say(b"marked, mprotect ", call(MPROTECT, [marked, PAGE, 1]));
+    say(b"  the page ", write_to(place));
+    must(call(MPROTECT, [place, PAGE, READ_WRITE]));
+    say(b"marked, munmap ", call(MUNMAP, [marked, PAGE]));
+    say(b"  the page ", write_to(place));
+}
+
 fn brk() {
     let heap = |end: u64| call(BRK, [end]) as u64;
     let start = heap(0);
@@ -305,6 +321,7 @@ extern "C" fn main(_: *const u64) -> ! {
     mmap();
     munmap();
     mprotect();
+    marked();
     brk();
     exit(0)
 }
