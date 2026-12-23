@@ -1,7 +1,10 @@
 #!/bin/sh
-# Plants every mistake that our crates list, one at a time, and wants their tests to fail. CI runs this file
-# too. To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
-# `mistakes.sh miri` tries those that show only under Miri, and no others.
+# Plants every mistake that our crates list, one in each run, and wants their tests to fail. CI runs this file
+# too. It builds all test programs once and starts them itself. Tests without a machine run side by side, and those
+# with one run alone. Only the mistakes that do nothing but wait for a limit share the CPUs with each other, and before
+# that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
+# To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
+# `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"
