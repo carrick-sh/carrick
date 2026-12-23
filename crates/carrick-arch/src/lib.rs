@@ -70,7 +70,8 @@ pub unsafe trait Arch: Sized + 'static {
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
     /// # Safety
-    /// `table` is zeroed, nobody else uses it, and it lives as long as the root.
+    /// `table` is zeroed, and nobody else uses it. It lives as long as the root, and so does every table that it
+    /// comes to name.
     unsafe fn new_root(table: Frame) -> Self::Root;
     /// Only `carrick-mem` calls it, and notes in [`CpuHead::space`] what is active.
     ///
@@ -83,7 +84,8 @@ pub unsafe trait Arch: Sized + 'static {
     /// After writing entries that were absent. Every CPU's next look at a page table finds what this
     /// CPU wrote there before. A flush does this too.
     fn publish_entries();
-    /// Starts to drop every CPU's cached translations of `range`.
+    /// Starts to drop every CPU's cached translations of `range`. **Change the entries first:** a CPU may look
+    /// at them again at once, and then keep what it finds, whatever is written there afterwards.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
@@ -95,12 +97,13 @@ pub unsafe trait Arch: Sized + 'static {
     /// how many were *not* copied. It never sleeps and never repairs a page.
     ///
     /// # Safety
-    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory, valid for as many.
+    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory of that length, as
+    /// [`Racy::new`](carrick_wire::Racy::new) wants it.
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;
     /// The same, to the program.
     ///
     /// # Safety
-    /// All `len` bytes from `to` on are in the user half. `from` is kernel memory, valid for as many.
+    /// The same, with the two sides the other way round.
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;

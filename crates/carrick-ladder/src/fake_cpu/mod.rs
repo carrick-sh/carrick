@@ -15,7 +15,7 @@ mod threads;
 
 pub use crate::one_each::OneEach as Fake;
 pub use memory::{FakeFlush, FakePte, FakeRoot};
-pub use programs::FakeRegs;
+pub use programs::{FakeRegs, Step};
 
 use crate::one_each::{Errands, OwnSeat, errands};
 use carrick_arch::*;
@@ -58,6 +58,11 @@ pub struct Machine {
     ram: GuestRam,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
+    /// For each frame, what was in it when somebody last published it as code.
+    code: OnceLock<GuestRam>,
+    /// For each frame that is a page table, what CPUs find in it.
+    found: OnceLock<GuestRam>,
+    spaces: Mutex<memory::Spaces>,
     started: Instant,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
@@ -68,6 +73,9 @@ pub struct Machine {
 }
 struct One {
     head: CpuHead,
+    user: Mutex<memory::User>,
+    /// How often it was told to run a program.
+    entered: AtomicUsize,
     woken: Condvar,
     /// How many interrupts have come.
     #[cfg(carrick_planted)]
@@ -110,10 +118,15 @@ impl Machine {
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
             stacks: OnceLock::new(),
+            code: OnceLock::new(),
+            found: OnceLock::new(),
+            spaces: Mutex::default(),
             started: Instant::now(),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
+                    user: Mutex::default(),
+                    entered: AtomicUsize::new(0),
                     woken: Condvar::new(),
                     #[cfg(carrick_planted)]
                     rang: AtomicUsize::new(0),
@@ -151,6 +164,15 @@ impl Machine {
         let len = (FakeCpu::STACKS * 2 * KernelStack::LEN) as u64;
         self.stacks
             .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the stacks"))
+    }
+    fn code(&self) -> &GuestRam {
+        self.code.get_or_init(|| self.as_long_as_ram())
+    }
+    fn found(&self) -> &GuestRam {
+        self.found.get_or_init(|| self.as_long_as_ram())
+    }
+    fn as_long_as_ram(&self) -> GuestRam {
+        GuestRam::new(Gpa(0), self.ram.mapping().1).expect("room beside RAM")
     }
     fn cpu(&self, cpu: CpuId) -> &One {
         let one = self.cpus.get(cpu.0 as usize);

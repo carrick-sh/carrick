@@ -14,9 +14,10 @@ use core::{marker::PhantomData, ptr::null};
 
 pub struct Space<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
-    tables: Locked<Tables<S>, TablesL, S>,
-    /// The root of `tables`, which never changes. A CPU that switches to it needs no lock.
+    /// The root of `tables`, which never changes. A CPU that switches to it needs no lock. It goes before them,
+    /// because they have to live as long as it does.
     root: <S::A as Arch>::Root,
+    tables: Locked<Tables<S>, TablesL, S>,
 }
 /// What is mapped where. No two overlap.
 struct Layout<S: Sys> {
