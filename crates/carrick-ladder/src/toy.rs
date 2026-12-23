@@ -247,7 +247,9 @@ impl<S: Sys> ToyThread<S> {
         out: &Option<Ref<Stream<S>>>,
         line: UserRange,
     ) -> Result<u64, Early> {
-        let out = out.as_ref().ok_or(Refusal::NoOutput)?;
+        let Some(out) = out else {
+            return Ok(line.len() as u64);
+        };
         let mut from = Transfer::new(&cx.space, line);
         let mut done = 0;
         while from.left() > 0 {

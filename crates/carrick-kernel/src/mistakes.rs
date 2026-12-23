@@ -162,4 +162,10 @@ carrick_wire::mistakes! {
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
     ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
         says "the stream closed without its last bytes"];
+    /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
+    EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
+        says "two are the same"];
+    /// Every 64 random bytes of one request are the same.
+    EveryBlockIsTheFirst => ["carrick-kernel random::tests::a_long_request_gets_one_block_after_the_other"
+        says "of 65 bytes"];
 }

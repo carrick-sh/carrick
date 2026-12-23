@@ -1,0 +1,31 @@
+[package]
+name = "carrick-kernel-linux"
+description = "The kernel file for Linux programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# Links a kernel file the way its CPU leaf says.
+build = "../../build/kernel-file.rs"
+
+[package.metadata.carrick]
+linted = ["host", "guest"]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "carrick-kernel-linux"
+test = false
+
+[dependencies]
+carrick-guest-linux.workspace = true
+carrick-kernel.workspace = true
+carrick-linux-abi.workspace = true
+carrick-wire.workspace = true
+
+[target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
+carrick-cpu-arm64.workspace = true
+
+[target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
+carrick-cpu-x86.workspace = true
