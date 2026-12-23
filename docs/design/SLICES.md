@@ -473,10 +473,10 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 | In the first cut | Later, in 1.4 |
 |---|---|
-| `System`, `Machine::{new, builder, run}`, `Builder::{cpus, memory, seed, start}`, `LaunchSpec` | `Builder::kick_signal`, and what the library mustn't change |
-| `Stdio::{Null, Captured}` | `Piped`, `Inherit`, the reactor, lent descriptors |
+| `System`, `Machine::{new, builder, run}`, `Builder::{cpus, memory, seed, start}`, `LaunchSpec`. The caller says how long `start` may take | `Builder::kick_signal`, and what the library mustn't change |
+| `Stdio::{Null, Captured { most }}` | `Piped`, `Inherit`, the reactor, lent descriptors |
 | `Running::{loaded, wait, wait_with_output}` | `kill`, `take_stdout`, `take_stderr` |
-| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | a kernel that doesn't halt then. Today `shutdown` waits for it, however long that takes |
+| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | a kernel that goes quiet. Today `run` and `shutdown` wait for it, however long that takes. Dropping the machine is the way out |
 | `Link`, `ReplyTo`, `GuestBuf`, the host's own list of slots, and an `Error` that carries the wreck | the errors of 1.3e |
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
@@ -487,11 +487,13 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **An embedder can read how often the host refused to run the guest:** `Machine::entry_refusals` passes on what the adapter counts (D4.2, #4436).
 
-**`Captured` needs no thread.** Copying bytes into a `Vec` is no I/O, so the CPU's own thread does it and answers. That stays when the reactor comes.
+**`Captured` needs no thread.** Copying bytes into a `Vec` is no I/O, so the CPU's own thread does it and answers. That stays when the reactor comes. The copy holds only that stream's lock, so nobody else waits for it.
+
+**`Captured { most }` has a limit, and the caller names it.** Without one, a program that prints for ever fills up the host's memory: in T5's review, a machine of 64 MiB got its process killed with a single doorbell. The host keeps the first `most` bytes. Then it closes its end, as whoever reads a pipe may, and answers `Closed`. The kernel gives its program whatever a closed pipe gives, and the machine goes on. `Output` says that something is missing (`Kept::cut`). And one request carries at most 1 MiB, so the host is soon done with it. Between two requests it looks whether the machine is still wanted.
 
 **`peer` is here from the start.** It is the first guest that uses the host's interrupt and the doorbell through our own CPU layers. On the m4 those two have never met. Better here than in T6.
 
-*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (21 cases, each from two CPUs), `a_dropped_reply_is_an_error`, `a_ring_that_is_full`, `a_kernel_that_never_stops_sending`, `captured_bytes_come_out_in_order`, `an_error_of_a_program_is_only_its_own`, `a_program_that_nobody_waits_for`, `a_program_that_is_over_is_forgotten`, `a_kernel_that_panics_says_why`, `a_kernel_that_just_halts_is_an_error`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `a_cpu_without_a_thread_is_an_error` (Linux), `what_no_machine_can_be`, `what_a_machine_starts_with`, `a_program_may_go_on_for_a_while`, `shutdown_joins_every_thread`, `shutdown_waits_for_every_thread`. *Without a machine:* `a_report_is_heard_at_once`, `nothing_starts_once_it_stops`, `the_first_fault_counts`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `SlotTakenTwice`, `RingNeverEnds`, `DroppedReplyIsGood`, `FailureNotLookedAt`. *It checks itself:* only a slot that is out gets an answer.
+*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (22 cases, each from two CPUs), `a_dropped_reply_is_an_error`, `a_ring_that_is_full`, `a_kernel_that_never_stops_sending`, `captured_bytes_come_out_in_order`, `a_program_that_prints_for_ever`, `a_flood_ends_with_the_machine`, `a_long_copy_holds_up_nobody`, `an_error_of_a_program_is_only_its_own`, `a_program_that_nobody_waits_for`, `a_program_that_is_over_is_forgotten`, `a_kernel_that_panics_says_why`, `a_kernel_that_just_halts_is_an_error`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `a_cpu_without_a_thread_is_an_error` (Linux), `a_machine_has_until_then_to_start`, `a_machine_that_has_started_too_much`, `what_no_machine_can_be`, `what_a_machine_starts_with`, `a_program_may_go_on_for_a_while`, `shutdown_joins_every_thread`, `shutdown_waits_for_every_thread`. *Without a machine:* `a_report_is_heard_at_once`, `nothing_starts_once_it_stops`, `the_first_fault_counts`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `SlotTakenTwice`, `RingNeverEnds`, `DroppedReplyIsGood`, `FailureNotLookedAt`, `KeepsEverything`, `CutInSilence`, `FloodGoesOn`, `CopiesUnderTheLock`, `StartHasNoEnd`, and `AnyLengthPasses` in `carrick-wire`. *It checks itself:* only a slot that is out gets an answer.
 
 ### T6 Output and commands: the line (B)
 
@@ -1122,7 +1124,7 @@ T5's table says what the first cut has. *Files, for both:* `crates/carrick/src/{
 pub struct System;                          impl System { pub fn from_kernel_file(bytes: Vec<u8>) -> System; }
 pub struct Machine;                         // `Clone`. The last one to go stops the machine
 impl Machine {
-    pub fn new(system: System) -> Result<Machine, Error>;          pub fn builder(system: System) -> Builder;
+    pub fn new(system: System, within: Duration) -> Result<Machine, Error>;   pub fn builder(system: System) -> Builder;
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn entry_refusals(&self) -> u64;
     #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
@@ -1130,22 +1132,23 @@ impl Machine {
 impl Builder {                              // two CPUs and 1 GiB, unless told otherwise
     pub fn cpus(self, n: u32) -> Builder;   pub fn memory(self, bytes: u64) -> Builder;
     pub fn kick_signal(self, signal: i32) -> Builder;              pub fn seed(self, seed: [u8; 32]) -> Builder;
-    pub fn start(self) -> Result<Machine, Error>;
+    pub fn start(self, within: Duration) -> Result<Machine, Error>;
 }
-pub struct LaunchSpec { pub personality: PersonalityName, pub payload: Vec<u8>, pub stdout: Stdio, pub stderr: Stdio }
-pub enum Stdio { Null, Captured, Piped, Inherit }                   // `Inherit` lends this process's own
+pub struct LaunchSpec { pub personality: PersonalityName, pub payload: Vec<u8>, pub stdout: Stdio, pub stderr: Stdio }   // `new` leaves both `Null`
+pub enum Stdio { Null, Captured { most: usize }, Piped, Inherit }   // `Inherit` lends this process's own
 impl Running {
     pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self) -> Result<(), Error>;
     pub fn wait(&self) -> Result<End, Error>;                      pub fn wait_with_output(self) -> Result<Output, Error>;
     pub fn take_stdout(&mut self) -> Option<PipeReader>;           pub fn take_stderr(&mut self) -> Option<PipeReader>;
 }
-pub struct Output { pub end: End, pub stdout: Vec<u8>, pub stderr: Vec<u8> }     // empty unless captured
+pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          // empty unless captured
+pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
 pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 },
                  HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
 pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
-pub use carrick_wire::{End, How, PersonalityName, StartError};      pub use carrick_machine::{Crash, RegisterFile, Wreck};   // the same types, not new ones
+pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};      pub use carrick_machine::{Crash, RegisterFile, Wreck};   // the same types, not new ones
 
 // inside: link.rs
 pub(crate) struct Link;                     impl Bell for Link { fn ring(&self, cpu: CpuId); }
@@ -1164,7 +1167,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 - **`Wreck`** comes from whoever noticed first. A halt with `FATAL` brings the crash records, `Stop::Broken` the backend's words, and a bad request the link's. Each CPU's `on_stop` adds that CPU's registers.
 - **`shutdown`:** programs may go on for `grace`, then they are killed. Threads of lent streams get the same time again. If one still blocks, the machine has stopped, but `Stuck` says which stream, and guest memory stays until it lets go. Another clone of the `Machine` answers `Stopped` from then on.
 - **`shutdown_counted`** reads the counts after the kernel has halted. Its last act before that is the idle check, so the numbers are final.
-- **`Machine::new` returns** when the first `NextCommand` arrives. If the kernel dies first, the error carries its last words.
+- **`Machine::new` returns** when the first `NextCommand` arrives. If the kernel dies first, or the caller's time is up, the error carries the kernel's last words and each CPU's registers.
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 

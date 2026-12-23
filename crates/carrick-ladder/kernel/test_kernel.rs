@@ -31,4 +31,4 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 #[used]
 #[unsafe(link_section = ".note.carrick")]
 static NOTE: ElfNote = note([TOY, NOBODY, NOBODY, NOBODY]);
-const NOBODY: PersonalityName = PersonalityName::new("");
+const NOBODY: PersonalityName = PersonalityName::of(b"");

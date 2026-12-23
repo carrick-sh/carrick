@@ -6,16 +6,18 @@
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use carrick::{LaunchSpec, Machine, PersonalityName, Stdio, System};
+//! use std::time::Duration;
 //!
-//! let machine = Machine::new(System::from_kernel_file(std::fs::read("kernel")?))?;
+//! let system = System::from_kernel_file(std::fs::read("kernel")?);
+//! let machine = Machine::new(system, Duration::from_secs(10))?;
+//! let hello = LaunchSpec::new(PersonalityName::of(b"toy"), std::fs::read("hello")?);
 //! let program = machine.run(LaunchSpec {
-//!     personality: PersonalityName::new("toy"),
-//!     payload: std::fs::read("hello")?,
-//!     stdout: Stdio::Captured,
-//!     stderr: Stdio::Null,
+//!     stdout: Stdio::Captured { most: 1 << 20 },
+//!     ..hello
 //! })?;
 //! let output = program.wait_with_output()?;
-//! machine.shutdown(std::time::Duration::ZERO)?;
+//! assert!(!output.stdout.cut, "it said more than 1 MiB");
+//! machine.shutdown(Duration::ZERO)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -30,7 +32,7 @@ pub mod mistakes;
 
 pub use api::*;
 pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
-pub use carrick_wire::{End, How, PersonalityName, StartError};
+pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

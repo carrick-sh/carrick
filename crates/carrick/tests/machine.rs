@@ -10,7 +10,8 @@ use carrick_bare::{
     peer::{COMMAND_LEN, PERSONALITY, Step, data},
 };
 use carrick_wire::{
-    Gpa, HostError, JobId, News, Offer, Racy, Request, SLOTS, Slot, Span, StreamId, bytes_of,
+    Gpa, HostError, JobId, MOST_BYTES, News, Offer, Racy, Request, SLOTS, Slot, Span, StreamId,
+    bytes_of,
 };
 use std::{
     sync::{Arc, LazyLock},
@@ -27,7 +28,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone()).start().expect("a machine")
+    builder(KERNEL.clone()).start(LIMIT).expect("a machine")
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
@@ -108,17 +109,23 @@ impl Script {
         LaunchSpec {
             personality: PERSONALITY,
             payload: self.0.iter().flat_map(bytes_of).copied().collect(),
-            stdout: Stdio::Captured,
-            stderr: Stdio::Captured,
+            stdout: PLENTY,
+            stderr: PLENTY,
         }
     }
 }
+/// More than any script here sends.
+const PLENTY: Stdio = Stdio::Captured { most: 1 << 20 };
 const DONE: End = End {
     how: How::Exited,
     code: 7,
 };
 fn script() -> Script {
     Script::default()
+}
+fn all_of(bytes: impl Into<Vec<u8>>) -> Kept {
+    let (bytes, cut) = (bytes.into(), false);
+    Kept { bytes, cut }
 }
 /// The first program of a machine has job 1, and offers 1 and 2.
 fn good() -> Script {
@@ -153,7 +160,7 @@ fn each_slot_is_answered_once() {
             let program = machine.run(all.close(2).close(3).ended(job).end());
             let output = program.unwrap().wait_with_output().unwrap();
             assert_eq!(output.end, DONE);
-            let bytes = output.stdout.len() + output.stderr.len();
+            let bytes = output.stdout.bytes.len() + output.stderr.bytes.len();
             let wanted: u32 = [100..100 + EACH, 200..200 + EACH]
                 .iter()
                 .cloned()
@@ -213,6 +220,7 @@ fn a_malformed_slot_stops_the_machine() {
             ("a slot that is out", script().ask(5, next(room)).push(5), "slot 5, which is out already"),
             ("two commands", script().ask(5, next(room)).ask(6, next(room)), "two commands at once"),
             ("no room for a command", script().ask(5, next(span(0, 39))), "no room for one"),
+            ("more bytes than one request may have", script().ask(5, outside(carrick_machine::RAM_BASE, MOST_BYTES + 1)), "slot 5, which makes no sense"),
             ("bytes past the end of RAM", script().ask(5, outside(last_byte, 2)), "outside RAM"),
             ("bytes before RAM", script().ask(5, outside(Gpa(0), 1)), "outside RAM"),
             ("bytes that wrap", script().ask(5, outside(Gpa(u64::MAX), 2)), "outside RAM"),
@@ -292,14 +300,56 @@ fn captured_bytes_come_out_in_order() {
         stdout.extend_from_slice(&text);
         stderr.extend_from_slice(&text[1..6]);
         assert!(
-            output.stdout == stdout,
+            output.stdout == all_of(stdout),
             "standard output isn't what was sent"
         );
         assert!(
-            output.stderr == stderr,
+            output.stderr == all_of(stderr),
             "standard error isn't what was sent"
         );
         assert_eq!(output.end, DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+
+/// Its output has a limit. There the host closes its end, as whoever reads a pipe may, and says so to both
+/// sides. All the others go on.
+#[test]
+fn a_program_that_prints_for_ever() {
+    alone(|| {
+        const MOST: usize = 10_000;
+        let text: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let send = |stream, len| Request::Send {
+            stream: StreamId(stream),
+            from: span(0, len),
+        };
+        let closed = Some(HostError::Closed);
+        let machine = machine();
+        let all = script().put(0, &text).loaded(1).open(2, 1).open(3, 2);
+        let all = all.step(Step::WRITE, 5, &slot(send(2, 4096)));
+        let all = all.step(Step::REPEAT, 5, &[]);
+        // The last one that anybody took was only a part, and from then on there is nothing.
+        let all = all.expect(5, MOST as u64 % 4096, closed);
+        let all = all.call(send(2, 1), 0, closed).call(send(3, 5), 5, None);
+        let program = machine.run(LaunchSpec {
+            stdout: Stdio::Captured { most: MOST },
+            stderr: Stdio::Captured { most: 5 },
+            ..all.close(2).close(3).ended(1).end()
+        });
+        let output = program.unwrap().wait_with_output().unwrap();
+        let first: Vec<u8> = text.iter().copied().cycle().take(MOST).collect();
+        assert!(output.stdout.bytes == first, "it isn't what came first");
+        assert!(output.stdout.cut, "nobody says that it is cut");
+        // As much as there may be, and no more.
+        assert_eq!(output.stderr, all_of(&text[..5]));
+        assert_eq!(output.end, DONE);
+
+        let next = script().loaded(2).open(2, 3).call(send(2, 5), 5, None);
+        let program = machine.run(next.close(2).ended(2).end()).unwrap();
+        assert_eq!(
+            program.wait_with_output().unwrap().stdout,
+            all_of(&text[..5])
+        );
         machine.shutdown(Duration::ZERO).unwrap();
     });
 }
@@ -347,8 +397,8 @@ fn an_error_of_a_program_is_only_its_own() {
             matches!(why, Error::TooBig { most: m } if m == most),
             "{why}"
         );
-        // Job 3 never was one, but its number and its offers are gone.
-        let all = script().loaded(4).open(2, 6).close(2).ended(4);
+        // The kernel has heard nothing of that one, so this is job 3, with the next offers.
+        let all = script().loaded(3).open(2, 3).close(2).ended(3);
         let program = machine.run(of_length(most, all)).unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
         machine.shutdown(Duration::ZERO).unwrap();
@@ -368,7 +418,7 @@ fn a_ring_that_is_full() {
         let all = all.step(Step::ALL, 0, &slot(send)).ring();
         let all = all.wait(SLOTS as u32).close(2).ended(1);
         let output = machine.run(all.end()).unwrap().wait_with_output().unwrap();
-        assert_eq!(output.stdout, [b'x'; SLOTS]);
+        assert_eq!(output.stdout, all_of([b'x'; SLOTS]));
         machine.shutdown(Duration::ZERO).unwrap();
     });
 }
@@ -396,7 +446,7 @@ fn a_kernel_that_never_stops_sending() {
 fn what_a_machine_starts_with() {
     alone(|| {
         let seed_of = |builder: Builder| {
-            let machine = builder.start().unwrap();
+            let machine = builder.start(LIMIT).unwrap();
             let send = Request::Send {
                 stream: StreamId(2),
                 from: span(0, 32),
@@ -405,7 +455,7 @@ fn what_a_machine_starts_with() {
             let all = all.call(send, 32, None).close(2).ended(1);
             let output = machine.run(all.end()).unwrap().wait_with_output();
             machine.shutdown(Duration::ZERO).unwrap();
-            output.unwrap().stdout
+            output.unwrap().stdout.bytes
         };
         let new = || builder(KERNEL.clone());
         assert_eq!(seed_of(new().seed([7; 32])), [7; 32]);
@@ -414,7 +464,7 @@ fn what_a_machine_starts_with() {
         assert_ne!(one, [0; 32]);
 
         // Without a builder, there are two CPUs. A third one's step would stop the kernel.
-        let machine = Machine::new(System::from_kernel_file(KERNEL.clone())).unwrap();
+        let machine = Machine::new(System::from_kernel_file(KERNEL.clone()), LIMIT).unwrap();
         let program = machine.run(script().on(1).loaded(1).on(0).ended(1).end());
         assert_eq!(program.unwrap().wait().unwrap(), DONE);
         let program = machine.run(script().on(2).end()).unwrap();
@@ -513,7 +563,11 @@ fn a_cpu_that_cant_be_made_is_an_error() {
         let last = note.expect("a note") + owner.len() + 72 + 11 * 16;
         kernel[last..last + 4].copy_from_slice(bytes_of(&0x7777u32));
         for cpus in [1, 4] {
-            let why = builder(kernel.clone()).cpus(cpus).start().err().unwrap();
+            let why = builder(kernel.clone())
+                .cpus(cpus)
+                .start(LIMIT)
+                .err()
+                .unwrap();
             let words = why.to_string();
             assert!(words.contains("couldn't be made"), "{words}");
             assert!(words.contains("sets register 0x7777"), "{words}");
@@ -538,7 +592,7 @@ fn a_cpu_without_a_thread_is_an_error() {
         unsafe { libc::alarm(LIMIT.as_secs() as u32) };
         let mut kernel = Vec::new();
         stdin().read_to_end(&mut kernel).unwrap();
-        let why = builder(kernel).cpus(4).start().err().unwrap();
+        let why = builder(kernel).cpus(4).start(LIMIT).err().unwrap();
         assert!(matches!(why, Error::Host(_)), "{why}");
         let words = why.to_string();
         assert!(words.contains("CPU 0 couldn't be made"), "{words}");
@@ -560,7 +614,7 @@ fn a_cpu_without_a_thread_is_an_error() {
 #[test]
 fn what_no_machine_can_be() {
     alone(|| {
-        let start = |change: fn(Builder) -> Builder| change(builder(KERNEL.clone())).start();
+        let start = |change: fn(Builder) -> Builder| change(builder(KERNEL.clone())).start(LIMIT);
         for (what, start) in [
             ("no CPU", start(|b| b.cpus(0))),
             ("too many CPUs", start(|b| b.cpus(65))),
@@ -568,7 +622,14 @@ fn what_no_machine_can_be() {
             ("an odd amount of memory", start(|b| b.memory(RAM + 4096))),
         ] {
             match start.err() {
-                Some(Error::Host(why)) => assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput),
+                Some(Error::Host(why)) => {
+                    assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput);
+                    let words = why.to_string();
+                    assert!(
+                        words.starts_with("a machine can't have "),
+                        "{what}: {words}"
+                    );
+                }
                 other => panic!("{what}: {other:?}"),
             }
         }
@@ -577,7 +638,7 @@ fn what_no_machine_can_be() {
             matches!(small, Some(Error::BadKernel(BadKernel::TooBig))),
             "{small:?}"
         );
-        let text = builder(b"not a kernel".to_vec()).start().err();
+        let text = builder(b"not a kernel".to_vec()).start(LIMIT).err();
         assert!(matches!(text, Some(Error::BadKernel(_))), "{text:?}");
     });
 }
@@ -592,7 +653,7 @@ fn nothing_is_left(what: &str) {
 }
 #[cfg(target_os = "macos")]
 fn nothing_is_left(what: &str) {
-    drop(builder(KERNEL.clone()).start().expect(what));
+    drop(builder(KERNEL.clone()).start(LIMIT).expect(what));
 }
 
 /// Each CPU's thread has the machine open for as long as it runs.
@@ -600,7 +661,7 @@ fn nothing_is_left(what: &str) {
 fn shutdown_joins_every_thread() {
     alone(|| {
         for round in 0..30 {
-            let first = builder(KERNEL.clone()).cpus(4).start().unwrap();
+            let first = builder(KERNEL.clone()).cpus(4).start(LIMIT).unwrap();
             let program = first.run(good().end()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
             let clone = first.clone();

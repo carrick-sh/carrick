@@ -84,7 +84,7 @@ impl Link {
         Next::Leave
     }
     /// The machine is broken. The first to say so is the one to believe.
-    fn fail(&self, why: String) {
+    pub fn fail(&self, why: String) {
         self.board.note_fault(why);
         self.kick_all();
     }
@@ -165,6 +165,10 @@ impl Bell for Link {
             SLOTS
         };
         for _ in 0..=most {
+            // Each may be a long copy, and there may be thousands.
+            if self.board.is_ending() && !wrong!(FloodGoesOn) {
+                return;
+            }
             let slot = match wire.rings(cpu).outbox.pop() {
                 Ok(None) => return,
                 Ok(Some(slot)) => slot,
@@ -356,14 +360,15 @@ impl GuestBuf {
         let all = self.ram.bytes(self.span.at, self.span.len.into());
         all.expect("these bytes are in RAM")
     }
-    /// All of them, behind what `to` has already.
-    pub fn append_to(&self, to: &mut Vec<u8>) -> Result<(), TryReserveError> {
+    /// The first `most` of them, behind what `to` has already. Says how many that were.
+    pub fn append_to(&self, to: &mut Vec<u8>, most: usize) -> Result<usize, TryReserveError> {
         let all = self.all();
-        to.try_reserve(all.len())?;
+        let some = all.part(0, most).unwrap_or(all);
+        to.try_reserve(some.len())?;
         let old = to.len();
-        to.resize(old.saturating_add(all.len()), 0);
-        all.copy_to(to.split_at_mut(old).1);
-        Ok(())
+        to.resize(old.saturating_add(some.len()), 0);
+        some.copy_to(to.split_at_mut(old).1);
+        Ok(some.len())
     }
     /// One behind the other from the start, and how many bytes that were. `None` if they don't fit.
     pub fn fill(&self, parts: [&[u8]; 2]) -> Option<u64> {

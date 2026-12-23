@@ -95,7 +95,7 @@ fn read<S: Sys>(
     let needed = Command {
         verb: command.verb,
         job: JobId(job),
-        personality: PersonalityName::new(""),
+        personality: PersonalityName::of(b""),
         stdio: [Offer::NONE; 3],
         payload: 0,
     };

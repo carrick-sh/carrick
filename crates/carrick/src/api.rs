@@ -1,7 +1,7 @@
 //! What an embedder sees.
 use crate::{
     backend::{self, Vm},
-    jobs::Board,
+    jobs::{Board, Pipe},
     link::Link,
     lock,
 };
@@ -15,7 +15,7 @@ use std::{
     mem::take,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What runs in the machine: a kernel, and the kinds of program that it knows.
@@ -30,7 +30,9 @@ impl System {
 }
 
 /// A running machine. The last clone to go stops it, whatever its programs are doing, and waits until its
-/// threads have ended.
+/// threads have ended. So keep one for as long as a program should run.
+///
+/// After a `fork`, the child has none of its threads. All that the child may do is become another program.
 #[derive(Clone)]
 pub struct Machine(Arc<Up>);
 struct Up {
@@ -40,9 +42,9 @@ struct Up {
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 impl Machine {
-    /// Two CPUs and 1 GiB. It returns when the kernel is up.
-    pub fn new(system: System) -> Result<Machine, Error> {
-        Machine::builder(system).start()
+    /// Two CPUs and 1 GiB. As [`Builder::start`], it returns when the kernel is up.
+    pub fn new(system: System, within: Duration) -> Result<Machine, Error> {
+        Machine::builder(system).start(within)
     }
     pub fn builder(system: System) -> Builder {
         Builder {
@@ -52,12 +54,14 @@ impl Machine {
             seed: None,
         }
     }
-    /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say.
+    /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
+    /// doesn't keep the machine.
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
-        let job = self.0.board.launch(&what.into())?;
+        let (job, output) = self.0.board.launch(&what.into())?;
         Ok(Running {
             board: self.0.board.clone(),
             job,
+            output,
         })
     }
     /// How often the host refused to run a CPU for a moment, and it was tried again. A few aren't a problem.
@@ -67,6 +71,8 @@ impl Machine {
     /// Programs may go on for `grace`. Then the kernel ends them, and the machine stops. When this returns,
     /// nothing is left of it but the memory that other clones keep. They answer [`Error::Stopped`] from
     /// now on.
+    ///
+    /// It waits for the kernel, for as long as that takes. To be rid of a machine at once, drop it.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
         self.shutdown_counted(grace).map(drop)
     }
@@ -127,12 +133,18 @@ impl Builder {
         self.seed = Some(seed);
         self
     }
-    /// Returns when the kernel is up.
-    pub fn start(self) -> Result<Machine, Error> {
-        self.start_with(|link| link)
+    /// Returns when the kernel is up. If it isn't after `within`, the machine is stopped, and the error says
+    /// what its CPUs were doing.
+    pub fn start(self, within: Duration) -> Result<Machine, Error> {
+        self.start_with(within, |link| link)
     }
     /// What a CPU rings may be something else in a test.
-    fn start_with(self, bell: impl FnOnce(Arc<Link>) -> Arc<dyn Bell>) -> Result<Machine, Error> {
+    fn start_with(
+        self,
+        within: Duration,
+        bell: impl FnOnce(Arc<Link>) -> Arc<dyn Bell>,
+    ) -> Result<Machine, Error> {
+        let start = Instant::now();
         let kernel = KernelFile::parse(&self.system.file, Vm::MACHINE).map_err(Error::BadKernel)?;
         let cpus = CpuCount::new(self.cpus).ok_or_else(|| {
             let what = format!("a machine can't have {} CPUs", self.cpus);
@@ -146,13 +158,13 @@ impl Builder {
         let link = Arc::new(Link::new(board.clone()));
         let ram = self.memory;
         let (vm, facts) = backend::create(&VmConfig { cpus, ram }, bell(link.clone()))?;
-        let start = Start {
+        let first = Start {
             cpus,
             facts: &facts,
             seed,
             own: 0,
         };
-        let loaded = kernel.load(vm.ram(), &start).map_err(Error::BadKernel)?;
+        let loaded = kernel.load(vm.ram(), &first).map_err(Error::BadKernel)?;
         let vm = Arc::new(vm);
         link.connect(vm.clone(), loaded.record);
 
@@ -175,13 +187,16 @@ impl Builder {
         let threads = Mutex::new(threads.collect());
         // From here on it belongs to the CPUs' threads.
         drop(vm);
-        let machine = Machine(Arc::new(Up {
+        let up = Up {
             board,
             link,
             threads,
-        }));
-        machine.0.board.is_up()?;
-        Ok(machine)
+        };
+        if up.board.is_up(within.saturating_sub(start.elapsed()))? {
+            return Ok(Machine(Arc::new(up)));
+        }
+        up.link.fail(format!("the kernel wasn't up in {within:?}"));
+        Err(up.board.over())
     }
 }
 fn chance() -> io::Result<[u8; 32]> {
@@ -193,7 +208,7 @@ fn chance() -> io::Result<[u8; 32]> {
     }
 }
 
-/// What to run.
+/// What to run. More may come, so begin with [`LaunchSpec::new`].
 pub struct LaunchSpec {
     /// Which kind of program it is. The kernel file says which it knows.
     pub personality: PersonalityName,
@@ -202,21 +217,36 @@ pub struct LaunchSpec {
     pub stdout: Stdio,
     pub stderr: Stdio,
 }
+impl LaunchSpec {
+    /// Nobody hears what it says.
+    pub fn new(personality: PersonalityName, payload: Vec<u8>) -> LaunchSpec {
+        LaunchSpec {
+            personality,
+            payload,
+            stdout: Stdio::Null,
+            stderr: Stdio::Null,
+        }
+    }
+}
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stdio {
     /// Nowhere.
     Null,
-    /// Into [`Output`]. All of it stays in this process's memory until somebody asks.
-    Captured,
+    /// Into [`Output`]. The first `most` bytes stay in this process's memory until somebody asks. If the
+    /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.
+    Captured { most: usize },
 }
 
 /// A program that was started. If this goes, the program goes on, and what it writes from then on is
-/// refused.
+/// refused. If the machine goes, so does the program.
+#[must_use = "without it, whatever the program writes is refused"]
 pub struct Running {
     /// Not the machine: nobody has to let go of this for the machine to stop.
     board: Arc<Board>,
     job: JobId,
+    /// Standard output and error.
+    output: [Arc<Pipe>; 2],
 }
 impl Running {
     /// Waits until the program has loaded, or never will.
@@ -229,7 +259,8 @@ impl Running {
     }
     pub fn wait_with_output(self) -> Result<Output, Error> {
         let end = self.wait()?;
-        let [stdout, stderr] = self.board.take_output(self.job);
+        let written = |pipe: &Arc<Pipe>| take(&mut *lock(&pipe.kept));
+        let [stdout, stderr] = self.output.each_ref().map(written);
         Ok(Output {
             end,
             stdout,
@@ -246,8 +277,16 @@ impl Drop for Running {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub end: End,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    pub stdout: Kept,
+    pub stderr: Kept,
+}
+/// What a program wrote, from its first byte on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub bytes: Vec<u8>,
+    /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this
+    /// process had no memory left.
+    pub cut: bool,
 }
 /// What happened in a machine's life. Exact, because it has stopped.
 #[doc(hidden)]
@@ -356,23 +395,68 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
-    use carrick_machine::CpuId;
+    use carrick_bare::peer::{COMMAND_LEN, Step, data};
+    use carrick_machine::{CpuId, RAM_BASE};
+    use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
+
+    const RAM: u64 = 64 << 20;
+    /// Far longer than any test takes.
+    const LIMIT: Duration = Duration::from_secs(20);
 
     fn builder() -> Builder {
         let kernel = carrick_bare::build_kernel("carrick-bare", "peer");
-        Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20)
+        Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
+    }
+    fn machine() -> Machine {
+        builder().start(LIMIT).expect("a machine")
     }
     /// It has nothing to do, so it never ends.
     fn nothing() -> LaunchSpec {
         LaunchSpec {
-            personality: carrick_bare::peer::PERSONALITY,
-            payload: Vec::new(),
-            stdout: Stdio::Captured,
-            stderr: Stdio::Captured,
+            stdout: Stdio::Captured { most: 1 << 30 },
+            stderr: Stdio::Captured { most: 1 << 30 },
+            ..LaunchSpec::new(carrick_bare::peer::PERSONALITY, Vec::new())
         }
     }
-    /// A Mac's process has one machine at a time.
-    static ONE: Mutex<()> = Mutex::new(());
+    /// The kernel sends so many times as much as one request can, all with one doorbell. It begins when the
+    /// next program is launched.
+    fn flood(times: u32) -> LaunchSpec {
+        #[repr(align(128))]
+        struct Bytes([u8; 128]);
+        let (stream, offer) = (StreamId(2), Offer(1));
+        let (at, len) = (RAM_BASE, MOST_BYTES);
+        let from = Span { at, len };
+        let into = Span {
+            at: data(RAM_BASE.0 + RAM),
+            len: COMMAND_LEN,
+        };
+        let all = [
+            Request::NextCommand { into },
+            Request::Open { stream, offer },
+        ];
+        let all = (all.into_iter()).chain((0..times).map(|_| Request::Send { stream, from }));
+        let mut steps = Vec::new();
+        let mut step = |what, n, bytes| steps.push(Step { what, n, bytes });
+        for (request, n) in all.zip(10..) {
+            let mut slot = Bytes([0; 128]);
+            let place = Racy::of(&mut slot.0);
+            place.view::<Slot>(0).expect("aligned").ask(&request);
+            step(Step::WRITE, n, slot.0);
+            step(Step::PUSH, n, [0; 128]);
+            if let Request::NextCommand { .. } = request {
+                step(Step::RING, 0, [0; 128]);
+                step(Step::WAIT, 1, [0; 128]);
+            }
+        }
+        step(Step::RING, 0, [0; 128]);
+        LaunchSpec {
+            payload: steps.iter().flat_map(bytes_of).copied().collect(),
+            ..nothing()
+        }
+    }
+    fn alone(test: impl FnOnce() + Send + 'static) {
+        carrick_bare::alone(LIMIT, test)
+    }
 
     /// Rings so many times, and then falls off.
     struct Loose(Arc<Link>, Mutex<u32>);
@@ -394,78 +478,160 @@ mod tests {
     /// It panics on a CPU's own thread, inside `Cpu::run`, so no stop ever tells of it.
     #[test]
     fn a_panic_in_the_bell_is_an_error() {
-        let _one = lock(&ONE);
-        let start = |rings| builder().start_with(|link| Arc::new(Loose(link, Mutex::new(rings))));
-        // Before the kernel is up.
-        fell_off(start(0).err().expect("nobody has rung"));
-        // And with a program in it. Once that has begun, the kernel rings for the next command.
-        let machine = start(1).expect("one ring is enough");
-        let program = machine.run(nothing()).expect("it was launched");
-        fell_off(program.wait().expect_err("nobody has rung"));
-        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).expect_err("it broke");
-        fell_off(why);
+        alone(|| {
+            let start = |rings| {
+                builder().start_with(LIMIT, |link| Arc::new(Loose(link, Mutex::new(rings))))
+            };
+            // Before the kernel is up.
+            fell_off(start(0).err().expect("nobody has rung"));
+            // And with a program in it. Once that has begun, the kernel rings for the next command.
+            let machine = start(1).expect("one ring is enough");
+            let program = machine.run(nothing()).expect("it was launched");
+            fell_off(program.wait().expect_err("nobody has rung"));
+            let ShutdownError::Failed(why) =
+                machine.shutdown(Duration::ZERO).expect_err("it broke");
+            fell_off(why);
+        });
+    }
+
+    /// As from a kernel that never asks for a program.
+    #[test]
+    fn a_machine_has_until_then_to_start() {
+        struct Deaf;
+        impl Bell for Deaf {
+            fn ring(&self, _: CpuId) {}
+        }
+        alone(|| {
+            let within = Duration::from_millis(100);
+            let why = builder().start_with(within, |_| Arc::new(Deaf)).err();
+            let Some(Error::Kernel(wreck)) = why else {
+                panic!("nobody has heard the kernel: {why:?}")
+            };
+            assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
+            assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            // And it's gone, so the next one can start.
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    /// While a CPU's thread copies, the others and the embedder go on.
+    #[test]
+    fn a_long_copy_holds_up_nobody() {
+        alone(|| {
+            let machine = machine();
+            let program = machine.run(flood(1)).expect("it was launched");
+            let copying = lock(&program.output[0].kept);
+            let _next = machine.run(nothing()).expect("it was launched");
+            while Arc::strong_count(&program.output[0]) == 1 {
+                thread::yield_now();
+            }
+            assert!(!machine.0.board.is_stopping());
+            drop(copying);
+        });
+    }
+
+    /// The kernel has sent 200 MiB, and the first of them is on its way. When the machine goes, nobody needs
+    /// the rest.
+    #[test]
+    fn a_flood_ends_with_the_machine() {
+        alone(|| {
+            let machine = machine();
+            let program = machine.run(flood(200)).expect("it was launched");
+            let copying = lock(&program.output[0].kept);
+            let _next = machine.run(nothing()).expect("it was launched");
+            while Arc::strong_count(&program.output[0]) == 1 {
+                thread::yield_now();
+            }
+            let gone = thread::spawn(move || drop(machine));
+            while !program.board.is_stopping() {
+                thread::yield_now();
+            }
+            drop(copying);
+            gone.join().expect("it stops");
+            let kept = lock(&program.output[0].kept);
+            let more = kept.bytes.len() - MOST_BYTES as usize;
+            assert_eq!(more, 0, "so many bytes came after the end");
+            assert!(!kept.cut);
+        });
     }
 
     #[test]
     fn a_dropped_reply_is_an_error() {
-        let _one = lock(&ONE);
-        let machine = builder().start().expect("a machine");
-        machine.0.board.drop_the_question();
-        let Err(Error::Kernel(wreck)) = machine.run(nothing()) else {
-            panic!("it asks again")
-        };
-        let words = wreck.to_string();
-        assert!(words.contains("left: Some(Unanswered)"), "{words}");
+        alone(|| {
+            let machine = machine();
+            machine.0.board.drop_the_question();
+            let Err(Error::Kernel(wreck)) = machine.run(nothing()) else {
+                panic!("it asks again")
+            };
+            let words = wreck.to_string();
+            assert!(words.contains("left: Some(Unanswered)"), "{words}");
+        });
+    }
+
+    /// The kernel hasn't heard of it, and goes on.
+    #[test]
+    fn a_machine_that_has_started_too_much() {
+        alone(|| {
+            let machine = machine();
+            machine.0.board.use_up_the_numbers();
+            for _ in 0..2 {
+                let why = machine.run(nothing()).err().expect("no number is left");
+                assert!(matches!(why, Error::Host(_)), "{why}");
+            }
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
     }
 
     /// Not only the last clone's drop does.
     #[test]
     fn shutdown_waits_for_every_thread() {
-        let _one = lock(&ONE);
-        let machine = builder().start().expect("a machine");
-        let other = machine.clone();
-        assert_eq!(lock(&other.0.threads).len(), 2);
-        machine.shutdown(Duration::ZERO).expect("it stops");
-        let left = take(&mut *lock(&other.0.threads));
-        assert!(left.is_empty(), "nobody waited for {left:?}");
+        alone(|| {
+            let machine = machine();
+            let other = machine.clone();
+            assert_eq!(lock(&other.0.threads).len(), 2);
+            machine.shutdown(Duration::ZERO).expect("it stops");
+            let left = take(&mut *lock(&other.0.threads));
+            assert!(left.is_empty(), "nobody waited for {left:?}");
+        });
     }
 
     /// Else a machine that runs for months would keep a little of every program.
     #[test]
     fn a_program_that_is_over_is_forgotten() {
-        use carrick_wire::{News, Offer, StreamId};
-        let _one = lock(&ONE);
-        let machine = builder().start().expect("a machine");
-        // The kernel's side of it, without the kernel.
-        let board = &machine.0.board;
-        let over = News::Ended(End {
-            how: carrick_wire::How::Exited,
-            code: 0,
-        });
-        for _ in 0..3 {
-            // Whoever started it goes last, and then first.
-            let program = machine.run(nothing()).expect("it was launched");
-            let job = program.job;
-            assert_eq!(board.sizes(), [1, 2, 0]);
-            board.report(job, News::Loaded).expect("it was launched");
-            board.report(job, over).expect("it was loaded");
-            assert_eq!(board.sizes(), [1, 0, 0]);
-            program.wait().expect("it has ended");
-            drop(program);
-            assert_eq!(board.sizes(), [0, 0, 0]);
+        use carrick_wire::News;
+        alone(|| {
+            let machine = machine();
+            // The kernel's side of it, without the kernel.
+            let board = &machine.0.board;
+            let over = News::Ended(End {
+                how: carrick_wire::How::Exited,
+                code: 0,
+            });
+            for _ in 0..3 {
+                // Whoever started it goes last, and then first.
+                let program = machine.run(nothing()).expect("it was launched");
+                let job = program.job;
+                assert_eq!(board.sizes(), [1, 2, 0]);
+                board.report(job, News::Loaded).expect("it was launched");
+                board.report(job, over).expect("it was loaded");
+                assert_eq!(board.sizes(), [1, 0, 0]);
+                program.wait().expect("it has ended");
+                drop(program);
+                assert_eq!(board.sizes(), [0, 0, 0]);
 
-            let program = machine.run(nothing()).expect("it was launched");
-            let job = program.job;
-            let offer = Offer(job.0 * 2);
-            board.open(StreamId(9), offer).expect("it was offered");
-            drop(program);
-            assert_eq!(board.sizes(), [1, 1, 1]);
-            board.report(job, News::Loaded).expect("it was launched");
-            board.report(job, over).expect("it was loaded");
-            assert_eq!(board.sizes(), [0, 0, 1]);
-            board.close(StreamId(9)).expect("it is open");
-            assert_eq!(board.sizes(), [0, 0, 0]);
-        }
-        machine.shutdown(Duration::ZERO).expect("it stops");
+                let program = machine.run(nothing()).expect("it was launched");
+                let job = program.job;
+                let offer = Offer(job.0 * 2);
+                board.open(StreamId(9), offer).expect("it was offered");
+                drop(program);
+                assert_eq!(board.sizes(), [1, 1, 1]);
+                board.report(job, News::Loaded).expect("it was launched");
+                board.report(job, over).expect("it was loaded");
+                assert_eq!(board.sizes(), [0, 0, 1]);
+                board.close(StreamId(9)).expect("it is open");
+                assert_eq!(board.sizes(), [0, 0, 0]);
+            }
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
     }
 }

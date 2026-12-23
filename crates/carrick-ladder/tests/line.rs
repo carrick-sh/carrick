@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Error, LaunchSpec, Machine, StartError, Stdio, System};
+use carrick::{Counts, Error, Kept, LaunchSpec, Machine, StartError, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
@@ -22,29 +22,37 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 }
 fn machine() -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(2).memory(64 << 20).start();
-    machine.expect("a machine")
+    let machine = Machine::builder(kernel).cpus(2).memory(64 << 20);
+    machine.start(LIMIT).expect("a machine")
 }
 fn program(name: &str) -> LaunchSpec {
     let spec = PROGRAMS.iter().find(|spec| spec.name == name);
     let host = TargetArch::host().expect("one of our two CPUs");
+    let code = committed_bytes(spec.expect("a toy program"), host);
     LaunchSpec {
-        personality: TOY,
-        payload: committed_bytes(spec.expect("a toy program"), host).expect("its code"),
-        stdout: Stdio::Captured,
-        stderr: Stdio::Null,
+        // More than any of them prints that ever stops.
+        stdout: Stdio::Captured { most: 1 << 20 },
+        ..LaunchSpec::new(TOY, code.expect("its code"))
     }
 }
 /// Runs it, and wants exactly this output.
 fn says(machine: &Machine, name: &str, wanted: &[u8]) {
     let running = machine.run(program(name)).expect("a launch");
     let output = running.wait_with_output().expect("it ends");
-    let same = output.stdout == wanted;
+    is(&output.stdout.bytes, wanted);
+    assert!(!output.stdout.cut, "it wrote more than that");
+    assert_eq!((output.end, output.stderr), (EXITED, Kept::default()));
+}
+fn is(got: &[u8], wanted: &[u8]) {
     // Pages of numbers would help nobody.
-    let got = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(40)]);
-    let len = output.stdout.len();
-    assert!(same, "the program's output is wrong: {len} bytes, {got:?}");
-    assert_eq!((output.end, output.stderr.len()), (EXITED, 0));
+    let (len, first) = (
+        got.len(),
+        String::from_utf8_lossy(&got[..got.len().min(40)]),
+    );
+    assert!(
+        got == wanted,
+        "the program's output is wrong: {len} bytes, {first:?}"
+    );
 }
 fn says_hello(machine: &Machine) {
     says(machine, "toy_hello", b"hello from toy\n")
@@ -103,7 +111,7 @@ fn a_program_that_never_runs_is_reported() {
     alone(|| {
         let machine = machine();
         let nobodys = LaunchSpec {
-            personality: PersonalityName::new("nobody"),
+            personality: PersonalityName::of(b"nobody"),
             ..program("toy_hello")
         };
         let too_long = LaunchSpec {
@@ -148,6 +156,26 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         drop(running);
         let counts = machine.shutdown_counted(LIMIT).expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
+    })
+}
+/// The host keeps only so much, and closes its end then. The program hears of that and ends, and the machine
+/// goes on.
+#[test]
+fn a_program_that_prints_for_ever() {
+    alone(|| {
+        let machine = machine();
+        let most = 10_000;
+        let running = machine.run(LaunchSpec {
+            stdout: Stdio::Captured { most },
+            ..program("toy_endless")
+        });
+        let output = running.expect("a launch").wait_with_output();
+        let output = output.expect("it ends");
+        is(&output.stdout.bytes, &b"still here\n".repeat(most)[..most]);
+        assert!(output.stdout.cut, "it wrote more than that");
+        assert_eq!(output.end, EXITED, "it heard that nobody takes more");
+        says_hello(&machine);
+        assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
 /// They end at any moment, and there is only one slot to say so.

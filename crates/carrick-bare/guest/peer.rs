@@ -178,6 +178,16 @@ mod guest {
                     let at = Gpa(data(ram_end).0 + u64::from(n));
                     self.ram(at, 32).copy_from(&self.record.seed);
                 }
+                Step::REPEAT => {
+                    let refused = (0..1000).any(|_| {
+                        self.push(n);
+                        A::doorbell();
+                        self.wait_for(1);
+                        let reply = self.table().slots[n as usize].answered();
+                        reply.expect("a good reply").error.is_some()
+                    });
+                    assert!(refused, "a thousand times, and nobody has refused it");
+                }
                 Step::FLOOD => assert_ne!(self.cpu, CpuId(0), "nobody would ring"),
                 Step::HALT => A::halt(HaltCode(n)),
                 Step::PANIC => {
@@ -302,7 +312,7 @@ mod guest {
     #[used]
     #[unsafe(link_section = ".note.carrick")]
     static NOTE: carrick_wire::ElfNote = {
-        let none = carrick_wire::PersonalityName::new("");
+        let none = carrick_wire::PersonalityName::of(b"");
         leaf::note([PERSONALITY, none, none, none])
     };
 }

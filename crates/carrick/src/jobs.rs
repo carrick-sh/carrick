@@ -1,21 +1,23 @@
 //! What the embedder and the kernel want from each other: programs, their output, and an end.
 //!
-//! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it.
+//! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it, so what a
+//! program writes has a lock of its own.
 use crate::{
-    Error, LaunchSpec, Stdio,
+    Error, Kept, LaunchSpec, Stdio,
     link::{Bad, GuestBuf, ReplyTo},
     lock,
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
 use carrick_wire::{
     Command, End, HostError, JobId, News, Offer, PersonalityName, Reply, StartError, StreamId,
-    Verb, bytes_of,
+    Verb, bytes_of, wrong,
 };
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     io,
     mem::{replace, take},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -38,6 +40,8 @@ struct Now {
 
     /// Nobody starts a program any more.
     stopping: bool,
+    /// Every CPU is to leave, and nobody has asked the kernel.
+    leaving: bool,
     /// What went wrong first.
     fault: Option<String>,
     registers: Vec<(CpuId, RegisterFile)>,
@@ -69,9 +73,7 @@ impl Over {
 }
 struct Job {
     state: State,
-    /// Its standard output and error, as far as they are captured.
-    kept: [Vec<u8>; 2],
-    /// Somebody can still ask for them.
+    /// Somebody can still ask what became of it.
     wanted: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -89,11 +91,47 @@ impl State {
         }
     }
 }
-/// Whose output, and which.
-#[derive(Clone, Copy)]
+/// Whose output, and where it goes. Its other end is the [`Running`](crate::Running), which may have gone.
 struct Sink {
     job: JobId,
-    which: usize,
+    pipe: Weak<Pipe>,
+}
+/// Keeps what one stream of a program says, up to a limit.
+pub(crate) struct Pipe {
+    most: usize,
+    /// Once it is cut, this end is closed.
+    pub kept: Mutex<Kept>,
+}
+impl Pipe {
+    fn new(most: usize) -> Arc<Pipe> {
+        Arc::new(Pipe {
+            most,
+            kept: Mutex::default(),
+        })
+    }
+    fn send(&self, from: &GuestBuf) -> Reply {
+        let mut kept = lock(&self.kept);
+        if kept.cut {
+            return refused(HostError::Closed);
+        }
+        let all = from.len() as usize;
+        let room = if wrong!(KeepsEverything) {
+            all
+        } else {
+            self.most.saturating_sub(kept.bytes.len())
+        };
+        let (count, error) = match from.append_to(&mut kept.bytes, room) {
+            Ok(count) if count == all => (count, None),
+            Ok(count) => (count, Some(HostError::Closed)),
+            // This process has no memory left for it.
+            Err(_) => (0, Some(HostError::Failed)),
+        };
+        kept.cut = error.is_some() && !wrong!(CutInSilence);
+        Reply {
+            count: count as u64,
+            error,
+        }
+    }
 }
 
 const TAKEN: Reply = Reply {
@@ -118,6 +156,7 @@ impl Board {
                 last_offer: 0,
                 streams: BTreeMap::new(),
                 stopping: false,
+                leaving: false,
                 fault: None,
                 registers: Vec::new(),
                 here: cpus,
@@ -149,28 +188,54 @@ impl Board {
 
 /// The embedder's side.
 impl Board {
-    /// The kernel is up when it asks for its first command.
-    pub fn is_up(&self) -> Result<(), Error> {
-        self.wait(|now| now.asking.is_some().then_some(()))
+    /// The kernel is up when it asks for its first command. False if it hasn't within that time.
+    pub fn is_up(&self, within: Duration) -> Result<bool, Error> {
+        let within = if wrong!(StartHasNoEnd) {
+            Duration::MAX
+        } else {
+            within
+        };
+        let quiet = |now: &mut Now| now.asking.is_none() && now.over.is_none();
+        let now = self
+            .changed
+            .wait_timeout_while(self.now(), within, quiet)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        match &now.over {
+            Some(over) => Err(over.error()),
+            None => Ok(now.asking.is_some()),
+        }
+    }
+    /// Waits until every CPU has left, and says why they have.
+    pub fn over(&self) -> Error {
+        match self.wait(|_| None::<Infallible>) {
+            Err(why) => why,
+        }
     }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
-    pub fn launch(&self, spec: &LaunchSpec) -> Result<JobId, Error> {
-        self.wait(|now| {
+    pub fn launch(&self, spec: &LaunchSpec) -> Result<Launched, Error> {
+        let (launched, command, (into, reply)) = self.wait(|now| {
             if now.stopping {
                 return Some(Err(Error::Stopped));
             }
-            let (into, reply) = now.asking.take()?;
-            Some(match now.launch(spec, &into) {
-                Ok((job, count)) => {
-                    reply.send(Reply { count, error: None });
-                    Ok(job)
-                }
-                Err(why) => {
-                    now.asking = Some((into, reply));
-                    Err(why)
-                }
-            })
-        })?
+            let room = now.asking.as_ref()?.0.len() as usize;
+            let most = room.saturating_sub(size_of::<Command>());
+            if spec.payload.len() > most {
+                return Some(Err(Error::TooBig { most }));
+            }
+            let (launched, command) = match now.launch(spec) {
+                Ok(new) => new,
+                // The kernel goes on asking.
+                Err(why) => return Some(Err(why)),
+            };
+            let asked = now.asking.take()?;
+            Some(Ok((launched, command, asked)))
+        })??;
+        // Nobody else has to wait for this copy. There is room for it, as we have seen.
+        if let Some(count) = into.fill([bytes_of(&command), &spec.payload]) {
+            reply.send(Reply { count, error: None });
+        }
+        Ok(launched)
     }
     pub fn loaded(&self, job: JobId) -> Result<(), Error> {
         self.wait(|now| match now.jobs.get(&job.0)?.state {
@@ -186,17 +251,11 @@ impl Board {
             State::Ended(end) => Some(Ok(end)),
         })?
     }
-    pub fn take_output(&self, job: JobId) -> [Vec<u8>; 2] {
-        let mut now = self.now();
-        let job = now.jobs.get_mut(&job.0);
-        job.map(|job| take(&mut job.kept)).unwrap_or_default()
-    }
     /// Nobody will ask for this one again.
     pub fn forget(&self, job: JobId) {
         let mut now = self.now();
         if let Some(it) = now.jobs.get_mut(&job.0) {
             it.wanted = false;
-            it.kept = Default::default();
             now.clear(job);
         }
     }
@@ -218,7 +277,7 @@ impl Board {
         let stop = Command {
             verb: Verb::Stop as u32,
             job: JobId(0),
-            personality: PersonalityName::new(""),
+            personality: PersonalityName::of(b""),
             stdio: [Offer::NONE; 3],
             payload: 0,
         };
@@ -226,14 +285,18 @@ impl Board {
         if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
             reply.send(Reply { count, error: None });
         }
-        match self.wait(|_| None::<()>) {
-            Ok(()) | Err(Error::Stopped) => Ok(()),
-            Err(why) => Err(why),
+        let why = self.over();
+        if matches!(why, Error::Stopped) {
+            Ok(())
+        } else {
+            Err(why)
         }
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
-        self.now().stopping = true;
+        let mut now = self.now();
+        now.stopping = true;
+        now.leaving = true;
     }
     /// How often a CPU rang, and how often one came back from running the guest.
     pub fn doorbells_and_stops(&self) -> (u64, u64) {
@@ -241,19 +304,21 @@ impl Board {
         (now.doorbells, now.stops)
     }
 }
+/// A program, and where its standard output and error go.
+type Launched = (JobId, [Arc<Pipe>; 2]);
 impl Now {
-    /// Writes the command, and says how long it is. If it fails, the kernel has heard nothing.
-    fn launch(&mut self, spec: &LaunchSpec, into: &GuestBuf) -> Result<(JobId, u64), Error> {
+    /// The kernel may answer to this command from now on.
+    fn launch(&mut self, spec: &LaunchSpec) -> Result<(Launched, Command), Error> {
         let next = |last: &mut u32| -> Result<u32, Error> {
             let all_used = || Error::Host(io::Error::other("this machine has started too much"));
             *last = last.checked_add(1).ok_or_else(all_used)?;
             Ok(*last)
         };
         let job = JobId(next(&mut self.last_job)?);
-        let mut offer = |how: &Stdio| -> Result<Offer, Error> {
+        let mut offer = |how: &Stdio| -> Result<(Offer, Arc<Pipe>), Error> {
             Ok(match how {
-                Stdio::Null => Offer::NONE,
-                Stdio::Captured => Offer(next(&mut self.last_offer)?),
+                Stdio::Null => (Offer::NONE, Pipe::new(0)),
+                Stdio::Captured { most } => (Offer(next(&mut self.last_offer)?), Pipe::new(*most)),
             })
         };
         let offers = [offer(&spec.stdout)?, offer(&spec.stderr)?];
@@ -262,26 +327,23 @@ impl Now {
             job,
             personality: spec.personality,
             // Nobody can lend a standard input yet.
-            stdio: [Offer::NONE, offers[0], offers[1]],
-            // One that is longer than this doesn't fit anyway.
+            stdio: [Offer::NONE, offers[0].0, offers[1].0],
+            // It fits, so it isn't longer than this.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
-        };
-        let Some(len) = into.fill([bytes_of(&command), &spec.payload]) else {
-            let most = (into.len() as usize).saturating_sub(size_of::<Command>());
-            return Err(Error::TooBig { most });
         };
         let new = Job {
             state: State::Launched,
-            kept: Default::default(),
             wanted: true,
         };
         self.jobs.insert(job.0, new);
-        for (which, offer) in offers.into_iter().enumerate() {
+        let pipes = offers.map(|(offer, pipe)| {
             if offer != Offer::NONE {
-                self.offers.insert(offer.0, Sink { job, which });
+                let its = Arc::downgrade(&pipe);
+                self.offers.insert(offer.0, Sink { job, pipe: its });
             }
-        }
-        Ok((job, len))
+            pipe
+        });
+        Ok(((job, pipes), command))
     }
     /// Lets go of whatever nobody needs of a program that is over.
     fn clear(&mut self, job: JobId) {
@@ -336,22 +398,15 @@ impl Board {
             Err(not_open(stream))
         }
     }
+    /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and nobody else has to wait for that.
     pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<Reply, String> {
-        let mut now = self.now();
-        let sink = now.streams.get(&stream.0).copied();
-        let sink = sink.ok_or_else(|| not_open(stream))?;
-        let job = now.jobs.get_mut(&sink.job.0).filter(|job| job.wanted);
-        let Some(kept) = job.and_then(|job| job.kept.get_mut(sink.which)) else {
-            // Its other end was the `Running`, and that has gone.
-            return Ok(refused(HostError::Closed));
+        let pipe = {
+            let now = self.now();
+            let sink = now.streams.get(&stream.0).ok_or_else(|| not_open(stream))?;
+            sink.pipe.upgrade()
         };
-        Ok(match from.append_to(kept) {
-            Ok(()) => Reply {
-                count: from.len().into(),
-                error: None,
-            },
-            Err(_) => refused(HostError::Failed),
-        })
+        let _held = wrong!(CopiesUnderTheLock).then(|| self.now());
+        Ok(pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from)))
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
         let mut now = self.now();
@@ -391,6 +446,10 @@ impl Board {
         let now = self.now();
         [now.jobs.len(), now.offers.len(), now.streams.len()]
     }
+    /// It has given every number to a program already.
+    pub fn use_up_the_numbers(&self) {
+        self.now().last_job = u32::MAX;
+    }
     /// Lets go of the kernel's question without a word.
     pub fn drop_the_question(&self) {
         let asked = self.now().asking.take();
@@ -414,6 +473,11 @@ impl Board {
     }
     pub fn has_failed(&self) -> bool {
         self.now().fault.is_some()
+    }
+    /// Whatever the kernel still sends, nobody needs it.
+    pub fn is_ending(&self) -> bool {
+        let now = self.now();
+        now.leaving || now.fault.is_some()
     }
     /// The first one counts, and the others follow from it.
     pub fn note_fault(&self, why: String) {
@@ -469,7 +533,6 @@ mod tests {
         let board = Board::new(1);
         let job = Job {
             state: State::Launched,
-            kept: Default::default(),
             wanted: true,
         };
         board.now().jobs.insert(JOB.0, job);
@@ -495,13 +558,9 @@ mod tests {
             spin_loop();
         }
     }
-    fn launch(board: &Board) -> Result<JobId, Error> {
-        board.launch(&LaunchSpec {
-            personality: PersonalityName::new("nobody"),
-            payload: Vec::new(),
-            stdout: Stdio::Null,
-            stderr: Stdio::Null,
-        })
+    fn launch(board: &Board) -> Result<Launched, Error> {
+        let nobody = PersonalityName::of(b"nobody");
+        board.launch(&LaunchSpec::new(nobody, Vec::new()))
     }
 
     #[test]
