@@ -529,7 +529,7 @@ fn linux_looks_for_a_reader_before_the_bytes() {
 mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
-    use carrick_bare::build_kernel;
+    use carrick_bare::{build_kernel, build_kernel_as};
     use carrick_elf::*;
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
     use carrick_linux_abi::LINUX;
@@ -540,22 +540,23 @@ mod on_carrick {
         let host = TargetArch::host().expect("one of our two CPUs");
         committed_bytes(spec.expect("one of ours"), host).expect("the program")
     }
-    /// With the kernel that ships, and with the one that has the toy beside Linux.
+    /// With the kernel as it ships, and with the one that has the toy beside Linux.
     #[test]
     fn hello_prints_both_its_lines() {
         alone(|| {
-            for (package, bin) in [
-                ("carrick-kernel-linux", "carrick-kernel-linux"),
-                ("carrick-ladder", "kernel-test"),
+            let ships = "carrick-kernel-linux";
+            for (which, kernel) in [
+                ("as it ships", build_kernel_as("release", ships, ships)),
+                ("with a toy", build_kernel("carrick-ladder", "kernel-test")),
             ] {
-                let machine = start(&build_kernel(package, bin), None);
+                let machine = start(&kernel, None);
                 for _ in 0..3 {
                     let got = run(&machine, spec(&program("hello"), &Case::asks([""; 0])));
                     let got = got.expect("it runs");
                     let says = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-                    assert_eq!(says(&got.stdout.bytes), "hello from carrick\n", "{bin}");
-                    assert_eq!(says(&got.stderr.bytes), "hello stderr\n", "{bin}");
-                    assert_eq!((got.end.how, got.end.code), (How::Exited, 7), "{bin}");
+                    assert_eq!(says(&got.stdout.bytes), "hello from carrick\n", "{which}");
+                    assert_eq!(says(&got.stderr.bytes), "hello stderr\n", "{which}");
+                    assert_eq!((got.end.how, got.end.code), (How::Exited, 7), "{which}");
                 }
                 let counts = stop(machine).kernel;
                 assert_eq!(counts[Count::UnknownCall as usize], 0);
@@ -567,6 +568,23 @@ mod on_carrick {
                     assert_eq!(counts[out as usize], counts[back as usize], "{out:?}");
                 }
             }
+        })
+    }
+    /// It would end with 1 if a write failed. The host hears that it has loaded and that it has ended, after a
+    /// command. And there is one more command.
+    #[test]
+    fn hello_when_nobody_listens() {
+        alone(|| {
+            let machine = machine();
+            let hello = LaunchSpec {
+                stderr: Stdio::Null,
+                stdout: Stdio::Null,
+                ..spec(&program("hello"), &Case::asks([""; 0]))
+            };
+            let got = run(&machine, hello).expect("it runs");
+            assert_eq!((got.end.how, got.end.code), (How::Exited, 7));
+            assert_eq!((got.stdout, got.stderr), Default::default());
+            assert_eq!(stop(machine).kernel[Count::Request as usize], 3 + 1);
         })
     }
     #[test]

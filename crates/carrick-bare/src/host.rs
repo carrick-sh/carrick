@@ -60,12 +60,15 @@ pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
 /// It goes where Cargo puts everything else that belongs to the test that asks, so no test ever takes the
 /// file of another build.
 pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
+    build_kernel_as("checked", package, program)
+}
+/// The profile of the kernel that ships is `release`.
+pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
         "aarch64-unknown-none-softfloat"
     };
-    let profile = "checked";
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");

@@ -233,7 +233,7 @@ impl LaunchSpec {
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stdio {
-    /// Nowhere.
+    /// Nowhere. The program doesn't notice: every write works.
     Null,
     /// Into [`Output`]. The first `most` bytes stay in this process's memory until somebody asks. If the
     /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.
