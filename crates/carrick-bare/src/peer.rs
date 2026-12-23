@@ -43,9 +43,12 @@ impl Step {
     /// This CPU sends slot `n` in the name of CPU 0, over and over, and CPU 0 rings, over and over. Neither
     /// does anything else any more.
     pub const FLOOD: u32 = 13;
+    /// This CPU sends slot `n`, waits for the answer, and sends it again, until the answer has an error. After
+    /// a thousand times it panics.
+    pub const REPEAT: u32 = 14;
 }
 
-pub const PERSONALITY: PersonalityName = PersonalityName::new("peer");
+pub const PERSONALITY: PersonalityName = PersonalityName::of(b"peer");
 /// The slot in which it asks for commands.
 pub const COMMANDS: u32 = 0;
 /// How long a command can be, with its payload.

@@ -281,7 +281,7 @@ fn refused(why: kvm_ioctls::Error) -> CreateError {
     match why.errno() {
         libc::ENOENT | libc::ENXIO | libc::ENODEV => CreateError::Absent,
         libc::EACCES | libc::EPERM => CreateError::Denied,
-        libc::EMFILE | libc::ENFILE | libc::EBUSY => CreateError::Busy,
+        libc::EBUSY => CreateError::Busy,
         _ => host(why),
     }
 }
@@ -290,6 +290,18 @@ fn refused(why: kvm_ioctls::Error) -> CreateError {
 mod tests {
     use super::*;
 
+    /// Whoever has no descriptors left should hear that, and not that there are too many machines.
+    #[test]
+    fn what_the_host_refuses_keeps_its_name() {
+        let why = |errno| refused(kvm_ioctls::Error::new(errno));
+        assert!(matches!(why(libc::EBUSY), CreateError::Busy));
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            let CreateError::Host(why) = why(errno) else {
+                panic!("{:?}", why(errno))
+            };
+            assert_eq!(why.raw_os_error(), Some(errno));
+        }
+    }
     #[test]
     fn parked_flush_requires_both_features() {
         assert!(!supports_parked_flush(0));

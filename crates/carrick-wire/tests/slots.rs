@@ -41,14 +41,17 @@ fn table<'a>(memory: &Racy<'a>) -> &'a SlotTable {
 enum May {
     BeAnything,
     BeAnythingButZero,
+    /// At least one byte, and at most 1 MiB.
+    BeALength,
     Be(&'static [u32]),
 }
-use May::{Be, BeAnything, BeAnythingButZero};
+use May::{Be, BeALength, BeAnything, BeAnythingButZero};
 impl May {
     fn be(self, value: u32) -> bool {
         match self {
             BeAnything => true,
             BeAnythingButZero => value != 0,
+            BeALength => (1..=0x10_0000).contains(&value),
             Be(values) => values.contains(&value),
         }
     }
@@ -58,7 +61,7 @@ const SPAN: Span = Span {
     at: Gpa(0x1_0000_2000),
     len: 5,
 };
-const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeAnythingButZero)];
+const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeALength)];
 const WHYS: May = Be(&[1, 2, 3, 4]);
 
 /// Each kind of request, with the pieces that it uses. A piece is 32 bits: the operation, the stream,
@@ -155,7 +158,8 @@ fn every_malformed_slot_is_refused() {
 
         // From the end, where most of the spare ones are.
         for (i, piece) in pieces.into_iter().enumerate().rev() {
-            let some = (0..9).chain((3..32).map(|bit| 1 << bit)).chain([!0]);
+            let some = (0..9).chain((3..32).map(|bit| 1 << bit));
+            let some = some.chain([0x10_0001, !0]);
             for value in some {
                 piece.store(value, Relaxed);
                 let put = now();

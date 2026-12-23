@@ -760,7 +760,7 @@ mod tests {
         let note = ElfNote::new(KernelNote {
             protocol: PROTOCOL,
             machine: MACHINE.0.into(),
-            personalities: [PersonalityName::new("bare"); 4],
+            personalities: [PersonalityName::of(b"bare"); 4],
             registers: [RegisterValue {
                 register: 0,
                 _pad: 0,

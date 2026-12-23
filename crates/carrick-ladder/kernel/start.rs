@@ -128,4 +128,4 @@ impl Write for Words {
 
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([PersonalityName::new("bare"); 4]);
+static NOTE: ElfNote = note([PersonalityName::of(b"bare"); 4]);

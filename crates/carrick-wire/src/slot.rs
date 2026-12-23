@@ -20,6 +20,10 @@ pub struct SlotId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamId(pub u32);
 
+/// The most bytes that one request may name, so whatever the host does for it is soon done. A longer one is
+/// malformed.
+pub const MOST_BYTES: u32 = 1 << 20;
+
 /// Guest memory that the host may touch until it answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -100,12 +104,17 @@ impl Request {
         let [first, news @ ..] = words.args;
         let [[at, len], ..] = words.data;
         // Nobody asks to open nothing, or to move no bytes.
+        let most = if crate::wrong!(AnyLengthPasses) {
+            u32::MAX
+        } else {
+            MOST_BYTES
+        };
         let offer = Some(Offer(low_half(first))).filter(|offer| *offer != Offer::NONE);
         let span = Some(Span {
             at: Gpa(at),
             len: low_half(len),
         })
-        .filter(|span| span.len != 0);
+        .filter(|span| (1..=most).contains(&span.len));
         Some(match words.op {
             OPEN => Request::Open {
                 stream,

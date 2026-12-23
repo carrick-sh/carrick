@@ -8,7 +8,7 @@ use carrick_sync::{Alerts, At, Drain, Ended, Top, Until};
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use std::fmt::Write;
 
-pub const TOY: PersonalityName = PersonalityName::new("toy");
+pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
 pub const WRITE_LINE: u64 = 1;
 pub const EXIT: u64 = 2;

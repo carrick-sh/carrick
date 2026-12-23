@@ -529,9 +529,9 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 
 | It stops the machine | It's an error |
 |---|---|
-| A slot number past the table, a tail more than a table ahead, an operation nobody knows, a spare word that isn't 0 | The other end of a stream has closed: `Closed` |
+| A slot number past the table, a tail more than a table ahead, an operation nobody knows, a spare word that isn't 0 | The other end of a stream has closed, or has taken all that its caller allows: `Closed` |
 | A slot that is already out | The host dropped the request: `Unanswered` |
-| Bytes outside RAM, or none at all | The host's own call failed: `Failed` |
+| Bytes outside RAM, none at all, or more than 1 MiB for one request | The host's own call failed: `Failed` |
 | A stream id in use when it opens, or unknown afterwards | Slice 8: the embedder's `Net` says no: `Denied` |
 | An `Offer` that is 0, was never made, or was opened already | |
 
@@ -546,11 +546,11 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
 ```rust
-let machine = Machine::new(linux())?;  // KVM or HVF, else the soft CPU
+let machine = Machine::new(linux(), Duration::from_secs(10))?;  // KVM or HVF, else the soft CPU
 let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]))?.wait_with_output()?;
 
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
-    pub fn new(system: System) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
+    pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;  // returns before the program has loaded
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;  // joins every thread
 }

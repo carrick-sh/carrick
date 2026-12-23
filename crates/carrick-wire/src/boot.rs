@@ -132,14 +132,32 @@ record! {
     /// What a launch asks for, and what a kernel file says it has. Up to 16 bytes, padded with zeros.
     pub struct PersonalityName([u8; 16]);
 }
+/// A [`PersonalityName`] has room for 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NameTooLong;
+impl core::fmt::Display for NameTooLong {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the name of a personality has at most 16 bytes")
+    }
+}
+impl core::error::Error for NameTooLong {}
 impl PersonalityName {
-    /// For constants: a name that doesn't fit fails to build.
-    pub const fn new(name: &str) -> PersonalityName {
+    pub fn new(name: &str) -> Result<PersonalityName, NameTooLong> {
         let mut bytes = [0; 16];
-        bytes
-            .split_at_mut(name.len())
-            .0
-            .copy_from_slice(name.as_bytes());
+        let place = bytes.get_mut(..name.len()).ok_or(NameTooLong)?;
+        place.copy_from_slice(name.as_bytes());
+        Ok(PersonalityName(bytes))
+    }
+    /// For a name that is in the source, such as `PersonalityName::of(b"toy")`. One that doesn't fit fails to
+    /// build:
+    ///
+    /// ```compile_fail,E0080
+    /// const NAME: carrick_wire::PersonalityName = carrick_wire::PersonalityName::of(b"seventeen letters");
+    /// ```
+    pub const fn of<const N: usize>(name: &[u8; N]) -> PersonalityName {
+        const { laid_out(N <= 16) };
+        let mut bytes = [0; 16];
+        bytes.split_at_mut(N).0.copy_from_slice(name);
         PersonalityName(bytes)
     }
 }
