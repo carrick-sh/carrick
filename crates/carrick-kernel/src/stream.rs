@@ -7,7 +7,7 @@ use crate::{
     seen,
 };
 use carrick_arch::PAGE;
-use carrick_mem::{AccessError, Counted, NoMemory, Pooled, Ref, Sys, Transfer};
+use carrick_mem::{AccessError, Counted, NoMemory, Pooled, Ref, Run, Sys, Transfer};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
     Until,
@@ -42,7 +42,7 @@ impl<S: Sys> Stream<S> {
         offer: Offer,
     ) -> Result<Ref<Stream<S>>, NoMemory> {
         // All that can fail comes first, so the host hears nothing of a stream that never was.
-        let buffer = S::memory().frames.take(at)?;
+        let buffer = S::memory().frames.take_run(at, ORDER)?;
         let (id, [receive, send, control]) = requests.take_stream(at)?;
         let channel = Channel {
             id,
@@ -199,9 +199,12 @@ impl<S: Sys> Channel<S> {
     }
 }
 
-/// The buffer is a ring of one page.
+/// As much as a pipe of Linux holds.
+const ORDER: u8 = 4;
+const ROOM: usize = PAGE << ORDER;
+/// The buffer is a ring of so many pages.
 pub(crate) struct Outgoing<S: Sys> {
-    buffer: Counted<S>,
+    buffer: Run<S>,
     /// How many bytes were ever written.
     written: u64,
     /// How many of them the host has, or never will.
@@ -230,7 +233,7 @@ enum HostEnd {
     Gone(HostError),
 }
 impl<S: Sys> Outgoing<S> {
-    fn new(buffer: Counted<S>, slot: OwnedSlot, control: OwnedSlot) -> Self {
+    fn new(buffer: Run<S>, slot: OwnedSlot, control: OwnedSlot) -> Self {
         Outgoing {
             buffer,
             written: 0,
@@ -254,10 +257,10 @@ impl<S: Sys> Outgoing<S> {
     }
     /// Up to `len` bytes that lie in one piece, beginning with number `from`.
     fn piece(&self, from: u64, len: u64) -> Span {
-        let start = from % PAGE as u64;
+        let start = from % ROOM as u64;
         Span {
-            at: Gpa(self.buffer.frame().start().0 + start),
-            len: low_half(len.min(PAGE as u64 - start)),
+            at: Gpa(self.buffer.first().start().0 + start),
+            len: low_half(len.min(ROOM as u64 - start)),
         }
     }
     fn error(&self) -> Option<HostError> {
@@ -336,7 +339,7 @@ impl<S: Sys> State for Outgoing<S> {
         let answered = self.host != HostEnd::Asked;
         match want {
             // Once the host takes no more, nothing is queued.
-            OutWant::Room => !self.copying && self.queued() < PAGE as u64,
+            OutWant::Room => !self.copying && self.queued() < ROOM as u64,
             OutWant::ToSend => {
                 // The host takes them too quickly to show that mistake, so they are held back.
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
@@ -351,7 +354,7 @@ impl<S: Sys> State for Outgoing<S> {
                 Some(why) => OutGot::Broken(why),
                 None => {
                     self.copying = true;
-                    OutGot::Room(self.piece(self.written, PAGE as u64 - self.queued()))
+                    OutGot::Room(self.piece(self.written, ROOM as u64 - self.queued()))
                 }
             },
             OutWant::ToSend if self.queued() > 0 => {

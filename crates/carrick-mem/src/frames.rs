@@ -231,11 +231,7 @@ impl<S: Sys> Frames<S> {
     }
     /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
     /// side by side.
-    pub(crate) fn take_run<H: MaySleep>(
-        &self,
-        at: &mut At<'_, H>,
-        n: u8,
-    ) -> Result<Run<S>, NoMemory> {
+    pub fn take_run<H: MaySleep>(&self, at: &mut At<'_, H>, n: u8) -> Result<Run<S>, NoMemory> {
         if n > LARGEST {
             return Err(NoMemory);
         }
@@ -414,13 +410,13 @@ impl<S: Sys> Frames<S> {
 }
 
 /// 2ⁿ neighbouring frames with one owner. Dropped, it goes back at the next drain point.
-pub(crate) struct Run<S: Sys> {
+pub struct Run<S: Sys> {
     first: Frame,
     n: u8,
     from: PhantomData<fn() -> S>,
 }
 impl<S: Sys> Run<S> {
-    pub(crate) fn first(&self) -> Frame {
+    pub fn first(&self) -> Frame {
         self.first
     }
     pub(crate) fn frames(&self) -> usize {

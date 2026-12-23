@@ -15,7 +15,7 @@ fn lines() {
     let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
     let spec = LINUX.iter().find(|spec| spec.name == "lines").unwrap();
     let cpus: u32 = std::env::var("CPUS").map_or(2, |n| n.parse().unwrap());
-    for _ in 0..8 {
+    for _ in 0..std::env::var("RUNS").map_or(8, |n| n.parse().unwrap()) {
         let machine = Machine::builder(kernel.clone()).cpus(cpus);
         let machine = machine.start(Duration::from_secs(20)).unwrap();
         let what = LaunchSpec {
@@ -36,8 +36,15 @@ fn lines() {
         let n = |what: Count| counts.kernel[what as usize];
         println!(
             "{:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
-            took.as_secs_f64(), n(Count::Request), n(Count::Doorbell), counts.doorbells, n(Count::Reply),
-            n(Count::Switch), n(Count::Wake), n(Count::Flush), counts.stops
+            took.as_secs_f64(),
+            n(Count::Request),
+            n(Count::Doorbell),
+            counts.doorbells,
+            n(Count::Reply),
+            n(Count::Switch),
+            n(Count::Wake),
+            n(Count::Flush),
+            counts.stops
         );
     }
 }
