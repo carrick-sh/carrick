@@ -1307,12 +1307,18 @@ fn the_streams_of_a_launch_take_theirs_first() {
         assert!(enough(Free::SideBySide(100)));
         let apart = (0..100).find(|n| enough(Free::Apart(*n)));
         let side_by_side = (0..100).find(|n| enough(Free::SideBySide(*n)));
-        let more = 2 * (ROOM / PAGE - 1);
-        assert_eq!(
-            side_by_side,
-            apart.map(|frames| frames + more),
-            "{apart:?} apart"
-        );
+        // One after the other, each takes the longest run that is there.
+        let left = |mut frames: usize| {
+            for _ in 0..2 {
+                let most = frames.min(ROOM / PAGE);
+                frames -= most.checked_ilog2().map_or(0, |n| 1 << n)
+            }
+            frames
+        };
+        let rest = apart.expect("a hundred are enough") - 2;
+        let want = (0..100).find(|n| left(*n) >= rest);
+        assert_eq!(side_by_side, want, "{apart:?} apart");
+        assert!(want > apart, "the streams leave as much as they can");
         stop(tight.host)
     })
 }

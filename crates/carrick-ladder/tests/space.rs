@@ -31,6 +31,18 @@ fn a_space_gives_back_every_frame() {
     passes("a_space_gives_back_every_frame", 300);
 }
 #[test]
+fn a_page_comes_at_the_first_touch() {
+    passes("a_page_comes_at_the_first_touch", 200);
+}
+#[test]
+fn a_large_mapping_costs_nothing() {
+    passes("a_large_mapping_costs_nothing", 200);
+}
+#[test]
+fn memory_runs_out_at_a_touch() {
+    passes("memory_runs_out_at_a_touch", 5);
+}
+#[test]
 fn a_transfer_stops_at_a_hole() {
     passes("a_transfer_stops_at_a_hole", 5_000);
 }

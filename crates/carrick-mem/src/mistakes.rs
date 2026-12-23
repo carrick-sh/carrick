@@ -94,9 +94,12 @@ carrick_wire::mistakes! {
     /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
     StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
         says "a refusal that is out of date isn't the program's mistake"];
+    /// The first touch of a page takes a frame that nobody needs. It comes back, so nothing is lost but time.
+    TouchTakesTwoFrames => ["carrick-ladder rows::a_page_comes_at_the_first_touch"
+        says "a page, a block and three tables"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
-        says "PAGE: an entry for a page that isn't there"];
+        says "what the child has in page 0"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
@@ -128,8 +131,8 @@ carrick_wire::mistakes! {
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
-    /// The CPUs still have the old code of the frame that a copied page gets.
-    CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
+    /// The CPUs still have the old code of the frame that a new page gets, whether it's a copy or zeros.
+    NewCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
         says "it runs other code"];
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"

@@ -3,7 +3,7 @@ use crate::{
     cx::Cx,
     memory_tests::out,
     space_tests::{
-        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, unmap, va,
+        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, touch, unmap, va,
     },
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
@@ -234,6 +234,7 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         map(cx, space, Some(place(0)), MANY, WRITE).expect("room")
     });
     for page in 0..MANY {
+        assert_eq!(on(cx, &parent, Write, page), [1, 0, 0], "a new page");
         assert_eq!(on(cx, &parent, Write, page), [0, 0, 0], "it was there");
     }
     let (child, first) = fork(cx);
@@ -405,6 +406,7 @@ pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
 fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     let parent = Active::own(cx);
     map(cx, &parent, Some(place(0)), 9, WRITE).expect("room");
+    touch(cx, &parent, range(place(0), 9));
     for page in [2, 5] {
         unmap(cx, &parent, range(place(page), 1)).expect("room");
     }

@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
 use crate::{
-    About, Array, Counted, Map, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Map, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
     tables::{Missing, Shootdown, Spare, Tables},
 };
@@ -121,15 +121,64 @@ pub(crate) fn page_of(range: VaRange, n: usize) -> UserVa {
     let va = UserVa::new(range.start.get() + (n * PAGE) as u64);
     must(va, "a range is in the user half")
 }
-/// Pieces of a range, each short enough for one hold of the lock. With the number of the first page.
-///
-/// Bare: how many pages of the range come before the piece.
-fn in_turns(range: VaRange) -> impl Iterator<Item = (usize, VaRange)> {
-    (0..range.pages.0).step_by(AT_ONCE).map(move |first| {
-        let pages = Pages((range.pages.0 - first).min(AT_ONCE));
-        let start = page_of(range, first);
-        (first, VaRange { start, pages })
-    })
+/// Some of a mapping's pages, and where they are in its set.
+#[derive(Clone, Copy)]
+struct Part {
+    range: VaRange,
+    first: Nth,
+}
+impl Part {
+    /// What is behind so many pages, if anything is.
+    fn behind(self, Pages(n): Pages) -> Option<Part> {
+        let left = self.range.pages.0.checked_sub(n).filter(|left| *left > 0)?;
+        Some(Part {
+            range: VaRange {
+                start: page_of(self.range, n),
+                pages: Pages(left),
+            },
+            first: Nth(self.first.0 + n),
+        })
+    }
+    /// Each page with its address.
+    fn each(self) -> impl Iterator<Item = (UserVa, Nth)> {
+        let at = move |n| (page_of(self.range, n), Nth(self.first.0 + n));
+        (0..self.range.pages.0).map(at)
+    }
+}
+/// The pages of a mapping in turns, each short enough for one hold of the lock. What lies in a block that nobody has
+/// touched is left out, so a mapping costs what is used of it, however long it is.
+struct Turns<'f, S: Sys> {
+    front: &'f Front<S>,
+    left: Option<Part>,
+}
+impl<'f, S: Sys> Turns<'f, S> {
+    /// `None` if the mapping has only addresses.
+    fn of(start: UserVa, mapping: &'f Mapping<S>) -> Option<Turns<'f, S>> {
+        let Holds::Private { front, first } = &mapping.holds else {
+            return None;
+        };
+        let pages = mapping.pages;
+        let left = Some(Part {
+            range: VaRange { start, pages },
+            first: Nth(first.0),
+        });
+        Some(Turns { front, left })
+    }
+    fn next<H: Level>(&mut self, at: &mut At<'_, H>) -> Option<Part> {
+        let left = self.left?;
+        let slots = &self.front.slots;
+        let block = slots.with(at, |slots, _| slots.block_from(left.first.block()))?;
+        let untouched = block.first().0.saturating_sub(left.first.0);
+        let left = left.behind(Pages(untouched))?;
+        let in_block = SLOTS - left.first.place();
+        let pages = Pages(left.range.pages.0.min(in_block).min(AT_ONCE));
+        self.left = left.behind(pages);
+        let range = VaRange {
+            pages,
+            ..left.range
+        };
+        Some(Part { range, ..left })
+    }
 }
 
 /// A fork asks this before each of its turns, so a kill never waits for all of a big one.
@@ -186,9 +235,13 @@ impl<S: Sys> Layout<S> {
         if let Some((_, new)) = sets.get(&key).filter(|_| !wrong!(ForkCopiesASetTwice)) {
             return Ok(new.clone());
         }
-        let blocks = front.slots.with(at, |slots, _| slots.blocks.len());
-        let slots = Slots::empty(at, blocks)?;
-        let new = Front::new(at, slots)?;
+        let new = Front::new(at)?;
+        let mut next = BlockNr(0);
+        while let Some(nr) = front.slots.with(at, |slots, _| slots.block_from(next)) {
+            let block = NewBlock::take(at)?;
+            new.slots.with(at, |slots, _| slots.add(nr, block));
+            next = nr.next()
+        }
         sets.insert(Vacant::new(at)?, key, (front, new.clone()));
         Ok(new)
     }
@@ -319,9 +372,9 @@ impl<S: Sys> Pooled for Front<S> {
     /// Its pages go with its fields.
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-/// In two levels, because one long array would need frames that lie side by side.
+/// In blocks, and each comes with the first touch of a page in it. So a program may reserve far more than there is.
 struct Slots<S: Sys> {
-    blocks: Array<Block<S>, S>,
+    blocks: Map<BlockNr, Block<S>, S>,
 }
 impl<S: Sys> Law for Slots<S> {
     /// Nothing waits for a page here.
@@ -330,6 +383,25 @@ impl<S: Sys> Law for Slots<S> {
 /// The slots of 2 MiB, in a frame of their own.
 struct Block<S: Sys>(Counted<S>);
 const SLOTS: usize = PAGE / size_of::<u64>();
+/// Which block of a set.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockNr(usize);
+impl BlockNr {
+    fn first(self) -> Nth {
+        Nth(self.0 * SLOTS)
+    }
+    fn next(self) -> BlockNr {
+        BlockNr(self.0 + 1)
+    }
+}
+/// A block without pages, and its place in the list. Both are taken before the lock.
+struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
+impl<S: Sys> NewBlock<S> {
+    fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
+        let block = Block(S::memory().frames.take(at)?);
+        Ok(NewBlock(Vacant::new(at)?, block))
+    }
+}
 impl<S: Sys> Block<S> {
     fn slots(&self) -> &[PageSlot<S>; SLOTS] {
         // SAFETY: the frame is this block's alone. It began as zeros, which are empty slots, and
@@ -347,18 +419,11 @@ impl<S: Sys> Drop for Block<S> {
     }
 }
 impl<S: Sys> Front<S> {
-    fn new<H: MaySleep>(at: &mut At<'_, H>, slots: Slots<S>) -> Result<Ref<Front<S>>, NoMemory> {
-        let slots = Locked::new(slots);
+    /// Without any pages.
+    fn new<H: MaySleep>(at: &mut At<'_, H>) -> Result<Ref<Front<S>>, NoMemory> {
+        let blocks = Map::new();
+        let slots = Locked::new(Slots { blocks });
         Ref::new(at, &S::memory().fronts, Front { slots })
-    }
-    /// So many new pages, all zeros.
-    fn zeros(at: &mut At<'_, Top>, pages: Pages) -> Result<Ref<Front<S>>, NoMemory> {
-        let mut slots = Slots::empty(at, pages.0.div_ceil(SLOTS))?;
-        for n in 0..pages.0 {
-            let frame = S::memory().frames.take(at)?;
-            slots.put(Nth(n), PageSlot::new(PageRef::Ram(frame)))
-        }
-        Front::new(at, slots)
     }
     /// Its pages are those of `new` too from now on, which has none yet. Nobody may write to any of them any more,
     /// and every CPU knows.
@@ -368,77 +433,59 @@ impl<S: Sys> Front<S> {
         me: &Current<'_, S>,
         new: &Front<S>,
     ) -> Result<(), Killed> {
-        let blocks = self.slots.with(at, |slots, _| slots.blocks.len());
-        for first in (0..blocks * SLOTS).step_by(AT_ONCE) {
-            goes_on(me)?;
-            // One after the other, because nobody has the locks of two sets.
-            let mut pages = [const { PageSlot::empty() }; AT_ONCE];
-            self.slots.with(at, |slots, _| {
-                for (n, page) in (first..).zip(&mut pages) {
-                    *page = slots.slot(Nth(n)).share()
-                }
-            });
-            new.slots.with(at, |slots, _| {
-                for (n, page) in (first..).zip(&mut pages) {
-                    slots.put(Nth(n), mem::replace(page, PageSlot::empty()))
-                }
-            })
+        let mut next = BlockNr(0);
+        while let Some(nr) = self.slots.with(at, |slots, _| slots.block_from(next)) {
+            for first in (nr.first().0..nr.next().first().0).step_by(AT_ONCE) {
+                goes_on(me)?;
+                // One after the other, because nobody has the locks of two sets.
+                let mut pages = [const { PageSlot::empty() }; AT_ONCE];
+                self.slots.with(at, |slots, _| {
+                    for (n, page) in (first..).zip(&mut pages) {
+                        *page = slots.slot(Nth(n)).share()
+                    }
+                });
+                new.slots.with(at, |slots, _| {
+                    for (n, page) in (first..).zip(&mut pages) {
+                        slots.put(Nth(n), mem::replace(page, PageSlot::empty()))
+                    }
+                })
+            }
+            next = nr.next()
         }
         Ok(())
     }
-    /// If others have this page too, a new one with the same bytes. Nobody can write to the old one
-    /// meanwhile, because they all have it.
-    fn copy_if_shared(
-        &self,
-        at: &mut At<'_, LayoutL>,
-        n: Nth,
-        rights: Rights,
-    ) -> Result<Option<Counted<S>>, NoMemory> {
-        let (shared, frame) = self.slots.with(at, |slots, _| {
-            let page = slots.slot(n);
-            (page.is_shared(), page.frame())
-        });
-        let old = must(frame, "PAGE: a private page isn't there");
-        if !shared && !wrong!(LastHolderCopies) {
-            return Ok(None);
-        }
-        let new = S::memory().frames.take(at)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "whole pages, and nobody writes to either"
-        )]
-        // SAFETY: a frame each. The set keeps the old one, and nobody else has the new one.
-        unsafe {
-            let bytes = if wrong!(ACopyIsHalfAPage) {
-                PAGE / 2
-            } else {
-                PAGE
-            };
-            S::A::window(old).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
-        };
-        S::count(Count::PageCopied);
-        // Before any entry says that it may run.
-        if rights.execute && !wrong!(CopiedCodeNotPublished) {
-            S::A::publish_code(new.frame())
-        }
-        if wrong!(ACopyKeepsTheOldPage) {
-            #[expect(clippy::mem_forget, reason = "that's the mistake")]
-            mem::forget(self.slots.with(at, |slots, _| slots.slot(n).share()));
-        }
-        Ok(Some(new))
-    }
-    /// Before any of `pages` may be run, which are behind the `first` so many.
-    fn publish_code<H: Level>(&self, at: &mut At<'_, H>, first: Pages, pages: Pages) {
-        if wrong!(CodeNotPublished) {
-            return;
-        }
-        let first = if wrong!(ACutPublishesOtherPages) {
-            0
+}
+/// Nobody can write to the `old` one meanwhile, because more than one has it.
+fn copy_page<S: Sys>(old: Frame, new: &Counted<S>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "whole pages, and nobody writes to either"
+    )]
+    // SAFETY: a frame each. The set keeps the old one, and nobody else has the new one.
+    unsafe {
+        let bytes = if wrong!(ACopyIsHalfAPage) {
+            PAGE / 2
         } else {
-            first.0
+            PAGE
         };
-        for n in first..first + pages.0 {
-            let frame = self.slots.with(at, |slots, _| slots.slot(Nth(n)).frame());
+        S::A::window(old).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
+    };
+    S::count(Count::PageCopied)
+}
+/// Before any page of the mapping may be run.
+fn publish_code<S: Sys, H: Level>(at: &mut At<'_, H>, start: UserVa, mapping: &Mapping<S>) {
+    let Some(mut turns) = Turns::of(start, mapping).filter(|_| !wrong!(CodeNotPublished)) else {
+        return;
+    };
+    if wrong!(ACutPublishesOtherPages) {
+        turns.left = turns.left.map(|left| Part {
+            first: Nth(0),
+            ..left
+        })
+    }
+    while let Some(turn) = turns.next(at) {
+        for (_, n) in turn.each() {
+            let frame = turns.front.slots.with(at, |slots, _| slots.slot(n).frame());
             frame.map_or((), S::A::publish_code)
         }
     }
@@ -446,20 +493,49 @@ impl<S: Sys> Front<S> {
 /// Which page of a set, counted from the first that `map` made.
 #[derive(Clone, Copy)]
 struct Nth(usize);
-impl<S: Sys> Slots<S> {
-    /// Bare: a count of blocks.
-    fn empty<H: MaySleep>(at: &mut At<'_, H>, blocks: usize) -> Result<Slots<S>, NoMemory> {
-        let mut all = Array::new();
-        all.reserve(at, blocks)?;
-        for _ in 0..blocks {
-            let block = Block(S::memory().frames.take(at)?);
-            check(all.push(block).is_ok(), "there is room for every block");
-        }
-        Ok(Slots { blocks: all })
+impl Nth {
+    fn block(self) -> BlockNr {
+        BlockNr(self.0 / SLOTS)
     }
-    fn slot(&self, Nth(n): Nth) -> &PageSlot<S> {
-        let block = self.blocks.get(n / SLOTS);
-        let slot = block.and_then(|block| block.slots().get(n % SLOTS));
+    /// Bare: an index into its block.
+    fn place(self) -> usize {
+        self.0 % SLOTS
+    }
+}
+/// What a set has for one page.
+enum Found {
+    /// Nobody has touched it, nor any other page of its block.
+    NoBlock,
+    /// Nobody has touched it.
+    Nothing,
+    /// Others have it too, or it's an image's.
+    Shared(Frame),
+    Own,
+}
+impl<S: Sys> Slots<S> {
+    /// The first block that is there, from this one on.
+    fn block_from(&self, nr: BlockNr) -> Option<BlockNr> {
+        self.blocks.starting_at(&nr).map(|(nr, _)| *nr)
+    }
+    fn add(&mut self, nr: BlockNr, NewBlock(room, block): NewBlock<S>) {
+        let old = self.blocks.insert(room, nr, block);
+        check(old.is_none(), "PAGE: a block takes the place of another")
+    }
+    fn find(&self, n: Nth) -> Found {
+        if self.blocks.get(&n.block()).is_none() {
+            return Found::NoBlock;
+        }
+        let page = self.slot(n);
+        match page.frame() {
+            None => Found::Nothing,
+            Some(frame) if page.is_shared() || wrong!(LastHolderCopies) => Found::Shared(frame),
+            Some(_) => Found::Own,
+        }
+    }
+    /// In a block that is there. It's empty if nobody has touched the page.
+    fn slot(&self, n: Nth) -> &PageSlot<S> {
+        let block = self.blocks.get(&n.block());
+        let slot = block.and_then(|block| block.slots().get(n.place()));
         must(slot, NO_SLOT)
     }
     /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
@@ -479,13 +555,13 @@ impl<S: Sys> Slots<S> {
             "PAGE: a page takes the place of another",
         )
     }
-    fn slot_mut(&mut self, Nth(n): Nth) -> &mut PageSlot<S> {
-        let block = self.blocks.get_mut(n / SLOTS);
-        let slot = block.and_then(|block| block.slots_mut().get_mut(n % SLOTS));
+    fn slot_mut(&mut self, n: Nth) -> &mut PageSlot<S> {
+        let block = self.blocks.get_mut(&n.block());
+        let slot = block.and_then(|block| block.slots_mut().get_mut(n.place()));
         must(slot, NO_SLOT)
     }
 }
-const NO_SLOT: &str = "a mapping has a slot for each page";
+const NO_SLOT: &str = "PAGE: nobody has touched this block";
 
 impl<S: Sys> Pooled for Space<S> {
     /// Its tables go with its fields.
@@ -538,8 +614,8 @@ impl<S: Sys> Space<S> {
     pub(crate) fn root(&self) -> &<S::A as Arch>::Root {
         &self.root
     }
-    /// Its pages are there at once, and all zeros. Whatever was at a given place is gone. If it fails,
-    /// nothing has changed.
+    /// Takes addresses, and no memory for pages: each comes with its first touch, and is all zeros. Whatever was at a
+    /// given place is gone. If it fails, nothing has changed.
     pub fn map(
         &self,
         at: &mut At<'_, Top>,
@@ -554,10 +630,13 @@ impl<S: Sys> Space<S> {
         } else {
             MapError::Refused
         })?;
+        if wrong!(MapTakesOutFirst) && m.at.is_some() {
+            self.unmap(at, me, first)?
+        }
         let holds = match m.what {
             Mapped::Reserved => Holds::Nothing,
             Mapped::Private(None) => Holds::Private {
-                front: Front::zeros(at, m.pages)?,
+                front: Front::new(at)?,
                 first: Pages(0),
             },
             #[expect(clippy::todo, reason = "slice 3: objects")]
@@ -574,43 +653,27 @@ impl<S: Sys> Space<S> {
                 None => layout.gap(m.pages).ok_or(MapError::NoRoom)?,
                 Some(_) => first,
             };
-            if wrong!(MapTakesOutFirst) {
-                self.take_out(at, layout, range)?
-            }
-            // All that can fail comes before anything changes.
-            let mut spare = match &mapping.holds {
-                Holds::Nothing => None,
-                Holds::Private { .. } => Some(Spare::for_all(at, range)?),
-            };
             self.take_out(at, layout, range)?;
-            self.show(at, range.start, &mapping, m.rights, spare.as_mut());
             layout.mappings.insert(room, range.start, mapping);
             Ok(range.start)
         })
     }
-    /// Makes entries for a mapping that has none. `spare` is for the page tables that it needs. Without that, only
-    /// those pages get one that have a table already.
-    fn show(
-        &self,
-        at: &mut At<'_, LayoutL>,
-        start: UserVa,
-        mapping: &Mapping<S>,
-        rights: Rights,
-        mut spare: Option<&mut Spare<S>>,
-    ) {
-        let Holds::Private { front, first } = &mapping.holds else {
+    /// Makes entries for a mapping that has none. Only those pages get one that are there and have a page table.
+    fn show(&self, at: &mut At<'_, LayoutL>, start: UserVa, mapping: &Mapping<S>, rights: Rights) {
+        if rights.execute && !wrong!(ShownCodeNotPublished) {
+            publish_code(at, start, mapping)
+        }
+        let Some(mut turns) = Turns::of(start, mapping) else {
             return;
         };
-        if rights.execute && !wrong!(ShownCodeNotPublished) {
-            front.publish_code(at, *first, mapping.pages)
-        }
-        let pages = mapping.pages;
-        for (n, part) in in_turns(VaRange { start, pages }) {
-            front.slots.with(at, |slots, at| {
+        while let Some(turn) = turns.next(at) {
+            turns.front.slots.with(at, |slots, at| {
                 self.tables.with(at, |tables, _| {
-                    for i in 0..part.pages.0 {
-                        let page = slots.slot(Nth(first.0 + n + i));
-                        tables.fill(page_of(part, i), page, rights, spare.as_deref_mut())
+                    for (va, n) in turn.each() {
+                        let page = slots.slot(n);
+                        if page.frame().is_some() {
+                            tables.fill(va, page, rights, None)
+                        }
                     }
                     tables.publish()
                 })
@@ -642,20 +705,18 @@ impl<S: Sys> Space<S> {
         let mut rooms = Rooms::new(at, more.into())?;
         let mut old = Shootdown::new(self);
         while let Some((start, mapping)) = layout.take_from(range, &mut rooms) {
-            let Holds::Private { front, first } = &mapping.holds else {
+            let Some(mut turns) = Turns::of(start, &mapping) else {
                 continue;
             };
-            let pages = mapping.pages;
-            for (n, part) in in_turns(VaRange { start, pages }) {
-                if old.room() < part.pages.0 {
+            while let Some(turn) = turns.next(at) {
+                if old.room() < turn.range.pages.0 {
                     old.release(at)
                 }
-                front.slots.with(at, |slots, at| {
+                turns.front.slots.with(at, |slots, at| {
                     self.tables.with(at, |tables, _| {
-                        for i in 0..part.pages.0 {
-                            let page = Nth(first.0 + n + i);
-                            tables.change(page_of(part, i), slots.slot(page), None, &mut old);
-                            slots.replace(page, PageSlot::empty(), &mut old)
+                        for (va, n) in turn.each() {
+                            tables.change(va, slots.slot(n), None, &mut old);
+                            slots.replace(n, PageSlot::empty(), &mut old)
                         }
                     })
                 })
@@ -711,38 +772,34 @@ impl<S: Sys> Space<S> {
         to: Option<Rights>,
         out: &mut Shootdown<'_, S>,
     ) {
-        let Holds::Private { front, first } = &mapping.holds else {
-            return;
-        };
-        let pages = mapping.pages;
         match (mapping.rights, to) {
-            (None, Some(rights)) => self.show(at, start, mapping, rights, None),
+            (None, Some(rights)) => self.show(at, start, mapping, rights),
             (old, _) => {
                 let runs = |rights: Option<Rights>| rights.is_some_and(|r| r.execute);
                 if runs(to) && !runs(old) {
-                    front.publish_code(at, *first, pages)
+                    publish_code(at, start, mapping)
                 }
-                for (n, part) in in_turns(VaRange { start, pages }) {
-                    self.change_part(at, front, Nth(first.0 + n), part, to, out)
+                let Some(mut turns) = Turns::of(start, mapping) else {
+                    return;
+                };
+                while let Some(turn) = turns.next(at) {
+                    self.change_turn(at, turns.front, turn, to, out)
                 }
             }
         }
     }
-    /// One turn of it. The page at `part`'s beginning is the set's `first`.
-    fn change_part(
+    fn change_turn(
         &self,
         at: &mut At<'_, LayoutL>,
         front: &Front<S>,
-        first: Nth,
-        part: VaRange,
+        turn: Part,
         to: Option<Rights>,
         out: &mut Shootdown<'_, S>,
     ) {
         front.slots.with(at, |slots, at| {
             self.tables.with(at, |tables, _| {
-                for i in 0..part.pages.0 {
-                    let page = slots.slot(Nth(first.0 + i));
-                    tables.change(page_of(part, i), page, to, out)
+                for (va, n) in turn.each() {
+                    tables.change(va, slots.slot(n), to, out)
                 }
             })
         })
@@ -814,18 +871,17 @@ impl<S: Sys> Space<S> {
         layout: &Layout<S>,
     ) -> Result<(), Killed> {
         for (start, mapping) in layout.each() {
-            let Holds::Private { front, first } = &mapping.holds else {
+            let Some(mut turns) = Turns::of(start, mapping) else {
                 continue;
             };
-            let pages = mapping.pages;
-            for (n, part) in in_turns(VaRange { start, pages }) {
+            while let Some(turn) = turns.next(at) {
                 goes_on(me)?;
-                front.slots.with(at, |slots, at| {
+                turns.front.slots.with(at, |slots, at| {
                     self.tables.with(at, |tables, _| {
-                        for i in 0..part.pages.0 {
-                            let now = tables.look(page_of(part, i)).ok().flatten();
+                        for (va, n) in turn.each() {
+                            let now = tables.look(va).ok().flatten();
                             let writes = now.is_some_and(|now| now.write);
-                            let shared = slots.slot(Nth(first.0 + n + i)).is_shared();
+                            let shared = slots.slot(n).is_shared();
                             check(
                                 !(writes && shared),
                                 "PAGE: a shared page may still be written",
@@ -846,17 +902,16 @@ impl<S: Sys> Space<S> {
         old: &mut Shootdown<'_, S>,
     ) -> Result<(), Killed> {
         for (start, mapping) in layout.each() {
-            let Holds::Private { front, first } = &mapping.holds else {
+            let Some(mut turns) = Turns::of(start, mapping) else {
                 continue;
             };
             let to = mapping.rights.map(|rights| Rights {
                 write: false,
                 ..rights
             });
-            let pages = mapping.pages;
-            for (n, part) in in_turns(VaRange { start, pages }) {
+            while let Some(turn) = turns.next(at) {
                 goes_on(me)?;
-                self.change_part(at, front, Nth(first.0 + n), part, to, old)
+                self.change_turn(at, turns.front, turn, to, old)
             }
         }
         Ok(())
@@ -877,22 +932,34 @@ impl<S: Sys> Space<S> {
     /// The list is held alone, from the last look at the page until its new entry is there. In between every CPU
     /// has to flush, and nobody waits for that under a spinlock. So the list is all that keeps a second thread
     /// from repairing the same page.
+    ///
+    /// No memory is taken meanwhile. If any is missing, the list is let go, and once the memory is there, it all begins
+    /// again with a new look. So each round but the first comes after memory that was there.
     pub(crate) fn with_page<H: MayWaitForever, R>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
-        f: impl FnOnce() -> R,
+        f: impl Fn() -> R,
     ) -> Result<R, AccessError> {
-        if wrong!(BreaksBesideAnother) {
-            self.layout
-                .read(at, me, |layout, at| self.repair(at, layout, va, access))?;
+        let mut has = Supplies::none();
+        loop {
+            let mut round = |layout: &Layout<S>, at: &mut At<'_, LayoutL>| {
+                self.repair(at, layout, va, access, &mut has)?;
+                Ok(f())
+            };
+            let done = if wrong!(BreaksBesideAnother) {
+                self.layout.read(at, me, round)
+            } else {
+                self.layout.write(at, me, |layout, at| round(layout, at))
+            };
+            match done {
+                Ok(done) => return Ok(done),
+                Err(NotYet::Never(why)) => return Err(why),
+                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+            }
         }
-        self.layout.write(at, me, |layout, at| {
-            self.repair(at, layout, va, access)?;
-            Ok(f())
-        })
     }
     /// If it fails, nothing has changed.
     fn repair(
@@ -901,8 +968,9 @@ impl<S: Sys> Space<S> {
         layout: &Layout<S>,
         va: UserVa,
         access: Access,
-    ) -> Result<(), AccessError> {
-        const NO: AccessError = AccessError::Fault { done: 0 };
+        has: &mut Supplies<S>,
+    ) -> Result<(), NotYet> {
+        const NO: NotYet = NotYet::Never(AccessError::Fault { done: 0 });
         let (start, mapping) = layout.at(va).ok_or(NO)?;
         let rights = mapping.rights.filter(|rights| may(*rights, access));
         let (Some(rights), Holds::Private { front, first }) = (rights, &mapping.holds) else {
@@ -910,9 +978,12 @@ impl<S: Sys> Space<S> {
         };
         let n = index((va.get() - start.get()) / PAGE as u64);
         let pages = mapping.pages;
-        let (va, n) = (page_of(VaRange { start, pages }, n), Nth(first.0 + n));
-
-        let there = self.tables.with(at, |tables, _| tables.look(va));
+        let page = Place {
+            va: page_of(VaRange { start, pages }, n),
+            front,
+            n: Nth(first.0 + n),
+        };
+        let there = self.tables.with(at, |tables, _| tables.look(page.va));
         if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
             // to it looks again. The kernel's own copy goes on at once, and an Arm CPU without FEAT_ETS2 needs a
@@ -925,55 +996,139 @@ impl<S: Sys> Space<S> {
             }
             return Ok(());
         }
-        // All that can fail comes before anything changes.
-        let mut old = Shootdown::new(self);
-        if wrong!(BreakTakesOutFirst) {
-            self.take_entry(at, front, n, va, None, &mut old);
-            old.release(at)
-        }
-        let mut spare = Spare::new(at, there.err().unwrap_or(Missing(0)))?;
-        let own = match access {
-            Access::Write => front.copy_if_shared(at, n, rights)?,
-            Access::Read | Access::Execute => None,
+        let found = front.slots.with(at, |slots, _| slots.find(page.n));
+        let needs = Needs {
+            page: match found {
+                Found::NoBlock | Found::Nothing => true,
+                Found::Shared(_) => matches!(access, Access::Write),
+                Found::Own => false,
+            },
+            block: matches!(found, Found::NoBlock),
+            tables: there.err().unwrap_or(Missing(0)),
         };
-        let forgets = match own {
+        if !has.enough(&needs) {
+            if wrong!(BreakTakesOutFirst) && !needs.block {
+                self.replace(at, &page, None, None, has)
+            }
+            return Err(NotYet::Lacks(needs));
+        }
+        // Nothing can fail from here on.
+        if let Some(block) = has.block.take_if(|_| needs.block) {
+            front
+                .slots
+                .with(at, |slots, _| slots.add(page.n.block(), block))
+        }
+        let new = has.page.take_if(|_| needs.page);
+        if let Some(new) = &new {
+            if let Found::Shared(old) = found {
+                copy_page(old, new);
+                if wrong!(ACopyKeepsTheOldPage) {
+                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                    mem::forget(front.slots.with(at, |slots, _| slots.slot(page.n).share()));
+                }
+            }
+            // Before any entry says that it may run.
+            if rights.execute && !wrong!(NewCodeNotPublished) {
+                S::A::publish_code(new.frame())
+            }
+        }
+        self.replace(at, &page, new, Some(rights), has);
+        Ok(())
+    }
+    /// Gives the page a new entry with these rights. If there is a `new` one, that takes its place in the set.
+    ///
+    /// The old entry out, a flush, and only then the new one: no two CPUs may have different pages here (Arm DDI
+    /// 0487N.a, D8.17.2, R_WHZWS). A page that nobody has touched has no old entry, and then nobody flushes.
+    fn replace(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        page: &Place<'_, S>,
+        new: Option<Counted<S>>,
+        to: Option<Rights>,
+        has: &mut Supplies<S>,
+    ) {
+        let Place { va, front, n } = *page;
+        let mut old = Shootdown::new(self);
+        let forgets = match new {
             Some(_) => wrong!(BreakDoesntFlush),
             None => wrong!(RaisedRightDoesntFlush),
         };
-        // The old entry out, a flush, and only then the new one: no two CPUs may have different pages here (Arm DDI
-        // 0487N.a, D8.17.2, R_WHZWS).
-        self.take_entry(at, front, n, va, own, &mut old);
+        front.slots.with(at, |slots, at| {
+            self.tables.with(at, |tables, _| {
+                tables.change(va, slots.slot(n), None, &mut old)
+            });
+            if let Some(new) = new {
+                slots.replace(n, PageSlot::new(PageRef::Ram(new)), &mut old)
+            }
+        });
         if forgets {
             old.pretend()
         } else {
             old.release(at)
         }
+        let Some(rights) = to else { return };
         front.slots.with(at, |slots, at| {
             self.tables.with(at, |tables, _| {
-                tables.fill(va, slots.slot(n), rights, Some(&mut spare));
+                tables.fill(va, slots.slot(n), rights, Some(&mut has.tables));
                 tables.publish()
             })
-        });
-        Ok(())
-    }
-    /// The page at `va` has no entry any more. If there is a `new` one, that takes its place in the set.
-    fn take_entry(
-        &self,
-        at: &mut At<'_, LayoutL>,
-        front: &Front<S>,
-        n: Nth,
-        va: UserVa,
-        new: Option<Counted<S>>,
-        old: &mut Shootdown<'_, S>,
-    ) {
-        front.slots.with(at, |slots, at| {
-            self.tables
-                .with(at, |tables, _| tables.change(va, slots.slot(n), None, old));
-            if let Some(new) = new {
-                slots.replace(n, PageSlot::new(PageRef::Ram(new)), old)
-            }
         })
     }
+}
+
+/// A page of the program, and where it is in its set.
+struct Place<'f, S: Sys> {
+    va: UserVa,
+    front: &'f Front<S>,
+    n: Nth,
+}
+/// What it takes to make a page usable, besides what is there.
+struct Needs {
+    /// The page itself, or a copy of it.
+    page: bool,
+    block: bool,
+    tables: Missing,
+}
+/// Memory for a repair, taken while nothing is held. What is left over goes back.
+struct Supplies<S: Sys> {
+    page: Option<Counted<S>>,
+    block: Option<NewBlock<S>>,
+    tables: Spare<S>,
+}
+impl<S: Sys> Supplies<S> {
+    const fn none() -> Supplies<S> {
+        Supplies {
+            page: None,
+            block: None,
+            tables: Spare::none(),
+        }
+    }
+    fn enough(&self, needs: &Needs) -> bool {
+        (self.page.is_some() || !needs.page)
+            && (self.block.is_some() || !needs.block)
+            && self.tables.covers(needs.tables)
+    }
+    fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
+        if needs.page && self.page.is_none() {
+            if wrong!(TouchTakesTwoFrames) {
+                drop(S::memory().frames.take(at)?)
+            }
+            self.page = Some(S::memory().frames.take(at)?)
+        }
+        if needs.block && self.block.is_none() {
+            self.block = Some(NewBlock::take(at)?)
+        }
+        if !self.tables.covers(needs.tables) {
+            self.tables = Spare::new(at, needs.tables)?
+        }
+        Ok(())
+    }
+}
+/// Why a page can't be used at this moment.
+enum NotYet {
+    /// It can, once this is there.
+    Lacks(Needs),
+    Never(AccessError),
 }
 
 /// Why a user address couldn't be used.

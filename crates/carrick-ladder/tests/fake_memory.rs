@@ -112,6 +112,9 @@ mod rows {
         a_change_costs_one_flush: 2;
         a_right_that_is_added_works_at_once: 1_000;
         a_space_gives_back_every_frame: 3;
+        a_page_comes_at_the_first_touch: 5;
+        a_large_mapping_costs_nothing: 5;
+        memory_runs_out_at_a_touch: 2;
         a_transfer_stops_at_a_hole: 200;
         a_copy_carries_on_where_it_stopped: 200;
         what_a_space_refuses: 10;

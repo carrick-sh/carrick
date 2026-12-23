@@ -441,8 +441,8 @@ impl Chance {
     }
 }
 
-/// Memory that nobody has used before is there as soon as a program writes to it. No CPU leaves the guest for that, and
-/// the kernel does nothing for it either.
+/// Memory that nobody has used before comes when a program writes to it. That's one fault for each page, which our kernel
+/// answers by itself: no CPU leaves the guest for it.
 #[test]
 fn first_touch_makes_no_exit() {
     alone(|| {
@@ -454,8 +454,23 @@ fn first_touch_makes_no_exit() {
         };
         // A word as long as the other, or the first stack is made of fewer pieces, and each is a copy.
         let all = life(&["each"], b"25600 pages\n");
-        let none = life(&["none"], b"00000 pages\n");
-        assert_eq!(all, none, "it isn't the same with the 100 MiB as without");
+        let mut want = life(&["none"], b"00000 pages\n");
+        const PAGES: u64 = 25_600;
+        // Each 2 MiB needs a page table and a block of the set, and the heap has two pieces for those.
+        const AROUND: u64 = 2 * PAGES.div_ceil(512);
+        for (what, more) in [
+            (Count::Fault, PAGES),
+            (Count::FrameOut, PAGES + AROUND),
+            (Count::FrameBack, PAGES + AROUND),
+            (Count::PieceOut, AROUND),
+            (Count::PieceBack, AROUND),
+        ] {
+            want.kernel[what as usize] += more
+        }
+        assert_eq!(
+            all, want,
+            "what the 100 MiB cost, beside what the program does without"
+        );
         leaves_only_for_that(&all, 1);
     })
 }
