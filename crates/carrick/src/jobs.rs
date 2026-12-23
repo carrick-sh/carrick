@@ -38,8 +38,6 @@ struct Now {
 
     /// Nobody starts a program any more.
     stopping: bool,
-    /// Each CPU leaves as soon as it is kicked.
-    leaving: bool,
     /// What went wrong first.
     fault: Option<String>,
     registers: Vec<(CpuId, RegisterFile)>,
@@ -120,7 +118,6 @@ impl Board {
                 last_offer: 0,
                 streams: BTreeMap::new(),
                 stopping: false,
-                leaving: false,
                 fault: None,
                 registers: Vec::new(),
                 here: cpus,
@@ -234,11 +231,10 @@ impl Board {
             Err(why) => Err(why),
         }
     }
-    /// Without asking the kernel. Each CPU leaves when it is kicked.
+    /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
         let mut now = self.now();
         now.stopping = true;
-        now.leaving = true;
         self.changed.notify_all();
     }
     /// How often a CPU rang, and how often one came back from running the guest.
@@ -413,16 +409,12 @@ impl Board {
     pub fn is_stopping(&self) -> bool {
         self.now().stopping
     }
-    pub fn is_leaving(&self) -> bool {
-        self.now().leaving
-    }
     pub fn has_failed(&self) -> bool {
         self.now().fault.is_some()
     }
     /// The first one counts, and the others follow from it.
     pub fn note_fault(&self, why: String) {
         let mut now = self.now();
-        now.leaving = true;
         now.fault.get_or_insert(why);
     }
     pub fn keep_registers(&self, cpu: CpuId, all: RegisterFile) {

@@ -65,7 +65,7 @@ impl Link {
         self.board.count_stop();
         let id = cpu.seat().id();
         let why = match stop {
-            Stop::Kicked if !self.board.is_leaving() => return Next::Again,
+            // Nobody kicks a CPU but to end the machine.
             Stop::Kicked => None,
             Stop::Halted(HaltCode::DONE) if self.board.is_stopping() => return Next::Leave,
             Stop::Halted(HaltCode::DONE) => Some("halted, and nobody had asked for that".into()),
