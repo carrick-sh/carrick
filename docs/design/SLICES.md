@@ -1392,6 +1392,11 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `two_machines_at_once` (KVM) | two in one process |
 | `first_touch_makes_no_exit` | 0.7's row, before anything is timed: 100 MiB that a program touches for the first time, and no trip more |
 
+**What waits for another piece, and belongs here all the same:**
+
+- **`no_old_key_is_left` (1.5b) must look while a program runs,** as soon as 1.3c can kill one. It looks at the memory once its programs have ended. By then their kernel stack has been used again, so a key that was left there has gone: four ways to forget the wiping passed it (#4533). The program should make no call before the test looks, and none that ends it.
+- **The idle check runs with every program,** once 1.2a is there. `kernel-test` has it without being asked.
+
 **`against-docker`** runs `calls` and `lines` as D7 says. The director runs it on a bare-metal KVM host and on the m4 when the slice closes: `cargo run --locked --release -p carrick-ladder --bin against-docker`.
 
 - **It times the program alone,** from its start until all it wrote has been read and it has ended. In Docker `times`, a program of our own, does that inside the container. From outside, starting a container took about a second on a busy VM, and `docker run` 18.7 s to carry `lines`' 92 MB out. The image is made of our own files, so nothing is downloaded.
