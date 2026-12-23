@@ -1,66 +1,259 @@
-//! Linux system call numbers, user-space bounds, write count limit and return encoding.
+//! Linux's calls: each CPU's numbers for them, and what they answer.
+//!
+//! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
+//! difference: the numbers, the order of `clone`'s arguments, `struct stat`, and a few flags of an open file.
+use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86};
+use carrick_arch::UserVa;
+use carrick_wire::Record;
+use core::fmt::Debug;
 
-use crate::Errno;
-
-/// A Linux system call understood in slice 1.
+/// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
-    Write,
+    // Processes and threads.
+    Clone,
+    /// Only x86-64 has it.
+    Fork,
+    Wait4,
+    Waitid,
+    Exit,
     ExitGroup,
+    Getpid,
+    Getppid,
+    Gettid,
+    SchedYield,
+    // Descriptors.
+    Read,
+    Write,
+    Writev,
+    Close,
+    Fstat,
+    Dup,
+    /// Only x86-64 has it.
+    Dup2,
+    Dup3,
+    Fcntl,
+    /// Only x86-64 has it.
+    Poll,
+    Ppoll,
+    Umask,
+    /// Only x86-64 has it.
+    Pipe,
+    Pipe2,
+    // Memory.
+    Brk,
+    Mmap,
+    Munmap,
+    Mprotect,
+    // Signals.
+    Kill,
+    Tkill,
+    RtSigaction,
+    RtSigprocmask,
+    Sigaltstack,
+    // What a C library does before `main`.
+    /// Only x86-64 has it.
+    ArchPrctl,
+    SetTidAddress,
+    SetRobustList,
+    GetRobustList,
+    Rseq,
+    Prlimit64,
+    Getrandom,
+    Uname,
     Unknown(u32),
 }
 
-/// System call numbers and user-space bound for x86-64 Linux.
+/// One CPU's numbers. Whatever isn't here is unknown on it.
+macro_rules! numbers {
+    ($($name:ident = $number:literal => $call:ident,)+) => {
+        $(pub const $name: u32 = $number;)+
+        /// Every call that this CPU has a number for.
+        pub const CALLS: &[(u32, Call)] = &[$(($name, Call::$call),)+];
+        const fn named(number: u32) -> Call {
+            match number {
+                $($name => Call::$call,)+
+                other => Call::Unknown(other),
+            }
+        }
+    };
+}
+
 pub mod x86_64 {
     use super::Call;
+    use carrick_wire::low_half;
 
-    pub const SYS_WRITE: u32 = 1;
-    pub const SYS_EXIT_GROUP: u32 = 231;
+    numbers! {
+        SYS_READ = 0 => Read,
+        SYS_WRITE = 1 => Write,
+        SYS_CLOSE = 3 => Close,
+        SYS_FSTAT = 5 => Fstat,
+        SYS_POLL = 7 => Poll,
+        SYS_MMAP = 9 => Mmap,
+        SYS_MPROTECT = 10 => Mprotect,
+        SYS_MUNMAP = 11 => Munmap,
+        SYS_BRK = 12 => Brk,
+        SYS_RT_SIGACTION = 13 => RtSigaction,
+        SYS_RT_SIGPROCMASK = 14 => RtSigprocmask,
+        SYS_WRITEV = 20 => Writev,
+        SYS_PIPE = 22 => Pipe,
+        SYS_SCHED_YIELD = 24 => SchedYield,
+        SYS_DUP = 32 => Dup,
+        SYS_DUP2 = 33 => Dup2,
+        SYS_GETPID = 39 => Getpid,
+        SYS_CLONE = 56 => Clone,
+        SYS_FORK = 57 => Fork,
+        SYS_EXIT = 60 => Exit,
+        SYS_WAIT4 = 61 => Wait4,
+        SYS_KILL = 62 => Kill,
+        SYS_UNAME = 63 => Uname,
+        SYS_FCNTL = 72 => Fcntl,
+        SYS_UMASK = 95 => Umask,
+        SYS_GETPPID = 110 => Getppid,
+        SYS_SIGALTSTACK = 131 => Sigaltstack,
+        SYS_ARCH_PRCTL = 158 => ArchPrctl,
+        SYS_GETTID = 186 => Gettid,
+        SYS_TKILL = 200 => Tkill,
+        SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
+        SYS_EXIT_GROUP = 231 => ExitGroup,
+        SYS_WAITID = 247 => Waitid,
+        SYS_PPOLL = 271 => Ppoll,
+        SYS_SET_ROBUST_LIST = 273 => SetRobustList,
+        SYS_GET_ROBUST_LIST = 274 => GetRobustList,
+        SYS_DUP3 = 292 => Dup3,
+        SYS_PIPE2 = 293 => Pipe2,
+        SYS_PRLIMIT64 = 302 => Prlimit64,
+        SYS_GETRANDOM = 318 => Getrandom,
+        SYS_RSEQ = 334 => Rseq,
+    }
     /// Highest address accepted by zero-length `write` on Linux x86-64 (one page below `2^47`):
     /// `edges` observed `write(1, 0x7fff_ffff_f000, 0) == 0` and
     /// `write(1, 0x7fff_ffff_ffff, 0) == -EFAULT` on Linux 6.12.115.
     pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 
-    /// Converts `rax` into a [`Call`] using its low 32 bits.
+    /// What `rax` asks for, by its low 32 bits, and the arguments in the order that everybody else knows. That
+    /// is this CPU's own.
     ///
     /// Verified on Linux 6.12.115 (x86-64): `rax = 1 | (1 << 32)` and `1 | (1 << 63)` both execute
     /// `write`, while `1 | (1 << 31)` returns `-ENOSYS`.
-    pub const fn call(number: u64) -> Call {
-        let low = (number & 0xffff_ffff) as u32;
-        match low {
-            SYS_WRITE => Call::Write,
-            SYS_EXIT_GROUP => Call::ExitGroup,
-            other => Call::Unknown(other),
-        }
+    pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
+        (named(low_half(number)), args)
     }
 }
 
-/// System call numbers and user-space bound for AArch64 Linux.
 pub mod aarch64 {
     use super::Call;
+    use carrick_wire::{low_half, wrong};
 
-    pub const SYS_WRITE: u32 = 64;
-    pub const SYS_EXIT_GROUP: u32 = 94;
+    numbers! {
+        SYS_DUP = 23 => Dup,
+        SYS_DUP3 = 24 => Dup3,
+        SYS_FCNTL = 25 => Fcntl,
+        SYS_CLOSE = 57 => Close,
+        SYS_PIPE2 = 59 => Pipe2,
+        SYS_READ = 63 => Read,
+        SYS_WRITE = 64 => Write,
+        SYS_WRITEV = 66 => Writev,
+        SYS_PPOLL = 73 => Ppoll,
+        SYS_FSTAT = 80 => Fstat,
+        SYS_EXIT = 93 => Exit,
+        SYS_EXIT_GROUP = 94 => ExitGroup,
+        SYS_WAITID = 95 => Waitid,
+        SYS_SET_TID_ADDRESS = 96 => SetTidAddress,
+        SYS_SET_ROBUST_LIST = 99 => SetRobustList,
+        SYS_GET_ROBUST_LIST = 100 => GetRobustList,
+        SYS_SCHED_YIELD = 124 => SchedYield,
+        SYS_KILL = 129 => Kill,
+        SYS_TKILL = 130 => Tkill,
+        SYS_SIGALTSTACK = 132 => Sigaltstack,
+        SYS_RT_SIGACTION = 134 => RtSigaction,
+        SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_UNAME = 160 => Uname,
+        SYS_UMASK = 166 => Umask,
+        SYS_GETPID = 172 => Getpid,
+        SYS_GETPPID = 173 => Getppid,
+        SYS_GETTID = 178 => Gettid,
+        SYS_BRK = 214 => Brk,
+        SYS_MUNMAP = 215 => Munmap,
+        SYS_CLONE = 220 => Clone,
+        SYS_MMAP = 222 => Mmap,
+        SYS_MPROTECT = 226 => Mprotect,
+        SYS_WAIT4 = 260 => Wait4,
+        SYS_PRLIMIT64 = 261 => Prlimit64,
+        SYS_GETRANDOM = 278 => Getrandom,
+        SYS_RSEQ = 293 => Rseq,
+    }
     /// End of user space (`2^48`) on Linux arm64: `edges` observed `write(1, 1 << 48, 0) == 0`
     /// and `write(1, 1 << 49, 0) == -EFAULT` on Linux 7.0.0-1020-azure (`ubuntu-24.04-arm`).
     pub const USER_END: u64 = 0x0001_0000_0000_0000;
 
-    /// Converts `x8` into a [`Call`] using its low 32 bits.
+    /// What `x8` asks for, by its low 32 bits, and the arguments in the order that everybody else knows, which
+    /// is x86-64's.
+    ///
+    /// Only `clone` has another one here: its last two arguments change places. clone(2), "C library/kernel
+    /// differences".
     ///
     /// Verified on real Linux (`ubuntu-24.04-arm`, `native-arm64`): `x8 = 64 | (1 << 32)` executes
     /// `write`, while `64 | (1 << 31)` returns `-ENOSYS`.
-    pub const fn call(number: u64) -> Call {
-        let low = (number & 0xffff_ffff) as u32;
-        match low {
-            SYS_WRITE => Call::Write,
-            SYS_EXIT_GROUP => Call::ExitGroup,
-            other => Call::Unknown(other),
-        }
+    pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
+        let call = named(low_half(number));
+        let args = match args {
+            [flags, stack, parent, tls, child, none]
+                if call == Call::Clone && !wrong!(ArmsArgumentsAsOnX86) =>
+            {
+                [flags, stack, parent, child, tls, none]
+            }
+            same => same,
+        };
+        (call, args)
     }
+}
+
+/// What else Linux does differently on its two CPUs, for whoever doesn't know which one it is.
+pub trait Cpu: Copy + Debug + Eq + 'static {
+    /// What fstat(2) writes.
+    type Stat: Record + From<FileInfo>;
+    /// Flags of an open file. The others in open(2) are the same on both.
+    const O_DIRECT: u32;
+    const O_LARGEFILE: u32;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X86_64 {}
+impl Cpu for X86_64 {
+    type Stat = StatX86;
+    const O_DIRECT: u32 = 0o40000;
+    const O_LARGEFILE: u32 = 0o100000;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aarch64 {}
+impl Cpu for Aarch64 {
+    type Stat = StatArm;
+    const O_DIRECT: u32 = 0o200000;
+    const O_LARGEFILE: u32 = 0o400000;
+}
+
+pub(crate) mod only_here {
+    pub trait OnlyHere {}
+}
+/// What a number that a program passes can mean.
+///
+/// Only this crate can say that something is one. So whoever has an argument gets one of these types out of it,
+/// and never the number:
+/// ```compile_fail,E0277
+/// struct Bare(u64);
+/// impl carrick_linux_abi::FromArg for Bare {
+///     fn from_arg(raw: u64) -> Option<Self> { Some(Bare(raw)) }
+/// }
+/// ```
+pub trait FromArg: Sized + only_here::OnlyHere {
+    /// `None` if it means nothing. What Linux answers then depends on the call.
+    fn from_arg(raw: u64) -> Option<Self>;
 }
 
 /// A byte count for one `write` call, bounded at Linux's `0x7fff_f000` limit so a success can
 /// never collide with a negated [`Errno`].
+///
+/// The other calls that move bytes have the same limit: read(2), "Notes".
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WriteCount(u32);
@@ -114,36 +307,64 @@ impl WriteCount {
 /// ```compile_fail,E0277
 /// let _ = carrick_linux_abi::Answer::from(usize::MAX);
 /// ```
+/// Nor from any other bare number:
+/// ```compile_fail,E0277
+/// let _ = carrick_linux_abi::Answer::from(0u32);
+/// ```
+/// ```compile_fail,E0624
+/// let _ = carrick_linux_abi::Answer::number(0);
+/// ```
 ///
-/// The only minus sign in this crate is inside [`Answer::register`] (NUMBER).
+/// The only minus sign in this crate is where an [`Errno`] becomes one (NUMBER). So it is a very large number, and
+/// nothing else that becomes an answer is nearly as large.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Answer(AnswerInner);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnswerInner {
-    Ok(WriteCount),
-    Err(Errno),
-}
+pub struct Answer(u64);
 
 impl Answer {
-    /// Encodes the answer for the syscall return register (`rax` on x86-64, `x0` on arm64).
-    /// Errors are negated (`-errno`).
+    /// For the syscall return register (`rax` on x86-64, `x0` on arm64).
     pub const fn register(self) -> u64 {
-        match self.0 {
-            AnswerInner::Ok(count) => count.get() as u64,
-            AnswerInner::Err(errno) => (errno.code() as u64).wrapping_neg(),
-        }
+        self.0
     }
-}
-
-impl From<WriteCount> for Answer {
-    fn from(count: WriteCount) -> Self {
-        Answer(AnswerInner::Ok(count))
+    /// For a type of this crate that is an answer. None can be mistaken for an error, because it's only 32 bits.
+    pub(crate) const fn number(n: u32) -> Answer {
+        Answer(n as u64)
     }
 }
 
 impl From<Errno> for Answer {
     fn from(e: Errno) -> Self {
-        Answer(AnswerInner::Err(e))
+        Answer(u64::from(e.code()).wrapping_neg())
+    }
+}
+impl From<WriteCount> for Answer {
+    fn from(count: WriteCount) -> Self {
+        Answer::number(count.0)
+    }
+}
+/// A call that worked and has nothing to say answers 0.
+impl From<()> for Answer {
+    fn from((): ()) -> Self {
+        Answer::number(0)
+    }
+}
+impl From<Pid> for Answer {
+    fn from(who: Pid) -> Self {
+        Answer::number(who.get())
+    }
+}
+/// 0 is nobody: a parent outside the container (getppid(2)), or no child that has ended (`WNOHANG` in wait(2)).
+impl From<Option<Pid>> for Answer {
+    fn from(who: Option<Pid>) -> Self {
+        who.map_or(().into(), Answer::from)
+    }
+}
+impl From<Fd> for Answer {
+    fn from(fd: Fd) -> Self {
+        Answer::number(fd.get())
+    }
+}
+impl From<UserVa> for Answer {
+    fn from(at: UserVa) -> Self {
+        Answer(at.get())
     }
 }

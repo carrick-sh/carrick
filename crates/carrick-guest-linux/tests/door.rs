@@ -2,8 +2,12 @@
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs};
-use carrick_linux_abi::{Call, Errno, WriteCount};
+use carrick_linux_abi::{
+    Aarch64, Answer, Call, Errno, Fd, Iovec, OpenFlags, Pid, PollFd, Rlimit, Signal, SignalSet,
+    Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+};
 use carrick_mem::UserRange;
+use carrick_wire::Record;
 
 type X86 = carrick_cpu_x86::Regs;
 type Arm = carrick_cpu_arm64::Regs;
@@ -61,11 +65,102 @@ fn each_argument_has_its_own_register() {
         [Call::Unknown(64), Call::Unknown(1)]
     );
 }
+/// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. No program asks for a call of the third row there,
+/// but #4438 has all of them.
+const SLICE: [&str; 3] = [
+    "write exit_group",
+    "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list rseq prlimit64 getrandom uname \
+     fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
+     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
+    "fork pipe tkill get_robust_list",
+];
+/// syscalls(2) says of each that arm64 hasn't got it.
+const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];
+
+/// The names are ours, and the numbers are compared with the `libc` crate's in `carrick-linux-abi`.
+#[test]
+fn every_call_of_the_slice_has_a_place() {
+    let named = |name: &str| {
+        let words = name.split('_');
+        let word = |word: &str| word[..1].to_uppercase() + &word[1..];
+        words.map(word).collect::<String>()
+    };
+    let slice: Vec<_> = SLICE
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect();
+    let on_arm: Vec<_> = slice
+        .iter()
+        .filter(|name| !ONLY_X86.contains(name))
+        .collect();
+    assert_eq!((slice.len(), on_arm.len()), (41, 36));
+
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let there = |calls: &[(u32, Call)]| calls.iter().map(|(_, call)| format!("{call:?}")).collect();
+    let want = |names: &[&str]| names.iter().map(|name| named(name)).collect();
+    let on_arm: Vec<_> = on_arm.into_iter().copied().collect();
+    assert_eq!(
+        sorted(there(x86_64::CALLS)),
+        sorted(want(&slice)),
+        "on x86-64"
+    );
+    assert_eq!(
+        sorted(there(aarch64::CALLS)),
+        sorted(want(&on_arm)),
+        "on arm64"
+    );
+
+    // Each argument says its own place, as x86-64 has them.
+    let places = |args: [Arg; 6]| args.map(|arg| arg.exit_code().get());
+    for (number, want) in x86_64::CALLS {
+        let (call, args) = x86((*number).into(), [1, 2, 3, 4, 5, 6]).call();
+        assert_eq!(call, *want);
+        assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
+    }
+    for (number, want) in aarch64::CALLS {
+        // clone(2) says so, and of no other call.
+        let clones = *want == Call::Clone;
+        let registers = [
+            1,
+            2,
+            3,
+            if clones { 5 } else { 4 },
+            if clones { 4 } else { 5 },
+            6,
+        ];
+        let (call, args) = arm((*number).into(), registers).call();
+        assert_eq!(call, *want);
+        assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
+    }
+}
 #[test]
 fn an_answer_changes_one_register() {
-    let answers = [
+    let (some, last) = (
+        UserVa::new(0x40_0000).unwrap(),
+        UserVa::new(UserVa::END - 1).unwrap(),
+    );
+    let answers: [(Answer, u64); 11] = [
         (WriteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
+        (().into(), 0),
+        (Pid::new(1234).unwrap().into(), 1234),
+        (Some(Pid::FIRST).into(), 1),
+        // `wait4` when nobody has ended yet, and `getppid` when nobody is there.
+        (None::<Pid>.into(), 0),
+        (Fd::new(3).unwrap().into(), 3),
+        (some.into(), 0x40_0000),
+        (last.into(), 0x7fff_ffff_efff),
+        (
+            OpenFlags::<X86_64>::DIRECT.with(OpenFlags::WRONLY).into(),
+            0o40001,
+        ),
+        (
+            OpenFlags::<Aarch64>::DIRECT.with(OpenFlags::WRONLY).into(),
+            0o200001,
+        ),
     ];
     for (answer, number) in answers {
         let args = [1, 2, 3, 4, 5, 6];
@@ -133,6 +228,73 @@ fn a_buffer_is_all_in_the_user_half() {
             assert_eq!(buffer.buffer(count), want, "{len:#x} bytes at {at:#x}");
         }
     }
+}
+
+/// One argument, on both CPUs.
+fn one(number: u64) -> [Arg; 2] {
+    both(WRITE, [number, 0, 0, 0, 0, 0]).map(|(_, [arg, ..])| arg)
+}
+#[test]
+fn a_number_that_means_nothing_is_the_calls_own_error() {
+    for arg in one(0) {
+        assert_eq!(arg.read(Errno::ESRCH), Ok(Whom::OwnGroup));
+        assert_eq!(arg.read::<Option<Signal>>(Errno::EINVAL), Ok(None));
+        assert_eq!(arg.read::<Signal>(Errno::EINVAL), Err(Errno::EINVAL));
+        assert_eq!(arg.read::<Pid>(Errno::EINVAL), Err(Errno::EINVAL));
+    }
+    for arg in one(1 << 31) {
+        assert_eq!(arg.read::<Whom>(Errno::ESRCH), Err(Errno::ESRCH));
+        assert_eq!(arg.read::<Fd>(Errno::EBADF), Err(Errno::EBADF));
+    }
+}
+#[test]
+fn a_record_is_all_in_the_user_half() {
+    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
+    const TOP: u64 = UserVa::END;
+    for (from, want) in [
+        (0, Ok(None)),
+        (1, at(1, 16).map(Some)),
+        (TOP - 16, at(TOP - 16, 16).map(Some)),
+        (TOP - 15, Err(Errno::EFAULT)),
+        (TOP, Err(Errno::EFAULT)),
+        (u64::MAX, Err(Errno::EFAULT)),
+    ] {
+        for arg in one(from) {
+            assert_eq!(arg.record::<Rlimit>(), want, "at {from:#x}");
+        }
+        // What was in the program's memory is as good.
+        if let Some(from) = UserVa::new(from) {
+            assert_eq!(Arg::from(Word::from(from)).record::<Rlimit>(), want);
+        }
+    }
+    for (from, count, want) in [
+        (0, 0, at(0, 0)),
+        (4096, 3, at(4096, 48)),
+        (TOP - 32, 2, at(TOP - 32, 32)),
+        (TOP - 32, 3, Err(Errno::EFAULT)),
+        // So many that their length begins again at 0, or at 16.
+        (4096, 1 << 60, Err(Errno::EFAULT)),
+        (4096, 1 << 60 | 1, Err(Errno::EFAULT)),
+        (4096, u64::MAX, Err(Errno::EFAULT)),
+    ] {
+        for (_, [many, count, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
+            assert_eq!(many.records::<Iovec>(count), want, "at {from:#x}");
+        }
+    }
+}
+/// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.
+#[test]
+fn a_length_is_that_of_our_record() {
+    fn good<T: Record>(len: u64) -> bool {
+        let [x, a] = one(len).map(|arg| arg.is_length_of::<T>());
+        assert_eq!(x, a);
+        assert!(x.is_ok() || x == Err(Errno::EINVAL));
+        x.is_ok()
+    }
+    for len in [0, 7, 9, 16, 128, 1 << 32 | 8, u64::MAX] {
+        assert!(!good::<SignalSet>(len), "{len:#x}");
+    }
+    assert!(good::<SignalSet>(8) && good::<PollFd>(8) && good::<Rlimit>(16));
 }
 
 /// A program finds the CPU's name on its first stack, and uname(2) will tell it the same.

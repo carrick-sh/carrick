@@ -26,17 +26,23 @@ mod fd;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod payload;
+mod pid;
 mod program;
+mod records;
+mod signal;
 mod stack;
 mod status;
 
-pub use call::{Answer, Call, WriteCount, aarch64, x86_64};
+pub use call::{Aarch64, Answer, Call, Cpu, FromArg, WriteCount, X86_64, aarch64, x86_64};
 pub use errno::Errno;
-pub use fd::Fd;
+pub use fd::{Fd, FdWord, OpenFlags};
 pub use payload::Payload;
+pub use pid::{Group, Pid, Whom};
 pub use program::{BadProgram, Part, Program};
+pub use records::*;
+pub use signal::{Signal, SignalSet};
 pub use stack::{Aux, AuxKey, FirstStack};
-pub use status::{BadEnd, ExitCode, Signal, Status};
+pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What a launch asks for, and what a kernel file says it has.
 pub const LINUX: carrick_wire::PersonalityName = carrick_wire::PersonalityName::of(b"linux");

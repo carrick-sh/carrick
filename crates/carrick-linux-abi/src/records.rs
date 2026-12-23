@@ -1,0 +1,371 @@
+//! What a program and the kernel hand each other in the program's memory.
+//!
+//! A program may have written anything into a record that it passes. So its fields are types that any bits are a
+//! value of, and a call makes something else of them.
+use crate::{FdWord, Pid, Signal, SignalSet, Status};
+use carrick_arch::UserVa;
+use carrick_wire::record;
+use core::{ffi::CStr, time::Duration};
+
+/// Records in which each bit says something.
+macro_rules! flags {
+    ($($(#[$about:meta])* pub struct $name:ident($bits:ty) {
+        $($(#[$what:meta])* $flag:ident = $value:literal,)+
+    })+) => {$(
+        record! { $(#[$about])* pub struct $name($bits); }
+        impl $name {
+            pub const NONE: $name = $name(0);
+            $($(#[$what])* pub const $flag: $name = $name($value);)+
+            /// Whether all of these are set.
+            pub const fn has(self, all: $name) -> bool {
+                self.0 & all.0 == all.0
+            }
+            pub const fn with(self, more: $name) -> $name {
+                $name(self.0 | more.0)
+            }
+            /// Those that are in both.
+            pub const fn only(self, these: $name) -> $name {
+                $name(self.0 & these.0)
+            }
+        }
+    )+};
+}
+
+record! {
+    /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, and
+    /// treats it like one from a register.
+    pub struct Word(u64);
+}
+impl Word {
+    pub const ZERO: Word = Word(0);
+    /// For the door.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+impl From<UserVa> for Word {
+    fn from(at: UserVa) -> Word {
+        Word(at.get())
+    }
+}
+
+// Files.
+record! {
+    /// One piece of what writev(2) writes. There are 16 bytes to each.
+    pub struct Iovec {
+        pub base: Word,
+        pub len: Word,
+    }
+    /// What poll(2) is asked about a descriptor, and what it answers.
+    pub struct PollFd {
+        pub fd: FdWord,
+        pub events: PollEvents,
+        pub revents: PollEvents,
+    }
+    /// A time, or how long something takes: timespec(3type). Both numbers are signed in C.
+    pub struct TimeSpec {
+        secs: u64,
+        nanos: u64,
+    }
+}
+flags! {
+    /// poll(2) has them.
+    pub struct PollEvents(u16) {
+        IN = 1,
+        PRI = 2,
+        OUT = 4,
+        /// These three come whether or not anybody asked.
+        ERR = 8,
+        HUP = 0x10,
+        NVAL = 0x20,
+        RDNORM = 0x40,
+        RDBAND = 0x80,
+        WRNORM = 0x100,
+        WRBAND = 0x200,
+        RDHUP = 0x2000,
+    }
+}
+impl TimeSpec {
+    /// `None` if a number is negative, or if there's a whole second in the nanoseconds. ppoll(2) answers EINVAL then.
+    pub fn duration(self) -> Option<Duration> {
+        let secs = i64::try_from(self.secs).ok()?.unsigned_abs();
+        let nanos = u32::try_from(self.nanos).ok()?;
+        (nanos < 1_000_000_000).then(|| Duration::new(secs, nanos))
+    }
+}
+/// For a time: since 1970. One before that has no [`Duration`], and nothing needs it yet.
+impl From<Duration> for TimeSpec {
+    fn from(since: Duration) -> TimeSpec {
+        TimeSpec {
+            secs: since.as_secs(),
+            nanos: since.subsec_nanos().into(),
+        }
+    }
+}
+
+record! {
+    /// Which device: makedev(3).
+    pub struct Device(pub u64);
+}
+record! {
+    /// Which file on its device.
+    pub struct Inode(pub u64);
+    /// What kind of file it is, and who may do what: inode(7).
+    pub struct Mode(pub u32);
+    /// How many names a file has.
+    pub struct Links(pub u32);
+    pub struct Uid(pub u32);
+    pub struct Gid(pub u32);
+    /// Of 512 bytes, whatever the file system's own are.
+    pub struct Blocks(pub u64);
+}
+/// What fstat(2) says about a file: stat(3type). Each CPU has a record of its own for that, which is made of this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub device: Device,
+    pub inode: Inode,
+    pub mode: Mode,
+    pub links: Links,
+    pub user: Uid,
+    pub group: Gid,
+    /// If the file is a device itself, which one.
+    pub is: Device,
+    /// In bytes.
+    pub size: u64,
+    /// How many bytes to read or write at once.
+    pub at_once: u32,
+    pub blocks: Blocks,
+    pub accessed: TimeSpec,
+    pub modified: TimeSpec,
+    pub changed: TimeSpec,
+}
+record! {
+    /// `struct stat` on x86-64.
+    pub struct StatX86 {
+        device: Device,
+        inode: Inode,
+        links: u64,
+        mode: Mode,
+        user: Uid,
+        group: Gid,
+        _gap: u32,
+        is: Device,
+        size: u64,
+        at_once: u64,
+        blocks: Blocks,
+        accessed: TimeSpec,
+        modified: TimeSpec,
+        changed: TimeSpec,
+        _rest: [u64; 3],
+    }
+    /// `struct stat` on arm64. It isn't as long, and has the mode before the links.
+    pub struct StatArm {
+        device: Device,
+        inode: Inode,
+        mode: Mode,
+        links: Links,
+        user: Uid,
+        group: Gid,
+        is: Device,
+        _gap: u64,
+        size: u64,
+        at_once: u32,
+        _gap2: u32,
+        blocks: Blocks,
+        accessed: TimeSpec,
+        modified: TimeSpec,
+        changed: TimeSpec,
+        _rest: u64,
+    }
+}
+impl From<FileInfo> for StatX86 {
+    fn from(file: FileInfo) -> StatX86 {
+        StatX86 {
+            device: file.device,
+            inode: file.inode,
+            links: file.links.0.into(),
+            mode: file.mode,
+            user: file.user,
+            group: file.group,
+            _gap: 0,
+            is: file.is,
+            size: file.size,
+            at_once: file.at_once.into(),
+            blocks: file.blocks,
+            accessed: file.accessed,
+            modified: file.modified,
+            changed: file.changed,
+            _rest: [0; 3],
+        }
+    }
+}
+impl From<FileInfo> for StatArm {
+    fn from(file: FileInfo) -> StatArm {
+        StatArm {
+            device: file.device,
+            inode: file.inode,
+            mode: file.mode,
+            links: file.links,
+            user: file.user,
+            group: file.group,
+            is: file.is,
+            _gap: 0,
+            size: file.size,
+            at_once: file.at_once,
+            _gap2: 0,
+            blocks: file.blocks,
+            accessed: file.accessed,
+            modified: file.modified,
+            changed: file.changed,
+            _rest: 0,
+        }
+    }
+}
+
+// The system.
+record! {
+    /// What uname(2) writes.
+    pub struct Utsname {
+        pub system: UtsText,
+        /// The host's name.
+        pub node: UtsText,
+        pub release: UtsText,
+        pub version: UtsText,
+        pub machine: UtsText,
+        pub domain: UtsText,
+    }
+    /// How much a process may have of something: prlimit(2).
+    pub struct Rlimit {
+        /// The one that holds.
+        pub soft: Limit,
+        /// Up to here, a process may raise the other one itself.
+        pub hard: Limit,
+    }
+}
+record! {
+    /// Up to 64 bytes and a zero.
+    pub struct UtsText([u8; 65]);
+    /// What it counts depends on what is limited.
+    pub struct Limit(pub u64);
+}
+impl UtsText {
+    /// `None` if it's too long.
+    pub fn new(text: &CStr) -> Option<UtsText> {
+        let mut all = [0; 65];
+        let text = text.to_bytes_with_nul();
+        all.get_mut(..text.len())?.copy_from_slice(text);
+        Some(UtsText(all))
+    }
+}
+impl Limit {
+    pub const INFINITY: Limit = Limit(u64::MAX);
+}
+
+// Signals.
+record! {
+    /// What a program wants done with a signal, as `rt_sigaction` has it. A C library's own is in another order, and
+    /// its set of signals is longer.
+    pub struct SigAction {
+        /// [`DEFAULT`](SigAction::DEFAULT), [`IGNORE`](SigAction::IGNORE), or where the handler is.
+        pub handler: Word,
+        pub flags: SigActionFlags,
+        /// What a handler returns to.
+        pub restorer: Word,
+        /// Held back while the handler runs.
+        pub mask: SignalSet,
+    }
+    /// Another stack, for a thread's handlers: sigaltstack(2).
+    pub struct SigStack {
+        /// Its lowest address.
+        pub base: Word,
+        pub flags: SigStackFlags,
+        _gap: u32,
+        pub len: Word,
+    }
+}
+flags! {
+    /// sigaction(2) has them.
+    pub struct SigActionFlags(u64) {
+        NOCLDSTOP = 1,
+        NOCLDWAIT = 2,
+        SIGINFO = 4,
+        RESTORER = 0x0400_0000,
+        ONSTACK = 0x0800_0000,
+        RESTART = 0x1000_0000,
+        NODEFER = 0x4000_0000,
+        RESETHAND = 0x8000_0000,
+    }
+    /// sigaltstack(2) has them.
+    pub struct SigStackFlags(u32) {
+        ONSTACK = 1,
+        DISABLE = 2,
+        AUTODISARM = 0x8000_0000,
+    }
+}
+impl SigAction {
+    pub const DEFAULT: Word = Word(0);
+    pub const IGNORE: Word = Word(1);
+}
+impl SigStack {
+    pub const fn new(base: Word, flags: SigStackFlags, len: Word) -> SigStack {
+        SigStack {
+            base,
+            flags,
+            _gap: 0,
+            len,
+        }
+    }
+}
+
+record! {
+    /// What happened: the `siginfo_t` of sigaction(2). It's 128 bytes long, and most of them mean something else for
+    /// each signal. So far it has only what a child's end needs.
+    ///
+    /// **`waitid` writes `what` and `child`, and no other byte.** No page says so. `tests/records.rs` asks real
+    /// Linux, on both CPUs.
+    pub struct SigInfo {
+        pub what: SigWhat,
+        _gap: u32,
+        pub child: SigChild,
+        _rest: [u8; 100],
+    }
+    pub struct SigWhat {
+        signal: u32,
+        errno: u32,
+        code: u32,
+    }
+    /// Which child, whose it was, and its code or the signal that ended it.
+    pub struct SigChild {
+        pid: u32,
+        user: Uid,
+        status: u32,
+    }
+}
+impl SigInfo {
+    /// `CLD_EXITED` and `CLD_KILLED`.
+    const EXITED: u32 = 1;
+    const KILLED: u32 = 2;
+    /// What `waitid` says with `WNOHANG` if no child has ended yet.
+    pub const NOBODY: SigInfo = SigInfo::of(0, 0, 0, Uid(0), 0);
+
+    pub fn child(pid: Pid, user: Uid, how: Status) -> SigInfo {
+        let (code, status) = match how {
+            Status::Exited(code) => (Self::EXITED, code.get()),
+            Status::Signalled(signal) => (Self::KILLED, signal.get()),
+        };
+        let signal = Signal::SIGCHLD.get().into();
+        SigInfo::of(signal, code, pid.get(), user, status.into())
+    }
+    const fn of(signal: u32, code: u32, pid: u32, user: Uid, status: u32) -> SigInfo {
+        SigInfo {
+            what: SigWhat {
+                signal,
+                errno: 0,
+                code,
+            },
+            _gap: 0,
+            child: SigChild { pid, user, status },
+            _rest: [0; 100],
+        }
+    }
+}

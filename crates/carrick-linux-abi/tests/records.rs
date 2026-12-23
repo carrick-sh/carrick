@@ -1,0 +1,567 @@
+//! Every record against real Linux: it reads what we write, and writes what we read. Each call here is made with our
+//! own number for it, on x86-64 in `checks` and on arm64 in `native-arm64`.
+//!
+//! The `libc` crate says where the fields are. Where a C library has a struct of its own, only Linux can say it.
+#![cfg(target_os = "linux")]
+use carrick_linux_abi::*;
+#[cfg(target_arch = "aarch64")]
+use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
+#[cfg(target_arch = "x86_64")]
+use carrick_linux_abi::{X86_64 as Host, x86_64 as host};
+use carrick_wire::{Cursor, Record, bytes_of};
+use std::{
+    ffi::CStr,
+    fs::File,
+    io::Read,
+    mem::{offset_of, zeroed},
+    ops::Range,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    time::Duration,
+};
+
+type Flags = OpenFlags<Host>;
+const SET: u64 = size_of::<SignalSet>() as u64;
+
+/// Makes a call. The error is Linux's own number for it.
+fn ask<const N: usize>(call: u32, args: [u64; N]) -> Result<u64, i32> {
+    let mut all = [0; 6];
+    all[..N].copy_from_slice(&args);
+    let [a, b, c, d, e, f] = all;
+    // SAFETY: whoever asks passes places that are there for as long as the call takes.
+    let answer = unsafe { libc::syscall(call.into(), a, b, c, d, e, f) };
+    match answer {
+        -1 => Err(std::io::Error::last_os_error().raw_os_error().unwrap()),
+        answer => Ok(answer as u64),
+    }
+}
+/// Where something is that Linux reads.
+fn at<T>(place: &T) -> u64 {
+    (&raw const *place).expose_provenance() as u64
+}
+/// Where something is that Linux writes.
+fn place<T>(there: &mut T) -> u64 {
+    (&raw mut *there).expose_provenance() as u64
+}
+/// Lets Linux write somewhere, twice, over different bytes. Returns what it wrote, and which bytes those were.
+fn writes(mut ask: impl FnMut(u64) -> Result<u64, i32>) -> ([u8; 512], Vec<Range<usize>>) {
+    let [first, second] = [0xaa, 0x55].map(|before| {
+        let mut bytes = [before; 512];
+        ask(place(&mut bytes)).expect("Linux writes it");
+        bytes
+    });
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for n in 0..512 {
+        if (first[n], second[n]) == (0xaa, 0x55) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == n => run.end += 1,
+            _ => runs.push(n..n + 1),
+        }
+    }
+    (first, runs)
+}
+/// The same, where Linux writes all of a record and nothing else.
+fn whole<T: Record>(ask: impl FnMut(u64) -> Result<u64, i32>) -> T {
+    let (bytes, runs) = writes(ask);
+    let all = 0..size_of::<T>();
+    assert_eq!(runs, std::slice::from_ref(&all), "it's another record");
+    Cursor::new(&bytes).take().unwrap()
+}
+/// A child that does this and nothing else. It may only make calls, because the test has other threads.
+fn child(does: impl FnOnce() -> i32) -> i32 {
+    // SAFETY: the child only does what a child of a process with threads may.
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(does()),
+            pid => {
+                assert!(pid > 0);
+                pid
+            }
+        }
+    }
+}
+fn code_of(child: i32) -> i32 {
+    let mut status = 0;
+    // SAFETY: it's our own child, and nobody else waits for it.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "{status:#x}");
+    libc::WEXITSTATUS(status)
+}
+
+fn length<T, Field>(_: fn(&T) -> &Field) -> usize {
+    size_of::<Field>()
+}
+/// Where the `libc` crate has a field, how long it is there, and what we have put into it.
+macro_rules! places {
+    ($libc:ty, $ours:expr, { $($field:ident = $value:expr,)+ }) => {{
+        let ours = $ours;
+        let bytes = bytes_of(&ours);
+        assert_eq!(bytes.len(), size_of::<$libc>(), stringify!($libc));
+        let mut rest = bytes.to_vec();
+        $(
+            let at = offset_of!($libc, $field);
+            let len = length(|record: &$libc| &record.$field);
+            let mut from = Cursor::starting(bytes, at).unwrap();
+            let there: u64 = match len {
+                2 => from.take::<u16>().unwrap().into(),
+                4 => from.take::<u32>().unwrap().into(),
+                8 => from.take().unwrap(),
+                len => panic!("{len} bytes"),
+            };
+            assert_eq!(there, $value, "{} at {at}", stringify!($field));
+            rest[at..at + len].fill(0);
+        )+
+        assert!(rest.iter().all(|byte| *byte == 0), "something else is there: {rest:?}");
+    }};
+}
+
+fn info() -> FileInfo {
+    let time = |n| TimeSpec::from(Duration::new(n, n as u32 + 1));
+    FileInfo {
+        device: Device(1),
+        inode: Inode(2),
+        mode: Mode(3),
+        links: Links(4),
+        user: Uid(5),
+        group: Gid(6),
+        is: Device(7),
+        size: 8,
+        at_once: 9,
+        blocks: Blocks(10),
+        accessed: time(11),
+        modified: time(13),
+        changed: time(15),
+    }
+}
+#[test]
+fn each_field_is_where_the_libc_crate_has_it() {
+    places!(libc::stat, <Host as Cpu>::Stat::from(info()), {
+        st_dev = 1, st_ino = 2, st_mode = 3, st_nlink = 4, st_uid = 5, st_gid = 6, st_rdev = 7,
+        st_size = 8, st_blksize = 9, st_blocks = 10, st_atime = 11, st_atime_nsec = 12,
+        st_mtime = 13, st_mtime_nsec = 14, st_ctime = 15, st_ctime_nsec = 16,
+    });
+    let [one, two, three] = [1, 2, 3].map(|n| Word::from(carrick_arch::UserVa::new(n).unwrap()));
+    places!(libc::timespec, TimeSpec::from(Duration::new(1, 2)), { tv_sec = 1, tv_nsec = 2, });
+    places!(libc::rlimit64, Rlimit { soft: Limit(1), hard: Limit(2) }, { rlim_cur = 1, rlim_max = 2, });
+    places!(libc::iovec, Iovec { base: one, len: two }, { iov_base = 1, iov_len = 2, });
+    places!(libc::stack_t, SigStack::new(one, SigStackFlags::DISABLE, three), {
+        ss_sp = 1, ss_flags = 2, ss_size = 3,
+    });
+    let asked = PollFd {
+        fd: Fd::STDERR.into(),
+        events: PollEvents::IN,
+        revents: PollEvents::OUT,
+    };
+    places!(libc::pollfd, asked, { fd = 2, events = 1, revents = 4, });
+    // The crate hides the other fields, because each signal has its own. `waitid` fills them in below.
+    let mut info = SigInfo::child(Pid::FIRST, Uid(0), Status::Signalled(Signal::SIGKILL));
+    info.child = SigInfo::NOBODY.child;
+    places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
+}
+
+#[test]
+fn a_files_record_is_linuxs() {
+    let mut kinds = Vec::new();
+    let (pipe, _other) = std::io::pipe().expect("a pipe");
+    for file in [
+        File::open(env!("CARGO_MANIFEST_PATH")).expect("our own"),
+        File::open("/dev/null").expect("everybody's"),
+        File::open("/").expect("a folder"),
+        OwnedFd::from(pipe).into(),
+    ] {
+        let linux = file.metadata().expect("std knows it");
+        let time = |secs: i64, nanos: i64| {
+            TimeSpec::from(Duration::new(secs as u64, nanos.try_into().unwrap()))
+        };
+        let ours = FileInfo {
+            device: Device(linux.dev()),
+            inode: Inode(linux.ino()),
+            mode: Mode(linux.mode()),
+            links: Links(linux.nlink() as u32),
+            user: Uid(linux.uid()),
+            group: Gid(linux.gid()),
+            is: Device(linux.rdev()),
+            size: linux.size(),
+            at_once: linux.blksize() as u32,
+            blocks: Blocks(linux.blocks()),
+            accessed: time(linux.atime(), linux.atime_nsec()),
+            modified: time(linux.mtime(), linux.mtime_nsec()),
+            changed: time(linux.ctime(), linux.ctime_nsec()),
+        };
+        let fd = file.as_raw_fd() as u64;
+        let stat: <Host as Cpu>::Stat = whole(|to| ask(host::SYS_FSTAT, [fd, to]));
+        assert_eq!(bytes_of(&stat), bytes_of(&<Host as Cpu>::Stat::from(ours)));
+        kinds.push(linux.mode() & libc::S_IFMT);
+    }
+    use libc::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};
+    assert_eq!(kinds, [S_IFREG, S_IFCHR, S_IFDIR, S_IFIFO]);
+}
+
+#[test]
+fn uname_writes_six_texts() {
+    // SAFETY: it fills in all of it.
+    let theirs = unsafe {
+        let mut names: libc::utsname = zeroed();
+        assert_eq!(libc::uname(&mut names), 0);
+        names
+    };
+    let text = |field: &[libc::c_char]| {
+        // SAFETY: each ends with a zero.
+        UtsText::new(unsafe { CStr::from_ptr(field.as_ptr()) }).expect("it's short enough")
+    };
+    let ours = Utsname {
+        system: text(&theirs.sysname),
+        node: text(&theirs.nodename),
+        release: text(&theirs.release),
+        version: text(&theirs.version),
+        machine: text(&theirs.machine),
+        domain: text(&theirs.domainname),
+    };
+    assert_eq!(whole::<Utsname>(|to| ask(host::SYS_UNAME, [to])), ours);
+    let long = |n| std::ffi::CString::new(vec![b'x'; n]).unwrap();
+    assert!(UtsText::new(&long(64)).is_some());
+    assert_eq!(UtsText::new(&long(65)), None);
+}
+
+/// Linux takes our record for a limit, and the C library reads it.
+#[test]
+fn a_limit_is_soft_and_hard() {
+    let core = libc::RLIMIT_CORE as u64;
+    let limits = Rlimit {
+        soft: Limit(4096),
+        hard: Limit(8192),
+    };
+    let both = child(|| {
+        // SAFETY: room for one.
+        unsafe {
+            let mut now: libc::rlimit64 = zeroed();
+            let set = ask(host::SYS_PRLIMIT64, [0, core, at(&limits), 0]);
+            let got = libc::getrlimit64(libc::RLIMIT_CORE, &mut now);
+            ((set, got, now.rlim_cur, now.rlim_max) != (Ok(0), 0, 4096, 8192)).into()
+        }
+    });
+    assert_eq!(code_of(both), 0);
+    whole::<Rlimit>(|to| ask(host::SYS_PRLIMIT64, [0, core, 0, to]));
+    assert_eq!(Limit::INFINITY, Limit(libc::RLIM64_INFINITY));
+}
+
+#[test]
+fn a_pipe_takes_pieces_and_says_when_it_is_ready() {
+    let flags = Flags::DIRECT.with(Flags::NONBLOCK).with(Flags::CLOEXEC);
+    let bits = |flags: Flags| Answer::from(flags).register();
+    let two: [FdWord; 2] = whole(|to| ask(host::SYS_PIPE2, [to, bits(flags)]));
+    let [from, to] = two.map(|end| end.fd().expect("it's open").get());
+
+    // How it is open. Whether it stays open in another program isn't part of that.
+    let how = |fd: u32| ask(host::SYS_FCNTL, [fd.into(), libc::F_GETFL as u64]);
+    let open = Flags::DIRECT.with(Flags::NONBLOCK);
+    // Only the end that is written to makes packets.
+    assert_eq!(how(from), Ok(bits(Flags::RDONLY.with(Flags::NONBLOCK))));
+    assert_eq!(how(to), Ok(bits(Flags::WRONLY.with(open))));
+    let file = File::options().read(true).append(true).open("/dev/null");
+    let null = file.expect("everybody's");
+    let open = Flags::RDWR.with(Flags::APPEND).with(Flags::LARGEFILE);
+    assert_eq!(how(null.as_raw_fd() as u32), Ok(bits(open)));
+
+    let word = |from: &'static [u8]| (from.as_ptr().addr() as u64, from.len() as u64);
+    let piece = |from| {
+        let (base, len) = word(from);
+        let [base, len] = [base, len].map(|n| carrick_arch::UserVa::new(n).unwrap().into());
+        Iovec { base, len }
+    };
+    let ready = |fd: u32| {
+        let word = |fd| Cursor::new(bytes_of(&fd)).take::<FdWord>().unwrap();
+        let entry = |fd| PollFd {
+            fd,
+            events: PollEvents::IN.with(PollEvents::OUT),
+            revents: PollEvents::PRI,
+        };
+        let mut all = [word(u32::MAX), word(fd), word(i32::MAX as u32)].map(entry);
+        let mut now = TimeSpec::from(Duration::ZERO);
+        let count = ask(
+            host::SYS_PPOLL,
+            [place(&mut all), 3, place(&mut now), 0, SET],
+        )
+        .unwrap();
+        // One that is no descriptor is left out, and one that isn't open is an answer.
+        assert_eq!(all[0].revents, PollEvents::NONE);
+        assert_eq!(all[2].revents, PollEvents::NVAL);
+        (count, all[1].revents)
+    };
+    assert_eq!(ready(from), (1, PollEvents::NONE));
+    assert_eq!(ready(to), (2, PollEvents::OUT));
+    let pieces = [piece(b"in three"), piece(b", "), piece(b"pieces")];
+    assert_eq!(ask(host::SYS_WRITEV, [to.into(), at(&pieces), 3]), Ok(16));
+    assert_eq!(ready(from), (2, PollEvents::IN));
+    // SAFETY: nobody else has it.
+    let [mut from, _to] = [from, to].map(|end| unsafe { File::from_raw_fd(end as i32) });
+    let mut text = [0; 32];
+    assert_eq!(from.read(&mut text).unwrap(), 16);
+    assert_eq!(&text[..16], b"in three, pieces");
+}
+/// In a child, because the other tests have children too, and those begin with copies of all that is open here.
+#[test]
+fn a_pipe_that_nobody_reads_says_so() {
+    let as_we_say = child(|| {
+        let mut ends = [Fd::STDIN; 2].map(FdWord::from);
+        let made = ask(host::SYS_PIPE2, [place(&mut ends), 0]);
+        let [Some(from), Some(to)] = ends.map(FdWord::fd) else {
+            return 1;
+        };
+        let closed = ask(host::SYS_CLOSE, [from.get().into()]);
+        let mut one = PollFd {
+            fd: to.into(),
+            events: PollEvents::OUT,
+            revents: PollEvents::NONE,
+        };
+        let mut now = TimeSpec::from(Duration::ZERO);
+        let ready = ask(
+            host::SYS_PPOLL,
+            [place(&mut one), 1, place(&mut now), 0, SET],
+        );
+        let says = one.revents == PollEvents::OUT.with(PollEvents::ERR);
+        ((made, closed, ready, says) != (Ok(0), Ok(0), Ok(1), true)).into()
+    });
+    assert_eq!(code_of(as_we_say), 0);
+}
+
+/// Which times are none: `ppoll` says EINVAL to the same ones as we do.
+#[test]
+fn a_time_has_less_than_a_second_of_nanoseconds() {
+    for (secs, nanos, good) in [
+        (0, 0, true),
+        (0, 1, true),
+        (0, 999_999_999, true),
+        (0, 1_000_000_000, false),
+        (0, u64::MAX, false),
+        (u64::MAX, 0, false),
+        (1 << 63, 0, false),
+        (i64::MAX as u64, 0, true),
+    ] {
+        let mut time: TimeSpec = Cursor::new(bytes_of(&[secs, nanos])).take().unwrap();
+        // Before Linux is asked, because it puts there how much of the time is left.
+        let ours = time.duration();
+        // Something is ready, so nobody waits.
+        let mut one = PollFd {
+            fd: FdWord::from(Fd::new(u32::MAX as u64 >> 1).unwrap()),
+            events: PollEvents::NONE,
+            revents: PollEvents::NONE,
+        };
+        let linux = ask(
+            host::SYS_PPOLL,
+            [place(&mut one), 1, place(&mut time), 0, SET],
+        );
+        assert_eq!(
+            linux,
+            if good { Ok(1) } else { Err(libc::EINVAL) },
+            "{secs} s, {nanos} ns"
+        );
+        let want = good.then(|| Duration::new(secs, nanos as u32));
+        assert_eq!(ours, want, "{secs} s, {nanos} ns");
+    }
+}
+
+/// The C library's struct is another one, so it reads what Linux took from ours.
+#[test]
+fn an_action_is_the_kernels_own_record() {
+    let signal = Signal::SIGUSR2;
+    let number = u64::from(signal.get());
+    let word = |n| Word::from(carrick_arch::UserVa::new(n).unwrap());
+    let flags = SigActionFlags::RESTART.with(SigActionFlags::RESTORER);
+    let ours = SigAction {
+        handler: word(0x1111),
+        flags,
+        restorer: word(0x2222),
+        mask: SignalSet::from(Signal::SIGINT).with(Signal::new(64).unwrap().into()),
+    };
+    assert_eq!(
+        ask(host::SYS_RT_SIGACTION, [number, at(&ours), 0, SET]),
+        Ok(0)
+    );
+    // SAFETY: room for one.
+    let theirs = unsafe {
+        let mut now: libc::sigaction = zeroed();
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut now),
+            0
+        );
+        now
+    };
+    assert_eq!(theirs.sa_sigaction, 0x1111);
+    assert_eq!(theirs.sa_flags, libc::SA_RESTART | 0x0400_0000);
+    assert_eq!(theirs.sa_restorer.map(|to| to as usize), Some(0x2222));
+    for n in 1..=64 {
+        // SAFETY: a set that Linux has filled in.
+        let held = unsafe { libc::sigismember(&theirs.sa_mask, n) };
+        assert_eq!(held == 1, [2, 64].contains(&n), "signal {n}");
+    }
+    let old = |to| ask(host::SYS_RT_SIGACTION, [number, 0, to, SET]);
+    assert_eq!(whole::<SigAction>(old), ours);
+
+    // SIGKILL and SIGSTOP can't be held back, and Linux forgets flags that it doesn't know.
+    let all: SigAction = Cursor::new(&[0xff; 32]).take().unwrap();
+    assert_eq!(
+        ask(host::SYS_RT_SIGACTION, [number, at(&all), 0, SET]),
+        Ok(0)
+    );
+    let kept = whole::<SigAction>(old);
+    let never = SignalSet::from(Signal::SIGKILL).with(Signal::SIGSTOP.into());
+    assert_eq!(kept.mask, all.mask.without(never));
+    eprintln!("of all flags, Linux keeps {:x?}", kept.flags);
+
+    let nothing = SigAction {
+        handler: SigAction::DEFAULT,
+        flags: SigActionFlags::NONE,
+        restorer: Word::ZERO,
+        mask: SignalSet::EMPTY,
+    };
+    assert_eq!(
+        ask(host::SYS_RT_SIGACTION, [number, at(&nothing), 0, SET]),
+        Ok(0)
+    );
+}
+
+/// Whoever passes a set says how long it is, in all 64 bits of the register. `ppoll` looks only if there is a set.
+#[test]
+fn a_set_is_8_bytes_long() {
+    let set = SignalSet::EMPTY;
+    for len in [0, 7, 8, 9, 16, 128, 1 << 32 | 8, u64::MAX] {
+        let want = if len == SET { Ok(0) } else { Err(libc::EINVAL) };
+        let mut now = TimeSpec::from(Duration::ZERO);
+        let act = ask(host::SYS_RT_SIGACTION, [2, 0, 0, len]);
+        let hold = ask(host::SYS_RT_SIGPROCMASK, [0, at(&set), 0, len]);
+        let poll = ask(host::SYS_PPOLL, [0, 0, place(&mut now), at(&set), len]);
+        assert_eq!([act, hold, poll], [want; 3], "{len:#x}");
+        let without = ask(host::SYS_PPOLL, [0, 0, place(&mut now), 0, len]);
+        assert_eq!(without, Ok(0), "{len:#x}");
+    }
+}
+
+/// In a thread of its own, because each has its own stack for signals.
+#[test]
+fn another_stack_has_a_place_and_a_length() {
+    std::thread::spawn(|| {
+        let room = vec![0u8; 1 << 16];
+        let word = |n| Word::from(carrick_arch::UserVa::new(n).unwrap());
+        let [base, len] = [room.as_ptr().addr() as u64, 1 << 16].map(word);
+        let ask = |new: &SigStack| ask(host::SYS_SIGALTSTACK, [at(new), 0]);
+        let now = || whole::<SigStack>(|to| self::ask(host::SYS_SIGALTSTACK, [0, to]));
+        for flags in [SigStackFlags::NONE, SigStackFlags::AUTODISARM] {
+            let ours = SigStack::new(base, flags, len);
+            assert_eq!(ask(&ours), Ok(0));
+            assert_eq!(now(), ours);
+        }
+        // Linux forgets the place then.
+        assert_eq!(
+            ask(&SigStack::new(base, SigStackFlags::DISABLE, len)),
+            Ok(0)
+        );
+        let none = SigStack::new(Word::ZERO, SigStackFlags::DISABLE, Word::ZERO);
+        assert_eq!(now(), none);
+    })
+    .join()
+    .unwrap()
+}
+
+/// `waitid` writes 24 bytes in two places, and leaves the other 104 as they were.
+#[test]
+fn waitid_writes_two_parts() {
+    // SAFETY: it can't fail.
+    let me = Uid(unsafe { libc::getuid() });
+    let parts = [
+        offset_of!(SigInfo, what)..offset_of!(SigInfo, what) + size_of::<SigWhat>(),
+        offset_of!(SigInfo, child)..offset_of!(SigInfo, child) + size_of::<SigChild>(),
+    ];
+    let hears = |pid: i32, options, want: &dyn Fn(Pid) -> SigInfo| {
+        let args = |to| [libc::P_PID as u64, pid as u64, to, options as u64, 0];
+        let (bytes, runs) = writes(|to| ask(host::SYS_WAITID, args(to)));
+        assert_eq!(runs, parts);
+        let want = want(Pid::new(pid as u32).unwrap());
+        for part in runs {
+            assert_eq!(bytes[part.clone()], bytes_of(&want)[part]);
+        }
+    };
+    let look = libc::WEXITED | libc::WNOWAIT;
+    let code = ExitCode::new(7).unwrap();
+    for (does, how) in [
+        ((|| 7) as fn() -> i32, Status::Exited(code)),
+        (
+            // SAFETY: it ends the child.
+            || unsafe { libc::raise(libc::SIGKILL) },
+            Status::Signalled(Signal::SIGKILL),
+        ),
+    ] {
+        let one = child(does);
+        hears(one, look, &|pid| SigInfo::child(pid, me, how));
+        // The crate finds the same fields there.
+        let (code, status) = match how {
+            Status::Exited(_) => (libc::CLD_EXITED, 7),
+            Status::Signalled(_) => (libc::CLD_KILLED, 9),
+        };
+        // SAFETY: only numbers, and those of a child are there.
+        unsafe {
+            let mut info: libc::siginfo_t = zeroed();
+            let args = [
+                libc::P_PID as u64,
+                one as u64,
+                place(&mut info),
+                look as u64,
+                0,
+            ];
+            assert_eq!(ask(host::SYS_WAITID, args), Ok(0));
+            assert_eq!((info.si_signo, info.si_code), (libc::SIGCHLD, code));
+            assert_eq!((info.si_pid(), info.si_uid()), (one, me.0));
+            assert_eq!(info.si_status(), status);
+        }
+        assert_eq!(ask(host::SYS_WAIT4, [one as u64, 0, 0, 0]), Ok(one as u64));
+    }
+    // SAFETY: it waits until somebody kills it.
+    let one = child(|| unsafe { libc::pause() });
+    hears(one, look | libc::WNOHANG, &|_| SigInfo::NOBODY);
+    assert_eq!(ask(host::SYS_KILL, [one as u64, 9]), Ok(0));
+    assert_eq!(ask(host::SYS_WAIT4, [one as u64, 0, 0, 0]), Ok(one as u64));
+}
+
+/// The child finds its number where `clone` was told to put it. In the wrong order, that would be where a thread's own
+/// memory goes, and nobody wants that here.
+#[test]
+fn clone_takes_its_arguments_in_this_cpus_order() {
+    // Each says which of our arguments comes in that register.
+    let (call, ours) = host::call(host::SYS_CLONE.into(), [0usize, 1, 2, 3, 4, 5]);
+    assert_eq!(call, Call::Clone);
+    let (mut parent, mut inside) = (0i32, 0i32);
+    let (nothing, unused) = (0, 0x7777);
+    let flags = libc::CLONE_PARENT_SETTID | libc::CLONE_CHILD_SETTID | libc::SIGCHLD;
+    // As clone(2) has them on x86-64: flags, stack, parent_tid, child_tid, tls.
+    let args = [
+        flags as u64,
+        nothing,
+        place(&mut parent),
+        place(&mut inside),
+        unused,
+        nothing,
+    ];
+    let mut registers = [0; 6];
+    for (arg, register) in args.into_iter().zip(ours) {
+        registers[register] = arg;
+    }
+    let answer = ask(host::SYS_CLONE, registers).expect("a child");
+    // SAFETY: Linux writes both, and the child only makes calls.
+    unsafe {
+        if answer == 0 {
+            let me = ask(host::SYS_GETPID, []);
+            let there = inside as u64;
+            libc::_exit((me != Ok(there)).into())
+        }
+        assert_eq!(parent as u64, answer);
+    }
+    assert_eq!(
+        code_of(answer as i32),
+        0,
+        "the child didn't find its number"
+    );
+}

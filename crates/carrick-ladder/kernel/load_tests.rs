@@ -208,7 +208,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
                 assert_eq!(left, [b"", b""], "it hasn't said everything");
                 return;
             }
-            Call::Unknown(n) => panic!("it makes call {n}"),
+            call => panic!("it makes call {call:?}"),
         }
     }
 }

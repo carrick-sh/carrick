@@ -7,13 +7,15 @@ use carrick_linux_abi::{Answer, Call, WriteCount, aarch64, x86_64};
 /// Verifies both CPUs' syscall decoders handle bits 31, 32 and 63 regardless of host architecture.
 #[test]
 fn both_cpus_decode_the_low_32_bits() {
+    let on_x86 = |number| x86_64::call(number, [(); 6]).0;
+    let on_arm = |number| aarch64::call(number, [(); 6]).0;
     for (call, write, exit_group) in [
         (
-            x86_64::call as fn(u64) -> Call,
+            &on_x86 as &dyn Fn(u64) -> Call,
             x86_64::SYS_WRITE,
             x86_64::SYS_EXIT_GROUP,
         ),
-        (aarch64::call, aarch64::SYS_WRITE, aarch64::SYS_EXIT_GROUP),
+        (&on_arm, aarch64::SYS_WRITE, aarch64::SYS_EXIT_GROUP),
     ] {
         assert_eq!(call(u64::from(write)), Call::Write);
         assert_eq!(call(u64::from(exit_group)), Call::ExitGroup);
@@ -41,35 +43,145 @@ fn both_cpus_decode_the_low_32_bits() {
     );
 }
 
+/// clone(2), "C library/kernel differences": on arm64 its last two arguments change places. No other call does
+/// that, and we have them all in x86-64's order. `tests/records.rs` asks real Linux.
+#[test]
+fn each_cpu_has_its_own_order() {
+    for (number, call) in x86_64::CALLS {
+        let (same, args) = x86_64::call((*number).into(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!((same, args), (*call, [1, 2, 3, 4, 5, 6]), "on x86-64");
+    }
+    for (number, call) in aarch64::CALLS {
+        let (same, args) = aarch64::call((*number).into(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(same, *call);
+        if same == Call::Clone {
+            assert_eq!(args, [1, 2, 3, 5, 4, 6], "clone on arm64");
+        } else {
+            assert_eq!(args, [1, 2, 3, 4, 5, 6], "{call:?} on arm64");
+        }
+    }
+}
+
+/// Our numbers beside those of the `libc` crate, for the CPU that this runs on.
+#[cfg(target_os = "linux")]
+mod libcs {
+    use carrick_linux_abi::*;
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::{X86_64 as Host, x86_64 as host};
+    use carrick_wire::bytes_of;
+
+    macro_rules! same {
+        ($of:ident: $($ours:ident $theirs:ident,)+) => {
+            [$((stringify!($ours), $of::$ours, libc::$theirs),)+]
+        };
+    }
+    #[test]
+    fn every_call() {
+        let both = same! { host:
+            SYS_READ SYS_read, SYS_WRITE SYS_write, SYS_CLOSE SYS_close, SYS_FSTAT SYS_fstat,
+            SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
+            SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
+            SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
+            SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXIT SYS_exit, SYS_WAIT4 SYS_wait4,
+            SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask,
+            SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
+            SYS_TKILL SYS_tkill, SYS_SET_TID_ADDRESS SYS_set_tid_address,
+            SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
+            SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
+            SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,
+            SYS_GETRANDOM SYS_getrandom, SYS_RSEQ SYS_rseq,
+        };
+        // On arm64 the crate hasn't got these either.
+        #[cfg(target_arch = "aarch64")]
+        let more = [];
+        #[cfg(target_arch = "x86_64")]
+        let more = same! { host:
+            SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork,
+            SYS_ARCH_PRCTL SYS_arch_prctl,
+        };
+        let all = [&both[..], &more[..]].concat();
+        for (name, ours, theirs) in &all {
+            assert_eq!(i64::from(*ours), *theirs, "{name}");
+        }
+        let mut compared: Vec<_> = all.iter().map(|(_, ours, _)| *ours).collect();
+        let mut there: Vec<_> = host::CALLS.iter().map(|(number, _)| *number).collect();
+        compared.sort();
+        there.sort();
+        assert_eq!(there, compared, "a call that nobody compares");
+    }
+    #[test]
+    fn every_error() {
+        for (name, ours, theirs) in same! { Errno:
+            EPERM EPERM, ESRCH ESRCH, EINTR EINTR, EIO EIO, EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN,
+            ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT, EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL,
+            EMFILE EMFILE, EPIPE EPIPE, ENOSYS ENOSYS,
+        } {
+            let answer = Answer::from(ours).register();
+            assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");
+        }
+    }
+    #[test]
+    fn every_signal() {
+        let all = same! { Signal:
+            SIGHUP SIGHUP, SIGINT SIGINT, SIGQUIT SIGQUIT, SIGILL SIGILL, SIGTRAP SIGTRAP,
+            SIGABRT SIGABRT, SIGBUS SIGBUS, SIGFPE SIGFPE, SIGKILL SIGKILL, SIGUSR1 SIGUSR1,
+            SIGSEGV SIGSEGV, SIGUSR2 SIGUSR2, SIGPIPE SIGPIPE, SIGALRM SIGALRM, SIGTERM SIGTERM,
+            SIGSTKFLT SIGSTKFLT, SIGCHLD SIGCHLD, SIGCONT SIGCONT, SIGSTOP SIGSTOP,
+            SIGTSTP SIGTSTP, SIGTTIN SIGTTIN, SIGTTOU SIGTTOU, SIGURG SIGURG, SIGXCPU SIGXCPU,
+            SIGXFSZ SIGXFSZ, SIGVTALRM SIGVTALRM, SIGPROF SIGPROF, SIGWINCH SIGWINCH, SIGIO SIGIO,
+            SIGPWR SIGPWR, SIGSYS SIGSYS,
+        };
+        for (name, ours, theirs) in all {
+            assert_eq!(i32::from(ours.get()), theirs, "{name}");
+        }
+    }
+    /// A flag has no number that anybody can read, but it has bytes.
+    #[test]
+    fn every_flag() {
+        type Open = OpenFlags<Host>;
+        for (name, ours, theirs) in same! { Open:
+            RDONLY O_RDONLY, WRONLY O_WRONLY, RDWR O_RDWR, APPEND O_APPEND, NONBLOCK O_NONBLOCK,
+            DIRECT O_DIRECT, CLOEXEC O_CLOEXEC,
+        } {
+            assert_eq!(Answer::from(ours).register(), theirs as u64, "{name}");
+        }
+        // For a 64-bit program the crate says 0, because a C library needn't ask for it. `tests/records.rs` asks
+        // Linux what LARGEFILE is.
+        for (name, ours, theirs) in same! { PollEvents:
+            IN POLLIN, PRI POLLPRI, OUT POLLOUT, ERR POLLERR, HUP POLLHUP, NVAL POLLNVAL,
+            RDNORM POLLRDNORM, RDBAND POLLRDBAND, WRNORM POLLWRNORM, WRBAND POLLWRBAND,
+            RDHUP POLLRDHUP,
+        } {
+            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u16)), "{name}");
+        }
+        for (name, ours, theirs) in same! { SigActionFlags:
+            NOCLDSTOP SA_NOCLDSTOP, NOCLDWAIT SA_NOCLDWAIT, SIGINFO SA_SIGINFO, ONSTACK SA_ONSTACK,
+            RESTART SA_RESTART, NODEFER SA_NODEFER, RESETHAND SA_RESETHAND,
+        } {
+            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u32 as u64)), "{name}");
+        }
+        for (name, ours, theirs) in same! { SigStackFlags:
+            ONSTACK SS_ONSTACK, DISABLE SS_DISABLE,
+        } {
+            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u32)), "{name}");
+        }
+        for (name, ours, theirs) in same! { SigAction: DEFAULT SIG_DFL, IGNORE SIG_IGN, } {
+            assert_eq!(ours.get(), theirs as u64, "{name}");
+        }
+    }
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn every_number_is_linuxs() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_linux_abi::{Errno, ExitCode, Fd, Signal};
+        use carrick_linux_abi::{ExitCode, Fd};
 
-        for (errno, want) in [
-            (Errno::EIO, libc::EIO),
-            (Errno::EBADF, libc::EBADF),
-            (Errno::EFAULT, libc::EFAULT),
-            (Errno::EPIPE, libc::EPIPE),
-            (Errno::ENOSYS, libc::ENOSYS),
-        ] {
-            assert_eq!(Answer::from(errno).register(), (-i64::from(want)) as u64);
-        }
         assert_eq!(Answer::from(WriteCount::capped(0)).register(), 0);
         assert_eq!(Answer::from(WriteCount::capped(7)).register(), 7);
-
-        for (signal, want) in [
-            (Signal::SIGILL, libc::SIGILL),
-            (Signal::SIGTRAP, libc::SIGTRAP),
-            (Signal::SIGBUS, libc::SIGBUS),
-            (Signal::SIGFPE, libc::SIGFPE),
-            (Signal::SIGKILL, libc::SIGKILL),
-            (Signal::SIGSEGV, libc::SIGSEGV),
-        ] {
-            assert_eq!(i32::from(signal.get()), want);
-        }
 
         assert_eq!(Fd::STDIN.get(), u32::try_from(libc::STDIN_FILENO).unwrap());
         assert_eq!(
@@ -97,8 +209,6 @@ fn every_number_is_linuxs() {
 
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(i64::from(x86_64::SYS_WRITE), libc::SYS_write);
-            assert_eq!(i64::from(x86_64::SYS_EXIT_GROUP), libc::SYS_exit_group);
             let byte = b"";
             let raw_syscall = |nr: u64, fd: u64, at: u64| -> i64 {
                 let ret: i64;
@@ -176,8 +286,6 @@ fn every_number_is_linuxs() {
 
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(i64::from(aarch64::SYS_WRITE), libc::SYS_write);
-            assert_eq!(i64::from(aarch64::SYS_EXIT_GROUP), libc::SYS_exit_group);
             let byte = b"";
             let raw_syscall = |nr: u64, fd: u64, at: u64| -> i64 {
                 let ret: i64;

@@ -1,7 +1,96 @@
 //! Where a program's numbers become something. Behind this file nobody sees one.
-use carrick_linux_abi::{Errno, ExitCode, Fd};
-use carrick_mem::UserRange;
-use carrick_wire::index;
+//!
+//! And where each call goes (DOOR): to a function in the file of its family. That gets all six arguments, and says in
+//! its own first line what they are. So whoever writes a call needs nothing from this file.
+use crate::{
+    LinuxRegs, family, files,
+    linux::{Early, LinuxThread},
+    memory, pipe, signal, start,
+    write::write,
+};
+use carrick_arch::{Arch, UserVa};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{Answer, Call, Errno, ExitCode, Fd, FromArg, Status, Word};
+use carrick_mem::{Sys, UserRange};
+use carrick_wire::{Count, Record, index, wrong};
+
+pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let (call, args) = cx.regs().call();
+    let answer = match call {
+        Call::Clone => answer(family::clone(cx, me, args)),
+        Call::Fork => answer(family::fork(cx, me)),
+        Call::Wait4 => answer(family::wait4(cx, me, args)),
+        Call::Waitid => answer(family::waitid(cx, me, args)),
+        Call::Exit => answer(family::exit(cx, me, args)),
+        Call::Getpid => answer(family::getpid(cx, me)),
+        Call::Getppid => answer(family::getppid(cx, me)),
+        Call::Gettid => answer(family::gettid(cx, me)),
+        Call::SchedYield => answer(family::sched_yield(cx, me)),
+
+        Call::Read => answer(files::read(cx, me, args)),
+        Call::Writev => answer(files::writev(cx, me, args)),
+        Call::Close => answer(files::close(cx, me, args)),
+        Call::Fstat => answer(files::fstat(cx, me, args)),
+        Call::Dup => answer(files::dup(cx, me, args)),
+        Call::Dup2 => answer(files::dup2(cx, me, args)),
+        Call::Dup3 => answer(files::dup3(cx, me, args)),
+        Call::Fcntl => answer(files::fcntl(cx, me, args)),
+        Call::Poll => answer(files::poll(cx, me, args)),
+        Call::Ppoll => answer(files::ppoll(cx, me, args)),
+        Call::Umask => answer(files::umask(cx, me, args)),
+
+        Call::Pipe => answer(pipe::pipe(cx, me, args)),
+        Call::Pipe2 => answer(pipe::pipe2(cx, me, args)),
+
+        Call::Brk => answer(memory::brk(cx, me, args)),
+        Call::Mmap => answer(memory::mmap(cx, me, args)),
+        Call::Munmap => answer(memory::munmap(cx, me, args)),
+        Call::Mprotect => answer(memory::mprotect(cx, me, args)),
+
+        Call::Kill => answer(signal::kill(cx, me, args)),
+        Call::Tkill => answer(signal::tkill(cx, me, args)),
+        Call::RtSigaction => answer(signal::rt_sigaction(cx, me, args)),
+        Call::RtSigprocmask => answer(signal::rt_sigprocmask(cx, me, args)),
+        Call::Sigaltstack => answer(signal::sigaltstack(cx, me, args)),
+
+        Call::ArchPrctl => answer(start::arch_prctl(cx, me, args)),
+        Call::SetTidAddress => answer(start::set_tid_address(cx, me, args)),
+        Call::SetRobustList => answer(start::set_robust_list(cx, me, args)),
+        Call::GetRobustList => answer(start::get_robust_list(cx, me, args)),
+        Call::Rseq => answer(start::rseq(cx, me, args)),
+        Call::Prlimit64 => answer(start::prlimit64(cx, me, args)),
+        Call::Getrandom => answer(start::getrandom(cx, me, args)),
+        Call::Uname => answer(start::uname(cx, me, args)),
+
+        Call::Write => {
+            let [fd, from, len, ..] = args;
+            answer(write(cx, &me.process, fd, from, len))
+        }
+        Call::ExitGroup => {
+            let [code, ..] = args;
+            return cx.end_process(Status::Exited(code.exit_code()).into());
+        }
+        Call::Unknown(_) => Err(Early::Unwritten),
+    };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(Early::Refused(why)) => why.into(),
+        Err(Early::Unwritten) => {
+            if !wrong!(UnknownCallNotCounted) {
+                S::count(Count::UnknownCall)
+            }
+            Errno::ENOSYS.into()
+        }
+        Err(Early::Dying) => return,
+    };
+    cx.regs().answer(answer)
+}
+fn answer(got: Result<impl Into<Answer>, Early>) -> Result<Answer, Early> {
+    got.map(Into::into)
+}
 
 /// What a program passed to a call. Any number at all, until somebody says what it's meant to be.
 #[derive(Clone, Copy)]
@@ -10,9 +99,14 @@ impl Arg {
     pub(crate) const fn new(n: u64) -> Arg {
         Arg(n)
     }
+    /// Whatever has a type in `carrick-linux-abi`: a process, a signal, flags. If the number means nothing there,
+    /// Linux answers with an error, and which one that is depends on the call.
+    pub fn read<T: FromArg>(self, or: Errno) -> Result<T, Errno> {
+        T::from_arg(self.0).ok_or(or)
+    }
     /// A descriptor that may be open. Linux looks at the low half only.
     pub fn fd(self) -> Result<Fd, Errno> {
-        Fd::new(self.0).ok_or(Errno::EBADF)
+        self.read(Errno::EBADF)
     }
     /// `len` bytes from here on, all in the user half. Whether anything is there is for whoever copies them.
     ///
@@ -20,14 +114,49 @@ impl Arg {
     pub fn buffer(self, len: Arg) -> Result<UserRange, Errno> {
         UserRange::new(self.0, index(len.0)).ok_or(Errno::EFAULT)
     }
+    /// The same for a record. `None` is a null pointer, which is an error for some calls, and others then leave the
+    /// record out.
+    pub fn record<T: Record>(self) -> Result<Option<UserRange>, Errno> {
+        if self.0 == 0 {
+            return Ok(None);
+        }
+        self.buffer(Arg(size_of::<T>() as u64)).map(Some)
+    }
+    /// The same for so many records, one behind the other.
+    pub fn records<T: Record>(self, count: Arg) -> Result<UserRange, Errno> {
+        let len = count.0.checked_mul(size_of::<T>() as u64);
+        self.buffer(Arg(len.ok_or(Errno::EFAULT)?))
+    }
+    /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.
+    pub fn is_length_of<T: Record>(self) -> Result<(), Errno> {
+        if self.0 == size_of::<T>() as u64 {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+    /// `None` if it's outside the user half. Whether anything is there is for somebody else.
+    pub fn address(self) -> Option<UserVa> {
+        UserVa::new(self.0)
+    }
     pub fn exit_code(self) -> ExitCode {
         ExitCode::from_arg(self.0)
+    }
+}
+/// What a program left in its memory is as good as what it passes in a register.
+impl From<Word> for Arg {
+    fn from(word: Word) -> Arg {
+        Arg(word.get())
     }
 }
 
 /// Nobody gets the number back:
 /// ```compile_fail,E0616
 /// fn f(arg: carrick_guest_linux::Arg) -> u64 { arg.0 }
+/// ```
+/// ```compile_fail,E0277
+/// use carrick_linux_abi::Errno;
+/// fn f(arg: carrick_guest_linux::Arg) -> Result<u64, Errno> { arg.read(Errno::EINVAL) }
 /// ```
 /// Nor can it be printed or compared:
 /// ```compile_fail,E0277
@@ -38,8 +167,9 @@ impl Arg {
 /// ```
 /// It becomes what a call wants, or an error:
 /// ```
-/// use carrick_linux_abi::{Errno, Fd};
+/// use carrick_linux_abi::{Errno, Fd, Whom};
 /// fn f(arg: carrick_guest_linux::Arg) -> Result<Fd, Errno> { arg.fd() }
+/// fn g(arg: carrick_guest_linux::Arg) -> Result<Whom, Errno> { arg.read(Errno::ESRCH) }
 /// ```
 #[cfg(doctest)]
 mod an_argument_has_no_number {}

@@ -7,4 +7,16 @@ carrick_wire::mistakes! {
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
+    /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
+    /// the place where its number goes, and the other way round.
+    ArmsArgumentsAsOnX86 => [
+        "carrick-linux-abi each_cpu_has_its_own_order" says "clone on arm64",
+        "carrick-guest-linux every_call_of_the_slice_has_a_place" says "Clone's arguments"
+    ];
+    /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
+    EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
+    /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
+    ASetBeginsWithSignalZero => ["carrick-linux-abi a_set_has_a_bit_for_each_signal" says "signal 1 is"];
+    /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
+    ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }
