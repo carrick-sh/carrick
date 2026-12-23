@@ -1,0 +1,151 @@
+//! A host for a kernel on the fake CPU. It never answers by itself: the test takes each request when it wants
+//! to, keeps it for as long as it wants to, and answers what it wants to.
+//!
+//! So nobody has to wait for some time to see that a kernel does *not* do something. When every CPU sleeps and
+//! nothing is on its way to one, only the host can go on, and [`Host::next_request`] says so.
+//!
+//! Not for Miri, where nobody knows who sleeps.
+use super::{FakeCpu, Machine, Power, Setup, here, machine, threads};
+use carrick_arch::*;
+use carrick_wire::{
+    BootRecord, Command, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
+};
+use std::{collections::VecDeque, sync::atomic::Ordering::Release};
+
+/// The test's end of a machine that runs a kernel. There is one, so a ring has one sender.
+pub struct Host {
+    machine: &'static Machine,
+}
+/// What the kernel wants, and the right to answer it once.
+#[derive(Debug)]
+pub struct Asked {
+    cpu: CpuId,
+    slot: SlotId,
+    pub request: Request,
+}
+/// What the kernel has sent, and nobody has taken.
+#[derive(Default)]
+pub(super) struct Inbox {
+    asked: VecDeque<Asked>,
+    /// How often a CPU has rung.
+    bells: u64,
+}
+
+impl Host {
+    /// Starts a machine as [`FakeCpu::boot`] does, and doesn't wait for its end.
+    pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
+        let (machine, _) = threads::start(setup, main, true);
+        Host { machine }
+    }
+    /// The next request, but for the one that wants a command. `None` if the kernel sleeps, and will until the
+    /// host does something. Or it has halted.
+    pub fn next_request(&mut self) -> Option<Asked> {
+        self.take(|request| !matches!(request, Request::NextCommand { .. }))
+    }
+    fn take(&mut self, wanted: fn(&Request) -> bool) -> Option<Asked> {
+        let first = |power: &Power| {
+            let mut asked = power.inbox.asked.iter();
+            asked.position(|asked| wanted(&asked.request))
+        };
+        let goes_on = |power: &mut Power| {
+            first(power).is_none()
+                && power.halted.is_empty()
+                && !self.machine.waits_for_a_host(power)
+        };
+        let power = self.machine.over.wait_while(self.machine.power(), goes_on);
+        let mut power = power.expect("a panic ends the process");
+        let first = first(&power)?;
+        power.inbox.asked.remove(first)
+    }
+    pub fn answer(&mut self, asked: Asked, reply: Reply) {
+        let Asked { cpu, slot, .. } = asked;
+        self.machine.slot(slot).answer(reply);
+        if self.machine.rings(cpu).replies.push(slot) {
+            let one = self.machine.cpu(cpu);
+            if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
+                self.machine.interrupt(one)
+            }
+        }
+    }
+    /// Once the kernel wants a command. It always does, or it sleeps and never will.
+    pub fn command(&mut self, command: &Command, payload: &[u8]) {
+        let asked = self.take(|request| matches!(request, Request::NextCommand { .. }));
+        let asked = asked.expect("the kernel sleeps, and wants no command");
+        let Request::NextCommand { into } = asked.request else {
+            unreachable!("we asked for one of those")
+        };
+        let into = self.machine.ram.bytes(into.at, into.len.into());
+        let into = into.expect("a buffer in RAM");
+        let mut len = 0;
+        for part in [bytes_of(command), payload] {
+            into.part(len, part.len())
+                .expect("a command that fits")
+                .copy_from(part);
+            len += part.len()
+        }
+        let count = len as u64;
+        self.answer(asked, Reply { count, error: None })
+    }
+    pub fn bytes(&self, from: Span) -> Vec<u8> {
+        let from = self.machine.ram.bytes(from.at, from.len.into());
+        let from = from.expect("bytes in RAM");
+        let mut to = vec![0; from.len()];
+        from.copy_to(&mut to);
+        to
+    }
+    /// How often a CPU has rung for the host.
+    pub fn bells(&self) -> u64 {
+        self.machine.power().inbox.bells
+    }
+    /// Waits until every CPU has halted, and wants each to be content.
+    pub fn wait_for_the_end(self) {
+        let cpus = self.machine.cpus.len();
+        let goes_on =
+            |power: &mut Power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power);
+        let power = self.machine.over.wait_while(self.machine.power(), goes_on);
+        let power = power.expect("a panic ends the process");
+        assert_eq!(
+            power.halted,
+            vec![HaltCode::DONE; cpus],
+            "how the CPUs halted"
+        );
+        assert!(power.inbox.asked.is_empty(), "requests that nobody took")
+    }
+}
+
+/// All that this CPU has sent is the host's from here on.
+pub(super) fn doorbell() {
+    let (machine, cpu) = (machine(), here());
+    let mut new = Vec::new();
+    while let Some(slot) = machine
+        .rings(cpu)
+        .outbox
+        .pop()
+        .expect("a slot of the table")
+    {
+        let request = machine
+            .slot(slot)
+            .asked()
+            .expect("a request that makes sense");
+        new.push(Asked { cpu, slot, request })
+    }
+    assert!(!new.is_empty(), "a CPU rings, and there is nothing");
+    let mut power = machine.power();
+    power.inbox.bells += 1;
+    power.inbox.asked.extend(new);
+    machine.over.notify_one()
+}
+impl Machine {
+    fn table(&self) -> &'static SlotTable {
+        let record = self.hosted.get().expect("this kernel has no host");
+        let table = FakeCpu::window(Frame(record.slots / PAGE as u64));
+        // SAFETY: the loader put it at the start of a page, for ever, and all its uses are atomic.
+        unsafe { table.cast().as_ref() }
+    }
+    fn slot(&self, slot: SlotId) -> &'static Slot {
+        &self.table().slots[slot.0 as usize]
+    }
+    fn rings(&self, cpu: CpuId) -> &'static CpuRings {
+        &self.table().cpus[cpu.0 as usize]
+    }
+}

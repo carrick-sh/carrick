@@ -9,11 +9,13 @@
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
 //! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
 //! orders everything that goes through it. There, a wake that got lost stops the machine at once.
+mod host;
 mod memory;
 mod programs;
 mod threads;
 
 pub use crate::one_each::OneEach as Fake;
+pub use host::{Asked, Host};
 pub use memory::{FakeFlush, FakePte, FakeRoot};
 pub use programs::{FakeRegs, Step};
 
@@ -23,7 +25,7 @@ use carrick_machine::{GuestRam, RAM_BASE};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Top, Word};
-use carrick_wire::{MAX_CPUS, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, wrong};
 use std::{
     cell::Cell,
     panic, process,
@@ -60,12 +62,15 @@ pub struct Machine {
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
     power: Mutex<Power>,
-    /// All have finished, and nobody has anything left to do. Or one has halted.
+    /// All have finished, and nobody has anything left to do. Or one has halted, or there is something for the
+    /// [`Host`] to do.
     over: Condvar,
     /// [`Fake::run`] has seen that.
     #[cfg(carrick_planted)]
     returned: AtomicBool,
     threads: threads::Threads,
+    /// What the loader wrote for the kernel, if that one has a [`Host`].
+    hosted: OnceLock<&'static BootRecord>,
 }
 struct One {
     head: CpuHead,
@@ -89,8 +94,10 @@ impl One {
 /// Who sleeps. Under Miri no CPU touches it until it halts.
 struct Power {
     idle: [bool; MAX_CPUS],
-    /// What the first one that halted said.
-    halted: Option<HaltCode>,
+    /// What each one said that has halted.
+    halted: Vec<HaltCode>,
+    /// Without a [`Host`], nothing ever comes here.
+    inbox: host::Inbox,
 }
 
 static MACHINE: OnceLock<Machine> = OnceLock::new();
@@ -132,12 +139,14 @@ impl Machine {
             finished: AtomicUsize::new(0),
             power: Mutex::new(Power {
                 idle: [false; MAX_CPUS],
-                halted: None,
+                halted: Vec::new(),
+                inbox: host::Inbox::default(),
             }),
             over: Condvar::new(),
             #[cfg(carrick_planted)]
             returned: AtomicBool::new(false),
             threads: threads::Threads::new(setup.cpus),
+            hosted: OnceLock::new(),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -239,7 +248,7 @@ impl Machine {
         // The alarms come first. A clock takes its alarm away and says so in `pending` in one step, so
         // whoever finds no alarm here finds that there.
         let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
-        if self.is_over(power) {
+        if self.is_over(power) || self.hosted.get().is_some() {
             self.over.notify_one()
         } else if self.all_sleep(power) {
             assert!(alarm, "every CPU is idle, and nothing will wake one")
@@ -257,6 +266,12 @@ impl Machine {
         let sleeps =
             |one: &One| power.idle[one.head.id.0 as usize] && one.head.pending.load(SeqCst) == 0;
         self.cpus.iter().all(sleeps)
+    }
+    /// Every CPU sleeps, and only a host can wake one.
+    fn waits_for_a_host(&self, power: &Power) -> bool {
+        // The alarms come first, as in `look_around`.
+        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        !alarm && self.all_sleep(power)
     }
     fn all_finished(&self) -> bool {
         self.finished.load(Acquire) == self.cpus.len()
@@ -526,7 +541,7 @@ unsafe impl Arch for FakeCpu {
         machine().wake(cpu)
     }
     fn doorbell() {
-        threads::doorbell()
+        host::doorbell()
     }
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)

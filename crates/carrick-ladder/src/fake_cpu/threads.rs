@@ -189,49 +189,59 @@ impl FakeCpu {
         setup: Setup,
         main: fn(&'static BootRecord, CpuId) -> !,
     ) -> (HaltCode, &'static BootRecord) {
-        let machine = Machine::new(&setup);
-        let facts = HostFacts {
-            // `now` counts nanoseconds.
-            counter_hz: const { NonZeroU64::new(1_000_000_000).unwrap() },
-            max_ram: setup.ram,
-            images_base: Gpa(0),
-            images_len: 0,
-            platform: [0; 4],
-        };
-        let start = Start {
-            cpus: CpuCount::new(setup.cpus).expect("a machine that can be"),
-            facts: &facts,
-            seed: [7; 32],
-            own: 0,
-        };
-        let loaded = KernelFile::none().load(&machine.ram, &start);
-        let at = loaded.expect("more RAM than a kernel begins with").entry;
-        let at = FakeCpu::window(Frame(at.record / PAGE as u64));
-        // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
-        let record: &'static BootRecord = unsafe { at.cast().as_ref() };
-        for id in (0..setup.cpus).map(CpuId) {
-            let run = move || {
-                HERE.set(Some(id));
-                main(record, id)
-            };
-            let new = thread::Builder::new().name(format!("cpu {}", id.0));
-            new.spawn(run).expect("a host thread for each CPU");
-        }
+        let (machine, record) = start(setup, main, false);
         let power = machine
             .over
-            .wait_while(machine.power(), |power| power.halted.is_none());
-        let halted = power.expect("a panic ends the process").halted;
-        (halted.expect("we have just waited for it"), record)
+            .wait_while(machine.power(), |power| power.halted.is_empty());
+        let halted = power.expect("a panic ends the process").halted[0];
+        (halted, record)
     }
+}
+/// The first half of [`FakeCpu::boot`]. The second is the caller's.
+pub(super) fn start(
+    setup: Setup,
+    main: fn(&'static BootRecord, CpuId) -> !,
+    hosted: bool,
+) -> (&'static Machine, &'static BootRecord) {
+    let machine = Machine::new(&setup);
+    let facts = HostFacts {
+        // `now` counts nanoseconds.
+        counter_hz: const { NonZeroU64::new(1_000_000_000).unwrap() },
+        max_ram: setup.ram,
+        images_base: Gpa(0),
+        images_len: 0,
+        platform: [0; 4],
+    };
+    let start = Start {
+        cpus: CpuCount::new(setup.cpus).expect("a machine that can be"),
+        facts: &facts,
+        seed: [7; 32],
+        own: 0,
+    };
+    let loaded = KernelFile::none().load(&machine.ram, &start);
+    let at = loaded.expect("more RAM than a kernel begins with").entry;
+    let at = FakeCpu::window(Frame(at.record / PAGE as u64));
+    // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
+    let record: &'static BootRecord = unsafe { at.cast().as_ref() };
+    if hosted {
+        // Before any CPU can ring.
+        machine.hosted.get_or_init(|| record);
+    }
+    for id in (0..setup.cpus).map(CpuId) {
+        let run = move || {
+            HERE.set(Some(id));
+            main(record, id)
+        };
+        let new = thread::Builder::new().name(format!("cpu {}", id.0));
+        new.spawn(run).expect("a host thread for each CPU");
+    }
+    (machine, record)
 }
 pub(super) fn halt(code: HaltCode) -> ! {
     let machine = machine();
-    machine.power().halted.get_or_insert(code);
+    machine.power().halted.push(code);
     machine.over.notify_one();
     loop {
         thread::park()
     }
-}
-pub(super) fn doorbell() {
-    todo!("T6: a host for the kernel")
 }
