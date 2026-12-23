@@ -12,10 +12,39 @@ scope.
 - **One owner for every piece of state, and one waker for every wait.** "Not
   ready yet" is always a wait, never an error and never fatal.
 - **No shims, second paths, polling, or retries to hide a race.**
-- **A test fails before its fix and passes after,** on the real entry point.
+- **A test fails before its fix and passes after,** on the real entry point. A
+  mistake that it must notice stays in the tree as a planted one
+  (`scripts/mistakes.sh`).
+- **A flaky test is a defect.** Find the cause and file an issue. Never run it
+  again until it's green, and never weaken a test, a lint or a count to get past
+  it.
+- **Prove every claim.** Give the command, the commit and the output. If you
+  didn't run it, say so.
+- **Types, not bare numbers or byte arrays,** in every signature and field. Data
+  is copied once at most (charter, "How it is built").
+- **No speed-up without a measurement that asks for it.**
 - **Be honest about status.** This is an experiment. Never call it complete or
   production-ready.
 - **Never force-push this branch.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
+- **A pull request never starts from another one.** Bring this branch in by
+  merging. Never use `git stash`, `git add -A` or `--no-verify`.
+- **Before each push,** run the steps of `.github/workflows/checks.yml` that
+  apply. `scripts/lint.sh` always does.
+- **A problem in something we depend on** goes to the director, who keeps a
+  list. Nobody reports it to its authors without the owner's yes.
+- **This repository is public.** No local paths, machine names, keys or personal
+  data in code, commits or comments. Write for people: what happened, and what
+  it means.
 - Commits follow `type(scope): subject`, with a body that says why, what and how
   it was checked.
+
+**Where to look:** [DESIGN.md](docs/design/DESIGN.md) has the design, and
+section 3 has every rule with the type or test that holds it.
+[SLICES.md](docs/design/SLICES.md) says how to build a piece, and
+[SLICE2.md](docs/design/SLICE2.md) has the pieces of slice 2. Where a document
+and the code differ, the code wins, and the document is mended.
+
+**Keeping this true:** a decision of the owner that changes the scope or a rule
+changes the charter or this file on the same day, with its date. A rule that
+every builder must follow stands here, not in a message to one of them.
