@@ -1,21 +1,19 @@
-//! Threads and processes on this machine's real CPUs: `kernel/row_tests.rs` says what each test does.
+//! How a kernel starts on this machine's real CPUs, and what it says when it can't go on.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
+#[expect(dead_code, reason = "none of these comes to an end by itself")]
 mod machine;
 #[path = "plant/stub.rs"]
 mod stub;
 
-use carrick_bare::{End, TestKernel};
+use carrick_bare::TestKernel;
 use carrick_ladder::kernels::ROWS;
 use carrick_wire::{BootRecord, KERNEL_NEEDS, MAX_CPUS, REACH};
 use std::{sync::LazyLock, time::Duration};
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
-fn passes(test: &str, rounds: u32) -> End {
-    machine::passes(&KERNEL, test, rounds)
-}
 
 /// The runner of the planted mistakes has to know that, or it would start these machines side by side.
 #[test]
@@ -27,196 +25,6 @@ fn this_binary_links_a_hypervisor() {
     let known = twice.iter().map(|program| program.uses_vm);
     assert_eq!(known.collect::<Vec<_>>(), [true; 2], "{}", exe.display());
     assert_eq!(sums.vm_binaries, 2);
-}
-#[test]
-fn each_cpu_ran_a_thread() {
-    passes("each_cpu_ran_a_thread", 1_000);
-}
-#[test]
-fn two_threads_pass_a_token() {
-    let end = passes("two_threads_pass_a_token", 1_000_000);
-    let [_, _, switches, wakes, asleep, awake, ..] = end.out;
-    println!("{switches} switches, and {wakes} times a CPU was woken for a thread");
-    println!(
-        "the token came {asleep} times just after a thread had gone to sleep, {awake} just before"
-    );
-    // It's half and half. But a busy host may take one of the two CPUs away again and again.
-    assert!(asleep.min(awake) > 1_000, "they never met in between");
-}
-#[test]
-fn a_load_that_fails_ends_the_process() {
-    passes("a_load_that_fails_ends_the_process", 1_000);
-}
-#[test]
-fn a_launch_without_memory() {
-    passes("a_launch_without_memory", 1);
-}
-#[test]
-fn a_process_ends_in_order() {
-    passes("a_process_ends_in_order", 1_000);
-}
-#[test]
-fn nothing_is_left_after_a_program() {
-    passes("nothing_is_left_after_a_program", 1_000);
-}
-#[test]
-fn an_idle_cpu_keeps_no_space() {
-    let end = passes("an_idle_cpu_keeps_no_space", 1);
-    println!("after {} programs", end.out[1]);
-}
-#[test]
-fn a_wait_ends_in_time_on_an_idle_cpu() {
-    let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
-    println!("at most {} us late", end.out[1]);
-}
-#[test]
-fn an_earlier_time_moves_the_alarm() {
-    let end = passes("an_earlier_time_moves_the_alarm", 200);
-    println!(
-        "{} of 200 times, and once only {} us late",
-        end.out[1], end.out[4]
-    );
-}
-#[test]
-fn a_busy_lock_is_left_to_whoever_waits() {
-    a_busy_lock(2)
-}
-/// With one other CPU, a number is always our own.
-#[test]
-fn a_lock_that_three_others_want_is_left_to_whoever_waits() {
-    a_busy_lock(4)
-}
-fn a_busy_lock(cpus: u32) {
-    let end = machine::passes_with(&KERNEL, "a_busy_lock_is_left_to_whoever_waits", cpus, 1_000);
-    println!(
-        "others have had it again at most {} times, and {} if each keeps it for 5 us",
-        end.out[1], end.out[4]
-    );
-}
-#[test]
-fn two_programs_pass_a_token() {
-    passes("two_programs_pass_a_token", 1_000_000);
-}
-#[test]
-fn a_fault_ends_only_its_program() {
-    passes("a_fault_ends_only_its_program", 100_000);
-}
-#[test]
-fn a_program_keeps_its_registers() {
-    passes("a_program_keeps_its_registers", 400_000);
-}
-#[test]
-fn a_deadline_passes_while_a_program_runs() {
-    let end = passes("a_deadline_passes_while_a_program_runs", 500);
-    println!(
-        "after {} programs, and at most {} us late",
-        end.out[1], end.out[4]
-    );
-}
-#[test]
-fn who_gives_way_goes_last() {
-    passes("who_gives_way_goes_last", 200);
-}
-#[test]
-fn a_long_loop_breathes() {
-    passes("a_long_loop_breathes", 200);
-}
-#[test]
-fn a_personality_changes_a_thread_pointer() {
-    passes("a_personality_changes_a_thread_pointer", 200);
-}
-#[test]
-fn a_kill_ends_a_program() {
-    passes("a_kill_ends_a_program", 1_000);
-}
-#[test]
-fn a_kill_finds_a_program_at_its_new_cpu() {
-    let end = passes("a_kill_finds_a_program_at_its_new_cpu", 1_000);
-    println!("it took {} programs", end.out[1]);
-}
-#[test]
-fn killed_programs_leave_the_token() {
-    passes("killed_programs_leave_the_token", 2_000);
-}
-#[test]
-fn a_call_ends_its_own_program() {
-    passes("a_call_ends_its_own_program", 1_000);
-}
-#[test]
-fn the_first_to_end_a_process_wins() {
-    let end = passes("the_first_to_end_a_process_wins", 2_000);
-    let [_, killed, _, _, left, ..] = end.out;
-    println!("the kill came first {killed} times, and the program's own exit {left} times");
-    assert!(killed.min(left) > 0, "they never met");
-}
-#[test]
-fn an_alert_reaches_a_program() {
-    passes("an_alert_reaches_a_program", 1_000);
-}
-#[test]
-fn a_call_sets_a_time() {
-    passes("a_call_sets_a_time", 20);
-}
-/// No CPU can set another's alarm, so nobody would hear of that time.
-#[test]
-fn a_time_on_another_cpus_clock() {
-    let crash = machine::stops(&KERNEL, "a_time_on_another_cpus_clock", 2);
-    assert!(
-        crash
-            .why
-            .contains("TIME: somebody waits for a time on another CPU's clock"),
-        "{crash:?}"
-    );
-}
-#[test]
-fn nobody_leaves_idle_during_the_check() {
-    let end = passes("nobody_leaves_idle_during_the_check", 500);
-    println!(
-        "both alarms rang during the check {} times of 500",
-        end.out[1]
-    );
-}
-#[test]
-fn a_late_nudge_waits_for_the_check() {
-    passes("a_late_nudge_waits_for_the_check", 500);
-}
-#[test]
-fn the_idle_check_names_a_lost_wake() {
-    let crash = machine::stops(&KERNEL, "the_idle_check_names_a_lost_wake", 2);
-    let says = "a thread sleeps that should have gone on: thread 1 waits for what nobody tells it of (()), which is there";
-    assert!(crash.why.contains(says), "{crash:?}");
-}
-#[test]
-fn the_idle_check_counts_every_object() {
-    let crash = machine::stops(&KERNEL, "the_idle_check_counts_every_object", 2);
-    let says = "objects wait that nobody shows: 1 wait, and 0 were shown";
-    assert!(crash.why.contains(says), "{crash:?}");
-}
-#[test]
-fn the_idle_check_counts_no_object_twice() {
-    let crash = machine::stops(&KERNEL, "the_idle_check_counts_no_object_twice", 2);
-    let says = "somebody shows an object twice: 1 wait, and 2 were shown";
-    assert!(crash.why.contains(says), "{crash:?}");
-}
-#[test]
-fn the_idle_check_asks_each_process() {
-    let crash = machine::stops(&KERNEL, "the_idle_check_asks_each_process", 2);
-    let says = "a law of this process's own doesn't hold: (in a process of the rows')";
-    assert!(crash.why.contains(says), "{crash:?}");
-}
-#[test]
-fn the_idle_check_looks_at_the_memory() {
-    let crash = machine::stops(&KERNEL, "the_idle_check_looks_at_the_memory", 2);
-    let says = "STACK: a thread used more than 12 KiB of its stack";
-    assert!(crash.why.contains(says), "{crash:?}");
-}
-#[test]
-fn the_idle_check_measures_each_cpus_own_stack() {
-    let name = "the_idle_check_measures_each_cpus_own_stack";
-    let crash = machine::stops(&KERNEL, name, 2);
-    let deep = 1 - crash.cpu.0;
-    let says = format!("STACK: a CPU's own stack is nearly full: CPU {deep} has used ");
-    assert!(crash.why.contains(&says), "{crash:?}");
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.

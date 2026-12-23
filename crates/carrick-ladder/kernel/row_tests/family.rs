@@ -1,5 +1,5 @@
-//! The rows of slice 2's processes, with a personality of their own. As in `row_tests.rs`, the machine's first thread
-//! runs each.
+//! The rows of slice 2's processes, with a personality of their own. As in the files beside this one, the machine's first
+//! thread runs each.
 use super::*;
 use carrick_ladder::toy::{EXIT, PASS, ToyRegs};
 
