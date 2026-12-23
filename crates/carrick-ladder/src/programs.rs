@@ -66,6 +66,10 @@ pub const LINUX: &[Spec] = &[
         kind: ProgramKind::Linux,
     },
     Spec {
+        name: "limits",
+        kind: ProgramKind::Linux,
+    },
+    Spec {
         name: "fault",
         kind: ProgramKind::Linux,
     },

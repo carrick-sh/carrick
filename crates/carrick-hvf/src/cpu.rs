@@ -228,6 +228,7 @@ const SPECIAL: [hv_sys_reg_t; 14] = [
 mod tests {
     use super::*;
     use carrick_machine::{Backend, Bell, CpuCount, CpuId, RAM_BASE, Roster, VmConfig};
+    use carrick_wire::bytes_of;
 
     struct Silent;
     impl Bell for Silent {
@@ -265,7 +266,7 @@ mod tests {
         let hvf = Arc::new(hvf);
         // `hvc #1`: with no stray kick, `hv_vcpu_run` returns `EXCEPTION`; a kick that reached
         // `cpu1` returns `CANCELED`.
-        write_code(hvf.ram(), &0xd400_0022u32.to_le_bytes());
+        write_code(hvf.ram(), bytes_of(&0xd400_0022u32));
         let entry = EntryState {
             pc: RAM_BASE.0,
             record: 0,
@@ -302,13 +303,8 @@ mod tests {
         let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
         let hvf = Arc::new(hvf);
         // `add x2, x2, #1; str x2, [x0]; hvc #1; b .-12`
-        let code: [u8; 16] = [0x9100_0442u32, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        write_code(hvf.ram(), &code);
+        let code = [0x9100_0442u32, 0xf900_0002, 0xd400_0022, 0x17ff_fffd];
+        write_code(hvf.ram(), bytes_of(&code));
         let data = carrick_machine::Gpa(RAM_BASE.0 + 0x1000);
         let entry = EntryState {
             pc: RAM_BASE.0,
@@ -317,11 +313,7 @@ mod tests {
         };
         let (_, mut seats) = Roster::new(cpus);
         let cpu = hvf.bind(seats.remove(0), &entry).unwrap();
-        let count = || {
-            let mut word = [0; 8];
-            hvf.ram().bytes(data, 8).unwrap().copy_to(&mut word);
-            u64::from_le_bytes(word)
-        };
+        let count = || -> u64 { hvf.ram().bytes(data, 8).unwrap().read(0).unwrap() };
         let exit = || {
             // SAFETY: `cpu` is alive on this thread.
             check(unsafe { hv_vcpus_exit(&cpu.cpu, 1) }).unwrap();
@@ -367,7 +359,7 @@ mod tests {
         let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
         let hvf = Arc::new(hvf);
         // `hvc #1`
-        write_code(hvf.ram(), &0xd400_0022u32.to_le_bytes());
+        write_code(hvf.ram(), bytes_of(&0xd400_0022u32));
         let entry = EntryState {
             pc: RAM_BASE.0,
             record: 0,
