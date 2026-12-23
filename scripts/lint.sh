@@ -39,12 +39,14 @@ for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat
     set -- $cpu
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
     lint --target "$1" -p carrick-bare -- $tests
+    # Not the ladder's other programs, which are for the host.
+    lint --target "$1" -p carrick-ladder --lib --bin memory -- $tests
     lint --no-deps --target "$1" -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch \
-        -p carrick-mem -p carrick-kernel -- $guest
+        -p carrick-kernel -- $guest
     # A CPU's own tables are indexed by what the CPU says.
     lint --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
-    # T3a moves carrick-mem to:  -- $guest -W clippy::disallowed_types     and T4a does it with carrick-kernel.
-    # T3a also adds  -p carrick-ladder  beside carrick-bare, above.
+    lint --no-deps --target "$1" -p carrick-mem -- $guest -W clippy::disallowed_types
+    # T4a moves carrick-kernel to that line.
     lint --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done

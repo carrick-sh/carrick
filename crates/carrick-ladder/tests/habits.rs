@@ -12,12 +12,21 @@ use std::{
 
 /// Who is linted, their letter in [`WHERE`], and which examples nobody finds there. `SLICES.md` 1.0c
 /// says why.
-const ROWS: [(&str, char, &[&[&str]]); 6] = [
-    ("tests", 'T', &[TESTS_MAY, GUEST_ONLY, DOOR_ONLY]),
-    ("the host", 'H', &[GUEST_ONLY, DOOR_ONLY]),
+const ROWS: [(&str, char, &[&[&str]]); 7] = [
+    (
+        "tests",
+        'T',
+        &[TESTS_MAY, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY],
+    ),
+    ("the host", 'H', &[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY]),
     ("what an embedder builds", 'E', &[GUEST_ONLY, KERNEL_ONLY]),
-    ("the guest", 'G', &[DOOR_ONLY]),
-    ("a CPU leaf", 'L', &[&["indexing_slicing"], DOOR_ONLY]),
+    ("the guest", 'G', &[KERNEL_ONLY, DOOR_ONLY]),
+    (
+        "a CPU leaf",
+        'L',
+        &[&["indexing_slicing"], KERNEL_ONLY, DOOR_ONLY],
+    ),
+    ("whoever has locks for its state", 'K', &[DOOR_ONLY]),
     ("whoever takes a program's numbers", 'N', &[]),
 ];
 const TESTS_MAY: &[&str] = &[
@@ -39,7 +48,7 @@ const GUEST_ONLY: &[&str] = &[
     "large_stack_frames",
 ];
 const KERNEL_ONLY: &[&str] = &["disallowed_types"];
-const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", KERNEL_ONLY[0]];
+const DOOR_ONLY: &[&str] = &["arithmetic_side_effects"];
 
 /// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
 /// but its tests aren't linted there. `*` takes along what the crate depends on, with the features that
@@ -54,10 +63,10 @@ carrick-elf        THE T   T   G   G
 carrick-hvf        TH  TE  T   -   -
 carrick-kernel     TH  T   T   G   G
 carrick-kvm        THE T   T   -   -
-carrick-ladder     T   T   T   -   -
+carrick-ladder     T   T   T   t*  t*
 carrick-linux-abi  TH  T   T   N   N
 carrick-machine    THE TE  T   -   -
-carrick-mem        TH  T   T   G   G
+carrick-mem        TH  T   T   K   K
 carrick-sync       TH  T   T   G   G
 carrick-wire       TH  T   T   G   G
 ";
@@ -208,7 +217,7 @@ fn every_habit_is_caught() {
     }
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
-    assert_eq!(by_hand, marked(&[GUEST_ONLY, DOOR_ONLY], true));
+    assert_eq!(by_hand, marked(&[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY], true));
 }
 
 /// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.
