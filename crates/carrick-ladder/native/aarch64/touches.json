@@ -1,0 +1,16 @@
+{
+  "program": "touches",
+  "arch": "aarch64",
+  "program_sha256": "dae3c9e223c3d6158254dcdf7309094a5cac2fbc04d757d884bad0c924267cf1",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 12,
+  "stdout_sha256": "409491713389f54bb46eeadc3d9820a24d636e1e58c56eeb96b5c4758bbf1e18",
+  "stdout": "25600 pages\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

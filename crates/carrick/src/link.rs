@@ -64,7 +64,6 @@ impl Link {
         self.left(roster);
     }
     fn on_stop(&self, cpu: &mut <Vm as Backend>::Cpu, stop: Stop) -> Next {
-        self.board.count_stop();
         let id = cpu.seat().id();
         let why = match stop {
             // Nobody kicks a CPU but to end the machine.
@@ -112,7 +111,11 @@ impl Link {
         self.board.end(failed, crashes.unwrap_or_default());
     }
     pub fn entry_refusals(&self) -> u64 {
-        self.wire.get().map_or(0, |wire| wire.entry_refusals())
+        self.wire.get().map_or(0, |wire| wire.entries().refused)
+    }
+    /// How often a CPU came back from the guest.
+    pub fn exits(&self) -> u64 {
+        self.wire.get().map_or(0, |wire| wire.entries().exits)
     }
     /// Exact once every CPU has left.
     pub fn counts(&self) -> [u64; Count::ALL] {
@@ -216,9 +219,13 @@ enum Hypervisor {
     Here(Arc<Vm>),
     /// Every CPU has left, so nobody interrupts or kicks any more. The machine has us as its bell. So if we
     /// kept it, neither would ever go.
-    Gone {
-        entry_refusals: u64,
-    },
+    Gone(Entries),
+}
+/// How often a CPU went to the guest and came back, or couldn't go.
+#[derive(Clone, Copy, Default)]
+struct Entries {
+    refused: u64,
+    exits: u64,
 }
 
 /// The machine's memory, and what of it is ours to write.
@@ -309,17 +316,18 @@ impl Wire {
             f(vm);
         }
     }
-    fn entry_refusals(&self) -> u64 {
+    fn entries(&self) -> Entries {
         match &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
-            Hypervisor::Here(vm) => vm.entry_refusals(),
-            Hypervisor::Gone { entry_refusals } => *entry_refusals,
+            Hypervisor::Here(vm) => Entries {
+                refused: vm.entry_refusals(),
+                exits: vm.exits(),
+            },
+            Hypervisor::Gone(entries) => *entries,
         }
     }
     /// Every CPU has left. What did their kernel say last?
     fn disconnect(&self) -> Vec<Crash> {
-        let gone = Hypervisor::Gone {
-            entry_refusals: self.entry_refusals(),
-        };
+        let gone = Hypervisor::Gone(self.entries());
         let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
         *vm = gone;
         drop(vm);
@@ -464,7 +472,7 @@ pub(crate) mod tests {
             seed: 0,
         };
         Arc::new(Wire {
-            vm: RwLock::new(Hypervisor::Gone { entry_refusals: 0 }),
+            vm: RwLock::new(Hypervisor::Gone(Entries::default())),
             ram: Arc::new(ram),
             record,
             out: (0..SLOTS).map(|_| AtomicBool::new(true)).collect(),

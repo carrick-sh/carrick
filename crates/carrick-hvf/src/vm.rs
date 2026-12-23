@@ -12,7 +12,11 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{Ordering::SeqCst, fence},
+        atomic::{
+            AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+            fence,
+        },
     },
 };
 
@@ -23,6 +27,8 @@ pub struct Hvf {
     images: Images,
     pub(crate) bell: Arc<dyn Bell>,
     pub(crate) kicks: Vec<Kick<hv_vcpu_t>>,
+    /// Every return of `hv_vcpu_run`, on all CPUs.
+    pub(crate) exits: AtomicU64,
 }
 
 // The interrupt controller, below RAM. The redistributors come last, because the hypervisor makes
@@ -69,6 +75,7 @@ impl Backend for Hvf {
             images,
             bell,
             kicks: (0..cfg.cpus.get()).map(|_| Kick::new()).collect(),
+            exits: AtomicU64::new(0),
         };
         Ok((hvf, facts))
     }
@@ -109,6 +116,9 @@ impl Backend for Hvf {
     }
     fn entry_refusals(&self) -> u64 {
         0
+    }
+    fn exits(&self) -> u64 {
+        self.exits.load(Relaxed)
     }
 }
 impl Hvf {

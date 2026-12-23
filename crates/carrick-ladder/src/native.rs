@@ -54,6 +54,23 @@ pub struct RunDigest {
     pub stderr: Option<String>,
 }
 
+impl RunDigest {
+    /// Of a run whose output is all here.
+    pub fn of(status: RecordStatus, stdout: &[u8], stderr: &[u8]) -> RunDigest {
+        let digest = |all| hash_stream(all).expect("memory can always be read");
+        let (out, err) = (digest(stdout), digest(stderr));
+        RunDigest {
+            status,
+            stdout_bytes: out.0,
+            stdout_sha256: out.1,
+            stdout: out.2,
+            stderr_bytes: err.0,
+            stderr_sha256: err.1,
+            stderr: err.2,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RecordError {
     Io(io::Error),
@@ -183,6 +200,9 @@ pub fn compare_run(
         return Err(RecordError::OutputMismatch {
             detail: format!("status expected {:?}, got {:?}", record.status, run.status),
         });
+    }
+    if carrick_wire::wrong!(OnlyTheEndIsCompared) {
+        return Ok(());
     }
     if record.stdout_bytes != run.stdout_bytes || record.stdout_sha256 != run.stdout_sha256 {
         return Err(RecordError::OutputMismatch {
