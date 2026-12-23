@@ -451,7 +451,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 *Files:* `carrick-kernel/src/{thread,sched}.rs`, `carrick-ladder/src/toy.rs`, four more programs in `carrick-ladder/programs/`, and more rows in the two files of T4a. *Detail:* 1.2b below. *It has* the loop around `enter_user`, calls and faults, the vector state, a clock that is heard while a program runs, and the toy with `PASS`. *Later, in 1.2b:* kills and other attentions.
 
-- **One function sees to all that others want of a CPU:** `ThisCpu::catch_up` drains, looks at the clock and sets the alarm. An idle CPU calls it, and so does a thread when its program stops with `Trap::Pending`. **Whoever sets an earlier time says so:** a clock calls `Platform::earlier`, and the kernel notes that in this CPU's own `pending`. So a call that has set one doesn't get back to its program before the alarm is set, and any other call pays nothing for it. The alarm is set even if there is a thread to run. Whoever wakes goes into the run queue, where an idle CPU finds it. Taking a CPU away from a program is slice 4.
+- **One function sees to all that others want of a CPU:** `ThisCpu::catch_up` drains, looks at the clock and sets the alarm. An idle CPU calls it, and so does a thread when its program stops with `Trap::Pending`. **Whoever sets an earlier time says so:** a clock calls `Platform::time_was_set`, and the kernel notes that in this CPU's own `pending`. So a call that has set one doesn't get back to its program before the alarm is set, and any other call pays nothing for it. The alarm is set even if there is a thread to run. Whoever wakes goes into the run queue, where an idle CPU finds it. Taking a CPU away from a program is slice 4.
 - **Vector registers and thread pointers wait on the thread's own stack while it sleeps.** `switch_away` puts them there, for a thread that has a space. A thread that never sleeps pays nothing. A new program starts with `Extra::default()`.
 - **The toy runs on the real CPUs too,** so it is `no_std`. Whoever makes one says what to do each time the token is passed, because the runner wants to see that a test gets on.
 
@@ -464,7 +464,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_program_keeps_its_registers`: `toy_keeps` has a number in a vector register, the thread pointer, an ordinary register and its stack, and looks for it when it has the token again. It also looks whether it began with zeros | `ExtraStaysBehind`, `NewProgramSeesOldVectors` |
 | `a_deadline_passes_while_a_program_runs`. A thread sleeps, and a program that never sleeps has its CPU. The alarm rings too early at first | `ProgramHidesTheClock`, `RungAlarmStaysSet` |
 | `a_call_sets_a_time`. A program's call has an object wait for a time: soon, now, or long ago. The program then computes for a tenth of a second | `EarlierTimeForgotten`, `ProgramHidesTheClock`, `CallsErrandsWait` |
-| `a_time_on_another_cpus_clock` stops the kernel, because no CPU can set another's alarm | `AnyClockWillDo` |
+| `a_time_on_another_cpus_clock` stops the kernel, because no CPU can set another's alarm. That goes for a time that isn't the first one there, too (1.2b) | `LaterTimeOnAnyClock` |
 | T4a's `nothing_is_left_after_a_program`, every second time with the toy | – |
 
 *It checks itself:* a CPU that enters a program has that program's space.

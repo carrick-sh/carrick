@@ -65,12 +65,12 @@ pub unsafe trait Platform: Sized + 'static {
     /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
     /// on another CPU's clock names the wrong gate and stops the kernel.
     fn clock() -> &'static Timers<Self>;
-    /// Somebody waits on this clock now, for an earlier time than all others there. Its CPU's alarm is set
-    /// for a later one, or for none. So that CPU has to call [`tick`](Timers::tick) again before it goes
-    /// to sleep, or back to a program.
+    /// Somebody waits for a time on this clock now. If it's `earlier` than all others there, its CPU's
+    /// alarm is set for a later one, or for none. So that CPU has to call [`tick`](Timers::tick) again
+    /// before it goes to sleep, or back to a program.
     ///
     /// The clock is locked. It should be the caller's own, because no CPU can set another's alarm.
-    fn earlier(clock: &Timers<Self>);
+    fn time_was_set(clock: &Timers<Self>, earlier: bool);
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
     fn try_again(tries: u32) -> bool;

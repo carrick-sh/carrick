@@ -139,8 +139,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells));
             // SAFETY: the caller's.
             unsafe { self.queue.insert_after(prev, place) };
-            if earlier && let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
-                P::earlier(clock)
+            if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
+                P::time_was_set(clock, earlier)
             }
         } else {
             // SAFETY: the caller's.

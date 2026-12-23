@@ -150,7 +150,7 @@ unsafe impl Platform for OneEach {
         // SAFETY: `enter` made it.
         unsafe { (*here().clock.get()).assume_init_ref() }
     }
-    fn earlier(_: &Timers<OneEach>) {
+    fn time_was_set(_: &Timers<OneEach>, _: bool) {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
     fn try_again(tries: u32) -> bool {

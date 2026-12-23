@@ -200,18 +200,19 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
     }
-    fn earlier(clock: &Timers<Self>) {
+    fn time_was_set(clock: &Timers<Self>, earlier: bool) {
         check(
-            ptr::eq(clock, Self::clock()) || wrong!(AnyClockWillDo),
+            ptr::eq(clock, Self::clock()) || !earlier && wrong!(LaterTimeOnAnyClock),
             "TIME: somebody waits for a time on another CPU's clock",
         );
-        if !wrong!(EarlierTimeForgotten) {
+        if earlier && !wrong!(EarlierTimeForgotten) {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
     }
     fn try_again(tries: u32) -> bool {
         spin_loop();
-        tries < 100 && A::cpu().pending.load(Relaxed) == 0
+        // The alarm can wait for so long.
+        tries < 100 && A::cpu().pending.load(Relaxed) & !CpuHead::EARLIER == 0
     }
 }
 

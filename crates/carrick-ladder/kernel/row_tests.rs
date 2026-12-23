@@ -733,7 +733,8 @@ enum Does {
     /// Loads a program that computes for a long time between two calls. The first has an object wait for a
     /// time: half a millisecond from now (2), now (1), or one so long ago that only an errand is left (0).
     SetsATime(u32),
-    /// 0 leaves its CPU's clock for the other one. 1 is on another CPU, and has an object wait for a time there.
+    /// 0 leaves its CPU's clock for the other one, and an object waits there already. 1 is on another CPU, and has
+    /// an object wait there for a later time.
     SharesAClock(u32),
 }
 impl Does {
@@ -949,7 +950,11 @@ impl Personality<Machine> for Rows {
             }
             Does::SetsATime(_) => return load_code(cx, toy!("toy_computes")),
             Does::SharesAClock(0) => {
-                CLOCK.store(ptr::from_ref(Machine::clock()).cast_mut(), Release);
+                let (clock, bell) = (Machine::clock(), new_bell(&mut cx.at, false));
+                clock.enrol(&mut cx.at, &bell, |bell: &Bell| &bell.node, Cpu::now());
+                CLOCK.store(ptr::from_ref(clock).cast_mut(), Release);
+                self.meet();
+                // Nobody looks at that clock before the other one is done.
                 self.meet()
             }
             Does::SharesAClock(_) => {
@@ -957,7 +962,8 @@ impl Personality<Machine> for Rows {
                 let bell = new_bell(&mut cx.at, false);
                 // SAFETY: the other one has left it before they met, and no clock ever goes away.
                 let clock = unsafe { &*CLOCK.load(Acquire) };
-                clock.enrol(&mut cx.at, &bell, |bell: &Bell| &bell.node, Cpu::now())
+                clock.enrol(&mut cx.at, &bell, |bell: &Bell| &bell.node, Cpu::now());
+                self.meet()
             }
         }
         Err(StartError::BadProgram)

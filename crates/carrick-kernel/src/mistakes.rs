@@ -55,9 +55,9 @@ carrick_wire::mistakes! {
             says "nobody has heard it: 1"];
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
     EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
-    /// Somebody waits for a time on another CPU's clock, and nobody will set that CPU's alarm.
-    AnyClockWillDo => ["carrick-ladder a_time_on_another_cpus_clock"
-        says "failed: halt 0 (done=[2, 2]"];
+    /// Somebody waits for a time on another CPU's clock. Nobody minds, because it isn't the first one there.
+    LaterTimeOnAnyClock => ["carrick-ladder a_time_on_another_cpus_clock"
+        says "failed: halt 0 (done="];
     /// A call has let an object go, and the program runs on before the object has heard it.
     CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
     /// The alarm has rung too early, and its CPU thinks that it is still set.

@@ -130,7 +130,7 @@ unsafe impl Platform for Os {
     fn clock() -> &'static Timers<Self> {
         unreachable!("nobody has a deadline")
     }
-    fn earlier(_: &Timers<Self>) {
+    fn time_was_set(_: &Timers<Self>, _: bool) {
         unreachable!("nobody has a deadline")
     }
     fn try_again(_: u32) -> bool {
