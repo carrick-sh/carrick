@@ -21,7 +21,7 @@
 use crate::{Payload, Program, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
-use carrick_wire::{bytes_of, record};
+use carrick_wire::{bytes_of, must, record};
 use core::ffi::CStr;
 
 record! {
@@ -152,7 +152,10 @@ impl<'a> FirstStack<'a> {
         for (key, value) in self.about(Word(random_at), Word(platform_at)) {
             to(bytes_of(&Aux { key, value }))?;
         }
-        (0..self.zeros).try_for_each(|_| to(&[0]))?;
+        to(must(
+            [0; 16].get(..self.zeros),
+            "they only fill up 16 bytes",
+        ))?;
         to(&self.random)?;
         to(platform)?;
         strings_of(self.payload).try_for_each(|text| to(text.to_bytes_with_nul()))

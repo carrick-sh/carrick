@@ -174,7 +174,8 @@ mod on_carrick {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
                 let machine = machine.start(Duration::from_secs(30)).expect("a machine");
-                let call = format!("call:{write:x},1,{text:x},{len:x}");
+                // As long in both, so that the program's stack is the same.
+                let call = format!("call:{write:x},1,{text:x},{len:02x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));
                 let output = running.expect("a launch").wait_with_output();
                 let output = output.expect("it runs");
