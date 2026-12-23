@@ -9,6 +9,8 @@ mod host;
 pub mod peer;
 #[cfg(not(target_os = "none"))]
 pub use host::*;
+#[cfg(all(carrick_planted, not(target_os = "none")))]
+pub mod mistakes;
 
 /// A test's own page, [just below](Shared::at) the free part of RAM. The host asks for one test from the
 /// kernel file's list, and each participating CPU records completed rounds in `done[cpu]` (with summary
@@ -52,7 +54,7 @@ pub enum CountRule {
     /// CPU 0 completes at least `rounds` in `done[0]`; helpers count at least once in `done[cpu]`.
     FirstCpu,
     /// All CPUs share one pot whose total is in `out[0]` (`>= rounds`); every CPU counts at least
-    /// once in `done[cpu]`.
+    /// once in `done[cpu]`. Then one may have nothing to do, as long as the pot rises.
     TotalInOut0,
 }
 

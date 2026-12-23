@@ -541,31 +541,34 @@ fn a_cpu_that_cant_be_made_is_an_error() {
 }
 
 /// The only way to ask for that from outside is a stack that fits nowhere. This process needs threads, so
-/// it is another one that has none.
+/// it is another one that has none. It gets its kernel from us, because the compiler needs threads too.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cpu_without_a_thread_is_an_error() {
+    use std::io::{Read, Write, stdin};
+    use std::process::{Command, Stdio};
     const NAME: &str = "a_cpu_without_a_thread_is_an_error";
     const NO_THREADS: &str = "RUST_MIN_STACK";
     let none = (1u64 << 50).to_string();
     if std::env::var(NO_THREADS).is_ok_and(|len| len == none) {
-        // SAFETY: this process has one thread. And after so many seconds the alarm ends it, if nothing
-        // else has.
-        unsafe {
-            // Ours know it by now. It isn't for the compiler that makes the kernel.
-            std::env::remove_var(NO_THREADS);
-            libc::alarm(LIMIT.as_secs() as u32);
-        }
-        let why = builder(KERNEL.clone()).cpus(4).start().err().unwrap();
+        // SAFETY: after so many seconds it ends this process, if nothing else has.
+        unsafe { libc::alarm(LIMIT.as_secs() as u32) };
+        let mut kernel = Vec::new();
+        stdin().read_to_end(&mut kernel).unwrap();
+        let why = builder(kernel).cpus(4).start().err().unwrap();
         assert!(matches!(why, Error::Host(_)), "{why}");
         let words = why.to_string();
         assert!(words.contains("CPU 0 couldn't be made"), "{words}");
         nothing_is_left("without a thread");
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", NAME, "--nocapture"]);
-    let child = child.env(NO_THREADS, none).output().unwrap();
+    child.env(NO_THREADS, none).stdin(Stdio::piped());
+    child.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&KERNEL).unwrap();
+    let child = child.wait_with_output().unwrap();
     let words = String::from_utf8_lossy(&child.stdout);
     let good = child.status.success() && words.contains("1 passed");
     assert!(good, "{child:?}");

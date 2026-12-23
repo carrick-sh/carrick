@@ -89,9 +89,10 @@ impl Up {
     fn join(&self) {
         let threads = take(&mut *lock(&self.threads));
         for thread in threads {
-            // `Link::run` catches a panic, and the machine's error has its words.
-            let ended = thread.join();
-            debug_assert!(ended.is_ok(), "a CPU's thread panicked on its way out");
+            // `Link::run` catches a panic, and the machine's error has its words. If the caller is on its
+            // way out of a panic too, a second one would end the whole process.
+            let good = thread.join().is_ok() || thread::panicking();
+            debug_assert!(good, "a CPU's thread panicked on its way out");
         }
     }
 }
@@ -356,10 +357,6 @@ impl std::error::Error for ShutdownError {
 mod tests {
     use super::*;
     use carrick_machine::CpuId;
-    use std::{
-        cell::RefCell,
-        sync::atomic::{AtomicBool, Ordering::Relaxed},
-    };
 
     fn builder() -> Builder {
         let kernel = carrick_bare::build_kernel("carrick-bare", "peer");
@@ -421,33 +418,16 @@ mod tests {
         assert!(words.contains("left: Some(Unanswered)"), "{words}");
     }
 
-    /// A CPU's thread that has rung takes a while to go.
-    struct Slow(Arc<Link>, Arc<AtomicBool>);
-    struct LastOfAll(Arc<AtomicBool>);
-    impl Drop for LastOfAll {
-        fn drop(&mut self) {
-            thread::sleep(Duration::from_millis(50));
-            self.0.store(true, Relaxed);
-        }
-    }
-    impl Bell for Slow {
-        fn ring(&self, cpu: CpuId) {
-            thread_local!(static ITS: RefCell<Option<LastOfAll>> = const { RefCell::new(None) });
-            ITS.with_borrow_mut(|its| *its = its.take().or(Some(LastOfAll(self.1.clone()))));
-            self.0.ring(cpu);
-        }
-    }
+    /// Not only the last clone's drop does.
     #[test]
     fn shutdown_waits_for_every_thread() {
         let _one = lock(&ONE);
-        let gone = Arc::new(AtomicBool::new(false));
-        let machine = builder().start_with(|link| Arc::new(Slow(link, gone.clone())));
-        let machine = machine.expect("a machine");
-        // Another clone is still there, so it isn't the last one's drop that waits.
+        let machine = builder().start().expect("a machine");
         let other = machine.clone();
+        assert_eq!(lock(&other.0.threads).len(), 2);
         machine.shutdown(Duration::ZERO).expect("it stops");
-        assert!(gone.load(Relaxed), "a CPU's thread is still there");
-        drop(other);
+        let left = take(&mut *lock(&other.0.threads));
+        assert!(left.is_empty(), "nobody waited for {left:?}");
     }
 
     /// Else a machine that runs for months would keep a little of every program.

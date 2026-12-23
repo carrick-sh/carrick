@@ -159,7 +159,12 @@ impl Bell for Link {
             return;
         };
         // This CPU sends nothing while it is here, so a correct kernel has no more than this for us.
-        for _ in 0..=SLOTS {
+        let most = if wrong!(RingNeverEnds) {
+            usize::MAX
+        } else {
+            SLOTS
+        };
+        for _ in 0..=most {
             let slot = match wire.rings(cpu).outbox.pop() {
                 Ok(None) => return,
                 Ok(Some(slot)) => slot,
@@ -220,7 +225,7 @@ impl Wire {
     }
     /// A slot that this CPU has sent is out from here on, until its [`ReplyTo`] goes.
     fn take(self: &Arc<Self>, cpu: CpuId, slot: SlotId) -> Result<ReplyTo, Bad> {
-        if self.is_out(slot).swap(true, Relaxed) {
+        if self.is_out(slot).swap(true, Relaxed) && !wrong!(SlotTakenTwice) {
             return Err(Bad {
                 why: format!("sent slot {}, which is out already", slot.0),
                 reply: None,
@@ -232,7 +237,7 @@ impl Wire {
             cpu,
             reply: Reply {
                 count: 0,
-                error: Some(HostError::Unanswered),
+                error: (!wrong!(DroppedReplyIsGood)).then_some(HostError::Unanswered),
             },
         })
     }
@@ -246,6 +251,7 @@ impl Wire {
             }
         }
     }
+    /// Nobody runs code from the slots or the rings, so [`GuestRam::wrote`] needn't hear of these writes.
     fn answer(&self, slot: SlotId, cpu: CpuId, reply: Reply) {
         self.slot(slot).answer(reply);
         // Before the number goes out, because the kernel may use the slot again at once.

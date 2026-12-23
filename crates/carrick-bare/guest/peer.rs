@@ -1,5 +1,5 @@
 //! A guest that does what the script in its launch's payload says: the kernel's end of the wire, for tests
-//! of the host's end. [`Step`] has the words.
+//! of the host's end. [`Step`](carrick_bare::peer::Step) has the words.
 //!
 //! It writes slots and rings as plain numbers, past `Slot::ask` and `Ring::push`, so it can send what they
 //! never would. It reads replies the way every kernel does.

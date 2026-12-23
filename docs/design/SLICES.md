@@ -438,19 +438,21 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 ### T5 The host library (A)
 
-*Files:* `crates/carrick/src/{lib,api,backend,link,jobs}.rs`; `carrick-bare/guest/peer.rs`. *Detail:* 1.4 below.
+*Files:* `crates/carrick/src/{lib,api,backend,link,jobs}.rs`; `carrick-bare/guest/peer.rs`, and `src/peer.rs` for what a script may say. *Detail:* 1.4 below.
 
 | In the first cut | Later, in 1.4 |
 |---|---|
 | `System`, `Machine::{new, builder, run}`, `Builder::{cpus, memory, seed, start}`, `LaunchSpec` | `Builder::kick_signal`, and what the library mustn't change |
 | `Stdio::{Null, Captured}` | `Piped`, `Inherit`, the reactor, lent descriptors |
 | `Running::{loaded, wait, wait_with_output}` | `kill`, `take_stdout`, `take_stderr` |
-| `shutdown` and `shutdown_counted` when no program is running | with programs running: `grace`, then kills |
+| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | a kernel that doesn't halt then. Today `shutdown` waits for it, however long that takes |
 | `Link`, `ReplyTo`, `GuestBuf`, the host's own list of slots, and an `Error` that carries the wreck | the errors of 1.3e |
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
 
 **Not every way out goes through `on_stop`.** T1's review listed them. So T5 looks in three places, and an `Error` can come from each: `on_stop`; `Roster::failure`, for a CPU that couldn't be made; and how each CPU's thread ended, for a panic in `run`, in the bell or in `on_stop` itself. A crash's text comes from a kernel that may be broken, so `Crash` prints it with `escape_debug`, all but the quotes.
+
+**The machine has the link as its bell, so the link lets go of the machine** when the last CPU has left. Otherwise neither would ever go. After that it still has guest memory, for the last words and the counts.
 
 **An embedder can read how often the host refused to run the guest:** `Machine::entry_refusals` passes on what the adapter counts (D4.2, #4436).
 
@@ -458,7 +460,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **`peer` is here from the start.** It is the first guest that uses the host's interrupt and the doorbell through our own CPU layers. On the m4 those two have never met. Better here than in T6.
 
-*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (one case; 1.4 has the table), `captured_bytes_come_out_in_order`, `a_kernel_that_panics_says_why`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `shutdown_joins_every_thread`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `FailureNotLookedAt`. *It checks itself:* only a slot that is out gets an answer.
+*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (21 cases, each from two CPUs), `a_dropped_reply_is_an_error`, `a_ring_that_is_full`, `a_kernel_that_never_stops_sending`, `captured_bytes_come_out_in_order`, `an_error_of_a_program_is_only_its_own`, `a_program_that_nobody_waits_for`, `a_program_that_is_over_is_forgotten`, `a_kernel_that_panics_says_why`, `a_kernel_that_just_halts_is_an_error`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `a_cpu_without_a_thread_is_an_error` (Linux), `what_no_machine_can_be`, `what_a_machine_starts_with`, `a_program_may_go_on_for_a_while`, `shutdown_joins_every_thread`, `shutdown_waits_for_every_thread`. *Without a machine:* `a_report_is_heard_at_once`, `nothing_starts_once_it_stops`, `the_first_fault_counts`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `SlotTakenTwice`, `RingNeverEnds`, `DroppedReplyIsGood`, `FailureNotLookedAt`. *It checks itself:* only a slot that is out gets an answer.
 
 ### T6 Output and commands: the line (B)
 
@@ -1102,7 +1104,7 @@ pub(crate) struct ReplyTo;                  impl ReplyTo { pub(crate) fn send(se
 pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, moves them, and calls `wrote`
 ```
 
-- **On the CPU's thread:** pop the outbox until it is empty, copy each slot, check it, queue it. Never I/O. A `Send` to a captured stream is only a copy, so it's done and answered there. A bad slot is noted, and every CPU is kicked (D4.8). `Link` holds the machine weakly, or neither ever goes away.
+- **On the CPU's thread:** pop the outbox until it is empty, copy each slot, check it, queue it. Never I/O. A `Send` to a captured stream is only a copy, so it's done and answered there. A bad slot is noted, and every CPU is kicked (D4.8). `Link` lets go of the machine when the last CPU has left, or neither ever goes away.
 - **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
 - **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
@@ -1117,7 +1119,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 
-*Tests:* `each_slot_is_answered_once`, `a_dropped_reply_is_an_error`, `a_malformed_slot_stops_the_machine` (one case for each row of D4.8's table), `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `a_kernel_that_panics_says_why`, `shutdown_joins_every_thread`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
 
 **How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
 

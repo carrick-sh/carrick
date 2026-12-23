@@ -104,6 +104,7 @@ mod imp {
                 if rv0 & 1 == 0 && rv0 == rv1 && reads1 > reads0 {
                     fair += 1;
                 }
+                cx.record_done(if wait_parked { g } else { fair } as u32);
             }
             words[3].store(1, SeqCst);
             while READER_DONE.load(Acquire) == 0 {
@@ -118,7 +119,6 @@ mod imp {
             );
             cx.shared.out[4].store(fair, Relaxed);
             cx.shared.out[5].store(g, Relaxed);
-            cx.record_done(rounds as u32);
         } else if cx.cpu == CpuId(1) {
             let space = loop {
                 let addr = SPACE.load(Acquire);
@@ -132,6 +132,8 @@ mod imp {
             let mut regs = Regs::start(user(CODE), user(0));
             regs.rdi = WINDOW;
             regs.rsi = STATUS;
+            // It counts nothing while its program runs. The first CPU waits until it's back.
+            cx.record_done(cx.rounds());
             READER_READY.store(1, Release);
             loop {
                 match A::enter_user(&mut regs) {
@@ -146,7 +148,6 @@ mod imp {
                 }
             }
             READER_DONE.store(1, Release);
-            cx.record_done(cx.rounds());
         } else {
             cx.record_done(cx.rounds());
         }
@@ -287,13 +288,13 @@ pub fn waits_for_readers(cx: &mut Cx) {
             }
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
+            cx.record_done(round + 1);
         }
         WAIT_STOP.store(1, Release);
         while WAIT_READERS_DONE.load(Acquire) < cx.cpus - 1 {
             core::hint::spin_loop();
         }
         cx.shared.out[2].store(aimed, Relaxed);
-        cx.record_done(rounds);
     } else {
         let space = loop {
             let addr = WAIT_SPACE.load(Acquire);
@@ -313,6 +314,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         let mut full_reads = 0u64;
         WAIT_READY.fetch_add(1, AcqRel);
         while WAIT_STOP.load(Acquire) == 0 {
+            cx.follow_first();
             let before = seq.load(Relaxed);
             seq.store(before + 1, SeqCst);
             // SAFETY: `WAIT_VA_FIRST..WAIT_VA_FIRST + 2 * PAGE` is in the user half, and `buf` is
