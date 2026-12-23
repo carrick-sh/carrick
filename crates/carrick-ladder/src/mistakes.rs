@@ -6,6 +6,14 @@ carrick_wire::mistakes! {
     /// A CPU that has an alarm keeps it, whatever it is told.
     TheOldAlarmStays => ["carrick-ladder an_alarm_comes_in_time_and_once"
         says "the old alarm came"];
+    /// An alarm that is set just as the old one rings is never lost.
+    ANewAlarmAlwaysStays => ["carrick-ladder an_alarm_that_rings_takes_the_next_one_along"
+        says "passes, and should stop"];
+    /// A CPU gives back every page table that it gets for a stack.
+    NoStackKeepsATable => ["carrick-ladder one_table_is_for_64_stacks" says "nobody needed a table"];
+    /// A kernel that frees the frames of a stack, and gives them to another one, never finds out.
+    AFrameIsInTwoStacks => ["carrick-ladder a_frame_is_in_one_stack"
+        says "passes, and should stop"];
     /// A thread that another CPU runs next still has the last one's data.
     AThreadKeepsItsCpu => ["carrick-ladder two_cpus_switch_threads"
         says "a thread has another CPU than the one that switched to it"];
@@ -27,8 +35,10 @@ carrick_wire::mistakes! {
     EveryProgramStartsClean => ["carrick-ladder a_register_stays_until_the_kernel_loads_another"
         says "is gone by itself"];
     /// A flush for this CPU only.
-    FlushForgetsTheOthers => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
-        says "CPU 1 still has the old page"];
+    FlushForgetsTheOthers => [
+        "carrick-ladder a_stale_translation_is_used_until_the_flush"
+            says "CPU 1 still has the old page",
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
     /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
     /// before the entries change looks right.
     AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"
@@ -69,6 +79,10 @@ carrick_wire::mistakes! {
         says "ran what may not run"];
     ACopyJumpsOverAHole => ["carrick-ladder a_copy_stops_at_a_hole"
         says "went on behind the hole"];
+    /// A CPU that copies all bytes of a page at once. A test that takes four of them for one number passes then,
+    /// and fails on an Apple M4.
+    ACopyIsOnePiece => ["carrick-ladder a_copy_may_have_parts_of_two_pages"
+        says "each copy had one page"];
     /// `queue` looks for the thread's CPU after it has let the thread run.
     QueueLooksAtAGoneSeat => ["carrick-ladder a_seat_may_go_before_queue_returns"
         says "there is no CPU 4294967295"];

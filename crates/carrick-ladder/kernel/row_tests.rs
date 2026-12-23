@@ -24,7 +24,8 @@ use carrick_sync::{
     Observer, Platform, State, Ticks, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
-    BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
+    BootRecord, Count, Cursor, ElfNote, End, Event, How, PersonalityName, StartError, TraceRing,
+    bytes_of,
 };
 use core::{
     fmt::Write as _,
@@ -145,6 +146,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     PASSES_COUNT.store(counts, Relaxed);
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
+    row.each_cpu_wrote_that_down();
     match test {
         "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
         "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
@@ -207,13 +209,14 @@ fn left(made: Count, gone: Count) -> u64 {
 }
 /// Over all CPUs.
 fn total(what: Count) -> u64 {
-    let one = |cpu| ring(CpuId(cpu)).counts[what as usize].load(Relaxed);
+    let one = |cpu| trace_of(cpu).counts[what as usize].load(Relaxed);
     (0..record().cpus).map(one).sum()
 }
-fn ring(cpu: CpuId) -> &'static TraceRing {
+fn trace_of(cpu: u32) -> &'static TraceRing {
+    assert!(cpu < record().cpus);
     let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
     // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
-    unsafe { rings.add(cpu.0 as usize).as_ref() }
+    unsafe { rings.add(cpu as usize).as_ref() }
 }
 
 struct Row<'a, 'b, 'c> {
@@ -277,6 +280,23 @@ impl Row<'_, '_, '_> {
     fn each_cpu_runs_one(&mut self) {
         assert_eq!(record().cpus, 2, "these rows are for two CPUs");
         self.together([Does::Meet, Does::Meet])
+    }
+    /// Each of the two CPUs has the program that it ran in its own trace. Nobody has written much there yet.
+    fn each_cpu_wrote_that_down(&self) {
+        for (cpu, ran) in (0..).zip(&MET_ON) {
+            let (ring, ran) = (trace_of(cpu), ran.load(Relaxed));
+            let written = ring.next.load(Acquire) as usize;
+            assert!(written <= ring.entries.len(), "it began again");
+            let noted = ring.entries[..written].iter().any(|entry| {
+                let [event, thread] = [&entry.event, &entry.thread].map(|n| n.load(Relaxed));
+                let to = entry.a.load(Relaxed);
+                (event, u64::from(thread), to) == (Event::Switch as u32, ran, ran)
+            });
+            assert!(
+                noted,
+                "CPU {cpu} ran thread {ran}, and its trace has nothing of that"
+            );
+        }
     }
 
     fn two_threads_pass_a_token(&mut self) {
@@ -844,7 +864,7 @@ impl Observer<Clock> for Bell {
         RANG.store(true, Relaxed);
         if GOES_DEEP.load(Relaxed) {
             go_down(11);
-            WENT_DEEP.store(ring(Cpu::cpu().id).next.load(Relaxed), Release)
+            WENT_DEEP.store(trace_of(Cpu::cpu().id.0).next.load(Relaxed), Release)
         }
         if let Some(process) = turn().with(at, |turn, _| turn.2.take()) {
             process.end(at, Kill::Asked)
@@ -1114,6 +1134,8 @@ fn loiter(steps: i32) {
     (0..steps).for_each(|n| _ = black_box(n))
 }
 
+/// The thread that last did [`Does::Meet`] on each of the two CPUs.
+static MET_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -1256,11 +1278,14 @@ impl Personality<Machine> for Rows {
     /// A program that has done all it does here says that it never loaded.
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
-            Does::Meet => meet(),
+            Does::Meet => {
+                MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
+                meet()
+            }
             Does::OutlastsTheBell => {
                 let here = Cpu::cpu().id;
                 RUNS_ON.store(here.0, Release);
-                let other = ring(CpuId(1 - here.0));
+                let other = trace_of(1 - here.0);
                 spin_until(|| other.next.load(Acquire) > WENT_DEEP.load(Acquire))
             }
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,

@@ -103,7 +103,7 @@ impl<S: Sys> Stream<S> {
         out.with(at, |out, _| out.wrote(n));
         match copied {
             // Whoever asks for the rest hears of it.
-            Err(_) if n > 0 => Ok(n),
+            Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(n),
         }
@@ -290,7 +290,7 @@ impl<S: Sys> Outgoing<S> {
     fn wrote(&mut self, n: usize) {
         self.copying = false;
         self.written += n as u64;
-        if self.error().is_some() {
+        if self.error().is_some() && !wrong!(WroteAfterBroken) {
             self.taken = self.written
         }
     }
@@ -300,11 +300,15 @@ impl<S: Sys> Outgoing<S> {
             "SLOT: the host took more bytes than there were",
         );
         check(
-            reply.count > 0 || reply.error.is_some(),
+            reply.count > 0 || reply.error.is_some() && !wrong!(ClosedTakesSomething),
             "SLOT: the host took no bytes, and doesn't say why",
         );
         self.slot = Some(slot);
-        self.taken += reply.count;
+        self.taken += if wrong!(TakenNotCounted) {
+            self.asked.into()
+        } else {
+            reply.count
+        };
         if let Some(why) = reply.error
             && !wrong!(HostErrorForgotten)
         {
@@ -358,7 +362,10 @@ impl<S: Sys> State for Outgoing<S> {
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
                 answered && self.slot.is_some() && (bytes || self.hung_up)
             }
-            OutWant::Taken(n) => answered && self.taken >= *n,
+            OutWant::Taken(n) => {
+                let answered = answered || wrong!(ReportBeforeTheOpen);
+                answered && (self.taken >= *n || wrong!(TakenDoesntCount))
+            }
         }
     }
     fn take(&mut self, want: &OutWant) -> OutGot {
@@ -366,11 +373,13 @@ impl<S: Sys> State for Outgoing<S> {
             OutWant::Room => match self.error() {
                 Some(why) => OutGot::Broken(why),
                 None => {
-                    self.copying = true;
+                    self.copying = !wrong!(NoTurnForWriters);
                     OutGot::Room(self.piece(self.written, PAGE as u64 - self.queued()))
                 }
             },
-            OutWant::ToSend if self.queued() > 0 => {
+            OutWant::ToSend
+                if self.queued() > 0 && !(self.hung_up && wrong!(ClosesBeforeTheBytes)) =>
+            {
                 let from = if wrong!(SendsFromTheStart) {
                     0
                 } else {
@@ -383,7 +392,7 @@ impl<S: Sys> State for Outgoing<S> {
             OutWant::ToSend => {
                 self.over = true;
                 let unknown = matches!(self.host, HostEnd::Refused(_));
-                OutGot::Over(self.control.take_if(|_| !unknown))
+                OutGot::Over(self.control.take_if(|_| !unknown || wrong!(CloseUnknown)))
             }
             OutWant::Taken(_) => OutGot::Taken,
         }

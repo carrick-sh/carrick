@@ -1,6 +1,6 @@
 //! Guest memory, and the image files beside it.
 use crate::{CreateError, Gpa, MapError};
-use carrick_wire::Racy;
+use carrick_wire::{REACH, Racy, wrong};
 use std::{
     fs::File,
     io,
@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
-const BLOCK: usize = 2 << 20;
+pub(crate) const BLOCK: usize = 2 << 20;
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
@@ -19,8 +19,14 @@ fn whole_blocks(n: u64) -> bool {
 pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
 pub fn most_ram(reach: u64) -> u64 {
-    const BESIDES: u64 = RAM_BASE.0 + BLOCK as u64;
-    reach.saturating_sub(BESIDES)
+    const IMAGE: u64 = BLOCK as u64;
+    let reach = if wrong!(MemoryOutOfReach) {
+        reach
+    } else {
+        reach.min(REACH)
+    };
+    let most = reach.saturating_sub(RAM_BASE.0 + IMAGE);
+    most.saturating_sub(most % IMAGE)
 }
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
@@ -255,15 +261,20 @@ impl Images {
     /// They never get more room than this.
     pub const MOST: u64 = 16 << 30;
     /// Ask this before reserving `ram` bytes. `reach` is the first guest address that this host's
-    /// hardware can't form. A Mac may stop at 36 bits.
+    /// hardware can't form. A Mac may stop at 36 bits. Nothing goes behind [`REACH`].
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {
         let base = RAM_BASE.0.saturating_add(ram);
-        let left = reach.saturating_sub(base).min(Images::MOST);
+        let end = if wrong!(ImagesOutOfReach) {
+            reach
+        } else {
+            reach.min(REACH)
+        };
+        let left = end.saturating_sub(base).min(Images::MOST);
         const STEP: u64 = BLOCK as u64;
         let room = left.saturating_sub(left % STEP);
         if room == 0 {
-            let what = "guest addresses for this much RAM and an image after it";
-            return Err(CreateError::Lacks(what));
+            let most = most_ram(reach);
+            return Err(CreateError::TooMuch { most });
         }
         Ok(Images {
             base: Gpa(base),

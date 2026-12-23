@@ -49,7 +49,7 @@ pub enum Request {
     /// Answered when the embedder wants something. The buffer gets a [`Command`](crate::Command) and its
     /// payload, and `count` is the length of both.
     NextCommand { into: Span },
-    /// What became of a job. Answered at once.
+    /// What became of a job. The next report waits until this one is answered.
     Report { job: JobId, news: News },
 }
 

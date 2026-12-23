@@ -27,11 +27,13 @@ pub trait Shared {
 impl Shared for AtomicU32 {
     #[inline]
     fn load(&self, order: Ordering) -> u32 {
-        AtomicU32::load(self, order)
+        let relaxed = wrong!(RealLoadsAreRelaxed);
+        AtomicU32::load(self, if relaxed { Relaxed } else { order })
     }
     #[inline]
     fn store(&self, value: u32, order: Ordering) {
-        AtomicU32::store(self, value, order);
+        let relaxed = wrong!(RealStoresAreRelaxed);
+        AtomicU32::store(self, value, if relaxed { Relaxed } else { order });
     }
     #[inline]
     fn fence() {

@@ -341,6 +341,13 @@ fn x86_flush_waits_out_masked_section() {
     );
 }
 
+/// As many CPUs as a machine may have.
+#[test]
+fn x86_a_flush_reaches_every_cpu() {
+    let test = "x86_a_flush_reaches_every_cpu";
+    passes::<Kvm>(&guest(), opts(), test, 64, 50);
+}
+
 /// The record says which interrupt it was, and what it interrupted.
 #[test]
 fn x86_unknown_interrupt() {
