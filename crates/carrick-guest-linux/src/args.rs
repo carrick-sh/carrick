@@ -123,6 +123,7 @@ impl<T: Argument<N>, const N: usize> Unread<T, Always, N> {
         Unread { from, what }
     }
     #[inline]
+    #[must_use]
     pub fn read(self) -> T::Read {
         T::read(self.from)
     }
@@ -562,6 +563,23 @@ mod must_not_compile {
     /// fn close(args: CloseArgs) { let _ = args.fd.read(); }
     /// ```
     mod an_argument_that_is_read_twice {}
+
+    /// Reading a place is no error, so without a warning nobody would see that nothing is ever written there.
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use carrick_guest_linux::{Place, arguments};
+    /// use carrick_linux_abi::WaitStatus;
+    /// arguments! { struct Wait4Args { status: Place<WaitStatus> } }
+    /// fn wait4(args: Wait4Args) { args.status.read(); }
+    /// ```
+    /// ```
+    /// #![deny(unused_must_use)]
+    /// use carrick_guest_linux::{Place, arguments};
+    /// use carrick_linux_abi::WaitStatus;
+    /// arguments! { struct Wait4Args { status: Place<WaitStatus> } }
+    /// fn wait4(args: Wait4Args) -> Place<WaitStatus> { args.status.read() }
+    /// ```
+    mod an_argument_that_is_read_and_dropped {}
 
     /// The second copy may not be what was checked.
     /// ```compile_fail,E0382
