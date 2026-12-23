@@ -721,6 +721,12 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
     }
     OVER.store(1, SeqCst)
 }
+/// Goes up with `n`, and no byte of it is 0. Two CPUs' copies don't wait for each other, so whoever reads it from
+/// a new page may find that only some of its bytes are there yet.
+fn whole_if_no_byte_is_0(n: u32) -> u32 {
+    let seven_bits = |byte: u32| (n >> (7 * byte) & 0x7f | 0x80) << (8 * byte);
+    seven_bits(0) | seven_bits(1) | seven_bits(2) | seven_bits(3)
+}
 /// A copy never finds that a page is missing while another mapping takes its place. It finds what is there now,
 /// and nothing older than what it has seen.
 pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
@@ -736,19 +742,19 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
             let mut was = [0; 4];
             let all = get(cx, &space, here.get(), &mut was);
             assert_eq!(all, Ok(()), "there was always a page here");
-            let was = Cursor::new(&was).take::<u32>().expect("four bytes");
-            assert!(
-                was == 0 || was >= last,
-                "a page of before: {was} after {last}"
-            );
-            last = last.max(was);
+            if !was.contains(&0) {
+                let was = Cursor::new(&was).take::<u32>().expect("four bytes");
+                assert!(was >= last, "a page of before: {was:#x} after {last:#x}");
+                last = was;
+            }
             COPIED.fetch_add(1, SeqCst);
         });
     }
     for round in 1..=cx.rounds() {
         let at = map(cx, &space, Some(here), 1 + round as usize % 2, WRITE);
         assert_eq!(at, Ok(here));
-        put(cx, &space, here.get(), &mut bytes(round)).expect("it may be written");
+        let mut now = bytes(whole_if_no_byte_is_0(round));
+        put(cx, &space, here.get(), &mut now).expect("it may be written");
         cx.drain();
         cx.round_done();
     }
