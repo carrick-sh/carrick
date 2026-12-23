@@ -11,8 +11,8 @@
 //!   `the_counters_wrap`. `third_party/loom/WHAT_WE_CHANGED.md` says what that is.
 //! - `impl Shared` for the real numbers in `ring.rs`, because loom has its own. `tests/slots.rs` runs those on real
 //!   CPUs. But x86-64 orders every load, so there nobody notices one that forgets to.
-//! - That the host answers a `Send` after half a ring at the latest. That is so that others get their turn, and no
-//!   order of anything depends on it.
+//! - That the host looks no further once half a ring has gone, or after so many looks. That is so that others get their
+//!   turn, and no order of anything depends on it.
 extern crate std;
 use crate::{BadSlot, Ends, Gpa, Shared, Span, Written, index};
 use loom::{

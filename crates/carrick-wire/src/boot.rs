@@ -5,8 +5,9 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout, and, once
 /// a kernel file sends slots, with any number that changes its meaning.
 ///
-/// It was 2 once the seed had a place of its own, and `Offer::NONE` was an output that takes everything (1.5b). It is
-/// 3 because counters 11 and 12 count pieces of the heap, and no longer whole objects (1.2a).
+/// It was 2 once the seed had a place of its own, and `Offer::NONE` was an output that takes everything (1.5b). It was
+/// 3 once counters 11 and 12 counted pieces of the heap, and no longer whole objects (1.2a). It is 4 because a `Send`
+/// names its stream's whole ring, and a word of the slot says how much the stream has had (#4570).
 pub const PROTOCOL: u32 = 4;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
