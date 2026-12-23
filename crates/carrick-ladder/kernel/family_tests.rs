@@ -157,21 +157,31 @@ fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
     }
 }
 /// There are so many processes in it that they aren't all killed in one hold, and the last one forks without a pause.
+/// Somebody ends the container, or its first process leaves.
 fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
     for n in 0..rounds() {
-        let first = launch(row, Kins::Crowd);
+        let first = launch_with(row, Kins::Crowd, n % 2);
         row.wait_for_turn(FIRST);
         turn().with(row.at, |turn, _| turn.0 = 0);
-        let until = Cpu::now().0 + soon() * u64::from(n % 16) / 16;
+        let until = Cpu::now().0 + soon() * u64::from(n / 2 % 16) / 16;
         while Cpu::now().0 < until {
             spin_loop()
         }
-        first.container().end(row.at, Kill::Asked);
-        assert_eq!(empty(row, &first), KILLED, "how the first one left");
+        let how = if n % 2 == 0 {
+            first.container().end(row.at, Kill::Asked);
+            KILLED
+        } else {
+            turn().with(row.at, |turn, _| turn.0 = LEAVERS);
+            WELL
+        };
+        assert_eq!(empty(row, &first), how, "how the first one left");
+        turn().with(row.at, |turn, _| turn.0 = 0);
         round_done()
     }
 }
 
+/// The turn of a first process that leaves its crowd.
+const LEAVERS: u32 = 4;
 /// How many children have gone that were never to run.
 static GONE: AtomicU32 = AtomicU32::new(0);
 /// How many children that sleep have left.
@@ -562,7 +572,12 @@ impl KinThread {
         }
         let last = self.fork(cx, Kins::ForksForEver, |_| {});
         self.commit(cx, last).expect("nobody kills it yet");
-        self.sleeps(cx)
+        if self.how == 0 {
+            return self.sleeps(cx);
+        }
+        let told = turn().wait(&mut cx.at, &cx.me, LEAVERS, Until::default());
+        told.expect("nobody kills it");
+        cx.end_process(WELL)
     }
     fn forks_for_ever(&self, cx: &mut Cx<'_, Machine>) {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
