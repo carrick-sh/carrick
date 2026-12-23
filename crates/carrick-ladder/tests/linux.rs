@@ -1,0 +1,678 @@
+//! Linux programs on carrick: what they write, what their calls answer, and how they end.
+//!
+//! `programs/asks.rs` does what its arguments say. Whatever a test asks for, it also says what real Linux does
+//! then. On Linux that is checked against Linux itself, on both CPUs, and wherever there is a machine, against
+//! carrick.
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use carrick_arch::PAGE;
+use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
+use carrick_linux_abi::{Program as Parsed, Signal, Status};
+use carrick_wire::End;
+use std::{ffi::CString, sync::LazyLock};
+
+/// What a program is started with, and what becomes of it.
+#[derive(Default)]
+struct Case {
+    args: Vec<String>,
+    env: Vec<String>,
+    /// Else its standard output is a pipe that takes everything.
+    nowhere: bool,
+    out: Vec<u8>,
+    err: String,
+    status: Option<Status>,
+}
+impl Case {
+    /// Asks for each of these, in this order. The first argument is the program's name.
+    fn asks<T: ToString>(what: impl IntoIterator<Item = T>) -> Case {
+        let what = what.into_iter().map(|one| one.to_string());
+        Case {
+            args: ["asks".to_owned()].into_iter().chain(what).collect(),
+            ..Case::default()
+        }
+    }
+    /// It makes these calls, and each has this answer. What they write goes nowhere.
+    fn into_nothing(all: &[(Call, i64)]) -> Case {
+        let words = all.iter().map(|(call, _)| {
+            let Call { n, fd, at, len } = call;
+            format!("call:{n:x},{fd:x},{at:x},{len:x}")
+        });
+        Case {
+            nowhere: true,
+            err: all
+                .iter()
+                .map(|(_, answer)| format!("{answer}\n"))
+                .collect(),
+            ..Case::asks(words)
+        }
+    }
+    /// As above, and all of it comes out.
+    fn calls(all: impl IntoIterator<Item = (Call, i64)>) -> Case {
+        let all: Vec<_> = all.into_iter().collect();
+        let written = all.iter().filter(|(_, answer)| *answer > 0);
+        Case {
+            nowhere: false,
+            out: written.flat_map(|(call, n)| call.bytes(*n)).collect(),
+            ..Case::into_nothing(&all)
+        }
+    }
+    fn status(&self) -> Status {
+        self.status.unwrap_or(exited(0))
+    }
+}
+fn exited(code: u32) -> Status {
+    Status::Exited(carrick_linux_abi::ExitCode::new(code).expect("a small number"))
+}
+
+static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let host = TargetArch::host().expect("one of our two CPUs");
+    committed_bytes(&ASKS, host).expect("the program")
+});
+const X86: bool = cfg!(target_arch = "x86_64");
+const WRITE: u64 = if X86 { 1 } else { 64 };
+const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
+/// How long the program's own buffer is, and where it ends. Behind it there is a hole.
+const LEN: u64 = 6 * PAGE as u64;
+static END: LazyLock<u64> = LazyLock::new(|| {
+    use carrick_elf::Machine;
+    let machine = if X86 {
+        Machine::X86_64
+    } else {
+        Machine::AARCH64
+    };
+    let program = Parsed::parse(&FILE, machine).ok().expect("a program");
+    let ends = program.parts().map(|part| part.pages.end());
+    ends.max().expect("it has a buffer")
+});
+
+#[derive(Clone, Copy)]
+struct Call {
+    n: u64,
+    fd: u64,
+    at: u64,
+    len: u64,
+}
+/// A `write` of `len` bytes, of which `good` are there.
+fn good(good: u64, len: u64) -> Call {
+    write(1, *END - good, len)
+}
+fn write(fd: u64, at: u64, len: u64) -> Call {
+    Call {
+        n: WRITE,
+        fd,
+        at,
+        len,
+    }
+}
+impl Call {
+    /// What comes out if it has this answer.
+    fn bytes(&self, answer: i64) -> Vec<u8> {
+        let start = self.at.wrapping_sub(*END - LEN);
+        let bytes = 0..answer.max(0) as u64;
+        bytes
+            .map(|n| b'a' + (start.wrapping_add(n) % 23) as u8)
+            .collect()
+    }
+}
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EPIPE: i64 = -32;
+const ENOSYS: i64 = -38;
+/// Behind any program's addresses.
+const KERNELS: u64 = 0xffff_ffff_ffff_f000;
+
+/// Real Linux, on both CPUs.
+#[cfg(target_os = "linux")]
+mod natively {
+    use super::*;
+    use std::{
+        os::unix::process::{CommandExt, ExitStatusExt},
+        process::{Command, Stdio},
+    };
+
+    pub fn command(case: &Case) -> Command {
+        let host = TargetArch::host().expect("one of our two CPUs");
+        let mut command = Command::new(carrick_ladder::programs::committed_path(&ASKS, host));
+        let env = case
+            .env
+            .iter()
+            .map(|one| one.split_once('=').expect("a name"));
+        command
+            .arg0(&case.args[0])
+            .args(&case.args[1..])
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null());
+        command
+    }
+    pub fn check(case: &Case) {
+        let mut command = command(case);
+        if case.nowhere {
+            command.stdout(Stdio::null());
+        }
+        let got = command.output().expect("Linux runs it");
+        let status = match (got.status.code(), got.status.signal()) {
+            (Some(code), _) => exited(code as u32),
+            (None, Some(signal)) => {
+                Status::Signalled(Signal::new(signal as u32).expect("a signal"))
+            }
+            (None, None) => panic!("{:?}", got.status),
+        };
+        is("Linux", case, &got.stdout, &got.stderr, status);
+    }
+}
+/// Whoever ran it, this is what has to come out.
+fn is(who: &str, case: &Case, out: &[u8], err: &[u8], status: Status) {
+    let asked = &case.args[1..];
+    let err = String::from_utf8_lossy(err);
+    assert_eq!(err, case.err, "{who}'s answers to {asked:?}");
+    assert_eq!(status, case.status(), "{who}'s end of {asked:?}");
+    let first = out.iter().zip(&case.out).position(|(a, b)| a != b);
+    let (len, want) = (out.len(), case.out.len());
+    assert!(
+        first.is_none() && len == want,
+        "{who} wrote {len} bytes for {want}, and the first wrong one is {first:?}: {asked:?}"
+    );
+}
+
+/// Checks each of these with real Linux, and then with carrick, all of them in one machine.
+fn everywhere(cases: impl IntoIterator<Item = Case>) {
+    let cases: Vec<Case> = cases.into_iter().collect();
+    assert!(!cases.is_empty());
+    #[cfg(target_os = "linux")]
+    cases.iter().for_each(natively::check);
+    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+    carrick::check(cases);
+}
+
+#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+mod carrick {
+    use super::*;
+    use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
+    use carrick_bare::build_kernel;
+    use carrick_linux::Program;
+    use std::time::Duration;
+
+    static BOTH: LazyLock<Vec<u8>> =
+        LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+    /// Far longer than any test takes.
+    const LIMIT: Duration = Duration::from_secs(30);
+    const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
+
+    pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
+        let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
+        let machine = match seed {
+            Some(seed) => machine.seed(seed),
+            None => machine,
+        };
+        machine.memory(64 << 20).start(LIMIT).expect("a machine")
+    }
+    pub fn machine() -> Machine {
+        start(&BOTH, None)
+    }
+    pub fn alone(test: impl FnOnce() + Send + 'static) {
+        carrick_bare::alone(LIMIT, test)
+    }
+    pub fn stop(machine: Machine) -> Counts {
+        let stopped = machine.shutdown_counted(Duration::ZERO);
+        stopped.expect("both CPUs halt")
+    }
+    pub fn spec(file: &[u8], case: &Case) -> LaunchSpec {
+        let text = |all: &[String]| -> Vec<CString> {
+            let all = all.iter().map(|one| CString::new(one.as_str()));
+            all.collect::<Result<_, _>>().expect("no zeros")
+        };
+        LaunchSpec {
+            stdout: if case.nowhere { Stdio::Null } else { ALL },
+            stderr: ALL,
+            ..Program {
+                file: file.to_vec(),
+                args: text(&case.args),
+                env: text(&case.env),
+            }
+            .into()
+        }
+    }
+    pub fn run(machine: &Machine, spec: LaunchSpec) -> Result<Output, Error> {
+        machine.run(spec)?.wait_with_output()
+    }
+    pub fn runs(machine: &Machine, case: &Case) {
+        let got = run(machine, spec(&FILE, case)).expect("it runs");
+        assert!(!got.stdout.cut && !got.stderr.cut, "it wrote more");
+        assert_eq!(got.end, End::from(case.status()));
+        let (out, err) = (got.stdout.bytes, got.stderr.bytes);
+        is("carrick", case, &out, &err, case.status());
+    }
+    pub fn check(cases: Vec<Case>) {
+        alone(move || {
+            let machine = machine();
+            cases.iter().for_each(|case| runs(&machine, case));
+            stop(machine);
+        })
+    }
+}
+
+/// Where a program has put its foot. Each is a word for `asks`.
+fn fault(word: impl Into<String>, signal: Signal) -> Case {
+    // What it wrote before that still arrives.
+    let before = good(LEN, 5);
+    let mut case = Case::calls([(before, 5)]);
+    case.args.push(word.into());
+    case.status = Some(Status::Signalled(signal));
+    case
+}
+fn faults() -> Vec<Case> {
+    let code = 0x40_0000;
+    let data = *END - 16;
+    let mut all = vec![
+        fault("undefined", Signal::SIGILL),
+        fault("breakpoint", Signal::SIGTRAP),
+        fault("read:0", Signal::SIGSEGV),
+        fault("write:0", Signal::SIGSEGV),
+        fault("jump:0", Signal::SIGSEGV),
+        fault("stack:0", Signal::SIGSEGV),
+        fault(format!("read:{:x}", *END), Signal::SIGSEGV),
+        fault(format!("write:{code:x}"), Signal::SIGSEGV),
+        fault(format!("jump:{data:x}"), Signal::SIGSEGV),
+        fault(format!("read:{KERNELS:x}"), Signal::SIGSEGV),
+        fault(format!("jump:{KERNELS:x}"), Signal::SIGSEGV),
+        fault("read:800000000000", Signal::SIGSEGV),
+        fault("jump:800000000000", Signal::SIGSEGV),
+    ];
+    if X86 {
+        all.extend([
+            fault("privileged", Signal::SIGSEGV),
+            fault("gate", Signal::SIGSEGV),
+            fault("divide", Signal::SIGFPE),
+            fault("float", Signal::SIGFPE),
+            fault("step", Signal::SIGTRAP),
+            // Both of these addresses are no addresses at all. Linux tells them apart by who used them.
+            fault("read:8000000000000000", Signal::SIGSEGV),
+            fault("stack:8000000000000000", Signal::SIGBUS),
+        ])
+    } else {
+        all.extend([
+            fault("privileged", Signal::SIGILL),
+            // Neither is a multiple of what it should be.
+            fault(format!("stack:{:x}", data + 8), Signal::SIGBUS),
+            fault(format!("jump:{:x}", code + 2), Signal::SIGBUS),
+        ])
+    }
+    all
+}
+/// It ends as real Linux would end it, and nobody else does.
+#[test]
+fn a_fault_ends_the_program() {
+    everywhere(faults());
+}
+
+/// Writes that run into a hole, and some that end before it: how many bytes are there, how many are asked for,
+/// and the answer.
+const HOLES: [(u64, u64, i64); 15] = {
+    const P: u64 = PAGE as u64;
+    [
+        (0, 1, EFAULT),
+        (1, 2, EFAULT),
+        (8, 16, EFAULT),
+        (P - 1, P + 1, EFAULT),
+        (P, P + 1, 4096),
+        (P, 2 * P, 4096),
+        (P + 4, 5000, 4096),
+        (5000, 9000, 4096),
+        (2 * P, 2 * P + 1, 8192),
+        (12000, 20000, 8192),
+        (LEN, LEN + 1, LEN as i64),
+        (8, 8, 8),
+        (5000, 5000, 5000),
+        (LEN, LEN, LEN as i64),
+        (LEN - 1, LEN - 2, LEN as i64 - 2),
+    ]
+};
+fn runs_into_a_hole((there, len, answer): (u64, u64, i64)) -> (Call, i64) {
+    (good(there, len), answer)
+}
+/// A buffer goes in pieces of a page from its start, and each is taken whole or not at all.
+///
+/// Each has a pipe of its own. If an earlier write has left room in a pipe's last page, Linux may begin with the
+/// odd bytes, so that 4097 are 1 and 4096. That depends on how far the reader is, so nobody can rely on it.
+#[test]
+fn a_write_stops_at_a_hole() {
+    everywhere(HOLES.map(|hole| Case::calls([runs_into_a_hole(hole)])));
+}
+
+/// The first mistake counts: the descriptor, then the buffer's place, then its bytes.
+#[test]
+fn a_call_with_two_mistakes_hears_of_the_first() {
+    let bad = [
+        0,
+        3,
+        0x3fff_ffff,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        u64::MAX,
+        1 << 31 | 1,
+    ];
+    let nowhere = [
+        (*END, 1),
+        (0, 1),
+        (KERNELS, 1),
+        (KERNELS, 0),
+        (4096, u64::MAX),
+        (*END - 1, 1),
+    ];
+    let descriptors = bad
+        .into_iter()
+        .flat_map(|fd| nowhere.map(|(at, len)| (write(fd, at, len), EBADF)));
+    // Only the low half is a descriptor.
+    let good = [1, 1 << 32 | 1, 1 << 63 | 1];
+    let buffers = good.into_iter().flat_map(|fd| {
+        [
+            (write(fd, KERNELS, 1), EFAULT),
+            (write(fd, KERNELS, 0), EFAULT),
+            (write(fd, 4096, u64::MAX), EFAULT),
+            (write(fd, 4096, 1 << 63), EFAULT),
+            (write(fd, *END, 1), EFAULT),
+            // Nothing to look at.
+            (write(fd, *END, 0), 0),
+            (write(fd, 0, 0), 0),
+        ]
+    });
+    everywhere([Case::calls(descriptors), Case::calls(buffers)]);
+}
+
+/// Descriptor 1 is `/dev/null` for a program that nobody listens to.
+#[test]
+fn a_write_to_nowhere_looks_at_nothing() {
+    everywhere([Case::into_nothing(&[
+        (good(8, 8), 8),
+        (good(8, 16), 16),
+        (write(1, 0, 1), 1),
+        (write(1, 4096, 1 << 40), 0x7fff_f000),
+        (write(1, KERNELS, 1), EFAULT),
+        (write(1, KERNELS, 0), EFAULT),
+    ])]);
+}
+
+/// Three that aren't there, and one that is, because Linux takes only the low half of a number.
+fn unknown() -> Case {
+    let numbered = |n| Call { n, ..good(5, 5) };
+    Case::calls([
+        (numbered(0x7fff), ENOSYS),
+        (numbered(u64::MAX), ENOSYS),
+        (numbered(WRITE | 1 << 31), ENOSYS),
+        (numbered(WRITE | 1 << 32), 5),
+    ])
+}
+#[test]
+fn a_call_that_nobody_knows_is_refused() {
+    everywhere([unknown()]);
+}
+#[test]
+fn a_program_ends_with_the_low_byte() {
+    everywhere([0, 1, 7, 255, 256, 0x1_0000_0107].map(|code: u64| Case {
+        status: Some(exited(code as u32 & 0xff)),
+        ..Case::asks([format!("call:{EXIT_GROUP:x},{code:x}")])
+    }));
+}
+/// Linux doesn't look at the number in the instruction.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_call_with_any_number_in_it() {
+    let mut case = Case::calls([(good(5, 5), 5)]);
+    case.args[1] = case.args[1].replace("call", "svc1");
+    everywhere([case]);
+}
+
+#[test]
+fn a_program_gets_its_arguments_and_its_environment() {
+    let long = "x".repeat(5000);
+    let args = ["asks", "args", "env", "args"].map(str::to_owned);
+    // In this order, because `Command` sorts them.
+    let env = [
+        "A=1".to_owned(),
+        format!("LONG={long}"),
+        "NOTHING=".to_owned(),
+    ];
+    let lines = |all: &[String]| all.iter().map(|one| format!("{one}\n")).collect::<String>();
+    let out = [lines(&args), lines(&env), lines(&args)].concat();
+    everywhere([Case {
+        out: out.into_bytes(),
+        args: args.to_vec(),
+        env: env.to_vec(),
+        ..Case::default()
+    }]);
+}
+
+/// The reader has gone. That comes before the bytes, but after the descriptor and the buffer's place.
+fn no_reader() -> [(Call, i64); 6] {
+    [
+        (good(5, 5), EPIPE),
+        (write(1, *END, 1), EPIPE),
+        (good(8, 16), EPIPE),
+        (write(1, KERNELS, 1), EFAULT),
+        (good(5, 0), 0),
+        (write(3, *END, 1), EBADF),
+    ]
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_looks_for_a_reader_before_the_bytes() {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+    let case = Case::calls(no_reader());
+    let mut command = natively::command(&case);
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    command.stdout(writer).stderr(Stdio::piped());
+    // SAFETY: signal(2) is safe after a fork. Else SIGPIPE would end the program with the first call.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let mut child = command.spawn().expect("Linux runs it");
+    let mut err = String::new();
+    let stderr = child.stderr.as_mut().expect("its answers");
+    stderr.read_to_string(&mut err).expect("its answers");
+    assert_eq!(err, case.err);
+    assert_eq!(child.wait().expect("it ends").code(), Some(0));
+}
+
+#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+mod on_carrick {
+    use super::{carrick::*, *};
+    use ::carrick::{Error, LaunchSpec, StartError, Stdio};
+    use carrick_bare::build_kernel;
+    use carrick_elf::*;
+    use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
+    use carrick_linux_abi::LINUX;
+    use carrick_wire::{Count, How, Writer};
+
+    fn program(name: &str) -> Vec<u8> {
+        let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
+        let host = TargetArch::host().expect("one of our two CPUs");
+        committed_bytes(spec.expect("one of ours"), host).expect("the program")
+    }
+    /// With the kernel that ships, and with the one that has the toy beside Linux.
+    #[test]
+    fn hello_prints_both_its_lines() {
+        alone(|| {
+            for (package, bin) in [
+                ("carrick-kernel-linux", "carrick-kernel-linux"),
+                ("carrick-ladder", "kernel-test"),
+            ] {
+                let machine = start(&build_kernel(package, bin), None);
+                for _ in 0..3 {
+                    let got = run(&machine, spec(&program("hello"), &Case::default()));
+                    let got = got.expect("it runs");
+                    let says = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                    assert_eq!(says(&got.stdout.bytes), "hello from carrick\n", "{bin}");
+                    assert_eq!(says(&got.stderr.bytes), "hello stderr\n", "{bin}");
+                    assert_eq!((got.end.how, got.end.code), (How::Exited, 7), "{bin}");
+                }
+                let counts = stop(machine).kernel;
+                assert_eq!(counts[Count::UnknownCall as usize], 0);
+                for (out, back) in [
+                    (Count::FrameOut, Count::FrameBack),
+                    (Count::ObjectMade, Count::ObjectEnded),
+                    (Count::StackOut, Count::StackBack),
+                ] {
+                    assert_eq!(counts[out as usize], counts[back as usize], "{out:?}");
+                }
+            }
+        })
+    }
+    #[test]
+    fn an_unknown_call_is_counted() {
+        alone(|| {
+            for times in [0, 1, 3] {
+                let machine = machine();
+                (0..times).for_each(|_| runs(&machine, &unknown()));
+                let counts = stop(machine).kernel;
+                let counted = counts[Count::UnknownCall as usize];
+                assert_eq!(counted, 3 * times, "unknown calls were counted");
+            }
+        })
+    }
+    /// Wherever the last write has left off in the stream's own buffer.
+    #[test]
+    fn a_hole_after_another_write() {
+        check(
+            HOLES
+                .map(|first| {
+                    let two = HOLES.iter().flat_map(|second| [first, *second]);
+                    Case::calls(two.map(runs_into_a_hole))
+                })
+                .into(),
+        );
+    }
+    /// The host has taken all that it wants of the first call's bytes. So from then on nobody reads.
+    #[test]
+    fn a_reader_that_has_gone_comes_before_the_bytes() {
+        alone(|| {
+            let calls = [(good(LEN, LEN), 0)].into_iter().chain(no_reader());
+            let case = Case::calls(calls);
+            let machine = machine();
+            let spec = LaunchSpec {
+                stdout: Stdio::Captured { most: 0 },
+                ..spec(&FILE, &case)
+            };
+            let got = run(&machine, spec).expect("it runs");
+            assert!(got.stdout.cut);
+            let answers = String::from_utf8(got.stderr.bytes).expect("numbers");
+            let (first, answers) = answers.split_once('\n').expect("a line for each");
+            assert_eq!(
+                answers,
+                case.err.split_once('\n').expect("a line for each").1
+            );
+            assert!(
+                (1..LEN).contains(&first.parse().expect("a number")),
+                "{first}"
+            );
+            stop(machine);
+        })
+    }
+    /// The embedder can tell this from a bad program: Linux may run it, so we want to hear of the first one.
+    #[test]
+    fn a_shared_page_has_its_own_error() {
+        let two = |second: u64| {
+            let segment = |at| Segment {
+                kind: SegmentKind::LOAD,
+                flags: SegmentFlags(5),
+                offset: FileOffset(at % PAGE as u64),
+                address: Address(at),
+                physical: Address(at),
+                file_len: 16,
+                memory_len: 16,
+                align: PAGE as u64,
+            };
+            let header = FileHeader {
+                ident: Ident::ELF64,
+                kind: FileKind::FIXED,
+                machine: if X86 {
+                    Machine::X86_64
+                } else {
+                    Machine::AARCH64
+                },
+                version: 1,
+                entry: Address(0x40_0000),
+                segments: FileOffset(size_of::<FileHeader>() as u64),
+                sections: FileOffset(0),
+                flags: 0,
+                own_len: size_of::<FileHeader>() as u16,
+                segment_len: size_of::<Segment>() as u16,
+                segment_count: 2,
+                section_len: 0,
+                section_count: 0,
+                section_names: 0,
+            };
+            let mut file = vec![0; PAGE];
+            let mut to = Writer::new(&mut file);
+            to.put(&header).expect("room");
+            to.put(&[segment(0x40_0000), segment(second)])
+                .expect("room");
+            file
+        };
+        let why = |machine: &::carrick::Machine, file: &[u8]| match run(
+            machine,
+            spec(file, &Case::default()),
+        ) {
+            Err(Error::NotStarted(why)) => why,
+            other => panic!("it should not have started: {other:?}"),
+        };
+        let hello = program("hello");
+        let toy = program("toy_hello");
+        alone(move || {
+            let machine = machine();
+            assert_eq!(why(&machine, &two(0x40_0800)), StartError::SharedPage);
+            // The next page is another matter. The program runs zeros, but it runs.
+            let apart = run(&machine, spec(&two(0x40_1000), &Case::default()));
+            assert_eq!(apart.expect("it runs").end.how, How::Faulted);
+            for bad in [&hello[..64], &toy, &[]] {
+                assert_eq!(why(&machine, bad), StartError::BadProgram);
+            }
+            let nothing = machine.run(LaunchSpec::new(LINUX, Vec::new()));
+            match nothing.expect("the kernel takes it").wait() {
+                Err(Error::NotStarted(StartError::BadProgram)) => {}
+                other => panic!("nothing is no payload: {other:?}"),
+            }
+            stop(machine);
+        })
+    }
+    /// Linux takes a 32-bit call from any program. Here that is a fault.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_32_bit_call_is_a_fault() {
+        check(vec![fault("int80:7fff", Signal::SIGSEGV)]);
+    }
+
+    fn random(machine: &::carrick::Machine) -> [u8; 16] {
+        let got = run(machine, spec(&FILE, &Case::asks(["random"]))).expect("it runs");
+        got.stdout.bytes.try_into().expect("16 bytes")
+    }
+    /// All of a machine's chance comes from its seed, and a program never sees the seed.
+    #[test]
+    fn every_program_gets_random_bytes_of_its_own() {
+        alone(|| {
+            let programs = |seed| {
+                let machine = start(&build_kernel("carrick-ladder", "kernel-test"), seed);
+                let all: Vec<_> = (0..3).map(|_| random(&machine)).collect();
+                stop(machine);
+                all
+            };
+            let [one, other] = [[7; 32], [8; 32]];
+            let same = programs(Some(one));
+            assert_eq!(programs(Some(one)), same, "the same seed");
+            let mut all = [same, programs(Some(other)), programs(None), programs(None)].concat();
+            all.extend([[7; 16], [8; 16], [0; 16]]);
+            let how_many = all.len();
+            all.sort();
+            all.dedup();
+            assert_eq!(
+                all.len(),
+                how_many,
+                "two are the same, or one is the seed: {all:x?}"
+            );
+        })
+    }
+}

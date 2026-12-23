@@ -1,0 +1,146 @@
+//! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
+use crate::{LinuxRegs, place, write::write};
+use carrick_arch::{Arch, UserFault, UserRegs};
+use carrick_kernel::*;
+use carrick_linux_abi::{Call, Errno, LINUX, Payload, Signal, Status, WriteCount};
+use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_wire::{Count, End, PersonalityName, StartError, stop, wrong};
+use core::fmt::Write;
+
+/// For one kernel. It has two calls so far, `write` and `exit_group`.
+pub struct Linux<S: Sys> {
+    threads: Pool<LinuxThread<S>>,
+    processes: Pool<LinuxProcess<S>>,
+}
+impl<S: Sys> Default for Linux<S> {
+    fn default() -> Self {
+        Linux {
+            threads: Pool::new::<S>(),
+            processes: Pool::new::<S>(),
+        }
+    }
+}
+impl<S: Sys> Personality<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        let [_, out, err] = what.stdio.clone();
+        let process = Ref::new(at, &self.processes, LinuxProcess { out: [out, err] })?;
+        let thread = LinuxThread {
+            process: process.clone(),
+        };
+        let thread = Ref::new(at, &self.threads, thread)?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<S>),
+            thread: as_dyn!(thread, dyn ThreadRole<S>),
+        })
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let mut random = [0; 16];
+        cx.kernel().random(&mut cx.at, &mut random);
+        let start = place(&cx.space, &mut cx.at, &cx.me, &payload, random)?;
+        *cx.regs() = UserRegs::start(start.pc, start.sp);
+        Ok(())
+    }
+}
+
+/// Why a call returned early. A dying thread gets no answer, because nobody will read it.
+pub(crate) enum Early {
+    Refused(Errno),
+    Dying,
+}
+impl From<Errno> for Early {
+    fn from(why: Errno) -> Self {
+        Early::Refused(why)
+    }
+}
+
+struct LinuxThread<S: Sys> {
+    process: Ref<LinuxProcess<S>>,
+}
+impl<S: Sys> Pooled for LinuxThread<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ThreadRole<S> for LinuxThread<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    /// Linux doesn't look at the number in an arm64 program's `svc`.
+    fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        let (call, [a, b, c, ..]) = cx.regs().call();
+        let answer: Result<WriteCount, Early> = match call {
+            Call::Write => write(cx, &self.process, a, b, c),
+            Call::ExitGroup => {
+                return cx.end_process(Status::Exited(a.exit_code()).into());
+            }
+            Call::Unknown(_) => {
+                if !wrong!(UnknownCallNotCounted) {
+                    S::count(Count::UnknownCall)
+                }
+                Err(Errno::ENOSYS.into())
+            }
+        };
+        match answer {
+            Ok(n) => cx.regs().answer(n.into()),
+            Err(Early::Refused(why)) => cx.regs().answer(why.into()),
+            Err(Early::Dying) => {}
+        }
+    }
+    /// The program can't handle a signal before slice 5. So each does what it does to a program that has said
+    /// nothing about it, and all of these end it: signal(7).
+    fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
+        cx.end_process(Status::Signalled(signal(t)).into())
+    }
+    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
+        stop("nobody posts an alert to a Linux thread yet")
+    }
+    fn ending(&self, _: &mut Exiting<'_, S>) {}
+}
+/// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
+fn signal(t: Trouble) -> Signal {
+    match t {
+        Trouble::Memory { .. } => Signal::SIGSEGV,
+        Trouble::Cpu(fault) => match fault {
+            UserFault::Undefined => Signal::SIGILL,
+            UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
+            UserFault::Divide | UserFault::Float => Signal::SIGFPE,
+            UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
+            UserFault::Stack | UserFault::Unaligned { .. } => Signal::SIGBUS,
+        },
+    }
+}
+
+pub(crate) struct LinuxProcess<S: Sys> {
+    /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
+    pub(crate) out: [Option<Ref<Stream<S>>>; 2],
+}
+impl<S: Sys> Pooled for LinuxProcess<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
+    fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
+    #[expect(clippy::todo, reason = "slice 5: signals")]
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
+        todo!("slice 5: SIGINT and SIGTERM")
+    }
+    fn oom_weight(&self) -> u8 {
+        1
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+    fn describe(&self, out: &mut StallReport) {
+        // A report that is full has no room to say so.
+        let _ = out.write_str("a Linux process");
+    }
+}

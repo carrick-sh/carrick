@@ -1109,6 +1109,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
 - **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
+- **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
 
 *Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
 
@@ -1299,23 +1300,32 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 
 *Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself, and then it runs), `a_stack_ends_at_a_hole` (parts with any rights or none, and a stack that may run or not). Both read every byte of every part, and try on each page whether a program can read it, write it and run it. They try that on the stack too, up to the page with `sp`. Then `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve`, `a_stack_runs_only_if_the_file_says_so` and `the_cpu_has_the_name_that_linux_gives_it`. *Planted:* `EveryPartRuns`, `NoRightsIsForgotten`, `StackAlwaysRuns`, `StackNeverRuns`, `NoHoleBelow`. **1.5b (C)** is the rest.
 
-*Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`.
+*Files:* `crates/carrick-guest-linux/src/{linux,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/{main,kernel}.rs`; `crates/carrick-ladder/kernel/test_kernel.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`; `crates/carrick-kernel/src/random.rs`; `crates/carrick-ladder/programs/asks.rs` and `tests/linux.rs`.
 
 ```rust
 pub struct Linux<S: Sys>;                   // a `Personality<S>`, where the CPU's registers are `LinuxRegs`
 pub trait LinuxRegs: UserRegs { fn call(&self) -> (Call, [Arg; 6]);  fn answer(&mut self, a: Answer); }
 pub struct Arg(u64);                        // no method returns the number. Only door.rs can turn it into something
 impl Arg { fn fd(self) -> Result<Fd, Errno>;  fn buffer(self, len: Arg) -> Result<UserRange, Errno>;  fn exit_code(self) -> ExitCode; }
+// carrick-kernel. Good for any level, and as many bytes as somebody wants
+impl<S: Sys> Kernel<S> { pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]); }
+// carrick-linux-abi
+pub const LINUX: PersonalityName;           // "linux"
 // carrick-linux
 pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CString> }   // Into<LaunchSpec>
 ```
 
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
-- **What a call does with a mistake is Linux's order:** first the descriptor, then the address, then the bytes. `edges` in 1.6a shows it.
+- **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.
+- **`write` takes a buffer page by page, and each page whole or not at all,** as Linux does with an empty pipe. If the pipe isn't empty, Linux may begin with the odd bytes, so that 4097 are 1 and 4096. That depends on how far the reader is, and no program can rely on it.
+- **A stream that nobody wants (`Stdio::Null`) is `/dev/null`:** it takes everything, and looks at nothing but the buffer's place. Descriptor 0 can't be written to.
+- **A fault ends the program with Linux's signal for it,** as signal(7) says: a program has no handlers before slice 5. An address that isn't canonical is SIGSEGV on x86-64, and SIGBUS if it came from the stack pointer. So the CPU layer tells the two apart (`UserFault::Stack`).
+- **The random bytes:** each request takes one block of ChaCha20 under the lock. Half of it is the next key, and the other half is this request's own key, which makes its bytes outside the lock. So what is kept never tells what somebody got before, and a long request holds up nobody.
+- **`asks` is a program that does what its arguments say:** it makes any call, and any mistake. Each case is in a table with Linux's answer. On Linux the table is checked against Linux itself, on both CPUs, and wherever there is a machine, against carrick.
 - **A kernel file** is a dozen lines: `kernel_main`, which keeps the boot record in a static and calls `run`; the panic handler, which calls `panicked`; and the leaf's note. `carrick-kernel-linux` has Linux alone. The ladder's `kernel-test` now has both.
 - **Tests find the kernel file** under `target/`, as the bare guest's do. Building it into `carrick-linux` waits for slice 3, when somebody other than a test runs it.
 
-*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_fault_ends_the_program`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`.
+*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `hello_prints_both_its_lines` (and on the kernel that ships), `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_reader_that_has_gone_comes_before_the_bytes`, `a_call_with_two_mistakes_hears_of_the_first`, `a_write_to_nowhere_looks_at_nothing`, `a_program_gets_its_arguments_and_its_environment`, `a_program_ends_with_the_low_byte`, `a_fault_ends_the_program`, `every_program_gets_random_bytes_of_its_own`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`, `HalfAPieceGoes`, and in `carrick-kernel` `EverybodyGetsTheSame` and `EveryBlockIsTheFirst`.
 
 *Later:* EPIPE's signal: slice 5.
 
@@ -1334,6 +1344,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `hello` | writes to stdout and stderr, and ends with 7 |
 | `edges` | `write` with every odd descriptor, address and length, and a call that doesn't exist. Prints each answer |
 | `fault` | reads address 0 |
+| `asks` | does what its arguments say (1.5b), so there is no record of it |
 | `calls`, `lines` | the timed ones (D7) |
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes` |
 | `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
