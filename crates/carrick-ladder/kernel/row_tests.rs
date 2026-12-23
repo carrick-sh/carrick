@@ -117,6 +117,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
         "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
+        "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
         "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
@@ -306,7 +307,7 @@ impl Row<'_, '_, '_> {
         loop {
             shared().out[1].fetch_add(1, Relaxed);
             let process = self.launch(Does::SleepOnce);
-            self.wait_for_our_turn();
+            self.wait_for_turn(FIRST);
             // Then it has left this CPU.
             let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
             turn().with(self.at, |turn, _| turn.0 = 0);
@@ -317,38 +318,72 @@ impl Row<'_, '_, '_> {
             self.end_of(&process);
         }
     }
-    fn wait_for_our_turn(&mut self) {
-        let mine = turn().wait(self.at, self.me, FIRST, Until::default());
+    fn wait_for_turn(&mut self, who: u32) {
+        let mine = turn().wait(self.at, self.me, who, Until::default());
         mine.expect("nobody kills the first thread")
     }
     /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
     fn a_wait_ends_in_time_on_an_idle_cpu(&mut self) {
-        let never = Gate::<Never, ObjectL, Machine>::new(Never);
-        let bells = Machine::memory().keep(self.at, Pool::new::<Machine>());
-        let bell = Ref::new(self.at, bells.expect("room"), Bell { node: Node::new() });
-        let bell = bell.expect("room for a bell");
+        let bell = self.bell(true);
         let mut latest = 0;
         for n in 0..u64::from(rounds()) {
             // Up to 0.2 ms, and sometimes over before it begins.
             let deadline = || Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
             // Once the thread itself waits for a time, and once an object does.
             let one = deadline();
-            let until = Until {
-                deadline: Some(one),
-                accept: Alerts::NONE,
-            };
-            let end = never.wait(self.at, self.me, (), until);
-            assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}");
+            self.sleep_until(one);
             latest = latest.max(late(one));
 
             let other = deadline();
             Machine::clock().enrol(self.at, &bell, |bell: &Bell| &bell.node, other);
-            self.wait_for_our_turn();
+            self.wait_for_turn(FIRST);
             turn().with(self.at, |turn, _| turn.0 = 0);
             latest = latest.max(late(other));
             round_done();
         }
         shared().out[1].store(latest * 1_000_000 / record().counter_hz, Relaxed);
+    }
+    /// Our CPU has slept, with its alarm set for later. Then we wait there for an earlier time.
+    fn an_earlier_time_moves_the_alarm(&mut self) {
+        let bell = self.bell(false);
+        // It keeps the other CPU, and wakes us only when ours has long been asleep.
+        AIM.store(20_000, Relaxed);
+        let other = self.launch(Does::PassAwake(1, rounds()));
+        let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
+        let mut in_time = 0;
+        for _ in 0..rounds() {
+            let later = after(10_000);
+            // This CPU's. In the first round we may change ours.
+            let clock = Machine::clock();
+            clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
+            turn().with(self.at, |turn, _| turn.0 = 1);
+            self.wait_for_turn(0);
+            self.sleep_until(after(100));
+            in_time += u32::from(Cpu::now() < later);
+            clock.withdraw(self.at, &bell.node);
+        }
+        self.end_of(&other);
+        shared().out[1].store(in_time.into(), Relaxed);
+        // The host may hold a CPU up for that long, but not every other time.
+        assert!(
+            in_time > rounds() / 2,
+            "an earlier time waited for the later alarm: only {in_time} were in time"
+        );
+    }
+    fn sleep_until(&mut self, deadline: Ticks) {
+        let never = Gate::<Never, ObjectL, Machine>::new(Never);
+        let until = Until {
+            deadline: Some(deadline),
+            accept: Alerts::NONE,
+        };
+        let end = never.wait(self.at, self.me, (), until);
+        assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}")
+    }
+    fn bell(&mut self, gives_turn: bool) -> Ref<Bell> {
+        let bells = Machine::memory().keep(self.at, Pool::new::<Machine>());
+        let node = Node::new();
+        let bell = Ref::new(self.at, bells.expect("room"), Bell { node, gives_turn });
+        bell.expect("room for a bell")
     }
 
     fn two_programs_pass_a_token(&mut self) {
@@ -382,7 +417,6 @@ impl Row<'_, '_, '_> {
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
     /// nobody but that program's own thread could hear the alarm.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
-        let never = Gate::<Never, ObjectL, Machine>::new(Never);
         let mut latest = 0;
         for _ in 0..rounds() {
             loop {
@@ -391,12 +425,7 @@ impl Row<'_, '_, '_> {
                 let process = self.launch(Does::Calls);
                 let here = Cpu::cpu().id.0;
                 let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
-                let until = Until {
-                    deadline: Some(deadline),
-                    accept: Alerts::NONE,
-                };
-                let end = never.wait(self.at, self.me, (), until);
-                assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}");
+                self.sleep_until(deadline);
                 let late = late(deadline);
                 let there = RUNS_ON.load(Relaxed);
                 turn().with(self.at, |turn, _| turn.0 = 0);
@@ -426,14 +455,17 @@ fn late(deadline: Ticks) -> u64 {
     assert!(now >= deadline, "too early");
     now.0 - deadline.0
 }
-/// Gives the first thread its turn at some time.
+/// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
+    gives_turn: bool,
 }
 impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
-    fn granted(_: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
-        turn().with(at, |turn, _| turn.0 = FIRST)
+    fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+        if bell.gives_turn {
+            turn().with(at, |turn, _| turn.0 = FIRST)
+        }
     }
 }
 impl Pooled for Bell {

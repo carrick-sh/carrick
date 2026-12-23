@@ -52,6 +52,11 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
     println!("at most {} us late", end.out[1]);
 }
 #[test]
+fn an_earlier_time_moves_the_alarm() {
+    let end = passes("an_earlier_time_moves_the_alarm", 200);
+    println!("{} of 200 times", end.out[1]);
+}
+#[test]
 fn two_programs_pass_a_token() {
     passes("two_programs_pass_a_token", 1_000_000);
 }

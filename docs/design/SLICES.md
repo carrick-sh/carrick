@@ -442,8 +442,9 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `nothing_is_left_after_a_program`: frames, objects and stacks, by their counts. Every row ends with that | `StackNotGivenBack` |
 | `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
 | `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
+| `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later | `KeepsTheLaterAlarm` |
 
-*Hosted:* the run queue by itself. *Planted:* `SleepsBesideAThread`. *It checks itself:* a thread is on the run queue once, and has been saved.
+*Hosted:* the run queue by itself. *Planted:* `SleepsBesideAThread`. *It checks itself:* a thread parks only once its CPU is off its stack. It is on the run queue once, and has been saved.
 
 ### T4b User mode, and the toy (C)
 
