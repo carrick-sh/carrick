@@ -11,11 +11,10 @@ use carrick_ladder::{
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
+    Atomics, BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
 };
 use std::{
     hint::spin_loop,
-    slice,
     sync::{
         OnceLock,
         atomic::{
@@ -56,7 +55,7 @@ impl Row<'_, '_, '_> {
             payload: Bytes::new(self.at, &[number]).expect("room"),
             stdio: [None, None, None],
         };
-        self.kernel.launch(self.at, what).ok().expect("a program")
+        self.kernel.launch(self.at, what).expect("a program")
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -117,16 +116,16 @@ fn quiet(_: &mut AllIdle<'_, Machine>) {
     }
 }
 static RECORD: OnceLock<&'static BootRecord> = OnceLock::new();
-/// One of each for every CPU, and `at` is where the loader put them.
-fn each_cpus<T>(at: impl Fn(&BootRecord) -> u64) -> &'static [T] {
+/// One for each CPU, and `at` is where the loader put the first.
+fn each_cpus<T: Atomics + 'static>(at: fn(&BootRecord) -> u64) -> impl Iterator<Item = &'static T> {
     let record = RECORD.get().expect("the machine has started");
     let all = FakeCpu::window(Frame(at(record) / PAGE as u64)).cast::<T>();
     // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
-    unsafe { slice::from_raw_parts(all.as_ptr(), record.cpus as usize) }
+    (0..record.cpus as usize).map(move |cpu| unsafe { all.add(cpu).as_ref() })
 }
 /// Over all CPUs.
 fn total(what: Count) -> u64 {
-    let rings = each_cpus::<TraceRing>(|record| record.trace).iter();
+    let rings = each_cpus::<TraceRing>(|record| record.trace);
     rings
         .map(|ring| ring.counts[what as usize].load(Relaxed))
         .sum()
@@ -246,7 +245,7 @@ fn a_thread_is_whole_on_the_next_cpu() {
             for turn in 0..TURNS {
                 let mine = [turn, usize::from(who)];
                 let got = token().wait(&mut cx.at, &cx.me, who, Until::default());
-                got.ok().expect("nobody kills it");
+                got.expect("nobody kills it");
                 assert_eq!(mine, [turn, usize::from(who)], "a thread isn't whole");
                 BEEN_ON[usize::from(who)].fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
             }
