@@ -110,15 +110,18 @@ fn dumps() -> Vec<u8> {
     page.resize(PAGE, 0);
     page
 }
-/// The program that [`dumps`], where its headers are in memory as `more` says.
-fn dumper(more: &[Segment]) -> Vec<u8> {
+/// The program that [`dumps`]. Its headers begin in page `first` of the file, 0 or 2, and `more` says where
+/// they are in memory.
+fn dumper(first: u64, more: &[Segment]) -> Vec<u8> {
     let own = [
         load(RX, P, AT + P, P, P),
         load(SegmentFlags(6), 0, NOTE, 0, P),
     ];
     let segments = [&own, more].concat();
-    // The table is there a second time, on the last page.
-    let mut file = file(&header(AT + P, segments.len()), &segments, &dumps());
+    let mut header = header(AT + P, segments.len());
+    header.segments.0 += first * P;
+    let mut file = file(&header, &segments, &dumps());
+    // The table is on both pages.
     file.extend_from_within(..PAGE);
     file
 }
@@ -129,7 +132,7 @@ fn a_program_can_read_its_first_stack() {
     let texts: Vec<CString> = (0..40)
         .map(|n| CString::new(vec![b'a' + n as u8 % 26; n * n % 37]).unwrap())
         .collect();
-    let file = dumper(&[load(SegmentFlags::READ, 0, AT, P, P)]);
+    let file = dumper(0, &[load(SegmentFlags::READ, 0, AT, P, P)]);
     for args in 0..20 {
         for env in 0..20 {
             let args: Vec<&CStr> = texts[..args].iter().map(|t| &**t).collect();
@@ -213,23 +216,21 @@ mod linux {
     /// Programs whose headers are in memory once, twice, in part or not at all.
     fn dumpers() -> Vec<(&'static str, Vec<u8>)> {
         let headers = |offset, at, len| load(SegmentFlags::READ, offset, at, len, P);
-        let early = headers(0, AT, P);
+        let (early, late) = (headers(0, AT, P), headers(2 * P, AT, P));
+        let low = headers(0, AT - 4 * P, P);
         vec![
-            ("in one part", dumper(&[early])),
-            ("nowhere", dumper(&[])),
+            ("in one part", dumper(0, &[early])),
+            ("nowhere", dumper(0, &[])),
+            ("in two parts, the lower one last", dumper(0, &[early, low])),
+            ("the first of them only", dumper(0, &[headers(0, AT, 0x60)])),
             (
-                "in two parts, the lower one last",
-                dumper(&[early, headers(0, AT - 4 * P, P)]),
+                "where the file has none",
+                dumper(0, &[headers(0, AT, 0x40)]),
             ),
-            ("the first of them only", dumper(&[headers(0, AT, 0x60)])),
-            ("where the file has none", dumper(&[headers(0, AT, 0x40)])),
-            (
-                "only in a second copy, which the file doesn't name",
-                dumper(&[headers(2 * P, AT, P)]),
-            ),
+            ("further back in the file", dumper(2, &[late])),
+            ("in a copy that nobody named", dumper(0, &[late])),
         ]
     }
-
     /// What Linux says and we don't: see [`FirstStack`].
     const LEFT_OUT: [(u64, &str); 9] = [
         (16, "AT_HWCAP"),

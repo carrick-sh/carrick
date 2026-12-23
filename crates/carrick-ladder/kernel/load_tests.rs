@@ -24,9 +24,25 @@ const X86_RUNS: bool = cfg!(target_arch = "x86_64");
 const HELLO: &[u8] = if X86_RUNS { X86 } else { ARM };
 const FOR_THE_OTHER_CPU: &[u8] = if X86_RUNS { ARM } else { X86 };
 
+/// More than crosses the kernel's stack at once, and no two pieces of it are the same.
+const LONG: &CStr = {
+    const BYTES: [u8; 1200] = {
+        let mut bytes = [0; 1200];
+        let mut n = 0;
+        while n < bytes.len() - 1 {
+            bytes[n] = b'0' + (n * n % 71) as u8;
+            n += 1;
+        }
+        bytes
+    };
+    match CStr::from_bytes_with_nul(&BYTES) {
+        Ok(text) => text,
+        Err(_) => panic!("its only zero is the last byte"),
+    }
+};
 const RANDOM: [u8; 16] = *b"sixteen of these";
 /// Room for a payload with one of the programs here. It lies on the kernel's stack.
-const SMALL: usize = 2048;
+const SMALL: usize = 4096;
 
 /// Starts a program in a space of its own.
 fn start(
@@ -158,7 +174,7 @@ pub fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
     let hello = Program::parse(HELLO, Regs::MACHINE).ok().expect("it runs");
     let inside = |at: UserVa| !at.get().is_multiple_of(PAGE as u64);
     assert!(hello.parts().any(|part| inside(part.at)));
-    let texts = [c"hello", c"", c"an argument", c"A=1", c"PATH=/usr/bin:/bin"];
+    let texts = [c"hello", c"", LONG, c"A=1", c"PATH=/usr/bin:/bin"];
     for _ in 0..cx.rounds() {
         let (args, env) = (cx.below(texts.len()), cx.below(texts.len()));
         let (space, start) = start(cx, &texts[..args], &texts[env..], HELLO);
