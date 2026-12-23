@@ -23,7 +23,8 @@ use carrick_sync::{
     Observer, Platform, State, Ticks, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
-    BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
+    BootRecord, Count, Cursor, ElfNote, End, Event, How, PersonalityName, StartError, TraceRing,
+    bytes_of,
 };
 use core::{
     hint::{black_box, spin_loop},
@@ -126,6 +127,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     PASSES_COUNT.store(counts, Relaxed);
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
+    row.each_cpu_wrote_that_down();
     match test {
         "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
         "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
@@ -178,13 +180,14 @@ fn left(made: Count, gone: Count) -> u64 {
 }
 /// Over all CPUs.
 fn total(what: Count) -> u64 {
-    let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
-    let one = |cpu| {
-        // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
-        let ring = unsafe { rings.add(cpu as usize).as_ref() };
-        ring.counts[what as usize].load(Relaxed)
-    };
+    let one = |cpu| trace_of(cpu).counts[what as usize].load(Relaxed);
     (0..record().cpus).map(one).sum()
+}
+fn trace_of(cpu: u32) -> &'static TraceRing {
+    assert!(cpu < record().cpus);
+    let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
+    // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
+    unsafe { rings.add(cpu as usize).as_ref() }
 }
 
 struct Row<'a, 'b, 'c> {
@@ -239,6 +242,28 @@ impl Row<'_, '_, '_> {
     fn each_cpu_runs_one(&mut self) {
         assert_eq!(record().cpus, 2, "these rows are for two CPUs");
         self.together([Does::Meet, Does::Meet])
+    }
+    /// Each of the two CPUs has a program's thread in its own trace. Nobody has written much there yet.
+    fn each_cpu_wrote_that_down(&self) {
+        /// They have the first numbers after the first thread's.
+        const PROGRAMS: [u64; 2] = [2, 3];
+        let ran = [0, 1].map(|cpu| {
+            let ring = trace_of(cpu);
+            let written = ring.next.load(Acquire) as usize;
+            assert!(written <= ring.entries.len(), "it began again");
+            PROGRAMS.map(|program| {
+                let mut all = ring.entries[..written].iter();
+                all.any(|entry| {
+                    let [event, thread] = [&entry.event, &entry.thread].map(|n| n.load(Relaxed));
+                    let to = entry.a.load(Relaxed);
+                    (event, thread, to) == (Event::Switch as u32, program as u32, program)
+                })
+            })
+        });
+        assert!(
+            ran.iter().all(|its| its.contains(&true)),
+            "it ran a program, and its trace has nothing of that: {ran:?}"
+        );
     }
 
     fn two_threads_pass_a_token(&mut self) {
