@@ -330,7 +330,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 *Files:* `carrick-guest-linux/src/family.rs`, which knows nothing of registers, files or a program's memory, so that the model `families` can run that very file. `process.rs` beside it has the calls. `carrick-ladder/tests/{children,fake_linux,linux}.rs`.
 
-*It has* `clone(SIGCHLD)`, with a stack of its own or without, and `fork`, `wait4` for one child or any, `exit`, `getpid`, `getppid`, `gettid`, `set_tid_address`. *Later, in 2.6:* orphans, groups, `waitid`, every option.
+*It has* `clone(SIGCHLD)`, with a stack of its own or without, and `fork`, `wait4` for one child or any, `exit`, `getpid`, `getppid`, `gettid`, `set_tid_address`. *Later, in 2.6:* groups, `waitid`, every option.
 
 ```rust
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
@@ -351,12 +351,12 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 - **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
 - **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
 - **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
-- **Orphans go to process 1 already,** at most 16 in one hold, and without memory. 2.6 has the tests for it.
+- **Orphans go to process 1 already,** at most 16 in one hold, and without memory. `subshell` shows it, 1,000 times.
 - **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 
-*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. *On the fake CPU:* `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory, and then the child is killed. *Planted:* `StatusBeforeTheFiles` (needs 2.3's descriptors, so it isn't there yet), `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NoMemoryIsABadPlace`.
+*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. `a_process_knows_who_it_is`. `programs_that_only_need_children`: `forks`, `kills-fault` and `subshell`. *On the fake CPU:* `a_child_has_its_parents_features`, and `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory, and then the child is killed. *Planted:* `StatusBeforeTheFiles` (needs 2.3's descriptors, so it isn't there yet), `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NobodyHasAParent`, `OrphansAreNobodys`, `AChildGetsEverything`, `NoMemoryIsABadPlace`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 

@@ -57,6 +57,9 @@ carrick_wire::mistakes! {
     /// A fork gives its child every feature, also those that the parent hasn't got.
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];
+    /// A parent ends before its child, and nobody ever waits for that one. Process 1 should.
+    OrphansAreNobodys => ["carrick-ladder programs_that_only_need_children"
+        says "subshell: not as on Linux"];
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
         says "what two processes hear"];

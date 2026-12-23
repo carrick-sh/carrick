@@ -137,3 +137,16 @@ fn the_first_child() {
         }
     })
 }
+/// Whole programs that need nothing but children. `forks` has one after the other, `kills-fault` is a first process that ends
+/// with a fault, and in `subshell` a child ends while its own child still forks, 1,000 times. That one goes to process 1, which
+/// waits for all of them.
+#[test]
+fn programs_that_only_need_children() {
+    alone(|| {
+        for name in ["forks", "kills-fault", "subshell"] {
+            for cpus in [1, 2] {
+                as_on_linux(cpus, case(name));
+            }
+        }
+    })
+}

@@ -128,7 +128,8 @@ impl<S: Sys> Known<S> {
     /// Some of a dying parent's children go to the first process, dead or alive. If that has gone too, nobody will ever wait
     /// for them. Says whether there may be more.
     fn adopts_from(&mut self, at: &mut At<'_, FamilyL>, parent: &Member<S>) -> bool {
-        let first = (parent.pid != Pid::FIRST).then_some(Pid::FIRST);
+        let is_first = parent.pid == Pid::FIRST || wrong!(OrphansAreNobodys);
+        let first = (!is_first).then_some(Pid::FIRST);
         let first = first.and_then(|first| self.living(first).cloned());
         for _ in 0..AT_ONCE {
             let Some((pid, place, child)) = parent.children.with(at, |all, _| all.loses_one())
