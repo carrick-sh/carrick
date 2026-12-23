@@ -44,6 +44,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_container_ends_with_its_first_process"),
     in_all("a_fork_without_memory_leaves_nothing"),
     in_all("a_container_ends_as_a_process_forks"),
+    in_all("measure_a_fork"),
     fatal("a_time_on_another_cpus_clock"),
     fatal("the_idle_check_names_a_lost_wake"),
     fatal("the_idle_check_counts_every_object"),

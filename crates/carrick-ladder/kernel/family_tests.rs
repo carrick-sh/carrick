@@ -23,6 +23,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "a_fork_without_memory_leaves_nothing" => a_fork_without_memory_leaves_nothing(row),
         "a_container_ends_with_its_first_process" => a_container_ends_with_its_first_process(row),
         "a_container_ends_as_a_process_forks" => a_container_ends_as_a_process_forks(row),
+        "measure_a_fork" => measure_a_fork(row),
         _ => return false,
     }
     true
@@ -180,6 +181,21 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
     }
 }
 
+/// Not a test. A program forks a child that leaves at its first call, and waits for that, a thousand times.
+fn measure_a_fork(row: &mut Row<'_, '_, '_>) {
+    // With an even number of rounds the last one has a CPU to wake, and with an odd one it has none.
+    for n in 0..rounds() {
+        let alone = n % 2 == 0;
+        let keeper = alone.then(|| keep_the_other_cpu(row));
+        let parent = launch(row, Kins::Measures);
+        assert_eq!(empty(row, &parent), WELL);
+        if let Some(keeper) = keeper {
+            let_go(row, &keeper)
+        }
+        round_done()
+    }
+}
+
 /// The turn of a first process that leaves its crowd.
 const LEAVERS: u32 = 4;
 /// How many children have gone that were never to run.
@@ -219,6 +235,7 @@ enum Kins {
     /// Has 40 children that sleep, and one that forks for ever.
     Crowd,
     ForksForEver,
+    Measures,
     /// These are children, and do it at their first call.
     Sleeps,
     Leaves,
@@ -242,6 +259,7 @@ impl Kins {
             Kins::HasNoMemory,
             Kins::LeavesAChild,
             Kins::Crowd,
+            Kins::Measures,
         ];
         let mut payload = Cursor::new(payload);
         let (what, how) = (payload.take::<u32>(), payload.take::<u32>());
@@ -356,7 +374,8 @@ impl Personality<Machine> for Kin {
             | Kins::GivesUp
             | Kins::HasNoMemory
             | Kins::LeavesAChild
-            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
+            | Kins::Crowd
+            | Kins::Measures => return load_code(cx, toy!("toy_keeps")),
             Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
                 unreachable!("they are children, and nobody launches one")
             }
@@ -579,6 +598,34 @@ impl KinThread {
         told.expect("nobody kills it");
         cx.end_process(WELL)
     }
+    /// The best and the median round go into `out[4]` and `out[5]`, in ticks of the counter, and how long the fork alone
+    /// took in the median into `out[6]`.
+    fn measures(&self, cx: &mut Cx<'_, Machine>) {
+        const N: usize = 1000;
+        static ALL: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
+        static OWN: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
+        for (all, own) in ALL.iter().zip(&OWN) {
+            let start = Cpu::now().0;
+            let child = self.fork(cx, Kins::Leaves, |_| {});
+            let child = self.commit(cx, child).expect("nobody kills it");
+            own.store((Cpu::now().0 - start) as u32, Relaxed);
+            let end = child.closed(&mut cx.at, &cx.me, Until::default());
+            assert_eq!(end.ok(), Some(WELL));
+            all.store((Cpu::now().0 - start) as u32, Relaxed);
+        }
+        let nth = |of: &[AtomicU32; N], n: usize| {
+            let smaller = |x: u32| of.iter().filter(|y| y.load(Relaxed) < x).count();
+            let not_above = |x: u32| of.iter().filter(|y| y.load(Relaxed) <= x).count();
+            let mut all = of.iter().map(|x| x.load(Relaxed));
+            let found = all.find(|x| smaller(*x) <= n && n < not_above(*x));
+            found.expect("one of them is")
+        };
+        shared().out[4].store(nth(&ALL, 0).into(), Relaxed);
+        shared().out[5].store(nth(&ALL, N / 2).into(), Relaxed);
+        shared().out[6].store(nth(&OWN, N / 2).into(), Relaxed);
+        shared().out[7].store(record().counter_hz, Relaxed);
+        cx.end_process(WELL)
+    }
     fn forks_for_ever(&self, cx: &mut Cx<'_, Machine>) {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         let too_late = too_late();
@@ -625,6 +672,7 @@ impl ThreadRole<Machine> for KinThread {
                 }
                 Kins::Crowd => self.has_a_crowd(cx),
                 Kins::ForksForEver => self.forks_for_ever(cx),
+                Kins::Measures => self.measures(cx),
                 Kins::Sleeps => self.sleeps(cx),
                 Kins::Leaves => cx.end_process(WELL),
                 Kins::IsKilled => panic!("a killed child runs its program"),

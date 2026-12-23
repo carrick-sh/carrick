@@ -150,6 +150,26 @@ fn a_fork_without_memory_leaves_nothing() {
 fn a_container_ends_with_its_first_process() {
     passes("a_container_ends_with_its_first_process", 200);
 }
+/// Prints, and tests nothing.
+#[test]
+fn measure_a_fork() {
+    // As it ships, without its checks of itself.
+    let shipped = TestKernel {
+        file: carrick_bare::build_kernel_as("release", "carrick-ladder", "rows"),
+        tests: ROWS,
+    };
+    for (rounds, what) in [(1, "on one CPU"), (2, "with another CPU to wake")] {
+        let end = machine::passes(&shipped, "measure_a_fork", rounds);
+        let [.., best, median, fork, hz] = end.out;
+        let ns = |ticks: u64| ticks as f64 * 1e9 / hz as f64;
+        println!(
+            "MEASURED {what}: fork, exit and wait: best {:.0} ns, median {:.0} ns, of which the fork {:.0} ns",
+            ns(best),
+            ns(median),
+            ns(fork)
+        );
+    }
+}
 #[test]
 fn a_container_ends_as_a_process_forks() {
     passes("a_container_ends_as_a_process_forks", 200);
