@@ -17,7 +17,6 @@ pub mod one_each;
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
-#[cfg(not(target_os = "none"))]
 pub mod toy;
 
 /// The least that a pool can hold, for tests.

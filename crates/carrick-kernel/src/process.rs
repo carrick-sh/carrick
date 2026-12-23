@@ -1,14 +1,15 @@
 //! Processes: who is in one, and how it ends (LEAVE).
-use crate::{ActiveSpace, Kernel, Launch, ProcessRole, ThisCpu, Thread, ThreadId};
+use crate::{
+    ActiveSpace, Begin, Kernel, Launch, ProcessRole, Program, Roles, ThisCpu, ThreadId, drain_here,
+};
 use carrick_mem::{Pooled, Ref, Space, Sys};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, Locked, MembersL, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, StartError};
-use core::marker::PhantomData;
+use carrick_wire::{End, How, StartError, check, must, stop, wrong};
 
 pub struct Process<S: Sys> {
-    members: Gate<Members<S>, MembersL, S>,
+    members: Gate<Members, MembersL, S>,
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
 }
@@ -23,17 +24,64 @@ pub enum Phase {
 
 impl<S: Sys> Pooled for Process<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        todo!()
+        // It may never have had a thread, for lack of memory.
+        let left = self.members.with(at, |members, _| match members.phase {
+            Phase::Closed(_) => true,
+            Phase::Open => members.load.is_none(),
+            Phase::Narrowing(_) | Phase::Ending(_) => false,
+        });
+        check(left, "LEAVE: a process went before its last thread");
     }
 }
 impl<S: Sys> Process<S> {
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How) {
-        self.members.with(at, |members, at| todo!())
+        self.members.with(at, |_, _| todo!("1.2b: kills"))
+    }
+    /// Its first thread says how the load went. A program that never ran has ended all the same.
+    pub(crate) fn has_loaded(&self, at: &mut At<'_, Top>, how: Result<(), StartError>) {
+        self.members.with(at, |members, _| {
+            members.load = Some(how);
+            if let Err(why) = how
+                && !wrong!(FailedLoadStaysOpen)
+            {
+                members.end(never_ran(why))
+            }
+        })
+    }
+    /// Its own program says so, or has made a mistake. The first one wins.
+    pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
+        self.members.with(at, |members, _| members.end(end))
+    }
+    pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
+        let space = self.space.with(at, |space, _| space.0.clone());
+        must(space, "a process whose thread runs has a space")
+    }
+    /// The last thread has let go of its space, and touches nothing of the process after this.
+    pub(crate) fn last_out(&self, mut at: At<'_, Top>) {
+        let end = self.members.with(&mut at, |members, _| members.ending());
+        drop(self.space.with(&mut at, |space, _| space.0.take()));
+        let mut last = LastOut { at, process: self };
+        self.role.ending(&mut last, end);
+        let LastOut { mut at, .. } = last;
+        drain_here::<S>(&mut at.lend());
+        self.members.with(&mut at, |members, _| members.close());
+    }
+    /// Waits until the program has loaded, or never will.
+    pub fn loaded(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Result<(), StartError>, Ended> {
+        match self.members.wait(at, me, Want::Loaded, until)? {
+            Got::Loaded(how) => Ok(how),
+            Got::Sole(_) | Got::Closed(_) => stop(ANOTHER),
+        }
     }
     /// Ends every other thread, and returns once they have gone. Fails if the process is ending.
     pub fn narrow(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Sole, Ended> {
-        todo!()
+        todo!("slice 3: exec")
     }
     /// The process's space, this CPU's and this thread's own change together. The token can't sleep,
     /// so nothing sees one without the others. `s` must come from this process's own `narrow`.
@@ -45,10 +93,10 @@ impl<S: Sys> Process<S> {
         mine: &mut ActiveSpace<S>,
         new: Ref<Space<S>>,
     ) -> OldSpace<S> {
-        todo!()
+        todo!("slice 3: exec")
     }
     pub fn reopen(&self, s: Sole, at: &mut At<'_, Top>) {
-        todo!()
+        todo!("slice 3: exec")
     }
     /// Waits until the last thread has left.
     pub fn closed(
@@ -57,8 +105,20 @@ impl<S: Sys> Process<S> {
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<End, Ended> {
-        todo!()
+        match self.members.wait(at, me, Want::Closed, until)? {
+            Got::Closed(end) => Ok(end),
+            Got::Sole(_) | Got::Loaded(_) => stop(ANOTHER),
+        }
     }
+}
+const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
+/// How a process ended that never became its program. Whoever wants to know why asks [`Process::loaded`].
+fn never_ran(why: StartError) -> End {
+    let how = match why {
+        StartError::NoMemory => How::OutOfMemory,
+        StartError::NoPersonality | StartError::BadProgram | StartError::Killed => How::Killed,
+    };
+    End { how, code: 0 }
 }
 
 impl<S: Sys> Kernel<S> {
@@ -69,33 +129,82 @@ impl<S: Sys> Kernel<S> {
         at: &mut At<'_, Top>,
         what: Launch<S>,
     ) -> Result<Ref<Process<S>>, StartError> {
-        todo!()
+        let kind = self.kinds.find(what.personality);
+        let kind = kind.ok_or(StartError::NoPersonality)?;
+        let Roles { process, thread } = kind.admit(at, &what)?;
+        let process = Process {
+            members: Gate::new(Members {
+                phase: Phase::Open,
+                load: None,
+            }),
+            space: Locked::new(CurrentSpace(Some(Space::new(at)?))),
+            role: process,
+        };
+        let process = Ref::new(at, &self.processes, process)?;
+        let program = Program {
+            process: process.clone(),
+            role: thread,
+        };
+        self.start(at, Some(program), Begin::Load(kind, what))?;
+        Ok(process)
     }
 }
 
-/// The only record of who is in a process. A thread is on it until its very last act.
-struct Members<S: Sys> {
+/// How far a process has come. Until slice 3 it has one thread, which is in it until its very last act.
+struct Members {
     phase: Phase,
-    threads: PhantomData<Ref<Thread<S>>>,
+    /// How the load went, once it's over.
+    load: Option<Result<(), StartError>>,
+}
+impl Members {
+    /// The first one wins.
+    fn end(&mut self, end: End) {
+        if self.phase == Phase::Open {
+            self.phase = Phase::Ending(end)
+        }
+    }
+    /// For its last thread.
+    fn ending(&self) -> End {
+        match self.phase {
+            Phase::Ending(end) => end,
+            Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => {
+                stop("LEAVE: the last thread left a process that hadn't ended")
+            }
+        }
+    }
+    fn close(&mut self) {
+        self.phase = Phase::Closed(self.ending())
+    }
 }
 #[derive(Clone, Copy, Debug)]
 enum Want {
+    Loaded,
     Sole(ThreadId),
     Closed,
 }
 enum Got {
+    Loaded(Result<(), StartError>),
     Sole(Sole),
     Closed(End),
 }
-impl<S: Sys> State for Members<S> {
+impl State for Members {
     type Want = Want;
     type Got = Got;
     const NAME: &'static str = "the members of a process";
     fn ready(&self, want: &Want) -> bool {
-        todo!()
+        match want {
+            Want::Loaded => self.load.is_some(),
+            Want::Sole(_) => todo!("slice 3: exec"),
+            Want::Closed => matches!(self.phase, Phase::Closed(_)),
+        }
     }
     fn take(&mut self, want: &Want) -> Got {
-        todo!()
+        match (want, self.load, self.phase) {
+            (Want::Loaded, Some(how), _) => Got::Loaded(how),
+            (Want::Closed, _, Phase::Closed(end)) => Got::Closed(end),
+            (Want::Sole(_), ..) => todo!("slice 3: exec"),
+            (Want::Loaded | Want::Closed, ..) => stop("`ready` said so"),
+        }
     }
 }
 
@@ -132,7 +241,7 @@ pub struct Loan<S: Sys> {
 impl<S: Sys> Loan<S> {
     /// The parent goes on.
     pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        self.lender.members.with(at, |members, at| todo!())
+        self.lender.members.with(at, |_, _| todo!("slice 4: vfork"))
     }
 }
 

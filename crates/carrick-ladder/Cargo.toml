@@ -19,9 +19,15 @@ name = "memory"
 path = "kernel/memory.rs"
 test = false
 
+[[bin]]
+name = "rows"
+path = "kernel/rows.rs"
+test = false
+
 [dependencies]
 carrick-arch.workspace = true
 carrick-bare.workspace = true
+carrick-kernel.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
@@ -30,7 +36,6 @@ carrick-wire.workspace = true
 # Of both, for their lists of mistakes.
 carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
-carrick-kernel.workspace = true
 carrick.workspace = true
 carrick-machine.workspace = true
 libc = "0.2"

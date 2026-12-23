@@ -1,11 +1,32 @@
-//! Notes what each CPU did last, for whoever reads the wreckage.
+//! Notes what each CPU did last, for whoever reads the wreckage, and how often.
+#![deny(clippy::todo)]
+use crate::ThisCpu;
 use carrick_arch::Arch;
 use carrick_mem::Sys;
-use carrick_wire::Event;
+use carrick_wire::{Count, Event, TraceRing, index, low_half, must};
+use core::sync::atomic::Ordering::{Relaxed, Release};
 
-/// Into this CPU's [`TraceRing`](carrick_wire::TraceRing). Takes no lock, and makes no exit. An
-/// interrupt handler mustn't call it.
+/// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
+/// it.
 pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) {
-    let time = S::A::now();
-    todo!()
+    let cpu = ThisCpu::<S>::mine();
+    let ring = ring(cpu);
+    let n = ring.next.load(Relaxed);
+    let place = ring.entries.get(index(n) % ring.entries.len());
+    let entry = must(place, "the trace has no such place");
+    entry.time.store(S::A::now().0, Relaxed);
+    entry.event.store(event as u32, Relaxed);
+    entry.thread.store(low_half(cpu.thread.get()), Relaxed);
+    entry.a.store(a, Relaxed);
+    entry.b.store(b, Relaxed);
+    ring.next.store(n + 1, Release);
+}
+/// One more. If the thread moves meanwhile, it counts for the other CPU, and every sum is still right.
+pub(crate) fn count<S: Sys>(what: Count) {
+    let counts = &ring(ThisCpu::<S>::mine()).counts;
+    must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
+}
+fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
+    // SAFETY: the loader made one for each CPU, one after the other, and all their uses are atomic.
+    unsafe { cpu.ground.rings.add(cpu.id().0 as usize).as_ref() }
 }

@@ -1,0 +1,43 @@
+//! What can go wrong in this crate, and who notices.
+carrick_wire::mistakes! {
+    /// A thread is ready and a CPU sleeps, and nobody tells it. Only the runner can notice, by its limit.
+    QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token" says "on 2 CPUs: stuck: "];
+    /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
+    SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
+        says "a CPU sleeps beside a thread"];
+    /// A thread says that it sleeps while it still stands on its stack, and is held up there. Another CPU may
+    /// run it then.
+    ParksOnItsOwnStack => ["carrick-ladder two_threads_pass_a_token"
+        says "a thread was queued before it was saved"];
+    /// A thread that ends keeps its stack.
+    StackNotGivenBack => ["carrick-ladder nothing_is_left_after_a_program"
+        says "kernel stacks never came back"];
+    /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
+    IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
+        says "every thread sleeps, and the row isn't over"];
+    /// The clock has let an object go, and the CPU sleeps before it has told it.
+    IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
+        says "every thread sleeps, and the row isn't over"];
+    /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
+    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    /// A CPU takes a thread, and keeps the space of the one before it.
+    SpaceNotSwitched => ["carrick-ladder two_programs_pass_a_token"
+        says "a CPU runs a program, and has another space than the program's"];
+    /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
+    /// have left there.
+    ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
+        says "left: End { how: Exited, code: 2 }"];
+    /// A new program can read what the last one on its CPU has computed.
+    NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
+        says "left: End { how: Exited, code: 3 }"];
+    /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
+    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program" says "on 2 CPUs: stuck: "];
+    /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
+    ProgramHidesTheClock => ["carrick-ladder a_deadline_passes_while_a_program_runs"
+        says "on 2 CPUs: stuck: "];
+    /// The crash record doesn't say which thread ran.
+    PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
+    /// A load fails, and its process doesn't end.
+    FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
+        says "LEAVE: the last thread left a process that hadn't ended"];
+}

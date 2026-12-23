@@ -92,6 +92,22 @@ pub const TOY: &[Spec] = &[
         name: "toy_token",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_keeps",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_lost",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_undefined",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_calls",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// Every committed program (`LINUX` followed by `TOY`).
