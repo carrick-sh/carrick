@@ -769,6 +769,9 @@ fn shared_cpuid_authority_drives_softcpu_cpuid_and_osxsave() {
 
 struct CustomCpuidView;
 impl CpuidAuthority for CustomCpuidView {
+    fn mirrors_osxsave(&self) -> bool {
+        false
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
         regs(
             0xaa00_0000 | leaf,

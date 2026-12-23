@@ -919,6 +919,12 @@ fn hlt_deadline_wait_uses_clock_domain_after_guest_tsc_write() {
     #[derive(Debug)]
     struct RecordingClock(std::sync::Mutex<Option<u64>>);
     impl carrick_soft_x86::TscClock for RecordingClock {
+        fn account_block(&self) {}
+        fn account_blocks(&self, _: u64) {}
+        fn peek_tsc(&self, _: u64, _: u64) -> Option<u64> {
+            None
+        }
+        fn register_node(&self, _: std::sync::Weak<carrick_soft_x86::ApicNode>) {}
         fn now_tsc(&self, _hz: u64) -> u64 {
             1_000
         }
@@ -1354,6 +1360,12 @@ impl CountingTscClock {
 }
 
 impl carrick_soft_x86::TscClock for CountingTscClock {
+    fn account_block(&self) {}
+    fn account_blocks(&self, _: u64) {}
+    fn peek_tsc(&self, _: u64, _: u64) -> Option<u64> {
+        None
+    }
+    fn register_node(&self, _: std::sync::Weak<carrick_soft_x86::ApicNode>) {}
     fn now_tsc(&self, _tsc_hz: u64) -> u64 {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3052,6 +3064,15 @@ impl BlockStepClock {
 }
 
 impl carrick_soft_x86::TscClock for BlockStepClock {
+    fn account_blocks(&self, blocks: u64) {
+        for _ in 0..blocks {
+            self.account_block();
+        }
+    }
+    fn peek_tsc(&self, _: u64, _: u64) -> Option<u64> {
+        None
+    }
+    fn register_node(&self, _: std::sync::Weak<carrick_soft_x86::ApicNode>) {}
     fn now_tsc(&self, _tsc_hz: u64) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -6774,16 +6795,15 @@ fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
 struct PcidCpuid(GuestCpuidView);
 
 impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+    fn mirrors_osxsave(&self) -> bool {
+        false
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         let mut out = self.0.cpuid(leaf, subleaf);
         if leaf == 1 {
             out.ecx |= 1 << 17;
         }
         out
-    }
-
-    fn max_phy_addr(&self) -> u8 {
-        self.0.max_phy_addr()
     }
 }
 
@@ -7147,21 +7167,15 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
 
     struct PcidCpuid(GuestCpuidView);
     impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17;
             }
             out
-        }
-        fn max_phy_addr(&self) -> u8 {
-            self.0.max_phy_addr()
-        }
-        fn tsc_hz(&self) -> u64 {
-            self.0.tsc_hz()
-        }
-        fn apic_id(&self) -> u8 {
-            self.0.apic_id()
         }
     }
 
@@ -7428,21 +7442,15 @@ fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() 
 
     struct PcidCpuid(GuestCpuidView);
     impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17;
             }
             out
-        }
-        fn max_phy_addr(&self) -> u8 {
-            self.0.max_phy_addr()
-        }
-        fn tsc_hz(&self) -> u64 {
-            self.0.tsc_hz()
-        }
-        fn apic_id(&self) -> u8 {
-            self.0.apic_id()
         }
     }
 
@@ -8014,21 +8022,15 @@ fn cr3_load_with_pcide0_pge1_flushes_non_global_while_preserving_global() {
 fn pcid_6bit_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing() {
     struct PcidCpuid(GuestCpuidView);
     impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17; // PCID
             }
             out
-        }
-        fn max_phy_addr(&self) -> u8 {
-            self.0.max_phy_addr()
-        }
-        fn tsc_hz(&self) -> u64 {
-            self.0.tsc_hz()
-        }
-        fn apic_id(&self) -> u8 {
-            self.0.apic_id()
         }
     }
 

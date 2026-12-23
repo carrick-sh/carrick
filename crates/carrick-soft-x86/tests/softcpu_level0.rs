@@ -375,6 +375,9 @@ fn retired_fixtures_run_over_soft_memory() {
 // witness admission/cache invalidation, never install another production profile.
 struct RevokedFeatures;
 impl carrick_soft_x86::CpuidAuthority for RevokedFeatures {
+    fn mirrors_osxsave(&self) -> bool {
+        false
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         let mut r = carrick_soft_x86::GuestCpuidView::default().cpuid(leaf, subleaf);
         match (leaf, subleaf) {
@@ -2996,6 +2999,9 @@ fn avx_each_register_encoding_matches_independent_xsave_native_oracle() {
 // synthetic test extension, deliberately absent from the shared pinned view.
 struct AvxTestView;
 impl carrick_soft_x86::CpuidAuthority for AvxTestView {
+    fn mirrors_osxsave(&self) -> bool {
+        false
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         if (leaf, subleaf) == (0xd, 1) {
             return regs(3, 832, 0, 0);
@@ -3883,6 +3889,9 @@ fn legacy_probe_tzcnt_bmi1_follows_guest_cpuid() {
     use carrick_soft_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
     struct Bmi1;
     impl CpuidAuthority for Bmi1 {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
             let mut result = GuestCpuidView::default().cpuid(leaf, subleaf);
             if (leaf, subleaf) == (7, 0) {
@@ -4241,6 +4250,9 @@ fn legacy_scalar_counts_obey_sized_results_and_feature_switches() {
     use carrick_soft_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
     struct Counts;
     impl CpuidAuthority for Counts {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
             let mut r = GuestCpuidView::default().cpuid(leaf, subleaf);
             if leaf == 1 {
@@ -4943,6 +4955,9 @@ struct X87Features {
     sse3: bool,
 }
 impl carrick_soft_x86::CpuidAuthority for X87Features {
+    fn mirrors_osxsave(&self) -> bool {
+        false
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         use carrick_soft_x86::GuestCpuidView;
         let mut r = GuestCpuidView::default().cpuid(leaf, subleaf);
@@ -5337,6 +5352,9 @@ fn advertised_bit_allowlist_executes_through_step_block() {
                 // host CPUID or silently dropping any advertised feature.
                 struct Snapshot(Vec<(u32, u32, carrick_soft_x86::CpuidRegs)>);
                 impl CpuidAuthority for Snapshot {
+                    fn mirrors_osxsave(&self) -> bool {
+                        false
+                    }
                     fn cpuid(&self, l: u32, s: u32) -> carrick_soft_x86::CpuidRegs {
                         self.0
                             .iter()

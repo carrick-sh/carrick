@@ -159,7 +159,7 @@ pub trait TscClock: Send + Sync + fmt::Debug {
     fn now_tsc(&self, tsc_hz: u64) -> u64;
 
     /// Account for a guest block that ran, including a block that ended in a guest fault.
-    fn account_block(&self) {}
+    fn account_block(&self);
 
     /// Account for `blocks` guest blocks at once, as that many
     /// [`Self::account_block`] calls would.
@@ -168,23 +168,17 @@ pub trait TscClock: Send + Sync + fmt::Debug {
     /// in one call: every [`BLOCK_TSC_FOLD_BLOCKS`] blocks, before every
     /// counter value it hands its guest, when its timer fires, before it
     /// halts, and when it leaves its block loop (#3703).
-    fn account_blocks(&self, blocks: u64) {
-        for _ in 0..blocks {
-            self.account_block();
-        }
-    }
+    fn account_blocks(&self, blocks: u64);
 
     /// The counter as this vCPU's own timer poll sees it: [`Self::now_tsc`]
     /// as it would read once `unpublished_blocks` more blocks were accounted,
     /// without accounting them.
     ///
-    /// `None` (the default) means the clock cannot answer without the blocks
+    /// `None` means the clock cannot answer without the blocks
     /// being published; the caller then publishes them and reads
     /// [`Self::now_tsc`]. A clock that answers saves the vCPU a shared write
     /// on every unexpired poll.
-    fn peek_tsc(&self, _tsc_hz: u64, _unpublished_blocks: u64) -> Option<u64> {
-        None
-    }
+    fn peek_tsc(&self, tsc_hz: u64, unpublished_blocks: u64) -> Option<u64>;
 
     /// Waits until `ready` reports a deliverable interrupt, the deadline, or `max_wait`.
     ///
@@ -198,9 +192,8 @@ pub trait TscClock: Send + Sync + fmt::Debug {
         ready: &dyn Fn() -> bool,
     ) -> bool;
 
-    /// Optional hook allowing deterministic clocks to register an [`ApicNode`] so manual clock
-    /// advances immediately wake parked `HLT` waiters.
-    fn register_node(&self, _node: Weak<ApicNode>) {}
+    /// Lets a clock that is moved by hand wake whoever waits in `HLT`.
+    fn register_node(&self, node: Weak<ApicNode>);
 }
 
 /// Blocks a running soft vCPU retires before it folds them into its clock.
@@ -277,6 +270,8 @@ impl Default for MonotonicTscClock {
 }
 
 impl TscClock for MonotonicTscClock {
+    /// Real time passes by itself.
+    fn register_node(&self, _: Weak<ApicNode>) {}
     fn now_tsc(&self, tsc_hz: u64) -> u64 {
         self.host_tsc(tsc_hz)
             .max(self.block_ticks.0.load(Ordering::Relaxed))
@@ -447,6 +442,12 @@ impl Default for ManualTscClock {
 }
 
 impl TscClock for ManualTscClock {
+    /// Only a hand moves it, and no block does.
+    fn account_block(&self) {}
+    fn account_blocks(&self, _: u64) {}
+    fn peek_tsc(&self, _: u64, _: u64) -> Option<u64> {
+        None
+    }
     fn now_tsc(&self, _tsc_hz: u64) -> u64 {
         self.now()
     }

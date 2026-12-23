@@ -7,9 +7,9 @@
 //! a root generation removed or replaced) is keyed by the frame, not by one
 //! address space, so it is a domain-wide request: every seated member owes
 //! it, whatever root it runs. The venue:
-//! - kick: the member's exit flag. Level 0 never chains blocks, so a running
-//!   member returns to block entry within one bounded block; the flag tells
-//!   an embedder's run loop the same thing;
+//! - kick: the member's exit flag. It tells an embedder's run loop. A running
+//!   member comes back to block entry without it: translated code follows
+//!   links for a few hundred blocks at most (`block_cache::CHAIN_QUANTUM`);
 //! - safe point: block entry, a lock-free own-line `has_debt` check;
 //! - local invalidation: [`SoftTlb::flush_all`] for
 //!   [`InvalidationKind::Unmap`], [`SoftTlb::flush_write_plane`] for
@@ -21,11 +21,14 @@
 //! access of a parked CPU runs inside a [`SeatAdmission`], whose drop parks
 //! it again. A parked CPU is never waited on.
 //!
-//! A running member serves only at block entry, never inside a block: a
-//! pointer translated inside a block stays usable until the block ends,
-//! because no request it owes can complete before its next safe point.
+//! A running member serves at block entry. A pointer translated inside a block
+//! stays usable until the block ends, because no request it owes can complete
+//! before its next safe point. The one exception is a CPU that has to wait in
+//! the middle ([`SoftVcpuSeat::stop`] and its sisters). It is parked meanwhile,
+//! and serves when it comes in again. So these borrow its translations, and a
+//! pointer from before doesn't survive them.
 //!
-//! There is no lock and no coordinator: completion is the neutral
+//! No coordinator is needed: completion is the neutral
 //! [`PendingInvalidation::try_complete`], and retired identities wait in a
 //! [`ReclaimQueue`](crate::invalidation::ReclaimQueue)
 //! that only a [`DomainCompletion`] drains.
@@ -223,8 +226,8 @@ pub(crate) struct SoftVenue<'a, F> {
 // - stopped: a member runs only inside a `RunningSeat`/`SeatAdmission` (or
 //   an unguarded entry whose caller parks on every path), whose drop parks;
 //   every return to translation enters first;
-// - kick: level 0 never chains blocks, so a running member reaches block
-//   entry (its safe point) within one bounded block;
+// - kick: a running member reaches block entry (its safe point) after a
+//   few hundred blocks at the latest, kicked or not;
 // - no `install`: requests here are domain-wide and never match a context.
 unsafe impl<F, E> InvalidationVenue for SoftVenue<'_, F>
 where

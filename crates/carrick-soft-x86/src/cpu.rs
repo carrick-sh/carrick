@@ -2048,6 +2048,9 @@ mod cpuid_admission_tests {
 
     struct CryptoOnly;
     impl CpuidAuthority for CryptoOnly {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, _subleaf: u32) -> crate::CpuidRegs {
             if leaf == 1 {
                 crate::CpuidRegs {

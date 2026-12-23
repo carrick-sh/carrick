@@ -960,6 +960,9 @@ fn installed_view_gates_each_extension_before_memory_or_state_mutation() {
         bit: u32,
     }
     impl CpuidAuthority for Without {
+        fn mirrors_osxsave(&self) -> bool {
+            false
+        }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
             let mut out = GuestCpuidView::default().cpuid(leaf, subleaf);
             if leaf == self.leaf && subleaf == 0 {
