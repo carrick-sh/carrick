@@ -1162,6 +1162,7 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
 | `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
 | `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. Every line is whole, though the ring and what the host takes at a time are no multiple of a line |
+| `a_line_waits_until_all_of_it_fits` | it takes 50 bytes at a time. A program waits with a line of 100 in its turn, and its child stands behind it. No clock decides who is first. The line comes whole, also over the end of the ring |
 | `a_page_beside_a_flood_of_lines` | it takes 100 bytes at a time. A program wants to write a whole page into a stream of one page, and its child writes short lines all the time. The page comes right after the line that has its turn |
 | `a_writer_that_is_killed_in_its_turn` | it takes nothing, so a program waits for room in its turn, and is killed. Its child stands behind it, and goes on |
 | `a_host_that_closes_beside_two_that_wait` | it wants no more, while a program waits for room in its turn and its child stands behind it. Both hear of that |

@@ -226,12 +226,11 @@ carrick_wire::mistakes! {
         "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
         "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
     /// Two writers copy into the same room.
-    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
-        says "two writers got in each other's way"];
+    NoTurnForWriters => ["carrick-ladder the_count_never_goes_back" says "the lines are wrong"];
     /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
-    AByteIsRoomEnough => ["carrick-ladder two_writers_keep_their_lines_whole" says "a line is torn"];
+    AByteIsRoomEnough => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
     /// It writes only up to the end of the ring, and gives its turn back there.
-    StopsAtTheEndOfTheRing => ["carrick-ladder two_writers_keep_their_lines_whole" says "a line is torn"];
+    StopsAtTheEndOfTheRing => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
     /// Whoever wants less room goes past a writer that waits for more.
     NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
         says "the page doesn't come right after the child's turn"];

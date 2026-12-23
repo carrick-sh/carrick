@@ -356,6 +356,43 @@ fn two_writers_keep_their_lines_whole() {
         stop(host)
     })
 }
+/// A program has its turn and too little room for its line, and its child stands behind it with another line. The host
+/// takes half a line at a time. The first line still comes whole, once from the start of the ring, and once over its end.
+#[test]
+fn a_line_waits_until_all_of_it_fits() {
+    const LINE: usize = 100;
+    // Not all of the page, or the program itself would be held at `WAIT`.
+    const HALF: usize = PAGE / 2;
+    alone("a_line_waits_until_all_of_it_fits", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let child = code(&[Step::Load(WAIT), write(CODE, LINE), LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        for (job, more) in [(1, HALF), (2, HALF - LINE / 2)] {
+            let own = [
+                write(CODE, HALF),
+                write(CODE, more),
+                Step::Call(start),
+                write(CODE, LINE),
+                LEAVE,
+            ];
+            let program = [code(&own), child.clone()].concat();
+            host.hold(WAIT);
+            launch(&mut host, job, [0, 1, 0], &program);
+            let mut slow = Slow::new(LINE / 2);
+            let open = slow.keep_the_open(&mut host);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, WAIT);
+            host.let_go(WAIT);
+            slow.serve(&mut host, |_, _| ());
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, _| ());
+            let [own, its] = [page(&program), page(&child)];
+            let all = [&own[..HALF], &own[..more], &own[..LINE], &its[..LINE]].concat();
+            assert!(slow.closed == [all], "a line is torn")
+        }
+        stop(host)
+    })
+}
 /// A program writes a whole page, and its child writes short lines all the time. The stream holds one page, so the
 /// program needs all of it. It gets that before the child goes on, though the child would find room far sooner.
 #[test]
