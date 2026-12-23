@@ -773,9 +773,9 @@ pub struct StackUse { pub deepest: usize, pub len: usize }
 fn own_stack_use() -> StackUse;               // in `Arch`: the fullest of this CPU's own stacks
 ```
 
-The leaves fill their start and trap stacks with `UNUSED` at boot. x86-64's trap stack has 8 KiB and must keep 2 of them.
+The leaves fill their start and trap stacks with `UNUSED` at boot. x86-64's trap stack has 8 KiB and must keep 2 of them. A CPU stands on its start stack while it fills it, so the loop reads `sp` itself and stops there. The guest's loop looks at the measure after every row, so each row is a test of it.
 
-**`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it.
+**`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it. The layout stays as it is: `an_xsave_area_is_as_the_cpu_writes_it`.
 
 *Test:* `a_leafs_own_stacks_are_measured` (a new row of `carrick-bare`, on both CPUs). *Planted:* `StackNotFilled`.
 
@@ -1395,7 +1395,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
 | Nothing shows that a thread's saved registers reach the next CPU | 1.2b: `a_thread_is_whole_on_the_next_cpu`, with a control that must fail on the m4 |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
-| `stacks_2` read relaxed, `affinity` without a barrier | #4414, which has landed. 1.0d looks at both again when it fills the leaves' stacks |
+| `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |
 
 **Found while writing this, and on neither list:** the fake CPU had no owner and no bodies (1.1a). Nor had `collections` (1.1b). A `Stream` could never end (1.3b). Nothing turned a program's end into a report (1.3c). The control thread needed a `Cx` that it can't have, and there was no place for the kernel itself (T4a). `carrick-sync` and `carrick-arch` each had a type for the same clock (1.0b).
 

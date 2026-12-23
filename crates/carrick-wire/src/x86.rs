@@ -1,7 +1,7 @@
 //! What the x86-64 CPU leaf and its adapters agree on.
 //!
 //! No other code names these. Neither side may use the other, so the numbers are here.
-use crate::laid_out;
+use crate::{laid_out, record};
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64},
@@ -113,6 +113,90 @@ impl StealTime {
         ) {
             Ok(_) => true,
             Err(now) => now == asked,
+        }
+    }
+}
+
+record! {
+    /// One x87 or MMX register, in the 16 bytes that `XSAVE` gives it (Intel SDM Vol. 1 §13.4.1,
+    /// Table 13-1; AMD64 APM Vol. 2 §11.5.3, Table 11-2, rev. 3.38).
+    #[derive(Default)]
+    pub struct StReg {
+        pub mantissa: u64,
+        pub exponent_sign: u16,
+        pub reserved: [u8; 6],
+    }
+}
+record! {
+    /// What `XSAVE` writes in 64-bit mode for x87, SSE and AVX, and what `XRSTOR` reads (Intel SDM
+    /// Vol. 1 §13.4.1 Table 13-1, §13.4.2, and §13.5.3; AMD64 APM Vol. 2 §11.5.3, Table 11-2, rev.
+    /// 3.38). `XRSTOR` faults if anything is in the header's reserved bytes.
+    #[repr(align(64))]
+    pub struct XSave {
+        /// x87 FPU control word.
+        pub fcw: u16,
+        /// x87 FPU status word.
+        pub fsw: u16,
+        /// Abridged x87 FPU tag word.
+        pub ftw: u8,
+        pub reserved_0: u8,
+        /// Last x87 FPU opcode.
+        pub fop: u16,
+        /// Last x87 FPU instruction pointer (64-bit mode).
+        pub fip: u64,
+        /// Last x87 FPU data pointer (64-bit mode).
+        pub fdp: u64,
+        /// SSE control and status register.
+        pub mxcsr: u32,
+        /// Supported `MXCSR` bits mask.
+        pub mxcsr_mask: u32,
+        /// `ST0`–`ST7` / `MM0`–`MM7` slots.
+        pub st: [StReg; 8],
+        /// `XMM0`–`XMM15` (lower 128 bits of `YMM0`–`YMM15`).
+        pub xmm: [[u64; 2]; 16],
+        pub reserved_1: [u8; 96],
+        /// `XSTATE_BV` bitmap in the 64-byte `XSAVE` header.
+        pub xstate_bv: u64,
+        /// `XCOMP_BV` bitmap in the 64-byte `XSAVE` header (0 for standard uncompacted format).
+        pub xcomp_bv: u64,
+        pub header_reserved: [u8; 48],
+        /// Upper 128-bit halves of `YMM0`–`YMM15` (`AVX` state component 2).
+        pub ymm_hi: [[u64; 2]; 16],
+    }
+}
+const _: () = {
+    laid_out(size_of::<StReg>() == 16);
+    laid_out(offset_of!(StReg, mantissa) == 0 && offset_of!(StReg, exponent_sign) == 8);
+    laid_out(size_of::<XSave>() == 832 && align_of::<XSave>() == 64);
+    laid_out(offset_of!(XSave, fcw) == 0 && offset_of!(XSave, fsw) == 2);
+    laid_out(offset_of!(XSave, ftw) == 4 && offset_of!(XSave, fop) == 6);
+    laid_out(offset_of!(XSave, fip) == 8 && offset_of!(XSave, fdp) == 16);
+    laid_out(offset_of!(XSave, mxcsr) == 24 && offset_of!(XSave, mxcsr_mask) == 28);
+    laid_out(offset_of!(XSave, st) == 32 && offset_of!(XSave, xmm) == 160);
+    laid_out(offset_of!(XSave, xstate_bv) == 512 && offset_of!(XSave, xcomp_bv) == 520);
+    laid_out(offset_of!(XSave, ymm_hi) == 576);
+};
+impl Default for XSave {
+    /// As after a reset.
+    fn default() -> XSave {
+        XSave {
+            fcw: 0,
+            fsw: 0,
+            ftw: 0,
+            reserved_0: 0,
+            fop: 0,
+            fip: 0,
+            fdp: 0,
+            // Each SIMD exception masked; the rest comes from the empty header, as after a reset.
+            mxcsr: 0x1f80,
+            mxcsr_mask: 0,
+            st: [StReg::default(); 8],
+            xmm: [[0; 2]; 16],
+            reserved_1: [0; 96],
+            xstate_bv: 0,
+            xcomp_bv: 0,
+            header_reserved: [0; 48],
+            ymm_hi: [[0; 2]; 16],
         }
     }
 }
