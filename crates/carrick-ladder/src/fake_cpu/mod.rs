@@ -58,6 +58,9 @@ pub struct Machine {
     power: Mutex<Power>,
     /// All have finished, and nobody has anything left to do.
     over: Condvar,
+    /// [`Fake::run`] has seen that.
+    #[cfg(carrick_planted)]
+    returned: AtomicBool,
 }
 struct One {
     head: CpuHead,
@@ -65,6 +68,8 @@ struct One {
     /// How many interrupts have come.
     #[cfg(carrick_planted)]
     rang: AtomicUsize,
+    /// Only under Miri: odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
+    naps: AtomicUsize,
     /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
@@ -108,6 +113,7 @@ impl Machine {
                     woken: Condvar::new(),
                     #[cfg(carrick_planted)]
                     rang: AtomicUsize::new(0),
+                    naps: AtomicUsize::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
                 })
@@ -117,6 +123,8 @@ impl Machine {
                 idle: [false; MAX_CPUS],
             }),
             over: Condvar::new(),
+            #[cfg(carrick_planted)]
+            returned: AtomicBool::new(false),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -158,8 +166,9 @@ impl Machine {
         if wrong!(OnlySleepersAreWoken) && !self.power().idle[cpu.0 as usize] {
             return;
         }
-        // As on a real CPU, only whoever finds it empty sends an interrupt.
-        if one.head.pending.fetch_or(CpuHead::WAKE, SeqCst) == 0 {
+        // As on a real CPU, only whoever finds it empty sends an interrupt. `Release`, because nobody promises
+        // that whoever wakes a CPU sees what that one, or another waker, did.
+        if one.head.pending.fetch_or(CpuHead::WAKE, Release) == 0 {
             self.interrupt(one)
         }
     }
@@ -177,9 +186,11 @@ impl Machine {
     fn idle(&self, one: &One) {
         let asleep = || one.head.pending.load(SeqCst) == 0;
         if cfg!(miri) {
+            one.naps.fetch_add(1, Release);
             while asleep() {
                 thread::yield_now()
             }
+            one.naps.fetch_add(1, Release);
             return;
         }
         let me = one.head.id.0 as usize;
@@ -217,9 +228,12 @@ impl Machine {
         }
     }
     /// Every CPU has finished, and has done what the others left to it. That may still stop it. An alarm
-    /// that is yet to come doesn't count.
+    /// that is yet to come doesn't count, but one whose time has come does.
     fn is_over(&self, power: &Power) -> bool {
-        self.all_finished() && (self.all_sleep(power) || wrong!(TheLastErrandIsLost))
+        // The alarms come first here too.
+        let due = |one: &One| one.alarm().is_some_and(|at| at <= self.now());
+        let due = self.cpus.iter().any(due) && !wrong!(ADueAlarmIsLost);
+        self.all_finished() && (!due && self.all_sleep(power) || wrong!(TheLastErrandIsLost))
     }
     fn all_sleep(&self, power: &Power) -> bool {
         let sleeps =
@@ -230,10 +244,19 @@ impl Machine {
         self.finished.load(Acquire) == self.cpus.len()
     }
     fn wait_until_over(&self) {
-        while cfg!(miri) && !self.all_finished() {
-            thread::yield_now()
-        }
         if cfg!(miri) {
+            // If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
+            let look = || -> Option<Vec<usize>> {
+                let nap = |one: &One| {
+                    let empty = one.head.pending.load(SeqCst) == 0;
+                    let nap = one.naps.load(Acquire);
+                    (empty && nap % 2 == 1).then_some(nap)
+                };
+                self.cpus.iter().map(nap).collect()
+            };
+            while !self.all_finished() || look().is_none_or(|naps| look() != Some(naps)) {
+                thread::yield_now()
+            }
             return;
         }
         let goes_on = |power: &mut Power| !self.is_over(power);
@@ -246,8 +269,17 @@ impl Machine {
         loop {
             let now = self.now();
             if alarm.is_some_and(|at| at <= now) {
+                #[cfg(carrick_planted)]
+                if wrong!(ADueAlarmIsLost) {
+                    // A clock may be late. This one is so late that nobody waits for it any more.
+                    drop(alarm);
+                    while !self.returned.load(SeqCst) {
+                        thread::yield_now()
+                    }
+                    alarm = one.alarm();
+                }
                 *alarm = None;
-                one.head.pending.fetch_or(CpuHead::ALARM, SeqCst);
+                one.head.pending.fetch_or(CpuHead::ALARM, Release);
                 drop(alarm);
                 self.interrupt(one);
                 alarm = one.alarm();
@@ -297,6 +329,8 @@ impl Fake {
             }
         }
         machine.wait_until_over();
+        #[cfg(carrick_planted)]
+        machine.returned.store(true, SeqCst);
         machine
     }
 }

@@ -21,4 +21,6 @@ carrick_wire::mistakes! {
         says "it has another's alarm"];
     /// A machine is over once its CPUs have finished, whatever they still have to do for each other.
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
+    /// The same if an alarm is due, and the clock hasn't said so yet.
+    ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
 }
