@@ -16,10 +16,6 @@ use core::{
 pub struct Cx {
     pub at: At<'static, Top>,
     /// This CPU's only thread.
-    #[cfg_attr(
-        not(target_os = "none"),
-        expect(dead_code, reason = "only the rows about spaces need it")
-    )]
     pub me: Current<'static, OneEach>,
     pub cpu: CpuId,
     pub cpus: u32,
