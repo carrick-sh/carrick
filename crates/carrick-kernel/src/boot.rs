@@ -130,6 +130,9 @@ impl<S: Sys> Kernel<S> {
             Some(stack) => stack,
             None => stacks.take(at)?,
         };
+        if let Some(program) = &thread.program {
+            program.process.join(at, thread.clone())
+        }
         (self.start)(&mut at.lend(), thread, stack);
         Ok(())
     }

@@ -124,7 +124,7 @@ unsafe impl<const ONE: bool> Platform for Os<ONE> {
         unsafe { &(*clocks.cast::<[Timers<Self>; 2]>())[cpu] }
     }
     /// Somebody ticks every clock all the time.
-    fn earlier(_: &Timers<Self>) {}
+    fn time_was_set(_: &Timers<Self>, _: AlarmIs) {}
     fn try_again(tries: u32) -> bool {
         std::hint::spin_loop();
         tries < 50

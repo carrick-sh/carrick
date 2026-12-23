@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, Platform, RawLock,
-    SpinLock, Timers,
+    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu,
+    Platform, RawLock, SpinLock, Timers,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -187,8 +187,12 @@ unsafe impl<A: Arch> Platform for Real<A> {
         // SAFETY: the caller's. `park` said yes, so the thread has been saved.
         unsafe { ready::<A>(must(NonNull::new(seat.cast_mut()), "nobody's seat"), at) }
     }
-    fn nudge(_: &Seat) {
-        todo!("1.2b: attentions")
+    fn nudge(seat: &Seat) {
+        let cpu = seat.cpu.to_interrupt();
+        // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
+        if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
+            A::wake(cpu)
+        }
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
         f(&ThisCpu::<Self>::mine().drain_list)
@@ -196,18 +200,24 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
     }
-    fn earlier(clock: &Timers<Self>) {
+    fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(
-            ptr::eq(clock, Self::clock()),
+            ptr::eq(clock, Self::clock()) || alarm == AlarmIs::Right && wrong!(LaterTimeOnAnyClock),
             "TIME: somebody waits for a time on another CPU's clock",
         );
-        if !wrong!(EarlierTimeForgotten) {
+        if alarm == AlarmIs::TooLate && !wrong!(EarlierTimeForgotten) {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
     }
     fn try_again(tries: u32) -> bool {
         spin_loop();
-        tries < 100 && A::cpu().pending.load(Relaxed) == 0
+        // The alarm can wait for so long.
+        let can_wait = if wrong!(EarlierTimeEndsTheTries) {
+            0
+        } else {
+            CpuHead::EARLIER
+        };
+        tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
     }
 }
 
@@ -239,8 +249,7 @@ pub struct Seat {
     state: Cell<SeatState>,
     /// The next one in the run queue.
     next: Cell<Option<NonNull<Seat>>>,
-    /// The CPU that it runs on, or ran on last.
-    cpu: AtomicU32,
+    cpu: OnCpu<AtomicU32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeatState {
@@ -265,7 +274,7 @@ impl Seat {
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
             next: Cell::new(None),
-            cpu: AtomicU32::new(0),
+            cpu: OnCpu::new(AtomicU32::new(0)),
         }
     }
     fn thread<A: Arch>(&self) -> NonNull<Thread<Real<A>>> {
@@ -341,7 +350,7 @@ impl RunQueue {
             Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
             None => self.first = Some(seat),
         }
-        let best = CpuId(this.cpu.load(Relaxed));
+        let best = this.cpu.last();
         let cpu = if self.asleep & bit(best) != 0 {
             best
         } else if self.asleep != 0 {
@@ -465,9 +474,11 @@ pub(crate) fn start<A: Arch>(
 /// The first thing on a new stack. The thread finds itself through this CPU.
 extern "C" fn begin<A: Arch>(_: usize) -> ! {
     let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
-    // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack.
+    // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack. The count stays in the
+    // seat.
     unsafe {
-        seat.as_ref().thread::<A>().as_ref().live();
+        let thread = ManuallyDrop::new(Ref::from_raw(seat.as_ref().thread::<A>()));
+        Thread::live(&thread);
         // `live` has returned, so there's no reference left that must stay good until its function ends.
         leave::<A>(seat.as_ptr(), Left::Gone);
     }
@@ -588,7 +599,9 @@ impl<A: Arch> Desk<A> {
             (this, this.thread::<A>().as_ref())
         };
         this.state.set(SeatState::Away);
-        this.cpu.store(self.cpu.id().0, Relaxed);
+        if !wrong!(OnlyItsFirstCpuIsKnown) || thread.space.load(Relaxed).is_null() {
+            this.cpu.moved_to(self.cpu.id())
+        }
         self.seat.set(Some(seat));
         self.name(thread.id().0);
         if let Some(space) = NonNull::new(thread.space.load(Relaxed))
@@ -630,12 +643,12 @@ impl<A: Arch> Desk<A> {
 mod tests {
     use super::*;
 
-    const LAST_ON_1: u32 = 1;
+    const LAST_ON_1: CpuId = CpuId(1);
     /// Of a thread that has been saved.
-    fn seat(cpu: u32) -> Seat {
+    fn seat(cpu: CpuId) -> Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
-        seat.cpu.store(cpu, Relaxed);
+        seat.cpu.moved_to(cpu);
         seat
     }
     fn put(queue: &mut RunQueue, seat: &Seat) -> Option<CpuId> {
@@ -685,7 +698,7 @@ mod tests {
     #[should_panic = "a thread is in the run queue twice"]
     fn a_thread_is_queued_once() {
         let mut queue = RunQueue::new(1);
-        let thread = seat(0);
+        let thread = seat(CpuId(0));
         put(&mut queue, &thread);
         put(&mut queue, &thread);
     }
