@@ -170,7 +170,11 @@ impl Cpu for KvmCpu {
         let mut refusals = EntryRefusals::default();
         loop {
             let try_started = Instant::now();
-            let why = match self.cpu.run() {
+            let left = self.cpu.run();
+            if !matches!(left, Ok(VcpuExit::FailEntry(..))) {
+                self.vm.exits.fetch_add(1, Relaxed);
+            }
+            let why = match left {
                 // Straight back in. KVM finishes the instruction only there, and a kick gets out
                 // all the same, because its signal is still waiting.
                 Ok(VcpuExit::IoOut(DOORBELL_PORT, _)) => {

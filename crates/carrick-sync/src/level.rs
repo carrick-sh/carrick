@@ -50,6 +50,8 @@ pub type Drain = Rank<25>;
 pub type FamilyL = Rank<30>;
 /// What a personality has to tell a process.
 pub type SignalsL = Rank<40>;
+/// Who is in a container. It comes before `MembersL`, because ending a container ends every process in it.
+pub type ContainerL = Rank<45>;
 /// Who is in a process.
 pub type MembersL = Rank<50>;
 /// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
@@ -89,7 +91,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.

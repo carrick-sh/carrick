@@ -26,6 +26,8 @@ carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-model = { path = "crates/carrick-model" }
+carrick-soft = { path = "crates/carrick-soft" }
+carrick-soft-x86 = { path = "crates/carrick-soft-x86" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT
@@ -84,6 +86,15 @@ opt-level = 3
 opt-level = 3
 # Its ring misses a fence for a few nanoseconds only. Unoptimised, the receiver never came in time to show it.
 [profile.dev.package.carrick-wire]
+opt-level = 3
+
+# The soft CPU compares thousands of instructions with this machine's own, and its CPUs must run fast enough to
+# meet each other.
+[profile.dev.package.carrick-soft]
+opt-level = 3
+[profile.dev.package.carrick-soft-x86]
+opt-level = 3
+[profile.dev.package.iced-x86]
 opt-level = 3
 
 # The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.

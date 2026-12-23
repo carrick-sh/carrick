@@ -396,6 +396,7 @@ fn the_guest_rings_and_stops() {
     );
     let here = thread::current().id();
     assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
+    assert_eq!(m.hvf.exits(), 3 + 1, "each ring, and the end");
     let RegisterFile(registers) = cpu.registers().unwrap();
     let value = |name| registers.iter().find(|r| r.0 == name).unwrap().1;
     let some = ["X0", "X1", "X3", "X19"].map(value);

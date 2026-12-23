@@ -134,6 +134,10 @@ impl Backend for FakeVm {
     fn entry_refusals(&self) -> u64 {
         0
     }
+
+    fn exits(&self) -> u64 {
+        0
+    }
 }
 
 impl Cpu for FakeCpu {
