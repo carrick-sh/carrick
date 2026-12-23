@@ -466,9 +466,9 @@ fn a_cpu_that_shuts_down_shows_its_own_registers_or_none() {
         (all.into_iter().filter(|(name, _)| !changes.contains(name))).collect()
     };
     let filled = without(cpu.registers().unwrap());
-    let why = match cpu.run(&all) {
-        Stop::Broken(BackendFault(why)) => why,
-        other => panic!("{other:?}"),
+    let stop = cpu.run(&all);
+    let Stop::Broken(BackendFault(why)) = stop else {
+        panic!("{stop:?}")
     };
     match cpu.registers() {
         Ok(now) => assert_eq!((&why[..], without(now)), ("Shutdown", filled)),
