@@ -525,7 +525,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 | Fork, exec | `duplicate`, `narrow`, `commit_space` | none. It creates an empty process, then adds a thread |
 | Killed by the other kind | parent sees SIGKILL | its own choice |
 
-**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed.
+**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699).
 
 ### 4.8 Host requests (`carrick-wire`, `carrick-kernel::host`, `carrick`)
 
@@ -1036,7 +1036,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** all NT code; 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** all NT code but the trial after slice 2 (#4699); 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 
