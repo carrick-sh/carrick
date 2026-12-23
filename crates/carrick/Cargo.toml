@@ -1,0 +1,27 @@
+[package]
+name = "carrick"
+description = "The host library: it starts a machine inside your own process, and runs programs in it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["library"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-machine.workspace = true
+carrick-wire.workspace = true
+libc = "0.2"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+carrick-kvm.workspace = true
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+carrick-hvf.workspace = true
+
+[dev-dependencies]
+carrick-bare.workspace = true

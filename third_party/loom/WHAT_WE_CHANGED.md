@@ -16,7 +16,7 @@ passes "in every order" then proves less than it says.
 | A `try_lock` that waited its turn was blocked by whoever took the lock, so it never failed. `try_recv` was no step at all | They go on, and fail | `rt/mutex.rs`, `rwlock.rs`, `mpsc.rs` |
 | A `compare_exchange` that fails always saw the newest value | It is a load, and may see an older one | `rt/atomic.rs` |
 | A `swap`, a `fetch_add` and a `compare_exchange` that succeeds always took the newest value | They take any that a load may see, unless another has taken it. They then come right after it | `rt/atomic.rs` |
-| `with_mut` and `unsync_load` returned the value that was stored last | The newest one, which may be another | `rt/atomic.rs` |
+| `with_mut` and `unsync_load` returned the value that was stored last | The newest one, which may be another. If nothing says which of two is newer, each has its turn | `rt/atomic.rs` |
 | An acquire fence took over what came before every store that its thread had *heard of* | Only those that the thread itself has read | `rt/atomic.rs` |
 | `Arc::strong_count` also acquired | It is a relaxed load, as in `std` | `rt/arc.rs` |
 | It forgot all but the last 7 values of an atomic | 32. If a thread may still read one that has to go, the model stops and says so | `rt/atomic.rs` |
@@ -55,8 +55,9 @@ takes about a quarter of the time.
 
 Some answers are false alarms. They cost time, and never hide a mistake:
 
-- `SeqCst` loads and stores count as acquire and release. So the model can show what a `SeqCst` load
-  forbids. A `SeqCst` *fence* does what the standard says.
+- `SeqCst` loads and stores count as acquire and release. So a load can return what a `SeqCst` one may not,
+  and an atomic can end with a value that no one order of all `SeqCst` stores leaves there. A `SeqCst`
+  *fence* does what the standard says.
 - `rt/order.rs` doesn't know all that loads and fences say about two stores which nobody has compared.
 - `Condvar::wait` uses up an `unpark`, and the `park` that it was for then never ends.
 
@@ -64,7 +65,7 @@ Some answers are false alarms. They cost time, and never hide a mistake:
 
 `cargo test -p loom` runs loom's own tests, and two of ours:
 
-- `known_answers`: 28 tests with small programs whose outcomes we know by hand. 0.7.3 fails 21 of them.
+- `known_answers`: 30 tests with small programs whose outcomes we know by hand. 0.7.3 fails 23 of them.
 - `random_programs`: always the same few hundred. Their outcomes are compared with what the C++ standard
   allows, which `standard.rs` works out without loom, and with really trying every order.
   `RANDOM_PROGRAMS=5000` tries more.
