@@ -20,13 +20,14 @@ use carrick_ladder::{
 use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL,
-    Observer, Platform, State, Ticks, TimerL, Timers, Top, Until,
+    Observer, Platform, SpinLock, State, Ticks, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, Event, How, PersonalityName, StartError, TraceRing,
     bytes_of,
 };
 use core::{
+    cell::Cell,
     hint::{black_box, spin_loop},
     panic::PanicInfo,
     ptr::{self, null_mut},
@@ -139,6 +140,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
+        "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
         "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
         "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
@@ -240,12 +242,15 @@ impl Row<'_, '_, '_> {
     }
     /// Each waits on its CPU until the others are there, so no CPU can have run two of them.
     fn each_cpu_runs_one(&mut self) {
-        assert_eq!(record().cpus, 2, "these rows are for two CPUs");
-        self.together([Does::Meet, Does::Meet])
+        match record().cpus {
+            2 => self.together([(); 2].map(|()| Does::Meet)),
+            4 => self.together([(); 4].map(|()| Does::Meet)),
+            n => panic!("no row is for {n} CPUs"),
+        }
     }
-    /// Each of the two CPUs has the program that it ran in its own trace. Nobody has written much there yet.
+    /// Each CPU has the program that it ran in its own trace. Nobody has written much there yet.
     fn each_cpu_wrote_that_down(&self) {
-        for (cpu, ran) in (0..).zip(&MET_ON) {
+        for (cpu, ran) in (0..record().cpus).zip(&MET_ON) {
             let (ring, ran) = (trace_of(cpu), ran.load(Relaxed));
             let written = ring.next.load(Acquire) as usize;
             assert!(written <= ring.entries.len(), "it began again");
@@ -423,27 +428,90 @@ impl Row<'_, '_, '_> {
         // It keeps the other CPU, and wakes us only when ours has long been asleep.
         AIM.store(20_000, Relaxed);
         let other = self.launch(Does::PassAwake(1, rounds()));
-        let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
-        let mut in_time = 0;
+        let ms = record().counter_hz / 1_000;
+        let (mut far, mut in_time, mut quickest) = (10 * ms, 0, u64::MAX);
         for _ in 0..rounds() {
-            let (half, later) = (after(5_000), after(10_000));
+            let now = Cpu::now().0;
+            let (half, later) = (Ticks(now + far / 2), Ticks(now + far));
             // This CPU's. In the first round we may change ours.
             let clock = Machine::clock();
             clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
-            self.sleep_until(after(100));
-            in_time += u32::from(Cpu::now() < half);
+            let soon = Ticks(Cpu::now().0 + ms / 10);
+            self.sleep_until(soon);
+            quickest = quickest.min(late(soon));
+            let is_in_time = Cpu::now() < half;
+            in_time += u32::from(is_in_time);
             // Or its alarm could still be set in the next round, and wake us there.
             self.sleep_until(later);
             clock.withdraw(self.at, &bell.node);
+            // The host may hold a CPU up, and nobody knows for how long. So after a round in which we came too late the
+            // later time is twice as far away, and a bit less after each other one. If nobody moves the alarm, we come
+            // too late each time.
+            far = if is_in_time {
+                (far - far / 8).max(10 * ms)
+            } else {
+                far * 2
+            };
+            assert!(
+                far < 1_000 * ms,
+                "an earlier time waited for the later alarm: only {in_time} were in time"
+            );
         }
         self.end_of(&other);
         shared().out[1].store(in_time.into(), Relaxed);
-        // The host may hold a CPU up for that long, but not every other time.
+        shared().out[4].store(quickest * 1_000 / ms, Relaxed);
+        // All that time would also hide an alarm that is always late. But no host holds us up each time.
         assert!(
-            in_time > rounds() / 2,
-            "an earlier time waited for the later alarm: only {in_time} were in time"
+            quickest < 5 * ms,
+            "each alarm was late, the quickest by {} us",
+            quickest * 1_000 / ms
+        );
+    }
+    /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
+    ///
+    /// At first they only take it and open it. Later they keep it for 5 us, which is longer than anybody looks before
+    /// getting in line. So when it opens, all who want it have waited for long.
+    ///
+    /// Every CPU counts its own waits. Only one that is further away from the others than they are from each other can
+    /// be shut out, and nobody knows which one that is.
+    fn a_busy_lock_is_left_to_whoever_waits(&mut self) {
+        let lock = Machine::memory().keep(self.at, SpinLock::new());
+        let lock: &'static SpinLock<Machine> = lock.expect("room for a lock");
+        BUSY.store(ptr::from_ref(lock).cast_mut(), Release);
+        // One for each of the other CPUs, because none of them ever sleeps.
+        let others = [(); 3].map(|()| Cell::new(None));
+        let others = &others[..record().cpus as usize - 1];
+        for other in others {
+            other.set(Some(self.launch(Does::KeepsALockBusy)))
+        }
+        while BUSY_CPUS.load(Relaxed) as usize != others.len() {
+            spin_loop()
+        }
+        for round in 0..rounds() {
+            let long = round >= rounds() / 2;
+            BUSY_FOR.store(u64::from(long) * record().counter_hz / 200_000, Relaxed);
+            let next = Cpu::now().0 + record().counter_hz / 20_000;
+            while Cpu::now().0 < next {
+                spin_loop()
+            }
+            takes_a_busy_lock(lock);
+            round_done();
+        }
+        BUSY.store(null_mut(), Relaxed);
+        for other in others {
+            self.end_of(&other.take().expect("we have launched it"));
+        }
+        let most = MOST_TURNS.each_ref().map(|most| most.load(Relaxed));
+        shared().out[1].store(most[0], Relaxed);
+        shared().out[4].store(most[1], Relaxed);
+        // A CPU is in line after 50 looks. Until then, others may have an empty lock at each of them, and one that they
+        // keep ten times at most, if a look takes less than 1 us. Then each of the other three goes first once.
+        let fair = most[0] <= 100 && most[1] <= 15;
+        assert!(
+            fair,
+            "a CPU waits for a lock, and others have had it again {most:?} times"
         );
     }
     fn sleep_until(&mut self, deadline: Ticks) {
@@ -822,6 +890,8 @@ enum Does {
     /// 0 leaves its CPU's clock for the other one, and an object waits there already. 1 is on another CPU, and has
     /// an object wait there for a later time.
     SharesAClock(u32),
+    /// Takes [`BUSY`] again and again, until it's gone.
+    KeepsALockBusy,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -839,6 +909,7 @@ impl Does {
             Does::SharesAClock(who) => [10, who, 0],
             Does::SleepAndCompute => [11, 0, 0],
             Does::SetsItsEnd(when) => [12, when, 0],
+            Does::KeepsALockBusy => [15, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -863,6 +934,7 @@ impl Does {
             Some([10, who, _]) => Does::SharesAClock(who),
             Some([11, ..]) => Does::SleepAndCompute,
             Some([12, when, _]) => Does::SetsItsEnd(when),
+            Some([15, ..]) => Does::KeepsALockBusy,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -906,12 +978,57 @@ fn loiter(steps: i32) {
 }
 
 /// The thread that last did [`Does::Meet`] on each of the two CPUs.
-static MET_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MET_ON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
+/// For [`Does::KeepsALockBusy`], and how many do that.
+static BUSY: AtomicPtr<SpinLock<Machine>> = AtomicPtr::new(null_mut());
+static BUSY_CPUS: AtomicU32 = AtomicU32::new(0);
+/// How long whoever takes it keeps it, on the CPUs' clock.
+static BUSY_FOR: AtomicU64 = AtomicU64::new(0);
+/// How often anybody has had it.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+/// How often others have had it again in one wait, at most: if nobody keeps it, and if everybody does.
+static MOST_TURNS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Takes it once, and counts how often others have it meanwhile.
+///
+/// The host may stop us at any time, and then nobody can promise us anything. So the count begins again whenever two
+/// of our looks are more than 2 us apart.
+fn takes_a_busy_lock(lock: &SpinLock<Machine>) {
+    let keeps = BUSY_FOR.load(Relaxed);
+    let stopped = record().counter_hz / 500_000;
+    let (seen, looked) = (Cell::new(TAKEN.load(Relaxed)), Cell::new(Cpu::now().0));
+    let (again, most) = (Cell::new(0_u64), Cell::new(0_u64));
+    let look = |_| {
+        let (taken, now) = (TAKEN.load(Relaxed), Cpu::now().0);
+        let others_had_it = seen.replace(taken) != taken;
+        if now - looked.replace(now) > stopped {
+            again.set(0)
+        } else if others_had_it {
+            again.set(again.get() + 1);
+            most.set(most.get().max(again.get()))
+        }
+        spin_loop()
+    };
+    let hold = || {
+        TAKEN.store(TAKEN.load(Relaxed) + 1, Relaxed);
+        if keeps != 0 {
+            let opens = Cpu::now().0 + keeps;
+            // Without a pause, because no real hold has one.
+            while Cpu::now().0 < opens {}
+        }
+    };
+    // SAFETY: we hold no other lock, and don't sleep with this one.
+    unsafe { lock.hold_with(look, hold) }
+    let most_of_all = &MOST_TURNS[usize::from(keeps != 0)];
+    // Seldom, because each write would keep the others from the lock for a moment.
+    if most.get() > most_of_all.load(Relaxed) {
+        most_of_all.fetch_max(most.get(), Relaxed);
+    }
+}
 
 /// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
 /// (2), its process's role (3), and what that has dropped (4). A 9 means that the space is still there.
@@ -967,7 +1084,8 @@ impl Rows {
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
-        let all = (n / 2 + 1) * 2;
+        let cpus = record().cpus;
+        let all = (n / cpus + 1) * cpus;
         while self.met.load(Acquire) < all {
             spin_loop()
         }
@@ -1034,6 +1152,13 @@ impl Personality<Machine> for Rows {
             Does::Meet => {
                 MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
                 self.meet()
+            }
+            Does::KeepsALockBusy => {
+                BUSY_CPUS.fetch_add(1, Relaxed);
+                // SAFETY: the first thread has made it, and it stays.
+                while let Some(lock) = unsafe { BUSY.load(Acquire).as_ref() } {
+                    takes_a_busy_lock(lock)
+                }
             }
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
