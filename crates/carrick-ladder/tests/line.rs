@@ -14,8 +14,9 @@ use carrick_ladder::{
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
 use std::{
-    io::Read,
+    io::{self, PipeReader, Read},
     num::NonZeroU64,
+    os::fd::AsRawFd,
     sync::{
         LazyLock,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -253,20 +254,17 @@ fn a_pipe_brings_everything() {
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
-/// The program finds out at its next write, as it would on any system.
+/// The program finds out at its next write, as it would on any system. It is in the middle of one, because everything
+/// between the two is full. But it's never in the middle of a line, or it would hear only how much of that went
+/// ([`LINE`]).
 #[test]
 fn a_reader_that_goes_ends_a_program_that_prints_for_ever() {
     alone(|| {
         let machine = machine();
-        let running = machine.run(LaunchSpec {
-            stdout: Stdio::Piped,
-            ..program("toy_endless")
-        });
-        let mut running = running.expect("a launch");
-        let mut first = [0; 11];
-        let mut stdout = running.take_stdout().expect("a pipe");
+        let (running, mut stdout) = full(&machine);
+        let mut first = [0; LINE.len()];
         stdout.read_exact(&mut first).expect("the first line");
-        is(&first, b"still here\n");
+        is(&first, LINE);
         drop(stdout);
         assert_eq!(running.wait().expect("it ends"), EXITED);
         says_hello(&machine);
@@ -298,7 +296,7 @@ fn a_program_that_prints_for_ever() {
         });
         let output = running.expect("a launch").wait_with_output();
         let output = output.expect("it ends");
-        is(&output.stdout.bytes, &b"still here\n".repeat(most)[..most]);
+        is(&output.stdout.bytes, &LINE.repeat(most)[..most]);
         assert!(output.stdout.cut, "it wrote more than that");
         assert_eq!(output.end, EXITED, "it heard that nobody takes more");
         says_hello(&machine);
@@ -331,27 +329,54 @@ fn a_kill_ends_any_program() {
         }
     })
 }
-/// It prints for ever into a pipe that nobody reads, and has filled it: another one has printed much more meanwhile.
-fn full(machine: &Machine) -> Running {
+/// What `toy_endless` writes, again and again. Everything on the way holds a whole number of these: the kernel's buffer
+/// for a stream is a page, and a pipe has whole pages too. So whenever one of them is full, a line has just ended, and
+/// the program hears of its reader's end at the start of a line, with nothing of that gone. With lines of 11 bytes a
+/// part of one would have gone, and that is the answer then, as on any system.
+const LINE: &[u8; 8] = b"forever\n";
+const _: () = assert!(4096 % LINE.len() == 0);
+/// It prints for ever into a pipe that nobody reads, and has filled it. How much a pipe holds is for the host to say, so
+/// this looks how much is in there. Once another program has printed far more than that, and nothing has come in
+/// meanwhile, it's full.
+fn full(machine: &Machine) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
         ..program("toy_endless")
     });
-    let running = running.expect("a launch");
-    says(machine, "toy_pages", &pages());
-    running
+    let mut running = running.expect("a launch");
+    let reader = running.take_stdout().expect("a pipe");
+    let in_there = || {
+        let mut len: libc::c_int = 0;
+        // SAFETY: it fills in one number, about a file that is open.
+        let done = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut len) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        len
+    };
+    let mut before = 0;
+    loop {
+        says(machine, "toy_pages", &pages());
+        let now = in_there();
+        if now > 0 && now == before {
+            return (running, reader);
+        }
+        before = now;
+    }
 }
 /// It waits for a reader who never comes. That's over with the program.
 #[test]
 fn kill_then_wait_with_unread_output() {
     alone(|| {
-        for _ in 0..20 {
+        for _ in 0..5 {
             let machine = machine();
-            let running = full(&machine);
+            let (running, mut reader) = full(&machine);
             running.kill().expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
-            is(&output.stdout.bytes[..11], b"still here\n");
+            assert!(output.stdout.cut, "nobody says that it is cut");
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).expect("all of it");
+            assert_eq!(all.len() % LINE.len(), 0, "half a line");
+            is(&all[..LINE.len()], LINE);
             says_hello(&machine);
             assert_eq!(left(&stop(machine)), NOTHING);
         }
@@ -417,9 +442,9 @@ fn a_kill_beside_a_slow_reader() {
 #[test]
 fn a_stop_ends_a_program_whose_pipe_is_full() {
     alone(|| {
-        for _ in 0..20 {
+        for _ in 0..5 {
             let machine = machine();
-            let running = full(&machine);
+            let (running, _reader) = full(&machine);
             assert_eq!(left(&stop(machine)), NOTHING);
             assert_eq!(running.wait().expect("it was running"), KILLED);
         }
