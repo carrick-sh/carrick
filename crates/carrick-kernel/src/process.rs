@@ -49,16 +49,18 @@ impl<S: Sys> Pooled for Process<S> {
     }
 }
 impl<S: Sys> Process<S> {
-    /// One without a thread. The container doesn't know it yet.
-    fn new(
+    /// One without a thread. The container doesn't know it yet. `load` is how the load went, if it's over. That of
+    /// a copy is: its program has been running.
+    pub(crate) fn new(
         role: Ref<dyn ProcessRole<S>>,
         space: Ref<Space<S>>,
         container: Ref<Container<S>>,
+        load: Option<Result<(), StartError>>,
     ) -> Process<S> {
         Process {
             members: Gate::new(Members {
                 phase: Phase::Open,
-                load: None,
+                load,
                 thread: None,
             }),
             space: Locked::new(CurrentSpace(Some(space))),
@@ -79,13 +81,14 @@ impl<S: Sys> Process<S> {
             }
         })
     }
-    /// Its first thread, before anybody can run it. If somebody has ended the process already, the thread hears of
-    /// that now.
+    /// Its first thread, before anybody can run it. Only the kernel's own list has had the process until now, and nobody
+    /// ends one from there.
     pub(crate) fn gets(&self, at: &mut At<'_, ContainerL>, thread: &Ref<Thread<S>>) {
-        self.members.with(at, |members, at| {
-            if members.phase != Phase::Open {
-                thread.kill(at)
-            }
+        self.members.with(at, |members, _| {
+            check(
+                members.phase == Phase::Open,
+                "a process has ended before it had a thread",
+            );
             members.thread = Some(thread.clone())
         })
     }
@@ -247,14 +250,15 @@ impl<S: Sys> Kernel<S> {
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
         let container = Ref::new(at, self.containers, Container::new())?;
-        let process = Process::new(process, Space::new(at)?, container.clone());
+        let process = Process::new(process, Space::new(at)?, container.clone(), None);
         let process = Ref::new(at, self.processes, process)?;
         let program = Program {
             process: process.clone(),
             role: thread,
         };
         let place = Vacant::new(at)?;
-        let thread = self.new_thread(at, Some(program), Begin::Load(kind, what))?;
+        let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
+        let thread = self.new_thread(at, id, Some(program), Begin::Load(kind, what))?;
         container.begin(at, place, &thread)?;
         Ok(process)
     }

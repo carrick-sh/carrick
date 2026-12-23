@@ -92,9 +92,10 @@ impl<S: Sys> Hoard<S> {
             }
         }
         for _ in 0..stacks.unwrap_or(0) {
-            memory
-                .stacks
-                .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
+            memory.stacks.give(
+                &mut at.lend(),
+                self.stacks.pop().expect("a spare stack is still there"),
+            )
         }
         drain_here::<S>(&mut at.lend())
     }

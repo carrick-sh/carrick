@@ -36,8 +36,10 @@ carrick_wire::mistakes! {
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
     /// There is no memory for a thread, and the stack that was for it is lost.
-    LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
-        says "STACK: the threads don't have the stacks that are out"];
+    LaunchLosesItsStack => [
+        "carrick-ladder a_launch_without_memory"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-ladder a_fork_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
     UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
         says "STACK: the threads don't have the stacks that are out"];
@@ -290,6 +292,36 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// The vector registers and the thread pointer of a copy are those that the last program here has left.
+    ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
+        says "how the copy left"];
+    /// Its parent has been killed, and the child is there nevertheless.
+    CommitsBesideAKill => ["carrick-ladder a_parent_killed_before_the_commit_has_no_child"
+        says "it has a child"];
+    /// A child begins with its program, and only then looks whether it has been killed.
+    ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
+        says "a killed child runs its program"];
+    /// Two end a container at once, and each gives its own reason to those that it comes to first.
+    EachEndHasItsReason => ["carrick-ladder a_container_ends_for_one_reason"
+        says "why everybody has ended"];
+    /// A container is being ended, and hasn't come to a process yet that forks.
+    JoinsWhileEnding => ["carrick-ladder a_container_ends_as_a_process_forks"
+        says "a process joins a container that has ended"];
+    /// The first process of a container goes, and nobody ends the others.
+    ContainerOutlivesItsFirst => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "every thread sleeps, and the row isn't over"];
+    /// The first process has gone, and nobody waits for the others.
+    EmptyWithTheFirst => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "how many children had left by then"];
+    /// The host hears that a job is over as soon as its first process has gone.
+    JobWaitsForTheFirst => ["carrick-ladder the_job_ends_with_its_last_process"
+        says "a child still runs, and the job is over"];
+    /// Only the first few processes of a container hear that it ends.
+    EndsOnePortion => ["carrick-ladder a_container_ends_as_a_process_forks"
+        says "a container has ended, and a process in it hasn't heard of it"];
+    /// The idle check takes a child for lost that its parent hasn't committed yet.
+    UncommittedIsLost => ["carrick-ladder an_abandoned_child_leaves_nothing"
+        says "a thread could run, and nobody has queued it"];
     /// A personality changes its program's thread pointer, and the CPU never hears of it.
     ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
         says "how the program with another thread pointer left"];
@@ -380,7 +412,7 @@ carrick_wire::mistakes! {
         says "LEAVE: the machine is over, and a program isn't"];
     /// A container is ended before anybody is in it, and then its first process comes and never hears of it.
     StartsInWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "a container has ended, and a process in it hasn't heard of it"];
+        says "a process joins a container that has ended"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];
