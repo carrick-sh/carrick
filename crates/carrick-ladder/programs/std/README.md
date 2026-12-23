@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `main`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `main` at 0dca8939e7. Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 

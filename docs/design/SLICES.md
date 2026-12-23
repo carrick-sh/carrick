@@ -6,7 +6,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 
 ## Rules for every piece
 
-- **A pull request starts from `next`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. A draft may open before that, if it builds on `next` alone. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
+- **A pull request starts from `main`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. A draft may open before that, if it builds on `main` alone. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
 - **Clean room:** never read Linux, glibc, QEMU or other copyleft source.
 - **Planted mistakes ship with the piece.** Write down how your code could be wrong, and which test notices. Each such mistake stays in the tree, and CI plants it in every pull request of its lane and at every landing (`DESIGN.md` 8). That's for a changed test as much as for changed code. #4431 made a test 500 times faster, and it no longer noticed that SYSCALL left interrupts on. Nothing else did either. What no hook can reach, such as an instruction in assembly, you break by hand once, and the pull request says so.
 - **A test holds on a busy machine too,** when it passes and when it notices its planted mistake. Try both 100 times beside a load. Then give the whole test a single one of the host's cores, on Linux with `taskset -c 1`. There its CPUs run in turns, so a test that only gives them some fixed time fails each time, and not now and then. `nobody_leaves_idle_during_the_check` gave two CPUs 0.2 ms to go to sleep. On one core they met once in 500 rounds.
@@ -18,7 +18,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 - **Traits have no default answers,** and a test double fails on a call it didn't expect.
 - **Guest crates are `no_std` with no writable statics,** except the CPU leaves and the kernel binary. Neutral crates have no `cfg` for a CPU or a host.
 - **Releasing takes the token.** Nothing that holds a place in a gate or a lock is released by `Drop` (D3, RANK).
-- **To bring code from `main` or a spike:** first commit copies the files as they are, second commit changes them. Name the source commit.
+- **To bring code from `old` or a spike:** first commit copies the files as they are, second commit changes them. Name the source commit.
 - **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the rules of D3.
 - **The interface has one keeper, builder C.** If a signature is wrong, open a pull request that changes both sides. Don't work round it.
 - **Run `scripts/lint.sh` before you push.** It's what CI runs. If a lint is wrong about a line, write `#[expect(.., reason = "..")]`. If it's often wrong, say so, and it goes.
@@ -166,7 +166,7 @@ RAM is one mapping, aligned to 2 MiB, that a forked child doesn't inherit. It st
 - **The kick needs no signal handler.** Block the signal on the CPU's thread, unblock it only inside `KVM_RUN` with `KVM_SET_SIGNAL_MASK`, and keep a flag beside it (`machine.md` 1 has the loop). **Take the signal off the queue first, then read the flag.** The other way round lost 41 kicks of 104. The spike has this as a second way to kick; leave its `SIGUSR1` handler behind. A kick already pending must return before any guest instruction.
 - **Ring by exiting,** not with an `ioeventfd`. They are level in speed, and exiting works the same on the Mac. Expect 5 to 8 µs there and back for requests close together, and 16 to 18 µs when they are 1 ms apart.
 - `map_image` adds a read-only memory slot. **A guest write to it arrives as a device write,** and KVM would carry on past the instruction. Return `Stop::Broken`.
-- Take the x86 CPUID table from `main`: `crates/carrick-x86/src/cpuid.rs` becomes `carrick-cpu-model`. Turn on x2APIC, the TSC deadline timer, and KVM's own leaves for steal time and flushing, which the x86 leaf looks for.
+- Take the x86 CPUID table from `old`: `crates/carrick-x86/src/cpuid.rs` becomes `carrick-cpu-model`. Turn on x2APIC, the TSC deadline timer, and KVM's own leaves for steal time and flushing, which the x86 leaf looks for.
 - **Don't read** `crates/carrick-vmm-kvm/src/kvm.rs`. It names private Linux functions.
 
 *Tests:* the wake, kick and memory rows of 0.7, `no_signal_handler_is_installed`, and `a_write_to_an_image_stops_the_machine`.
@@ -265,7 +265,7 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 
 ## The order
 
-**A pull request starts from `next`, and never from another pull request.** A piece *lands* only when everything in its "needs" column has. Its draft may open earlier. Once 1.0b has landed the signatures are on `next`, so it builds, and only its tests are red.
+**A pull request starts from `main`, and never from another pull request.** A piece *lands* only when everything in its "needs" column has. Its draft may open earlier. Once 1.0b has landed the signatures are on `main`, so it builds, and only its tests are red.
 
 **First, up to the line:**
 
@@ -648,7 +648,7 @@ fn stack_at(place: usize) -> NonNull<u8>;     // in `Arch`: where `map_stack` pu
 | **1.0b** (#4433) | `panic`, `expect_used`, `unreachable` and `unimplemented` in `guest`. `stop` and `check` each expect one lint |
 | **1.0c** | All the rest |
 
-Each of them fixes what its own lines find. A pull request that was open when 1.0c landed fixes its findings when it merges `next`.
+Each of them fixes what its own lines find. A pull request that was open when 1.0c landed fixes its findings when it merges `main`.
 
 This is the whole of the new part of `Cargo.toml`:
 
@@ -785,7 +785,7 @@ done
 | `ref_`, `frames` and `tables` in `carrick-mem`, `sched` and `host` in `carrick-kernel` | the same, with one `#![expect]` at the top of each file | A count, the word that says the kernel is there, and who owns a slot. The reason names the partner |
 | `bytes` and `racy` in `carrick-wire` | the four lints for bytes, the same way | They are the mechanism |
 | The CPU leaves | `indexing_slicing` | Page tables and vectors are the CPU's own. Their machine code as bytes is an `#[expect]` at each place |
-| `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `main` |
+| `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `old` |
 
 - **Clippy sees only what it compiles.** The CPU leaves, the Mac's adapter and the guests are empty on the host, so each is linted for its real target.
 - **CI's file:** only the director can push a change to `.github/workflows/`. Send the text with the pull request. From then on the lists change in `scripts/lint.sh`, which anybody can.
@@ -1467,7 +1467,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes`. `toy_meets` is for `a_token_between_two_cpus` (1.6a) |
 | `toy_pages`, `toy_endless` | for the toy too. One writes twice what a stream holds, in one call and 8 times, the other writes until its output is refused (T6) |
 
-Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
+Don't take `x86_hello.S` from `old`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 
 **Where arm64's results come from:** GitHub's `ubuntu-24.04-arm` runner, which is real Linux on real arm64. A new job in `checks` runs every program there three times and compares it with the committed record: both outputs, the status, the kernel's version, and the program's SHA-256. Another kernel version is only printed, because GitHub has changed it three times since July. A changed *answer* fails. The Mac reads the record and refuses one for another program. Since 2.0 x86-64 has records too. Slice 2's programs have to be process 1, and the test program can't be the parent of one. Only `limits` has none there, because its answers depend on the CPU.
 
@@ -1496,7 +1496,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
-| `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
+| `a_call_that_does_nothing_costs_nothing` | 25 million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
 | `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have nothing out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks. The machine is the smallest that starts, so what a program keeps for ever runs it out of memory |
 | `nothing_a_program_passes_stops_the_kernel` | 10,000 calls with random numbers, from a printed seed. `CARRICK_SEED` runs one again |
 | `two_machines_at_once` (KVM) | two in one process |
@@ -1519,15 +1519,36 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `lines`, a pipe | 5.4 to 7.1 s | 2.67 to 3.24 s | 1.03 to 1.09 s |
 | `lines`, `Captured` | 40.8 s | | 6.0 s |
 
+**Early times on an M4,** with `against-docker` itself, by turns, at `26f7253364` (#4617, not on `next` then). They don't close the slice. Medians of 10 turns; a second run gave the same ratios:
+
+| | Docker | carrick | carrick / Docker |
+|---|---|---|---|
+| `calls`, when it still made ten million | 0.885 s | 0.636 s | 0.72 |
+| `lines`, a pipe | 1.183 s | 0.526 s | 0.44 |
+
+Docker's Linux ran in Colima's VM, with 2 CPUs and 2 GiB. `calls` took less than a second there, which is no measure, so it makes 25 million now.
+
+**The final times, which close the slice.** `against-docker` ran twice on each machine at `6942201e80` (#4641), with 10 turns for each program and side. Medians in seconds, Docker and carrick (#4570 has the spread):
+
+| | Run 1 | carrick / Docker | Run 2 | carrick / Docker |
+|---|---|---|---|---|
+| M4, `calls` | 2.21 and 1.58 | **0.72** | 2.21 and 1.58 | **0.72** |
+| M4, `lines` | 1.14 and 0.54 | **0.47** | 1.15 and 0.54 | **0.47** |
+| x86-64, `calls` | 6.83 and 4.81 | **0.70** | 6.96 and 4.83 | **0.69** |
+| x86-64, `lines` | 2.88 and 4.01 | **1.39** | 2.97 and 2.88 | **0.97** |
+
+- **x86-64 was measured in a virtual machine,** and not on bare metal as planned, because Docker doesn't run on the server itself. Carrick had its own machine inside that one, so each of its trips to the host cost more.
+- **`lines` on x86-64 isn't steady,** and we don't know why yet. It stays under 2, but it isn't as fast as Docker.
+
 ## 1.7 The x86-64 soft engine (D)
 
 *Crates:* `carrick-soft`, for what both engines share, and `carrick-soft-x86`. No kernel runs on them in this slice. Three pull requests, one after the other. Both crates are empty but on x86-64 Linux, like `carrick-kvm`, so the Mac has nothing to build or test here.
 
 ### 1.7a The import (needs 1.0d and 1.0e)
 
-**Commit 1 copies, commit 2 makes it build here with the seven fixes.** From `main` at `0dca8939e`, and the fixes from `spike/4397-x86`:
+**Commit 1 copies, commit 2 makes it build here with the seven fixes.** From `old` at `0dca8939e`, and the fixes from `spike/4397-x86`:
 
-| From `main` | Goes to | What stays behind |
+| From `old` | Goes to | What stays behind |
 |---|---|---|
 | `carrick-softcpu-x86/src` | `carrick-soft-x86` | the example, which needs `goblin` |
 | `carrick-softmmu/src` | `carrick-soft` | `arbiter.rs`, and the four switches: `CARRICK_SOFT_CHAIN`, `_JIT_CHAIN`, `_CODE_RESIDENCY` and `_CENSUS`, the census with it. What is the default today stays |
@@ -1677,5 +1698,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 There are 564 of them, and they are our own code. #4438 sorts them by the slice that first has all the calls they make on real Linux. **Slice 1 gains none:** all of them use Rust's standard library, which makes about ten kinds of call before `main`, and slice 1 has two. **From slice 2 on, a slice begins with its list from that table,** before its code is written, with fresh records from real Linux on both CPUs. The list is part of its "done when". A program is in the list and must pass, or it isn't in the list. DESIGN.md 7 has the calls of each slice, and what these programs need from the loader.
 
 ## The end of slice 1
+
+**Slice 1 was closed on 23 December 2026.** The final times are in 1.6b. This is what it had to show:
 
 Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Every planted mistake is caught, on each kind of CPU that can show it. No `todo!` names a piece of this slice. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.
