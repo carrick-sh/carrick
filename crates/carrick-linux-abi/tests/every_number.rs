@@ -265,7 +265,9 @@ impl X86PagingInfo {
 }
 
 /// Expected highest zero-length `write` address (`TASK_SIZE_MAX`) for each x86-64 paging mode.
-/// 4-level stays equal to `x86_64::USER_END` (`2^47 - 4096`); 5-level is `2^56 - 4096` per
+/// 4-level stays equal to `x86_64::USER_END` (`2^47 - 4096`).
+///
+/// DERIVED (not yet observed on a real 5-level host): 5-level expects `2^56 - 4096` per
 /// `docs.kernel.org` x86_64 5-level paging layout.
 fn expected_x86_user_end(mode: X86PagingMode) -> u64 {
     match mode {

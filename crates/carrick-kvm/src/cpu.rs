@@ -198,7 +198,10 @@ fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> 
 
 /// Explains `KVM_EXIT_FAIL_ENTRY` using Intel SDM Vol. 3C VM-instruction error numbers and
 /// VM-entry failure basic exit reasons (bit 31 set: 33, 34, 41).
-fn format_fail_entry(reason: u64, cpu: u32) -> String {
+///
+/// The CPU number reported by `KVM_EXIT_FAIL_ENTRY` is the host CPU (`fail_entry.cpu`), not the
+/// guest vCPU index.
+fn format_fail_entry(reason: u64, host_cpu: u32) -> String {
     let text = match reason {
         4 => Some("VMLAUNCH with non-clear VMCS"),
         5 => Some("VMRESUME with non-launched VMCS"),
@@ -211,9 +214,13 @@ fn format_fail_entry(reason: u64, cpu: u32) -> String {
     };
     match text {
         Some(text) => {
-            format!("KVM failed to enter the guest on CPU {cpu}: {text} (reason {reason:#x})")
+            format!(
+                "KVM failed to enter the guest on host CPU {host_cpu}: {text} (reason {reason:#x})"
+            )
         }
-        None => format!("KVM failed to enter the guest on CPU {cpu} (reason {reason:#x})"),
+        None => {
+            format!("KVM failed to enter the guest on host CPU {host_cpu} (reason {reason:#x})")
+        }
     }
 }
 
@@ -225,27 +232,27 @@ mod tests {
     fn fail_entry_is_explained_with_cpu_number() {
         assert_eq!(
             format_fail_entry(7, 2),
-            "KVM failed to enter the guest on CPU 2: VM entry with invalid control field(s) (reason 0x7)"
+            "KVM failed to enter the guest on host CPU 2: VM entry with invalid control field(s) (reason 0x7)"
         );
         assert_eq!(
             format_fail_entry(8, 1),
-            "KVM failed to enter the guest on CPU 1: VM entry with invalid host-state field(s) (reason 0x8)"
+            "KVM failed to enter the guest on host CPU 1: VM entry with invalid host-state field(s) (reason 0x8)"
         );
         assert_eq!(
             format_fail_entry(0x8000_0021, 3),
-            "KVM failed to enter the guest on CPU 3: VM-entry failure due to invalid guest state (reason 0x80000021)"
+            "KVM failed to enter the guest on host CPU 3: VM-entry failure due to invalid guest state (reason 0x80000021)"
         );
         assert_eq!(
             format_fail_entry(0x8000_0022, 0),
-            "KVM failed to enter the guest on CPU 0: VM-entry failure due to MSR loading (reason 0x80000022)"
+            "KVM failed to enter the guest on host CPU 0: VM-entry failure due to MSR loading (reason 0x80000022)"
         );
         assert_eq!(
             format_fail_entry(0x8000_0029, 0),
-            "KVM failed to enter the guest on CPU 0: VM-entry failure due to machine-check event (reason 0x80000029)"
+            "KVM failed to enter the guest on host CPU 0: VM-entry failure due to machine-check event (reason 0x80000029)"
         );
         assert_eq!(
             format_fail_entry(0x1234, 5),
-            "KVM failed to enter the guest on CPU 5 (reason 0x1234)"
+            "KVM failed to enter the guest on host CPU 5 (reason 0x1234)"
         );
     }
 }

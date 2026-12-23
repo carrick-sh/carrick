@@ -554,9 +554,10 @@ fn compare_cross_write<'a>(
     paging: &X86PagingInfo,
     kernel: &str,
 ) -> Result<(&'a [u8], &'a [u8]), String> {
-    // On 5-level paging, `edges.x86_64` has 3 mapped pages (0x400000..0x403000) with `msg` (`b"ok"`)
-    // at 0x400229, so `write(pipe, msg, 1<<47|48)` copies two 4 KiB chunks (8,192 bytes) before
-    // crossing the unmapped hole at 0x403000.
+    // DERIVED (not yet seen in full on a real 5-level host): on 5-level paging, `edges.x86_64` has
+    // 3 mapped pages (0x400000..0x403000) with `msg` (`b"ok"`) at 0x400229, so `write(pipe, msg,
+    // 1<<47|48)` copies two 4 KiB chunks (8,192 bytes) before crossing the unmapped hole at
+    // 0x403000, matching the 25,236-byte total in run 51201729112.
     const CROSS_WRITE_LEN: usize = 8192;
     let label_str = String::from_utf8_lossy(label);
     if let Some((payload, tail)) = rest.split_at_checked(CROSS_WRITE_LEN)
