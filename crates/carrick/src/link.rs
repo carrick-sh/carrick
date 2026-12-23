@@ -412,7 +412,7 @@ impl GuestBuf {
 mod tests {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use std::{array, thread};
+    use std::{array, sync::Barrier, thread};
 
     /// Its machine has gone already, so nobody is interrupted.
     fn wire() -> Arc<Wire> {
@@ -444,9 +444,15 @@ mod tests {
         })
     }
 
-    /// Several threads answer one CPU, and it looks all the while.
     #[test]
     fn each_answer_comes_once_and_whole() {
+        // On a busy machine the threads may take turns, and then nobody gets in anybody's way.
+        for _ in 0..4 {
+            several_threads_answer_one_cpu()
+        }
+    }
+    /// And it looks all the while.
+    fn several_threads_answer_one_cpu() {
         const THREADS: usize = 8;
         let (wire, cpu) = (wire(), CpuId(0));
         let answer = |slot: SlotId| Reply {
@@ -455,10 +461,13 @@ mod tests {
         };
         let mut missing: Vec<_> = (0..SLOTS).map(Some).collect();
         let mut odd = Vec::new();
+        // Each has so little to do that it would be over before the next one begins.
+        let together = Barrier::new(THREADS);
         thread::scope(|all| {
             let threads: [_; THREADS] = array::from_fn(|n| {
-                let wire = &wire;
+                let (wire, together) = (&wire, &together);
                 all.spawn(move || {
+                    together.wait();
                     for slot in (n..SLOTS).step_by(THREADS) {
                         let slot = SlotId(slot as u32);
                         wire.answer(slot, cpu, answer(slot));
