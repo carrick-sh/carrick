@@ -92,9 +92,8 @@ where
     let range = pages.and_then(|pages| hole(program, pages));
     let range = range.ok_or(StartError::NoMemory)?;
     map(space, at, me, range)?;
-    let sp = end(range)
-        .checked_sub(len as u64)
-        .ok_or(StartError::NoMemory)?;
+    let sp = range.end().checked_sub(len as u64);
+    let sp = sp.ok_or(StartError::NoMemory)?;
     let to = UserRange::new(sp, len).ok_or(StartError::NoMemory)?;
     let sp = UserVa::new(sp).ok_or(StartError::NoMemory)?;
     let mut to = Transfer::new(space, to);
@@ -145,20 +144,17 @@ fn no_map(e: MapError) -> StartError {
 /// The highest place for so many pages where the program has nothing, nor in the page below. There a program
 /// that needs more finds a hole, and not one of its own parts.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
-    let len = (pages.0.checked_add(1)?).checked_mul(PAGE)? as u64;
-    let free = |top: u64| {
-        let below = top.checked_sub(len).filter(|&below| below >= LOWEST)?;
-        let meets = |part: VaRange| part.start.get() < top && end(part) > below;
-        (!program.parts().any(|part| meets(part.pages))).then_some(below)
+    let all = Pages(pages.0.checked_add(1)?);
+    let len = all.0.checked_mul(PAGE)? as u64;
+    let free = |end: u64| {
+        let start = UserVa::new(end.checked_sub(len)?)?;
+        let range = VaRange { start, pages: all };
+        let taken = program.parts().any(|part| part.pages.meets(range));
+        (start.get() >= LOWEST && !taken).then_some(start)
     };
     // The highest is right below a part, or at the end of the user half.
-    let tops = program.parts().map(|part| part.pages.start.get());
-    let below = once(UserVa::END).chain(tops).filter_map(free).max()?;
-    let start = UserVa::new(below.checked_add(PAGE as u64)?)?;
+    let ends = program.parts().map(|part| part.pages.start.get());
+    let below = once(UserVa::END).chain(ends).filter_map(free).max()?;
+    let start = UserVa::new(below.get().checked_add(PAGE as u64)?)?;
     Some(VaRange { start, pages })
-}
-/// The first address behind it. It can't be too large, because all of it is in the user half.
-fn end(range: VaRange) -> u64 {
-    let len = range.pages.0.saturating_mul(PAGE) as u64;
-    range.start.get().saturating_add(len)
 }

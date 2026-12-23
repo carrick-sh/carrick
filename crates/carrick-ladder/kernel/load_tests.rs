@@ -196,13 +196,16 @@ pub fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
 
 const HEADER: usize = size_of::<FileHeader>();
 const CODE_AT: u64 = 0x40_0000;
-/// A program whose first part has its headers and `code`, and that has `more` of memory only.
+/// The last page of the user half.
+const LAST: u64 = UserVa::END - PAGE as u64;
+/// A program whose first part begins at `at` and has its headers and `code`, and that has `more` of memory
+/// only.
 struct Made {
     file: [u8; 1024],
     len: usize,
 }
 impl Made {
-    fn new(code: &[u8], more: &[Segment]) -> Made {
+    fn new(at: u64, code: &[u8], more: &[Segment]) -> Made {
         let mut file = [0; 1024];
         let front = HEADER + (1 + more.len()) * size_of::<Segment>();
         let len = (front.next_multiple_of(16) + code.len()) as u64;
@@ -212,7 +215,7 @@ impl Made {
             kind: FileKind::FIXED,
             machine: Regs::MACHINE,
             version: 1,
-            entry: Address(CODE_AT + front.next_multiple_of(16) as u64),
+            entry: Address(at + front.next_multiple_of(16) as u64),
             segments: FileOffset(HEADER as u64),
             sections: FileOffset(0),
             flags: 0,
@@ -227,7 +230,7 @@ impl Made {
         let own = Segment {
             flags,
             file_len: len,
-            ..memory(CODE_AT, len)
+            ..memory(at, len)
         };
         to.put(&header).expect("room");
         for segment in core::iter::once(&own).chain(more) {
@@ -263,7 +266,7 @@ const PUSHES: &[u8] = b"\x50\xeb\xfd"; // push rax; jmp -3
 const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!; b -4
 
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
-/// It's as high as it can be.
+/// It's as high as it can be. The code itself may be in the last page.
 pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     // What is below `sp` and what is there, and the hole.
     const NEEDS: u64 = 32 + 1 + 1;
@@ -273,7 +276,8 @@ pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let mut parts = [memory(0, 0); 5];
         let count = cx.below(parts.len() + 1);
         // How many pages below the end the stack ends, in the first gap that is large enough.
-        let (mut below, mut expected) = (0, None);
+        let on_top = cx.below(2) == 1;
+        let (mut below, mut expected) = (u64::from(on_top), None);
         for part in &mut parts[..count] {
             let gap = [0, 1, NEEDS - 1, NEEDS, NEEDS + 1][cx.below(5)];
             if gap >= NEEDS {
@@ -288,7 +292,7 @@ pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         for n in 1..count {
             parts.swap(n, cx.below(n + 1));
         }
-        let made = Made::new(PUSHES, &parts[..count]);
+        let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, &parts[..count]);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
         let mut regs = Regs::start(start.pc, start.sp);
@@ -320,7 +324,7 @@ pub fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
 }
 fn run_out(cx: &mut Cx) {
     const FAR: u64 = 1 << 32;
-    let sized = |pages: usize| Made::new(PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
+    let sized = |pages: usize| Made::new(CODE_AT, PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
     let try_with = |cx: &mut Cx, pages: usize| {
         let (space, start) = start(cx, &[c"p"], &[], sized(pages).file());
         drop(space);
@@ -340,6 +344,18 @@ fn run_out(cx: &mut Cx) {
         assert_eq!(try_with(cx, pages), Err(StartError::NoMemory), "{pages}");
         assert_eq!(free_frames(cx), free, "it kept something");
     }
+    // Its parts take all there is, and leave no room for a stack.
+    let lowest = 1 << 16;
+    let after = CODE_AT + PAGE as u64;
+    let all = [
+        memory(lowest, CODE_AT - lowest),
+        memory(after, UserVa::END - after),
+    ];
+    let (space, none) = start(cx, &[c"p"], &[], Made::new(CODE_AT, PUSHES, &all).file());
+    assert_eq!(none, Err(StartError::NoMemory));
+    drop(space);
+    cx.drain();
+    assert_eq!(free_frames(cx), free, "it kept something");
     // `free_frames` leaves out 64 for its own list. From there down, one by one, it runs out for each thing
     // that `place` needs, the last one first.
     let mut refused = 0;
@@ -359,7 +375,7 @@ fn run_out(cx: &mut Cx) {
 /// What isn't a program for this CPU is an answer. If parts of it share a page, that is another one, because
 /// Linux may run it.
 pub fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
-    let beside_itself = Made::new(PUSHES, &[memory(CODE_AT, 1)]);
+    let beside_itself = Made::new(CODE_AT, PUSHES, &[memory(CODE_AT, 1)]);
     for _ in 0..cx.rounds() {
         for (file, why) in [
             (&[] as &[u8], StartError::BadProgram),

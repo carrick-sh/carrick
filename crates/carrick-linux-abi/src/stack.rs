@@ -16,7 +16,8 @@
 //! table for arm64. `tests/stack.rs` asks real Linux on both CPUs, and it is the same.
 //!
 //! Without arguments, a program still gets one, and that is empty. So it is on Linux, and `tests/stack.rs`
-//! shows it.
+//! shows it. How long a string may be isn't decided here. Linux's `execve` takes 128 KiB, and that is a rule
+//! for a program that starts another one.
 use crate::{Payload, Program};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;

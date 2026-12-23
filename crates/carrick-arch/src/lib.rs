@@ -267,6 +267,17 @@ pub struct VaRange {
     pub start: UserVa,
     pub pages: Pages,
 }
+impl VaRange {
+    /// The first address behind it.
+    pub fn end(self) -> u64 {
+        let len = self.pages.0.saturating_mul(PAGE) as u64;
+        self.start.get().saturating_add(len)
+    }
+    /// Whether there is a page that both have.
+    pub fn meets(self, other: VaRange) -> bool {
+        self.start.max(other.start).get() < self.end().min(other.end())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum UserOp {

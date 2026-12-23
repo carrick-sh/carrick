@@ -193,14 +193,7 @@ fn meets_earlier(elf: &Elf<'_>, n: usize, pages: VaRange) -> bool {
         0
     };
     let mut earlier = parts(elf).take(n).skip(first);
-    earlier.any(|part| meet(part.pages, pages))
-}
-fn meet(a: VaRange, b: VaRange) -> bool {
-    // Whether the lower one goes on to where the other one begins. The sum can't be too large, because
-    // both are in the user half.
-    let (low, high) = if a.start <= b.start { (a, b) } else { (b, a) };
-    let len = low.pages.0.saturating_mul(PAGE_LEN) as u64;
-    low.start.get().saturating_add(len) > high.start.get()
+    earlier.any(|part| part.pages.meets(pages))
 }
 /// The specification lets us give more than a file asks for, but nothing if it asks for nothing.
 fn rights(flags: SegmentFlags) -> Option<Rights> {

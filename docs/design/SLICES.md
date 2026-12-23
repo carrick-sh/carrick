@@ -1223,8 +1223,18 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 - **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once from `BootRecord::seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
 - **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
+- **Who decides the edges:**
 
-*Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself: every byte, every right, and then it runs), `a_stack_ends_at_a_hole`, `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`; on Linux, `a_program_finds_what_linux_gives_it` and `a_stack_runs_only_if_the_file_says_so`. **1.5b (C)** is the rest.
+| A launch where | Who decides | What happens |
+|---|---|---|
+| the program is too big for the machine | `Space::map`, before it takes any memory for that part or as soon as there is none left | `NoMemory`, and what was mapped goes with the space |
+| the parts leave no room for a stack | `load.rs`, when it looks for a place, but such a program is too big for any machine that we have, so `Space::map` says it first | `NoMemory` |
+| code is in the last page of the user half | nobody has to: the stack goes below it | it runs, as on Linux |
+| there are no arguments | `stack.rs` | the program gets one that is empty, as on Linux |
+| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` brings it in slice 3 with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
+| two parts share a page | `Program::parse` | `SharedPage`, so that the embedder hears of the first real one |
+
+*Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself: every byte, every right, and then it runs), `a_stack_ends_at_a_hole`, `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve` and `a_stack_runs_only_if_the_file_says_so`. **1.5b (C)** is the rest.
 
 *Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`.
 

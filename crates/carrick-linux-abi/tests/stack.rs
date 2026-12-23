@@ -253,6 +253,21 @@ mod linux {
         }
     }
 
+    /// Linux takes no string that is longer than 32 pages with its zero, execve(2). That is a rule for a
+    /// program that starts another one. A launch comes from outside, and may have a longer one.
+    #[test]
+    fn a_launch_may_have_a_longer_string_than_execve() {
+        let (_, file) = dumpers().remove(0);
+        let long = |len| CString::new(vec![b'x'; len]).unwrap();
+        let most = 32 * PAGE - 1;
+        compare("the longest", &file, &[c"p", &long(most)], &[]);
+        let one_more = long(most + 1);
+        let linux = run(&file, &[c"p", &one_more], &[]);
+        assert_eq!(linux.unwrap_err().raw_os_error(), Some(libc::E2BIG));
+        let found = ours(&file, &[c"p", &one_more], &[], [7; 16], 0x7000_0000).read();
+        assert_eq!(found.args, [c"p", &one_more]);
+    }
+
     /// Whether a program may run what is on its stack. It jumps to the first byte there, and that is no
     /// instruction. So it ends in one way if it may, and in another if it may not.
     #[test]

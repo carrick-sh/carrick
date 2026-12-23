@@ -365,7 +365,6 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::ptr;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
