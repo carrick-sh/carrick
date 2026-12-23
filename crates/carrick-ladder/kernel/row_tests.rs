@@ -126,7 +126,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     OVER.store(true, Release);
 }
 /// No thread will ever run again, so every count is exact. Every row ends here, and wants all of it back.
-fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
+fn quiet(_: &mut AllIdle<'_, Machine>) {
     assert!(
         OVER.load(Acquire),
         "every thread sleeps, and the row isn't over"
@@ -141,7 +141,6 @@ fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);
-    Cpu::halt(HaltCode::DONE)
 }
 /// How many are out. While other CPUs are busy, that may have changed already.
 fn left(made: Count, gone: Count) -> u64 {

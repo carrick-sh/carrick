@@ -9,7 +9,7 @@ use carrick_sync::{
 use carrick_wire::{End, How, StartError, check, must, stop, wrong};
 
 pub struct Process<S: Sys> {
-    members: Gate<Members, MembersL, S>,
+    pub(crate) members: Gate<Members, MembersL, S>,
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
 }
@@ -151,7 +151,7 @@ impl<S: Sys> Kernel<S> {
 }
 
 /// How far a process has come. Until slice 3 it has one thread, which is in it until its very last act.
-struct Members {
+pub(crate) struct Members {
     phase: Phase,
     /// How the load went, once it's over.
     load: Option<Result<(), StartError>>,
@@ -177,12 +177,12 @@ impl Members {
     }
 }
 #[derive(Clone, Copy, Debug)]
-enum Want {
+pub(crate) enum Want {
     Loaded,
     Sole(ThreadId),
     Closed,
 }
-enum Got {
+pub(crate) enum Got {
     Loaded(Result<(), StartError>),
     Sole(Sole),
     Closed(End),

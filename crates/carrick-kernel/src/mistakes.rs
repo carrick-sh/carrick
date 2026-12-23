@@ -40,4 +40,11 @@ carrick_wire::mistakes! {
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
         says "LEAVE: the last thread left a process that hadn't ended"];
+    /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
+    IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
+    /// ended, and may ask for its output too early.
+    ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    /// The last program has let go of a stream, and nobody tells the host.
+    CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
 }
