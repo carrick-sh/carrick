@@ -1159,6 +1159,34 @@ fn string_instructions_rep_movsb_stosb_cmpsb_work_across_pages() {
     );
 }
 
+/// If `REPE SCAS` meets a missing page half way, whoever serves the fault sees the flags as they were before the
+/// instruction (Intel's manual, volume 2B, "REPE/REPZ"). The registers say how far it came. The engine takes a break after
+/// 4096 rounds, and that must not show either.
+#[test]
+fn a_fault_in_the_middle_of_a_comparison_keeps_the_flags() {
+    let code = [0xf3, 0xae, 0x0f, 0x05]; // repe scasb; syscall
+    let (data, before) = (0x1000_0000_u64, 0x202 | 0x881); // OF, SF and CF. A comparison of equal bytes gives ZF and PF
+    for good in [1, 100, 4095, 4096, 4097, 9000] {
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        mem.map_range(data, 3 * 4096, PagePerms::USER_RW);
+        let hole = data + 3 * 4096;
+        let ctx = cpu.context_mut();
+        ctx.rflags = before;
+        (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (0, good + 7);
+        ctx.gpr[reg::RDI] = hole - good;
+        let end = loop {
+            match cpu.step_block(&mut mem).unwrap() {
+                SoftCpuExit::Continue { .. } => {}
+                end => break end,
+            }
+        };
+        assert_eq!(end, pf(va, PF_ERR_USER, hole), "after {good} rounds");
+        let ctx = cpu.context();
+        assert_eq!((ctx.gpr[reg::RDI], ctx.gpr[reg::RCX]), (hole, 7));
+        assert_eq!(ctx.rflags, before, "the flags after {good} rounds");
+    }
+}
+
 #[test]
 fn alias_writes_advance_code_frame_generation() {
     let (mut cpu, mut mem, code_va) = setup_snippet(&[0x48, 0x89, 0x07, 0x0F, 0x05]);

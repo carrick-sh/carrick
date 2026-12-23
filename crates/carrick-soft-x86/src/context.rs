@@ -2411,9 +2411,13 @@ fn step_string_op(
     } else {
         REP_ITERATION_BUDGET
     };
-    let mut completed = 0;
+    let (mut completed, before) = (0, ctx.rflags);
     while !has_rep || ctx.gpr[reg::RCX] != 0 {
         if completed == budget {
+            if kind >= 3 && before & (1 << 8) == 0 {
+                // Only the engine takes a break here. If the rest faults, the flags must be those from before all of it.
+                ctx.rflags = before;
+            }
             ctx.rip = insn_va;
             ctx.exit_insn_va = insn_va;
             ctx.exit_reason = EXIT_REASON_RESTART;
