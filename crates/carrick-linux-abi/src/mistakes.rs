@@ -20,6 +20,12 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// Something above the low half of a count says that there are too many records.
+    UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "4294967296 pieces at 0xffffffffffffffff"];
+    /// `writev` and `poll` take more records than Linux does.
+    NoLimitToACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "1001 descriptors at 0x1000"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }

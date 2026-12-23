@@ -10,7 +10,9 @@ use crate::{
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Answer, Call, Errno, ExitCode, Fd, FromArg, Status, Word};
+use carrick_linux_abi::{
+    Answer, Call, Errno, ExitCode, Fd, FromArg, Iovec, Limit, Many, PollFd, Status, Word,
+};
 use carrick_mem::{Sys, UserRange};
 use carrick_wire::{Count, Record, index, wrong};
 
@@ -122,15 +124,22 @@ impl Arg {
         }
         self.buffer(Arg(size_of::<T>() as u64)).map(Some)
     }
-    /// The same for so many records, one behind the other.
-    pub fn records<T: Record>(self, count: Arg) -> Result<UserRange, Errno> {
-        let one = size_of::<T>() as u64;
-        let len = if wrong!(ManyRecordsWrapAround) {
-            Some(count.0.wrapping_mul(one))
-        } else {
-            count.0.checked_mul(one)
-        };
-        self.buffer(Arg(len.ok_or(Errno::EFAULT)?))
+    /// The pieces of writev(2): so many [`Iovec`]s, one behind the other. More than 1024 are EINVAL, wherever they are.
+    /// And if there are none, nobody looks at the address.
+    pub fn pieces(self, count: Arg) -> Result<UserRange, Errno> {
+        let count = count.read::<Many>(Errno::EINVAL)?;
+        let count = count.up_to(Many::MOST_PIECES).ok_or(Errno::EINVAL)?;
+        if count.is_none() && !wrong!(NoPiecesNeedAPlace) {
+            return Arg(0).buffer(Arg(0));
+        }
+        self.buffer(Arg(count.bytes_of::<Iovec>() as u64))
+    }
+    /// What poll(2) and ppoll(2) are asked: so many [`PollFd`]s. More than the process may have open (the soft
+    /// `RLIMIT_NOFILE`) are EINVAL, wherever they are. Unlike in `writev`, a bad address is EFAULT with none too.
+    pub fn polled(self, count: Arg, may_be_open: Limit) -> Result<UserRange, Errno> {
+        let count = count.read::<Many>(Errno::EINVAL)?;
+        let count = count.up_to(may_be_open).ok_or(Errno::EINVAL)?;
+        self.buffer(Arg(count.bytes_of::<PollFd>() as u64))
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.
     pub fn is_length_of<T: Record>(self) -> Result<(), Errno> {

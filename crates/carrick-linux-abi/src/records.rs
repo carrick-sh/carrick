@@ -2,9 +2,9 @@
 //!
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
-use crate::{FdWord, Pid, Signal, SignalSet, Status};
+use crate::{FdWord, FromArg, Pid, Signal, SignalSet, Status, call::only_here::OnlyHere};
 use carrick_arch::UserVa;
-use carrick_wire::{record, wrong};
+use carrick_wire::{Record, low_half, record, wrong};
 use core::{ffi::CStr, time::Duration};
 
 /// Records in which each bit says something.
@@ -46,6 +46,36 @@ impl Word {
 impl From<UserVa> for Word {
     fn from(at: UserVa) -> Word {
         Word(at.get())
+    }
+}
+
+/// How many records lie one behind the other. writev(2) and poll(2) pass one, and Linux reads it as an `unsigned int`:
+/// the low half, whatever is above. Each of them has a limit of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Many(u32);
+impl Many {
+    /// `IOV_MAX`: `writev` answers EINVAL to more, and says so before it looks at any of them.
+    pub const MOST_PIECES: Limit = Limit(1024);
+
+    /// `None` if there are more than that.
+    pub fn up_to(self, most: Limit) -> Option<Many> {
+        let few = u64::from(self.0) <= most.0 || wrong!(NoLimitToACount);
+        few.then_some(self)
+    }
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+    /// How long they are together. No count of 32 bits can make that wrap around.
+    pub const fn bytes_of<T: Record>(self) -> usize {
+        (self.0 as usize).saturating_mul(size_of::<T>())
+    }
+}
+impl OnlyHere for Many {}
+impl FromArg for Many {
+    fn from_arg(raw: u64) -> Option<Many> {
+        let low = low_half(raw);
+        let refused = wrong!(UpperHalfOfACount) && u64::from(low) != raw;
+        (!refused).then_some(Many(low))
     }
 }
 

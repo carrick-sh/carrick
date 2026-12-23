@@ -3,7 +3,7 @@
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs};
 use carrick_linux_abi::{
-    Aarch64, Answer, Call, Errno, Fd, Iovec, OpenFlags, Pid, PollFd, Rlimit, Signal, SignalSet,
+    Aarch64, Answer, Call, Errno, Fd, Limit, OpenFlags, Pid, PollFd, Rlimit, Signal, SignalSet,
     Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
@@ -267,20 +267,47 @@ fn a_record_is_all_in_the_user_half() {
             assert_eq!(Arg::from(Word::from(from)).record::<Rlimit>(), want);
         }
     }
-    for (from, count, want) in [
-        (0, 0, at(0, 0)),
-        (4096, 3, at(4096, 48)),
-        (TOP - 32, 2, at(TOP - 32, 32)),
-        (TOP - 32, 3, Err(Errno::EFAULT)),
-        // So many that their length begins again at 0, or at 16.
-        (4096, 1 << 60, Err(Errno::EFAULT)),
-        (4096, 1 << 60 | 1, Err(Errno::EFAULT)),
-        (4096, u64::MAX, Err(Errno::EFAULT)),
+}
+/// `tests/linux.rs` asks real Linux for all of these. It reads the low half of a count.
+#[test]
+fn each_call_counts_its_records_in_its_own_way() {
+    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
+    const TOP: u64 = UserVa::END;
+    const HIGH: u64 = 1 << 32;
+    let (bad, many) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
+    let open = Limit(1000);
+    for (from, count, pieces, polled) in [
+        (4096, 0, at(0, 0), at(4096, 0)),
+        // Without any, only `poll` looks at the address.
+        (u64::MAX, 0, at(0, 0), bad),
+        (u64::MAX, HIGH, at(0, 0), bad),
+        (4096, 3, at(4096, 48), at(4096, 24)),
+        (4096, HIGH | 3, at(4096, 48), at(4096, 24)),
+        (4096, 1 << 60 | 1, at(4096, 16), at(4096, 8)),
+        // So many that their length begins again at 0.
+        (4096, 1 << 60, at(0, 0), at(4096, 0)),
+        (TOP - 32, 2, at(TOP - 32, 32), at(TOP - 32, 16)),
+        (TOP - 32, 3, bad, at(TOP - 32, 24)),
+        (TOP - 32, 5, bad, bad),
+        (4096, 1000, at(4096, 16_000), at(4096, 8000)),
+        (4096, 1001, at(4096, 16_016), many),
+        (4096, 1024, at(4096, 16_384), many),
+        (4096, 1025, many, many),
+        // Too many comes before a bad address.
+        (u64::MAX, 1000, bad, bad),
+        (u64::MAX, 1025, many, many),
+        (u64::MAX, 1 << 31, many, many),
+        (4096, u64::MAX, many, many),
     ] {
-        for (_, [many, len, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
-            let got = many.records::<Iovec>(len);
-            assert_eq!(got, want, "{count} records at {from:#x}");
+        for (_, [place, n, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
+            assert_eq!(place.pieces(n), pieces, "{count} pieces at {from:#x}");
+            let got = place.polled(n, open);
+            assert_eq!(got, polled, "{count} descriptors at {from:#x}");
         }
+    }
+    for [_, most] in [one(u32::MAX.into())] {
+        let all = one(4096)[0].polled(most, Limit::INFINITY);
+        assert_eq!(all, at(4096, 8 * u32::MAX as usize));
     }
 }
 /// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.
