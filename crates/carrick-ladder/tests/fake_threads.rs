@@ -130,6 +130,9 @@ fn two_cpus_switch_threads() {
 #[test]
 fn a_stack_lives_twice() {
     const LIVES: usize = if cfg!(miri) { 5 } else { 10_000 };
+    const WORDS: usize = KernelStack::LEN / 8;
+    /// What arm64 leaves at the end. x86-64 leaves less.
+    const REGISTERS: usize = 96 / 8;
     static STEPS: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn once(life: usize) -> ! {
         STEPS.store(2 * life, Relaxed);
@@ -144,17 +147,22 @@ fn a_stack_lives_twice() {
             // SAFETY: whoever had it has left for good.
             let mut stack = unsafe { stack(3) };
             let new = FakeCpu::prepare_stack(&mut stack, once, life);
+            // SAFETY: nobody is on it, now and after its last life.
+            let words = || unsafe { stack.lowest().cast::<[u64; WORDS]>().as_ref() };
+            let first = words()[WORDS - REGISTERS..].iter();
+            assert_eq!(
+                first.filter(|word| **word == KernelStack::UNUSED).count(),
+                0,
+                "a new thread's first registers aren't on its stack"
+            );
             // SAFETY: nobody else knows these threads.
             let left = unsafe { run(new) };
             assert_eq!(STEPS.load(Relaxed), 2 * life);
             // SAFETY: as above.
             unsafe { run(left) };
             assert_eq!(STEPS.load(Relaxed), 2 * life + 1);
-            let end = stack.lowest().cast::<[u64; KernelStack::LEN / 8]>();
-            // SAFETY: nobody is on it.
-            let unused = unsafe { end.as_ref() }
-                .iter()
-                .all(|word| *word == KernelStack::UNUSED);
+            let mut rest = words()[..WORDS - REGISTERS].iter();
+            let unused = rest.all(|word| *word == KernelStack::UNUSED);
             assert!(unused, "a host thread uses the stack's own memory");
         }
         FakeCpu::halt(HaltCode(4))
@@ -170,6 +178,8 @@ fn a_kernel_starts_as_on_a_real_cpu() {
     static STARTED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
     fn main(record: &'static BootRecord, cpu: CpuId) -> ! {
         assert_eq!(FakeCpu::cpu().id, cpu);
+        let first = FakeCpu::cpu().pending.swap(0, SeqCst);
+        assert_eq!(first, CpuHead::HOST, "a CPU looks once at the start");
         let slots = FakeCpu::window(Frame(record.slots / PAGE as u64)).cast::<u8>();
         assert!(
             NonNull::from(record).cast::<u8>() < slots,
@@ -187,7 +197,7 @@ fn a_kernel_starts_as_on_a_real_cpu() {
         assert_eq!(STARTED.each_ref().map(|cpu| cpu.load(SeqCst)), [1, 1]);
         assert_eq!((record.protocol, record.cpus), (PROTOCOL, 2));
         assert_eq!(record.ram_len, RAM);
-        assert_eq!(record.counter_hz, 1_000_000_000);
+        assert_eq!(record.counter_hz, FakeCpu::HZ);
         let places = [
             record.ram_base,
             record.crash,
@@ -196,6 +206,52 @@ fn a_kernel_starts_as_on_a_real_cpu() {
             record.free_base,
         ];
         assert!(places.is_sorted(), "{places:x?}");
+    })
+}
+
+/// A machine isn't over before every CPU has halted, or sleeps with nothing left to do. CPU 1 has something left,
+/// because it was woken.
+#[test]
+fn a_crash_after_a_halt_counts() {
+    fn main(_: &'static BootRecord, cpu: CpuId) -> ! {
+        if cpu == CpuId(0) {
+            FakeCpu::wake(CpuId(1));
+            FakeCpu::halt(HaltCode::DONE)
+        }
+        while FakeCpu::cpu().pending.swap(0, SeqCst) & CpuHead::WAKE == 0 {
+            FakeCpu::idle()
+        }
+        panic!("CPU 1 has found a broken invariant")
+    }
+    let why = "CPU 1 has found a broken invariant";
+    stops("a_crash_after_a_halt_counts", why, || {
+        FakeCpu::boot(setup(2), main);
+    })
+}
+/// In whatever order they say it. CPU 2 says nothing and sleeps, and its alarm is far away.
+#[test]
+fn whatever_isnt_done_is_the_result() {
+    fn main(_: &'static BootRecord, cpu: CpuId) -> ! {
+        match cpu.0 {
+            0 => {
+                // It never hears of it.
+                FakeCpu::alarm(Some(FakeCpu::now()));
+                FakeCpu::halt(HaltCode::DONE)
+            }
+            1 => FakeCpu::halt(HaltCode(9)),
+            _ => {
+                let in_an_hour = FakeCpu::now().0 + 3600 * FakeCpu::HZ;
+                FakeCpu::alarm(Some(Ticks(in_an_hour)));
+                loop {
+                    FakeCpu::idle();
+                    FakeCpu::cpu().pending.swap(0, SeqCst);
+                }
+            }
+        }
+    }
+    alone("whatever_isnt_done_is_the_result", || {
+        let (code, _) = FakeCpu::boot(setup(3), main);
+        assert_eq!(code, HaltCode(9), "one CPU hid what another said")
     })
 }
 

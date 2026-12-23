@@ -81,6 +81,7 @@ impl KernelFile {
         })
     }
     /// No kernel, for a test whose kernel is code of its own. It gets what a kernel finds around it in RAM.
+    #[doc(hidden)]
     pub fn none() -> KernelFile {
         let nothing = RegisterValue {
             register: 0,

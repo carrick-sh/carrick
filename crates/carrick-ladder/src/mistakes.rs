@@ -12,15 +12,45 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
+    /// A machine is over at the first halt, whatever the other CPUs still do.
+    TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// One CPU says that all is well, and nobody looks at what the others said.
+    OneDoneIsEnough => ["carrick-ladder whatever_isnt_done_is_the_result"
+        says "one CPU hid what another said"];
+    /// A program never finds what the last one left in the CPU's registers.
+    EveryProgramStartsClean => ["carrick-ladder a_register_stays_until_the_kernel_loads_another"
+        says "is gone by itself"];
     /// A flush for this CPU only.
     FlushForgetsTheOthers => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
         says "CPU 1 still has the old page"];
+    /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
+    /// before the entries change looks right.
+    AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"
+        says "a flush reached what changed after it began"];
+    /// Of two flushes that overlap, whichever ends last says what a CPU finds.
+    AnOldFlushBringsItBack => ["carrick-ladder a_flush_is_for_what_changed_before_it"
+        says "an old flush brought back an old page"];
+    /// A CPU looks at an entry only when a program uses the page.
+    NobodyLooksAhead => ["carrick-ladder a_cpu_may_look_before_a_page_is_used"
+        says "didn't look before it used the page"];
+    /// A copy lets go of the page before it has moved the bytes. Then a flush doesn't wait for it.
+    ThePageIsLetGoTooEarly => ["carrick-ladder nobody_is_left_in_an_old_page"
+        says "a copy went on in a page that was gone"];
     /// A CPU that looks into the tables each time. A flush that is missing never shows.
     NothingIsRemembered => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
         says "forgot the old page by itself"];
     /// A CPU that finds a new page at once, although nobody has published it.
     AnEmptyEntryIsReadAgain => ["carrick-ladder a_new_page_is_there_once_it_is_published"
         says "found what nobody has published"];
+    /// A CPU never sees a new page before somebody has published it.
+    NothingIsThereTooEarly => ["carrick-ladder a_new_page_may_be_there_too_early"
+        says "never saw a page too early"];
+    /// Whoever takes the kernel's entries in a first table for a program's doesn't notice.
+    TheKernelsPartIsEmpty => ["carrick-ladder the_kernels_part_is_no_programs"
+        says "passes, and should stop"];
+    /// A program comes back only if there is something in `pending`.
+    NobodyComesBackForNothing => ["carrick-ladder a_program_may_come_back_for_nothing"
+        says "never came back for nothing"];
     /// A CPU that runs what is in the frame now.
     NewCodeRunsAtOnce => ["carrick-ladder code_runs_as_it_was_published"
         says "ran code that nobody has published"];
