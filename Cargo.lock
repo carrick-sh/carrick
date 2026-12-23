@@ -185,6 +185,8 @@ dependencies = [
  "carrick-linux-abi",
  "carrick-machine",
  "carrick-mem",
+ "carrick-soft",
+ "carrick-soft-x86",
  "carrick-sync",
  "carrick-wire",
  "libc",
@@ -235,6 +237,28 @@ name = "carrick-model"
 version = "0.0.0"
 dependencies = [
  "loom",
+]
+
+[[package]]
+name = "carrick-soft"
+version = "0.0.0"
+dependencies = [
+ "carrick-model",
+ "carrick-wire",
+ "libc",
+ "loom",
+]
+
+[[package]]
+name = "carrick-soft-x86"
+version = "0.0.0"
+dependencies = [
+ "carrick-cpu-model",
+ "carrick-machine",
+ "carrick-soft",
+ "carrick-wire",
+ "iced-x86",
+ "libc",
 ]
 
 [[package]]
@@ -345,6 +369,15 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "iced-x86"
+version = "1.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c447cff8c7f384a7d4f741cfcff32f75f3ad02b406432e8d6c878d56b1edf6b"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]

@@ -145,6 +145,7 @@ fn how_far(e: AccessError) -> usize {
     match e {
         AccessError::Fault { done } => done,
         AccessError::Killed(_) => panic!("nobody kills anybody here"),
+        AccessError::NoMemory => panic!("there is enough"),
     }
 }
 

@@ -1,0 +1,93 @@
+//! A process that begins as a copy of another. The core knows no parent, no number and no signal: those are the
+//! personality's.
+//!
+//! | Step | Who | What a kill does there |
+//! |---|---|---|
+//! | make everything that can fail | [`Cx::fork`] | nobody can see the child. Drop it |
+//! | may it be there at all? | [`ForkReady::commit`] asks the personality, which holds its family's lock | as above |
+//! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
+//! | its family knows it | the personality, in the same hold | it finds both |
+use crate::{Cx, Process, Roles, Thread, ThreadId};
+use carrick_arch::Arch;
+use carrick_mem::{NoFork, Ref, Sys, Vacant};
+use carrick_sync::{At, Killed, Spin};
+use carrick_wire::must;
+
+/// A whole second process that nobody can see, and all the memory that its commit needs.
+///
+/// To give it up, drop it, under any lock. No container and no family knows it. But the kernel's own lists have its
+/// process and its thread, as they have every other one. So whoever walks those may find a process that has no thread
+/// yet, and may even end it. Its stack is in the
+/// thread until that is queued, and goes back with it. So does all that its roles hold, in their
+/// [`Pooled::last`](carrick_mem::Pooled::last).
+///
+/// It doesn't lend its process or its thread. So a family can't know a child that may never run.
+#[must_use = "a child that nobody commits never was"]
+pub struct ForkReady<'a, S: Sys> {
+    /// Whose copy it is, for the last look whether that one lives.
+    parent: &'a Ref<Thread<S>>,
+    child: Ref<Thread<S>>,
+    /// Its place in the container.
+    place: Vacant<ThreadId, Ref<Process<S>>, S>,
+}
+/// Both halves of a child that is in its container and will run, for the family that it belongs to.
+///
+/// The types can't see a family. So whoever commits also makes the child known, in the same hold. Otherwise it
+/// runs, and nobody ever finds it.
+#[must_use = "a child that nobody knows: tell its family, in this same hold"]
+pub struct Forked<S: Sys> {
+    pub process: Ref<Process<S>>,
+    /// To [`post`](Thread::post) to.
+    pub thread: Ref<Thread<S>>,
+}
+
+impl<'a, S: Sys> Cx<'a, S> {
+    /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
+    /// into the same container. If this fails, `child` is dropped, and nothing has changed.
+    pub fn fork(
+        &mut self,
+        child: Roles<S>,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        todo!("slice 2, F3")
+    }
+}
+impl<S: Sys> ForkReady<'_, S> {
+    /// The child is there from now on, and runs once this CPU has opened its last spinlock. So what the caller
+    /// still does in this hold comes before the child's first step.
+    ///
+    /// `look` runs first, and may refuse. Is there news for the whole family that this child would miss, because it
+    /// was told before the child was there? The core can't know, so it asks. Whoever has no such news passes
+    /// `|_| Ok::<_, Killed>(())`.
+    ///
+    /// Otherwise it only fails if the parent has been killed. Either way there never was a child. A container that
+    /// ends has killed everybody in it in one hold, so the look at the parent finds that too.
+    ///
+    /// **Whoever calls this has to hold the lock under which news goes round the family,** from before this call until
+    /// the child is known. No type says so, because the core doesn't know that lock. Under a later one, such as that
+    /// of one process's own news, this builds. Then somebody may tell the family between the look and the moment when
+    /// the child is known, and the child never hears.
+    pub fn commit<H: Spin, E: From<Killed>>(
+        self,
+        at: &mut At<'_, H>,
+        look: impl FnOnce(&mut At<'_, H>) -> Result<(), E>,
+    ) -> Result<Forked<S>, E> {
+        let ForkReady {
+            parent,
+            child,
+            place,
+        } = self;
+        look(at)?;
+        let program = must(child.program.as_ref(), "a copy of a program is one");
+        let process = program.process.clone();
+        process.container().census.with(at, |census, at| {
+            parent.word().alive()?;
+            census.add(at, place, &child);
+            Ok(())
+        })?;
+        Ok(Forked {
+            process,
+            thread: child,
+        })
+    }
+}
