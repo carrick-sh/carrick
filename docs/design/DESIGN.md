@@ -528,7 +528,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
     Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, from: Span },
+    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped

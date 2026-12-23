@@ -1007,12 +1007,21 @@ impl Crowd {
             Request::Open { stream, offer } => {
                 self.open.insert(stream.0, (offer.0, Vec::new()));
             }
-            Request::Send { stream, from } => {
-                let mut bytes = self.host.bytes(from);
-                bytes.truncate(1 + self.dice.below(bytes.len()));
-                let (_, all) = self.open.get_mut(&stream.0).expect("a stream that is open");
-                all.extend(&bytes);
-                reply = took(bytes.len())
+            Request::Send { stream, .. } => {
+                let mut taken = 0;
+                // Often it looks again, and there may be more. Meanwhile, the program may be killed.
+                loop {
+                    let mut bytes = self.host.waiting(&asked, taken);
+                    let least = usize::from(taken == 0);
+                    bytes.truncate(least + self.dice.below(bytes.len() + 1 - least));
+                    let (_, all) = self.open.get_mut(&stream.0).expect("a stream that is open");
+                    all.extend(&bytes);
+                    taken += bytes.len();
+                    if self.dice.below(2) == 0 {
+                        break;
+                    }
+                }
+                reply = took(taken)
             }
             Request::Close { stream } => {
                 let (job, all) = self.open.remove(&stream.0).expect("a stream that is open");

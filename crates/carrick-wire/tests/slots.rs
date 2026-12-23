@@ -86,14 +86,18 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
             vec![(0, Be(&[1])), any, (2, BeAnythingButZero)],
         ),
         (Request::Close { stream }, vec![(0, Be(&[2])), any]),
-        // Those two look alike, but for the operation.
+        // This looks like a `Send` from the first byte on, but for the operation.
         (
             Request::Recv { stream, into: SPAN },
             with_span(Be(&[3, 4]), &[any]),
         ),
         (
-            Request::Send { stream, from: SPAN },
-            with_span(Be(&[3, 4]), &[any]),
+            Request::Send {
+                stream,
+                ring: SPAN,
+                first: 3 << 32 | 9,
+            },
+            with_span(Be(&[4]), &[any, (2, BeAnything), (3, BeAnything)]),
         ),
         // And this one looks like either of them, for stream 0.
         (
@@ -265,7 +269,8 @@ fn a_slot_that_changes_while_it_is_read() {
     let len: &AtomicU64 = racy.view(48).unwrap();
     let request = Request::Send {
         stream: StreamId(7),
-        from: SPAN,
+        ring: SPAN,
+        first: 1,
     };
     slot.ask(&request);
     let over = AtomicBool::new(false);
@@ -305,7 +310,8 @@ fn a_look_finds_what_was_written() {
     let first = (1 << 32) - 3;
     let request = Request::Send {
         stream: StreamId(7),
-        from: ring,
+        ring,
+        first,
     };
     for taken in 0..20 {
         for more in 0..=8 {

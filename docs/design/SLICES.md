@@ -1156,6 +1156,7 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `a_host_that_takes_nothing` | it wants no more, and takes none of what is there. The library answers so when nobody keeps the output |
 | `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
 | `writes_share_a_send` | it opens the stream only when the kernel sleeps |
+| `what_comes_meanwhile_needs_no_request` | it has a `Send` and looks again before it answers (#4570) |
 | `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
 | `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
