@@ -35,6 +35,12 @@ pub fn activate_kernel() {
 pub fn flush(_: &FakeRoot, _: VaRange) -> FakeFlush {
     todo!("1.1c: flushes")
 }
+pub fn publish_entries() {
+    todo!("1.1c: page tables")
+}
+pub fn publish_code(_: Frame) {
+    todo!("1.1c: user programs")
+}
 /// # Safety
 /// As [`Arch::read_user`].
 pub unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize {
