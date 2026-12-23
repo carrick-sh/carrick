@@ -54,5 +54,9 @@ fn a_container_ends_with_its_first_process() {
 }
 #[test]
 fn a_container_ends_as_a_process_forks() {
-    passes("a_container_ends_as_a_process_forks", 200);
+    let end = passes("a_container_ends_as_a_process_forks", 200);
+    println!(
+        "a commit met {} ends by others and {} by the first process",
+        end.out[1], end.out[4]
+    );
 }

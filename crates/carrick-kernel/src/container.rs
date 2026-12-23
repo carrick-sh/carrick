@@ -191,6 +191,11 @@ impl<S: Sys> Census<S> {
         if let Some(why) = self.ended
             && let Some(program) = &member.program
         {
+            let why = if wrong!(TellsNoReason) {
+                Kill::Asked
+            } else {
+                why
+            };
             program.process.end(at, why)
         }
     }

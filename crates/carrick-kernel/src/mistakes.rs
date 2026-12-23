@@ -305,6 +305,12 @@ carrick_wire::mistakes! {
     /// A container is being ended, and hasn't come to a process yet that forks.
     JoinsWhileEnding => ["carrick-ladder a_container_ends_as_a_process_forks"
         says "a process joins a container that has ended"];
+    /// The same, and it hears of it as it forks, but not why.
+    TellsNoReason => ["carrick-ladder a_container_ends_as_a_process_forks"
+        says "why the one that forks has ended"];
+    /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
+    CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "every thread sleeps, and the row isn't over"];
     /// The first process of a container goes, and nobody ends the others.
     ContainerOutlivesItsFirst => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];
