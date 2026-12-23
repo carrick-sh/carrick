@@ -452,7 +452,8 @@ fn first_touch_makes_no_exit() {
             assert_eq!((output.end.code, &output.stdout.bytes[..]), (0, says));
             stop(machine)
         };
-        let all = life(&[], b"25600 pages\n");
+        // A word as long as the other, or the first stack is made of fewer pieces, and each is a copy.
+        let all = life(&["each"], b"25600 pages\n");
         let none = life(&["none"], b"00000 pages\n");
         assert_eq!(all, none, "it isn't the same with the 100 MiB as without");
         leaves_only_for_that(&all, 1);
