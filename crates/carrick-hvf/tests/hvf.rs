@@ -348,7 +348,7 @@ fn pause(round: u64) {
     let start = now();
     while now() - start < ticks {}
 }
-#[allow(deprecated, reason = "the replacement is one more crate, for one call")]
+#[expect(deprecated, reason = "the replacement is one more crate, for one call")]
 fn now() -> u64 {
     // SAFETY: always allowed.
     unsafe { libc::mach_absolute_time() }
@@ -580,6 +580,10 @@ fn guest_and_host_read_one_clock() {
     assert!((before..after).contains(&guest_time));
 
     let (start, ticks) = (Instant::now(), now());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it compares two clocks over a time, so time has to pass"
+    )]
     thread::sleep(Duration::from_millis(100));
     let (ticks, time) = (now() - ticks, start.elapsed());
     let ratio = ticks as f64 / time.as_secs_f64() / m.facts.counter_hz.get() as f64;

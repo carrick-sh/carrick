@@ -1,4 +1,8 @@
 //! Memory that a program, another CPU or the host may be writing right now.
+#![expect(
+    clippy::indexing_slicing,
+    reason = "this is where bytes are copied by hand, so that nobody else has to"
+)]
 use core::{
     cell::Cell,
     marker::PhantomData,

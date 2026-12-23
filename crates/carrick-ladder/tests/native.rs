@@ -27,9 +27,9 @@ fn the_programs_are_built_from_their_source() {
         use carrick_ladder::programs::{self, ProgramKind, TargetArch};
         use std::{fs, process::Command};
 
-        let rustc = programs::rustc_version();
         let dir1 = unique_temp_dir("repro-a");
         let dir2 = unique_temp_dir("repro-b");
+        let rustc = programs::rustc_version(&dir1);
         for spec in programs::all() {
             let src = programs::source_path(spec);
             let fmt = Command::new("rustfmt")

@@ -64,7 +64,7 @@ impl Backend for Kvm {
         bell: Arc<dyn Bell>,
     ) -> Result<(Kvm, HostFacts), CreateError> {
         let kvm = kvm_ioctls::Kvm::new().map_err(refused)?;
-        if kvm.get_api_version() != KVM_API_VERSION as i32 {
+        if u32::try_from(kvm.get_api_version()) != Ok(KVM_API_VERSION) {
             return Err(CreateError::Lacks("the one version of KVM's API"));
         }
         let vm = kvm.create_vm().map_err(refused)?;
@@ -113,7 +113,8 @@ impl Backend for Kvm {
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let facts = HostFacts {
-            counter_hz: NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).unwrap()),
+            counter_hz: NonZeroU64::from(khz)
+                .saturating_mul(NonZeroU64::new(1000).expect("not zero")),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -140,8 +141,9 @@ impl Backend for Kvm {
     }
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
         self.images.add(image, |at, image, before| {
+            let slot = u32::try_from(1 + before).map_err(io::Error::other)?;
             // SAFETY: `Images` keeps it from now on.
-            unsafe { self.show(1 + before as u32, KVM_MEM_READONLY, at, image.mapping()) }
+            unsafe { self.show(slot, KVM_MEM_READONLY, at, image.mapping()) }
         })
     }
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<KvmCpu, CpuError> {
@@ -167,19 +169,21 @@ impl Backend for Kvm {
         debug_assert!(sent.as_ref().err().is_none_or(early), "{sent:?}");
     }
     fn kick(&self, cpu: CpuId) {
-        let kick = self.kicks.get(cpu.0 as usize).unwrap_or_else(|| {
-            panic!(
-                "CPU {} does not exist (machine has {} CPUs)",
-                cpu.0,
-                self.kicks.len()
-            )
-        });
-        kick.send();
+        self.kick_of(cpu).send();
     }
 }
 const _: () = assert!(MAX_CPUS < 255, "an APIC's id has eight bits in a message");
 
 impl Kvm {
+    pub(crate) fn kick_of(&self, cpu: CpuId) -> &Kick {
+        self.kicks.get(cpu.0 as usize).unwrap_or_else(|| {
+            panic!(
+                "CPU {} does not exist (machine has {} CPUs)",
+                cpu.0,
+                self.kicks.len()
+            )
+        })
+    }
     /// # Safety
     /// The host's memory stays mapped as long as the machine.
     unsafe fn show(
@@ -201,7 +205,8 @@ impl Kvm {
     }
     /// What `CPUID` says on this CPU.
     pub(crate) fn leaves(&self, cpu: CpuId) -> Leaves {
-        let ours = self.model.leaves(cpu.0 as u8).into_iter();
+        let id = u8::try_from(cpu.0).expect("there are fewer CPUs");
+        let ours = self.model.leaves(id).into_iter();
         let ours = ours.map(|leaf| kvm_cpuid_entry2 {
             function: leaf.function,
             index: leaf.index.unwrap_or(0),

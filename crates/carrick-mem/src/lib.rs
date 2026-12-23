@@ -20,6 +20,7 @@ pub use transfer::*;
 
 use carrick_arch::Arch;
 use carrick_sync::Platform;
+use carrick_wire::Count;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -27,4 +28,6 @@ pub trait Sys: Platform {
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;
+    /// One more of these on this CPU. For tests that want exact numbers, so it's one addition.
+    fn count(what: Count);
 }

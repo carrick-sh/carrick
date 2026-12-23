@@ -24,7 +24,7 @@ pub(crate) fn from_user(syndrome: u64, address: u64, sp: u64) -> Option<Trap> {
     let fault = match class(syndrome) {
         0x15 => {
             return Some(Trap::Syscall {
-                imm: syndrome as u16,
+                imm: (syndrome & 0xffff) as u16,
             });
         }
         0x20 => return refused(syndrome, va, Access::Execute),

@@ -73,7 +73,7 @@ impl Cpu for KvmCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         let id = self.seat.id();
-        let kick = &self.vm.kicks[id.0 as usize];
+        let kick = self.vm.kick_of(id);
         if kick.wanted() {
             return Stop::Kicked;
         }
@@ -95,6 +95,7 @@ impl Cpu for KvmCpu {
                 Ok(VcpuExit::MmioRead(at, _)) => {
                     format!("the guest read {at:#x}, where there is nothing")
                 }
+                Ok(VcpuExit::FailEntry(reason, cpu)) => format_fail_entry(reason, cpu),
                 Ok(other) => format!("{other:?}"),
                 Err(why) if why.errno() == libc::EINTR => {
                     kick.take_signal();
@@ -122,7 +123,7 @@ impl Cpu for KvmCpu {
 }
 impl Drop for KvmCpu {
     fn drop(&mut self) {
-        self.vm.kicks[self.seat.id().0 as usize].stop_listening(&self.before);
+        self.vm.kick_of(self.seat.id()).stop_listening(&self.before);
     }
 }
 
@@ -193,4 +194,58 @@ fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> 
     (general.rdi, general.rsi) = (entry.record, id.0.into());
     cpu.set_sregs(&special)?;
     Ok(cpu.set_regs(&general)?)
+}
+
+/// Explains `KVM_EXIT_FAIL_ENTRY` using Intel SDM Vol. 3C VM-instruction error numbers and
+/// VM-entry failure basic exit reasons (bit 31 set: 33, 34, 41).
+fn format_fail_entry(reason: u64, cpu: u32) -> String {
+    let text = match reason {
+        4 => Some("VMLAUNCH with non-clear VMCS"),
+        5 => Some("VMRESUME with non-launched VMCS"),
+        7 => Some("VM entry with invalid control field(s)"),
+        8 => Some("VM entry with invalid host-state field(s)"),
+        0x8000_0021 => Some("VM-entry failure due to invalid guest state"),
+        0x8000_0022 => Some("VM-entry failure due to MSR loading"),
+        0x8000_0029 => Some("VM-entry failure due to machine-check event"),
+        _ => None,
+    };
+    match text {
+        Some(text) => {
+            format!("KVM failed to enter the guest on CPU {cpu}: {text} (reason {reason:#x})")
+        }
+        None => format!("KVM failed to enter the guest on CPU {cpu} (reason {reason:#x})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_fail_entry;
+
+    #[test]
+    fn fail_entry_is_explained_with_cpu_number() {
+        assert_eq!(
+            format_fail_entry(7, 2),
+            "KVM failed to enter the guest on CPU 2: VM entry with invalid control field(s) (reason 0x7)"
+        );
+        assert_eq!(
+            format_fail_entry(8, 1),
+            "KVM failed to enter the guest on CPU 1: VM entry with invalid host-state field(s) (reason 0x8)"
+        );
+        assert_eq!(
+            format_fail_entry(0x8000_0021, 3),
+            "KVM failed to enter the guest on CPU 3: VM-entry failure due to invalid guest state (reason 0x80000021)"
+        );
+        assert_eq!(
+            format_fail_entry(0x8000_0022, 0),
+            "KVM failed to enter the guest on CPU 0: VM-entry failure due to MSR loading (reason 0x80000022)"
+        );
+        assert_eq!(
+            format_fail_entry(0x8000_0029, 0),
+            "KVM failed to enter the guest on CPU 0: VM-entry failure due to machine-check event (reason 0x80000029)"
+        );
+        assert_eq!(
+            format_fail_entry(0x1234, 5),
+            "KVM failed to enter the guest on CPU 5 (reason 0x1234)"
+        );
+    }
 }

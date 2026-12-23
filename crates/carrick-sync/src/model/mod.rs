@@ -176,7 +176,7 @@ fn stopped(name: &str) {
 
 /// Each planted mistake, and the scenarios that must catch it. `one`: with one lock under them all.
 macro_rules! planted { ($($name:ident $($one:ident)?: $($in_:ident),+;)*) => {
-    #[allow(non_snake_case)]
+    #[expect(non_snake_case, reason = "each test has the name of its mistake")]
     mod planted { $(#[test] fn $name() {
         let _ = crate::mistake::Mistake::$name;
         crate::model::caught(stringify!($name), planted!(@ $($one)?), &[$(stringify!($in_)),+])
@@ -222,6 +222,7 @@ planted! {
     WokenNeverQueued: threads_queue_after_the_outer_lock;
     TickLooksAtOne: clock_says_what_is_next;
     TimerMiddleToBack: timers_in_any_order;
+    EqualTimerGoesFirst: equal_timers_in_the_order_they_came;
     LooksThenClears: signal;
 
     UnlockRelaxed: spinlock;

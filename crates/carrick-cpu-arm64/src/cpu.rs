@@ -42,9 +42,10 @@ static CPUS: [Cpu; MAX_CPUS] = {
         }
     }; MAX_CPUS];
     let mut id = 0;
-    while id < MAX_CPUS {
-        all[id].head.id = CpuId(id as u32);
-        all[id].trap_stack = (STACKS + id * SLOT + TRAP_STACK_END - 16) as u64;
+    while (id as usize) < MAX_CPUS {
+        let place = id as usize;
+        all[place].head.id = CpuId(id);
+        all[place].trap_stack = (STACKS + place * SLOT + TRAP_STACK_END - 16) as u64;
         id += 1;
     }
     all
@@ -166,7 +167,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         "guest image area outside the direct window"
     );
     assert!(
-        record.cpus <= MAX_CPUS as u32,
+        record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots"
     );
     // Programs may use the vector registers, the counter, and nothing else of this kind. The
@@ -230,8 +231,8 @@ extern "C" fn on_dead(frame: u64, trap_stack: u64) -> ! {
 }
 fn die(frame: u64, sp: u64) -> ! {
     let (cause, address) = (read!("esr_el1"), read!("far_el1"));
-    let place = (address as usize).wrapping_sub(STACKS);
-    let why = if trap::class(cause) == 0x25 && place < Arm64::ALL_PLACES * SLOT {
+    let place = address.wrapping_sub(STACKS as u64);
+    let why = if trap::class(cause) == 0x25 && place < (Arm64::ALL_PLACES * SLOT) as u64 {
         "a kernel stack overflowed"
     } else {
         "a fault in the kernel"
@@ -242,6 +243,12 @@ fn die(frame: u64, sp: u64) -> ! {
         why,
     );
     Arm64::halt(HaltCode::FATAL)
+}
+
+/// The lowest byte of a stack. The CPUs' own come first.
+fn lowest(place: usize) -> NonNull<u8> {
+    NonNull::new((STACKS + place * SLOT + (SLOT - STACK)) as *mut u8)
+        .expect("the area isn't at zero")
 }
 
 impl Arm64 {
@@ -289,7 +296,9 @@ unsafe impl Arch for Arm64 {
             Ok(_) => (table, None),
             Err(existing) => match Pte::decode(existing) {
                 Entry::Table(there) => (there, Some(table)),
-                other => unreachable!("stacks_2 held {other:?}"),
+                other @ (Entry::Absent | Entry::Page(..)) => {
+                    unreachable!("stacks_2 held {other:?}")
+                }
             },
         };
         // SAFETY: a table is one frame of entries, and all its uses are atomic.
@@ -299,10 +308,13 @@ unsafe impl Arch for Arm64 {
             entry.store(page.start().0 | KERNEL | pte::VALID, Relaxed);
         }
         arm::finish_flush(); // so that every CPU's next look finds them
-        let lowest = STACKS + place * SLOT + (SLOT - STACK);
-        let lowest = NonNull::new(lowest as *mut u8).expect("the area isn't at zero");
+        let lowest = lowest(place);
         // SAFETY: mapped above with nothing below it, never unmapped, and `place` is unique.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+
+    fn stack_at(place: usize) -> NonNull<u8> {
+        lowest(place + MAX_CPUS)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {
@@ -315,7 +327,7 @@ unsafe impl Arch for Arm64 {
         unsafe { asm!("dsb ishst") };
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
-        if cause == INTERRUPTED as u64 {
+        if cause == INTERRUPTED.cast_unsigned() {
             return Trap::Pending;
         }
         trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
@@ -395,7 +407,7 @@ unsafe impl Arch for Arm64 {
         unsafe { arm::switch_space(Gpa(&raw const no_user as u64 - DIRECT), ID) }
     }
     fn flush(_: &Root, range: VaRange) -> Flushing {
-        arm::start_flush(ID, range.start.get(), range.pages);
+        arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
     fn publish_code(frame: Frame) {
@@ -427,11 +439,8 @@ unsafe impl Arch for Arm64 {
                 UserOp::CompareAndSwap { old, new } => user_swap_asm(at.get(), old, new),
             }
         };
-        if was == REFUSED {
-            Err(Refused)
-        } else {
-            Ok(was as u32)
-        }
+        // `REFUSED` is the one answer that doesn't fit.
+        u32::try_from(was).map_err(|_| Refused)
     }
 
     fn cpu() -> &'static CpuHead {

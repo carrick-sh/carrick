@@ -45,7 +45,7 @@ impl HvfCpu {
             listening: false,
         };
         cpu.set_registers(entry)?;
-        cpu.vm.kicks[place].listen(cpu.cpu).map_err(|_| {
+        cpu.vm.kick_of(cpu.seat.id()).listen(cpu.cpu).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "this thread already listens for another CPU",
@@ -68,9 +68,6 @@ impl HvfCpu {
                 .cast::<hv_vcpu_exit_exception_t>()
                 .read()
         }
-    }
-    fn place(&self) -> usize {
-        self.seat.id().0 as usize
     }
     fn get(&self, register: hv_reg_t) -> io::Result<u64> {
         let mut value = 0;
@@ -126,7 +123,7 @@ impl HvfCpu {
         let exception = self.exit_exception();
         let (syndrome, at) = (exception.syndrome, exception.physical_address);
         Err(match syndrome >> 26 {
-            HVC => match syndrome as u16 {
+            HVC => match (syndrome & 0xffff) as u16 {
                 HVC_BELL => return Ok(Call::Ring),
                 HVC_HALT => return Ok(Call::Halt),
                 other => format!("the guest called with {other:#x}"),
@@ -157,7 +154,7 @@ impl Cpu for HvfCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         loop {
-            if self.vm.kicks[self.place()].wanted() {
+            if self.vm.kick_of(self.seat.id()).wanted() {
                 return Stop::Kicked;
             }
             // SAFETY: this thread's own CPU.
@@ -171,7 +168,7 @@ impl Cpu for HvfCpu {
                 // Straight back in, after the instruction.
                 Ok(Call::Ring) => self.vm.bell.ring(self.seat.id()),
                 Ok(Call::Halt) => match self.get(X0) {
-                    Ok(code) => return Stop::Halted(HaltCode(code as u32)),
+                    Ok(code) => return Stop::Halted(HaltCode((code & 0xffff_ffff) as u32)),
                     Err(why) => return Stop::Broken(BackendFault(why.to_string())),
                 },
                 Err(why) => return Stop::Broken(BackendFault(why)),
@@ -195,7 +192,7 @@ impl Cpu for HvfCpu {
 impl Drop for HvfCpu {
     fn drop(&mut self) {
         if self.listening {
-            self.vm.kicks[self.place()].stop_listening();
+            self.vm.kick_of(self.seat.id()).stop_listening();
         }
         // SAFETY: this thread's own CPU, and nobody can kick it any more.
         let gone = check(unsafe { hv_vcpu_destroy(self.cpu) });

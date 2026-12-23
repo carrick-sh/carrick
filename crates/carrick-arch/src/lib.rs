@@ -9,9 +9,13 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
-pub use carrick_wire::{CpuId, Gpa, HaltCode};
+pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 
 pub const PAGE: usize = 4096;
+
+/// A number of pages. A number of bytes is a plain integer, and every other size has a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pages(pub usize);
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
@@ -55,6 +59,10 @@ pub unsafe trait Arch: Sized + 'static {
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>);
+
+    /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
+    /// asked for a stack that another thread is using.
+    fn stack_at(place: usize) -> NonNull<u8>;
 
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
@@ -214,10 +222,6 @@ impl CpuHead {
     pub const HOST: u32 = 4;
 }
 
-/// A point on the machine's counter, which every CPU shares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Ticks(pub u64);
-
 /// A 4 KiB frame of guest memory, by number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Frame(pub u64);
@@ -250,7 +254,7 @@ impl UserVa {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VaRange {
     pub start: UserVa,
-    pub pages: usize,
+    pub pages: Pages,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,6 +279,8 @@ pub struct KernelStack {
 impl KernelStack {
     pub const PAGES: usize = 4;
     pub const LEN: usize = Self::PAGES * PAGE;
+    /// What a stack is filled with before its first use. The deepest use wipes it.
+    pub const UNUSED: u64 = 0xc5c5_c5c5_c5c5_c5c5;
     /// # Safety
     /// The `LEN` bytes from `lowest` are mapped, writable and aligned to a page, and nobody else
     /// ever uses them.

@@ -457,6 +457,10 @@ pub fn host_flushes_parked() -> bool {
 pub fn is_parked(cpu: CpuId) -> bool {
     crate::cpu::spaces::is_parked(cpu)
 }
+/// The hypervisor's steal-time update counter for `cpu` (changes when the host reschedules it).
+pub fn steal_version(cpu: CpuId) -> u32 {
+    crate::cpu::spaces::steal_version(cpu)
+}
 /// How many times `Arch::flush` skipped a parked CPU by asking the hypervisor.
 pub fn skipped_parked() -> u64 {
     crate::cpu::spaces::skipped_parked()

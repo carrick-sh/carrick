@@ -14,7 +14,7 @@ use std::{
     mem::{MaybeUninit, zeroed},
     ptr::null_mut,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
         mpsc::channel,
     },
@@ -202,11 +202,11 @@ impl Machine {
             rings,
             cpus: config(cpus).cpus,
         };
-        // SAFETY: the page of code above.
         assert!(
             (&raw const guest_end as usize) - (&raw const guest as usize) <= 4096,
             "guest stubs exceeded one page"
         );
+        // SAFETY: the page of code above.
         let code = unsafe { std::slice::from_raw_parts(&raw const guest, 4096) };
         m.bytes(CODE, 4096).copy_from(code);
         m.set(ROOT, ROOT + 0x1000 + 3);
@@ -269,20 +269,36 @@ impl Machine {
         (cpu, roster.all_bound().unwrap())
     }
     /// Runs every CPU on a thread of its own while `f` runs here. Each kick is counted, and the
-    /// last one ends it. Also returns how often each stopped.
-    fn while_running(&self, program: u64, f: impl FnOnce(&[AtomicU64])) {
+    /// last one ends it. The first unexpected stop is recorded and aborts `wait` at once.
+    fn while_running(&self, program: u64, f: impl FnOnce(&Running<'_>)) {
         let (roster, seats) = Roster::new(self.cpus);
         let stops: Arc<Vec<AtomicU64>> = Arc::new(seats.iter().map(|_| 0.into()).collect());
         let over = Arc::new(AtomicBool::new(false));
+        let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let entry = self.entry(program);
         let (done, news) = channel::<()>();
+        let cpus = self.cpus.get();
         for seat in seats {
             let (vm, roster, entry) = (self.kvm.clone(), roster.clone(), entry.clone());
-            let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
+            let (stops, over, done, failed) =
+                (stops.clone(), over.clone(), done.clone(), failed.clone());
             thread::spawn(move || {
                 let _done = done;
+                let vm_kick = vm.clone();
                 run_cpu(vm, roster, seat, &entry, &|id, stop| {
-                    assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+                    if !matches!(stop, Stop::Kicked) {
+                        failed
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert_with(|| {
+                                format!("CPU {} stopped unexpectedly: {stop:?}", id.0)
+                            });
+                        over.store(true, SeqCst);
+                        for peer in 0..cpus {
+                            vm_kick.kick(CpuId(peer));
+                        }
+                        return Next::Leave;
+                    }
                     stops[id.0 as usize].fetch_add(1, SeqCst);
                     if over.load(SeqCst) {
                         Next::Leave
@@ -293,11 +309,42 @@ impl Machine {
             });
         }
         drop(done);
-        f(&stops);
+        let running = Running {
+            stops: &stops,
+            failed: &failed,
+        };
+        f(&running);
+        if let Some(why) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            panic!("{why}");
+        }
         over.store(true, SeqCst);
-        (0..self.cpus.get()).for_each(|cpu| self.kvm.kick(CpuId(cpu)));
+        (0..cpus).for_each(|cpu| self.kvm.kick(CpuId(cpu)));
         let end = news.recv_timeout(STUCK);
+        if let Some(why) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            panic!("{why}");
+        }
         assert_eq!(end, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+}
+struct Running<'a> {
+    stops: &'a [AtomicU64],
+    failed: &'a Mutex<Option<String>>,
+}
+impl Running<'_> {
+    fn wait(&self, what: &str, so: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !so() {
+            if let Some(why) = self
+                .failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                panic!("{why}");
+            }
+            assert!(start.elapsed() < STUCK, "{what}");
+            std::hint::spin_loop();
+        }
     }
 }
 /// Looks until it is so. It fails if that never happens.
@@ -370,16 +417,40 @@ fn a_kick_before_entry_runs_nothing() {
 /// Kicks every CPU at odd moments, and waits for each kick to arrive before the next.
 fn no_kick_is_lost(program: u64) {
     let m = Machine::new(4);
-    m.while_running(program, |stops| {
+    m.while_running(program, |run| {
         for round in 1..=2000 {
-            for (cpu, stops) in stops.iter().enumerate() {
+            for (cpu, stops) in run.stops.iter().enumerate() {
                 pause(round * 4 + cpu as u64);
                 let before = stops.load(SeqCst);
                 m.kvm.kick(CpuId(cpu as u32));
-                until("a kick was lost", || stops.load(SeqCst) > before);
+                run.wait("a kick was lost", || stops.load(SeqCst) > before);
             }
         }
     });
+}
+#[test]
+fn a_cpu_failure_is_reported_before_a_lost_kick() {
+    let m = Machine::new(1);
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.while_running(at!(halt_with_registers), |run| {
+            run.wait("a kick was lost", || false);
+        });
+    }))
+    .expect_err("halting guest must abort wait with its stop reason");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .expect("panic message should be text");
+    assert!(
+        msg.contains("CPU 0 stopped unexpectedly")
+            && msg.contains(&format!("{:?}", Stop::Halted(HaltCode(0x0102_0304)))),
+        "expected first failure, got: {msg}"
+    );
+    assert!(
+        !msg.contains("a kick was lost"),
+        "hid first failure behind lost kick: {msg}"
+    );
 }
 #[test]
 fn no_kick_is_lost_while_the_guest_works() {
@@ -399,17 +470,17 @@ fn an_interrupt_wakes_a_sleeping_cpu() {
     let m = Machine::new(4);
     // Too early: nobody is there to take it, and that is no error.
     m.kvm.interrupt(CpuId(0));
-    m.while_running(at!(idle), |stops| {
+    m.while_running(at!(idle), |run| {
         let word = |cpu: usize| DATA + cpu as u64 * 8;
-        for cpu in 0..stops.len() {
-            until("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
+        for cpu in 0..run.stops.len() {
+            run.wait("a CPU never came up", || m.get(word(cpu) + 0x200) == 1);
         }
         for round in 1..=2000 {
-            for cpu in 0..stops.len() {
+            for cpu in 0..run.stops.len() {
                 pause(round * 4 + cpu as u64);
-                let before: Vec<u64> = (0..stops.len()).map(|i| m.get(word(i))).collect();
+                let before: Vec<u64> = (0..run.stops.len()).map(|i| m.get(word(i))).collect();
                 m.kvm.interrupt(CpuId(cpu as u32));
-                until("an interrupt was lost", || m.get(word(cpu)) > before[cpu]);
+                run.wait("an interrupt was lost", || m.get(word(cpu)) > before[cpu]);
                 for (other, &was) in before.iter().enumerate() {
                     if other != cpu {
                         assert_eq!(
@@ -421,7 +492,7 @@ fn an_interrupt_wakes_a_sleeping_cpu() {
                 }
             }
         }
-        let all: u64 = stops.iter().map(|s| s.load(SeqCst)).sum();
+        let all: u64 = run.stops.iter().map(|s| s.load(SeqCst)).sum();
         assert_eq!(all, 0, "it left for the host");
     });
 }
@@ -555,6 +626,10 @@ fn guest_and_host_read_one_clock() {
     assert!((before..after).contains(&guest_time));
 
     let (start, ticks) = (Instant::now(), now());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it compares two clocks over a time, so time has to pass"
+    )]
     thread::sleep(Duration::from_millis(100));
     let (ticks, time) = (now() - ticks, start.elapsed());
     let ratio = ticks as f64 / time.as_secs_f64() / m.facts.counter_hz.get() as f64;

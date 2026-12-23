@@ -9,18 +9,17 @@ use core::{
 };
 
 const KERNEL_CODE: u64 = START_CODE as u64;
-const KERNEL_DATA: u64 = START_DATA as u64;
 /// Where a program finds itself, on Linux and on NT alike. The last two bits are its level.
-pub(super) const USER_DATA: u64 = 0x2b;
-pub(super) const USER_CODE: u64 = 0x33;
+pub(super) const USER_DATA: u16 = 0x2b;
+pub(super) const USER_CODE: u16 = 0x33;
 /// The first task state's place. Each takes two.
 const FIRST_TASK: usize = 8;
 
 /// One for all CPUs. The CPU marks its own task state there as busy.
 static SEGMENTS: [AtomicU64; FIRST_TASK + 2 * MAX_CPUS] = {
     let mut all = [const { AtomicU64::new(0) }; FIRST_TASK + 2 * MAX_CPUS];
-    all[KERNEL_CODE as usize / 8] = AtomicU64::new(0x00af_9b00_0000_ffff);
-    all[KERNEL_DATA as usize / 8] = AtomicU64::new(0x00cf_9300_0000_ffff);
+    all[START_CODE as usize / 8] = AtomicU64::new(0x00af_9b00_0000_ffff);
+    all[START_DATA as usize / 8] = AtomicU64::new(0x00cf_9300_0000_ffff);
     all[USER_DATA as usize / 8] = AtomicU64::new(0x00cf_f300_0000_ffff);
     all[USER_CODE as usize / 8] = AtomicU64::new(0x00af_fb00_0000_ffff);
     all
@@ -35,7 +34,7 @@ impl TaskState {
     /// stack it finds.
     pub(super) const fn new(stack: u64) -> TaskState {
         let mut all = [0; 26];
-        (all[1], all[2]) = (stack as u32, (stack >> 32) as u32);
+        (all[1], all[2]) = ((stack & 0xffff_ffff) as u32, (stack >> 32) as u32);
         (all[9], all[10]) = (all[1], all[2]);
         all[25] = 104 << 16; // no ports
         TaskState(all)
@@ -50,7 +49,7 @@ pub(super) fn init_gates() {
     for (n, gate) in GATES.iter().enumerate() {
         let to = &raw const traps as u64 + n as u64 * 16;
         // A program may cause a breakpoint itself, and nothing else.
-        let level = if n == 3 { USER_CODE & 3 } else { 0 };
+        let level = if n == 3 { USER_CODE as u64 & 3 } else { 0 };
         // These can come where the stack in use may be a program's or full: single steps, an
         // interrupt that can't be masked, a fault while a fault is reported, failing hardware.
         let own_stack = matches!(n as u64, 1 | 2 | trap::DOUBLE_FAULT | 18) as u64;
@@ -72,12 +71,16 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
         last: u16,
         at: u64,
     }
+    const fn last(len: usize) -> u16 {
+        assert!(len <= 1 << 16, "a table has at most 64 KiB");
+        ((len as u64 - 1) & 0xffff) as u16
+    }
     let segments = Table {
-        last: size_of_val(&SEGMENTS) as u16 - 1,
+        last: const { last(size_of_val(&SEGMENTS)) },
         at: &raw const SEGMENTS as u64,
     };
     let gates = Table {
-        last: size_of_val(&GATES) as u16 - 1,
+        last: const { last(size_of_val(&GATES)) },
         at: &raw const GATES as u64,
     };
     // SAFETY: both tables live for ever. The segments that this code runs in stay as they were.
